@@ -91,3 +91,10 @@ test('the same folder on another host still counts as living somewhere else', ()
   const place = designPlaceOf({ designCwd: '/rooms/alpha', designHost: 'mac-mini' }, { cwd: '/rooms/alpha', host: 'laptop' });
   assert.deepEqual(place, { cwd: '/rooms/alpha', host: 'mac-mini', pinned: true });
 });
+
+test('the pane that supplies the badge owns its mounted worktree and machine, independent of focus', async () => {
+  const { designOrigin } = await import('../src/worktreeMount.ts');
+  const workspace = {path:'/projects', hostId:'desk'};
+  assert.deepEqual(designOrigin({executionPath:'/worker', mount:'/old', hostId:'mini'},workspace), {cwd:'/worker',host:'mini'});
+  assert.deepEqual(designOrigin({mount:'/branch'},workspace), {cwd:'/branch',host:'desk'});
+});

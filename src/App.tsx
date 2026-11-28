@@ -14,7 +14,7 @@ import { ComposerDock } from "./ComposerDock";
 import { nextSettingsSaveSequence } from "./settingsSaveSequence";
 import { assistantSidebarPanes, assistantThreadKey } from './assistantSidebar';
 import { AssistantBrowser, type AssistantBrowserPresentation } from './AssistantBrowser';
-import { chatFolder } from "./worktreeMount";
+import { chatFolder, designOrigin } from "./worktreeMount";
 import { useWorktreeMount } from "./useWorktreeMount";
 import { canvasPanes } from "./canvasPanes.ts";
 import { normalizeWorkspaces, prepareHostSession, mergeHostSession, migrateCanvasLayouts, workspaceFamily, workspaceHost, macHostIds } from "./hostSession.ts";
@@ -613,13 +613,17 @@ export function App() {
   const roomPlace = () => {
     const pane = listed.find((item) => item.id === focusedPane);
     const workspace = workspaces.find((item) => item.id === (pane?.workspaceId ?? activeWorkspace)) ?? null;
-    return { cwd: pane && workspace ? chatFolder(pane, workspace) : "", host: workspace ? workspaceHost(workspace) : "" };
+    return designOrigin(pane, workspace);
   };
   const openDesign = (designPath: string, place?: { cwd?: string | null; host?: string | null }) => {
     // Pin where this design lives. Two rooms can both hold design/Draft, so the tab
     // carries the worktree and host it was opened from instead of following focus.
     // Worktree and host are one pair: take both from the caller or both from the room in front.
-    const pinned = place?.cwd && place?.host ? place : roomPlace();
+    if (designPath && place && (!place.cwd || !place.host)) {
+      toast("The design’s originating thread needs a connected worktree.");
+      return;
+    }
+    const pinned = place ?? roomPlace();
     const next = dockPoppedDesign(popoutLive.current.poppedTabs, designPath, Date.now(), pinned);
     if (next.closeToken !== null) {
       setPoppedTabs(next.popped);
@@ -1797,7 +1801,7 @@ export function App() {
     const tab = takeout.tab;
     const selected = followedTabPane(tab.kind, listed, focusedPane, detailsTarget);
     const workspace = workspaces.find((w) => w.id === (tab.kind === "artifacts" ? selected?.workspaceId : activeWorkspace)) ?? shownWorkspaces(workspaces)[0] ?? null;
-    const hostId = workspace ? workspaceHost(workspace) : "local";
+    const hostId = tab.kind === "artifacts" ? designOrigin(selected, workspace).host : workspace ? workspaceHost(workspace) : "local";
     const snapshot: PopoutSnapshot = {
       kind: "tab", id: tab.id, title: tabTitle(tab), tabKind: tab.kind, appearance: appearanceSettings ?? appearance,
       ...(tab.url !== undefined ? { url: tab.url } : {}),
@@ -1986,12 +1990,12 @@ export function App() {
       if (followWorkspace) {
         patch.workspaceId = followWorkspace.id;
         patch.cwd = chatFolder(selected, followWorkspace);
-        patch.hostId = workspaceHost(followWorkspace);
+        patch.hostId = tab.kind === "artifacts" ? designOrigin(selected, followWorkspace).host : workspaceHost(followWorkspace);
         patch.workspaceName = followWorkspace.name;
         // The tasks owner travels as one bundle: workspace and conversation from the same push, never mixed.
         if (tab.kind === "tasks") patch.conversationId = assistantMonitors.find((m) => m.workspaceId === followWorkspace.id)?.conversationId ?? "";
         // Details shows a thread and Tasks lists saved Agents: both follow the live bundle.
-        if (tab.kind === "details" || tab.kind === "tasks" || tab.kind === "artifacts") patch.chatConfig = chatConfigOf(followWorkspace, workspaceHost(followWorkspace));
+        if (tab.kind === "details" || tab.kind === "tasks" || tab.kind === "artifacts") patch.chatConfig = chatConfigOf(followWorkspace, patch.hostId);
       }
       patch.activeChatId = selected?.kind === "chat" ? selected.id : null;
       patch.pendingMount = selected ? mounts.pending[selected.id]?.path ?? null : null;
@@ -3427,7 +3431,7 @@ export function App() {
                         onOpenInBrowser={openInBrowser}
                       />
                     ) : (
-                      <ChatPane tagThreads={(multiAllowed ? [...multiThreads.values()] : []).map(t => ({paneId:t.paneId,hostId:t.hostId,title:t.title,project:t.project??"",outside:!t.open}))} onTagThread={onTagThread} multiWaiting={multiAllowed && !multiDraft.on && multiDraft.doc.some(line => line.some(token => token.kind !== "text" || token.text.trim()))} onOpenMulti={openMulti} multiBlocked={batches.failed.length > 0} onSendApi={sendApis.register} dock={{ target: !multiOn && composerTarget?.id === pane.id, slot: composerSlot, since: dockSince.current, multi: multiOn }} onWantComposer={onWantComposer} onPlanRuns={onPlanRuns} onOpenPlan={openPlan} voiceSettings={settings.voice} onVoiceSettings={voice => setSettings(s => ({...s,voice}))} onVoiceFocus={id => { const target=viewPanes.find(p=>p.id===id); if(target)focusPane(target); }} visible={visible && section !== "agents"} onStatus={onThreadStatus} onCopy={onThreadCopy} menuRequest={(pane as Pane & { assistantTaskId?: string }).assistantTaskId ? undefined : threadRequests[pane.id]} onMenuDone={(id) => setThreadRequests((all) => all[pane.id]?.id === id ? { ...all, [pane.id]: undefined } : all)} reveal={reveal && reveal.room === pane.id && reveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? reveal : undefined} onRevealed={onRevealed} onSeen={onThreadSeen} details={detailsHost} artifactsHost={artifactsHost} onOpenDesign={openDesign} onFork={(title, upto, at) => (pane as Pane & { assistantTaskId?: string }).assistantTaskId ? Promise.resolve("") : forkThread(pane, title, upto, at)} moveAsk={askFor(pane)} work={workFor(pane)} pane={pane} cwd={chatFolder(pane, workspace)} onFolder={cwd => setChatFolder(pane.id, cwd)} onWorktrees={() => setPanel(p => openTab({...p, open:true}, "worktrees", Date.now()))} workspaceName={workspace?.name ?? ""} agents={hostAgents} backend={paneBackend} profiles={profiles} copyRenames={copyRenames} onCopyRenamed={onCopyRenamed} disabledProviders={disabledProviders} newThread={settings.newThread} newBotAccess={settings.newBotAccess} confirmSteer={settings.confirmSteer} chipParts={settings.botChips} codeRunButtons={settings.codeRunButtons} onOpenTerminal={(command) => openTerminalWith(pane.workspaceId, command)} landingTexture={effectiveLandingTexture(settings.landingTexture ?? DEFAULT_LANDING_TEXTURE, appearance)} onConfirmSteer={(confirmSteer) => setSettings((s) => ({ ...s, confirmSteer }))} onProfilesChange={saveAgents} focused={pane.id === focusedPane && visible && !picking && !settingsOpen} onActivity={onActivity} onSignal={onSignal} onApprovals={onApprovals} onServer={onServer} onPreview={(address, auto) => openPreview(address, pane.id, auto)} />
+                      <ChatPane tagThreads={(multiAllowed ? [...multiThreads.values()] : []).map(t => ({paneId:t.paneId,hostId:t.hostId,title:t.title,project:t.project??"",outside:!t.open}))} onTagThread={onTagThread} multiWaiting={multiAllowed && !multiDraft.on && multiDraft.doc.some(line => line.some(token => token.kind !== "text" || token.text.trim()))} onOpenMulti={openMulti} multiBlocked={batches.failed.length > 0} onSendApi={sendApis.register} dock={{ target: !multiOn && composerTarget?.id === pane.id, slot: composerSlot, since: dockSince.current, multi: multiOn }} onWantComposer={onWantComposer} onPlanRuns={onPlanRuns} onOpenPlan={openPlan} voiceSettings={settings.voice} onVoiceSettings={voice => setSettings(s => ({...s,voice}))} onVoiceFocus={id => { const target=viewPanes.find(p=>p.id===id); if(target)focusPane(target); }} visible={visible && section !== "agents"} onStatus={onThreadStatus} onCopy={onThreadCopy} menuRequest={(pane as Pane & { assistantTaskId?: string }).assistantTaskId ? undefined : threadRequests[pane.id]} onMenuDone={(id) => setThreadRequests((all) => all[pane.id]?.id === id ? { ...all, [pane.id]: undefined } : all)} reveal={reveal && reveal.room === pane.id && reveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? reveal : undefined} onRevealed={onRevealed} onSeen={onThreadSeen} details={detailsHost} artifactsHost={artifactsHost} onOpenDesign={path => openDesign(path, designOrigin(pane, workspace))} onFork={(title, upto, at) => (pane as Pane & { assistantTaskId?: string }).assistantTaskId ? Promise.resolve("") : forkThread(pane, title, upto, at)} moveAsk={askFor(pane)} work={workFor(pane)} pane={pane} cwd={chatFolder(pane, workspace)} onFolder={cwd => setChatFolder(pane.id, cwd)} onWorktrees={() => setPanel(p => openTab({...p, open:true}, "worktrees", Date.now()))} workspaceName={workspace?.name ?? ""} agents={hostAgents} backend={paneBackend} profiles={profiles} copyRenames={copyRenames} onCopyRenamed={onCopyRenamed} disabledProviders={disabledProviders} newThread={settings.newThread} newBotAccess={settings.newBotAccess} confirmSteer={settings.confirmSteer} chipParts={settings.botChips} codeRunButtons={settings.codeRunButtons} onOpenTerminal={(command) => openTerminalWith(pane.workspaceId, command)} landingTexture={effectiveLandingTexture(settings.landingTexture ?? DEFAULT_LANDING_TEXTURE, appearance)} onConfirmSteer={(confirmSteer) => setSettings((s) => ({ ...s, confirmSteer }))} onProfilesChange={saveAgents} focused={pane.id === focusedPane && visible && !picking && !settingsOpen} onActivity={onActivity} onSignal={onSignal} onApprovals={onApprovals} onServer={onServer} onPreview={(address, auto) => openPreview(address, pane.id, auto)} />
                     )}</HostPane>}
                   </div>
                 </section>
@@ -3554,7 +3558,7 @@ export function App() {
                 const workspace = workspaces.find((item) => item.id === (pane?.workspaceId ?? activeWorkspace)) ?? null;
                 // A pinned design keeps its own worktree and host, so switching rooms cannot
                 // repoint the canvas at another room's folder with the same relative path.
-                const place = designPlaceOf(tab, { cwd: chatFolder(pane, workspace) || null, host: workspace ? workspaceHost(workspace) : "" });
+                const place = designPlaceOf(tab, designOrigin(pane, workspace));
                 let route: Backend | null = null;
                 try { if (place.host) route = hostBackend(place.host); } catch { /* the panel shows the offline state */ }
                 return <DesignPanel key={JSON.stringify([place.host, place.cwd, tab.designPath])} host={place.host} active={visible && detailsOpen} designPath={tab.designPath} cwd={place.cwd} backend={route} pinned={place.pinned} />;

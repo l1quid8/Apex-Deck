@@ -70,6 +70,14 @@ const layout = [
   "overflow",
   "z-index",
 ];
+const propertyGroups = {
+  "Fill and effects": ["background-image", "background-size", "mix-blend-mode", "filter", "backdrop-filter", "mask-image", "text-shadow"],
+  "Typography": ["font-style", "text-align", "text-decoration", "text-transform", "white-space"],
+  "Spacing and borders": ["top", "right", "bottom", "left"].flatMap(side => [
+    `padding-${side}`, `margin-${side}`, `border-${side}-color`, `border-${side}-style`, `border-${side}-width`,
+  ]).concat(["border-top-left-radius", "border-top-right-radius", "border-bottom-left-radius", "border-bottom-right-radius"]),
+  "Grid and alignment": ["grid-template-rows", "grid-column", "grid-row", "align-self", "justify-self", "flex-wrap"],
+};
 let copiedLayer: Element | null = null;
 let copiedStyle: string | null = null;
 
@@ -624,6 +632,25 @@ export function DesignLayers({
                 />
               )}
               {styles(appearance)}
+              {Object.entries(propertyGroups).map(([group, keys]) => (
+                <details key={group}><summary>{group}</summary>{styles(keys)}</details>
+              ))}
+              {selectedNode.namespaceURI === "http://www.w3.org/2000/svg" && (
+                <details><summary>Vector paint</summary>{styles(["fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-linecap", "stroke-linejoin"])}</details>
+              )}
+              <details><summary>Links and accessibility</summary>
+                {[
+                  ["Prototype destination", "data-navigate"], ["Accessible name", "aria-label"], ["Tooltip", "title"],
+                  ...(selectedNode.localName === "img" ? [["Alternative text", "alt"]] : []),
+                  ...(selectedNode.localName === "a" ? [["Link destination", "href"]] : []),
+                ].map(([label, attribute]) => (
+                  <Field key={attribute} label={label} value={selectedNode.getAttribute(attribute) || ""}
+                    apply={(value) => update(el => {
+                      if (value || attribute === "alt") el.setAttribute(attribute, value);
+                      else el.removeAttribute(attribute);
+                    })} />
+                ))}
+              </details>
               <div className="dl-actions">
                 {[
                   "Cut",

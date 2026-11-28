@@ -18,10 +18,10 @@
 .dl-selection {
   box-sizing: border-box;
   pointer-events: none;
-  outline: 1px solid #7164ec;
+  outline: 1px solid var(--accent, #80ceca);
 }
 .dl-sketch {
-  background: #7164ec35;
+  background: color-mix(in srgb, var(--accent, #80ceca) 20%, transparent);
 }
 .dl-selection button {
   position: absolute;
@@ -30,9 +30,9 @@
   padding: 0;
   display: grid;
   place-items: center;
-  border: 1px solid #6454d3;
+  border: 1px solid var(--accent, #80ceca);
   background: #fff;
-  color: #4835bc;
+  color: var(--bg, #101010);
 }
 .dl-move {
   top: 0;
