@@ -8,6 +8,8 @@ type Entry = {
   scope: string;
   writer: string;
   revision: string;
+  /** Increased under the exclusive writer lease. Older journals have only at. */
+  sequence?: number;
   at: number;
   draft: Draft;
 };
@@ -44,7 +46,7 @@ async function rows(db: IDBDatabase | null, scope: string) {
     for (const row of saved) entries.set(row.writer, row);
   }
   // A window may have closed before its last IndexedDB transaction committed.
-  // The synchronous write-ahead copy (including an empty draft) wins.
+  // Conversely, a quota failure may leave an older write-ahead copy behind.
   for (let i = 0; i < localStorage.length; i++) {
     const key = localStorage.key(i);
     if (!key?.startsWith(scopePrefix(scope))) continue;
@@ -52,7 +54,11 @@ async function rows(db: IDBDatabase | null, scope: string) {
     if (!raw) continue;
     try {
       const row: Entry = JSON.parse(raw);
-      if (row.scope === scope && row.draft?.files && row.draft.base)
+      if (row.scope !== scope || !row.draft?.files || !row.draft.base) continue;
+      const saved = entries.get(row.writer);
+      // A tie favors the synchronous copy. Legacy records only had timestamps.
+      if (!saved || (row.sequence ?? 0) > (saved.sequence ?? 0) ||
+          ((row.sequence ?? 0) === (saved.sequence ?? 0) && row.at >= saved.at))
         entries.set(row.writer, row);
     } catch {
       /* Recover other drafts even if this entry is corrupt. */
@@ -106,6 +112,7 @@ export async function openDraftJournal(
         continue;
       }
       const walKey = key;
+      let sequence = row?.sequence ?? 0;
       async function hasOtherDrafts() {
         const entries = await rows(db, scope);
         const locks = await navigator.locks.query();
@@ -122,6 +129,7 @@ export async function openDraftJournal(
           scope,
           writer,
           revision: crypto.randomUUID(),
+          sequence: ++sequence,
           at: Date.now(),
           draft,
         };
@@ -145,7 +153,9 @@ export async function openDraftJournal(
             durability: "strict",
           });
           const bucket = tx.objectStore(store);
-          if (Object.keys(draft.files).length) bucket.put(entry, key);
+          // If even the clear could not replace the WAL, retain its ordered
+          // tombstone in IndexedDB so a closed window cannot resurrect it.
+          if (Object.keys(draft.files).length || !staged) bucket.put(entry, key);
           else bucket.delete(key);
           tx.oncomplete = () => {
             // A newer keystroke may already have its own pending transaction.

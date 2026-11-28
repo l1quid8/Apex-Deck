@@ -14,7 +14,7 @@ app.whenReady().then(async () => {
     const run = (code) => win.webContents.executeJavaScript(code, true);
     const wait = async (condition) => {
       for (let i = 0; i < 200; i++) {
-        if (await run("Boolean(" + condition + ")")) return;
+        if (await run("(async () => Boolean(await (" + condition + ")))()")) return;
         await new Promise((r) => setTimeout(r, 40));
       }
       throw new Error(
@@ -203,10 +203,18 @@ app.whenReady().then(async () => {
         "<p>Agent edit</p>",
       );
     }
-    children[1].destroy();
-    children[0].destroy();
+    // Open while Chromium still holds both leases. A fast reopen may take
+    // this same path before destruction releases the old renderer's lock.
     win = owner;
     await run("fixture.openDesign('alpha')");
+    await wait("fixture.context()?.host === 'alpha' && !fixture.context()?.dirty");
+    const held = await run(`navigator.locks.query().then(({held}) => held.filter(lock => lock.name.startsWith("apex-design-pending:")).map(lock => lock.name))`);
+    children[1].destroy();
+    children[0].destroy();
+    await wait(`navigator.locks.query().then(({held:remaining}) => ${JSON.stringify(held)}.filter(name => remaining.some(lock => lock.name === name)).length === 1)`);
+    await run("window.dispatchEvent(new Event('focus'))");
+    await wait("[...document.querySelectorAll('button')].some(button => button.textContent === 'Recover another draft')");
+    await click("Recover another draft");
     const recovered = new Set();
     for (let i = 0; i < 2; i++) {
       await wait(
@@ -230,6 +238,47 @@ app.whenReady().then(async () => {
     console.log(
       "Editor saves, undo/redo, external conflict, reopen, manifest retry, prototype and pinned design passed",
     );
+    // Close the journal while both writes are pending, exactly when a
+    // superseded WAL can outlive a successful IndexedDB commit.
+    const quotaRecovery = await run(`(async () => {
+      const { openDraftJournal } = await import("/src/designDraftJournal.ts");
+      const open = scope => openDraftJournal(scope, () => false);
+      const data = value => ({files:{board:value},base:{board:"base"}});
+      const small = await open("quota-write");
+      const original = small.write(data("first"));
+      const source = "x".repeat(384 * 1024);
+      const boards = Object.fromEntries(Array.from({length:16}, (_, i) => ["board-" + i, source + i]));
+      const clock = Date.now;
+      let large;
+      try {
+        Date.now = () => 1;
+        large = small.write({files:boards, base:{}});
+      } finally { Date.now = clock; }
+      small.release();
+      await Promise.all([original, large]);
+      const reopened = await open("quota-write");
+      const latest = Object.entries(boards).every(([file, contents]) => reopened.draft?.files[file] === contents);
+      reopened.release();
+
+      const removing = await open("quota-clear");
+      const initial = removing.write(data("retired"));
+      const setItem = Storage.prototype.setItem;
+      let clear;
+      try {
+        Storage.prototype.setItem = () => { throw new DOMException("Storage full", "QuotaExceededError"); };
+        clear = removing.write({files:{},base:{}});
+      } finally {
+        Storage.prototype.setItem = setItem;
+        removing.release();
+      }
+      await Promise.all([initial, clear]);
+      const retired = await open("quota-clear");
+      const cleared = retired.draft === undefined;
+      retired.release();
+      return { latest, cleared };
+    })()`);
+    assert.deepEqual(quotaRecovery, { latest: true, cleared: true });
+    console.log("Quota recovery retained the latest edit and clear after releasing the writer");
     app.exit(0);
   } catch (error) {
     console.error(error);

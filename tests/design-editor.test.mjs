@@ -48,6 +48,7 @@ test(
       assert.equal(out.code, 0, out.output);
       assert.match(out.output, /pinned design passed/);
       assert.match(out.output, /Destroyed windows recovered independently/);
+      assert.match(out.output, /Quota recovery retained the latest edit and clear/);
 
       const restart = path.join(temp, "restart");
       await fs.mkdir(restart);
