@@ -1,3 +1,4 @@
+import { captureDesignContext, stageDesignContext } from "./designContext.ts";
 import { completeCommand, type BoundCommandArgs, type HostCommandArgs } from "./daemon/requests.ts";
 import { useEffect, useRef, useState } from "react";
 import { browserCaller } from "./browserTabs.ts";
@@ -61,6 +62,7 @@ function newerAssistant(previous: PersonalAssistantRecord | undefined, next: Per
 export class PersonalAssistantsCollection {
   private options: PersonalAssistantsOptions;
   private rows = new Map<string, Row>();
+  private designAttachments = new WeakMap<Backend, Map<string, Promise<string>>>();
   private hosts = new Map<string, HostState>();
   private selected: AssistantRef | null = null;
   private saved: AssistantRef | null = null;
@@ -217,11 +219,33 @@ export class PersonalAssistantsCollection {
         if (!this.rows.get(key)?.assistant.projects?.some(binding => projectIdentityKey(binding.project) === identity)) throw new Error("This project is no longer assigned to this assistant. Refresh its projects before reading memory.");
       },
     });
-    const sendContext = () => {
+    const sendContext = async () => {
+      const captured = captureDesignContext(row.routeHostId, row.ref.hostId);
+      if (captured && route.supports?.("design_context_v1") !== true) throw new Error("Update the assistant host to send the open design.");
       if (route.supports?.("assistant_live_context_v1") !== true) return {};
-      const value = this.options.viewContext?.(row.routeHostId, row.ref.hostId,row.ref);
-      if (!value || value.hostId !== row.ref.hostId) return {};
-      return { viewContext: { hostId: value.hostId, focusedThreadId: value.focusedThreadId, openThreadIds: [...value.openThreadIds].slice(0, 64), ...(value.followedThreadIds?{followedThreadIds:[...value.followedThreadIds].slice(0,64)}:{}) } };
+      const value = this.options.viewContext?.(row.routeHostId, row.ref.hostId, row.ref);
+      const view = value?.hostId === row.ref.hostId ? {
+        hostId: value.hostId, focusedThreadId: value.focusedThreadId,
+        openThreadIds: value.openThreadIds.slice(0, 64),
+        ...(value.followedThreadIds ? {followedThreadIds: value.followedThreadIds.slice(0, 64)} : {}),
+      } : undefined;
+      if (!captured) return view ? { viewContext: view } : {};
+      // A repeated send reuses the exact file already pinned for this owner.
+      const saved = this.designAttachments.get(route) ?? new Map<string, Promise<string>>();
+      this.designAttachments.set(route, saved);
+      const design = await stageDesignContext(captured, (name, bytes) => {
+        const id = JSON.stringify([key, name]);
+        const existing = saved.get(id);
+        if (existing) return existing;
+        const put = attachment(() => route.saveAttachment(need(), name, bytes)).catch(error => {
+          saved.delete(id);
+          throw error;
+        });
+        if (saved.size >= 256) saved.delete(saved.keys().next().value!);
+        saved.set(id, put);
+        return put;
+      });
+      return { viewContext: { ...view, hostId: row.ref.hostId, design } };
     };
     const view = this.options.viewContext?.(row.routeHostId,row.ref.hostId,row.ref);
     const currentThread = this.options.currentThread?.(row.routeHostId,row.ref.hostId,row.ref);
@@ -231,7 +255,7 @@ export class PersonalAssistantsCollection {
       ref: { ...row.ref }, draftKey: key, attachmentKey: key,
       currentThread: permittedThread && currentThread ? {...currentThread,project:currentThread.project && {...currentThread.project}} : undefined,
       name: row.assistant.name, assistant: row.assistant, hostName: this.hosts.get(row.routeHostId)?.name ?? row.routeHostId, offline: this.offline(row), problem: this.hosts.get(row.routeHostId)?.problem,
-      send: text => after("personal_send", { requestId: request(), text, ...sendContext() }),
+      send: async text => after("personal_send", { requestId: request(), text, ...await sendContext() }),
       handoffSelect: route.supports?.("assistant_conversation_handoff_v1") !== true ? undefined : async (draft, selection) => {
         const result = await call<import('./personalAssistant').HandoffSelectReceipt>("personal_handoff_select", {assistantId: need(), requestId: request(), draftId: draft.id, expectedDraftRevision: draft.revision, slot: draft.missing, selection});
         need(); await this.refresh(); return result;
@@ -244,7 +268,7 @@ export class PersonalAssistantsCollection {
         need(); await this.refresh(); return result;
       },
       sendRequest: route.supports?.("assistant_voice_v1") !== true ? undefined : async (text, requestId) => {
-        const result = await afterResult("personal_send", { requestId, text, ...sendContext() });
+        const result = await afterResult("personal_send", { requestId, text, ...await sendContext() });
         if (!result.eventId) throw new Error("The host did not return the reply identity.");
         return {eventId: result.eventId};
       },

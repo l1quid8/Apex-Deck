@@ -3090,6 +3090,14 @@ impl Host {
     pub async fn file_write(&self, root: String, path: String, text: String, expected: Option<String>) -> Result<String, String> {
         tokio::task::spawn_blocking(move || crate::project_files::write(Path::new(&root), Path::new(&path), &text, expected.as_deref())).await.map_err(|e| e.to_string())?
     }
+    pub async fn design_read(&self, path: String, cwd: String) -> Result<Option<String>, String> {
+        tokio::task::spawn_blocking(move || crate::design_files::read(Path::new(&cwd), Path::new(&path)))
+            .await.map_err(|e| e.to_string())?
+    }
+    pub async fn design_save(&self, path: String, cwd: String, expected: Option<String>, source: String) -> Result<String, String> {
+        tokio::task::spawn_blocking(move || crate::design_files::save(Path::new(&cwd), Path::new(&path), expected.as_deref(), &source))
+            .await.map_err(|e| e.to_string())?
+    }
     pub async fn file_rename(&self, root: String, path: String, name: String) -> Result<String, String> {
         tokio::task::spawn_blocking(move || crate::project_files::rename(Path::new(&root), Path::new(&path), &name)).await.map_err(|e| e.to_string())?
     }

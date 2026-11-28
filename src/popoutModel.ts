@@ -139,6 +139,7 @@ export interface TabSpot {
 /** What a pop-out asks its owner to do. Starts, closes and saves run in the owner, never in the pop-out. */
 export type PopoutAction =
   /** A detached Artifacts list asking the owner to open a design in the sidebar. */
+  | { type: "design-context"; design: import("./designContext").DesignContext | null }
   | { type: "open-design"; path: string; cwd?: string; host?: string }
   | { type: "mount-worktree"; id: string; path: string }
   | { type: "cancel-mount"; id: string }

@@ -133,6 +133,7 @@ import { RightWorktreesTab } from "./RightWorktrees";
 import { RightTerminalTab } from "./RightTerminal";
 import { isWindows, pathBase, pathParts } from "./paths";
 import { activate, closeTab, closePanel, defaultPanel, designPlaceOf, loadPanel, openTab, parsePanel, savePanel, setFull, type RightPanelState } from "./rightPanelModel";
+import { publishDesignContext } from "./designContext";
 import { DesignPanel } from "./DesignPanel";
 import type { AgentInfo, AppSection, AppSession, Pane, PaneStatus, ParticipantConfig, ThreadStatus, ToolServer, Workspace } from "./types";
 import { restartQuestions, updateActions, useUpdates } from "./updates.ts";
@@ -1831,7 +1832,9 @@ export function App() {
   useEffect(() => {
     const bridge = window.apexDeck?.popout;
     if (!bridge) return;
+    const detachedDesigns = new Map<string, () => void>();
     const offClosed = bridge.onClosed((token) => {
+      detachedDesigns.get(token)?.(); detachedDesigns.delete(token);
       lastSent.current.delete(token);
       const paneRec = popoutLive.current.poppedOut.find((p) => p.token === token);
       if (paneRec) {
@@ -1862,6 +1865,18 @@ export function App() {
       const tabRec = paneRec ? undefined : live.poppedTabs.find((p) => p.token === token);
       const rec = paneRec ?? tabRec;
       if (!rec) return;
+      if (action.type === "design-context") {
+        if (tabRec?.tab.kind !== "design") return;
+        detachedDesigns.get(token)?.();
+        detachedDesigns.delete(token);
+        const design = action.design;
+        const tab = tabRec.tab;
+        if (design && design.designPath === tab.designPath &&
+            (!tab.designHost || !tab.designCwd || (design.host === tab.designHost && design.cwd === tab.designCwd))) {
+          detachedDesigns.set(token, publishDesignContext(design));
+        }
+        return;
+      }
       if (action.type === "mount-worktree" || action.type === "cancel-mount") {
         const pane = latest.current.panes.find(p => p.id === action.id && p.kind === "chat");
         const workspace = latest.current.workspaces.find(w => w.id === pane?.workspaceId);
@@ -1920,6 +1935,7 @@ export function App() {
       }
     });
     return () => {
+      for (const clear of detachedDesigns.values()) clear();
       offClosed();
       offAction();
     };
@@ -3492,7 +3508,7 @@ export function App() {
               openDesign(designPath, docked?.designCwd && docked?.designHost ? { cwd: docked.designCwd, host: docked.designHost } : undefined);
             }} onPopout={(tabId) => popOutTab(tabId)} onPopoutDragOut={(tabId, x, y) => popOutTab(tabId, { x: Math.round(x - 380), y: Math.round(y - 60), width: 760, height: 560 })} taskAttention={{ count: workspaceTaskRows.filter(row => row.group === 'waiting').length, details: workspaceTaskRows.filter(row => row.group === 'waiting').map(row => `${row.assistantName} · ${row.projectName}: ${row.title}`).join("\n") }} bodies={{
               dashboard: (_tab, visible) => <RightDashboard rows={dashboardRows} onOpen={openDashboard} visible={visible && detailsOpen} />,
-              design: (tab) => {
+              design: (tab, visible) => {
                 const pane = listed.find((item) => item.id === focusedPane);
                 const workspace = workspaces.find((item) => item.id === (pane?.workspaceId ?? activeWorkspace)) ?? null;
                 // A pinned design keeps its own worktree and host, so switching rooms cannot
@@ -3500,7 +3516,7 @@ export function App() {
                 const place = designPlaceOf(tab, { cwd: chatFolder(pane, workspace) || null, host: workspace ? workspaceHost(workspace) : "" });
                 let route: Backend | null = null;
                 try { if (place.host) route = hostBackend(place.host); } catch { /* the panel shows the offline state */ }
-                return <DesignPanel designPath={tab.designPath} cwd={place.cwd} backend={route} pinned={place.pinned} />;
+                return <DesignPanel key={JSON.stringify([place.host, place.cwd, tab.designPath])} host={place.host} active={visible && detailsOpen} designPath={tab.designPath} cwd={place.cwd} backend={route} pinned={place.pinned} />;
               },
               tasks: () => <WorkspaceTasks profiles={profiles} delegationTargets={workspaceDelegationTargets} onCreateWorkerThread={createTaskWorkerThread} rows={workspaceTaskRows} problems={workspaceTaskProblems} personalSources={workspacePersonalSources} backendForRow={row => { try { return hostBackend(row.routeHostId); } catch { return null; } }} renderDetail={row => {
                 let route: Backend | null = null; try { route = hostBackend(row.routeHostId); } catch { /* Keep the last known owner visible. */ }

@@ -570,7 +570,7 @@ async fn view_context_is_frozen_and_only_resolves_current_permitted_rooms() {
     use crate::personal::PersonalViewContext;
     let fixture = Fixture::new();
     fixture.project_chat(crate::personal_workspace::ProjectTools::Full);
-    let view = PersonalViewContext { host_id: fixture.get().host_id, focused_thread_id: Some(THREAD.into()), open_thread_ids: vec![THREAD.into(), "ungranted-private-id".into()], followed_thread_ids: vec![THREAD.into(),"ungranted-private-follow".into()] };
+    let view = PersonalViewContext { design: None, host_id: fixture.get().host_id, focused_thread_id: Some(THREAD.into()), open_thread_ids: vec![THREAD.into(), "ungranted-private-id".into()], followed_thread_ids: vec![THREAD.into(),"ungranted-private-follow".into()] };
     let accepted = fixture.host.personal_send_with_context(&fixture.id, "view-a", "Which chat is this?", Some(view.clone())).unwrap();
     assert!(fixture.host.personal_send_with_context(&fixture.id, "view-a", "Which chat is this?", Some(PersonalViewContext { focused_thread_id: Some("changed".into()), ..view.clone() })).is_err(), "a retry cannot silently retarget the original request");
     let fake = Fake::new(true);
@@ -2565,7 +2565,7 @@ async fn native_management_always_binds_current_focus_and_retrieved_evidence_wit
         f.host.store().save_room(THREAD,&saved).unwrap();
         f.host.change_assistant(&f.id,|a|{a.permissions.set(Capability::ThreadOrganize,Scope::Thread{host:project.host_id.clone(),cwd:project.cwd.clone(),thread:THREAD.into()},GrantMode::Always,false)?;Ok(())}).unwrap();
         let fake=Fake::new(true);fake.say(&room_reply(rooms::RENAME,&[THREAD,"Finished"]));
-        let view=PersonalViewContext{host_id:project.host_id,focused_thread_id:Some(if focus_matches {THREAD}else{"some-other-thread"}.into()),open_thread_ids:vec![THREAD.into()],followed_thread_ids:vec![THREAD.into()]};
+        let view=PersonalViewContext{design:None,host_id:project.host_id,focused_thread_id:Some(if focus_matches {THREAD}else{"some-other-thread"}.into()),open_thread_ids:vec![THREAD.into()],followed_thread_ids:vec![THREAD.into()]};
         f.host.personal_send_with_context(&f.id,"request","Rename this thread to Finished",Some(view)).unwrap();f.drain(&fake.tools()).await;
         assert!(fake.prompts.lock().unwrap()[0].contains("matchedText"),"retrieve actual room evidence");
         assert_eq!(f.task().status,if focus_matches {TaskStatus::Done}else{TaskStatus::NeedsYou});
@@ -2632,7 +2632,7 @@ async fn native_management_always_creates_here_only_with_trusted_current_focus()
         let f=Fixture::new();let project=f.project_chat(crate::personal_workspace::ProjectTools::Full);
         f.host.change_assistant(&f.id,|a|{a.permissions.set(Capability::ThreadCreate,Scope::Project{host:project.host_id.clone(),cwd:project.cwd.clone()},GrantMode::Always,false)?;a.post_outside(crate::personal::OutsideSource::Report,"Past result".into(),None,now());Ok(())}).unwrap();
         let fake=Fake::new(true);fake.say(&room_reply(rooms::CREATE,&[THREAD,"generated-id","New disposable"]));
-        let view=PersonalViewContext{host_id:project.host_id,focused_thread_id:focused.then(||THREAD.into()),open_thread_ids:vec![THREAD.into()],followed_thread_ids:vec![THREAD.into()]};
+        let view=PersonalViewContext{design:None,host_id:project.host_id,focused_thread_id:focused.then(||THREAD.into()),open_thread_ids:vec![THREAD.into()],followed_thread_ids:vec![THREAD.into()]};
         f.host.personal_send_with_context(&f.id,"request",message,Some(view)).unwrap();f.drain(&fake.tools()).await;
         assert_eq!(f.task().status,if allowed {TaskStatus::Done}else{TaskStatus::NeedsYou},"{message} / focused={focused}");
         assert_eq!(f.host.store().room("generated-id").unwrap().is_some(),allowed);
@@ -3432,4 +3432,74 @@ fn prompt_explains_how_to_hand_off_to_a_named_new_thread() {
     let catalog=rooms::catalog(&[]).unwrap();
     assert!(catalog.contains("destination {threadId:null,workers,newThread:true,newThreadTitle}"),"{catalog}");
     assert!(catalog.contains("never hand off via task or room.create"),"{catalog}");
+}
+
+#[tokio::test]
+async fn frozen_design_reaches_new_and_existing_worker_threads() {
+    use crate::personal_handoff::{HandoffDraftProposal, HandoffSelectInput, HandoffSelection, HandoffSlot};
+    for new_thread in [false, true] {
+        let f = Fixture::new();
+        let project = f.project_chat(crate::personal_workspace::ProjectTools::Full);
+        f.full_access();
+        let mut design = serde_json::json!({
+            "host":project.host_id, "cwd":"/different-worktree", "designPath":"ui/canvas.json",
+            "pageId":"home", "artboardId":"phone", "selection":{"selector":"#cta"},
+            "dirty":true, "files":{"ui/canvas.json":"{}", "ui/phone.html":"<button id='cta'>Go</button>"}
+        });
+        let board = design["files"]["ui/phone.html"].as_str().unwrap().to_owned();
+        if new_thread {
+            use sha2::{Digest, Sha256};
+            let saved = f.host.save_attachment(&f.id, "design-board.txt", board.as_bytes()).unwrap();
+            design["attachments"] = serde_json::json!({"ui/phone.html": {
+                "name": std::path::Path::new(&saved).file_name().unwrap().to_str().unwrap(),
+                "sha256": format!("{:x}",Sha256::digest(board.as_bytes()))
+            }});
+            design["files"]["ui/phone.html"] = serde_json::json!("");
+            let mut stale = design.clone();
+            stale["attachments"]["ui/phone.html"]["sha256"] = serde_json::json!("0".repeat(64));
+            let stale_view = serde_json::from_value(serde_json::json!({"hostId":project.host_id, "design":stale})).unwrap();
+            assert!(f.host.personal_send_with_context(&f.id,"stale-design","Review this",Some(stale_view)).is_err());
+        }
+        let view = serde_json::from_value(serde_json::json!({"hostId":project.host_id,"design":design})).unwrap();
+        let words = "Delegate a read-only review of this design.";
+        let source = f.host.personal_send_with_context(&f.id, "design-send", words, Some(view)).unwrap();
+        let mut destination = on_thread(&[]);
+        if new_thread {
+            let mut session = f.host.store().session().unwrap().unwrap();
+            let workers = f.host.store().room(THREAD).unwrap().unwrap().snapshot.participants;
+            session["profiles"] = serde_json::to_value(workers).unwrap();
+            f.host.store().save_session(&session).unwrap();
+            destination.thread_id = None;
+            destination.new_thread = true;
+            destination.new_thread_title = Some("Design review".into());
+        }
+        f.host.save_personal_handoff_draft(&f.id, &source.event_id, &HandoffDraftProposal {
+            brief:"Review the selected control".into(), project:Some(project), destination:Some(destination),
+            mode:crate::assistant_tasks::TaskMode::ReadOnly
+        }, false).unwrap();
+        f.host.change_assistant(&f.id, |assistant| {
+            assistant.events.iter_mut().find(|event| event.id == source.event_id).unwrap().state = EventState::Done;
+            Ok(())
+        }).unwrap();
+        let draft = f.get().pending_handoffs.pop().unwrap();
+        let receipt = f.host.personal_handoff_select_impl(HandoffSelectInput {
+            assistant_id:f.id.clone(), request_id:"design-workers".into(), draft_id:draft.id,
+            expected_draft_revision:draft.revision, slot:HandoffSlot::Workers,
+            selection:HandoffSelection::Workers{worker_ids:vec!["jigga".into()]}, owner:None
+        }).unwrap();
+        let task = f.host.assistant_tasks.get(&receipt.task_id.unwrap()).unwrap().unwrap();
+        let evidence = task.result_data.as_ref().unwrap()["delegationContext"].as_array().unwrap().last().unwrap();
+        assert_eq!(task.original_request, words);
+        assert_eq!(task.destination.as_ref().unwrap().new_thread, new_thread);
+        assert_eq!(evidence["designSnapshot"]["files"], design["files"]);
+        assert_eq!(evidence["designSnapshot"]["selection"], design["selection"]);
+        assert_eq!(evidence["designSnapshot"]["revision"].as_str().unwrap().len(), 64);
+        if new_thread {
+            let delivery = f.host.design_worker_files(&task, "inspector-copy").unwrap();
+            let mapping: serde_json::Value = serde_json::from_str(delivery.lines().last().unwrap()).unwrap();
+            let path = std::path::Path::new(mapping["ui/phone.html"].as_str().unwrap());
+            assert_eq!(path.parent().unwrap(), f.host.attachment_dir("inspector-copy").unwrap());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), board);
+        }
+    }
 }

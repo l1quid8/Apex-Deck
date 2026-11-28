@@ -41,7 +41,7 @@ pub const PROTOCOL: u64 = 1;
 /// Full configuration is the sole grant, so a separate revoke would be misleading.
 /// `voice_server_v1` is added at
 /// runtime where the platform supports local voice (see `OPTIONAL_CAPABILITIES`).
-pub const CAPABILITIES: &[&str] = &["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "chat_delivery_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1"];
+pub const CAPABILITIES: &[&str] = &["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "chat_delivery_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1"];
 /// Capabilities a daemon lists only when it has them.
 pub const OPTIONAL_CAPABILITIES: &[&str] = &["voice_server_v1", "maintenance_v1", "phone_thread_git_v1"];
 
@@ -1301,6 +1301,29 @@ mod tests {
         let mut client = connect_to(&daemon, trust);
         client._data = Some(data);
         client
+    }
+
+    #[tokio::test]
+    async fn design_edits_round_trip_and_preserve_an_external_change() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut client = connect(Trust::Local);
+        let welcome = client.hello().await;
+        assert!(welcome["ok"]["capabilities"].as_array().unwrap().contains(&json!("design_files_v1")));
+        let args = json!({ "cwd": dir.0, "path": "A.dc.html" });
+        let mut save = args.clone();
+        save["expected"] = Value::Null;
+        save["source"] = json!("<p>hello</p>");
+        client.send(json!({ "id": 1, "cmd": "design_save", "args": save })).await;
+        let saved = client.until_reply(1).await.pop().unwrap();
+        assert_eq!(saved["ok"].as_str().unwrap().len(), 64);
+        std::fs::write(dir.0.join("A.dc.html"), "<p>external</p>").unwrap();
+        save["expected"] = saved["ok"].clone();
+        save["source"] = json!("<p>local edit</p>");
+        client.send(json!({ "id": 2, "cmd": "design_save", "args": save })).await;
+        assert_eq!(client.until_reply(2).await.pop().unwrap()["err"], "changed-on-disk");
+        client.send(json!({ "id": 3, "cmd": "design_read", "args": args })).await;
+        assert_eq!(client.until_reply(3).await.pop().unwrap()["ok"], "<p>external</p>");
     }
 
     #[tokio::test]

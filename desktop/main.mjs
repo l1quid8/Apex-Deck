@@ -28,6 +28,7 @@ import { installLogonTask, startLogonTaskDaemon, usesLogonTask } from './winLogo
 import { TRUSTED_DAEMON, bundlePath, isProtectedCopy, launchPlan, plistDaemonBin, runLaunchPlan } from './trustedInstall.mjs';
 import { linuxLocalDaemon, resolveLinuxLaunch, launchLinuxUI } from './linuxService.mjs';
 import { callDaemon, hasRemoteAccessKey, importSavedRemoteAccess, setPhoneConnections } from './remoteSwitch.mjs';
+import { renderDesignExport } from './designExport.mjs';
 import { beginPdfExport, pdfPageSize, pdfRequestAllowed } from './pdfExport.mjs';
 import { assertTrustedStartup, attestFrame, needsAttestation, protectWindowsProcess, requestUpdate } from './provenance.mjs';
 import { createLinuxSaves } from './linuxSaves.mjs';
@@ -451,6 +452,7 @@ app.on('will-quit', () => void localVoice.shutdown());
 const voiceLog = () => path.join(app.getPath('userData'), 'voice-calls.log');
 app.on('web-contents-created', (_event, contents) => {
   contents.on('console-message', (...args) => {
+    if (!UI_ORIGINS.has(originOf(contents.getURL()))) return;
     const message = String(args[0]?.message ?? args[2] ?? '');
     if (!/^\[voice (?:end|event|meta (?:end|event))\]/.test(message)) return;
     fs.promises.appendFile(voiceLog(), `${new Date().toISOString()} ${message}\n`).catch(() => {});
@@ -570,6 +572,11 @@ handle('shell:exportPdf', async (_entry, name, html) => {
     job.abort();
     if (!win.isDestroyed()) win.destroy();
   }
+});
+
+handle('shell:exportDesign', async (_entry, name, html, format, width, height) => {
+  const bytes = await renderDesignExport(html, format, width, height);
+  return writeNew(app.getPath('downloads'), name, bytes);
 });
 
 handle('shell:openArtifact', async (_entry, name, contents) => {

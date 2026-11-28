@@ -23,6 +23,7 @@ import { SharedBrowser } from "./SharedBrowser";
 import { RightBrowser } from "./RightBrowser";
 import { RightDashboard } from "./RightDashboard";
 import { RightFilesTab } from "./RightFiles";
+import { observeDesignContext } from "./designContext";
 import { DesignPanel } from "./DesignPanel";
 import { RightPhone } from "./RightPhone";
 import { RightWorktreesTab } from "./RightWorktrees";
@@ -178,6 +179,10 @@ export function PopoutApp({ token }: { token: string }) {
       off();
     };
   }, [token]);
+
+  useEffect(() => observeDesignContext(design => {
+    void window.apexDeck?.popout?.sendAction(token, { type: "design-context", design }).catch(() => {});
+  }), [token]);
 
   const send = (action: PopoutAction) => {
     window.apexDeck?.popout?.sendAction(token, action).catch(() => {});
@@ -579,7 +584,7 @@ function TabBody({ snapshot, backend, route, title, url, rows, taskRows, taskPro
       // Same rule as App's hostBackend: "local" is the base connection, anything else a saved machine.
       try { designRoute = place.host === "local" ? backend : backend.machines?.get(place.host) ?? null; } catch { designRoute = null; }
     }
-    return <DesignPanel designPath={snapshot.designPath} cwd={place.cwd} backend={designRoute} pinned={place.pinned} />;
+    return <DesignPanel key={JSON.stringify([place.host, place.cwd, snapshot.designPath])} active host={place.host} designPath={snapshot.designPath} cwd={place.cwd} backend={designRoute} pinned={place.pinned} />;
   }
   if (tabKind === "phone") {
     return <RightPhone phone={backend.phone} visible />;

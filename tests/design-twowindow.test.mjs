@@ -13,13 +13,14 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
 const html = '<div id="root"></div><script>window.__errs=[];addEventListener("error",function(e){window.__errs.push(String(e.message))});addEventListener("unhandledrejection",function(e){window.__errs.push("REJ "+String(e.reason&&e.reason.stack||e.reason))});</script><script type="module" src="/tests/fixtures/design-twowindow-app.tsx"></script>';
 
-test("two windows: the tool picker closes detached Design, and both detached entry points select Phone in the sidebar", { timeout: 260000, skip: "harness still does not mount: the fixture module loads but never renders, so nothing about the two-window flow is proven. The three server bugs the reviewer found (Promise to res.end, query-string route, unclosed listener) are fixed here, and the flow is now Home -> Phone -> Home. Blocked on the fixture module failing to mount; the app side is covered by design-popout.test.mjs." }, async () => {
+test("two windows: the tool picker closes detached Design, and detached Artifacts selects Phone and chat selects Home in the sidebar", { timeout: 260000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "deck-design-twowindow-"));
   let server;
   let httpServer;
   try {
     server = await createServer({
       configFile: false,
+      define: { __APP_BUILD__: JSON.stringify("test"), __APP_VERSION__: JSON.stringify("test") },
       root,
       cacheDir: path.join(temp, "vite"),
       server: { middlewareMode: true, hmr: false, watch: null, fs: { strict: false } },
@@ -69,7 +70,7 @@ test("two windows: the tool picker closes detached Design, and both detached ent
     }
   } finally {
     if (httpServer) await new Promise((resolve) => httpServer.close(resolve));
-    if (server) { server.httpServer = null; await server.close(); }
+    if (server) await server.close();
     fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

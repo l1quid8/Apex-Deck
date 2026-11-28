@@ -1,0 +1,178 @@
+.dl-root {
+  position: relative;
+  outline: none;
+}
+.dl-draw,
+.dl-sketch,
+.dl-selection,
+.dl-pin,
+.dl-fallback {
+  position: absolute;
+}
+.dl-draw {
+  inset: 0;
+  cursor: crosshair;
+  touch-action: none;
+}
+.dl-sketch,
+.dl-selection {
+  box-sizing: border-box;
+  pointer-events: none;
+  outline: 1px solid #7164ec;
+}
+.dl-sketch {
+  background: #7164ec35;
+}
+.dl-selection button {
+  position: absolute;
+  pointer-events: auto;
+  touch-action: none;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 1px solid #6454d3;
+  background: #fff;
+  color: #4835bc;
+}
+.dl-move {
+  top: 0;
+  left: 0;
+  width: 16px;
+  height: 16px;
+  cursor: move;
+  border-radius: 3px;
+}
+.dl-resize {
+  bottom: 0;
+  right: 0;
+  width: 10px;
+  height: 10px;
+  cursor: nwse-resize;
+}
+.dl-pin,
+.dl-fallback,
+.dl-inspector {
+  color: var(--text, #eee);
+  background: var(--surface, #22232a);
+  font:
+    12px/1.4 system-ui,
+    sans-serif;
+}
+.dl-pin {
+  padding: 6px;
+  width: 162px;
+  border-radius: 6px;
+  box-shadow: 0 2px 8px #0006;
+}
+.dl-pin input {
+  width: 100%;
+  box-sizing: border-box;
+  margin-bottom: 4px;
+}
+.dl-inspector {
+  min-width: 0;
+  height: 100%;
+  overflow: auto;
+  padding: 8px;
+  box-sizing: border-box;
+}
+.dl-inspector nav,
+.dl-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  margin-bottom: 8px;
+}
+.dl-inspector nav button,
+.dl-actions button,
+.dl-pin button {
+  color: inherit;
+  font: inherit;
+  background: transparent;
+  border: 1px solid var(--line, #555);
+  padding: 4px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.dl-inspector button[aria-pressed="true"] {
+  color: var(--accent, #aba2ff);
+  background: color-mix(in srgb, var(--accent, #aba2ff) 12%, transparent);
+}
+.dl-inspector small {
+  opacity: 0.65;
+}
+.dl-inspector header {
+  margin: 8px 0;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+.dl-field {
+  display: grid;
+  grid-template-columns: minmax(56px, 0.8fr) minmax(0, 1.2fr);
+  gap: 6px;
+  align-items: center;
+  margin: 5px 0;
+}
+.dl-field:has(textarea) {
+  grid-template-columns: 1fr;
+}
+.dl-field input,
+.dl-field textarea {
+  min-width: 0;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--line, #555);
+  font: inherit;
+  border-radius: 4px;
+  padding: 4px;
+}
+.dl-field textarea {
+  resize: vertical;
+  min-height: 44px;
+}
+.dl-field textarea[aria-label="Artboard HTML"] {
+  height: 36vh;
+  font-family: monospace;
+}
+.dl-outline {
+  display: grid;
+}
+.dl-outline button {
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  padding: 5px;
+  border: 0;
+  background: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dl-outline small {
+  margin-right: 6px;
+}
+.dl-fallback {
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: min(210px, 42%);
+  z-index: 2;
+}
+.dl-inline {
+  position: absolute;
+  z-index: 2;
+  box-sizing: border-box;
+  background: white;
+  color: #24222c;
+  border: 1px solid #695be0;
+  padding: 2px;
+  outline: 0;
+  resize: none;
+}
+.dl-stroke {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  overflow: visible;
+}

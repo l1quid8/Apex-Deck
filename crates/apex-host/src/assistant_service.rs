@@ -926,6 +926,7 @@ impl Host {
             self.room_create(child_id.clone(), profiles, options, Some(owner.cwd.clone()))?;
             self.name_new_task_thread(&task, &child_id)?;
         }
+        let design_files = self.design_worker_files(&task, &child_id)?;
         self.ensure_delegated_start(&task)?;
         let (task, run_id) = self
             .begin_delegated_attempt(&task, owner)
@@ -941,7 +942,7 @@ impl Host {
         drop(_lease);
         let targets = workers.iter().map(ParticipantId::new).collect();
         let handle = self.handle(&child_id)?;
-        let batch = self.prepare_post(&child_id, &handle, &task_start_prompt(&task), Some(targets)).await?;
+        let batch = self.prepare_post(&child_id, &handle, &(task_start_prompt(&task) + &design_files), Some(targets)).await?;
         spawn_task_attempt(self.data_dir(),
             Arc::clone(self),
             task.id.clone(),
@@ -1126,6 +1127,7 @@ impl Host {
         if parent.is_none() {
             self.name_new_task_thread(&task, &child_id)?;
         }
+        let design_files = self.design_worker_files(&task, &child_id)?;
         self.ensure_delegated_start(&task)?;
         let (task, run_id) = self
             .begin_delegated_attempt(&task, owner)
@@ -1137,7 +1139,7 @@ impl Host {
         }
         let handle = self.handle(&child_id)?;
         let targets = workers.iter().map(ParticipantId::new).collect();
-        let content = task_start_prompt(&task);
+        let content = task_start_prompt(&task) + &design_files;
         let batch = self
             .prepare_post(&child_id, &handle, &content, Some(targets))
             .await?;

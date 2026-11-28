@@ -219,3 +219,43 @@ test('handoff commands require capability and retain the authenticated assistant
  assert.equal(call[0],'a');assert.equal(call[2].assistantId,'asst-1');assert.equal(call[2].expectedTaskRevision,4);
  assert.equal(f.collection.snapshot().selected.hostId,'beta');
 });
+
+test('Alfred freezes the visible design on the normal send and keeps sources on their owning machine', async () => {
+  const { publishDesignContext } = await import('../src/designContext.ts');
+  const f = fixture();
+  for (const route of Object.values(f.routes)) route.supports = () => true;
+  await f.collection.refresh();
+  const page = 'study/canvas.json';
+  const design = { host: 'local', cwd: '/worktree', designPath: page, pageId: 'home', artboardId: 'phone',
+    selection: { selector: '#save' }, dirty: true, files: { [page]: '{}', 'study/phone.html': '<button id="save">first</button>' } };
+  const clear = publishDesignContext(design);
+  try {
+    await f.collection.lane(ref('mac')).send('Delegate a build from this');
+    design.files['study/phone.html'] = 'edited later';
+    const sent = f.calls.find(([,cmd]) => cmd === 'personal_send')[2];
+    assert.equal(sent.text, 'Delegate a build from this');
+    assert.equal(sent.viewContext.design.host, 'mac');
+    assert.equal(sent.viewContext.design.files['study/phone.html'], '<button id="save">first</button>');
+    assert.equal(sent.viewContext.design.selection.selector, '#save');
+    await f.collection.lane(ref('beta')).send('Other machine');
+    assert.equal(f.calls.at(-1)[2].viewContext?.design, undefined);
+  } finally { clear(); }
+  await f.collection.lane(ref('mac')).send('Design closed');
+  assert.equal(f.calls.at(-1)[2].viewContext?.design, undefined);
+});
+
+test('oversized design pins exact UTF-8 bytes outside the human message', async () => {
+  const { stageDesignContext } = await import('../src/designContext.ts');
+  const source = '☀'.repeat(40_000);
+  const original = {host:'mac',cwd:'/w',designPath:'canvas.json',pageId:'home',artboardId:'mobile',selection:null,dirty:true,
+    files:{'canvas.json':'{}','phone.html':source}};
+  const saved = new Map();
+  const result = await stageDesignContext(original, async (name, bytes) => {
+    saved.set(name, new TextDecoder().decode(bytes));
+    return 'C:\\Deck\\attachments\\' + name;
+  });
+  assert.equal(saved.get(result.attachments['phone.html'].name), source);
+  assert.match(result.attachments['phone.html'].sha256, /^[a-f0-9]{64}$/);
+  assert.equal(result.files['phone.html'], '');
+  assert.equal(original.files['phone.html'], source);
+});

@@ -232,6 +232,9 @@ fn file_version(metadata: &fs::Metadata) -> String {
 pub fn write(root: &Path, path: &Path, text: &str, expected: Option<&str>) -> Result<String, String> {
     reject_symlink(root, path)?;
     let target = inside(root, path)?;
+    let _design_guard = crate::design_files::is_design_path(&target)
+        .then(crate::design_files::lock_writes)
+        .transpose()?;
     let metadata = fs::symlink_metadata(&target).map_err(|e| format!("Could not open file: {e}"))?;
     if !metadata.is_file() {
         return Err("That path is not a file.".into());

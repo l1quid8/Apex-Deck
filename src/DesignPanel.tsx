@@ -1,17 +1,6 @@
-// src/DesignPanel.tsx
-// The Design tab: which design it is showing, and the canvas.
-// One tab, switched by path: opening another design changes the path instead
-// of adding a tab, so the right sidebar never grows a second canvas.
-//
-// The canvas reads the design folder through the room's own backend, so a
-// design is whatever is in that worktree right now — not a copy Deck cached
-// when the agent wrote it. Artboards render through frameDocument, the same
-// two-frame isolation an HTML artifact gets: the board is authored content, so
-// it never shares an origin with the app around it.
-
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
 import { designName, designWhere } from "./rightPanelModel";
-import { frameDocument } from "./artifactFrame";
 import {
   artboardPath,
   artboardsOnPage,
@@ -21,183 +10,798 @@ import {
   parseCanvas,
   ZOOM_MAX,
   ZOOM_MIN,
-} from "./designCanvas.ts";
-import type { DesignCanvas } from "./designCanvas.ts";
+} from "./designCanvas";
+import { designManifest, designTools } from "./designManifest";
+import { useDesignWorkspace, type DesignBackend } from "./designWorkspace";
+import { DesignToolIcon } from "./DesignToolIcon";
+import { DesignHistory } from "./DesignHistory";
+import { DesignLayers } from "./DesignLayers";
+import { publishDesignContext } from "./designContext";
+import "./design-editor.css";
 
-type Reader = { workspaceRead: (target: string, cwd: string | null) => Promise<string | null> };
-
-function reason(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-const EMPTY: DesignCanvas = { name: "", pages: [], artboards: [], problems: [] };
-
-export function DesignPanel({
-  designPath = "",
-  cwd = null,
-  backend = null,
-  pinned = false,
-}: {
+type Props = {
   designPath?: string;
   cwd?: string | null;
-  backend?: Reader | null;
-  /** True when this tab carries the worktree it was opened from, not the focused room. */
+  host?: string;
+  active?: boolean;
+  backend?: DesignBackend | null;
   pinned?: boolean;
-}) {
-  const [canvas, setCanvas] = useState<DesignCanvas>(EMPTY);
-  const [loaded, setLoaded] = useState(false);
-  const [sources, setSources] = useState<Record<string, string | null>>({});
-  const [problem, setProblem] = useState("");
-  const [page, setPage] = useState("");
-  const [zoom, setZoom] = useState(0.5);
-  const [selected, setSelected] = useState("");
-  const stage = useRef<HTMLDivElement | null>(null);
+};
 
-  // One read per open: the canvas, then every artboard it names. Cancelled on
-  // unmount or a switch, so a slow read cannot paint over a newer design.
-  useEffect(() => {
-    let cancelled = false;
-    setCanvas(EMPTY);
-    setSources({});
-    setProblem("");
-    setLoaded(false);
-    setSelected("");
-    setPage("");
-    if (!designPath) return;
-    const read = async () => {
-      if (!backend) {
-        setProblem("This window has no connection to the room's host.");
-        return;
-      }
-      let text: string | null = null;
-      try {
-        text = await backend.workspaceRead(designPath, cwd);
-      } catch (error) {
-        if (!cancelled) setProblem(`Could not read ${designName(designPath)}: ${reason(error)}`);
-        return;
-      }
-      if (cancelled) return;
-      if (text === null) {
-        setProblem(`${designPath} is not in this worktree any more.`);
-        return;
-      }
-      const parsed = parseCanvas(text);
-      setCanvas(parsed);
-      setPage(parsed.pages[0]?.id ?? "");
-      setLoaded(true);
-      if (!parsed.artboards.length) return;
-      const folder = designFolder(designPath);
-      const files = [...new Set(parsed.artboards.map((board) => board.file))];
-      const read_ = await Promise.all(
-        files.map(async (file) => {
-          try {
-            return [file, await backend.workspaceRead(artboardPath(folder, file), cwd)] as const;
-          } catch {
-            return [file, null] as const;
-          }
-        }),
-      );
-      if (cancelled) return;
-      setSources(Object.fromEntries(read_));
-    };
-    void read();
-    return () => {
-      cancelled = true;
-    };
-  }, [designPath, cwd, backend]);
-
-  const boards = useMemo(() => artboardsOnPage(canvas, page), [canvas, page]);
-  const bounds = useMemo(() => canvasBounds(boards), [boards]);
-
-  const fit = useCallback(() => {
-    const element = stage.current;
-    const box = element ? { w: element.clientWidth, h: element.clientHeight } : { w: 0, h: 0 };
-    setZoom(fitZoom(bounds, box));
-  }, [bounds]);
-
-  // Open showing the whole page, the way a design folder is meant to be read:
-  // all of it at once, then zoom in where you care.
-  useEffect(() => {
-    if (!loaded || !boards.length) return;
-    fit();
-  }, [loaded, page, fit, boards.length]);
-
-  if (!designPath) {
+export function DesignPanel(props: Props) {
+  if (!props.designPath)
     return (
-      <div className="design-panel">
+      <section className="design-panel">
         <div className="design-empty">
           <p>No design open.</p>
-          <p className="design-hint">Open one from Artifacts, or from the message that made it.</p>
+          <p className="design-hint">
+            Open one from Artifacts, or from the message that made it.
+          </p>
         </div>
-      </div>
+      </section>
+    );
+  return (
+    <Editor
+      key={JSON.stringify([props.host, props.cwd, props.designPath])}
+      {...props}
+      designPath={props.designPath}
+    />
+  );
+}
+
+function Editor({
+  designPath,
+  cwd = null,
+  backend,
+  pinned,
+  host = "",
+  active = true,
+}: Props & { designPath: string }) {
+  const work = useDesignWorkspace(designPath, cwd, host, backend);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [revision, setRevision] = useState<number | null>(null);
+  const historical = work.revisions.find((row) => row.id === revision);
+  const files = historical?.files ?? work.files;
+  const raw = files["canvas.json"];
+  const canvas = useMemo(() => parseCanvas(raw ?? "{}"), [raw]);
+  const [pageId, setPage] = useState("");
+  const page = canvas.pages.find((p) => p.id === pageId) ?? canvas.pages[0];
+  const boards = useMemo(
+    () => artboardsOnPage(canvas, page?.id ?? ""),
+    [canvas, page],
+  );
+  const [boardId, setBoard] = useState("");
+  const board = boards.find((b) => b.id === boardId) ?? boards[0];
+  const [playing, setPlaying] = useState("");
+  const [fill, setFill] = useState(false);
+  const [viewport, setViewport] = useState({ w: 1, h: 1 });
+  const [spacePan, setSpacePan] = useState(false);
+  const boardDrag = useRef<{
+    id: string;
+    x: number;
+    y: number;
+    boardX: number;
+    boardY: number;
+  } | null>(null);
+  const [prototype, setPrototype] = useState(false);
+  const [tool, setTool] = useState("select");
+  const [layer, setLayer] = useState("");
+  const [layerPath, setLayerPath] = useState("");
+  const [inspect, setInspect] = useState(false);
+  const [inspectorHost, setInspectorHost] = useState<HTMLElement | null>(null);
+  const [manage, setManage] = useState(false);
+  const [menu, setMenu] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [zoom, setZoom] = useState(0.5);
+  const [fitView, setFitView] = useState(true);
+  const [grid, setGrid] = useState(false);
+  const stage = useRef<HTMLDivElement>(null);
+  const scroll = useRef<HTMLDivElement>(null);
+  const panel = useRef<HTMLElement>(null);
+  const drag = useRef<{
+    x: number;
+    y: number;
+    left: number;
+    top: number;
+  } | null>(null);
+  const shown = prototype && board ? [board] : boards;
+  const bounds = canvasBounds(shown);
+  const fit = useCallback(() => {
+    const el = stage.current;
+    if (el)
+      setZoom(
+        fitZoom(
+          { x: 0, y: 0, w: bounds.w, h: bounds.h },
+          { w: el.clientWidth, h: el.clientHeight },
+          48,
+        ),
+      );
+  }, [bounds.w, bounds.h]);
+  useEffect(() => {
+    if (!stage.current) return;
+    const resize = () => {
+      const el = stage.current;
+      if (!el) return;
+      setViewport({
+        w: Math.max(1, el.clientWidth - 32),
+        h: Math.max(1, el.clientHeight - 56),
+      });
+      if (fitView) fit();
+    };
+    resize();
+    const observer = new ResizeObserver(resize);
+    observer.observe(stage.current);
+    return () => observer.disconnect();
+  }, [fit, fitView]);
+  const zoomBy = (delta: number) => {
+    setFitView(false);
+    setZoom((z) =>
+      Math.max(
+        ZOOM_MIN,
+        Math.min(ZOOM_MAX, Math.round((z + delta) * 100) / 100),
+      ),
+    );
+  };
+  useEffect(() => {
+    if (!active || !work.ready) return;
+    const referenced = new Set([
+      "canvas.json",
+      ...canvas.artboards.map((board) => board.file),
+    ]);
+    const snapshot = Object.fromEntries(
+      Object.entries(files)
+        .filter(([file]) => referenced.has(file))
+        .map(([file, source]) => [
+          file === "canvas.json"
+            ? designPath
+            : artboardPath(designFolder(designPath), file),
+          source,
+        ]),
+    );
+    return publishDesignContext({
+      host,
+      cwd,
+      designPath,
+      pageId: page?.id ?? "",
+      artboardId: board?.id ?? null,
+      selection: layer ? { label: layer, path: layerPath } : null,
+      dirty: !historical && work.dirty,
+      files: snapshot,
+    });
+  }, [
+    active,
+    host,
+    cwd,
+    designPath,
+    files,
+    historical,
+    work.dirty,
+    work.ready,
+    canvas.artboards,
+    page?.id,
+    board?.id,
+    layer,
+    layerPath,
+  ]);
+
+  function editManifest(
+    change: (m: ReturnType<typeof designManifest>) => void,
+    sources: Record<string, string> = {},
+  ) {
+    if (!raw || canvas.problems.length) return;
+    const manifest = designManifest(raw);
+    change(manifest);
+    work.edit({ ...sources, "canvas.json": manifest.serialize() });
+  }
+  const valid =
+    !historical &&
+    work.ready &&
+    work.capable &&
+    !canvas.problems.length &&
+    !!backend?.designSave &&
+    !!cwd;
+  function changeBoard(values: Record<string, unknown>, id = board?.id) {
+    if (!board) return;
+    editManifest((m) => {
+      const entry = m.boards.find(
+        (b, index) => (b.id || "board-" + (index + 1)) === id,
+      );
+      if (entry) Object.assign(entry, values);
+    });
+  }
+  function addBoard() {
+    const id = "board-" + crypto.randomUUID().slice(0, 8);
+    const file = id + ".dc.html";
+    editManifest(
+      (m) =>
+        m.boards.push({
+          id,
+          file,
+          page: page.id,
+          x: boards.length ? bounds.x + bounds.w + 80 : 0,
+          y: 0,
+          w: 390,
+          h: 844,
+          is_interactive: true,
+        }),
+      {
+        [file]:
+          '<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;background:white;color:#181818;font:16px system-ui;min-height:100vh}</style></head><body></body></html>',
+      },
+    );
+    setBoard(id);
+    setPlaying("");
+    setPrototype(false);
+    setTool("select");
+    setManage(true);
+  }
+  function fitBoard() {
+    if (!board || !stage.current || !scroll.current) return;
+    const el = stage.current;
+    const scale = fitZoom(board, { w: el.clientWidth, h: el.clientHeight }, 48);
+    setFitView(false);
+    setZoom(scale);
+    requestAnimationFrame(() =>
+      scroll.current?.scrollTo(
+        (board.x - bounds.x) * scale,
+        (board.y - bounds.y) * scale,
+      ),
     );
   }
-
-  const missing = boards.filter((board) => sources[board.file] === null).length;
-  const step = (by: number) => {
-    setZoom((current) => Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round((current + by) * 100) / 100)));
-  };
-
+  const editView = useRef<{
+    page: string;
+    board: string;
+    zoom: number;
+    auto: boolean;
+    x: number;
+    y: number;
+  } | null>(null);
+  function rememberView() {
+    if (editView.current) return;
+    editView.current = {
+      page: page?.id ?? "",
+      board: board?.id ?? "",
+      zoom,
+      auto: fitView,
+      x: scroll.current?.scrollLeft ?? 0,
+      y: scroll.current?.scrollTop ?? 0,
+    };
+  }
+  function returnToCanvas() {
+    if (document.fullscreenElement === panel.current)
+      void document.exitFullscreen().catch(() => {});
+    setPrototype(false);
+    setPlaying("");
+    const view = editView.current;
+    editView.current = null;
+    if (!view) return;
+    setPage(view.page);
+    setBoard(view.board);
+    setFitView(view.auto);
+    setZoom(view.zoom);
+    requestAnimationFrame(() => scroll.current?.scrollTo(view.x, view.y));
+  }
+  function focusBoard(id: string) {
+    rememberView();
+    setBoard(id);
+    setPrototype(true);
+    setPlaying("");
+    setFitView(true);
+    if (panel.current?.requestFullscreen)
+      void panel.current.requestFullscreen().catch(() => {});
+  }
+  function chooseTool(id: string) {
+    if (id === "artboard") {
+      if (canvas.artboards.length < 64) addBoard();
+      return;
+    }
+    setPlaying("");
+    setPrototype(false);
+    setTool(id === tool ? "select" : id);
+    if (id === "comment") setInspect(true);
+  }
+  function navigate(file: string) {
+    const next = canvas.artboards.find(
+      (b) => b.file === file.replace(/^\.\//, ""),
+    );
+    if (!next || (!prototype && !playing)) return;
+    setPage(next.page);
+    setBoard(next.id);
+    setPlaying(next.id);
+    setLayer("");
+  }
+  function panStart(e: ReactPointerEvent<HTMLDivElement>) {
+    if ((!spacePan && tool !== "hand") || !scroll.current || prototype) return;
+    drag.current = {
+      x: e.clientX,
+      y: e.clientY,
+      left: scroll.current.scrollLeft,
+      top: scroll.current.scrollTop,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  }
+  function panMove(e: ReactPointerEvent<HTMLDivElement>) {
+    if (drag.current && scroll.current)
+      scroll.current.scrollTo(
+        drag.current.left - e.clientX + drag.current.x,
+        drag.current.top - e.clientY + drag.current.y,
+      );
+  }
+  async function exportBoard(
+    format: "html" | "pdf" | "png" | "jpeg",
+    all: boolean,
+  ) {
+    const entries = all ? boards : board ? [board] : [];
+    try {
+      for (const item of entries) {
+        const source = files[item.file];
+        const shell = window.apexDeck?.shell;
+        if (!source || !shell)
+          throw new Error(
+            "Export needs the desktop app and a loaded artboard.",
+          );
+        const name = item.file.replace(/\.dc\.html$/i, "") + "." + format;
+        if (format === "html") await shell.exportFile(name, source);
+        else await shell.exportDesign(name, source, format, item.w, item.h);
+      }
+      setNotice("Exported " + entries.length + " to Downloads.");
+    } catch (e) {
+      setNotice(String(e));
+    }
+    setMenu(false);
+  }
   return (
-    <div className="design-panel">
+    <section
+      ref={panel}
+      className="design-panel de-editor"
+      aria-label="Design editor"
+      tabIndex={-1}
+      onKeyUp={(e) => {
+        if (e.code === "Space") setSpacePan(false);
+      }}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) setSpacePan(false);
+      }}
+      onKeyDown={(e) => {
+        if (
+          e.defaultPrevented ||
+          (e.target as HTMLElement).closest(
+            "input,textarea,select,[contenteditable=true]",
+          )
+        )
+          return;
+        const key = e.key.toLowerCase(),
+          mod = e.metaKey || e.ctrlKey;
+        if (e.code === "Space" && e.target === panel.current) {
+          e.preventDefault();
+          setSpacePan(true);
+        } else if (mod && e.code === "Backslash") {
+          e.preventDefault();
+          setInspect(!inspect);
+        } else if (e.shiftKey && e.code === "Digit2") {
+          e.preventDefault();
+          fitBoard();
+        } else if (e.shiftKey && e.code === "Digit1") {
+          e.preventDefault();
+          setFitView(true);
+          fit();
+        } else if (mod && key === "s") {
+          e.preventDefault();
+          void work.save();
+        } else if (!historical && mod && key === "z") {
+          e.preventDefault();
+          work.travel(e.shiftKey ? "redo" : "undo");
+        } else if (mod && ["0", "=", "+", "-"].includes(key)) {
+          e.preventDefault();
+          if (key === "0") {
+            setFitView(true);
+            fit();
+          } else zoomBy(key === "-" ? -0.1 : 0.1);
+        } else if (key === "escape") {
+          returnToCanvas();
+          setMenu(false);
+          setTool("select");
+        } else if (!mod && valid) {
+          const shortcut = (e.shiftKey ? "⇧" : "") + key.toUpperCase();
+          const entry = designTools.find((t) => t[2] === shortcut);
+          if (entry) {
+            e.preventDefault();
+            chooseTool(entry[0]);
+          } else if (shortcut === "⇧G") setGrid(!grid);
+        }
+      }}
+    >
       <div className="design-head">
         <div>
-          <span className="design-title" title={designPath}>{designName(designPath)}</span>
-          <span className="design-path" title={designPath}>{designWhere(designPath)}</span>
-          {pinned && cwd ? <span className="design-pinned" title={cwd}>· pinned</span> : null}
+          <span className="design-title" title={designPath}>
+            {designName(designPath)}
+          </span>
+          <span className="design-path">
+            {designWhere(designPath)}{" "}
+            {pinned && <span title={cwd ?? ""}>· pinned</span>}
+          </span>
         </div>
+        <button
+          disabled={!work.ready}
+          aria-expanded={historyOpen}
+          onClick={() => {
+            setHistoryOpen(!historyOpen);
+            if (historyOpen) setRevision(null);
+          }}
+        >
+          History
+        </button>
+        <button
+          disabled={!work.ready}
+          aria-expanded={menu}
+          onClick={() => setMenu(!menu)}
+          aria-label="Export design"
+        >
+          Export
+        </button>
       </div>
+      {historyOpen && (
+        <DesignHistory
+          files={files}
+          revisions={work.revisions}
+          selected={revision}
+          choose={setRevision}
+          restore={() => {
+            if (historical) {
+              work.edit(historical.files);
+              setRevision(null);
+            }
+          }}
+        />
+      )}
+      {menu && (
+        <div className="de-menu">
+          {(["png", "jpeg", "pdf", "html"] as const).map((format) => (
+            <div key={format}>
+              <button
+                disabled={!board}
+                onClick={() => void exportBoard(format, false)}
+              >
+                Artboard · {format.toUpperCase()}
+              </button>
+              <button
+                disabled={!boards.length}
+                onClick={() => void exportBoard(format, true)}
+              >
+                Page · {format.toUpperCase()}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
       <div className="design-toolbar">
-        {canvas.pages.length > 1 ? (
-          <select className="design-page" value={page} onChange={(event) => setPage(event.target.value)} aria-label="Page">
-            {canvas.pages.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
-          </select>
-        ) : (
-          <span className="design-page-label">{canvas.pages[0]?.name ?? "Canvas"}</span>
+        <select
+          aria-label="Page"
+          value={page?.id ?? ""}
+          onChange={(e) => {
+            setPage(e.target.value);
+            setBoard("");
+            setLayer("");
+            setPlaying("");
+          }}
+        >
+          {canvas.pages.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+        <div className="de-segment">
+          {["Canvas", "Prototype"].map((label, i) => (
+            <button
+              key={label}
+              aria-pressed={prototype === !!i}
+              disabled={!!i && !board}
+              onClick={() => {
+                if (i) {
+                  rememberView();
+                  setPrototype(true);
+                  setPlaying("");
+                  setFitView(true);
+                } else returnToCanvas();
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        {prototype && (
+          <>
+            <button aria-pressed={fill} onClick={() => setFill(!fill)}>
+              {fill ? "Fill" : "Fit to window"}
+            </button>
+            <button onClick={() => board && focusBoard(board.id)}>
+              Full screen
+            </button>
+          </>
         )}
-        <span className="design-count">{boards.length === 1 ? "1 artboard" : `${boards.length} artboards`}</span>
-        <span className="design-zoom">
-          <button type="button" onClick={() => step(-0.1)} aria-label="Zoom out" disabled={zoom <= ZOOM_MIN}>−</button>
-          <span aria-live="polite">{Math.round(zoom * 100)}%</span>
-          <button type="button" onClick={() => step(0.1)} aria-label="Zoom in" disabled={zoom >= ZOOM_MAX}>+</button>
-          <button type="button" onClick={fit} aria-label="Fit artboards">Fit</button>
-        </span>
+        <button
+          aria-label="Artboards and pages"
+          aria-expanded={manage}
+          onClick={() => setManage(!manage)}
+        >
+          Pages & boards
+        </button>
+        <button
+          aria-label="Properties and outline"
+          disabled={!valid || prototype}
+          aria-expanded={inspect}
+          onClick={() => setInspect(!inspect)}
+        >
+          Inspector
+        </button>
       </div>
-      <div className={`design-stage${boards.length ? " is-canvas" : ""}`} ref={stage} role="region" aria-label={`Design canvas: ${designName(designPath)}`}>
-        {problem ? (
-          <p className="design-hint">{problem}</p>
-        ) : !loaded ? (
-          <p className="design-hint">Reading {designName(designPath)}…</p>
-        ) : !boards.length ? (
-          <p className="design-hint">{canvas.problems[0] ?? "This page has no artboards."}</p>
+      {manage && (
+        <div className="de-manager">
+          <label>
+            Page name
+            <input
+              key={page?.id + page?.name}
+              defaultValue={page?.name}
+              disabled={!valid}
+              onBlur={(e) => {
+                const name = e.target.value.trim();
+                if (name && name !== page.name)
+                  editManifest((m) => {
+                    m.pages.find((p) => p.id === page.id)!.name = name;
+                  });
+              }}
+            />
+          </label>
+          <button
+            disabled={!valid || canvas.pages.length >= 40}
+            onClick={() => {
+              const id = crypto.randomUUID();
+              editManifest((m) =>
+                m.pages.push({ id, name: "Page " + (m.pages.length + 1) }),
+              );
+              setPage(id);
+              setPlaying("");
+            }}
+          >
+            Add page
+          </button>
+          <button
+            disabled={!valid || canvas.pages.length === 1 || boards.length > 0}
+            title="Remove an empty page"
+            onClick={() => {
+              editManifest((m) =>
+                m.pages.splice(
+                  m.pages.findIndex((p) => p.id === page.id),
+                  1,
+                ),
+              );
+              setPage("");
+            }}
+          >
+            Remove page
+          </button>
+          <select
+            aria-label="Selected artboard"
+            value={board?.id ?? ""}
+            onChange={(e) => {
+              setBoard(e.target.value);
+              setLayer("");
+            }}
+          >
+            {boards.map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.file}
+              </option>
+            ))}
+          </select>
+          <button
+            disabled={!valid || canvas.artboards.length >= 64}
+            onClick={addBoard}
+          >
+            Add artboard
+          </button>
+          {board && (
+            <>
+              <div className="de-geometry">
+                {(["x", "y", "w", "h"] as const).map((field) => (
+                  <label key={field}>
+                    {field.toUpperCase()}
+                    <input
+                      type="number"
+                      key={board.id + ":" + board[field]}
+                      defaultValue={board[field]}
+                      disabled={!valid}
+                      onBlur={(e) => {
+                        const n = e.target.valueAsNumber;
+                        if (
+                          Number.isFinite(n) &&
+                          n !== board[field] &&
+                          (field === "x" ||
+                            field === "y" ||
+                            (n >= 1 && n <= 8000))
+                        )
+                          changeBoard({ [field]: Math.round(n) });
+                      }}
+                    />
+                  </label>
+                ))}
+              </div>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={board.interactive}
+                  disabled={!valid}
+                  onChange={(e) =>
+                    changeBoard({
+                      is_interactive: e.target.checked,
+                      interactive: e.target.checked,
+                    })
+                  }
+                />
+                Interactive
+              </label>
+              <button
+                disabled={!valid}
+                onClick={() =>
+                  editManifest((m) => {
+                    const i = m.boards.findIndex(
+                      (b, j) => (b.id || "board-" + (j + 1)) === board.id,
+                    );
+                    if (i >= 0) m.boards.splice(i, 1);
+                  })
+                }
+              >
+                Remove artboard
+              </button>
+            </>
+          )}
+        </div>
+      )}
+      <div
+        className={"design-stage is-canvas" + (grid ? " de-grid" : "")}
+        ref={stage}
+        role="region"
+        aria-label={"Design canvas: " + designName(designPath)}
+      >
+        {!work.ready || !boards.length ? (
+          <p className="design-hint">
+            {!work.ready
+              ? work.status
+              : canvas.problems[0] || "This page has no artboards."}
+          </p>
         ) : (
-          <div className="design-scroll">
-            <div className="design-canvas" style={{ width: bounds.w * zoom, height: bounds.h * zoom }}>
-              {boards.map((board) => {
-                const source = sources[board.file];
+          <div
+            ref={scroll}
+            className={
+              "design-scroll" +
+              ((spacePan || tool === "hand") && !prototype ? " de-pan" : "")
+            }
+            onPointerDown={panStart}
+            onPointerMove={panMove}
+            onPointerUp={() => (drag.current = null)}
+            onPointerCancel={() => (drag.current = null)}
+          >
+            <div
+              className="design-canvas"
+              style={{ width: bounds.w * zoom, height: bounds.h * zoom }}
+            >
+              {shown.map((b) => {
+                const responsive = prototype && fill;
+                const scale = responsive ? 1 : zoom;
+                const width = responsive ? viewport.w : b.w;
+                const height = responsive ? viewport.h : b.h;
+                const live = prototype || playing === b.id;
+                const source = files[b.file];
                 return (
                   <div
-                    key={board.id}
-                    className={`design-board${board.id === selected ? " selected" : ""}`}
-                    style={{ left: (board.x - bounds.x) * zoom, top: (board.y - bounds.y) * zoom, width: board.w * zoom, height: board.h * zoom }}
-                    onPointerDown={() => setSelected(board.id)}
+                    key={b.id}
+                    className={
+                      "design-board" + (board?.id === b.id ? " selected" : "")
+                    }
+                    style={{
+                      left: (b.x - bounds.x) * zoom,
+                      top: (b.y - bounds.y) * zoom,
+                      width: width * scale,
+                      height: height * scale,
+                    }}
                   >
-                    <span className="design-board-label">
-                      {board.file} · {board.w}×{board.h}{board.interactive ? " · interactive" : ""}
-                    </span>
+                    <div className="design-board-label">
+                      <button
+                        onPointerDown={(e) => {
+                          if (
+                            !valid ||
+                            prototype ||
+                            playing === b.id ||
+                            e.button !== 0
+                          )
+                            return;
+                          e.currentTarget.setPointerCapture(e.pointerId);
+                          boardDrag.current = {
+                            id: b.id,
+                            x: e.clientX,
+                            y: e.clientY,
+                            boardX: b.x,
+                            boardY: b.y,
+                          };
+                        }}
+                        onPointerCancel={() => (boardDrag.current = null)}
+                        onPointerUp={(e) => {
+                          const start = boardDrag.current;
+                          boardDrag.current = null;
+                          if (!start || start.id !== b.id) return;
+                          const dx = e.clientX - start.x,
+                            dy = e.clientY - start.y;
+                          if (Math.hypot(dx, dy) > 3)
+                            changeBoard(
+                              {
+                                x: start.boardX + Math.round(dx / zoom),
+                                y: start.boardY + Math.round(dy / zoom),
+                              },
+                              b.id,
+                            );
+                        }}
+                        onClick={() => {
+                          setBoard(b.id);
+                          setManage(true);
+                        }}
+                      >
+                        {b.file}
+                      </button>
+                      {b.interactive && !prototype && (
+                        <button
+                          onClick={() => {
+                            if (playing === b.id) returnToCanvas();
+                            else {
+                              rememberView();
+                              setBoard(b.id);
+                              setPlaying(b.id);
+                            }
+                          }}
+                        >
+                          {playing === b.id ? "Edit" : "Play"}
+                        </button>
+                      )}
+                      {!prototype && (
+                        <button
+                          aria-label={"Open " + b.file + " full screen"}
+                          onClick={() => focusBoard(b.id)}
+                        >
+                          ⛶
+                        </button>
+                      )}
+                    </div>
                     <div className="design-board-clip">
                       {source === undefined ? (
-                        <span className="design-board-note">Reading {board.file}…</span>
-                      ) : source === null ? (
-                        <span className="design-board-note">{board.file} is missing from this folder.</span>
+                        <span className="design-board-note">
+                          {b.file} is missing.
+                        </span>
                       ) : (
-                        <iframe
-                          className="design-board-frame"
-                          title={`${board.id}: ${board.file}`}
-                          sandbox="allow-scripts"
-                          referrerPolicy="no-referrer"
-                          srcDoc={frameDocument("html", source)}
-                          style={{ width: board.w, height: board.h, transform: `scale(${zoom})` }}
+                        <DesignLayers
+                          source={source}
+                          title={b.id + ": " + b.file}
+                          tool={
+                            live || !valid ? "play" : spacePan ? "hand" : tool
+                          }
+                          width={width}
+                          height={height}
+                          zoom={scale}
+                          snap={grid ? 8 : 0}
+                          inspectorHost={
+                            inspect && valid && board?.id === b.id && !live
+                              ? inspectorHost
+                              : null
+                          }
+                          onChange={(s) => {
+                            if (valid && !live) work.edit({ [b.file]: s });
+                          }}
+                          onNavigate={navigate}
+                          onSelection={(label, path?: string) => {
+                            setBoard(b.id);
+                            setLayer(label);
+                            setLayerPath(path ?? "");
+                            if (label && tool !== "hand") setInspect(true);
+                          }}
                         />
                       )}
                     </div>
@@ -208,12 +812,113 @@ export function DesignPanel({
           </div>
         )}
       </div>
-      {(canvas.problems.length > 0 && boards.length > 0) || missing > 0 ? (
-        <p className="design-hint design-note">
-          {missing > 0 ? `${missing === 1 ? "1 artboard is" : `${missing} artboards are`} missing its file. ` : ""}
-          {canvas.problems.join(" ")}
-        </p>
-      ) : null}
-    </div>
+      {!prototype && (
+        <div className="de-rail" role="toolbar" aria-label="Drawing tools">
+          {designTools.map(([id, label, key]) => (
+            <button
+              key={id}
+              aria-label={label}
+              title={label + " (" + key + ")"}
+              aria-pressed={tool === id}
+              disabled={
+                !valid || (id === "artboard" && canvas.artboards.length >= 64)
+              }
+              onClick={() => chooseTool(id)}
+            >
+              <DesignToolIcon tool={id} />
+            </button>
+          ))}
+        </div>
+      )}
+      {inspect && !prototype && valid && (
+        <aside
+          className="de-inspector"
+          ref={setInspectorHost}
+          aria-label="Layer inspector"
+        />
+      )}
+      <div className="de-footer">
+        <button
+          disabled={!!historical || !work.canUndo}
+          onClick={() => work.travel("undo")}
+        >
+          Undo
+        </button>
+        <button
+          disabled={!!historical || !work.canRedo}
+          onClick={() => work.travel("redo")}
+        >
+          Redo
+        </button>
+        <button aria-pressed={grid} onClick={() => setGrid(!grid)}>
+          Grid
+        </button>
+        <span className="design-zoom">
+          <button aria-label="Zoom out" onClick={() => zoomBy(-0.1)}>
+            −
+          </button>
+          <span>{Math.round(zoom * 100)}%</span>
+          <button aria-label="Zoom in" onClick={() => zoomBy(0.1)}>
+            +
+          </button>
+          <button
+            aria-label="Fit artboards"
+            onClick={() => {
+              setFitView(true);
+              fit();
+            }}
+          >
+            Fit
+          </button>
+        </span>
+      </div>
+      <div className="de-status">
+        <span role="status">
+          {notice ||
+            (work.ready && !work.capable
+              ? "Read only · update this host to enable editing"
+              : work.saving
+                ? "Saving…"
+                : work.status)}
+          {canvas.problems.length && raw
+            ? " · " + canvas.problems.join(" ")
+            : ""}
+        </span>
+        <button
+          disabled={work.saving || work.dirty}
+          onClick={() => {
+            setNotice("");
+            work.reload();
+          }}
+        >
+          Reload
+        </button>
+        <button
+          disabled={!valid || work.saving || !work.dirty || !!work.conflict}
+          onClick={() => {
+            setNotice("");
+            void work.save();
+          }}
+        >
+          Save
+        </button>
+      </div>
+      {work.conflict && (
+        <div role="alert" className="de-conflict">
+          <strong>{work.conflict.file} changed on disk.</strong>
+          <details>
+            <summary>Compare versions</summary>
+            <label>
+              On disk<pre>{work.conflict.disk ?? "(deleted)"}</pre>
+            </label>
+            <label>
+              Your edits<pre>{work.files[work.conflict.file]}</pre>
+            </label>
+          </details>
+          <button onClick={() => work.resolve(false)}>Use disk version</button>
+          <button onClick={() => work.resolve(true)}>Keep my edits</button>
+        </div>
+      )}
+    </section>
   );
 }

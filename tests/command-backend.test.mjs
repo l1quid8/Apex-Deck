@@ -103,6 +103,8 @@ const COMMANDS = [
   ['fileRename', ['/srv/app', '/srv/app/old.txt', 'new.txt'], 'file_rename', { root: '/srv/app', path: '/srv/app/old.txt', name: 'new.txt' }],
   ['fileDuplicate', ['/srv/app', '/srv/app/a.txt'], 'file_duplicate', { root: '/srv/app', path: '/srv/app/a.txt' }],
   ['fileTrash', ['/srv/app', '/srv/app/a.txt'], 'file_trash', { root: '/srv/app', path: '/srv/app/a.txt' }],
+  ['designRead', ['canvas.json', '/w'], 'design_read', { path: 'canvas.json', cwd: '/w' }],
+  ['designSave', ['canvas.json', '/w', null, '{}'], 'design_save', { path: 'canvas.json', cwd: '/w', expected: null, source: '{}' }],
   ['fileWrite', ['/srv/app', '/srv/app/a.txt', 'hi', 'v1'], 'file_write', { root: '/srv/app', path: '/srv/app/a.txt', text: 'hi', expected: 'v1' }],
   ['botCopiesSetCheck', ['/repo', 'cargo check'], 'bot_copies_set_check', { root: '/repo', cmd: 'cargo check' }],
   ['botCopiesSetCheck', ['/repo', null], 'bot_copies_set_check', { root: '/repo', cmd: null }],

@@ -11,12 +11,12 @@ import "../../src/styles.css";
 import "../../src/right-panel.css";
 
 const base = await getBackend();
-const bot = { id: "bot", name: "Bot" };
+const bot = { id: "bot", display_name: "Bot", persona: "", access: "read", effort: null, backend: { kind: "scripted", lines: ["[pass]"] } };
 const snapshot: any = {
   participants: [bot],
-  options: { models: [] },
-  transcript: [{ seq: 1, speaker: { kind: "bot", id: "bot" }, text: "Here is the phone design.", at: 1 }],
-  changes: [{ seq: 0, by: "bot", path: "design/Phone/canvas.json", added: 1, removed: 0 }],
+  options: { policy: "mention", max_bot_hops: 3 },
+  transcript: [{ id: "m1", seq: 1, speaker: { kind: "bot", id: "bot" }, text: "Here is the phone design.", at: 1 }],
+  changes: [{ seq: 0, by: "bot", path: "design/Phone/canvas.json", added: 1, removed: 0, diff: "" }],
 };
 const backend: any = {
   ...base,
@@ -42,7 +42,7 @@ const ARTIFACTS: any = {
 
 (window as any).__closed = [];
 /** The detached conversation's turn wrote Home, so its badge proves a Phone -> Home switch. */
-const conversationSnapshot: any = { ...snapshot, changes: [{ seq: 0, by: "bot", path: "design/Home/canvas.json", added: 1, removed: 0 }] };
+const conversationSnapshot: any = { ...snapshot, changes: [{ seq: 0, by: "bot", path: "design/Home/canvas.json", added: 1, removed: 0, diff: "" }] };
 const conversationBackend: any = {
   ...backend,
   roomCreate: async () => ({ ...conversationSnapshot, usage: {}, changes: conversationSnapshot.changes }),
@@ -78,7 +78,7 @@ function Conversation({ onOpenDesign }: { onOpenDesign: (path: string) => void }
 }
 
 function Main() {
-  const [panel, setPanel] = useState<any>(() => openTab(defaultPanel(), "artifacts", 1));
+  const [panel, setPanel] = useState<any>(() => ({ ...openTab(defaultPanel(), "artifacts", 1), open: true }));
   const [popped, setPopped] = useState<any[]>([{ token: "design", id: "design", tab: { id: "design", kind: "design", usedAt: 0, designPath: "design/Home/canvas.json" }, spot: { index: 1, active: "artifacts" } }]);
   const openDesign = (designPath: string) => {
     const next = dockPoppedDesign(popped, designPath, Date.now());
