@@ -8,8 +8,8 @@ import { createServer } from "vite";
 import { runElectronScenario } from "./helpers/electron-test.mjs";
 
 test(
-  "Design edits survive conflicts, room switches, reopen and an interrupted board creation",
-  { timeout: 130000 },
+  "Design recovers destroyed windows independently, adopts conflicting manifests, and retries interrupted saves",
+  { timeout: 190000 },
   async () => {
     const temp = await fs.mkdtemp(path.join(os.tmpdir(), "deck-editor-"));
     const page = "/__editor";
@@ -47,6 +47,27 @@ test(
       );
       assert.equal(out.code, 0, out.output);
       assert.match(out.output, /pinned design passed/);
+      assert.match(out.output, /Destroyed windows recovered independently/);
+
+      const restart = path.join(temp, "restart");
+      await fs.mkdir(restart);
+      for (const phase of ["write", "read"]) {
+        const processResult = await runElectronScenario(
+          electron,
+          path.resolve("tests/fixtures/design-editor-main.cjs"),
+          restart,
+          {
+            attempts: 1,
+            timeoutMs: 30000,
+            env: { ...process.env, DESIGN_RESTART_PHASE: phase },
+          },
+        );
+        assert.equal(processResult.code, 0, processResult.output);
+        assert.match(
+          processResult.output,
+          phase === "write" ? /draft writer closed/ : /Fresh process recovered/,
+        );
+      }
     } finally {
       if (original === undefined) delete process.env.DESIGN_TEST_URL;
       else process.env.DESIGN_TEST_URL = original;

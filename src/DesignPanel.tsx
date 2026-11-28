@@ -891,7 +891,7 @@ function Editor({
             work.reload();
           }}
         >
-          Reload
+          {work.otherDrafts ? "Recover another draft" : "Reload"}
         </button>
         <button
           disabled={!valid || work.saving || !work.dirty || !!work.conflict}

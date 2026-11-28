@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { openDraftJournal, type Draft } from "./designDraftJournal";
 import type { RoomEvent } from "./types";
 import {
   readRevisions,
@@ -23,7 +24,6 @@ export type DesignBackend = {
 };
 
 type Files = Record<string, string>;
-type Draft = { files: Files; base: Record<string, string | null> };
 type Conflict = { file: string; disk: string | null };
 
 export async function sourceHash(source: string) {
@@ -47,6 +47,7 @@ export function useDesignWorkspace(
   const key = JSON.stringify(["deck-design-draft", host, cwd, path]);
   const [files, setFiles] = useState<Files>({});
   const [status, setStatus] = useState("Reading design…");
+  const [otherDrafts, setOtherDrafts] = useState(false);
   const [ready, setReady] = useState(false);
   const [saving, setSaving] = useState(false);
   const [conflict, setConflict] = useState<Conflict | null>(null);
@@ -62,6 +63,8 @@ export function useDesignWorkspace(
   });
   const generation = useRef(0);
   const busy = useRef(false);
+  const journal =
+    useRef<Awaited<ReturnType<typeof openDraftJournal>>>(undefined);
 
   const location = useCallback(
     (file: string) =>
@@ -86,20 +89,25 @@ export function useDesignWorkspace(
       delta.files[file] = source;
       delta.base[file] = base.current[file] ?? null;
     }
-    try {
-      if (Object.keys(delta.files).length)
-        sessionStorage.setItem(key, JSON.stringify(delta));
-      else sessionStorage.removeItem(key);
-    } catch {
+    const id = generation.current;
+    if (!journal.current) {
       setStatus(
-        "Local draft storage is full. Keep this panel open until saved.",
+        "Local draft storage unavailable. Keep this panel open until saved.",
       );
+      return;
     }
-  }, [key]);
+    void journal.current.write(delta).catch(() => {
+      if (id === generation.current)
+        setStatus(
+          "Local draft storage is full. Keep this panel open until saved.",
+        );
+    });
+  }, []);
 
   useEffect(() => {
     const id = ++generation.current;
     setReady(false);
+    setOtherDrafts(false);
     setSaving(false);
     setConflict(null);
     busy.current = false;
@@ -111,19 +119,30 @@ export function useDesignWorkspace(
       if (raw === null)
         throw new Error(path + " is missing from this worktree.");
       const disk: Files = { [manifest]: raw };
-      let draft: Draft | undefined;
-      try {
-        const candidate = JSON.parse(sessionStorage.getItem(key) ?? "null");
-        if (
-          candidate &&
-          typeof candidate.files === "object" &&
-          candidate.files &&
-          typeof candidate.base === "object" &&
-          candidate.base
-        )
-          draft = candidate;
-      } catch {
-        /* A damaged browser draft must not hide the worktree files. */
+      const current = await openDraftJournal(
+        key,
+        () => id !== generation.current,
+      ).catch(() => undefined);
+      if (id !== generation.current) {
+        current?.release();
+        return;
+      }
+      journal.current = current;
+      let draft = current?.draft;
+      // Upgrade the previous window-only draft after copying it durably.
+      if (!draft) {
+        try {
+          const candidate = JSON.parse(sessionStorage.getItem(key) ?? "null");
+          if (candidate?.files && candidate.base) {
+            draft = candidate;
+            if (current) {
+              await current.write(candidate);
+              sessionStorage.removeItem(key);
+            }
+          }
+        } catch {
+          /* Leave unreadable legacy drafts intact. */
+        }
       }
       const parsed = parseCanvas(raw);
       // A previous save may already have published new artboards before its manifest.
@@ -155,6 +174,7 @@ export function useDesignWorkspace(
         );
         if (id !== generation.current) return;
       }
+      if (id !== generation.current) return;
       const restored = { ...disk };
       base.current = { ...disk };
       let restoredCount = 0;
@@ -183,6 +203,7 @@ export function useDesignWorkspace(
       }
       if (id !== generation.current) return;
       working.current = restored;
+      if (draft) persist();
       setFiles(restored);
       setReady(true);
       setStatus(
@@ -190,7 +211,9 @@ export function useDesignWorkspace(
           ? "Could not read " + failures.join(", ")
           : restoredCount
             ? "Recovered unsaved edits"
-            : "Saved",
+            : current
+              ? "Saved"
+              : "Local draft storage unavailable.",
       );
     }
     void load().catch((e) => {
@@ -199,8 +222,10 @@ export function useDesignWorkspace(
     });
     return () => {
       generation.current++;
+      journal.current?.release();
+      journal.current = undefined;
     };
-  }, [path, read, key, reloadVersion]);
+  }, [path, read, key, reloadVersion, persist]);
 
   function replace(next: Files) {
     working.current = next;
@@ -351,7 +376,19 @@ export function useDesignWorkspace(
       }, 200);
     };
     const opened = Object.keys(files);
-    const onFocus = () => refresh(opened);
+    const checkDrafts = () => {
+      void journal.current
+        ?.hasOtherDrafts()
+        .then((available) => {
+          if (!closed) setOtherDrafts(available);
+        })
+        .catch(() => {});
+    };
+    const onFocus = () => {
+      refresh(opened);
+      checkDrafts();
+    };
+    checkDrafts();
     const bus = new BroadcastChannel("apex-design-saves");
     channel.current = bus;
     bus.onmessage = (event) => {
@@ -386,10 +423,49 @@ export function useDesignWorkspace(
     };
   }, [backend, dirty, files, key, read, ready]);
 
-  function resolve(keep: boolean) {
-    if (!conflict) return;
-    base.current[conflict.file] = conflict.disk;
+  async function resolve(keep: boolean) {
+    if (!conflict || busy.current) return;
+    const id = generation.current;
+    const sources: Files = {};
+    if (!keep && conflict.file === manifest && conflict.disk !== null) {
+      const names = [
+        ...new Set(
+          parseCanvas(conflict.disk)
+            .artboards.map((board) => board.file)
+            .filter(safeBoardFile),
+        ),
+      ];
+      if (names.length > 64) {
+        setStatus("This design exceeds the 64-artboard limit.");
+        return;
+      }
+      busy.current = true;
+      setSaving(true);
+      try {
+        for (const file of names) {
+          if (file in working.current) continue;
+          const source = await read(file);
+          if (id !== generation.current) return;
+          if (source !== null) sources[file] = source;
+        }
+      } catch (error) {
+        if (id === generation.current) setStatus(String(error));
+        return;
+      } finally {
+        if (id === generation.current) {
+          busy.current = false;
+          setSaving(false);
+        }
+      }
+    }
+    if (id !== generation.current) return;
     const next = { ...working.current };
+    for (const [file, source] of Object.entries(sources)) {
+      if (file in next) continue;
+      next[file] = source;
+      base.current[file] = source;
+    }
+    base.current[conflict.file] = conflict.disk;
     if (!keep) {
       if (conflict.disk === null) delete next[conflict.file];
       else next[conflict.file] = conflict.disk;
@@ -399,6 +475,7 @@ export function useDesignWorkspace(
   }
   return {
     files,
+    otherDrafts,
     revisions,
     reload: () => reload((n) => n + 1),
     ready,

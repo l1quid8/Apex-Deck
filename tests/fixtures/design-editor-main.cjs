@@ -2,12 +2,15 @@ const { app, BrowserWindow } = require("electron");
 const assert = require("node:assert/strict");
 app.whenReady().then(async () => {
   try {
-    const win = new BrowserWindow({
-      show: false,
-      width: 550,
-      height: 900,
-      webPreferences: { offscreen: true },
-    });
+    const newWindow = () =>
+      new BrowserWindow({
+        show: false,
+        width: 550,
+        height: 900,
+        webPreferences: { offscreen: true },
+      });
+    const owner = newWindow();
+    let win = owner;
     const run = (code) => win.webContents.executeJavaScript(code, true);
     const wait = async (condition) => {
       for (let i = 0; i < 200; i++) {
@@ -23,8 +26,10 @@ app.whenReady().then(async () => {
     };
     await win.loadURL(process.env.DESIGN_TEST_URL);
     await wait("document.querySelector('.design-board-frame')");
-    await run(`window.clickLabel=label=>[...document.querySelectorAll('button')].find(b=>(b.getAttribute('aria-label')||b.textContent)===label).click();
+    const installControls = () =>
+      run(`window.clickLabel=label=>[...document.querySelectorAll('button')].find(b=>(b.getAttribute('aria-label')||b.textContent)===label).click();
       window.editSource=value=>{const t=document.querySelector('[aria-label="Artboard HTML"]');t.focus();Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(t,value);t.dispatchEvent(new Event('input',{bubbles:true}));};true;`);
+    await installControls();
     const click = (label) => run("clickLabel(" + JSON.stringify(label) + ")");
     const enterCode = async () => {
       await click("Properties and outline");
@@ -38,6 +43,30 @@ app.whenReady().then(async () => {
         "document.querySelector('textarea[aria-label=\"Artboard HTML\"]').dispatchEvent(new FocusEvent('focusout',{bubbles:true}))",
       );
     };
+    if (process.env.DESIGN_RESTART_PHASE === "write") {
+      await enterCode();
+      await edit("<p>Durable after restart</p>");
+      await wait("fixture.context()?.dirty");
+      assert.match(
+        await run("fixture.disks.alpha[fixture.artboard]"),
+        /alpha original/,
+      );
+      win.destroy();
+      console.log("Interrupted draft writer closed");
+      app.exit(0);
+      return;
+    }
+    if (process.env.DESIGN_RESTART_PHASE === "read") {
+      await wait(
+        "fixture.context()?.files[fixture.artboard] === '<p>Durable after restart</p>'",
+      );
+      await wait(
+        "fixture.disks.alpha[fixture.artboard] === '<p>Durable after restart</p>'",
+      );
+      console.log("Fresh process recovered and saved the interrupted draft");
+      app.exit(0);
+      return;
+    }
     await enterCode();
     const authored = "<!doctype html><body><p>Edited in alpha</p></body>";
     await edit(authored);
@@ -129,6 +158,74 @@ app.whenReady().then(async () => {
         "document.querySelector('[aria-label=\"Artboard HTML\"]').value",
       ),
       /beta original/,
+    );
+    // Adopting a concurrently edited manifest hydrates its new board. An
+    // unrelated edit made while resolving the conflict remains dirty and saves.
+    await run(`const external = JSON.parse(fixture.disks.beta[fixture.manifest]);
+      external.artboards.push({...external.artboards[0],id:"external",file:"External.dc.html"});
+      fixture.disks.beta[fixture.manifest] = JSON.stringify(external);
+      fixture.disks.beta["design/Draft/External.dc.html"] = "<p>Published elsewhere</p>";`);
+    await click("Artboards and pages");
+    await run(
+      "document.querySelector('.de-manager input[type=checkbox]').click()",
+    );
+    await wait(
+      "document.querySelector('.de-conflict strong')?.textContent.includes('canvas.json')",
+    );
+    await edit("<p>Unrelated unsaved board</p>");
+    await click("Use disk version");
+    await wait("document.querySelectorAll('.design-board-frame').length === 2");
+    assert.equal(
+      await run('fixture.context().files["design/Draft/External.dc.html"]'),
+      "<p>Published elsewhere</p>",
+    );
+    await wait(
+      "fixture.disks.beta[fixture.artboard] === '<p>Unrelated unsaved board</p>'",
+    );
+
+    // Two simultaneous writers keep independent drafts. Destroy each native
+    // window before autosave, then reopen both drafts from the owner.
+    const children = [];
+    for (const name of ["First", "Second"]) {
+      win = newWindow();
+      children.push(win);
+      await win.loadURL(process.env.DESIGN_TEST_URL);
+      await wait("document.querySelector('.design-board-frame')");
+      await installControls();
+      await enterCode();
+      // An external change prevents autosave from retiring the first draft
+      // while we open and edit the second window.
+      await run("fixture.changeDisk('<p>Agent edit</p>')");
+      await edit("<p>" + name + " window draft</p>");
+      await wait("fixture.context()?.dirty");
+      assert.equal(
+        await run("fixture.disks.alpha[fixture.artboard]"),
+        "<p>Agent edit</p>",
+      );
+    }
+    children[1].destroy();
+    children[0].destroy();
+    win = owner;
+    await run("fixture.openDesign('alpha')");
+    const recovered = new Set();
+    for (let i = 0; i < 2; i++) {
+      await wait(
+        "fixture.context()?.dirty && fixture.context().files[fixture.artboard]?.includes('window draft')",
+      );
+      recovered.add(await run("fixture.context().files[fixture.artboard]"));
+      await wait(
+        "document.querySelector('.de-conflict strong')?.textContent.includes('Home.dc.html')",
+      );
+      await click("Use disk version");
+      await wait("!fixture.context()?.dirty");
+      if (!i) await click("Recover another draft");
+    }
+    assert.deepEqual([...recovered].sort(), [
+      "<p>First window draft</p>",
+      "<p>Second window draft</p>",
+    ]);
+    console.log(
+      "Destroyed windows recovered independently; manifest adoption loaded external board and retained dirty source",
     );
     console.log(
       "Editor saves, undo/redo, external conflict, reopen, manifest retry, prototype and pinned design passed",
