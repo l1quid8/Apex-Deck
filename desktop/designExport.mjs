@@ -13,7 +13,9 @@ export async function renderDesignExport(source, format, width, height) {
   const ses = session.fromPartition('design-export-' + randomUUID(), { cache: false });
   // Serve only the trusted wrapper. Authored markup and scripts run inside its
   // opaque sandboxed child with the same CSP as the Design canvas.
-  const wrapper = frameDocument('html', source);
+  // Keep the srcdoc inert until its iframe has its final viewport. Authored
+  // scripts may read innerWidth and innerHeight during their very first task.
+  const wrapper = frameDocument('html', source).replace(' srcdoc="', ' data-artboard="');
   const printURL = documentURL + 'print';
   const imageURL = documentURL + 'pixels';
   let snapshot;
@@ -37,7 +39,7 @@ export async function renderDesignExport(source, format, width, height) {
 
   const win = new BrowserWindow({ show: false, paintWhenInitiallyHidden: true, webPreferences: {
     session: ses, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true,
-    backgroundThrottling: false, disableDialogs: true, devTools: false,
+    backgroundThrottling: false, offscreen: true, disableDialogs: true, devTools: false,
   } });
   const contents = win.webContents;
   contents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
@@ -55,14 +57,33 @@ export async function renderDesignExport(source, format, width, height) {
     // board is larger than the monitor, independently of Retina scaling.
     await debuggerAPI.sendCommand('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
     await win.loadURL(documentURL);
-    const board = contents.mainFrame.frames[0];
+    await contents.executeJavaScript(`(async () => {
+      const frame = document.querySelector('iframe');
+      frame.style.width = '${width}px';
+      frame.style.height = '${height}px';
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const loaded = new Promise(resolve => frame.addEventListener('load', resolve, {once: true}));
+      frame.srcdoc = frame.dataset.artboard;
+      frame.removeAttribute('data-artboard');
+      await loaded;
+    })()`);
+    const board = contents.mainFrame.frames.find(frame => frame.url === 'about:srcdoc');
     if (!board) throw new Error('The artboard did not load.');
     await board.executeJavaScript(`(async () => {
+      if (document.readyState !== 'complete') {
+        await new Promise(resolve => addEventListener('load', resolve, {once: true}));
+      }
       await document.fonts.ready;
       await Promise.all(Array.from(document.images, image => image.decode().catch(() => {})));
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       return true;
     })()`);
+    // Renderer animation frames precede compositor submission. Invalidate the
+    // offscreen surface and wait for a composited frame before taking a copy.
+    await new Promise(resolve => {
+      contents.once('paint', resolve);
+      contents.invalidate();
+    });
     const { data } = await debuggerAPI.sendCommand('Page.captureScreenshot', {
       format: format === 'jpeg' ? 'jpeg' : 'png', ...(format === 'jpeg' ? { quality: 92 } : {}),
       clip: { x: 0, y: 0, width, height, scale: 1 }, captureBeyondViewport: true,

@@ -22,7 +22,7 @@ app.whenReady().then(async () => {
       assert.ok(sample[channel] >= 190 && sample.every((v, i) => i === channel || v < sample[channel] - 90),
         'Expected color channel ' + channel + ' to dominate ' + sample);
     }
-    for (const [format, source] of [['png', staticSource], ['jpeg', scriptedSource], ['pdf', scriptedSource]]) {
+    await Promise.all([['png', staticSource], ['jpeg', scriptedSource], ['pdf', scriptedSource]].map(async ([format, source]) => {
       const bytes = await renderDesignExport(source, format, width, height);
       if (process.env.APEX_DESIGN_EXPORT_EVIDENCE) fs.writeFileSync(path.join(process.env.APEX_DESIGN_EXPORT_EVIDENCE, 'board.' + format), bytes);
       if (format === 'pdf') {
@@ -48,7 +48,7 @@ app.whenReady().then(async () => {
         primary(sample(100, 100), format === 'png' ? 2 : 1);
         primary(sample(width - 10, height - 10), 0);
       }
-    }
+    }));
     assert.equal(hits, 0);
     await assert.rejects(renderDesignExport('', 'png', 8000, 8000), /size limit/);
     console.log('Verified static PNG and sandboxed script JPEG pixels at 2304×1680, one 1728×1260 pt PDF page, and zero external requests.');
