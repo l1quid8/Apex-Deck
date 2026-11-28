@@ -1,0 +1,91 @@
+// tests/design-tab.test.mjs
+// The Design tab is one tab that switches design, never a second canvas. These
+// tests hold the opening rules: one shared tab, a path that survives a reload,
+// and a design artifact that routes to it instead of to the source viewer.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as model from '../src/rightPanelModel.ts';
+import { EMPTY_ARTIFACTS, KIND_LABEL, kindForPath, upsertFromFile } from '../src/artifacts.ts';
+
+const { designName, designWhere } = model;
+
+const at = (n) => n;
+
+test('opening a design adds one tab and opens the panel', () => {
+  const next = model.openDesignTab(model.defaultPanel(), "design/home/canvas.json", at(1));
+  assert.equal(next.open, true);
+  assert.equal(next.tabs.filter((t) => t.kind === "design").length, 1);
+  assert.equal(next.tabs.find((t) => t.kind === "design").designPath, "design/home/canvas.json");
+  assert.equal(next.active, "design");
+});
+
+test('opening a second design switches the same tab instead of adding one', () => {
+  const first = model.openDesignTab(model.defaultPanel(), "design/home/canvas.json", at(1));
+  const second = model.openDesignTab(first, "design/pricing/canvas.json", at(2));
+  const designs = second.tabs.filter((t) => t.kind === "design");
+  assert.equal(designs.length, 1);
+  assert.equal(designs[0].designPath, "design/pricing/canvas.json");
+  assert.equal(second.active, "design");
+  // Nothing else moved: the fixed tabs are still first and second.
+  assert.deepEqual(second.tabs.slice(0, 2).map((t) => t.kind), ["dashboard", "tasks"]);
+});
+
+test('opening a design leaves the other tabs and their state alone', () => {
+  const before = model.openTab(model.defaultPanel(), "browser", at(1), "http://localhost:3000");
+  const after = model.openDesignTab(before, "design/home/canvas.json", at(2));
+  const browser = after.tabs.find((t) => t.kind === "browser");
+  assert.equal(browser.url, "http://localhost:3000");
+  assert.equal(after.tabs.length, before.tabs.length + 1);
+});
+
+test('the tool menu adds a Design tab with no design yet, and it shows an empty state', () => {
+  const next = model.openTab(model.defaultPanel(), "design", at(1));
+  const tab = next.tabs.find((t) => t.kind === "design");
+  assert.equal(tab.designPath, undefined);
+  assert.equal(next.active, "design");
+});
+
+test('a saved design tab keeps its path across a reload', () => {
+  const saved = model.openDesignTab(model.defaultPanel(), "design/home/canvas.json", at(1));
+  const loaded = model.parsePanel(JSON.stringify(saved));
+  assert.equal(loaded.tabs.find((t) => t.kind === "design").designPath, "design/home/canvas.json");
+});
+
+test('a damaged save cannot invent a design path', () => {
+  const state = model.openDesignTab(model.defaultPanel(), "design/home/canvas.json", at(1));
+  const broken = { ...state, tabs: state.tabs.map((t) => (t.kind === "design" ? { ...t, designPath: 42 } : t)) };
+  const loaded = model.parsePanel(JSON.stringify(broken));
+  const tab = loaded.tabs.find((t) => t.kind === "design");
+  assert.equal(tab.designPath, undefined);
+  assert.equal(tab.kind, "design");
+});
+
+test('closing the Design tab leaves the fixed tabs and does not strand the active tab', () => {
+  const open = model.openDesignTab(model.defaultPanel(), "design/home/canvas.json", at(1));
+  const closed = model.closeTab(open, "design");
+  assert.equal(closed.tabs.some((t) => t.kind === "design"), false);
+  assert.notEqual(closed.active, "design");
+  assert.ok(closed.tabs.some((t) => t.id === closed.active));
+});
+
+test('canvas.json is a design artifact; a second write is a new version, not a second design', () => {
+  assert.equal(kindForPath("design/home/canvas.json"), "design");
+  assert.equal(kindForPath("design/home/Login.dc.html"), null);
+  assert.equal(kindForPath("notes/readme.md"), "markdown");
+  assert.equal(KIND_LABEL.design, "Design");
+  const version = (source, n) => ({ source, by: "b1", seq: n, at: n });
+  const first = upsertFromFile(EMPTY_ARTIFACTS, "design/home/canvas.json", version('{"pages":[]}', 1), "a1");
+  assert.equal(first.artifact.kind, "design");
+  assert.equal(first.file.artifacts.length, 1);
+  const second = upsertFromFile(first.file, "design/home/canvas.json", version('{"pages":[1]}', 2), "a2");
+  assert.equal(second.file.artifacts.length, 1);
+  assert.equal(second.file.artifacts[0].versions.length, 2);
+});
+
+test('a design shows its folder name, not the canvas file', () => {
+  assert.equal(designName("design/home/canvas.json"), "home");
+  assert.equal(designName("design/home"), "home");
+  assert.equal(designName("canvas.json"), "Design");
+  assert.equal(designWhere("design/home/canvas.json"), "design");
+  assert.equal(designWhere("canvas.json"), "");
+});

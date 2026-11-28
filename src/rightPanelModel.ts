@@ -5,13 +5,15 @@
 
 import "./paths.ts";
 
-export type TabKind = "dashboard" | "tasks" | "details" | "artifacts" | "browser" | "assistantbrowser" | "files" | "worktrees" | "phone" | "terminal" | "plan";
-export interface PanelTab { id: string; kind: TabKind; url?: string; usedAt: number }
+export type TabKind = "dashboard" | "tasks" | "details" | "artifacts" | "design" | "browser" | "assistantbrowser" | "files" | "worktrees" | "phone" | "terminal" | "plan";
+/** `designPath` is the design folder a Design tab is showing. There is one Design
+ *  tab, and opening another design switches this path rather than adding a tab. */
+export interface PanelTab { id: string; kind: TabKind; url?: string; designPath?: string; usedAt: number }
 /** `full` fills the work area; it only means anything while `open`. */
 export interface RightPanelState { open: boolean; full: boolean; tabs: PanelTab[]; active: string }
 
 export const FIXED: TabKind[] = ["dashboard", "tasks"];
-export const KINDS: TabKind[] = ["dashboard", "tasks", "details", "artifacts", "browser", "assistantbrowser", "files", "worktrees", "phone", "terminal", "plan"];
+export const KINDS: TabKind[] = ["dashboard", "tasks", "details", "artifacts", "design", "browser", "assistantbrowser", "files", "worktrees", "phone", "terminal", "plan"];
 export const BROWSER_CAP = 8;
 const STORAGE_KEY = "apex-deck.right-panel.v1";
 
@@ -39,6 +41,31 @@ export function openTab(s: RightPanelState, kind: TabKind, now: number, url?: st
   }
   const tab: PanelTab = { id: kind === "browser" ? newId(kind, now) : kind, kind, usedAt: now, ...(url !== undefined ? { url } : {}) };
   return { ...s, open: true, tabs: [...tabs, tab], active: tab.id };
+}
+
+/** Show a design in the one Design tab. Opening another design switches which one
+ *  the tab is showing; it never adds a second tab, so the panel keeps one canvas. */
+export function openDesignTab(s: RightPanelState, designPath: string, now: number): RightPanelState {
+  const found = s.tabs.find((t) => t.kind === "design");
+  if (found) {
+    return { ...s, open: true, active: found.id, tabs: s.tabs.map((t) => (t.id === found.id ? { ...t, designPath, usedAt: now } : t)) };
+  }
+  const tab: PanelTab = { id: "design", kind: "design", usedAt: now, designPath };
+  return { ...s, open: true, tabs: [...s.tabs, tab], active: tab.id };
+}
+
+/** The name a design shows: the folder's own name, the way a file shows its name. */
+export function designName(designPath: string): string {
+  const parts = designPath.replace(/\/+$/, "").split("/").filter(Boolean);
+  const folder = parts[parts.length - 1] === "canvas.json" ? parts[parts.length - 2] : parts[parts.length - 1];
+  return folder || "Design";
+}
+
+/** The part of the path above the design, for the line under its name. */
+export function designWhere(designPath: string): string {
+  const parts = designPath.replace(/\/+$/, "").split("/").filter(Boolean);
+  const at = parts[parts.length - 1] === "canvas.json" ? parts.length - 2 : parts.length - 1;
+  return parts.slice(0, at).join("/");
 }
 
 /** Fill the work area, or go back to docked. Filling also opens a closed panel. */
@@ -89,7 +116,7 @@ export function parsePanel(raw: string | null, externalTabIds: readonly string[]
     if (!tab || typeof tab.id !== "string" || !KINDS.includes(tab.kind as TabKind) || FIXED.includes(tab.kind as TabKind) || seen.has(tab.id)) continue;
     if (tab.kind !== "browser" && kept.some((k) => k.kind === tab.kind)) continue;
     seen.add(tab.id);
-    kept.push({ id: tab.id, kind: tab.kind as TabKind, usedAt: typeof tab.usedAt === "number" ? tab.usedAt : 0, ...(typeof tab.url === "string" ? { url: tab.url } : {}) });
+    kept.push({ id: tab.id, kind: tab.kind as TabKind, usedAt: typeof tab.usedAt === "number" ? tab.usedAt : 0, ...(typeof tab.url === "string" ? { url: tab.url } : {}), ...(typeof tab.designPath === "string" && tab.designPath ? { designPath: tab.designPath } : {}) });
   }
   // External browsers have their own windows and do not use the docked slots.
   const external = new Set(externalTabIds);

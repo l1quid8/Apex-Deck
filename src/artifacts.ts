@@ -4,7 +4,7 @@
 
 import "./paths.ts";
 
-export type ArtifactKind = "html" | "svg" | "markdown";
+export type ArtifactKind = "html" | "svg" | "markdown" | "design";
 
 export interface ArtifactVersion {
   /** Its number, from 1: always its position in the list. */
@@ -38,11 +38,11 @@ export type NewVersion = Omit<ArtifactVersion, "n">;
 export const EMPTY_ARTIFACTS: ArtifactFile = { version: 1, artifacts: [] };
 /** The largest version that can be opened, in characters. */
 export const MAX_SOURCE = 512 * 1024;
-export const KIND_LABEL: Record<ArtifactKind, string> = { html: "HTML", svg: "SVG", markdown: "Markdown" };
+export const KIND_LABEL: Record<ArtifactKind, string> = { html: "HTML", svg: "SVG", markdown: "Markdown", design: "Design" };
 
-const KINDS: ArtifactKind[] = ["html", "svg", "markdown"];
-const FALLBACK_TITLE: Record<ArtifactKind, string> = { html: "HTML page", svg: "SVG image", markdown: "Document" };
-const EXTENSION: Record<ArtifactKind, string> = { html: "html", svg: "svg", markdown: "md" };
+const KINDS: ArtifactKind[] = ["html", "svg", "markdown", "design"];
+const FALLBACK_TITLE: Record<ArtifactKind, string> = { html: "HTML page", svg: "SVG image", markdown: "Document", design: "Design" };
+const EXTENSION: Record<ArtifactKind, string> = { html: "html", svg: "svg", markdown: "md", design: "json" };
 
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {});
 
@@ -121,6 +121,10 @@ export function addVersion(file: ArtifactFile, artifactId: string, version: NewV
 
 /** The kind a file can open as, from its extension; null when it can't. */
 export function kindForPath(path: string): ArtifactKind | null {
+  // A design is one artifact per folder, opened from the canvas file that names its artboards.
+  if (/(^|\/)canvas\.json$/i.test(path)) return "design";
+  // An artboard belongs to its design. Listing one row per file would bury the design itself.
+  if (/\.dc\.html$/i.test(path)) return null;
   const ext = path.match(/\.([A-Za-z]+)$/)?.[1]?.toLowerCase();
   if (ext === "html" || ext === "htm") return "html";
   if (ext === "svg") return "svg";

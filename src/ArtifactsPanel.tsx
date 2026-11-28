@@ -61,6 +61,8 @@ interface Props {
   /** In the side panel's tab: the side panel owns full screen and Esc, so `view.full` only sets the button. */
   docked?: boolean;
   expandable?: boolean;
+  /** A design is not a document to read: it opens in the Design tab. */
+  onOpenDesign?: (designPath: string) => void;
 }
 
 const TABS: { id: ArtifactTab; label: string }[] = [
@@ -80,9 +82,10 @@ const KIND_ICON: Record<ArtifactKind, ReactNode> = {
   html: icon(<><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z" /><path d="M14 3v5h5" /><path d="M10 13l-2 2 2 2" /><path d="M14 13l2 2-2 2" /></>),
   svg: icon(<><rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="9" cy="10" r="2" /><path d="M21 16l-5-5-9 9" /></>),
   markdown: icon(<><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z" /><path d="M14 3v5h5" /><path d="M8 13h8" /><path d="M8 17h6" /></>),
+  design: icon(<><rect x="3" y="4" width="12" height="10" rx="1.5" /><path d="M7 20h11a2 2 0 0 0 2-2V9" /></>),
 };
 
-export function ArtifactsPanel({ file, view, onView, onClose, overlay, nameOf, colorOf, onOpenLink, backend, problem, docked = false, expandable = true }: Props) {
+export function ArtifactsPanel({ file, view, onView, onClose, overlay, nameOf, colorOf, onOpenLink, backend, problem, docked = false, expandable = true, onOpenDesign }: Props) {
   const root = useRef<HTMLElement>(null);
   const picked = pickVersion(file, view.artifactId, view.n);
   const [copied, setCopied] = useState(false);
@@ -138,7 +141,7 @@ export function ArtifactsPanel({ file, view, onView, onClose, overlay, nameOf, c
               {newestFirst(file).map((artifact) => {
                 const latest = artifact.versions[artifact.versions.length - 1];
                 return (
-                  <button key={artifact.id} aria-current={artifact.id === picked?.artifact.id ? "true" : undefined} onClick={() => set({ artifactId: artifact.id, n: null, list: false })}>
+                  <button key={artifact.id} aria-current={artifact.id === picked?.artifact.id ? "true" : undefined} onClick={() => { if (artifact.kind === "design" && artifact.path && onOpenDesign) { onOpenDesign(artifact.path); return; } set({ artifactId: artifact.id, n: null, list: false }); }}>
                     <span className="artifacts-kind">{KIND_ICON[artifact.kind]}</span>
                     <span className="artifacts-row">
                       <strong>{artifact.title}</strong>
@@ -206,6 +209,9 @@ export function ArtifactsPanel({ file, view, onView, onClose, overlay, nameOf, c
       <div className="artifacts-body" role="tabpanel">
         {view.tab === "preview" && (artifact.kind === "markdown" ? (
           <div className="artifact-doc"><Markdown text={version.source} onOpen={onOpenLink} /></div>
+        ) : artifact.kind === "design" ? (
+          /* A design is a folder of live artboards, not one document: it opens in the Design tab. */
+          <p className="artifacts-empty">This design opens in the Design tab.</p>
         ) : (
           <iframe key={frameKey} title={`${artifact.title}, version ${version.n}`} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={frameDocument(artifact.kind, version.source)} onLoad={onFrameLoad} />
         ))}
