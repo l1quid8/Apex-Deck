@@ -78,6 +78,8 @@ export interface PopoutSnapshot {
   url?: string;
   /** The canvas file a Design tab is showing, so the window opens on the same one. */
   designPath?: string;
+  designCwd?: string;
+  designHost?: string;
   /** Which project/pane is selected in the main window (Files/Details/Worktrees follow it). */
   activePaneId?: string;
   /** A thread's agents, saved Agents and settings, so a popped chat works like the owner's. */
@@ -137,7 +139,7 @@ export interface TabSpot {
 /** What a pop-out asks its owner to do. Starts, closes and saves run in the owner, never in the pop-out. */
 export type PopoutAction =
   /** A detached Artifacts list asking the owner to open a design in the sidebar. */
-  | { type: "open-design"; path: string }
+  | { type: "open-design"; path: string; cwd?: string; host?: string }
   | { type: "mount-worktree"; id: string; path: string }
   | { type: "cancel-mount"; id: string }
   | { type: "restart-terminal" }
@@ -232,6 +234,7 @@ export function dockPoppedDesign<T extends { token: string; tab: PanelTab; spot:
   popped: readonly T[],
   designPath: string,
   now: number,
+  place?: { cwd?: string | null; host?: string | null },
 ): { popped: T[]; closeToken: string | null; apply: (panel: RightPanelState) => RightPanelState } {
   const rec = popped.find((p) => p.tab.kind === "design");
   return {
@@ -239,7 +242,7 @@ export function dockPoppedDesign<T extends { token: string; tab: PanelTab; spot:
     closeToken: rec?.token ?? null,
     // A transform, not a new panel: callers hand it to a state setter, so a
     // bridge callback applies it to whatever the panel is by then.
-    apply: (panel) => openDesignTab(rec ? restoreTab(panel, { ...rec.tab, designPath }, rec.spot) : panel, designPath, now),
+    apply: (panel) => openDesignTab(rec ? restoreTab(panel, { ...rec.tab, designPath }, rec.spot) : panel, designPath, now, place),
   };
 }
 

@@ -8,7 +8,16 @@ export { designName, designWhere } from "./designId.ts";
 export type TabKind = "dashboard" | "tasks" | "details" | "artifacts" | "design" | "browser" | "assistantbrowser" | "files" | "worktrees" | "phone" | "terminal" | "plan";
 /** `designPath` is the design folder a Design tab is showing. There is one Design
  *  tab, and opening another design switches this path rather than adding a tab. */
-export interface PanelTab { id: string; kind: TabKind; url?: string; designPath?: string; usedAt: number }
+export interface PanelTab { id: string; kind: TabKind; url?: string; designPath?: string; designCwd?: string; designHost?: string; usedAt: number }
+
+/** Where a design was opened from. Pinned onto the tab so the canvas keeps reading
+ *  that worktree after you switch to a room that has its own design folder. */
+export interface DesignPlace { cwd?: string | null; host?: string | null }
+
+const pinOf = (place?: DesignPlace): Pick<PanelTab, "designCwd" | "designHost"> => ({
+  ...(place?.cwd ? { designCwd: place.cwd } : {}),
+  ...(place?.host ? { designHost: place.host } : {}),
+});
 /** `full` fills the work area; it only means anything while `open`. */
 export interface RightPanelState { open: boolean; full: boolean; tabs: PanelTab[]; active: string }
 
@@ -45,12 +54,15 @@ export function openTab(s: RightPanelState, kind: TabKind, now: number, url?: st
 
 /** Show a design in the one Design tab. Opening another design switches which one
  *  the tab is showing; it never adds a second tab, so the panel keeps one canvas. */
-export function openDesignTab(s: RightPanelState, designPath: string, now: number): RightPanelState {
+export function openDesignTab(s: RightPanelState, designPath: string, now: number, place?: DesignPlace): RightPanelState {
   const found = s.tabs.find((t) => t.kind === "design");
   if (found) {
-    return { ...s, open: true, active: found.id, tabs: s.tabs.map((t) => (t.id === found.id ? { ...t, designPath, usedAt: now } : t)) };
+    // Rebuilt field by field, not spread: a pin from the design this tab was showing
+    // must not survive a design opened from a different worktree.
+    const tab: PanelTab = { id: found.id, kind: "design", usedAt: now, designPath, ...pinOf(place) };
+    return { ...s, open: true, active: found.id, tabs: s.tabs.map((t) => (t.id === found.id ? tab : t)) };
   }
-  const tab: PanelTab = { id: "design", kind: "design", usedAt: now, designPath };
+  const tab: PanelTab = { id: "design", kind: "design", usedAt: now, designPath, ...pinOf(place) };
   return { ...s, open: true, tabs: [...s.tabs, tab], active: tab.id };
 }
 
@@ -102,7 +114,7 @@ export function parsePanel(raw: string | null, externalTabIds: readonly string[]
     if (!tab || typeof tab.id !== "string" || !KINDS.includes(tab.kind as TabKind) || FIXED.includes(tab.kind as TabKind) || seen.has(tab.id)) continue;
     if (tab.kind !== "browser" && kept.some((k) => k.kind === tab.kind)) continue;
     seen.add(tab.id);
-    kept.push({ id: tab.id, kind: tab.kind as TabKind, usedAt: typeof tab.usedAt === "number" ? tab.usedAt : 0, ...(typeof tab.url === "string" ? { url: tab.url } : {}), ...(typeof tab.designPath === "string" && tab.designPath ? { designPath: tab.designPath } : {}) });
+    kept.push({ id: tab.id, kind: tab.kind as TabKind, usedAt: typeof tab.usedAt === "number" ? tab.usedAt : 0, ...(typeof tab.url === "string" ? { url: tab.url } : {}), ...(typeof tab.designPath === "string" && tab.designPath ? { designPath: tab.designPath } : {}), ...(typeof tab.designCwd === "string" && tab.designCwd ? { designCwd: tab.designCwd } : {}), ...(typeof tab.designHost === "string" && tab.designHost ? { designHost: tab.designHost } : {}) });
   }
   // External browsers have their own windows and do not use the docked slots.
   const external = new Set(externalTabIds);

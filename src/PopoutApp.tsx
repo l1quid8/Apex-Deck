@@ -432,7 +432,7 @@ function PaneBody({ snapshot, route, title, ptyId, url, previewSource, openExter
                 focused
                 visible
                 attach
-                onOpenDesign={(path) => send({ type: "open-design", path })}
+                onOpenDesign={(path) => send({ type: "open-design", path, ...(cwd ? { cwd } : {}), ...(snapshot.hostId ? { host: snapshot.hostId } : {}) })}
                 workspaceName={bundle.workspaceName || workspaceName}
                 profiles={bundle.profiles}
                 onProfilesChange={profilesChanged}
@@ -570,7 +570,7 @@ function TabBody({ snapshot, backend, route, title, url, rows, taskRows, taskPro
     return <div className="right-panel-empty"><p className="muted">This thread's plan is in the main Deck window, where you can approve or stop it.</p><button type="button" className="popout-return" onClick={() => window.close()}>Return to Deck</button></div>;
   }
   if (tabKind === "design") {
-    return <DesignPanel designPath={snapshot.designPath} />;
+    return <DesignPanel designPath={snapshot.designPath} cwd={snapshot.designCwd ?? cwd ?? null} backend={route} pinned={snapshot.designCwd !== undefined} />;
   }
   if (tabKind === "phone") {
     return <RightPhone phone={backend.phone} visible />;
@@ -622,7 +622,7 @@ function TabBody({ snapshot, backend, route, title, url, rows, taskRows, taskPro
                   focused={false}
                   visible={false}
                   attach
-                  onOpenDesign={(path) => send({ type: "open-design", path })}
+                  onOpenDesign={(path) => send({ type: "open-design", path, ...(cwd ? { cwd } : {}), ...(hostId ? { host: hostId } : {}) })}
                   workspaceName={bundle.workspaceName || workspaceName}
                   profiles={bundle.profiles}
                   onProfilesChange={profilesChanged}

@@ -606,8 +606,17 @@ export function App() {
   const setDetailsOpen = (open: boolean) => setPanel((p) => open ? { ...p, open } : closePanel(p));
   /** One open action: a design from chat, Artifacts or the tool menu lands in the same tab.
    *  A popped-out Design window docks first, so there is never a detached canvas and a second one. */
-  const openDesign = (designPath: string) => {
-    const next = dockPoppedDesign(popoutLive.current.poppedTabs, designPath, Date.now());
+  /** The worktree and host of the room in front, for a design opened without one. */
+  const roomPlace = () => {
+    const pane = listed.find((item) => item.id === focusedPane);
+    const workspace = workspaces.find((item) => item.id === (pane?.workspaceId ?? activeWorkspace)) ?? null;
+    return { cwd: pane && workspace ? chatFolder(pane, workspace) : "", host: workspace ? workspaceHost(workspace) : "" };
+  };
+  const openDesign = (designPath: string, place?: { cwd?: string | null; host?: string | null }) => {
+    // Pin where this design lives. Two rooms can both hold design/Draft, so the tab
+    // carries the worktree and host it was opened from instead of following focus.
+    const pinned = place?.cwd || place?.host ? place : roomPlace();
+    const next = dockPoppedDesign(popoutLive.current.poppedTabs, designPath, Date.now(), pinned);
     if (next.closeToken !== null) {
       setPoppedTabs(next.popped);
       // The close handler restores whatever is still listed. This tab is docked here, so keep it out of that path.
@@ -1789,6 +1798,8 @@ export function App() {
       kind: "tab", id: tab.id, title: tabTitle(tab), tabKind: tab.kind, appearance: appearanceSettings ?? appearance,
       ...(tab.url !== undefined ? { url: tab.url } : {}),
       ...(tab.designPath !== undefined ? { designPath: tab.designPath } : {}),
+      ...(tab.designCwd !== undefined ? { designCwd: tab.designCwd } : {}),
+      ...(tab.designHost !== undefined ? { designHost: tab.designHost } : {}),
       workspaceId: workspace?.id, hostId,
       cwd: chatFolder(selected, workspace),
       workspaceName: workspace?.name ?? "",
@@ -1844,7 +1855,7 @@ export function App() {
     });
     const offAction = bridge.onAction((token, action: PopoutAction) => {
       // A detached list has no tab of its own to update: the design opens in the sidebar.
-      if (action.type === "open-design") { openDesign(action.path); return; }
+      if (action.type === "open-design") { openDesign(action.path, { cwd: action.cwd, host: action.host }); return; }
       const live = popoutLive.current;
       const paneRec = live.poppedOut.find((p) => p.token === token);
       const tabRec = paneRec ? undefined : live.poppedTabs.find((p) => p.token === token);
@@ -3480,9 +3491,12 @@ export function App() {
               design: (tab) => {
                 const pane = listed.find((item) => item.id === focusedPane);
                 const workspace = workspaces.find((item) => item.id === (pane?.workspaceId ?? activeWorkspace)) ?? null;
+                // A pinned design keeps its own worktree and host, so switching rooms cannot
+                // repoint the canvas at another room's folder with the same relative path.
+                const host = tab.designHost || (workspace ? workspaceHost(workspace) : "");
                 let route: Backend | null = null;
-                try { if (workspace) route = hostBackend(workspaceHost(workspace)); } catch { /* the panel shows the offline state */ }
-                return <DesignPanel designPath={tab.designPath} cwd={chatFolder(pane, workspace) || null} backend={route} />;
+                try { if (host) route = hostBackend(host); } catch { /* the panel shows the offline state */ }
+                return <DesignPanel designPath={tab.designPath} cwd={tab.designCwd ?? (chatFolder(pane, workspace) || null)} backend={route} pinned={tab.designCwd !== undefined} />;
               },
               tasks: () => <WorkspaceTasks profiles={profiles} delegationTargets={workspaceDelegationTargets} onCreateWorkerThread={createTaskWorkerThread} rows={workspaceTaskRows} problems={workspaceTaskProblems} personalSources={workspacePersonalSources} backendForRow={row => { try { return hostBackend(row.routeHostId); } catch { return null; } }} renderDetail={row => {
                 let route: Backend | null = null; try { route = hostBackend(row.routeHostId); } catch { /* Keep the last known owner visible. */ }

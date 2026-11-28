@@ -36,10 +36,13 @@ export function DesignPanel({
   designPath = "",
   cwd = null,
   backend = null,
+  pinned = false,
 }: {
   designPath?: string;
   cwd?: string | null;
   backend?: Reader | null;
+  /** True when this tab carries the worktree it was opened from, not the focused room. */
+  pinned?: boolean;
 }) {
   const [canvas, setCanvas] = useState<DesignCanvas>(EMPTY);
   const [loaded, setLoaded] = useState(false);
@@ -141,6 +144,7 @@ export function DesignPanel({
         <div>
           <span className="design-title" title={designPath}>{designName(designPath)}</span>
           <span className="design-path" title={designPath}>{designWhere(designPath)}</span>
+          {pinned && cwd ? <span className="design-pinned" title={cwd}>· pinned</span> : null}
         </div>
       </div>
       <div className="design-toolbar">
