@@ -76,6 +76,8 @@ export interface PopoutSnapshot {
   /** Side-panel tab kind + url when kind is tab. */
   tabKind?: TabKind;
   url?: string;
+  /** The canvas file a Design tab is showing, so the window opens on the same one. */
+  designPath?: string;
   /** Which project/pane is selected in the main window (Files/Details/Worktrees follow it). */
   activePaneId?: string;
   /** A thread's agents, saved Agents and settings, so a popped chat works like the owner's. */

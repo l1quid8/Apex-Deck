@@ -4095,8 +4095,8 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                 {(() => {
                   const files = turnFiles.get(entry.message.seq);
                   if (!files?.length) return null;
-                  const design = files.find((file) => kindForPath(file.path) === "design");
-                  return <>{design && onOpenDesign && <DesignChip path={design.path} onOpen={onOpenDesign} />}<ChangedFilesStrip files={files} expanded={Boolean(gitMenuRequest && gitCardSeq === entry.message.seq)} onOpenTurn={() => openTurnDiff(entry.message.seq)} />{gitCardSeq === entry.message.seq && <div className="git-changes-slot" ref={setGitCardTarget} />}</>;
+                  const designs = onOpenDesign ? files.filter((file) => kindForPath(file.path) === "design") : [];
+                  return <>{designs.map((design) => <DesignChip key={design.path} path={design.path} onOpen={onOpenDesign!} />)}<ChangedFilesStrip files={files} expanded={Boolean(gitMenuRequest && gitCardSeq === entry.message.seq)} onOpenTurn={() => openTurnDiff(entry.message.seq)} />{gitCardSeq === entry.message.seq && <div className="git-changes-slot" ref={setGitCardTarget} />}</>;
                 })()}
                 {entry.message.seq === decisionSeq && decisionCard}
                 {inlineSteps && !busy && lastMessage?.seq === entry.message.seq && inlineSteps.by === entry.message.speaker.id &&

@@ -3,6 +3,7 @@
 // side treats the file as opaque JSON. See the spec, section 2.
 
 import { pathBase } from "./paths.ts";
+import { designName } from "./designId.ts";
 
 export type ArtifactKind = "html" | "svg" | "markdown" | "design";
 
@@ -143,10 +144,15 @@ export function upsertFromFile(file: ArtifactFile, path: string, version: NewVer
   if (existing) {
     const next = addVersion(file, existing.id, version);
     const artifact = next.file.artifacts.find((a) => a.id === existing.id) ?? existing;
+    // Two designs are two rows the same kind: the folder's name is what tells them apart.
+    if (kind === "design" && artifact.title !== designName(path)) {
+      const renamed = { ...artifact, title: designName(path) };
+      return { file: { version: 1, artifacts: next.file.artifacts.map((a) => (a.id === renamed.id ? renamed : a)) }, artifact: renamed, added: next.file !== file };
+    }
     return { file: next.file, artifact, added: next.file !== file };
   }
   const made = addArtifact(file, newId, kind, version);
-  const artifact = { ...made.artifact, path };
+  const artifact = { ...made.artifact, path, ...(kind === "design" ? { title: designName(path) } : {}) };
   return { file: { version: 1, artifacts: [...file.artifacts, artifact] }, artifact, added: true };
 }
 

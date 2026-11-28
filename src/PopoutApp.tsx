@@ -22,6 +22,7 @@ import { SharedBrowser } from "./SharedBrowser";
 import { RightBrowser } from "./RightBrowser";
 import { RightDashboard } from "./RightDashboard";
 import { RightFilesTab } from "./RightFiles";
+import { DesignPanel } from "./DesignPanel";
 import { RightPhone } from "./RightPhone";
 import { RightWorktreesTab } from "./RightWorktrees";
 import { DEFAULT_LANDING_TEXTURE } from "./settings";
@@ -566,6 +567,9 @@ function TabBody({ snapshot, backend, route, title, url, rows, taskRows, taskPro
   }
   if (tabKind === "plan") {
     return <div className="right-panel-empty"><p className="muted">This thread's plan is in the main Deck window, where you can approve or stop it.</p><button type="button" className="popout-return" onClick={() => window.close()}>Return to Deck</button></div>;
+  }
+  if (tabKind === "design") {
+    return <DesignPanel designPath={snapshot.designPath} />;
   }
   if (tabKind === "phone") {
     return <RightPhone phone={backend.phone} visible />;

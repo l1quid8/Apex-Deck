@@ -6,10 +6,9 @@
 // This commit is the identity and the opening; the canvas renderer, the edit
 // commands and prototype playback land on top of it.
 
-import { designName, designWhere, type PanelTab } from "./rightPanelModel";
+import { designName, designWhere } from "./rightPanelModel";
 
-export function DesignPanel({ tab }: { tab: PanelTab }) {
-  const designPath = tab.designPath ?? "";
+export function DesignPanel({ designPath = "" }: { designPath?: string }) {
   if (!designPath) {
     return (
       <div className="design-panel">

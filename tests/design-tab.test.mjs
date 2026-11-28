@@ -107,3 +107,20 @@ test('writing a design opens it only when that takes nothing away', () => {
   assert.equal(opensItself({ ...quiet, dismissed: true }), false);
   assert.equal(opensItself({ ...quiet, autoOpen: false }), false);
 });
+
+test('two designs are told apart by their folder, not by the word Design', () => {
+  const version = (seq) => ({ source: '{"pages":[]}', by: 'b1', seq, at: seq });
+  const home = upsertFromFile(EMPTY_ARTIFACTS, "design/Home/canvas.json", version(1), "a1");
+  const both = upsertFromFile(home.file, "design/Phone/canvas.json", version(2), "a2");
+  assert.deepEqual(both.file.artifacts.map((a) => a.title), ["Home", "Phone"]);
+  assert.notEqual(KIND_LABEL.design, both.file.artifacts[0].title, 'the generic label is not a name');
+});
+
+test('a design keeps its name on Windows paths and through a new version', () => {
+  const version = (seq) => ({ source: '{"pages":[]}', by: 'b1', seq, at: seq });
+  const made = upsertFromFile(EMPTY_ARTIFACTS, "C:\\work\\Checkout\\canvas.json", version(1), "a1");
+  assert.equal(made.file.artifacts[0].title, "Checkout");
+  const again = upsertFromFile(made.file, "C:\\work\\Checkout\\canvas.json", version(2), "a2");
+  assert.equal(again.file.artifacts.length, 1, 'a second write is a version, not a second design');
+  assert.equal(again.file.artifacts[0].title, "Checkout");
+});
