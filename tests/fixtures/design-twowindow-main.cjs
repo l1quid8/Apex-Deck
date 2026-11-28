@@ -9,6 +9,9 @@ let win;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const run = (w, js) => w.webContents.executeJavaScript(js, true);
 
+async function errorsOf(w) {
+  try { return await run(w, "JSON.stringify(window.__errs || [])"); } catch (error) { return String(error); }
+}
 async function waitFor(w, js, label) {
   for (let i = 0; i < 160; i += 1) {
     if (await run(w, js)) return true;
@@ -78,7 +81,7 @@ app.whenReady().then(async () => {
     const chat = wins.chat;
     await waitFor(chat, "document.querySelector('.design-chip') !== null", "chip");
     await run(chat, "document.querySelector('.design-chip').click(); true");
-    await waitFor(win, "(document.querySelector('.design-title') || {}).textContent === 'Phone'", "phone from chat");
+    await waitFor(win, "(document.querySelector('.design-title') || {}).textContent === 'Home'", "home from chat");
     const afterChat = JSON.parse(await run(win, composerState));
 
     console.log(JSON.stringify({ homeWindowClosed, afterTool, afterArtifacts, afterChat }));

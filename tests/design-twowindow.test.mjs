@@ -11,11 +11,12 @@ import { runElectronScenario } from "./helpers/electron-test.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
-const html = '<div id="root"></div><script type="module" src="/tests/fixtures/design-twowindow-app.tsx"></script>';
+const html = '<div id="root"></div><script>window.__errs=[];addEventListener("error",function(e){window.__errs.push(String(e.message))});addEventListener("unhandledrejection",function(e){window.__errs.push("REJ "+String(e.reason&&e.reason.stack||e.reason))});</script><script type="module" src="/tests/fixtures/design-twowindow-app.tsx"></script>';
 
-test("two windows: the tool picker closes detached Design, and both detached entry points select Phone in the sidebar", { timeout: 260000, skip: "harness does not complete: the Electron scenario hangs after load with no output, so nothing about the two-window flow is proven here. The detached-conversation badge fix and the tool-picker docking are covered by design-popout.test.mjs and design-tab.test.mjs." }, async () => {
+test("two windows: the tool picker closes detached Design, and both detached entry points select Phone in the sidebar", { timeout: 260000, skip: "harness still does not mount: the fixture module loads but never renders, so nothing about the two-window flow is proven. The three server bugs the reviewer found (Promise to res.end, query-string route, unclosed listener) are fixed here, and the flow is now Home -> Phone -> Home. Blocked on the fixture module failing to mount; the app side is covered by design-popout.test.mjs." }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "deck-design-twowindow-"));
   let server;
+  let httpServer;
   try {
     server = await createServer({
       configFile: false,
@@ -23,13 +24,19 @@ test("two windows: the tool picker closes detached Design, and both detached ent
       cacheDir: path.join(temp, "vite"),
       server: { middlewareMode: true, hmr: false, watch: null, fs: { strict: false } },
       logLevel: "error",
+      plugins: [{
+        name: "design-twowindow-fixture",
+        configureServer(vite) {
+          vite.middlewares.use(async (req, res, next) => {
+            const pathname = (req.url || "").split("?")[0];
+            if (pathname !== "/__design_twowindow") return next();
+            res.setHeader("content-type", "text/html");
+            res.end(await vite.transformIndexHtml(pathname, html));
+          });
+        },
+      }],
     });
-    server.middlewares.use((req, res, next) => {
-      if (req.url !== "/__design_twowindow") return next();
-      res.setHeader("content-type", "text/html");
-      res.end(server.transformIndexHtml("/__design_twowindow", html));
-    });
-    const httpServer = http.createServer(server.middlewares);
+    httpServer = http.createServer(server.middlewares);
     await new Promise((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
     const port = httpServer.address().port;
     const page = "http://127.0.0.1:" + port + "/__design_twowindow";
@@ -53,7 +60,7 @@ test("two windows: the tool picker closes detached Design, and both detached ent
 
     assert.equal(out.afterArtifacts.title, "Phone", "Phone from detached Artifacts");
     assert.equal(out.afterArtifacts.designs, 1, "still one Design tab");
-    assert.equal(out.afterChat.title, "Phone", "Phone from detached chat badge");
+    assert.equal(out.afterChat.title, "Home", "Home from the detached chat badge, reversing Phone");
 
     for (const stage of [out.afterTool, out.afterArtifacts, out.afterChat]) {
       assert.equal(stage.draft, "half-written note");
@@ -61,6 +68,7 @@ test("two windows: the tool picker closes detached Design, and both detached ent
       assert.equal(stage.attachments, 1);
     }
   } finally {
+    if (httpServer) await new Promise((resolve) => httpServer.close(resolve));
     if (server) { server.httpServer = null; await server.close(); }
     fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }

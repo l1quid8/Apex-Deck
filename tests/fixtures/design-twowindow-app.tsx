@@ -41,6 +41,14 @@ const ARTIFACTS: any = {
 };
 
 (window as any).__closed = [];
+/** The detached conversation's turn wrote Home, so its badge proves a Phone -> Home switch. */
+const conversationSnapshot: any = { ...snapshot, changes: [{ seq: 0, by: "bot", path: "design/Home/canvas.json", added: 1, removed: 0 }] };
+const conversationBackend: any = {
+  ...backend,
+  roomCreate: async () => ({ ...conversationSnapshot, usage: {}, changes: conversationSnapshot.changes }),
+  roomState: async () => ({ recovery_seq: 1, snapshot: conversationSnapshot, active: [], approvals: [] }),
+};
+
 const popout = (window as any).__popout;
 (window as any).apexDeck = {
   popout: {
@@ -55,7 +63,7 @@ function Conversation({ onOpenDesign }: { onOpenDesign: (path: string) => void }
       pane={{ id: "one", workspaceId: "w1", kind: "chat", title: "T" }}
       cwd="/tmp/project"
       agents={[bot as any]}
-      backend={backend}
+      backend={conversationBackend}
       focused
       visible
       attach
