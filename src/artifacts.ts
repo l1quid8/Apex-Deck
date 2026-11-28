@@ -2,7 +2,7 @@
 // version. Saved beside the thread in rooms/<id>.artifacts.json; the desktop
 // side treats the file as opaque JSON. See the spec, section 2.
 
-import "./paths.ts";
+import { pathBase } from "./paths.ts";
 
 export type ArtifactKind = "html" | "svg" | "markdown" | "design";
 
@@ -122,10 +122,10 @@ export function addVersion(file: ArtifactFile, artifactId: string, version: NewV
 /** The kind a file can open as, from its extension; null when it can't. */
 export function kindForPath(path: string): ArtifactKind | null {
   // A design is one artifact per folder, opened from the canvas file that names its artboards.
-  if (/(^|\/)canvas\.json$/i.test(path)) return "design";
+  if (pathBase(path).toLowerCase() === "canvas.json") return "design";
   // An artboard belongs to its design. Listing one row per file would bury the design itself.
   if (/\.dc\.html$/i.test(path)) return null;
-  const ext = path.match(/\.([A-Za-z]+)$/)?.[1]?.toLowerCase();
+  const ext = pathBase(path).match(/\.([A-Za-z]+)$/)?.[1]?.toLowerCase();
   if (ext === "html" || ext === "htm") return "html";
   if (ext === "svg") return "svg";
   if (ext === "md" || ext === "markdown") return "markdown";
@@ -229,4 +229,15 @@ export function artifactAutoOpen(): boolean {
 
 export function setArtifactAutoOpen(on: boolean) {
   try { localStorage.setItem(AUTO_OPEN_KEY, on ? "on" : "off"); } catch { /* not saved */ }
+}
+
+/**
+ * Whether something a bot just wrote may open itself beside the chat. It may
+ * when its pane is already open, or when the person has not dismissed it, is
+ * not typing, the window is wide enough to share, and auto-open is on. A
+ * design tab follows the same rule as an artifact: writing one is not consent
+ * to take the screen.
+ */
+export function opensItself(at: { wasOpen: boolean; autoOpen: boolean; dismissed: boolean; typing: boolean; roomy: boolean }): boolean {
+  return at.wasOpen || (at.autoOpen && !at.dismissed && !at.typing && at.roomy);
 }

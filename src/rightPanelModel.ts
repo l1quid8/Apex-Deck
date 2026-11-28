@@ -3,7 +3,7 @@
 // for adding, closing and reordering them. No interface code, so it can be
 // tested on its own. Dashboard and Tasks are always there, first and second.
 
-import "./paths.ts";
+import { pathBase, pathDir, splitPathName, trimTrailingSlash } from "./paths.ts";
 
 export type TabKind = "dashboard" | "tasks" | "details" | "artifacts" | "design" | "browser" | "assistantbrowser" | "files" | "worktrees" | "phone" | "terminal" | "plan";
 /** `designPath` is the design folder a Design tab is showing. There is one Design
@@ -56,16 +56,15 @@ export function openDesignTab(s: RightPanelState, designPath: string, now: numbe
 
 /** The name a design shows: the folder's own name, the way a file shows its name. */
 export function designName(designPath: string): string {
-  const parts = designPath.replace(/\/+$/, "").split("/").filter(Boolean);
-  const folder = parts[parts.length - 1] === "canvas.json" ? parts[parts.length - 2] : parts[parts.length - 1];
+  const trimmed = trimTrailingSlash(designPath);
+  const folder = pathBase(trimmed).toLowerCase() === "canvas.json" ? splitPathName(trimmed).folder : pathBase(trimmed);
   return folder || "Design";
 }
 
 /** The part of the path above the design, for the line under its name. */
 export function designWhere(designPath: string): string {
-  const parts = designPath.replace(/\/+$/, "").split("/").filter(Boolean);
-  const at = parts[parts.length - 1] === "canvas.json" ? parts.length - 2 : parts.length - 1;
-  return parts.slice(0, at).join("/");
+  const trimmed = trimTrailingSlash(designPath);
+  return pathBase(trimmed).toLowerCase() === "canvas.json" ? pathDir(pathDir(trimmed)) : pathDir(trimmed);
 }
 
 /** Fill the work area, or go back to docked. Filling also opens a closed panel. */

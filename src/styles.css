@@ -2092,6 +2092,12 @@ button.icon.small { min-width: 26px; min-height: 26px; }
 .turn-files-row .minus { color: var(--minus, #c45454); }
 .turn-files-turn { padding: 3px 8px; background: transparent; border: 0; color: var(--muted); font-size: 12px; cursor: pointer; text-align: left; }
 .turn-files-turn:hover { color: inherit; text-decoration: underline; }
+.design-chip { display: inline-flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 10px; background: transparent; border: 1px solid var(--line); border-radius: var(--radius); color: var(--muted); font-size: 12px; line-height: 20px; cursor: pointer; }
+.design-chip:hover { color: inherit; border-color: var(--accent); }
+.design-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.design-chip-mark { color: var(--accent); font-size: 13px; line-height: 1; }
+.design-chip-name { color: inherit; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
+.design-chip-what { opacity: 0.7; }
 .quote-preview { display: flex; flex-direction: column; align-items: stretch; margin-bottom: 8px; border: 1px solid var(--line); background: var(--panel-2); border-radius: var(--radius); }
 .quote-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 8px 10px 6px; }
 .quote-count { font-size: 12px; font-weight: 600; color: var(--muted); white-space: nowrap; }

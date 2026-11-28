@@ -42,6 +42,7 @@ import type { AllowedRule, Curation, NextStep, PlanRun, PlanWindow, RevertPlan, 
 import { resolveMessage, type MessageTarget } from "./globalSearch.ts";
 import { QuickResets } from "./PlanResets";
 import { ArtifactButton, type CodeChoice } from "./ArtifactButton";
+import { DesignChip } from "./DesignChip";
 import { CodeRunBox, RunButton, outputForMessage } from "./CodeRunBox";
 import { commandFrom, isRunnable } from "./codeRun.ts";
 import { useCodeRuns } from "./useCodeRuns.ts";
@@ -50,7 +51,7 @@ import { parseBlocks } from "./markdownText";
 import { ModDock, useMods } from "./ModView";
 import { modHost } from "./mods/host";
 import { ArtifactsPanel, DEFAULT_VIEW, type ArtifactsHost, type PanelView } from "./ArtifactsPanel";
-import { EMPTY_ARTIFACTS, MAX_SOURCE, addArtifact, addVersion, codeChoices, kindForPath, kindOf, pickVersion, readArtifacts, artifactAutoOpen, upsertFromFile, fromReply, type ArtifactFile } from "./artifacts";
+import { EMPTY_ARTIFACTS, MAX_SOURCE, addArtifact, addVersion, codeChoices, kindForPath, kindOf, pickVersion, opensItself, readArtifacts, artifactAutoOpen, upsertFromFile, fromReply, type ArtifactFile } from "./artifacts";
 import { parseServerRequests, resolveServerRequests } from "./serverRequests";
 import { findServerUrls, isLocalHost, normalizeAddress } from "./previewAddress";
 import { applyHistoryChange, historyConfirmation, planHistoryChange, retryBot } from "./threadHistoryActions";
@@ -2404,11 +2405,15 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     return () => window.clearTimeout(timer);
   }, [artifactGlow]);
   const announceArtifact = (artifactId: string, n: number) => {
+    // A design is not a document to read: it opens in the Design tab. Same
+    // checks either way — writing one is not consent to take the screen.
+    const artifact = latestArtifacts.current.artifacts.find((item) => item.id === artifactId);
+    const designPath = artifact?.kind === "design" ? artifact.path : null;
+    const open = () => { if (designPath && onOpenDesign) onOpenDesign(designPath); else showVersion(artifactId, n); };
     const typing = Date.now() - lastComposerKey.current < 2000;
-    if (panelWasOpen.current) { showVersion(artifactId, n); return; }
     // In the side panel, only open it where it hides nothing and covers nothing.
     const roomy = artifactsHost ? artifactsHost.free && !artifactsHost.overlay && artifactsHost.target === pane.id : !narrow;
-    if (artifactAutoOpen() && !panelDismissed.current && !typing && roomy) { showVersion(artifactId, n); return; }
+    if (opensItself({ wasOpen: panelWasOpen.current, autoOpen: artifactAutoOpen(), dismissed: panelDismissed.current, typing, roomy })) { open(); return; }
     setUnseenArtifacts((count) => count + 1);
     setArtifactGlow(Date.now());
   };
@@ -2425,8 +2430,6 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         const out = upsertFromFile(latestArtifacts.current, path, { source, by: bot, seq: null, at: Date.now() }, `art-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`);
         if (!out.added) return;
         changeArtifacts(out.file);
-        // A design is not a document to read: it opens in the Design tab.
-        if (out.artifact?.kind === "design") { onOpenDesign?.(path); return; }
         if (out.artifact) announceArtifactLatest.current(out.artifact.id, out.artifact.versions.length);
       }, () => {});
     }
@@ -4092,7 +4095,8 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                 {(() => {
                   const files = turnFiles.get(entry.message.seq);
                   if (!files?.length) return null;
-                  return <><ChangedFilesStrip files={files} expanded={Boolean(gitMenuRequest && gitCardSeq === entry.message.seq)} onOpenTurn={() => openTurnDiff(entry.message.seq)} />{gitCardSeq === entry.message.seq && <div className="git-changes-slot" ref={setGitCardTarget} />}</>;
+                  const design = files.find((file) => kindForPath(file.path) === "design");
+                  return <>{design && onOpenDesign && <DesignChip path={design.path} onOpen={onOpenDesign} />}<ChangedFilesStrip files={files} expanded={Boolean(gitMenuRequest && gitCardSeq === entry.message.seq)} onOpenTurn={() => openTurnDiff(entry.message.seq)} />{gitCardSeq === entry.message.seq && <div className="git-changes-slot" ref={setGitCardTarget} />}</>;
                 })()}
                 {entry.message.seq === decisionSeq && decisionCard}
                 {inlineSteps && !busy && lastMessage?.seq === entry.message.seq && inlineSteps.by === entry.message.speaker.id &&

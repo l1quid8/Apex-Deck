@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as model from '../src/rightPanelModel.ts';
-import { EMPTY_ARTIFACTS, KIND_LABEL, kindForPath, upsertFromFile } from '../src/artifacts.ts';
+import { EMPTY_ARTIFACTS, KIND_LABEL, kindForPath, opensItself, upsertFromFile } from '../src/artifacts.ts';
 
 const { designName, designWhere } = model;
 
@@ -88,4 +88,22 @@ test('a design shows its folder name, not the canvas file', () => {
   assert.equal(designName("canvas.json"), "Design");
   assert.equal(designWhere("design/home/canvas.json"), "design");
   assert.equal(designWhere("canvas.json"), "");
+});
+
+test('a Windows path is the same design as a POSIX one', () => {
+  assert.equal(kindForPath("C:\\work\\Home\\canvas.json"), "design");
+  assert.equal(kindForPath("C:\\work\\Home\\Login.dc.html"), null);
+  assert.equal(kindForPath("C:\\work\\notes\\readme.md"), "markdown");
+  assert.equal(designName("C:\\work\\Home\\canvas.json"), "Home");
+  assert.equal(designWhere("C:\\work\\Home\\canvas.json"), "C:\\work");
+});
+
+test('writing a design opens it only when that takes nothing away', () => {
+  const quiet = { wasOpen: false, autoOpen: true, dismissed: false, typing: false, roomy: true };
+  assert.equal(opensItself(quiet), true);
+  assert.equal(opensItself({ ...quiet, wasOpen: true, typing: true, roomy: false, autoOpen: false }), true);
+  assert.equal(opensItself({ ...quiet, typing: true }), false);
+  assert.equal(opensItself({ ...quiet, roomy: false }), false);
+  assert.equal(opensItself({ ...quiet, dismissed: true }), false);
+  assert.equal(opensItself({ ...quiet, autoOpen: false }), false);
 });
