@@ -3477,7 +3477,13 @@ export function App() {
                 ?? panel.tabs.find((t) => t.kind === "design")?.designPath ?? "");
             }} onPopout={(tabId) => popOutTab(tabId)} onPopoutDragOut={(tabId, x, y) => popOutTab(tabId, { x: Math.round(x - 380), y: Math.round(y - 60), width: 760, height: 560 })} taskAttention={{ count: workspaceTaskRows.filter(row => row.group === 'waiting').length, details: workspaceTaskRows.filter(row => row.group === 'waiting').map(row => `${row.assistantName} · ${row.projectName}: ${row.title}`).join("\n") }} bodies={{
               dashboard: (_tab, visible) => <RightDashboard rows={dashboardRows} onOpen={openDashboard} visible={visible && detailsOpen} />,
-              design: (tab) => <DesignPanel designPath={tab.designPath} />,
+              design: (tab) => {
+                const pane = listed.find((item) => item.id === focusedPane);
+                const workspace = workspaces.find((item) => item.id === (pane?.workspaceId ?? activeWorkspace)) ?? null;
+                let route: Backend | null = null;
+                try { if (workspace) route = hostBackend(workspaceHost(workspace)); } catch { /* the panel shows the offline state */ }
+                return <DesignPanel designPath={tab.designPath} cwd={chatFolder(pane, workspace) || null} backend={route} />;
+              },
               tasks: () => <WorkspaceTasks profiles={profiles} delegationTargets={workspaceDelegationTargets} onCreateWorkerThread={createTaskWorkerThread} rows={workspaceTaskRows} problems={workspaceTaskProblems} personalSources={workspacePersonalSources} backendForRow={row => { try { return hostBackend(row.routeHostId); } catch { return null; } }} renderDetail={row => {
                 let route: Backend | null = null; try { route = hostBackend(row.routeHostId); } catch { /* Keep the last known owner visible. */ }
                 return <WorkspaceTaskDetails key={row.key} row={row} backend={route} profiles={profiles} panes={viewPanes}

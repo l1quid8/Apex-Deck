@@ -3548,6 +3548,26 @@ div.ws-name:focus-visible { outline: 2px solid var(--accent); outline-offset: 1p
 .design-empty { margin: auto; padding: 24px; max-width: 32ch; text-align: center; color: var(--muted); }
 .design-empty p { margin: 0 0 6px; }
 .design-hint { color: var(--muted); font-size: 12px; }
+.design-toolbar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.design-page { background: var(--panel-2); color: inherit; border: 1px solid var(--line); border-radius: var(--radius); padding: 4px 8px; font-size: 12px; min-height: 28px; }
+.design-page-label { font-size: 12px; color: var(--muted); }
+.design-count { font-size: 12px; color: var(--muted); }
+.design-zoom { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; }
+.design-zoom button { min-width: 28px; min-height: 28px; padding: 0 8px; background: transparent; border: 1px solid var(--line); border-radius: var(--radius); color: var(--muted); font-size: 12px; cursor: pointer; }
+.design-zoom button:hover:not(:disabled) { color: inherit; border-color: var(--accent); }
+.design-zoom button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.design-zoom button:disabled { opacity: 0.4; cursor: default; }
+.design-zoom span { font-size: 12px; color: var(--muted); min-width: 40px; text-align: center; font-variant-numeric: tabular-nums; }
+.design-stage.is-canvas { display: block; padding: 0; overflow: hidden; }
+.design-scroll { height: 100%; overflow: auto; padding: 16px; }
+.design-canvas { position: relative; }
+.design-board { position: absolute; }
+.design-board-clip { width: 100%; height: 100%; overflow: hidden; border-radius: 6px; background: #fff; outline: 1px solid var(--line); }
+.design-board.selected .design-board-clip { outline: 2px solid var(--accent); }
+.design-board-frame { display: block; border: 0; background: #fff; transform-origin: 0 0; }
+.design-board-label { position: absolute; top: -16px; left: 0; font-size: 11px; line-height: 14px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.design-board-note { display: grid; place-items: center; height: 100%; padding: 12px; color: var(--muted); font-size: 12px; text-align: center; }
+.design-note { padding: 0 12px 10px; margin: 0; }
 .artifacts-list { padding: 12px; display: flex; flex-direction: column; gap: 4px; }
 .artifacts-list button { display: flex; align-items: center; gap: 12px; width: 100%; padding: 9px 10px; text-align: left; background: transparent; border-color: transparent; }
 .artifacts-list button:hover { background: var(--panel-2); }
