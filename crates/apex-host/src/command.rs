@@ -1462,8 +1462,10 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 259);
+        assert_eq!(names.len(), 261);
         for name in [
+            "design_read",
+            "design_save",
             "session_save_layout",
             "search_open",
             "search",
