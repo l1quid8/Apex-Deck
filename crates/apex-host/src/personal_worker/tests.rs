@@ -3518,15 +3518,33 @@ fn prompt_explains_how_to_hand_off_to_a_named_new_thread() {
 #[tokio::test]
 async fn frozen_design_reaches_new_and_existing_worker_threads() {
     use crate::personal_handoff::{HandoffDraftProposal, HandoffSelectInput, HandoffSelection, HandoffSlot};
-    for new_thread in [false, true] {
+    for (new_thread, same_tree, attached) in [(false, true, false), (true, false, true), (true, false, false)] {
         let f = Fixture::new();
         let project = f.project_chat(crate::personal_workspace::ProjectTools::Full);
         f.full_access();
         let mut design = serde_json::json!({
-            "host":project.host_id, "cwd":"/different-worktree", "designPath":"ui/canvas.json",
+            "host":project.host_id, "cwd":if same_tree { project.cwd.as_str() } else { "/different-worktree" }, "designPath":"ui/canvas.json",
             "pageId":"home", "artboardId":"phone", "selection":{"selector":"#cta"},
             "dirty":true, "files":{"ui/canvas.json":"{}", "ui/phone.html":"<button id='cta'>Go</button>"}
         });
+        if !same_tree && !attached {
+            let view = serde_json::from_value(serde_json::json!({"hostId":project.host_id, "design":design})).unwrap();
+            let accepted = f.host.personal_send_with_context(&f.id, "unrelated", "hello", Some(view)).unwrap();
+            let assistant = f.get();
+            let event = assistant.events.iter().find(|e| e.id == accepted.event_id).unwrap();
+            assert!(matches!(&event.source, EventSource::Human { view_context:Some(v), .. } if v.design.is_none()));
+            // Simulate an older saved event with source in a second project.
+            // Access to both projects does not grant cross-worktree transfer.
+            f.host.change_assistant(&f.id, |assistant| {
+                let mut origin = assistant.projects[0].clone();
+                origin.project.workspace_id = "source".into();
+                origin.project.cwd = "/different-worktree".into();
+                assistant.projects.push(origin);
+                Ok(())
+            }).unwrap();
+        }
+        if attached { design["explicitlyAttached"] = serde_json::json!(true); }
+        if new_thread { design["files"]["ui/phone.html"] = serde_json::json!("☀".repeat(40_000)); }
         let board = design["files"]["ui/phone.html"].as_str().unwrap().to_owned();
         if new_thread {
             use sha2::{Digest, Sha256};
@@ -3537,6 +3555,7 @@ async fn frozen_design_reaches_new_and_existing_worker_threads() {
             }});
             design["files"]["ui/phone.html"] = serde_json::json!("");
             let mut stale = design.clone();
+            stale["explicitlyAttached"] = serde_json::json!(true);
             stale["attachments"]["ui/phone.html"]["sha256"] = serde_json::json!("0".repeat(64));
             let stale_view = serde_json::from_value(serde_json::json!({"hostId":project.host_id, "design":stale})).unwrap();
             assert!(f.host.personal_send_with_context(&f.id,"stale-design","Review this",Some(stale_view)).is_err());
@@ -3544,6 +3563,17 @@ async fn frozen_design_reaches_new_and_existing_worker_threads() {
         let view = serde_json::from_value(serde_json::json!({"hostId":project.host_id,"design":design})).unwrap();
         let words = "Delegate a read-only review of this design.";
         let source = f.host.personal_send_with_context(&f.id, "design-send", words, Some(view)).unwrap();
+        if !attached {
+            // New sends drop ambient source, even in an assigned worktree.
+            // Restored events created by older hosts still carry that source.
+            f.host.change_assistant(&f.id, |assistant| {
+                let event = assistant.events.iter_mut().find(|e| e.id == source.event_id).unwrap();
+                let EventSource::Human { view_context:Some(view), .. } = &mut event.source else { panic!("missing view") };
+                assert!(view.design.is_none());
+                view.design = Some(serde_json::from_value(design.clone()).unwrap());
+                Ok(())
+            }).unwrap();
+        }
         let mut destination = on_thread(&[]);
         if new_thread {
             let mut session = f.host.store().session().unwrap().unwrap();
@@ -3572,6 +3602,11 @@ async fn frozen_design_reaches_new_and_existing_worker_threads() {
         let evidence = task.result_data.as_ref().unwrap()["delegationContext"].as_array().unwrap().last().unwrap();
         assert_eq!(task.original_request, words);
         assert_eq!(task.destination.as_ref().unwrap().new_thread, new_thread);
+        if !same_tree && !attached {
+            assert!(task.result_data.as_ref().unwrap()["delegationContext"].as_array().unwrap().iter().all(|e| e.get("designSnapshot").is_none()));
+            assert_eq!(f.host.design_worker_files(&task, "inspector-copy").unwrap(), "");
+            continue;
+        }
         assert_eq!(evidence["designSnapshot"]["files"], design["files"]);
         assert_eq!(evidence["designSnapshot"]["selection"], design["selection"]);
         assert_eq!(evidence["designSnapshot"]["revision"].as_str().unwrap().len(), 64);

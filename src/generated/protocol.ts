@@ -345,6 +345,7 @@ export type DesignContext = {
   cwd: string;
   designPath: string;
   dirty: boolean;
+  explicitlyAttached?: boolean;
   files: Record<string, string>;
   host: string;
   pageId: string;

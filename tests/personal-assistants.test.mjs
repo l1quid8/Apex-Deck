@@ -228,8 +228,8 @@ test('handoff commands require capability and retain the authenticated assistant
  assert.equal(f.collection.snapshot().selected.hostId,'beta');
 });
 
-test('Alfred freezes the visible design on the normal send and keeps sources on their owning machine', async () => {
-  const { publishDesignContext } = await import('../src/designContext.ts');
+test('Alfred sends design source only when attached to the message on the owning machine', async () => {
+  const { publishDesignContext, captureDesignContext } = await import('../src/designContext.ts');
   const f = fixture();
   for (const route of Object.values(f.routes)) route.supports = () => true;
   await f.collection.refresh();
@@ -238,9 +238,15 @@ test('Alfred freezes the visible design on the normal send and keeps sources on 
     selection: { selector: '#save' }, dirty: true, files: { [page]: '{}', 'study/phone.html': '<button id="save">first</button>' } };
   const clear = publishDesignContext(design);
   try {
-    await f.collection.lane(ref('mac')).send('Delegate a build from this');
+    const lane = f.collection.lane(ref('mac'));
+    await lane.send('hello');
+    assert.equal(f.calls.at(-1)[2].viewContext?.design, undefined);
+    const attached = captureDesignContext(lane.designRoute, lane.ref.hostId);
     design.files['study/phone.html'] = 'edited later';
-    const sent = f.calls.find(([,cmd]) => cmd === 'personal_send')[2];
+    await lane.send('Delegate a build from this', attached);
+    const sent = f.calls.at(-1)[2];
+    assert.equal(sent.viewContext.design.explicitlyAttached, true);
+    await assert.rejects(f.collection.lane(ref('beta')).send('Wrong machine', attached), /another machine/);
     assert.equal(sent.text, 'Delegate a build from this');
     assert.equal(sent.viewContext.design.host, 'mac');
     assert.equal(sent.viewContext.design.files['study/phone.html'], '<button id="save">first</button>');

@@ -1,4 +1,4 @@
-import { captureDesignContext, stageDesignContext } from "./designContext.ts";
+import { stageDesignContext, type CapturedDesign } from "./designContext.ts";
 import { completeCommand, type BoundCommandArgs, type HostCommandArgs } from "./daemon/requests.ts";
 import { useEffect, useRef, useState } from "react";
 import { browserCaller } from "./browserTabs.ts";
@@ -219,8 +219,8 @@ export class PersonalAssistantsCollection {
         if (!this.rows.get(key)?.assistant.projects?.some(binding => projectIdentityKey(binding.project) === identity)) throw new Error("This project is no longer assigned to this assistant. Refresh its projects before reading memory.");
       },
     });
-    const sendContext = async () => {
-      const captured = captureDesignContext(row.routeHostId, row.ref.hostId);
+    const sendContext = async (captured?: CapturedDesign) => {
+      if (captured && captured.host !== row.ref.hostId) throw new Error("This design belongs to another machine.");
       if (captured && route.supports?.("design_context_v1") !== true) throw new Error("Update the assistant host to send the open design.");
       if (route.supports?.("assistant_live_context_v1") !== true) return {};
       const value = this.options.viewContext?.(row.routeHostId, row.ref.hostId, row.ref);
@@ -245,7 +245,7 @@ export class PersonalAssistantsCollection {
         saved.set(id, put);
         return put;
       });
-      return { viewContext: { ...view, hostId: row.ref.hostId, design } };
+      return { viewContext: { ...view, hostId: row.ref.hostId, design: { ...design, explicitlyAttached: true } } };
     };
     const view = this.options.viewContext?.(row.routeHostId,row.ref.hostId,row.ref);
     const currentThread = this.options.currentThread?.(row.routeHostId,row.ref.hostId,row.ref);
@@ -255,7 +255,8 @@ export class PersonalAssistantsCollection {
       ref: { ...row.ref }, draftKey: key, attachmentKey: key,
       currentThread: permittedThread && currentThread ? {...currentThread,project:currentThread.project && {...currentThread.project}} : undefined,
       name: row.assistant.name, assistant: row.assistant, hostName: this.hosts.get(row.routeHostId)?.name ?? row.routeHostId, offline: this.offline(row), problem: this.hosts.get(row.routeHostId)?.problem,
-      send: async text => after("personal_send", { requestId: request(), text, ...await sendContext() }),
+      designRoute: route.supports?.("design_context_v1") && route.supports?.("assistant_live_context_v1") ? row.routeHostId : undefined,
+      send: async (text, design) => after("personal_send", { requestId: request(), text, ...await sendContext(design) }),
       answerResponsibility: (messageId, text) => after("personal_send", {
         requestId: 'watch-decision:' + messageId, text,
       }),

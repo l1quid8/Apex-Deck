@@ -627,8 +627,11 @@ impl crate::host::Host {
             contexts.push(serde_json::to_value(context).map_err(|e|e.to_string())?);
         }
         if let EventSource::Human { view_context: Some(view), .. } = &event.source {
-            if let Some(design) = &view.design {
-                contexts.push(json!({"designSnapshot": design.evidence()}));
+            if let Some(design) = view.design.as_ref().filter(|d| d.available_to(assistant)) {
+                let evidence = design.evidence();
+                if crate::personal_design::worker_can_read(&evidence, &input.project.host_id, &input.project.cwd) {
+                    contexts.push(json!({"designSnapshot": evidence}));
+                }
             }
         }
         plan.preparation.context = Some(json!(contexts));

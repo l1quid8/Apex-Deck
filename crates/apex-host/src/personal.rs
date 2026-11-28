@@ -1466,10 +1466,14 @@ impl crate::Host {
         self.personal_send_with_context(id, request_id, text, None)
     }
 
-    pub(crate) fn personal_send_with_context(&self, id: &str, request_id: &str, text: &str, view_context: Option<PersonalViewContext>) -> Result<Accepted, String> {
+    pub(crate) fn personal_send_with_context(&self, id: &str, request_id: &str, text: &str, mut view_context: Option<PersonalViewContext>) -> Result<Accepted, String> {
         let text = message_text(text)?;
-        if let Some(view) = &view_context {
+        if let Some(view) = &mut view_context {
             let assistant = self.personal_get(id)?;
+            // Older clients sent ambient editor state even for unrelated chats.
+            if view.design.as_ref().is_some_and(|design| !design.explicitly_attached) {
+                view.design = None;
+            }
             if let Some(design) = &view.design { design.validate(&assistant.host_id, &self.attachment_dir(id)?)?; }
             if view.host_id != assistant.host_id { return Err("The view context belongs to another machine.".into()); }
             if view.open_thread_ids.len() > 64 || view.followed_thread_ids.len() > 64 || view.open_thread_ids.iter().chain(view.followed_thread_ids.iter()).chain(view.focused_thread_id.iter()).any(|id| id.is_empty() || id.len() > 256) {

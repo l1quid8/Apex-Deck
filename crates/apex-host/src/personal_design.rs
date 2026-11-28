@@ -15,6 +15,8 @@ pub struct DesignContext {
     pub artboard_id: Option<String>,
     pub selection: Option<Value>,
     pub dirty: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicitly_attached: bool,
     pub files: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attachments: BTreeMap<String, DesignAttachment>,
@@ -27,6 +29,13 @@ pub struct DesignAttachment {
 }
 
 impl DesignContext {
+    pub(crate) fn available_to(&self, assistant: &crate::personal::PersonalAssistant) -> bool {
+        self.host == assistant.host_id && (self.explicitly_attached || assistant.projects.iter().any(|binding|
+            binding.tools != crate::personal_workspace::ProjectTools::Off
+                && binding.project.host_id == self.host && binding.project.cwd == self.cwd
+        ))
+    }
+
     pub(crate) fn validate(&self, host_id: &str, dir: &Path) -> Result<(), String> {
         if self.host != host_id
             || self.cwd.is_empty()
@@ -129,6 +138,22 @@ impl DesignContext {
     }
 }
 
+/// Recheck saved evidence at delivery as tasks can predate explicit attachments.
+pub(crate) fn worker_can_read(snapshot: &Value, host: &str, cwd: &str) -> bool {
+    snapshot["host"].as_str() == Some(host)
+        && (snapshot["cwd"].as_str() == Some(cwd) || snapshot["explicitlyAttached"] == true)
+}
+
+pub(crate) fn task_can_read(snapshot: &Value, task: &crate::assistant_tasks::AssistantTask) -> bool {
+    let Some(lineage) = &task.lineage else { return false };
+    let project = &lineage.project;
+    // A coordinator can store the local route alias. The delegation lineage
+    // carries the authenticated machine identity captured during preparation.
+    project.workspace_id == task.owner.workspace_id && project.cwd == task.owner.cwd
+        && (task.owner.host_id == "local" || task.owner.host_id == project.host_id)
+        && worker_can_read(snapshot, &project.host_id, &project.cwd)
+}
+
 impl DesignAttachment {
     pub(crate) fn read(&self, dir: &Path) -> Result<Vec<u8>, String> {
         use std::io::Read;
@@ -165,7 +190,7 @@ impl crate::host::Host {
             .as_ref()
             .and_then(|d| d["delegationContext"].as_array())
             .and_then(|entries| entries.iter().find_map(|e| e.get("designSnapshot")))
-            .filter(|e| e.get("attachments").is_some())
+            .filter(|e| e.get("attachments").is_some() && task_can_read(e, task))
         else {
             return Ok(String::new());
         };

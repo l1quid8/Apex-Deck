@@ -2,6 +2,7 @@ import { AssistantWorkingTurn } from './phone/AssistantWorkingTurn';
 import { ArrowUp } from './phone/icons';
 import './phone/voice-call.css';
 import { ShipOfferCard, useShipOffers } from './ShipOfferCard';
+import { observeDesignContext, captureDesignContext, type CapturedDesign } from './designContext';
 import { useComposerHistory } from "./useComposerHistory";
 import { LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
 import { assistantHistoryTexts } from "./composerHistory";
@@ -179,6 +180,14 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const shownTasks = taskNodes ? (filterWorkspaceId ? taskNodes.filter((item) => item.workspaceId === filterWorkspaceId) : taskNodes).map((item) => item.node) : tasks;
   const filterName = filterWorkspaceId ? names[filterWorkspaceId] ?? 'Project' : '';
   const [text, writeText] = useAssistantComposerDraftState(draftKey, 'text', '');
+  const [attachedDesign, setAttachedDesign] = useAssistantComposerDraftState<CapturedDesign | null>(draftKey, 'attachedDesign', null);
+  const [availableDesign, setAvailableDesign] = useState<{cwd: string; path: string} | null>(null);
+  useEffect(() => observeDesignContext(design => {
+    setAvailableDesign(current => {
+      if (!design?.cwd || design.host !== personal?.designRoute) return null;
+      return current?.cwd === design.cwd && current.path === design.designPath ? current : {cwd: design.cwd, path: design.designPath};
+    });
+  }), [personal?.designRoute]);
   const [replyQuotes, setReplyQuotes] = useAssistantComposerDraftState<(MessageQuote & { laneId: string })[]>(draftKey, 'replyQuotes', []);
   /** A second Reply stacks instead of replacing; exact duplicates are ignored. The first quote fixes the lane. */
   const addReplyQuote = (quote: MessageQuote & { laneId: string }) => {
@@ -186,7 +195,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     setDraftTaskContext(null); onClearTaskContext?.(); setFocus(quote.laneId); setDraftFallback(quote.laneId); requestAnimationFrame(() => composerInput.current?.focus());
   };
   const [attachmentState, setAttachmentState] = useAssistantComposerDraftState<{ paths: string[]; pending: boolean; hasErrors: boolean }>(draftKey, 'attachmentState', { paths: [], pending: false, hasErrors: false });
-  const [attachmentLane, setAttachmentLane] = useAssistantComposerDraftState<string | null>(draftKey, 'attachmentLane', null);
+  const [fileAttachmentLane, setAttachmentLane] = useAssistantComposerDraftState<string | null>(draftKey, 'attachmentLane', null);
+  const attachmentLane = attachedDesign ? PERSONAL : fileAttachmentLane;
   const [draftTaskContext, setDraftTaskContext] = useAssistantComposerDraftState<ApexAgentTaskContext | null | undefined>(draftKey, 'draftTaskContext', undefined);
   const selectedTaskContext = draftTaskContext === undefined ? taskContext : draftTaskContext;
   const [busy, setBusy] = useAssistantComposerDraftState(draftKey, 'busy', false);
@@ -393,7 +403,10 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       try {
         if (capturedTask) await capturedTask.send(outgoing);
         else if (globalReply || sendLane === '*') await onOverview!(outgoing);
-        else if (sendLane === PERSONAL) await personal!.send(outgoing);
+        else if (sendLane === PERSONAL) {
+          await personal!.send(outgoing, attachedDesign ?? undefined);
+          setAttachedDesign(null);
+        }
         else await onReply(sendLane!, outgoing);
         capturedTools?.clear(capturedPaths);
         if (capturedQuotes.length) setReplyQuotes((current) => current === capturedQuotes ? [] : current);
@@ -868,6 +881,14 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       {!phone&&pendingReply&&personal?.cancelReply&&<div className="assistant-reply-progress" role="status"><span>{pendingReplies.length>1?`Replying · ${pendingReplies.length-1} queued`:'Replying…'}</span><button type="button" className="round-send stop" aria-label="Stop reply" onClick={()=>void run(()=>personal.cancelReply!(pendingReply.id))}>■ Stop</button></div>}
       {selectedTaskContext && <div className="assistant-composer-heading"><strong>{selectedTaskContext.project} · {selectedTaskContext.label}</strong><button type="button" onClick={() => { setDraftTaskContext(null); setFocus(null); setDraftFallback(null); onClearTaskContext?.(); }}>New message</button></div>}
       <ApexAgentReplyQuote quotes={replyQuotes} onClear={() => setReplyQuotes([])} onRemove={(index) => setReplyQuotes((list) => list.filter((_, i) => i !== index))} />
+      {!selectedTaskContext && !globalReply && composerLane === PERSONAL && (availableDesign || attachedDesign) && <div className="assistant-composer-heading">
+        {attachedDesign ? <><span title={attachedDesign.cwd}>Attached · {attachedDesign.designPath}</span><button type="button" disabled={busy} onClick={() => setAttachedDesign(null)}>Remove</button></> :
+          <button type="button" disabled={busy} title={`Share ${availableDesign?.cwd}/${availableDesign?.path} with Alfred and workers on this request`} onClick={() => {
+            if (!personal?.designRoute || !personal.ref || !availableDesign) return;
+            const design = captureDesignContext(personal.designRoute, personal.ref.hostId);
+            if (design?.cwd === availableDesign.cwd && design.designPath === availableDesign.path) setAttachedDesign(design);
+          }}>Attach design · {availableDesign?.path}</button>}
+      </div>}
       {phone && planOn && <ComposerPlanControl onPlan={()=>setPlanOn(false)}/>}
       {phone && !embedded ? composerToolsView : <ThreadComposerBox>{composerToolsView}<div className="composer-field">{composerField}</div>{composerControls}</ThreadComposerBox>}
       <div className="apex-agent-all-compose-row" hidden={embedded || (phone && !!assistant && composerLane === PERSONAL && !globalReply && lanes.length <= 1 && !selectedTaskContext && !attachmentLane && !replyQuotes.length)}><small className="apex-agent-muted apex-agent-all-destination">{selectedTaskContext ? `Reply to ${selectedTaskContext.project} · ${selectedTaskContext.label}` : globalReply ? 'About all projects' : (attachmentLane ?? replyQuotes[0]?.laneId ?? target) === PERSONAL ? `To ${personalTag}` : attachmentLane || replyQuotes.length ? `About ${laneNames[attachmentLane ?? replyQuotes[0]!.laneId] ?? 'Project'} · fixed for this reply` : target ? `About ${laneNames[target]}` : ''}{!selectedTaskContext && lanes.length > 1 && !replyQuotes.length && !attachmentLane ? ' · name a project to switch' : ''}{attachmentState.paths.length ? ` · ${attachmentState.paths.length} attachment${attachmentState.paths.length === 1 ? '' : 's'}` : ''}</small>{!phone && <button className="primary apex-agent-all-send" disabled={sendDisabled}>{embedded?<><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-6 6 6-6 6 6"/></svg><span className="sr-only">{busy?'Sending…':'Send'}</span></>:busy ? 'Sending…' : 'Send'}</button>}</div>

@@ -35,7 +35,7 @@ export function captureDesignContext(route: string, hostId: string) {
   return { ...structuredClone(active), cwd: active.cwd, host: hostId };
 }
 
-type CapturedDesign = NonNullable<ReturnType<typeof captureDesignContext>>;
+export type CapturedDesign = NonNullable<ReturnType<typeof captureDesignContext>>;
 
 /** Keep a bounded inline preview and pin the remaining bytes as real assistant
  * attachments. The worker receives its own readable copy of every pinned file. */
