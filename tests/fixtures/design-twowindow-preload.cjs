@@ -1,6 +1,7 @@
-const { contextBridge, ipcRenderer } = require('electron');
-contextBridge.exposeInMainWorld('__popout', {
-  send: (action) => ipcRenderer.send('popout-action', action),
-  onAction: (cb) => { const f = (_e, a) => cb(a); ipcRenderer.on('popout-action', f); return () => ipcRenderer.off('popout-action', f); },
-  close: () => ipcRenderer.send('popout-close'),
+const { contextBridge, ipcRenderer } = require("electron");
+contextBridge.exposeInMainWorld("__popout", {
+  send: (action) => ipcRenderer.send("popout-action", action),
+  onAction: (cb) => ipcRenderer.on("popout-action", (_e, action) => cb("", action)),
+  close: (role) => ipcRenderer.send("popout-close", role),
+  spawn: (role) => ipcRenderer.invoke("popout-spawn", role),
 });

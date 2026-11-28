@@ -1,98 +1,90 @@
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow, ipcMain } = require("electron");
 
-const page = '__PAGE__';
-const preload = '__PRELOAD__';
-let win = null;
-let pop = null;
-let closed = 0;
-const opts = { width: 1280, height: 860, show: false, webPreferences: { preload, contextIsolation: true } };
+const PAGE = "__PAGE__";
+const PRELOAD = "__PRELOAD__";
+const wins = {};
+const gone = {};
+let win;
 
-function spawnPop() {
-  pop = new BrowserWindow({ ...opts, width: 620, height: 760 });
-  void pop.loadURL(page + '?popout=1');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const run = (w, js) => w.webContents.executeJavaScript(js, true);
+
+async function waitFor(w, js, label) {
+  for (let i = 0; i < 160; i += 1) {
+    if (await run(w, js)) return true;
+    await sleep(250);
+  }
+  const dump = await run(w, "document.body.innerHTML.slice(0, 300)").catch(() => "");
+  throw new Error("timeout: " + label + " | body: " + dump);
 }
 
-ipcMain.on('popout-action', (_e, action) => { if (win) win.webContents.send('popout-action', action); });
-ipcMain.on('popout-close', () => { closed += 1; if (pop) { pop.destroy(); pop = null; } });
+async function open(role) {
+  const w = new BrowserWindow({ show: false, width: 1280, height: 900, webPreferences: { preload: PRELOAD, contextIsolation: true, nodeIntegration: false } });
+  gone[role] = false;
+  w.on("closed", () => { gone[role] = true; });
+  wins[role] = w;
+  await w.loadURL(role === "main" ? PAGE : PAGE + "?popout=" + role);
+  return w;
+}
+
+ipcMain.on("popout-action", (_e, action) => { if (win && !win.isDestroyed()) win.webContents.send("popout-action", action); });
+ipcMain.on("popout-close", (_e, role) => { const w = wins[role]; if (w && !w.isDestroyed()) w.destroy(); });
+ipcMain.handle("popout-spawn", async (_e, role) => { await open(role); await sleep(1200); return true; });
+
+const composerState = `JSON.stringify({
+  draft: (document.querySelector('.composer textarea') || {}).value,
+  tldr: (function () { var b = [].slice.call(document.querySelectorAll('button')).filter(function (x) { return x.getAttribute('aria-label') === 'TL;DR mode'; })[0]; return b ? b.getAttribute('aria-pressed') : null; })(),
+  attachments: document.querySelectorAll('.attachments .attachment').length,
+  title: (document.querySelector('.design-title') || {}).textContent,
+  designs: window.fixture.panel.tabs.filter(function (t) { return t.kind === 'design'; }).length,
+  popped: window.fixture.popped.length
+})`;
 
 app.whenReady().then(async () => {
-  win = new BrowserWindow(opts);
-  win.webContents.on('console-message', (_e, _l, message) => console.log('PAGE', message));
-  console.log('stage: load main');
-  await win.loadURL(page).catch((error) => { console.error('load failed', String(error)); app.exit(1); });
-  console.log('stage: main loaded');
-  await new Promise((r) => setTimeout(r, 2500));
-  console.log('body:', String(await win.webContents.executeJavaScript('document.body.innerHTML.slice(0, 400)')).slice(0, 400));
-  spawnPop();
-  await new Promise((r) => setTimeout(r, 2500));
-
-  const run = (js) => win.webContents.executeJavaScript(js, true);
-  const runPop = (js) => pop.webContents.executeJavaScript(js, true);
-  const waitFor = async (proc, js, ms) => {
-    const started = Date.now();
-    while (Date.now() - started < (ms || 25000)) {
-      try { if (await proc(js)) return true; } catch { /* not yet */ }
-      await new Promise((r) => setTimeout(r, 120));
-    }
-    throw new Error('timed out waiting for: ' + js);
-  };
-  const must = (ok, why, extra) => { if (!ok) throw new Error(why + (extra === undefined ? '' : ' :: ' + JSON.stringify(extra))); };
-
   try {
-    await waitFor(run, `document.querySelector('.composer textarea') !== null`);
-    await run(`(() => { const ta = document.querySelector('.composer textarea');
-      const set = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
-      set.call(ta, 'half-written note'); ta.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    win = await open("main");
+    await waitFor(win, "document.querySelector('.composer textarea') !== null", "composer");
 
-    const tldrClick = `[...document.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === 'TL;DR mode').click(); true`;
-    await waitFor(run, `[...document.querySelectorAll('button')].some(b => b.getAttribute('aria-label') === 'TL;DR mode')`);
-    await run(tldrClick);
+    await run(win, "(() => { var ta = document.querySelector('.composer textarea'); var set = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set; set.call(ta, 'half-written note'); ta.dispatchEvent(new Event('input', { bubbles: true })); return ta.value; })()");
+    await run(win, "[].slice.call(document.querySelectorAll('button')).filter(function (b) { return b.getAttribute('aria-label') === 'TL;DR mode'; })[0].click(); true");
+    await waitFor(win, "[].slice.call(document.querySelectorAll('button')).some(function (b) { return b.getAttribute('aria-label') === 'TL;DR mode' && b.getAttribute('aria-pressed') === 'true'; })", "tldr");
+    await run(win, "(() => { var dt = new DataTransfer(); dt.items.add(new File(['hello'], 'note.txt', { type: 'text/plain' })); document.querySelector('.composer').dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt })); return true; })()");
+    await waitFor(win, "document.querySelectorAll('.attachments .attachment').length === 1", "attachment");
 
-    await run(`(() => { const root = document.querySelector('.composer'); const dt = new DataTransfer();
-      dt.items.add(new File(['hello'], 'note.txt', { type: 'text/plain' }));
-      root.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt })); return true; })()`);
-    await waitFor(run, `document.querySelectorAll('.attachments .attachment').length === 1`);
+    // 1. Home is detached in its own window; Add tool -> Design must close that window.
+    await run(win, "window.__popout.spawn('design')");
+    await sleep(1500);
+    await run(win, "document.querySelector('button[aria-label=\"Sidebar options\"]').click(); true");
+    await waitFor(win, "[].slice.call(document.querySelectorAll('[role=menuitem]')).some(function (b) { return b.textContent.indexOf('Add tool') >= 0; })", "add tool");
+    await run(win, "[].slice.call(document.querySelectorAll('[role=menuitem]')).filter(function (b) { return b.textContent.indexOf('Add tool') >= 0; })[0].click(); true");
+    await waitFor(win, "[].slice.call(document.querySelectorAll('[role=menuitem]')).some(function (b) { return b.textContent.indexOf('Design') >= 0; })", "design item");
+    await run(win, "[].slice.call(document.querySelectorAll('[role=menuitem]')).filter(function (b) { return b.textContent.indexOf('Design') >= 0; })[0].click(); true");
+    await sleep(1800);
+    const afterTool = JSON.parse(await run(win, composerState));
+    const homeWindowClosed = gone.design === true;
 
-    // Scenario one: Design is detached in its own window; the tool picker must dock it, not stack a second canvas.
-    await run(`window.__closed = []; true`);
-    await run(`document.querySelector('button[aria-label="Sidebar options"]').click(); true`);
-    await waitFor(run, `[...document.querySelectorAll('.right-panel-menu [role=menuitem]')].some(b => b.textContent.trim().startsWith('Add tool'))`);
-    await run(`[...document.querySelectorAll('.right-panel-menu [role=menuitem]')].find(b => b.textContent.trim().startsWith('Add tool')).click(); true`);
-    await waitFor(run, `[...document.querySelectorAll('.right-panel-menu [role=menuitem].indent')].some(b => b.textContent.trim() === 'Design')`);
-    await run(`[...document.querySelectorAll('.right-panel-menu [role=menuitem].indent')].find(b => b.textContent.trim() === 'Design').click(); true`);
-    await waitFor(run, `document.querySelector('.design-panel .design-title') !== null`);
+    // 2. Detached Artifacts -> Phone in the main sidebar.
+    await run(win, "window.__popout.spawn('artifacts')");
+    await sleep(1500);
+    const arts = wins.artifacts;
+    await waitFor(arts, "[].slice.call(document.querySelectorAll('button')).some(function (b) { return b.textContent.indexOf('Phone') >= 0; })", "phone row");
+    await run(arts, "[].slice.call(document.querySelectorAll('button')).filter(function (b) { return b.textContent.indexOf('Phone') >= 0; })[0].click(); true");
+    await waitFor(win, "(document.querySelector('.design-title') || {}).textContent === 'Phone'", "phone from artifacts");
+    const afterArtifacts = JSON.parse(await run(win, composerState));
 
-    const docked = await run(`({ closed: window.__closed, popped: window.fixture.popped.length,
-      title: document.querySelector('.design-panel .design-title').textContent,
-      designs: window.fixture.panel.tabs.filter(t => t.kind === 'design').length })`);
-    must(JSON.stringify(docked.closed) === JSON.stringify(['tok-home']), 'picking Design must close the detached window', docked);
-    must(docked.popped === 0, 'the detached record must leave the pop-out list', docked);
-    must(docked.title === 'Home', 'the sidebar must show the design that was detached', docked);
-    must(docked.designs === 1, 'there must be exactly one Design tab', docked);
-    must(closed === 1, 'the detached window must really close', { closed });
+    // 3. Detached conversation badge -> Phone again.
+    await run(win, "window.__popout.spawn('chat')");
+    await sleep(1500);
+    const chat = wins.chat;
+    await waitFor(chat, "document.querySelector('.design-chip') !== null", "chip");
+    await run(chat, "document.querySelector('.design-chip').click(); true");
+    await waitFor(win, "(document.querySelector('.design-title') || {}).textContent === 'Phone'", "phone from chat");
+    const afterChat = JSON.parse(await run(win, composerState));
 
-    // Scenario two: a detached Artifacts list opens Phone in the sidebar, in the same tab.
-    spawnPop();
-    await new Promise((r) => setTimeout(r, 2500));
-    await waitFor(runPop, `[...document.querySelectorAll('button')].some(b => b.textContent.trim().startsWith('Phone'))`);
-    await runPop(`[...document.querySelectorAll('button')].find(b => b.textContent.trim().startsWith('Phone')).click(); true`);
-    await waitFor(run, `document.querySelector('.design-panel .design-title')?.textContent === 'Phone'`);
-
-    const after = await run(`({ title: document.querySelector('.design-panel .design-title').textContent,
-      designs: window.fixture.panel.tabs.filter(t => t.kind === 'design').length,
-      draft: document.querySelector('.composer textarea').value,
-      tldr: [...document.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === 'TL;DR mode').getAttribute('aria-pressed'),
-      files: document.querySelectorAll('.attachments .attachment').length })`);
-    must(after.title === 'Phone', 'the detached list must open the design in the sidebar', after);
-    must(after.designs === 1, 'there must still be one Design tab', after);
-    must(after.draft === 'half-written note', 'the draft must survive both opens', after);
-    must(after.tldr === 'true', 'TL;DR must stay on', after);
-    must(after.files === 1, 'the attachment must survive both opens', after);
-
-    console.log('ok');
+    console.log(JSON.stringify({ homeWindowClosed, afterTool, afterArtifacts, afterChat }));
     app.exit(0);
   } catch (error) {
-    console.error(String((error && error.stack) || error));
+    console.log("ERROR", String(error && error.message ? error.message : error));
     app.exit(1);
   }
 });
