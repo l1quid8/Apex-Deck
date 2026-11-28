@@ -16,14 +16,14 @@ const html = '<div id="root"></div><script>window.__errs=[];addEventListener("er
 test("two windows: the tool picker closes detached Design, and detached Artifacts selects Phone and chat selects Home in the sidebar", { timeout: 260000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "deck-design-twowindow-"));
   let server;
-  let httpServer;
+  const httpServer = http.createServer();
   try {
     server = await createServer({
       configFile: false,
       define: { __APP_BUILD__: JSON.stringify("test"), __APP_VERSION__: JSON.stringify("test") },
       root,
       cacheDir: path.join(temp, "vite"),
-      server: { middlewareMode: true, hmr: false, watch: null, fs: { strict: false } },
+      server: { middlewareMode: true, hmr: false, ws: { server: httpServer }, watch: null, fs: { strict: false } },
       logLevel: "error",
       plugins: [{
         name: "design-twowindow-fixture",
@@ -46,7 +46,7 @@ test("two windows: the tool picker closes detached Design, and detached Artifact
         },
       }],
     });
-    httpServer = http.createServer(server.middlewares);
+    httpServer.on("request", server.middlewares);
     await new Promise((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
     const port = httpServer.address().port;
     const page = "http://127.0.0.1:" + port + "/__design_twowindow";
@@ -76,8 +76,8 @@ test("two windows: the tool picker closes detached Design, and detached Artifact
       assert.equal(stage.designs, 1);
     }
   } finally {
-    if (httpServer) await new Promise((resolve) => httpServer.close(resolve));
     if (server) await server.close();
+    if (httpServer.listening) await new Promise((resolve) => httpServer.close(resolve));
     fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
