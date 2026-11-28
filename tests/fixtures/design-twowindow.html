@@ -1,0 +1,84 @@
+<div id="root"></div><script type="module">
+  import React, { useState, useRef, useEffect } from 'react';
+  import { createRoot } from 'react-dom/client';
+  import { ChatPane } from '/src/ChatPane.tsx';
+  import { RightPanel } from '/src/RightPanel.tsx';
+  import { ArtifactsPanel } from '/src/ArtifactsPanel.tsx';
+  import { DesignPanel } from '/src/DesignPanel.tsx';
+  import { getBackend } from '/src/backend.ts';
+  import { defaultPanel, openTab, closeTab, setFull } from '/src/rightPanelModel.ts';
+  import { dockPoppedDesign } from '/src/popoutModel.ts';
+  import '/src/styles.css';
+  import '/src/clay-theme.css';
+
+  const h = React.createElement;
+  const bot = { id: 'bot', display_name: 'Bot', persona: '', access: 'read', effort: null, backend: { kind: 'scripted', lines: ['[pass]'] } };
+  const snapshot = {
+    participants: [bot],
+    options: { policy: 'mention', max_bot_hops: 3 },
+    transcript: [{ id: 'm1', seq: 1, speaker: { kind: 'bot', id: 'bot' }, text: 'Here is the phone design.', at: 1 }],
+    changes: [{ seq: 0, by: 'bot', path: 'design/Phone/canvas.json', added: 1, removed: 0 }],
+  };
+  const design = (id, title, p, at) => ({ id, kind: 'design', title, path: p, versions: [{ n: 1, source: '{"pages":[]}', by: 'bot', seq: 1, at }] });
+  const artifacts = { version: 1, artifacts: [design('a1', 'Home', 'design/Home/canvas.json', 1), design('a2', 'Phone', 'design/Phone/canvas.json', 2)] };
+
+  const base = await getBackend();
+  const backend = {
+    ...base, host: undefined,
+    roomCreate: async () => ({ recovery_seq: 1, snapshot, active: [], approvals: [], usage: { input: 0, output: 0 }, changes: snapshot.changes }),
+    roomState: async () => ({ recovery_seq: 1, snapshot, active: [], approvals: [] }),
+    roomClose: async () => {}, roomSteps: async () => null,
+    onRoomEvent: async () => () => {}, onPtyData: async () => () => {}, onPtyExit: async () => () => {},
+    artifactsLoad: async () => artifacts, artifactsSave: async () => null,
+    saveAttachment: async (id, name) => '/tmp/project/attachments/' + name,
+  };
+
+  function Main() {
+    const [panel, setPanel] = useState(() => openTab(defaultPanel(), 'artifacts', 1));
+    const [popped, setPopped] = useState([{ token: 'tok-home', id: 'design', tab: { id: 'design', kind: 'design', usedAt: 0, designPath: 'design/Home/canvas.json' }, spot: { index: 1, active: 'artifacts' } }]);
+    const live = useRef({ popped });
+    live.current.popped = popped;
+    // The same three effects App applies, over a real IPC bridge between two windows.
+    const openDesign = (designPath) => {
+      const next = dockPoppedDesign(live.current.popped, designPath, Date.now());
+      if (next.closeToken !== null) { setPopped(next.popped); live.current.popped = next.popped; window.__popout.close(); }
+      setPanel(next.apply);
+    };
+    window.apexDeck = { popout: {
+      close: async () => { window.__closed.push('tok-home'); window.__popout.close(); },
+      onAction: (cb) => window.__popout.onAction(cb),
+    } };
+    window.__openDesign = openDesign;
+    window.fixture = { get panel() { return panel; }, get popped() { return popped; } };
+    useEffect(() => { window.apexDeck.popout.onAction((a) => { if (a && a.type === 'open-design') openDesign(a.path); }); }, []);
+    const slot = useRef(null);
+    const host = { slot, target: 'one', open: panel.open && panel.active === 'artifacts', full: panel.full, overlay: false, free: true,
+      show: () => setPanel((p) => ({ ...openTab(p, 'artifacts', 1), open: true })), close: () => setPanel((p) => closeTab(p, 'artifacts')), setFull: (f) => setPanel((p) => setFull(p, f)) };
+    return h('div', { style: { display: 'flex', height: '100vh' } },
+      h('main', { style: { flex: 1, minWidth: 0 } }, h('section', { className: 'pane', style: { height: '100%' } },
+        h(ChatPane, { pane: { id: 'one', workspaceId: 'w', kind: 'chat', title: 'one' }, cwd: '/tmp/project', agents: [bot], backend,
+          focused: true, visible: true, onOpenDesign: openDesign, artifactsHost: host, followArtifacts: true,
+          onActivity() {}, profiles: [], onProfilesChange() {}, disabledProviders: [] }))),
+      h('div', { style: { width: 420 } }, h(RightPanel, {
+        state: panel, onChange: setPanel, onClose() {}, onFull() {},
+        onOpenTool: (kind) => {
+          if (kind !== 'design') { setPanel((p) => openTab(p, kind, Date.now())); return; }
+          openDesign(popped.find((p) => p.tab.kind === 'design')?.tab.designPath ?? panel.tabs.find((t) => t.kind === 'design')?.designPath ?? '');
+        },
+        bodies: {
+          artifacts: () => h('div', { ref: slot, className: 'right-artifacts-slot' }),
+          design: (tab) => h(DesignPanel, { designPath: tab.designPath }),
+        },
+      })));
+  }
+
+  function Popout() {
+    const [view, setView] = useState({ artifactId: 'a2', n: null, list: true });
+    return h('div', { style: { height: '100vh' } }, h(ArtifactsPanel, {
+      file: artifacts, view, onView: setView, onClose() {}, overlay: false, nameOf: (id) => id, colorOf: () => '#888',
+      onOpenLink() {}, backend, problem: '', onOpenDesign: (p) => window.__popout.send({ type: 'open-design', path: p }),
+    }));
+  }
+
+  createRoot(document.getElementById('root')).render(h(location.search.includes('popout=1') ? Popout : Main));
+</script>

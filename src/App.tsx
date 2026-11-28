@@ -607,14 +607,14 @@ export function App() {
   /** One open action: a design from chat, Artifacts or the tool menu lands in the same tab.
    *  A popped-out Design window docks first, so there is never a detached canvas and a second one. */
   const openDesign = (designPath: string) => {
-    const next = dockPoppedDesign(panel, poppedTabs, designPath, Date.now());
+    const next = dockPoppedDesign(popoutLive.current.poppedTabs, designPath, Date.now());
     if (next.closeToken !== null) {
       setPoppedTabs(next.popped);
       // The close handler restores whatever is still listed. This tab is docked here, so keep it out of that path.
       popoutLive.current = { ...popoutLive.current, poppedTabs: next.popped };
       void window.apexDeck?.popout?.close(next.closeToken).catch(() => {});
     }
-    setPanel(next.panel);
+    setPanel(next.apply);
   };
   /** Full screen for the side panel. It opens the panel if needed and collapses ApexAgent's full screen. */
   const setSidePanelFull = (full: boolean) => {
@@ -1843,6 +1843,8 @@ export function App() {
       setPanel((current) => restoreTab(current, tabRec.tab, tabRec.spot));
     });
     const offAction = bridge.onAction((token, action: PopoutAction) => {
+      // A detached list has no tab of its own to update: the design opens in the sidebar.
+      if (action.type === "open-design") { openDesign(action.path); return; }
       const live = popoutLive.current;
       const paneRec = live.poppedOut.find((p) => p.token === token);
       const tabRec = paneRec ? undefined : live.poppedTabs.find((p) => p.token === token);
@@ -3469,7 +3471,11 @@ export function App() {
             style={overlayDetails ? { right: `calc(min(${detailsWidth}px, 100% - 2 * var(--deck-gap, 0px)) + var(--deck-gap, 0px))` } : undefined}
           />}
           <aside id="thread-details" tabIndex={-1} ref={asideRef} role={overlayDetails ? "dialog" : undefined} className={`thread-details ${overlayDetails ? "overlay" : "docked"}${sidePanelFull ? " full" : ""}${planStacked ? " plan-stacked" : ""}`} style={sidePanelFull ? undefined : planStacked ? { width: `calc(${availableWidth}px - 2 * var(--deck-gap, 0px))` } : { width: overlayDetails ? `min(${detailsWidth}px, 100% - 2 * var(--deck-gap, 0px))` : detailsWidth }} aria-label="Side panel">
-            <RightPanel state={panel} onChange={changePanel} onClose={closeDetails} onFull={setSidePanelFull} onPopout={(tabId) => popOutTab(tabId)} onPopoutDragOut={(tabId, x, y) => popOutTab(tabId, { x: Math.round(x - 380), y: Math.round(y - 60), width: 760, height: 560 })} taskAttention={{ count: workspaceTaskRows.filter(row => row.group === 'waiting').length, details: workspaceTaskRows.filter(row => row.group === 'waiting').map(row => `${row.assistantName} · ${row.projectName}: ${row.title}`).join("\n") }} bodies={{
+            <RightPanel state={panel} onChange={changePanel} onClose={closeDetails} onFull={setSidePanelFull} onOpenTool={(kind) => {
+              if (kind !== "design") { setPanel((p) => openTab(p, kind, Date.now())); return; }
+              openDesign(poppedTabs.find((p) => p.tab.kind === "design")?.tab.designPath
+                ?? panel.tabs.find((t) => t.kind === "design")?.designPath ?? "");
+            }} onPopout={(tabId) => popOutTab(tabId)} onPopoutDragOut={(tabId, x, y) => popOutTab(tabId, { x: Math.round(x - 380), y: Math.round(y - 60), width: 760, height: 560 })} taskAttention={{ count: workspaceTaskRows.filter(row => row.group === 'waiting').length, details: workspaceTaskRows.filter(row => row.group === 'waiting').map(row => `${row.assistantName} · ${row.projectName}: ${row.title}`).join("\n") }} bodies={{
               dashboard: (_tab, visible) => <RightDashboard rows={dashboardRows} onOpen={openDashboard} visible={visible && detailsOpen} />,
               design: (tab) => <DesignPanel designPath={tab.designPath} />,
               tasks: () => <WorkspaceTasks profiles={profiles} delegationTargets={workspaceDelegationTargets} onCreateWorkerThread={createTaskWorkerThread} rows={workspaceTaskRows} problems={workspaceTaskProblems} personalSources={workspacePersonalSources} backendForRow={row => { try { return hostBackend(row.routeHostId); } catch { return null; } }} renderDetail={row => {

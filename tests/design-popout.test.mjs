@@ -49,9 +49,9 @@ test('opening a design docks the popped-out window instead of stacking a second 
       const [slot,setSlot]=useState(null);
       // The same decision App makes: dock the detached window, then open the design it was showing.
       const openDesign=designPath=>{
-        const next=dockPoppedDesign(panel,popped,designPath,Date.now());
+        const next=dockPoppedDesign(popped,designPath,Date.now());
         if(next.closeToken!==null){setPopped(next.popped);window.apexDeck.popout.close(next.closeToken).catch(()=>{});}
-        setPanel(next.panel);
+        setPanel(next.apply);
       };
       const host={slot,target:'one',open:panel.open&&panel.active==='artifacts',full:panel.full,overlay:false,free:true,
         show:()=>setPanel(p=>({...openTab(p,'artifacts',1),open:true})),close:()=>setPanel(p=>closeTab(p,'artifacts')),setFull:f=>setPanel(p=>setFull(p,f))};

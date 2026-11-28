@@ -136,6 +136,8 @@ export interface TabSpot {
 
 /** What a pop-out asks its owner to do. Starts, closes and saves run in the owner, never in the pop-out. */
 export type PopoutAction =
+  /** A detached Artifacts list asking the owner to open a design in the sidebar. */
+  | { type: "open-design"; path: string }
   | { type: "mount-worktree"; id: string; path: string }
   | { type: "cancel-mount"; id: string }
   | { type: "restart-terminal" }
@@ -227,15 +229,18 @@ export function retargetPoppedTab<T extends { token: string; tab: PanelTab }>(li
  *  The record carries the new design, so the window that closes and the tab that
  *  returns agree on which design is selected. */
 export function dockPoppedDesign<T extends { token: string; tab: PanelTab; spot: TabSpot }>(
-  panel: RightPanelState,
   popped: readonly T[],
   designPath: string,
   now: number,
-): { panel: RightPanelState; popped: T[]; closeToken: string | null } {
+): { popped: T[]; closeToken: string | null; apply: (panel: RightPanelState) => RightPanelState } {
   const rec = popped.find((p) => p.tab.kind === "design");
-  const kept = rec ? popped.filter((p) => p.token !== rec.token) : [...popped];
-  const back = rec ? restoreTab(panel, { ...rec.tab, designPath }, rec.spot) : panel;
-  return { panel: openDesignTab(back, designPath, now), popped: kept, closeToken: rec?.token ?? null };
+  return {
+    popped: rec ? popped.filter((p) => p.token !== rec.token) : [...popped],
+    closeToken: rec?.token ?? null,
+    // A transform, not a new panel: callers hand it to a state setter, so a
+    // bridge callback applies it to whatever the panel is by then.
+    apply: (panel) => openDesignTab(rec ? restoreTab(panel, { ...rec.tab, designPath }, rec.spot) : panel, designPath, now),
+  };
 }
 
 /** Put a popped-out tab back where it was, clamped when tabs were added or closed meanwhile. */

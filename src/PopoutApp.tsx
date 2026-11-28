@@ -621,6 +621,7 @@ function TabBody({ snapshot, backend, route, title, url, rows, taskRows, taskPro
                   focused={false}
                   visible={false}
                   attach
+                  onOpenDesign={(path) => send({ type: "open-design", path })}
                   workspaceName={bundle.workspaceName || workspaceName}
                   profiles={bundle.profiles}
                   onProfilesChange={profilesChanged}

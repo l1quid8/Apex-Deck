@@ -36,12 +36,14 @@ interface Props {
   taskAttention?: { count: number; details: string };
   /** Pop a tab out into its own window, from its right-click menu. */
   onPopout?: (tabId: string) => void;
+  /** A tool picked from Add tool. The app decides, so a detached Design tab docks instead of duplicating. */
+  onOpenTool?: (kind: TabKind) => void;
   /** A tab dragged out past the window's edge, with where it was dropped. */
   onPopoutDragOut?: (tabId: string, x: number, y: number) => void;
 }
 
 /** The right panel: a row of tabs and the tab in front. Hidden tabs stay mounted so pages and trees keep their place. */
-export function RightPanel({ state, onChange, bodies, onClose, onFull, taskAttention, onPopout, onPopoutDragOut }: Props) {
+export function RightPanel({ state, onChange, bodies, onClose, onFull, taskAttention, onPopout, onPopoutDragOut, onOpenTool }: Props) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [layout, setLayout] = useState<{ fit: TabFit; hidden: string[] }>({ fit: "all", hidden: [] });
@@ -205,7 +207,7 @@ export function RightPanel({ state, onChange, bodies, onClose, onFull, taskAtten
         <hr />
       </>}
       <button role="menuitem" aria-expanded={addOpen} onClick={() => setAddOpen((v) => !v)}><span className="right-panel-menu-glyph">+</span>Add tool<span className="right-panel-menu-key" aria-hidden="true">{addOpen ? "⌄" : "›"}</span></button>
-      {addOpen && addable.map((kind) => <button key={kind} role="menuitem" className="indent" onClick={() => { setMenuOpen(false); onChange(openTab(state, kind, now())); }}><span className="right-panel-menu-glyph"><TabIcon kind={kind} /></span>{TAB_LABEL[kind]}</button>)}
+      {addOpen && addable.map((kind) => <button key={kind} role="menuitem" className="indent" onClick={() => { setMenuOpen(false); if (onOpenTool) onOpenTool(kind); else onChange(openTab(state, kind, now())); }}><span className="right-panel-menu-glyph"><TabIcon kind={kind} /></span>{TAB_LABEL[kind]}</button>)}
       <hr />
       <button role="menuitem" disabled={!canRemove} title={!canRemove && selectedTab ? `${TAB_LABEL[selectedTab.kind]} is a permanent tool` : undefined} onClick={() => { if (!canRemove) return; setMenuOpen(false); onChange(closeTab(state, state.active)); }}><span className="right-panel-menu-glyph">−</span>{selectedTab ? `Remove ${labelOf(selectedTab)}` : "Remove tool"}</button>
       <button role="menuitem" aria-pressed={state.full} onClick={() => { setMenuOpen(false); onFull(!state.full); }}><span className="right-panel-menu-glyph">{state.full ? "⤡" : "⤢"}</span>{state.full ? "Collapse" : "Expand"}</button>

@@ -130,29 +130,30 @@ test("opening a design docks its popped-out window instead of stacking a second 
   const home = { id: "design", kind: "design", usedAt: 0, designPath: "design/Home/canvas.json" };
   const popped = [{ token: "tok", id: "design", tab: home, spot: { index: 1, active: "artifacts" } }];
   const panel = model.openTab(model.defaultPanel(), "artifacts", 1);
-  const next = dockPoppedDesign(panel, popped, "design/Phone/canvas.json", 2);
+  const next = dockPoppedDesign(popped, "design/Phone/canvas.json", 2);
+  const back = next.apply(panel);
   // The window to close is reported, and it leaves the popped list.
   assert.equal(next.closeToken, "tok");
   assert.deepEqual(next.popped, []);
   // Exactly one Design tab comes back, and it is showing Phone.
-  const designs = next.panel.tabs.filter((t) => t.kind === "design");
+  const designs = back.tabs.filter((t) => t.kind === "design");
   assert.equal(designs.length, 1);
   assert.equal(designs[0].designPath, "design/Phone/canvas.json");
   // The tab is back on screen, not merely restored.
-  assert.equal(next.panel.active, "design");
+  assert.equal(back.active, "design");
 });
 
 test("opening a design with nothing popped out leaves the pop-out list alone", () => {
   const panel = model.openTab(model.defaultPanel(), "artifacts", 1);
-  const next = dockPoppedDesign(panel, [], "design/Phone/canvas.json", 2);
+  const next = dockPoppedDesign([], "design/Phone/canvas.json", 2);
   assert.equal(next.closeToken, null);
   assert.deepEqual(next.popped, []);
-  assert.equal(next.panel.tabs.filter((t) => t.kind === "design")[0]?.designPath, "design/Phone/canvas.json");
+  assert.equal(next.apply(panel).tabs.filter((t) => t.kind === "design")[0]?.designPath, "design/Phone/canvas.json");
 });
 
 test("a popped-out tab that is not the design is left detached", () => {
   const browser = { token: "tok-b", id: "browser", tab: { id: "browser-1", kind: "browser", usedAt: 0, url: "https://example.com" }, spot: { index: 1, active: "artifacts" } };
-  const next = dockPoppedDesign(model.openTab(model.defaultPanel(), "artifacts", 1), [browser], "design/Phone/canvas.json", 2);
+  const next = dockPoppedDesign([browser], "design/Phone/canvas.json", 2);
   assert.equal(next.closeToken, null);
   assert.deepEqual(next.popped, [browser]);
 });
