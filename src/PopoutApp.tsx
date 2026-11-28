@@ -9,6 +9,7 @@ import { assistantIdentityKey, projectIdentityKey } from "./assistantIdentity.ts
 import type { TaskDelegationTarget, TaskWorkerThreadCreator } from "./taskManagerDelegation.ts";
 import type { PersonalTaskSource, WorkspaceTaskRow } from "./workspaceTasks";
 import type { Backend } from "./backend";
+import { designPlaceOf } from "./rightPanelModel";
 import { ChatPane, type ThreadMenuRequest } from "./ChatPane";
 import type { DashRow } from "./dashboardModel";
 import { detailsOverlay, type DetailsSection } from "./detailsLayout";
@@ -432,7 +433,7 @@ function PaneBody({ snapshot, route, title, ptyId, url, previewSource, openExter
                 focused
                 visible
                 attach
-                onOpenDesign={(path) => send({ type: "open-design", path, ...(cwd ? { cwd } : {}), ...(snapshot.hostId ? { host: snapshot.hostId } : {}) })}
+                onOpenDesign={(path) => send({ type: "open-design", path, ...(cwd ? { cwd, host: snapshot.hostId ?? "local" } : {}) })}
                 workspaceName={bundle.workspaceName || workspaceName}
                 profiles={bundle.profiles}
                 onProfilesChange={profilesChanged}
@@ -570,7 +571,15 @@ function TabBody({ snapshot, backend, route, title, url, rows, taskRows, taskPro
     return <div className="right-panel-empty"><p className="muted">This thread's plan is in the main Deck window, where you can approve or stop it.</p><button type="button" className="popout-return" onClick={() => window.close()}>Return to Deck</button></div>;
   }
   if (tabKind === "design") {
-    return <DesignPanel designPath={snapshot.designPath} cwd={snapshot.designCwd ?? cwd ?? null} backend={route} pinned={snapshot.designCwd !== undefined} />;
+    // Read through the design's own host when it was pinned there; only fall back to
+    // this window's connection when the tab carries no whole pair.
+    const place = designPlaceOf(snapshot, { cwd: cwd ?? null, host: hostId });
+    let designRoute: Backend | null = route ?? null;
+    if (place.host !== hostId) {
+      // Same rule as App's hostBackend: "local" is the base connection, anything else a saved machine.
+      try { designRoute = place.host === "local" ? backend : backend.machines?.get(place.host) ?? null; } catch { designRoute = null; }
+    }
+    return <DesignPanel designPath={snapshot.designPath} cwd={place.cwd} backend={designRoute} pinned={place.pinned} />;
   }
   if (tabKind === "phone") {
     return <RightPhone phone={backend.phone} visible />;

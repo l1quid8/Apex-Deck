@@ -132,7 +132,7 @@ import { RightFilesTab } from "./RightFiles";
 import { RightWorktreesTab } from "./RightWorktrees";
 import { RightTerminalTab } from "./RightTerminal";
 import { isWindows, pathBase, pathParts } from "./paths";
-import { activate, closeTab, closePanel, defaultPanel, loadPanel, openTab, parsePanel, savePanel, setFull, type RightPanelState } from "./rightPanelModel";
+import { activate, closeTab, closePanel, defaultPanel, designPlaceOf, loadPanel, openTab, parsePanel, savePanel, setFull, type RightPanelState } from "./rightPanelModel";
 import { DesignPanel } from "./DesignPanel";
 import type { AgentInfo, AppSection, AppSession, Pane, PaneStatus, ParticipantConfig, ThreadStatus, ToolServer, Workspace } from "./types";
 import { restartQuestions, updateActions, useUpdates } from "./updates.ts";
@@ -615,7 +615,8 @@ export function App() {
   const openDesign = (designPath: string, place?: { cwd?: string | null; host?: string | null }) => {
     // Pin where this design lives. Two rooms can both hold design/Draft, so the tab
     // carries the worktree and host it was opened from instead of following focus.
-    const pinned = place?.cwd || place?.host ? place : roomPlace();
+    // Worktree and host are one pair: take both from the caller or both from the room in front.
+    const pinned = place?.cwd && place?.host ? place : roomPlace();
     const next = dockPoppedDesign(popoutLive.current.poppedTabs, designPath, Date.now(), pinned);
     if (next.closeToken !== null) {
       setPoppedTabs(next.popped);
@@ -3484,8 +3485,11 @@ export function App() {
           <aside id="thread-details" tabIndex={-1} ref={asideRef} role={overlayDetails ? "dialog" : undefined} className={`thread-details ${overlayDetails ? "overlay" : "docked"}${sidePanelFull ? " full" : ""}${planStacked ? " plan-stacked" : ""}`} style={sidePanelFull ? undefined : planStacked ? { width: `calc(${availableWidth}px - 2 * var(--deck-gap, 0px))` } : { width: overlayDetails ? `min(${detailsWidth}px, 100% - 2 * var(--deck-gap, 0px))` : detailsWidth }} aria-label="Side panel">
             <RightPanel state={panel} onChange={changePanel} onClose={closeDetails} onFull={setSidePanelFull} onOpenTool={(kind) => {
               if (kind !== "design") { setPanel((p) => openTab(p, kind, Date.now())); return; }
-              openDesign(poppedTabs.find((p) => p.tab.kind === "design")?.tab.designPath
-                ?? panel.tabs.find((t) => t.kind === "design")?.designPath ?? "");
+              // Add tool on a detached design reopens that design, so it keeps the detached
+              // tab's own worktree and host instead of pinning to whichever room has focus.
+              const docked = poppedTabs.find((p) => p.tab.kind === "design")?.tab;
+              const designPath = docked?.designPath ?? panel.tabs.find((t) => t.kind === "design")?.designPath ?? "";
+              openDesign(designPath, docked?.designCwd && docked?.designHost ? { cwd: docked.designCwd, host: docked.designHost } : undefined);
             }} onPopout={(tabId) => popOutTab(tabId)} onPopoutDragOut={(tabId, x, y) => popOutTab(tabId, { x: Math.round(x - 380), y: Math.round(y - 60), width: 760, height: 560 })} taskAttention={{ count: workspaceTaskRows.filter(row => row.group === 'waiting').length, details: workspaceTaskRows.filter(row => row.group === 'waiting').map(row => `${row.assistantName} · ${row.projectName}: ${row.title}`).join("\n") }} bodies={{
               dashboard: (_tab, visible) => <RightDashboard rows={dashboardRows} onOpen={openDashboard} visible={visible && detailsOpen} />,
               design: (tab) => {
@@ -3493,10 +3497,10 @@ export function App() {
                 const workspace = workspaces.find((item) => item.id === (pane?.workspaceId ?? activeWorkspace)) ?? null;
                 // A pinned design keeps its own worktree and host, so switching rooms cannot
                 // repoint the canvas at another room's folder with the same relative path.
-                const host = tab.designHost || (workspace ? workspaceHost(workspace) : "");
+                const place = designPlaceOf(tab, { cwd: chatFolder(pane, workspace) || null, host: workspace ? workspaceHost(workspace) : "" });
                 let route: Backend | null = null;
-                try { if (host) route = hostBackend(host); } catch { /* the panel shows the offline state */ }
-                return <DesignPanel designPath={tab.designPath} cwd={tab.designCwd ?? (chatFolder(pane, workspace) || null)} backend={route} pinned={tab.designCwd !== undefined} />;
+                try { if (place.host) route = hostBackend(place.host); } catch { /* the panel shows the offline state */ }
+                return <DesignPanel designPath={tab.designPath} cwd={place.cwd} backend={route} pinned={place.pinned} />;
               },
               tasks: () => <WorkspaceTasks profiles={profiles} delegationTargets={workspaceDelegationTargets} onCreateWorkerThread={createTaskWorkerThread} rows={workspaceTaskRows} problems={workspaceTaskProblems} personalSources={workspacePersonalSources} backendForRow={row => { try { return hostBackend(row.routeHostId); } catch { return null; } }} renderDetail={row => {
                 let route: Backend | null = null; try { route = hostBackend(row.routeHostId); } catch { /* Keep the last known owner visible. */ }

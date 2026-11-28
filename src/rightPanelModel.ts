@@ -14,6 +14,18 @@ export interface PanelTab { id: string; kind: TabKind; url?: string; designPath?
  *  that worktree after you switch to a room that has its own design folder. */
 export interface DesignPlace { cwd?: string | null; host?: string | null }
 
+/** Where a design tab is read from. A pin counts only when it has both halves, so a
+ *  tab can never pair one room's folder with another room's host; `pinned` is true
+ *  only when that pair actually differs from the room in front. */
+export function designPlaceOf(
+  tab: Pick<PanelTab, "designCwd" | "designHost">,
+  room: { cwd: string | null; host: string },
+): { cwd: string | null; host: string; pinned: boolean } {
+  const pinned = !!tab.designCwd && !!tab.designHost;
+  if (!pinned) return { cwd: room.cwd, host: room.host, pinned: false };
+  return { cwd: tab.designCwd ?? null, host: tab.designHost ?? "", pinned: tab.designCwd !== room.cwd || tab.designHost !== room.host };
+}
+
 const pinOf = (place?: DesignPlace): Pick<PanelTab, "designCwd" | "designHost"> => ({
   ...(place?.cwd ? { designCwd: place.cwd } : {}),
   ...(place?.host ? { designHost: place.host } : {}),

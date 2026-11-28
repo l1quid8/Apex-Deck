@@ -2,7 +2,7 @@
 // switching rooms cannot repoint the canvas at another room's design/Draft.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { defaultPanel, openDesignTab, parsePanel } from '../src/rightPanelModel.ts';
+import { defaultPanel, designPlaceOf, openDesignTab, parsePanel } from '../src/rightPanelModel.ts';
 import { dockPoppedDesign } from '../src/popoutModel.ts';
 
 const tabOf = (state) => state.tabs.find((t) => t.kind === 'design');
@@ -52,4 +52,42 @@ test('docking a popped-out design keeps the place it is opened from', () => {
   assert.equal(next.closeToken, 'tok-design');
   assert.equal(tabOf(state).designPath, 'design/Phone/canvas.json');
   assert.equal(tabOf(state).designCwd, '/rooms/alpha');
+});
+
+test('a design pinned to one worktree keeps that pair whatever room is in front', () => {
+  const tab = { designCwd: '/rooms/alpha', designHost: 'mac-mini' };
+  const place = designPlaceOf(tab, { cwd: '/rooms/beta', host: 'laptop' });
+  assert.deepEqual(place, { cwd: '/rooms/alpha', host: 'mac-mini', pinned: true });
+});
+
+test('the pinned marker is only for a design that lives somewhere else', () => {
+  const here = designPlaceOf({ designCwd: '/rooms/alpha', designHost: 'mac-mini' }, { cwd: '/rooms/alpha', host: 'mac-mini' });
+  assert.equal(here.cwd, '/rooms/alpha');
+  assert.equal(here.pinned, false);
+});
+
+test('half a pin is no pin: the worktree and host always come from the same room', () => {
+  const room = { cwd: '/rooms/beta', host: 'laptop' };
+  for (const half of [{ designCwd: '/rooms/alpha' }, { designHost: 'mac-mini' }, {}]) {
+    const place = designPlaceOf(half, room);
+    assert.deepEqual(place, { cwd: '/rooms/beta', host: 'laptop', pinned: false });
+  }
+});
+
+test('docking from a detached tab keeps the detached tab worktree, not the focused room', () => {
+  // What Add tool -> Design does: the popped tab carries its own pin, so passing it
+  // through is what stops a dock from being repointed at whatever room has focus.
+  const popped = [{ token: 'tok-design', tab: { id: 'design', kind: 'design', usedAt: 1, designPath: 'design/Draft/canvas.json', designCwd: '/rooms/alpha', designHost: 'mac-mini' }, spot: {} }];
+  const detached = popped[0].tab;
+  const next = dockPoppedDesign(popped, detached.designPath, 2, { cwd: detached.designCwd, host: detached.designHost });
+  const state = next.apply(defaultPanel());
+  const tab = state.tabs.find((t) => t.kind === 'design');
+  assert.equal(tab.designCwd, '/rooms/alpha');
+  assert.equal(tab.designHost, 'mac-mini');
+  assert.deepEqual(designPlaceOf(tab, { cwd: '/rooms/beta', host: 'laptop' }), { cwd: '/rooms/alpha', host: 'mac-mini', pinned: true });
+});
+
+test('the same folder on another host still counts as living somewhere else', () => {
+  const place = designPlaceOf({ designCwd: '/rooms/alpha', designHost: 'mac-mini' }, { cwd: '/rooms/alpha', host: 'laptop' });
+  assert.deepEqual(place, { cwd: '/rooms/alpha', host: 'mac-mini', pinned: true });
 });
