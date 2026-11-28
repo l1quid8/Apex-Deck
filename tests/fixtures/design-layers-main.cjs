@@ -144,7 +144,12 @@ app
       () => inner()?.executeJavaScript('!!document.querySelector("[data-layer-name=Comment]")'),
       "comment frame loaded",
     );
-    const headingY = y;
+    const headingY = await inner().executeJavaScript('document.querySelector("h2").getBoundingClientRect().y+8');
+    // Wait for Chromium to route input to the freshly replaced child frame.
+    await until(async () => {
+      await click(60, Math.round(headingY));
+      return js('document.querySelector("textarea[aria-label=Text]")?.value==="Revised"');
+    }, "revised heading responds to selection");
     for (const count of [1, 2])
       for (const type of ["mousePressed", "mouseReleased"]) {
         await wc.debugger.sendCommand("Input.dispatchMouseEvent", {
