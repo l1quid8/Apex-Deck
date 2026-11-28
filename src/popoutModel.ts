@@ -1,7 +1,7 @@
 // Where a popped-out pane or side-panel tab sat, so it can go back.
 // Pure data + pure functions: no windows, no React, tested on its own.
 
-import type { PanelTab, RightPanelState, TabKind } from "./rightPanelModel.ts";
+import { openDesignTab, type PanelTab, type RightPanelState, type TabKind } from "./rightPanelModel.ts";
 import type { ChipParts } from "./botChip";
 import type { DashboardDestination, DashRow } from "./dashboardModel";
 import type { ServerChoice } from "./PreviewPane";
@@ -221,6 +221,21 @@ export function takeTabOut(panel: RightPanelState, tabId: string): TabTakeout | 
  *  The tab has left the strip, so strip updates alone would lose the navigation. */
 export function retargetPoppedTab<T extends { token: string; tab: PanelTab }>(list: T[], token: string, url: string): T[] {
   return list.map((rec) => (rec.token === token ? { ...rec, tab: { ...rec.tab, url } } : rec));
+}
+
+/** Opening a design while its side-panel tab is popped out docks that window.
+ *  The record carries the new design, so the window that closes and the tab that
+ *  returns agree on which design is selected. */
+export function dockPoppedDesign<T extends { token: string; tab: PanelTab; spot: TabSpot }>(
+  panel: RightPanelState,
+  popped: readonly T[],
+  designPath: string,
+  now: number,
+): { panel: RightPanelState; popped: T[]; closeToken: string | null } {
+  const rec = popped.find((p) => p.tab.kind === "design");
+  const kept = rec ? popped.filter((p) => p.token !== rec.token) : [...popped];
+  const back = rec ? restoreTab(panel, { ...rec.tab, designPath }, rec.spot) : panel;
+  return { panel: openDesignTab(back, designPath, now), popped: kept, closeToken: rec?.token ?? null };
 }
 
 /** Put a popped-out tab back where it was, clamped when tabs were added or closed meanwhile. */

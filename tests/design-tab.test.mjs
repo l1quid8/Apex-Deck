@@ -6,6 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as model from '../src/rightPanelModel.ts';
 import { EMPTY_ARTIFACTS, KIND_LABEL, kindForPath, opensItself, upsertFromFile } from '../src/artifacts.ts';
+import { dockPoppedDesign } from '../src/popoutModel.ts';
 
 const { designName, designWhere } = model;
 
@@ -123,4 +124,35 @@ test('a design keeps its name on Windows paths and through a new version', () =>
   const again = upsertFromFile(made.file, "C:\\work\\Checkout\\canvas.json", version(2), "a2");
   assert.equal(again.file.artifacts.length, 1, 'a second write is a version, not a second design');
   assert.equal(again.file.artifacts[0].title, "Checkout");
+});
+
+test("opening a design docks its popped-out window instead of stacking a second canvas", () => {
+  const home = { id: "design", kind: "design", usedAt: 0, designPath: "design/Home/canvas.json" };
+  const popped = [{ token: "tok", id: "design", tab: home, spot: { index: 1, active: "artifacts" } }];
+  const panel = model.openTab(model.defaultPanel(), "artifacts", 1);
+  const next = dockPoppedDesign(panel, popped, "design/Phone/canvas.json", 2);
+  // The window to close is reported, and it leaves the popped list.
+  assert.equal(next.closeToken, "tok");
+  assert.deepEqual(next.popped, []);
+  // Exactly one Design tab comes back, and it is showing Phone.
+  const designs = next.panel.tabs.filter((t) => t.kind === "design");
+  assert.equal(designs.length, 1);
+  assert.equal(designs[0].designPath, "design/Phone/canvas.json");
+  // The tab is back on screen, not merely restored.
+  assert.equal(next.panel.active, "design");
+});
+
+test("opening a design with nothing popped out leaves the pop-out list alone", () => {
+  const panel = model.openTab(model.defaultPanel(), "artifacts", 1);
+  const next = dockPoppedDesign(panel, [], "design/Phone/canvas.json", 2);
+  assert.equal(next.closeToken, null);
+  assert.deepEqual(next.popped, []);
+  assert.equal(next.panel.tabs.filter((t) => t.kind === "design")[0]?.designPath, "design/Phone/canvas.json");
+});
+
+test("a popped-out tab that is not the design is left detached", () => {
+  const browser = { token: "tok-b", id: "browser", tab: { id: "browser-1", kind: "browser", usedAt: 0, url: "https://example.com" }, spot: { index: 1, active: "artifacts" } };
+  const next = dockPoppedDesign(model.openTab(model.defaultPanel(), "artifacts", 1), [browser], "design/Phone/canvas.json", 2);
+  assert.equal(next.closeToken, null);
+  assert.deepEqual(next.popped, [browser]);
 });

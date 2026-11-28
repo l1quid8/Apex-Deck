@@ -91,7 +91,7 @@ import { loadRoomState } from "./roomRecovery.ts";
 import { placeInOrder, validArrangement, type Arrangement, type PaneLayoutMode } from "./paneArrangement.ts";
 import { PaneMap, type PaneMapHandle } from "./PaneMap";
 import { PaneHead } from "./PaneHead";
-import { followedTabPane, orphanedPopouts, popoutRefusal, restoreOrder, restoreTab, retargetPoppedTab, takeTabOut, upsertProfiles, type ChatBundle, type PaneSpot, type PopoutAction, type PopoutSnapshot, type PopoutUpdate, type TabSpot } from "./popoutModel.ts";
+import { dockPoppedDesign, followedTabPane, orphanedPopouts, popoutRefusal, restoreOrder, restoreTab, retargetPoppedTab, takeTabOut, upsertProfiles, type ChatBundle, type PaneSpot, type PopoutAction, type PopoutSnapshot, type PopoutUpdate, type TabSpot } from "./popoutModel.ts";
 import { useRestorePopouts, type PopoutIdentity } from "./useRestorePopouts.ts";
 import { TAB_LABEL } from "./RightPanel";
 import type { PanelTab } from "./rightPanelModel";
@@ -132,7 +132,7 @@ import { RightFilesTab } from "./RightFiles";
 import { RightWorktreesTab } from "./RightWorktrees";
 import { RightTerminalTab } from "./RightTerminal";
 import { isWindows, pathBase, pathParts } from "./paths";
-import { activate, closeTab, closePanel, defaultPanel, loadPanel, openDesignTab, openTab, parsePanel, savePanel, setFull, type RightPanelState } from "./rightPanelModel";
+import { activate, closeTab, closePanel, defaultPanel, loadPanel, openTab, parsePanel, savePanel, setFull, type RightPanelState } from "./rightPanelModel";
 import { DesignPanel } from "./DesignPanel";
 import type { AgentInfo, AppSection, AppSession, Pane, PaneStatus, ParticipantConfig, ThreadStatus, ToolServer, Workspace } from "./types";
 import { restartQuestions, updateActions, useUpdates } from "./updates.ts";
@@ -604,8 +604,18 @@ export function App() {
   useEffect(() => savePanel(withPoppedTabs(panel, poppedTabs)), [panel, poppedTabs]);
   const detailsOpen = panel.open;
   const setDetailsOpen = (open: boolean) => setPanel((p) => open ? { ...p, open } : closePanel(p));
-  /** One open action: a design from chat, Artifacts or the tool menu lands in the same tab. */
-  const openDesign = (designPath: string) => setPanel((p) => openDesignTab(p, designPath, Date.now()));
+  /** One open action: a design from chat, Artifacts or the tool menu lands in the same tab.
+   *  A popped-out Design window docks first, so there is never a detached canvas and a second one. */
+  const openDesign = (designPath: string) => {
+    const next = dockPoppedDesign(panel, poppedTabs, designPath, Date.now());
+    if (next.closeToken !== null) {
+      setPoppedTabs(next.popped);
+      // The close handler restores whatever is still listed. This tab is docked here, so keep it out of that path.
+      popoutLive.current = { ...popoutLive.current, poppedTabs: next.popped };
+      void window.apexDeck?.popout?.close(next.closeToken).catch(() => {});
+    }
+    setPanel(next.panel);
+  };
   /** Full screen for the side panel. It opens the panel if needed and collapses ApexAgent's full screen. */
   const setSidePanelFull = (full: boolean) => {
     setPanel((p) => setFull(p, full));
