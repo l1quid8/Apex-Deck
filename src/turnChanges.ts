@@ -11,6 +11,18 @@ function botIdOf(message: Message): string | null {
   return message.speaker.kind === "bot" ? message.speaker.id : null;
 }
 
+/** The seq to stamp a live change with: the newest message in the transcript.
+ *  `turnFilesFor` reads a change's seq as a transcript position, so this has
+ *  to be one. Stamping the number of changes seen so far (the old
+ *  `list.length`) counts something else entirely: it outruns the transcript
+ *  after a few rounds, every change's seq lands past the last reply, and no
+ *  reply ever shows the files it wrote. */
+export function changeSeq(messages: Message[]): number {
+  let seq = 0;
+  for (const message of messages) if (message.seq > seq) seq = message.seq;
+  return seq;
+}
+
 /** Group reported file changes under the first reply from the same bot that
  *  follows them. `ChangeRecord.seq` is the transcript length when the round
  *  began, so a change belongs to the first message from its author with
