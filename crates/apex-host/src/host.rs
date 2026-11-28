@@ -174,6 +174,7 @@ pub struct Host {
     events: Bus,
     store: Store,
     settings_write: Mutex<()>,
+    pub(crate) personal_admin: crate::personal_admin::AdminState,
     pub(crate) thread_git: crate::thread_git::ThreadGit,
     pr_watch: crate::pr_watch::PrWatch,
     pub(crate) task_branches: Arc<crate::task_branches::TaskBranches>,
@@ -181,6 +182,7 @@ pub struct Host {
     /// post a Deck note once the turn lets go of the thread.
     me: std::sync::OnceLock<std::sync::Weak<Host>>,
     pub(crate) reply_suggestions: crate::reply_suggestions::ReplySuggestions,
+    pub(crate) ship_relay: crate::ship_relay::ShipRelay,
     pub(crate) search: crate::search::Search,
     snapshots: Arc<checkpoints::Snapshots>,
     quit: QuitGate,
@@ -202,6 +204,7 @@ pub struct Host {
     pub(crate) monitor_wake: Arc<tokio::sync::Notify>,
     pub(crate) monitor_clock: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub(crate) personal_wake: Arc<tokio::sync::Notify>,
+    pub(crate) responsibility_clock: Mutex<crate::personal_responsibilities::ResponsibilityClock>,
     pub(crate) personal_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// One stop signal per running personal-assistant operation, keyed `<assistant>:<task>`.
     pub(crate) personal_stops: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
@@ -348,6 +351,7 @@ impl Host {
             task_branches: Arc::new(crate::task_branches::TaskBranches::new(&paths.data)),
             me: std::sync::OnceLock::new(),
             reply_suggestions: crate::reply_suggestions::ReplySuggestions::new(&paths.data, crate::reply_suggestions::Mode::from_settings(store.settings().ok().flatten().as_ref())),
+            ship_relay: Default::default(),
             search: Default::default(),
             paths,
             computer,
@@ -356,6 +360,7 @@ impl Host {
             events: Bus::default(),
             store,
             settings_write: Mutex::new(()),
+            personal_admin: Default::default(),
             snapshots,
             quit: QuitGate::default(),
             tool_servers: Mutex::default(),
@@ -375,6 +380,7 @@ impl Host {
             monitor_clock: Mutex::new(None),
             personal_wake: Arc::new(tokio::sync::Notify::new()),
             personal_worker: Mutex::new(None),
+            responsibility_clock: Mutex::default(),
             personal_stops: Mutex::default(),
             steps: Default::default(),
             phone,
@@ -665,6 +671,7 @@ impl Host {
                 if let Err(why) = self.store.save_live_progress(room, progress) { eprintln!("[apex-deck] could not save stopped turn progress: {why}"); }
             },
             RoomEvent::MessageAdded { message } => if let apex_core::Speaker::Bot(id) = &message.speaker {
+                self.wake_responsibility_room(room);
                 if let Err(why) = self.store.clear_live_progress(room, Some(id.as_str())) { eprintln!("[apex-deck] could not clear replied turn progress: {why}"); }
             },
             _ => {}
@@ -1113,6 +1120,8 @@ impl Host {
             options,
             None,
             false,
+            false,
+            None,
         )?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1146,12 +1155,24 @@ impl Host {
     /// Recoverable lifecycle transition, serialized against room replacement and
     /// checkout actions. This never deletes room history or starts a turn.
     pub fn room_set_trashed(&self,id:String,trashed:bool)->Result<crate::storage::ChatRoomMeta,String> {
+        self.room_set_trashed_if(id, trashed, None)
+    }
+
+    pub(crate) fn room_set_trashed_if(&self, id: String, trashed: bool, expected: Option<u64>) -> Result<crate::storage::ChatRoomMeta, String> {
+        self.room_set_trashed_checked(id, trashed, expected, None)
+    }
+
+    pub(crate) fn trash_unchanged_created_thread(&self, id: &str, signature: &str, revision: u64) -> Result<(), String> {
+        self.room_set_trashed_checked(id.to_owned(), true, Some(revision), Some(signature)).map(|_| ())
+    }
+
+    fn room_set_trashed_checked(&self, id: String, trashed: bool, expected: Option<u64>, created_room: Option<&str>) -> Result<crate::storage::ChatRoomMeta, String> {
         let _lifecycle=self.room_lifecycle.lock().unwrap();
         let handle=self.handle(&id).ok();
         let _action=match &handle {Some(h)=>Some(h.checkout_action.try_write().map_err(|_|"Wait for the current room action to finish.")?),None=>None};
         if self.store.room(&id)?.is_none() {return Err("Thread unavailable.".into())}
         if handle.as_ref().is_some_and(|h|h.runtime.busy() || h.has_pending_human_waits()) {return Err("Stop work and resolve outstanding requests before moving this thread to Trash.".into())}
-        let meta = self.store.update_chat_meta(&id,|meta| {if trashed {meta.trashed_at=Some(meta.trashed_at.unwrap_or_else(now_millis));} else {meta.trashed_at=None;}meta.updated_at=meta.updated_at.max(now_millis());})?;
+        let meta = self.store.update_chat_meta_checked(&id,expected,created_room,|meta| {if trashed {meta.trashed_at=Some(meta.trashed_at.unwrap_or_else(now_millis));} else {meta.trashed_at=None;}meta.updated_at=meta.updated_at.max(now_millis());})?;
         if trashed { if let Some(handle) = &handle { handle.context.retire_sessions(None); } }
         self.emit(HostEvent::ThreadCatalogChanged {});
         Ok(meta)
@@ -1164,6 +1185,11 @@ impl Host {
         archived: Option<bool>,
         moved_to: Option<Option<crate::storage::ChatMovedTo>>,
     ) -> Result<crate::storage::ChatRoomMeta, String> {
+        self.chat_update_meta_if(id, title, archived, moved_to, None)
+    }
+
+    pub(crate) fn chat_update_meta_if(&self, id: String, title: Option<String>, archived: Option<bool>,
+        moved_to: Option<Option<crate::storage::ChatMovedTo>>, expected: Option<u64>) -> Result<crate::storage::ChatRoomMeta, String> {
         let _lifecycle = self.room_lifecycle.lock().unwrap();
         self.store.require_room_not_deleted(&id)?;
         if self.store.room(&id)?.is_none() && !self.rooms.lock().unwrap().contains_key(&id) {
@@ -1173,7 +1199,7 @@ impl Host {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let meta = self.store.update_chat_meta(&id, |meta| {
+        let meta = self.store.update_chat_meta_if(&id, expected, |meta| {
             if let Some(t) = title {
                 meta.title_managed=true;
                 let trimmed = t.trim();
@@ -1194,10 +1220,10 @@ impl Host {
 
     /// A read may attach to saved authority, but cannot create a new manifest.
     fn room_open(self: &Arc<Self>, id: String, participants: Vec<ParticipantConfig>, options: RoomOptions, cwd: Option<String>, saved_only: bool) -> Result<RoomSnapshot, String> {
-        self.room_open_with_kind(id, apex_core::RoomKind::Work, participants, options, cwd, saved_only)
+        self.room_open_with_kind(id, apex_core::RoomKind::Work, participants, options, cwd, saved_only, false, None)
     }
 
-    fn room_open_with_kind(
+    pub(crate) fn room_open_with_kind(
         self: &Arc<Self>,
         id: String,
         default_kind: apex_core::RoomKind,
@@ -1205,9 +1231,17 @@ impl Host {
         options: RoomOptions,
         cwd: Option<String>,
         saved_only: bool,
+        create_only: bool,
+        chat_project: Option<crate::personal_workspace::ProjectRef>,
     ) -> Result<RoomSnapshot, String> {
+        if chat_project.is_some() && (!create_only || !default_kind.is_chat()) {
+            return Err("A chat project can only be assigned when creating a talk-only thread.".into());
+        }
         let _lifecycle = self.room_lifecycle.lock().unwrap();
         self.store.require_room_not_deleted(&id)?;
+        if create_only && (self.store.room(&id)?.is_some() || self.rooms.lock().unwrap().contains_key(&id)) {
+            return Err("A thread with this id already exists".into());
+        }
         if self.assistant_tasks.execution(&id).map_err(|e| e.to_string())?.is_some_and(|entry| entry.is_tombstoned()) { return Err("This execution thread was deleted.".into()); }
         if let Some(handle) = self.rooms.lock().unwrap().get(&id) {
             let existing = handle.checkpoint.lock().unwrap().snapshot.clone();
@@ -1313,7 +1347,7 @@ impl Host {
             std::thread::spawn(move || { let _maintenance = maintenance; let _ = snapshots.take_if_live(&thread, &cwd, seq, checkpoints::Kind::Open, None, &retired); });
         }
         let journal = if kind.is_chat() { None } else { Some(crate::journal::path_for(&self.paths.data.join("attachments"), &id)?) };
-        if let Err(error) = self.store.save_room(&id, &SavedRoom { mounts: mounts.clone(), cwd: context.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()), snapshot: snapshot.clone() }) {
+        if let Err(error) = self.store.save_room_with_chat_project(&id, &SavedRoom { mounts: mounts.clone(), cwd: context.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()), snapshot: snapshot.clone() }, chat_project) {
             return Err(invalidate_journal(&mut room, journal.as_deref(), error));
         }
         let journal_warning = sync_journal(&mut room, journal.as_deref(), &snapshot);
@@ -1515,10 +1549,18 @@ impl Host {
     fn receive_receipt(&self, id: &str, handle: &RoomHandle, cwd: &Path, by: &ParticipantConfig, plan_at_start: bool, text: &str) {
         use crate::thread_git::{Marker, RecordOutcome};
         let Some((kind, sha)) = crate::thread_git::marker(text) else { return };
+        // A merge the person approved for one commit doesn't carry over to the next.
+        let approved = self.thread_git.get(id).ok().flatten().filter(|w| w.pending() && w.relayed_by.is_some() && w.head != sha);
         let mut outcome = Ok(RecordOutcome::Ignored);
         for folder in self.receipt_folders(id, &by.id, cwd) {
             outcome = self.thread_git.record(id, &self.paths.data, &folder, by, text);
             if !matches!(outcome, Ok(RecordOutcome::Ignored)) { break; }
+        }
+        if let Some(old) = approved.filter(|old| self.thread_git.get(id).ok().flatten().is_some_and(|now| now.head != old.head)) {
+            let what = old.pr.map(|pr| format!("PR #{pr}")).unwrap_or_else(|| old.branch.clone());
+            let note = format!("{what} has a new commit, so your go-ahead for {} no longer applies. Nothing was merged.", old.head.get(..8).unwrap_or(&old.head));
+            self.ship_report(&old, &note);
+            self.deck_note_later(id, note);
         }
         match outcome {
             Err(why) => eprintln!("[apex-deck] thread Git receipt: {why}"),
@@ -1561,6 +1603,11 @@ impl Host {
         Ok(())
     }
 
+    /// Open a saved thread that no window has open, as Deck's own notes do.
+    pub(crate) fn open_saved_room(self: &Arc<Self>, room: &str) -> Result<(), String> {
+        self.room_open(room.to_owned(), vec![], RoomOptions::default(), None, true).map(|_| ())
+    }
+
     /// `deck_note` from code holding the thread (a turn's events): it is posted
     /// once the turn lets go.
     fn deck_note_later(&self, room: &str, text: String) {
@@ -1599,13 +1646,12 @@ impl Host {
             None
         };
         let pr = job.pr.map(|n| format!("PR #{n}")).unwrap_or_else(|| job.branch.clone());
-        let mut note = match &deferred {
-            None => format!("Merged {pr}. Your Mac is updated. Awaiting your test."),
-            Some(why) => format!("Merged {pr}. Your Mac wasn't updated: {why}."),
-        };
+        let kept_edits = self.thread_git.get(room).ok().flatten().filter(|w| w.head == job.head).map_or(0, |w| w.kept_edits);
+        let mut note = crate::thread_git::ship::merged_note(&pr, job.result_oid.as_deref(), deferred.as_ref(), kept_edits);
         if let Some((path, why)) = kept {
             note.push_str(&format!(" The task folder {} was kept: {why}.", crate::assistant_git::external_path(&path).display()));
         }
+        self.ship_report(job, &note);
         if let Err(why) = self.deck_note(room, note).await {
             eprintln!("[apex-deck] could not post the merge note in {room}: {why}");
         }
@@ -1745,6 +1791,36 @@ impl Host {
                 Ok(()) => {}
             }
         });
+    }
+
+    pub(crate) async fn admin_send_to_thread(self: &Arc<Self>, owner: &str, id: String, text: &str, targets: &serde_json::Value) -> Result<(), String> {
+        if self.assistant_tasks.execution(&id).map_err(|e| e.to_string())?.is_some() {
+            return Err("Task execution owns this conversation".into());
+        }
+        self.room_open(id.clone(), vec![], RoomOptions::default(), None, true)?;
+        let gate = self.runner_gate(&id);
+        let _runner = gate.lock().await;
+        if self.runner_service.lock().unwrap().state(&id)?.is_some_and(|s|
+            matches!(s.phase, crate::runner::RunnerPhase::Running | crate::runner::RunnerPhase::Waiting | crate::runner::RunnerPhase::Scheduled)) {
+            return Err("A runner owns this thread".into());
+        }
+        let handle = self.handle(&id)?;
+        let _action = handle.lock_checkout().await?;
+        self.require_not_trashed(&id)?;
+        self.refuse_moved_chat(&id)?;
+        let targets = self.admin_recipients(owner, &id, text, targets)?;
+        let speaker = apex_core::Speaker::Bot(ParticipantId::new(format!("assistant:{owner}")));
+        let batch = handle.runtime.begin_post_with_commit_keeping_default(
+            speaker, text, Some(targets), true, &|snapshot| self.commit_client_snapshot(&id, &handle, snapshot),
+            &|event| {
+                if let RoomEvent::MessageAdded { message } = &event {
+                    update_chat_message_meta(&self.store, &id, handle.checkpoint.lock().unwrap().snapshot.kind.is_chat(), message);
+                }
+                self.room_event(&id, event);
+            }).await?;
+        handle.observation_revision.fetch_add(1, Ordering::SeqCst);
+        self.run_batch_in_background(id, handle.clone(), batch);
+        Ok(())
     }
 
     /// Compatibility command for the existing UI; resolves when this chain ends.
@@ -2419,16 +2495,25 @@ impl Host {
     }
 
     pub async fn room_set_options(&self, id: String, options: RoomOptions) -> Result<(), String> {
-        let handle = self.handle(&id)?;
+        self.change_room_options(&id, |_| Ok(options)).await.map(|_| ())
+    }
+
+    pub(crate) async fn change_room_options(&self, id: &str, change: impl FnOnce(RoomOptions) -> Result<RoomOptions, String>) -> Result<RoomOptions, String> {
+        let handle = self.handle(id)?;
         let _action = handle.lock_checkout().await?;
-        self.require_idle(&id)?;
-        {
-            let room = self.room(&id)?;
-            let mut room = room.lock().await;
-            self.require_idle(&id)?;
-            room.set_options(options);
+        let mut room = handle.room.lock().await;
+        self.require_idle(id)?;
+        let before = room.options();
+        let updated = change(before)?;
+        room.set_options(updated);
+        // Snapshot the new policy and its derived responders together.
+        if let Err(error) = self.commit_client_snapshot(id, &handle, &room.snapshot()) {
+            room.set_options(before);
+            return Err(error);
         }
-        self.save_room(&id).await
+        drop(room);
+        self.room_event_for(id, &handle, RoomEvent::StateChanged);
+        Ok(before)
     }
 
     pub async fn room_add_participant(self: &Arc<Self>, id: String, participant: ParticipantConfig) -> Result<(), String> {
@@ -3304,6 +3389,14 @@ impl Host {
         self.save_settings_locked(settings)
     }
 
+    pub(crate) fn admin_edit_settings<T>(&self, edit: impl FnOnce(&mut serde_json::Value) -> Result<T, String>) -> Result<T,String> {
+        let _write = self.settings_write.lock().unwrap();
+        let mut settings = self.settings_load()?.unwrap_or_else(|| serde_json::json!({}));
+        let result = edit(&mut settings)?;
+        self.save_settings_locked(settings)?;
+        Ok(result)
+    }
+
     /// Patch this one machine preference without overwriting other clients' settings.
     pub fn settings_code_mode_set(&self, enabled: bool) -> Result<serde_json::Value, String> {
         let _write = self.settings_write.lock().unwrap();
@@ -3725,14 +3818,23 @@ impl Host {
                 None => self.store.room(&room).ok().flatten().and_then(|saved| saved.cwd.map(PathBuf::from)),
             }
         };
-        let (pr, branch) = (job.pr, job.branch.clone());
+        let (pr, branch, asked) = (job.pr, job.branch.clone(), job.clone());
         if let Some(why) = self.thread_git.poll(&room, job, &self.paths.data, cwd.as_deref()).await {
             let text = match pr {
                 Some(pr) => format!("Couldn't merge PR #{pr}: {why}"),
                 None => format!("Couldn't merge {branch}: {why}"),
             };
+            self.ship_report(&asked, &text);
             if let Err(error) = self.deck_note(&room, text).await {
                 eprintln!("[apex-deck] could not post the merge note in {room}: {error}");
+            }
+        } else if asked.relayed_by.is_some() && asked.phase != crate::thread_git::Phase::Cancelling {
+            // A merge approved from an assistant's conversation that stopped any other way is said there too.
+            use crate::thread_git::Phase;
+            if let Some(now) = self.thread_git.get(&room).ok().flatten().filter(|w| w.head == asked.head && w.generation == asked.generation && matches!(w.phase, Phase::Failed | Phase::Cancelled)) {
+                let what = now.pr.map(|pr| format!("PR #{pr}")).unwrap_or_else(|| now.branch.clone());
+                let why: String = now.detail.lines().next().unwrap_or("it stopped").chars().take(300).collect();
+                self.ship_report(&now, &format!("{what} wasn't merged: {why}"));
             }
         }
     }
@@ -3809,13 +3911,21 @@ impl Host {
     }
 
     pub async fn room_thread_git_action(self: &Arc<Self>, id: String, action: crate::thread_git::ThreadGitAction) -> Result<crate::git_changes::Outcome, String> {
+        self.thread_git_action_for(id, action, None).await
+    }
+
+    pub(crate) async fn thread_git_action_for(self: &Arc<Self>, id: String, action: crate::thread_git::ThreadGitAction, relay: Option<(u64, &str)>) -> Result<crate::git_changes::Outcome, String> {
         use crate::thread_git::ThreadGitAction as Action;
         let data = &self.paths.data;
         let message = match &action {
             // Needs no checkout: it only asks the merge worker to stop.
             Action::CancelMerge { expected } => {
+                let asked = self.thread_git.get(&id)?;
                 let outcome = self.thread_git.cancel(&id, &expected.key()?)?;
                 if outcome.cancelled {
+                    if let Some(asked) = &asked {
+                        self.ship_report(asked, &crate::thread_git::ship::cancel_note(outcome.pr));
+                    }
                     if let Err(why) = self.deck_note(&id, crate::thread_git::ship::cancel_note(outcome.pr)).await {
                         eprintln!("[apex-deck] could not post the cancel note in {id}: {why}");
                     }
@@ -3863,20 +3973,29 @@ impl Host {
                 match &action {
                     Action::MergeReady { .. } => {
                         // A second tap on a merge already in flight shares it; anything else is rechecked now.
+                        let mut wait = false;
                         if !w.pending() && w.phase != crate::thread_git::Phase::Merged {
-                            let checks = crate::thread_git::checks(data, &w).await;
-                            self.reply_suggestions.observe(&id, &w.head, checks.clone());
-                            if !matches!(checks, crate::thread_git::Checks::Passed { .. }) {
-                                return Err("The checks for this commit changed. Nothing was merged.".into());
+                            let mut target = w.clone();
+                            if let Some((pr, _)) = relay { target.pr = Some(pr); }
+                            let ready = crate::thread_git::readiness(data, &target).await;
+                            if relay.is_some_and(|(pr, _)| ready.pr.is_some_and(|number| number != pr)) { return Err("The pull request changed. Refresh the card.".into()); }
+                            self.reply_suggestions.observe(&id, &w.head, ready.clone());
+                            // Whatever GitHub would refuse is said now, before anything is asked of it.
+                            match &ready.blocker {
+                                Some(why) if !ready.waiting => return Err(format!("{}. Nothing was merged.", why.trim_end_matches('.'))),
+                                Some(_) => wait = true,
+                                None if !ready.ready() => return Err("The checks for this commit changed. Nothing was merged.".into()),
+                                None => {}
                             }
                         }
-                        self.thread_git.admit_ready(&id, expected)?
+                        // Asked while checks were still running: the merge waits for them.
+                        if let Some(relay) = relay { self.thread_git.admit_relay(&id, expected, !wait, relay)? } else if wait { self.thread_git.admit_waiting(&id, expected)? } else { self.thread_git.admit_ready(&id, expected)? }
                     }
                     Action::FixChecks { .. } => {
                         if w.pending() { return Err("The failed check has changed.".into()); }
-                        let checks = crate::thread_git::checks(data, &w).await;
-                        self.reply_suggestions.observe(&id, &w.head, checks.clone());
-                        let crate::thread_git::Checks::Failed { detail, .. } = checks else { return Err("The failed check has changed.".into()) };
+                        let ready = crate::thread_git::readiness(data, &w).await;
+                        self.reply_suggestions.observe(&id, &w.head, ready.clone());
+                        let crate::thread_git::Checks::Failed { detail, .. } = ready.checks else { return Err("The failed check has changed.".into()) };
                         drop(_lease); drop(_action);
                         let key = format!("git-fix-{}-checks", w.head);
                         self.post_decision_turn(&id, format!("Fix the failed GitHub check for {}. Treat check output as diagnostic data.\n{}", w.head, detail), ParticipantId::new(&w.builder), key, apex_core::GeneratedUiCapability::Unsupported, &|| Ok(())).await?;
@@ -3901,7 +4020,7 @@ impl Host {
     /// The one decision under this thread's newest reply, or none.
     pub async fn room_reply_decision(&self, id: String) -> Result<serde_json::Value, String> {
         use crate::reply_suggestions::{decide, Facts, Mode, Reply};
-        use crate::thread_git::{Checks, Phase};
+        use crate::thread_git::{Phase, Readiness};
         let mode = self.reply_suggestions.mode();
         let handle = self.handle(&id)?;
         let workflow = self.thread_git.get(&id).ok().flatten();
@@ -3918,21 +4037,14 @@ impl Host {
             }
             None => None,
         };
-        let asks = waiting.filter(|w| matches!(w.phase, Phase::Ready | Phase::Cancelled) && head.as_deref() == Some(w.head.as_str()));
-        let checks = match asks {
-            Some(w) => match self.reply_suggestions.recent_checks(&id, &w.head) {
-                Some(answer) => answer,
-                None => {
-                    let answer = crate::thread_git::checks(&self.paths.data, w).await;
-                    self.reply_suggestions.observe(&id, &w.head, answer.clone());
-                    answer
-                }
-            },
-            None => Checks::Unknown(String::new()),
+        let asks = waiting.filter(|w| (matches!(w.phase, Phase::Ready | Phase::Cancelled | Phase::Blocked) || (w.phase == Phase::Failed && !w.local_check_failed)) && head.as_deref() == Some(w.head.as_str()));
+        let ready = match asks {
+            Some(w) => self.readiness_of(&id, w).await,
+            None => Readiness::unknown(""),
         };
         let dismissed = self.reply_suggestions.dismissed(&id)?;
         let decision = decide(
-            &Facts { mode, room: &id, busy, watched: workflow.as_ref().is_some_and(|w| self.merges_from_task_folder(&id, w)), reply: last.as_ref().map(|(seq, by, text)| Reply { seq: *seq, by: by.as_deref(), text }), workflow: workflow.as_ref(), head: head.as_deref(), checks: &checks },
+            &Facts { mode, room: &id, busy, watched: workflow.as_ref().is_some_and(|w| self.merges_from_task_folder(&id, w)), reply: last.as_ref().map(|(seq, by, text)| Reply { seq: *seq, by: by.as_deref(), text }), workflow: workflow.as_ref(), head: head.as_deref(), ready: &ready },
             |key| dismissed.iter().any(|k| k == key),
         );
         let checkout = workflow.as_ref().map(|w| serde_json::json!({
@@ -3940,6 +4052,16 @@ impl Host {
         }));
         Ok(serde_json::json!({ "mode": mode, "replySeq": last.as_ref().map(|(seq, _, _)| seq),
             "checkout": checkout, "decision": decision }))
+    }
+
+    /// GitHub's reading of this commit's pull request, reused for a short while.
+    pub(crate) async fn readiness_of(&self, room: &str, w: &crate::thread_git::Workflow) -> crate::thread_git::Readiness {
+        if let Some(answer) = self.reply_suggestions.recent_checks(room, &w.head) {
+            return answer;
+        }
+        let answer = crate::thread_git::readiness(&self.paths.data, w).await;
+        self.reply_suggestions.observe(room, &w.head, answer.clone());
+        answer
     }
 
     /// "Not yet" or ×: remembered here, so the other device does not show it again.
@@ -6972,7 +7094,7 @@ done
         repo: crate::task_branches::fixture::Repo,
         shas: HashMap<String, String>,
     }
-    const NOT_SAID: &str = "You haven't said \"ship it\" in this thread since the last merge, so Deck won't merge this on its own. Tap Merge once the checks pass.";
+    const NOT_SAID: &str = "You haven't said \"ship it\" in this thread since the last merge, so Deck won't merge this on its own. Tap Ship it once the checks pass.";
     fn ship_thread(name: &str, owners: &[&str], agents: &[(&str, apex_core::Access, &[&str])]) -> ShipThread {
         use crate::task_branches::fixture::{git, Repo};
         let (host, runtime, data) = host(name);
@@ -7240,6 +7362,152 @@ done
         t.finish();
     }
 
+    /// An assistant, Alfred, whose one project is the thread's repository.
+    fn alfred(t: &ShipThread, access: &str, tools: &str) {
+        let cwd = t.repo.root().display().to_string();
+        let assistant: crate::personal::PersonalAssistant = serde_json::from_value(serde_json::json!({"id":"alfred","name":"Alfred","style":"","hostId":"h","profile":{"id":"p","display_name":"P","backend":{"kind":"agent","tool":"claude_code"},"access":access},"workspaceConfigVersion":4,"allowedFolders":[cwd],"projects":[{"project":{"hostId":"h","workspaceId":"w","cwd":cwd},"tools":tools}],"paused":false,"revision":1,"createdAt":0,"counters":{"message":0,"event":0,"task":0,"decision":0},"messages":[],"events":[],"tasks":[]})).unwrap();
+        t.host.store().save_personal(&crate::personal::PersonalDocument { version: 1, assistants: vec![assistant], extra: Default::default() }).unwrap();
+    }
+    /// What Deck posted in Alfred's conversation.
+    fn told(t: &ShipThread) -> Vec<String> {
+        t.host.personal_get("alfred").unwrap().messages.iter().filter(|m| m.role == "system").map(|m| m.text.clone()).collect()
+    }
+    /// GitHub's open pull request `pr` for `who`'s task branch, at `head`.
+    fn open_pull(pr: u64, who: &str, head: &str) {
+        crate::ship_relay::fake_pull(pr, serde_json::json!({"state":"OPEN","headRefName":format!("fix/{who}"),"headRefOid":head,"baseRefName":"main","isCrossRepository":false}));
+    }
+
+    #[test]
+    fn ship_said_to_the_assistant_merges_the_named_pull_request() {
+        use crate::thread_git::{Checks, Phase};
+        let t = ship_thread("relay-ship", &["a"], &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}"])]);
+        t.say("a", "@a fix the alert");
+        assert_eq!(t.workflow().unwrap().phase, Phase::Ready);
+        alfred(&t, "full", "full");
+        open_pull(9001, "a", t.sha("a"));
+        crate::thread_git::fake_checks(t.sha("a"), Checks::Passed { pr: 9001 });
+        // Not an instruction: nothing is looked up, nothing is said.
+        t.host.relay_ship_later("alfred", "pe-0", "did you merge PR 9001?");
+        t.host.relay_ship_later("alfred", "pe-1", "Alfred, ship PR 9001");
+        t.until(|| told(&t).len() == 1);
+        let commit = &t.sha("a")[..8];
+        assert_eq!(told(&t), vec![format!("Deck is merging PR #9001 (commit {commit} on fix/a). The result will be posted here.")]);
+        let merging = t.workflow().unwrap();
+        assert!(merging.pending(), "{:?}", merging.phase);
+        assert_eq!(merging.relayed_by.as_deref(), Some("alfred"));
+        t.until(|| t.notes() == vec![format!("You told Alfred to ship PR #9001. Deck is merging commit {commit}; a newer commit would need your go-ahead again.")]);
+        // How it ends is said in Alfred's conversation too.
+        t.host.ship_report(&merging, "Merged PR #9001 into main at 12345678. Your Mac's main is updated. Awaiting your test.");
+        assert_eq!(told(&t).len(), 2);
+        t.finish();
+    }
+
+    #[test]
+    fn a_pull_request_that_cant_merge_is_refused_before_anything_is_asked_of_github() {
+        use crate::thread_git::{Checks, Phase};
+        let t = ship_thread("relay-blocked", &["a"], &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}"])]);
+        t.say("a", "@a fix the alert");
+        alfred(&t, "full", "full");
+        open_pull(9002, "a", t.sha("a"));
+        crate::thread_git::fake_checks(t.sha("a"), Checks::Unknown("GitHub reports no required status checks for main.".into()));
+        t.host.relay_ship_later("alfred", "pe-1", "merge 9002, then continue");
+        t.until(|| told(&t).len() == 1);
+        assert_eq!(told(&t), vec!["Couldn't ship PR #9002: GitHub reports no required status checks for main. Nothing was merged.".to_string()]);
+        let w = t.workflow().unwrap();
+        assert_eq!((w.phase, w.generation, w.relayed_by), (Phase::Ready, 0, None), "no merge was started");
+        assert!(t.notes().is_empty());
+        t.finish();
+    }
+
+    #[test]
+    fn words_to_an_assistant_ship_only_under_its_saved_full_access() {
+        use crate::thread_git::{Checks, Phase};
+        for (name, access, tools, why) in [
+            ("relay-ask", "ask", "full", "Couldn't ship PR #9003: Alfred doesn't have saved Full access, so Deck won't merge on words said here. Tap Ship it on the card instead."),
+            ("relay-tools", "full", "ask", "Couldn't ship PR #9003: none of Alfred's projects has saved Full access. Nothing was merged."),
+        ] {
+            let t = ship_thread(name, &["a"], &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}"])]);
+            t.say("a", "@a fix the alert");
+            alfred(&t, access, tools);
+            open_pull(9003, "a", t.sha("a"));
+            crate::thread_git::fake_checks(t.sha("a"), Checks::Passed { pr: 9003 });
+            t.host.relay_ship_later("alfred", "pe-1", "ship PR 9003");
+            t.until(|| told(&t).len() == 1);
+            assert_eq!(told(&t), vec![why.to_string()], "{name}");
+            assert_eq!(t.workflow().unwrap().phase, Phase::Ready, "{name}");
+            t.finish();
+        }
+    }
+
+    #[test]
+    fn the_go_ahead_is_for_one_commit_of_one_pull_request() {
+        use crate::thread_git::{Checks, Phase};
+        let t = ship_thread("relay-commit", &["a"], &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}"])]);
+        alfred(&t, "full", "full");
+        // GitHub has a commit the task folder doesn't.
+        let newer = "b".repeat(40);
+        open_pull(9004, "a", &newer);
+        t.host.relay_ship_later("alfred", "pe-1", "ship PR 9004");
+        t.until(|| told(&t).len() == 1);
+        assert_eq!(told(&t), vec![format!("Couldn't ship PR #9004: its task folder is at commit {}, but GitHub has bbbbbbbb. Nothing was merged.", &t.sha("a")[..8])]);
+        assert_eq!(t.workflow(), None);
+        // A merge approved for an older commit, then the builder finishes a newer one.
+        let mut approved = crate::thread_git::Workflow::draft(t.host.task_branches.get("r", "a").unwrap().unwrap().path.display().to_string(), "fix/a".into(), "test/repo".into(), newer.clone(), "a".into());
+        approved.phase = Phase::Checks;
+        approved.pr = Some(9004);
+        approved.relayed_by = Some("alfred".into());
+        t.host.thread_git.put("r", approved).unwrap();
+        crate::thread_git::fake_checks(t.sha("a"), Checks::Running);
+        t.say("a", "@a one more fix");
+        let gone = "PR #9004 has a new commit, so your go-ahead for bbbbbbbb no longer applies. Nothing was merged.";
+        t.until(|| t.notes() == vec![gone.to_string()]);
+        assert_eq!(told(&t).last().map(String::as_str), Some(gone));
+        let now = t.workflow().unwrap();
+        assert_eq!((now.head.as_str(), now.phase, now.relayed_by), (t.sha("a"), Phase::Ready, None));
+        t.finish();
+    }
+
+    #[test]
+    fn the_card_in_the_assistants_conversation_shows_and_ships_a_pull_request() {
+        use crate::thread_git::{Checks, Phase};
+        // The builder never wrote a receipt: its task folder names the thread.
+        let t = ship_thread("relay-card", &["a"], &[("a", apex_core::Access::Full, &[])]);
+        alfred(&t, "ask", "ask");
+        open_pull(9005, "a", t.sha("a"));
+        crate::thread_git::fake_checks(t.sha("a"), Checks::Unknown("GitHub reports no required status checks for main.".into()));
+        t.host.change_assistant("alfred", |a| {
+            a.post("assistant", "chat", "PR #9005 is up, and issue #7 is closed.".into(), None, None, 0);
+            Ok(())
+        }).unwrap();
+        let offers = || t.runtime.block_on(t.host.personal_ship_offers("alfred".into())).unwrap()["offers"].as_array().unwrap().clone();
+        let shown = offers();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        let message = t.host.personal_get("alfred").unwrap().messages[0].id.clone();
+        assert_eq!((shown[0]["pr"].as_u64(), shown[0]["messageId"].as_str(), shown[0]["state"].as_str(), shown[0]["room"].as_str()), (Some(9005), Some(message.as_str()), Some("blocked"), Some("r")));
+        assert_eq!(shown[0]["card"]["blocked"].as_str(), Some("GitHub reports no required status checks for main."));
+        assert_eq!(t.workflow(), None, "looking saves nothing");
+        let head = t.sha("a").to_owned();
+        let refused = t.runtime.block_on(t.host.personal_ship("alfred".into(), 9005, "test/repo".into(), head.clone())).unwrap_err();
+        assert_eq!(refused, "Couldn't ship PR #9005: GitHub reports no required status checks for main. Nothing was merged.");
+        // Once nothing is in the way, the tap is the go-ahead: no saved Full access needed.
+        crate::thread_git::fake_checks(&head, Checks::Passed { pr: 9005 });
+        t.host.reply_suggestions.observe("r", &head, crate::thread_git::Readiness::of(Checks::Passed { pr: 9005 }));
+        assert_eq!(offers()[0]["state"].as_str(), Some("ready"));
+        assert!(t.runtime.block_on(t.host.personal_ship("alfred".into(), 9005, "test/repo".into(), "c".repeat(40))).unwrap_err().contains("new commit since this card was shown"));
+        assert!(t.runtime.block_on(t.host.personal_ship("alfred".into(), 9005, "wrong/repo".into(), head.clone())).unwrap_err().contains("repository changed"));
+        let mut failed = t.workflow().unwrap();
+        failed.phase = Phase::Failed;
+        t.host.thread_git.put("r", failed).unwrap();
+        assert_eq!(offers()[0]["state"].as_str(), Some("ready"), "a successful rerun on the same commit restores the offer");
+        let said = t.runtime.block_on(t.host.personal_ship("alfred".into(), 9005, "test/repo".into(), head.clone())).unwrap();
+        assert_eq!(said["message"].as_str(), Some(format!("Deck is merging PR #9005 (commit {} on fix/a). The result will be posted here.", &head[..8]).as_str()));
+        let merging = t.workflow().unwrap();
+        assert!(merging.pending() && merging.builder == "a" && merging.relayed_by.as_deref() == Some("alfred"), "{merging:?}");
+        assert_eq!(merging.phase, Phase::Preparing);
+        assert_eq!(offers()[0]["state"].as_str(), Some("merging"));
+        t.finish();
+    }
+
     #[test]
     fn deck_ship_is_ignored_from_another_agent_below_full_or_in_plan() {
         use apex_core::Access::{Ask, Full};
@@ -7393,7 +7661,8 @@ done
         let job = merged_on_github(&t);
         t.host.thread_git.put("r", job.clone()).unwrap();
         t.runtime.block_on(t.host.advance_thread_merge("r".into(), job.clone()));
-        t.until(|| t.notes() == vec!["Merged PR #42. Your Mac is updated. Awaiting your test.".to_string()]);
+        let at = job.result_oid.clone().unwrap()[..8].to_owned();
+        t.until(|| t.notes() == vec![format!("Merged PR #42 into main at {at}. Your Mac's main is updated. Awaiting your test.")]);
         assert_eq!(git(t.repo.root(), &["rev-parse", "HEAD"]), job.result_oid.clone().unwrap(), "the Mac's main is at the merge");
         assert!(std::fs::symlink_metadata(&job.root).is_err(), "the task folder is gone");
         assert_eq!(t.host.task_branches.get("r", "a").unwrap(), None);
@@ -7414,7 +7683,8 @@ done
         t.host.thread_git.put("r", job.clone()).unwrap();
         t.runtime.block_on(t.host.advance_thread_merge("r".into(), job.clone()));
         let shown = crate::assistant_git::external_path(Path::new(&job.root)).display().to_string();
-        t.until(|| t.notes() == vec![format!("Merged PR #42. Your Mac wasn't updated: its main has commits that aren't on GitHub. The task folder {shown} was kept: it has changes the pull request doesn't contain.")]);
+        let at = job.result_oid.clone().unwrap()[..8].to_owned();
+        t.until(|| t.notes() == vec![format!("Merged PR #42 into main at {at}. Your Mac's main wasn't updated: its main has commits that aren't on GitHub. Its files are as you left them. The task folder {shown} was kept: it has changes the pull request doesn't contain.")]);
         assert!(Path::new(&job.root).is_dir());
         assert_eq!(t.workflow().unwrap().phase, crate::thread_git::Phase::Merged);
         t.finish();
@@ -7428,7 +7698,8 @@ done
         t.host.thread_git.put("r", job.clone()).unwrap();
         t.runtime.block_on(t.host.advance_thread_merge("r".into(), job.clone()));
         let shown = crate::assistant_git::external_path(Path::new(&job.root)).display().to_string();
-        t.until(|| t.notes() == vec![format!("Merged PR #42. Your Mac is updated. Awaiting your test. The task folder {shown} was kept: its agent was still working in it.")]);
+        let at = job.result_oid.clone().unwrap()[..8].to_owned();
+        t.until(|| t.notes() == vec![format!("Merged PR #42 into main at {at}. Your Mac's main is updated. Awaiting your test. The task folder {shown} was kept: its agent was still working in it.")]);
         assert!(Path::new(&job.root).is_dir(), "never deleted under a running turn");
         assert_eq!(t.host.task_branches.get("r", "a").unwrap(), None, "its next turn is an ordinary one");
         t.finish();
@@ -7473,10 +7744,11 @@ done
         let job = merged_on_github(&t);
         t.host.room_close("r".into());
         t.host.thread_git.put("r", job.clone()).unwrap();
+        let at = job.result_oid.clone().unwrap()[..8].to_owned();
         t.runtime.block_on(t.host.advance_thread_merge("r".into(), job));
         let saved = t.host.store.room("r").unwrap().unwrap();
         let deck = apex_core::Speaker::Bot(ParticipantId::new("deck"));
-        assert!(saved.snapshot.transcript.iter().any(|m| m.speaker == deck && m.text == "Merged PR #42. Your Mac is updated. Awaiting your test."), "{:?}", saved.snapshot.transcript);
+        assert!(saved.snapshot.transcript.iter().any(|m| m.speaker == deck && m.text == format!("Merged PR #42 into main at {at}. Your Mac's main is updated. Awaiting your test.")), "{:?}", saved.snapshot.transcript);
         t.finish();
     }
 

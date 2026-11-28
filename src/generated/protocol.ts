@@ -6,7 +6,7 @@
 export const PROTOCOL = 1 as const;
 
 /** What a daemon may list in its welcome; clients gate features on these. */
-export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "chat_delivery_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
+export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "chat_delivery_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "assistant_ship_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 /** What a participant is allowed to do to the workspace it runs in. */
@@ -40,6 +40,22 @@ export type ActionModes = {
   spend: ActionMode;
   write: ActionMode;
 };
+
+export type AdminReceipt = {
+  at: number;
+  error?: string | null;
+  eventId?: string | null;
+  id: string;
+  ok: boolean;
+  summary: string;
+  taskId?: string | null;
+  tool: string;
+  uiTarget?: UiTarget | null;
+  undo?: UndoPatch | null;
+  undoneAt?: number | null;
+};
+
+export type AdminTrustTier = "readOnly" | "copilot" | "fullAdmin";
 
 /** Saved visual identity; has no effect on model behavior. */
 export type AgentAppearance = {
@@ -931,6 +947,13 @@ export type Selection = {
   kind: "pixel";
 };
 
+/** Record only changed keys so that an unrelated later edit survives Undo. */
+export type SettingChange = {
+  applied: unknown;
+  path: Array<string>;
+  previous?: unknown;
+};
+
 /** Only what's given changes. */
 export type Settings = {
   budget?: Budget | null;
@@ -1089,6 +1112,84 @@ export type ToolServer = {
 /** Who answers a human message that does not @mention anyone. */
 export type TurnPolicy = "mention" | "everyone" | "round_robin";
 
+export type UiTarget = {
+  assistantId: string;
+  kind: "assignProjects";
+} | {
+  kind: "thread";
+  threadId: string;
+} | {
+  kind: "project";
+  path: string;
+} | {
+  hub?: string | null;
+  kind: "settings";
+} | {
+  agentId?: string | null;
+  kind: "agents";
+};
+
+export type UndoPatch = {
+  kind: "available";
+} | {
+  applied: boolean;
+  id: string;
+  kind: "restoreThreadPin";
+  previous: boolean;
+} | {
+  expected: unknown;
+  id: string;
+  kind: "deleteAgent";
+} | {
+  expected?: unknown;
+  kind: "restoreAgent";
+  profile: unknown;
+  replace: boolean;
+} | {
+  archived: boolean;
+  expectedRevision: number;
+  id: string;
+  kind: "restoreThreadMeta";
+  title: string;
+  trashed: boolean;
+} | {
+  applied?: RoomOptions | null;
+  id: string;
+  kind: "restoreThreadOptions";
+  options: RoomOptions;
+} | {
+  expectedRevision?: number | null;
+  expectedRoom?: string | null;
+  id: string;
+  kind: "deleteThread";
+} | {
+  changes: Array<SettingChange>;
+  kind: "restoreSettings";
+} | {
+  enabled: boolean;
+  kind: "restoreCodeMode";
+} | {
+  kind: "restoreReplySuggestions";
+  mode: Mode;
+} | {
+  kind: "removeProject";
+  path: string;
+} | {
+  kind: "addProject";
+  name: string;
+  path: string;
+} | {
+  kind: "renameProject";
+  name: string;
+  path: string;
+} | {
+  expectedRevision: number;
+  kind: "restoreProject";
+  name?: string | null;
+  path: string;
+  removed: boolean;
+};
+
 /** One thing a bot did while writing a reply. */
 export type WorkStep = {
   /** Full command, pattern or input, cut to `STEP_DETAIL_MAX`. */
@@ -1120,6 +1221,11 @@ export type Workflow = {
   fix_requested: boolean;
   generation: number;
   head: string;
+  /**
+   * Files with local changes in the Mac's main folder that the update after
+   * the merge left as they were.
+   */
+  kept_edits?: number;
   local_check_failed?: boolean;
   phase: Phase;
   pr?: number | null;
@@ -1129,6 +1235,11 @@ export type Workflow = {
    * if they no longer do, the merge stops and nothing waits.
    */
   ready_only?: boolean;
+  /**
+   * The assistant the person told to ship this commit's pull request, for
+   * the merge now asked for. Its conversation hears how the merge ended.
+   */
+  relayed_by?: string | null;
   repo: string;
   result_oid?: string | null;
   reviewer?: string | null;
@@ -2171,6 +2282,39 @@ export type Command = {
   cmd: "room_reply_decision_dismiss";
 } | {
   args: {
+    assistantId: string;
+  };
+  cmd: "personal_ship_offers";
+} | {
+  args: {
+    assistantId: string;
+    trust: AdminTrustTier;
+  };
+  cmd: "personal_admin_trust_set";
+} | {
+  args: {
+    args: unknown;
+    assistantId: string;
+    eventId?: string | null;
+    tool: string;
+  };
+  cmd: "personal_admin_execute";
+} | {
+  args: {
+    assistantId: string;
+    receiptId: string;
+  };
+  cmd: "personal_admin_undo";
+} | {
+  args: {
+    assistantId: string;
+    head: string;
+    pr: number;
+    repo: string;
+  };
+  cmd: "personal_ship";
+} | {
+  args: {
     action: ThreadGitAction;
     id: string;
   };
@@ -2916,6 +3060,21 @@ export type GatewayAdminRequest = {
  * name the desktop UI listens for, and `payload` is what it receives.
  */
 export type HostEvent = {
+  name: "ui-navigate";
+  payload: {
+    assistantId?: string | null;
+    target: UiTarget;
+  };
+} | {
+  name: "personal-stream";
+  payload: {
+    assistantId: string;
+    eventId: string;
+    kind: string;
+    receipt?: AdminReceipt | null;
+    text?: string | null;
+  };
+} | {
   name: "thread-catalog-changed";
   payload: Record<string, never>;
 } | {
@@ -3826,6 +3985,20 @@ export interface Commands {
     taken?: Array<string>;
     writer: ParticipantConfig;
   };
+  personal_admin_execute: {
+    args: unknown;
+    assistantId: string;
+    eventId?: string | null;
+    tool: string;
+  };
+  personal_admin_trust_set: {
+    assistantId: string;
+    trust: AdminTrustTier;
+  };
+  personal_admin_undo: {
+    assistantId: string;
+    receiptId: string;
+  };
   personal_approval_options: {
     assistantId: string;
     decisionId: string;
@@ -4083,6 +4256,15 @@ export interface Commands {
     requestId: string;
     text: string;
     viewContext?: PersonalViewContext | null;
+  };
+  personal_ship: {
+    assistantId: string;
+    head: string;
+    pr: number;
+    repo: string;
+  };
+  personal_ship_offers: {
+    assistantId: string;
   };
   personal_task_lifecycle: {
     action: string;
@@ -4578,6 +4760,13 @@ export interface HostEvents {
     assistantId: string;
     revision: number;
   };
+  "personal-stream": {
+    assistantId: string;
+    eventId: string;
+    kind: string;
+    receipt?: AdminReceipt | null;
+    text?: string | null;
+  };
   "pty-data": {
     cursor: number;
     data: string;
@@ -4604,6 +4793,10 @@ export interface HostEvents {
   "session-changed": unknown;
   "settings-changed": unknown;
   "thread-catalog-changed": Record<string, never>;
+  "ui-navigate": {
+    assistantId?: string | null;
+    target: UiTarget;
+  };
 }
 export type HostEventName = keyof HostEvents;
 

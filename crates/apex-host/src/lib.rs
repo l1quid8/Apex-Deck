@@ -42,6 +42,8 @@ pub mod monitor_clock;
 pub mod persona_draft;
 mod assistant_inference;
 pub mod personal;
+pub mod personal_admin;
+pub mod personal_responsibilities;
 pub mod personal_design;
 pub mod personal_settings;
 pub mod personal_workspace;
@@ -91,6 +93,7 @@ pub use apex_core::{ClientCapabilities, GeneratedUiCapability};
 
 mod next_steps;
 pub mod reply_suggestions;
+pub mod ship_relay;
 mod step_buffers;
 
 pub mod bot_copies_ui;

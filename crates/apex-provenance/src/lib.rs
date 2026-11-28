@@ -2,6 +2,8 @@
 //! updates are one queued request file that launchd hands to the update job.
 #[cfg(target_os="linux")]
 pub mod linux_runtime;
+#[cfg(target_os="linux")]
+mod linux_release_history;
 #[cfg(any(windows, test))]
 mod signature_cache;
 #[cfg(any(windows, test))]
@@ -758,6 +760,10 @@ pub fn protected(name: &str) -> bool {
             | "assistant_message"
             | "assistant_task_action"
             | "personal_send"
+            | "personal_admin_trust_set"
+            | "personal_admin_execute"
+            | "personal_admin_undo"
+            | "personal_ship"
             | "personal_decide"
             | "personal_decide_always"
             | "room_post"
