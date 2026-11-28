@@ -182,16 +182,25 @@ export function logMessageCollision(thread: string) {
  */
 export function messageDedup(onCollision?: (seq: number, kept: Numbered, dropped: Numbered) => void) {
   const seen = new Map<number, Numbered>();
+  let next = 0;
+  const remember = (message: Numbered) => {
+    seen.set(message.seq, message);
+    next = Math.max(next, message.seq + 1);
+  };
   return {
-    restore(messages: readonly Numbered[]) { seen.clear(); messages.forEach(m => seen.set(m.seq, m)); },
+    nextSeq: () => next,
+    restore(messages: readonly Numbered[]) { seen.clear(); next = 0; messages.forEach(remember); },
     accept(message: number | Numbered) {
       const m = typeof message === "number" ? { seq: message } : message;
       const kept = seen.get(m.seq);
-      if (!kept) { seen.set(m.seq, m); return true; }
+      if (!kept) { remember(m); return true; }
       if (messageCollision(kept, m)) onCollision?.(m.seq, kept, m);
       return false;
     },
-    truncate(from: number) { for (const seq of seen.keys()) if (seq >= from) seen.delete(seq); },
+    truncate(from: number) {
+      for (const seq of seen.keys()) if (seq >= from) seen.delete(seq);
+      next = Math.min(next, from);
+    },
   };
 }
 

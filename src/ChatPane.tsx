@@ -116,7 +116,7 @@ import { GitChangesMenu, type GitMenuRequest } from "./GitChangesMenu";
 import { MAX_STEPS_SHOWN, SavedSteps, WorkSteps, InterruptedSteps } from "./WorkSteps.tsx";
 import { applyStepEvent, createStepsIndexLoader, dropStepsFrom, emptyTurnSteps, restoreTurnSteps, readReplySteps, savedEntry, type TurnSteps } from "./workSteps.ts";
 import { applyProgressEvent, restoreProgress, type TurnProgress as TurnProgressMap } from "./turnProgress.ts";
-import { changeSeq, turnFilesFor } from "./turnChanges";
+import { turnFilesFor } from "./turnChanges";
 import { nextReviewNumber, reviewDraft, reviewFileNames, reviewPatch, reviewPatches, reviewerRows } from "./review";
 import { RichText } from "./RichText";
 import { Markdown } from "./Markdown";
@@ -1281,8 +1281,8 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         case "changed":
           if (recoveredState?.recovery_seq == null) void durableRecovery.refresh();
           else {
-            // A transcript position, not the change counter: see changeSeq.
-            const seq = changeSeq(messagesOf(entriesRef.current));
+            // Match the daemon's next transcript position even before React paints.
+            const seq = messageNumbers.nextSeq();
             setChanges((list) => [...list, { seq, by: event.id, change: event.change }]);
           }
           written.current.set(event.change.path, event.id);

@@ -24,9 +24,8 @@ test('opening designs keeps the draft, the attachment and the TL;DR setting', { 
     const h=React.createElement;
     const bot={id:'bot',display_name:'Bot',persona:'',access:'read',effort:null,backend:{kind:'scripted',lines:['[pass]']}};
     const snapshot={participants:[bot],options:{policy:'mention',max_bot_hops:3},
-      transcript:[{id:'m1',seq:1,speaker:{kind:'bot',id:'bot'},text:'Here is the phone design.',at:1}],
-      // A file the bot wrote this turn: this is what puts a design chip in the message.
-      changes:[{seq:0,by:'bot',path:'design/Phone/canvas.json',added:1,removed:0}]};
+      transcript:[{id:'m1',seq:1,speaker:{kind:'bot',id:'bot'},text:'Previous reply.',at:1}],
+      changes:[]};
     const design=(id,title,path,at)=>({id,kind:'design',title,path,versions:[{n:1,source:'{"pages":[]}',by:'bot',seq:1,at}]});
     const artifacts={version:1,artifacts:[design('a1','Home','design/Home/canvas.json',1),design('a2','Phone','design/Phone/canvas.json',2)]};
     const base=await getBackend();
@@ -34,7 +33,7 @@ test('opening designs keeps the draft, the attachment and the TL;DR setting', { 
       roomCreate:async()=>({recovery_seq:1,...snapshot,usage:{},changes:snapshot.changes}),
       roomState:async()=>({recovery_seq:1,snapshot,active:[],approvals:[]}),
       roomClose:async()=>{},roomSteps:async()=>null,
-      onRoomEvent:async()=>()=>{},onPtyData:async()=>()=>{},onPtyExit:async()=>()=>{},
+      onRoomEvent:async cb=>{window.emitRoom=event=>cb('one',event);return ()=>{};},onPtyData:async()=>()=>{},onPtyExit:async()=>()=>{},
       artifactsLoad:async()=>artifacts,artifactsSave:async()=>null,
       saveAttachment:async(_id,name)=>'/tmp/project/attachments/'+name};
     function Fixture(){
@@ -81,6 +80,9 @@ test('opening designs keeps the draft, the attachment and the TL;DR setting', { 
         await run("document.querySelector('.right-artifacts-slot .artifacts-title').click()");await frame();
         await run("[...document.querySelectorAll('.right-artifacts-slot button')].find(b=>b.textContent.includes('Home')).click()");
         await wait("document.querySelector('.design-title')&&document.querySelector('.design-title').textContent==='Home'");
+        await run("window.emitRoom({type:'changed',id:'bot',change:{path:'design/Phone/canvas.json',added:1,removed:0,diff:''}});window.emitRoom({type:'message_added',message:{id:'m2',seq:2,speaker:{kind:'bot',id:'bot'},text:'Here is the phone design.',at:2}})");
+        await wait("document.querySelector('.design-chip')");
+        assert.equal(await run("document.querySelector('.design-chip').closest('[data-seq]').dataset.seq"),'2','the fresh reply owns the badge');
         // Design B, from the message that made it.
         await wait("document.querySelector('.design-chip')");
         await run("document.querySelector('.design-chip').click()");await frame();
