@@ -169,6 +169,15 @@ export function canvasBounds(boards: DesignArtboard[]): Bounds {
 
 /** Zoom that shows the whole page with padding, never enlarging past 1:1 so a
  * single small board does not open at 400%. */
+/** Zoom after one pinch or ⌘/Ctrl+wheel step. Large mouse-wheel notches are
+ * capped so a single notch changes zoom by about 26%, while trackpad pinch
+ * deltas of a few pixels give smooth, small steps. */
+export function wheelZoom(zoom: number, deltaY: number): number {
+  if (!Number.isFinite(zoom) || !Number.isFinite(deltaY)) return zoom;
+  const step = Math.max(-30, Math.min(30, deltaY));
+  return Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, zoom * Math.exp(-step / 100)));
+}
+
 export function fitZoom(bounds: Bounds, view: { w: number; h: number }, pad = 32): number {
   if (!(view.w > 0) || !(view.h > 0)) return 0.5;
   const fit = Math.min((view.w - pad) / bounds.w, (view.h - pad) / bounds.h);

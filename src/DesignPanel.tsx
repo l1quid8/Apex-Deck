@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { designName, designWhere } from "./rightPanelModel";
 import {
@@ -11,6 +11,7 @@ import {
   resolveArtboardLink,
   ZOOM_MAX,
   ZOOM_MIN,
+  wheelZoom,
 } from "./designCanvas";
 import { designManifest, designTools } from "./designManifest";
 import { useDesignWorkspace, type DesignBackend } from "./designWorkspace";
@@ -130,8 +131,12 @@ function Editor({
   } | null>(null);
   const shown = prototype && board ? [board] : boards;
   const bounds = canvasBounds(shown);
+  // Leading offset that keeps a zoom-out anchored once scrolling reaches the
+  // start of the canvas. Fit clears it.
+  const [pad, setPad] = useState({ x: 0, y: 0 });
   const fit = useCallback(() => {
     const el = stage.current;
+    setPad({ x: 0, y: 0 });
     if (el)
       setZoom(
         fitZoom(
@@ -192,6 +197,65 @@ function Editor({
     });
     return () => cancelAnimationFrame(frame);
   }, [covering, selection, inspectorHost, side, cover.w, cover.h]);
+  // Pinch and ⌘/Ctrl+scroll zoom around the pointer. Several wheel events can
+  // arrive before React renders, so track the target zoom in a ref and keep
+  // the canvas point under the pointer fixed once the new zoom is laid out.
+  const zoomTarget = useRef(zoom);
+  const rendered = useRef(zoom);
+  const zoomAnchor = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
+  const zoomAt = useCallback((clientX: number, clientY: number, deltaY: number) => {
+    const canvasEl = scroll.current?.querySelector(".design-canvas");
+    if (!canvasEl) return;
+    const next = wheelZoom(zoomTarget.current, deltaY);
+    if (next === zoomTarget.current) return;
+    const r = canvasEl.getBoundingClientRect();
+    zoomAnchor.current = {
+      x: clientX,
+      y: clientY,
+      px: (clientX - r.left) / rendered.current,
+      py: (clientY - r.top) / rendered.current,
+    };
+    zoomTarget.current = next;
+    setFitView(false);
+    setZoom(next);
+  }, []);
+  useLayoutEffect(() => {
+    rendered.current = zoom;
+    zoomTarget.current = zoom;
+    const a = zoomAnchor.current;
+    zoomAnchor.current = null;
+    const el = scroll.current;
+    const canvasEl = el?.querySelector(".design-canvas");
+    if (!a || !el || !canvasEl) return;
+    const r = canvasEl.getBoundingClientRect();
+    // Positive shift moves content left/up: spend the offset first, then
+    // scroll. Negative shift scrolls back first, then grows the offset.
+    const settle = (shift: number, offset: number, scrolled: number) => {
+      const fromOffset = shift > 0 ? Math.min(offset, shift) : Math.max(-scrolled, shift);
+      return shift > 0
+        ? { offset: offset - fromOffset, scroll: shift - fromOffset }
+        : { offset: offset - (shift - fromOffset), scroll: fromOffset };
+    };
+    const h = settle(r.left + a.px * zoom - a.x, pad.x, el.scrollLeft);
+    const v = settle(r.top + a.py * zoom - a.y, pad.y, el.scrollTop);
+    el.scrollLeft += h.scroll;
+    el.scrollTop += v.scroll;
+    if (h.offset !== pad.x || v.offset !== pad.y) setPad({ x: h.offset, y: v.offset });
+  }, [zoom, pad.x, pad.y]);
+  const hasCanvas = work.ready && boards.length > 0;
+  useEffect(() => {
+    const el = scroll.current;
+    if (!el) return;
+    // React's onWheel is passive, so it can't stop the default scroll.
+    const wheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+      zoomAt(e.clientX, e.clientY, e.deltaY * unit);
+    };
+    el.addEventListener("wheel", wheel, { passive: false });
+    return () => el.removeEventListener("wheel", wheel);
+  }, [hasCanvas, zoomAt]);
   const zoomBy = (delta: number) => {
     setFitView(false);
     setZoom((z) =>
@@ -313,6 +377,7 @@ function Editor({
     auto: boolean;
     x: number;
     y: number;
+    pad: { x: number; y: number };
   } | null>(null);
   function rememberView() {
     if (editView.current) return;
@@ -323,6 +388,8 @@ function Editor({
       auto: fitView,
       x: scroll.current?.scrollLeft ?? 0,
       y: scroll.current?.scrollTop ?? 0,
+      // Prototype fits, which clears the leading offset; bring it back too.
+      pad,
     };
   }
   function returnToCanvas() {
@@ -337,6 +404,7 @@ function Editor({
     setBoard(view.board);
     setFitView(view.auto);
     setZoom(view.zoom);
+    setPad(view.pad);
     requestAnimationFrame(() => scroll.current?.scrollTo(view.x, view.y));
   }
   function focusBoard(id: string) {
@@ -750,7 +818,17 @@ function Editor({
           >
             <div
               className="design-canvas"
-              style={{ width: bounds.w * zoom, height: bounds.h * zoom }}
+              style={{
+                width: bounds.w * zoom,
+                height: bounds.h * zoom,
+                marginLeft: pad.x,
+                marginTop: pad.y,
+                // Once zoomed by hand, leave a viewport of slack past the
+                // boards so zooming in can stay anchored on small canvases.
+                boxSizing: "content-box",
+                paddingRight: fitView ? 0 : viewport.w,
+                paddingBottom: fitView ? 0 : viewport.h,
+              }}
             >
               {shown.map((b) => {
                 const responsive = prototype && fill;
@@ -864,6 +942,7 @@ function Editor({
                             if (valid && !live) work.edit({ [b.file]: s });
                           }}
                           onNavigate={file => navigate(b.file, file)}
+                          onZoomGesture={zoomAt}
                           onSelection={(label, path?: string) => {
                             setBoard(b.id);
                             setSelectedLayer(label ? { boardId: b.id, label, path: path ?? "" } : null);

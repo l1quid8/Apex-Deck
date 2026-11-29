@@ -310,6 +310,18 @@ function observeLayers() {
       measure(locate(selected));
     }
   });
+  // Pinch (Chromium reports it as ctrl+wheel) and ⌘/Ctrl+scroll zoom the
+  // editor canvas. Wheel events stay inside this frame, so forward them.
+  window.addEventListener(
+    "wheel",
+    (e) => {
+      if (!e.isTrusted || !(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+      report("zoom", { x: e.clientX, y: e.clientY, delta: e.deltaY * unit });
+    },
+    { capture: true, passive: false },
+  );
   window.addEventListener("resize", () => measure(locate(selected)));
   document.addEventListener("scroll", () => measure(locate(selected)), true);
   window.addEventListener("load", () => report("ready", {}));
@@ -324,6 +336,7 @@ export function layerFrame(source: string, generation: string) {
   const framed = frameDocument("html", doc.documentElement.outerHTML);
   // Only this trusted outer frame can address the parent editor as event.source.
   // Author data may identify a layer; it never carries executable edit commands.
-  const relay = `<script>addEventListener('message',e=>{const inner=document.querySelector('iframe').contentWindow;if(e.source===inner&&e.data?.designLayer===1&&["ready","geometry","select","edit","navigate","anchor","multiple"].includes(e.data.type)){const {type,id,box,css,interactive,extend,file,request,x,y,position,values}=e.data;parent.postMessage({designLayer:1,type,id,box,css,interactive,extend,file,request,x,y,position,values,generation:${JSON.stringify(generation)}},'*')}else if(e.source===parent&&e.data?.designMeasure===1){inner.postMessage({designMeasure:1,id:e.data.id,hit:e.data.hit,x:e.data.x,y:e.data.y,ids:e.data.ids},'*')}})</script>`;
+  // A zoom gesture gets its own payload: finite coordinates and delta, nothing else.
+  const relay = `<script>addEventListener('message',e=>{const inner=document.querySelector('iframe').contentWindow;if(e.source===inner&&e.data?.designLayer===1&&e.data.type==="zoom"){const {x,y,delta}=e.data;if([x,y,delta].every(Number.isFinite))parent.postMessage({designLayer:1,type:"zoom",x,y,delta,generation:${JSON.stringify(generation)}},'*')}else if(e.source===inner&&e.data?.designLayer===1&&["ready","geometry","select","edit","navigate","anchor","multiple"].includes(e.data.type)){const {type,id,box,css,interactive,extend,file,request,x,y,position,values}=e.data;parent.postMessage({designLayer:1,type,id,box,css,interactive,extend,file,request,x,y,position,values,generation:${JSON.stringify(generation)}},'*')}else if(e.source===parent&&e.data?.designMeasure===1){inner.postMessage({designMeasure:1,id:e.data.id,hit:e.data.hit,x:e.data.x,y:e.data.y,ids:e.data.ids},'*')}})</script>`;
   return framed.replace("</body></html>", relay + "</body></html>");
 }
