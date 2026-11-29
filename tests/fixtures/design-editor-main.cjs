@@ -32,7 +32,12 @@ app.whenReady().then(async () => {
     await installControls();
     const click = (label) => run("clickLabel(" + JSON.stringify(label) + ")");
     const enterCode = async () => {
-      await click("Properties and outline");
+      if (
+        !(await run(
+          "document.querySelector('[aria-label=\"Properties and outline\"]').getAttribute('aria-expanded')==='true'",
+        ))
+      )
+        await click("Properties and outline");
       await wait("document.querySelector('.dl-inspector')");
       await click("Code");
       await wait("document.querySelector('[aria-label=\"Artboard HTML\"]')");

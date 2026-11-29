@@ -126,9 +126,33 @@
 .de-geometry input {
   min-width: 0;
 }
+.de-editor .design-stage {
+  position: relative;
+}
+/* Overlays the canvas instead of taking layout space, so the stage keeps its
+   size and Fit never rescales the artboard when the Inspector opens. */
 .de-inspector {
-  max-height: 36%;
+  position: absolute;
+  z-index: 3;
   overflow: auto;
+  background: var(--surface, var(--panel));
+  box-shadow: 0 4px 16px #0005;
+}
+.de-inspector.is-sheet {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: max(45%, 136px);
+  max-height: 100%;
+  border-top: 1px solid var(--line);
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+}
+.de-inspector.is-side {
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(300px, 45%);
+  border-left: 1px solid var(--line);
 }
 .de-conflict {
   border: 1px solid var(--accent);

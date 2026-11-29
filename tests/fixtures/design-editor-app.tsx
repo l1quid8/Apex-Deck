@@ -72,7 +72,12 @@ function Fixture() {
     },
   });
   return (
-    <div style={{ height: "100vh", width: 460 }}>
+    <div
+      style={{
+        height: "100vh",
+        width: Number(new URLSearchParams(location.search).get("width")) || 460,
+      }}
+    >
       {open && (
         <DesignPanel
           host={pinned}
