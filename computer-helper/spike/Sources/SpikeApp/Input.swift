@@ -145,6 +145,8 @@ final class Input {
         let frame = CGRect(dictionaryRepresentation: bounds), frame.contains(point)
       else { continue }
       if let owner = row[kCGWindowOwnerPID as String] as? Int32, owner == ProcessInfo.processInfo.processIdentifier {
+        // The pointer overlay is ours too, but it ignores mouse events; look past it.
+        if let number = row[kCGWindowNumber as String] as? Int, CursorOverlay.isOverlayWindow(number) { continue }
         throw Refusal("point_on_computer_use_prompt")
       }
       return
@@ -244,7 +246,9 @@ final class Input {
     try post(up)
   }
 
-  func type(_ text: String, target: WindowTarget, id: String) throws {
+  func type(_ rawText: String, target: WindowTarget, id: String) throws {
+    // Treat CRLF and lone CR as one Return each.
+    let text = rawText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
     guard text.utf16.count <= 65_536 else { throw Refusal("invalid_arguments") }
     try prepare(target, id: id)
     CursorOverlayIntegration.show(at: CGPoint(x: target.frame.midX, y: target.frame.midY),

@@ -350,6 +350,19 @@ final class Server {
     if let known = activeState.imageTarget ?? activeState.snapshot?.target, (try? ax.verify(known)) != nil { return known }
     return try ax.window()
   }
+  /// Optional "button": absent means left; any other non-string is a caller error, not a silent default.
+  private func clickButton(_ args: [String: Any]) throws -> String {
+    guard let raw = args["button"] else { return "left" }
+    guard let button = raw as? String else { throw Refusal("invalid_arguments") }
+    return button
+  }
+  /// Optional "clicks": absent means 1; must be a whole JSON number (not a boolean or fraction).
+  private func clickCount(_ args: [String: Any]) throws -> Int {
+    guard let raw = args["clicks"] else { return 1 }
+    guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+      let count = Int(exactly: number.doubleValue) else { throw Refusal("invalid_arguments") }
+    return count
+  }
   private func imagePoint(_ args: [String: Any], x: String, y: String) throws -> (CGPoint, WindowTarget) {
     guard let scope = activeState.imageScope, let target = activeState.imageTarget,
       args["snapshot"] as? String == scope.snapshot else { throw Refusal("screenshot_required; call get_screenshot and use its image_snapshot") }
@@ -421,13 +434,13 @@ final class Server {
       _ = try controlToken()
       guard Set(args.keys).isSubset(of: ["snapshot", "x", "y", "button", "clicks"]) else { throw Refusal("invalid_arguments") }
       let (point, target) = try imagePoint(args, x: "x", y: "y")
-      try input.click(at: point, button: args["button"] as? String ?? "left", count: args["clicks"] as? Int ?? 1, target: target, id: id)
+      try input.click(at: point, button: try clickButton(args), count: try clickCount(args), target: target, id: id)
       return done("clicked")
     case "click":
       _ = try controlToken()
       guard Set(args.keys).isSubset(of: ["snapshot", "element", "button", "clicks"]) else { throw Refusal("invalid_arguments") }
       let (point, target) = try elementPoint(args)
-      try input.click(at: point, button: args["button"] as? String ?? "left", count: args["clicks"] as? Int ?? 1, target: target, id: id)
+      try input.click(at: point, button: try clickButton(args), count: try clickCount(args), target: target, id: id)
       return done("clicked")
     case "drag":
       _ = try controlToken()
