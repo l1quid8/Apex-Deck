@@ -380,6 +380,32 @@ final class Server {
     CursorOverlayIntegration.hideAfterAction()
     return ["content": [["type": "text", "text": text + extra + "\nTake a screenshot or read_screen before acting on anything that may have changed."]]]
   }
+  private func observe(_ app: NSRunningApplication, id: String) -> ActionView {
+    var view = ax.view(app)
+    if #available(macOS 14.2, *) { view.pixels = WindowScreenshot(latch: latch).thumbnail(id: id, app: app) }
+    return view
+  }
+  /// Runs one action and says in its reply when nothing visibly changed or another app took the front,
+  /// so "clicked" never stands for a click that landed nowhere.
+  private func checked(_ verb: String, _ action: String, _ target: WindowTarget, id: String, _ body: () throws -> Void) throws -> [String: Any] {
+    let app = target.app
+    let wasFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+    // Coming to the front repaints the title bar; that must not count as the action's effect.
+    try ax.focus(target)
+    if !wasFront { Thread.sleep(forTimeInterval: 0.15) }
+    let before = observe(app, id: id)
+    try body()
+    let until = ProcessInfo.processInfo.systemUptime + 1
+    Thread.sleep(forTimeInterval: 0.25)
+    var after = observe(app, id: id)
+    // Pages and menus can take a moment to react; only "nothing changed" is worth waiting out.
+    while ActionCheck.changed(before, after) == false, ProcessInfo.processInfo.systemUptime < until {
+      Thread.sleep(forTimeInterval: 0.2)
+      after = observe(app, id: id)
+    }
+    return done(verb, ActionCheck.note(action: action, target: app.localizedName ?? app.bundleIdentifier ?? "the app",
+      targetPID: app.processIdentifier, before: before, after: after))
+  }
   func call(_ params: [String: Any], id: String) throws -> [String: Any] {
     try turns.check(activeState.token)
     try latch.check(id)
@@ -434,44 +460,47 @@ final class Server {
       _ = try controlToken()
       guard Set(args.keys).isSubset(of: ["snapshot", "x", "y", "button", "clicks"]) else { throw Refusal("invalid_arguments") }
       let (point, target) = try imagePoint(args, x: "x", y: "y")
-      try input.click(at: point, button: try clickButton(args), count: try clickCount(args), target: target, id: id)
-      return done("clicked")
+      let button = try clickButton(args), count = try clickCount(args)
+      return try checked("clicked", "click", target, id: id) {
+        try input.click(at: point, button: button, count: count, target: target, id: id)
+      }
     case "click":
       _ = try controlToken()
       guard Set(args.keys).isSubset(of: ["snapshot", "element", "button", "clicks"]) else { throw Refusal("invalid_arguments") }
       let (point, target) = try elementPoint(args)
-      try input.click(at: point, button: try clickButton(args), count: try clickCount(args), target: target, id: id)
-      return done("clicked")
+      let button = try clickButton(args), count = try clickCount(args)
+      return try checked("clicked", "click", target, id: id) {
+        try input.click(at: point, button: button, count: count, target: target, id: id)
+      }
     case "drag":
       _ = try controlToken()
       guard Set(args.keys) == ["snapshot", "from_x", "from_y", "to_x", "to_y"] else { throw Refusal("invalid_arguments") }
       let (from, target) = try imagePoint(args, x: "from_x", y: "from_y")
       let (to, _) = try imagePoint(args, x: "to_x", y: "to_y")
-      try input.drag(from: from, to: to, target: target, id: id)
-      return done("dragged")
+      return try checked("dragged", "drag", target, id: id) { try input.drag(from: from, to: to, target: target, id: id) }
     case "scroll":
       _ = try controlToken()
       guard Set(args.keys).isSubset(of: ["snapshot", "element", "x", "y", "direction", "amount"]),
         let direction = args["direction"] as? String, let amount = args["amount"] as? Int else { throw Refusal("invalid_arguments") }
       let (point, target) = args["element"] != nil ? try elementPoint(args) : try imagePoint(args, x: "x", y: "y")
-      try input.scroll(at: point, direction: direction, amount: amount, target: target, id: id)
-      return done("scrolled")
+      return try checked("scrolled", "scroll", target, id: id) {
+        try input.scroll(at: point, direction: direction, amount: amount, target: target, id: id)
+      }
     case "type_text":
       _ = try controlToken()
       guard Set(args.keys).isSubset(of: ["snapshot", "text", "element"]), let text = args["text"] as? String else { throw Refusal("invalid_arguments") }
       var target = try currentTarget()
-      if args["element"] != nil {
-        let (point, owner) = try elementPoint(args)
-        try input.click(at: point, button: "left", count: 1, target: owner, id: id)
-        target = owner
+      var field: CGPoint?
+      if args["element"] != nil { (field, target) = try elementPoint(args) }
+      return try checked("typed", "typing", target, id: id) {
+        if let point = field { try input.click(at: point, button: "left", count: 1, target: target, id: id) }
+        try input.type(text, target: target, id: id)
       }
-      try input.type(text, target: target, id: id)
-      return done("typed")
     case "press_key":
       _ = try controlToken()
       guard Set(args.keys).isSubset(of: ["snapshot", "key"]), let key = args["key"] as? String else { throw Refusal("invalid_arguments") }
-      try input.key(key, target: try currentTarget(), id: id)
-      return done("pressed")
+      let target = try currentTarget()
+      return try checked("pressed", "key press", target, id: id) { try input.key(key, target: target, id: id) }
     case "reveal":
       throw Refusal("reveal_is_for_deck_browser; in a native app, scroll with x/y from a screenshot")
     default:

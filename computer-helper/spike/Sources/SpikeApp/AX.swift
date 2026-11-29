@@ -242,6 +242,29 @@ final class Accessibility {
       + reader.lines.joined(separator: "\n") + (reader.truncated ? "\ntruncated" : "")
     return Snapshot(id: id, target: t, elements: reader.elements, output: output)
   }
+  /// The accessibility half of an action check: what is in front, and what has focus in the app.
+  /// Bounded like `window()`; a slow app yields a partial view rather than a stall.
+  func view(_ app: NSRunningApplication) -> ActionView {
+    let front = NSWorkspace.shared.frontmostApplication
+    var view = ActionView(frontPID: front?.processIdentifier, frontName: front?.localizedName ?? "")
+    let root = AXUIElementCreateApplication(app.processIdentifier)
+    withDeadline(0.4) {
+      if let window = element(root, kAXFocusedWindowAttribute) {
+        view.windowID = windowNumber(window)
+        view.windowTitle = string(window, kAXTitleAttribute) ?? ""
+      }
+      view.windowCount = BackgroundSupport.allWindows(root: root).count
+      if let focused = element(root, kAXFocusedUIElementAttribute) {
+        view.focusedElement = Int(bitPattern: UInt(CFHash(focused)))
+        view.focusedRole = string(focused, kAXRoleAttribute) ?? ""
+        if let v = attr(focused, kAXValueAttribute) {
+          if let s = v as? String { view.focusedValue = s.hashValue } else if let n = v as? NSNumber { view.focusedValue = n.hashValue }
+        }
+        view.selection = selectedRange(focused).map { [$0.location, $0.length] }
+      }
+    }
+    return view
+  }
   /// The same app instance still shows the same window where it was read.
   func verify(_ t: WindowTarget) throws {
     try verifyIdentity?(t.app)
