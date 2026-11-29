@@ -58,9 +58,12 @@ public enum InputRequest {
 public enum ActionCheck {
   /// The order every checked action runs in. Validation comes before focus, so a refusal leaves
   /// the front app alone. The baseline is taken after `prepare` (such as clicking a field before
-  /// typing), so that step's own effect can't stand in for the action's.
+  /// typing), so that step's own effect can't stand in for the action's. `strayFront` is the first
+  /// sample after the action that saw a different app in front, kept even when a later sample
+  /// replaces it, so an app that came forward and went away again is still reported.
   public static func run(validate: () throws -> Void, focus: () throws -> Void, prepare: () throws -> Void,
-    observe: () -> ActionView, act: () throws -> Void, wait: (Double) -> Void, now: () -> Double) throws -> (before: ActionView, after: ActionView) {
+    observe: () -> ActionView, act: () throws -> Void, wait: (Double) -> Void, now: () -> Double) throws
+    -> (before: ActionView, after: ActionView, strayFront: ActionView?) {
     try validate()
     try focus()
     try prepare()
@@ -69,12 +72,14 @@ public enum ActionCheck {
     let until = now() + 1
     wait(0.25)
     var after = observe()
+    var strayFront = after.frontPID != before.frontPID ? after : nil
     // Pages and menus can take a moment to react; only "nothing changed" is worth waiting out.
     while changed(before, after) == false, now() < until {
       wait(0.2)
       after = observe()
+      if strayFront == nil, after.frontPID != before.frontPID { strayFront = after }
     }
-    return (before, after)
+    return (before, after, strayFront)
   }
   /// Adds the thumbnail to an accessibility view. Pixels always come from the action's target
   /// window; a dialog holding focus is a separate signal (`windowID`), never the one photographed.
@@ -106,11 +111,16 @@ public enum ActionCheck {
     return pixelsDiffer(a, b)
   }
   /// Lines to add to an action's reply. Empty when the action visibly worked in the target.
-  public static func note(action: String, target: String, targetPID: Int32, before: ActionView, after: ActionView) -> String {
+  /// `strayFront` is a sample that saw another app in front even if `after` no longer does.
+  public static func note(action: String, target: String, targetPID: Int32, before: ActionView, after: ActionView,
+    strayFront: ActionView? = nil) -> String {
     var lines = [String]()
     if let front = after.frontPID, front != targetPID {
       let name = after.frontName.isEmpty ? "another app" : after.frontName
       lines.append("front_app_changed: \(name) is now in front, not \(target). The input may have gone to \(name), or \(target) opened something that runs as a separate app.")
+    } else if let stray = strayFront, let front = stray.frontPID, front != targetPID {
+      let name = stray.frontName.isEmpty ? "another app" : stray.frontName
+      lines.append("front_app_changed: \(name) briefly came to the front during this \(action); \(target) is in front again. The input may have gone to \(name).")
     }
     switch changed(before, after) {
     case .some(false):

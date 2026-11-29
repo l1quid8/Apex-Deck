@@ -48,7 +48,7 @@ final class ActionCheckTests: XCTestCase {
 
   /// Runs the shared step order with fakes and records what happened, in order.
   func run(validate: @escaping () throws -> Void = {}, prepare: @escaping () -> Void = {},
-    act: @escaping () -> Void = {}, state: Box) throws -> (ActionView, ActionView) {
+    act: @escaping () -> Void = {}, state: Box) throws -> (ActionView, ActionView, ActionView?) {
     var clock = 0.0
     return try ActionCheck.run(validate: validate, focus: { state.log.append("focus"); state.front = 7 },
       prepare: { state.log.append("prepare"); prepare() },
@@ -57,9 +57,13 @@ final class ActionCheckTests: XCTestCase {
   }
   final class Box {
     var log = [String](); var front: Int32 = 9; var focused = 11; var value = 1
+    /// Front app for each observation after the baseline, in order; `front` once these run out.
+    var frontsAfter = [Int32]()
     let flat = [UInt8](repeating: 40, count: 96 * 60)
     func current() -> ActionView {
-      ActionView(frontPID: front, windowID: 3, windowTitle: "Doc", windowCount: 1, focusedElement: focused,
+      let observed = log.filter { $0 == "observe" }.count
+      if observed >= 2, observed - 2 < frontsAfter.count { front = frontsAfter[observed - 2] }
+      return ActionView(frontPID: front, frontName: front == 7 ? "TextEdit" : "Spotlight", windowID: 3, windowTitle: "Doc", windowCount: 1, focusedElement: focused,
         focusedRole: "AXTextField", focusedValue: value, pixels: flat)
     }
   }
@@ -76,14 +80,14 @@ final class ActionCheckTests: XCTestCase {
   func testFieldClickIsInsideTheBaseline() throws {
     // A read-only field: clicking moves focus to it, typing changes nothing.
     let state = Box()
-    let (before, after) = try run(prepare: { state.focused = 42 }, state: state)
+    let (before, after, _) = try run(prepare: { state.focused = 42 }, state: state)
     XCTAssertEqual(Array(state.log.prefix(4)), ["focus", "prepare", "observe", "act"])
     let text = ActionCheck.note(action: "typing", target: "TextEdit", targetPID: 7, before: before, after: after)
     XCTAssertTrue(text.contains("no_visible_change"), "focus moved by the click must not hide ignored typing: \(text)")
   }
   func testWorkingTypingAfterFieldClickAddsNothing() throws {
     let state = Box()
-    let (before, after) = try run(prepare: { state.focused = 42 }, act: { state.value = 2 }, state: state)
+    let (before, after, _) = try run(prepare: { state.focused = 42 }, act: { state.value = 2 }, state: state)
     XCTAssertEqual(ActionCheck.note(action: "typing", target: "TextEdit", targetPID: 7, before: before, after: after), "")
   }
   func testThumbnailUsesTheObservedWindowNotTheFirst() {
@@ -111,5 +115,23 @@ final class ActionCheckTests: XCTestCase {
     XCTAssertEqual(requested, [3], "pixels must come from the target window")
     XCTAssertEqual(seen.windowID, 5, "the focused window stays a separate signal")
     XCTAssertEqual(seen.pixels, [1, 2, 3])
+  }
+  func testAppThatBrieflyTookTheFrontIsStillReported() throws {
+    // TextEdit is in front, another app takes the front on the first check after the click,
+    // and TextEdit is back by the retry. The window never changes, so the loop retries.
+    let state = Box(); state.frontsAfter = [9, 7]
+    let (before, after, stray) = try run(state: state)
+    XCTAssertEqual(after.frontPID, 7, "the last sample alone would hide the switch")
+    XCTAssertEqual(stray?.frontPID, 9)
+    let text = ActionCheck.note(action: "click", target: "TextEdit", targetPID: 7, before: before, after: after, strayFront: stray)
+    XCTAssertTrue(text.contains("front_app_changed: Spotlight briefly came to the front during this click; TextEdit is in front again"), text)
+    XCTAssertTrue(text.contains("no_visible_change"), text)
+  }
+  func testAppStillInFrontIsNotCalledBrief() throws {
+    let state = Box(); state.frontsAfter = [9]
+    let (before, after, stray) = try run(state: state)
+    let text = ActionCheck.note(action: "click", target: "TextEdit", targetPID: 7, before: before, after: after, strayFront: stray)
+    XCTAssertTrue(text.contains("Spotlight is now in front, not TextEdit"), text)
+    XCTAssertFalse(text.contains("briefly"), text)
   }
 }
