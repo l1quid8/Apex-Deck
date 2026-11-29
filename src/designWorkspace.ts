@@ -25,6 +25,59 @@ export type DesignBackend = {
 
 type Files = Record<string, string>;
 type Conflict = { file: string; disk: string | null };
+export type UndoState = {
+  undo: Files[];
+  redo: Files[];
+  last: { files: string; at: number } | null;
+};
+
+export const UNDO_COALESCE_MS = 500;
+const UNDO_LIMIT = 40;
+
+function sameFiles(a: Files, b: Files) {
+  const keys = Object.keys(a);
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every((k) => a[k] === b[k])
+  );
+}
+
+// Coalesce rapid edits to the same files (such as dragging an opacity slider
+// or colour picker) into one undo step so continuous drags do not evict earlier
+// history or require stepping back notch by notch.
+export function recordDesignEdit(
+  state: UndoState,
+  current: Files,
+  updates: Files,
+  now = Date.now(),
+): Files | null {
+  const changed = Object.entries(updates)
+    .filter(([file, value]) => current[file] !== value)
+    .map(([file]) => file)
+    .sort();
+  if (!changed.length) return null;
+  const next = { ...current, ...updates };
+  const signature = changed.join("\0");
+  const coalesce =
+    state.last !== null &&
+    state.last.files === signature &&
+    now >= state.last.at &&
+    now - state.last.at <= UNDO_COALESCE_MS &&
+    state.undo.length > 0;
+  if (coalesce) {
+    if (sameFiles(next, state.undo[state.undo.length - 1])) {
+      state.undo.pop();
+      state.last = null;
+    } else {
+      state.last = { files: signature, at: now };
+    }
+  } else {
+    state.undo = [...state.undo.slice(-(UNDO_LIMIT - 1)), current];
+    state.last = { files: signature, at: now };
+  }
+  state.redo = [];
+  return next;
+}
 
 export async function sourceHash(source: string) {
   const digest = await crypto.subtle.digest(
@@ -57,9 +110,10 @@ export function useDesignWorkspace(
   const [changed, setChanged] = useState(0);
   const working = useRef<Files>({});
   const base = useRef<Record<string, string | null>>({});
-  const history = useRef<{ undo: Files[]; redo: Files[] }>({
+  const history = useRef<UndoState>({
     undo: [],
     redo: [],
+    last: null,
   });
   const generation = useRef(0);
   const busy = useRef(false);
@@ -113,7 +167,7 @@ export function useDesignWorkspace(
     setSaving(false);
     setConflict(null);
     busy.current = false;
-    history.current = { undo: [], redo: [] };
+    history.current = { undo: [], redo: [], last: null };
     setFiles({});
     setStatus("Reading design…");
     async function load() {
@@ -241,23 +295,15 @@ export function useDesignWorkspace(
     persist();
   }
   function edit(updates: Files) {
-    if (
-      !ready ||
-      Object.entries(updates).every(
-        ([file, value]) => working.current[file] === value,
-      )
-    )
-      return;
-    history.current.undo = [
-      ...history.current.undo.slice(-39),
-      working.current,
-    ];
-    history.current.redo = [];
-    replace({ ...working.current, ...updates });
+    if (!ready) return;
+    const next = recordDesignEdit(history.current, working.current, updates);
+    if (!next) return;
+    replace(next);
   }
   function travel(direction: "undo" | "redo") {
     const next = history.current[direction].pop();
     if (!next) return;
+    history.current.last = null;
     history.current[direction === "undo" ? "redo" : "undo"].push(
       working.current,
     );
@@ -321,6 +367,7 @@ export function useDesignWorkspace(
       }
       let historyAvailable = true;
       if (pending.length) {
+        history.current.last = null;
         channel.current?.postMessage({ key, files: pending });
         // A reload reads the complete manifest and boards before recording history.
         // If typing continued during this save, finish those edits first.
@@ -503,6 +550,7 @@ export function useDesignWorkspace(
       if (conflict.disk === null) delete next[conflict.file];
       else next[conflict.file] = conflict.disk;
     }
+    history.current.last = null;
     setConflict(null);
     replace(next);
   }

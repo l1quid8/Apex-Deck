@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent, PointerEvent } from "react";
+import type { CSSProperties, KeyboardEvent, PointerEvent } from "react";
 import { createPortal } from "react-dom";
 import {
   copyLayer,
@@ -14,7 +14,17 @@ import {
   serializeLayers,
 } from "./designLayerSource.ts";
 import type { LayerBox, LayerPoint } from "./designLayerSource.ts";
-import { arrangeLayers, arrangementActions, snapPoint } from "./designLayerGeometry.ts";
+import {
+  arrangeLayers,
+  arrangementActions,
+  colorSlot,
+  colorValue,
+  colorVariable,
+  hexToHsv,
+  hsvToHex,
+  parseColor,
+  snapPoint,
+} from "./designLayerGeometry.ts";
 import type { MeasuredLayer } from "./designLayerGeometry.ts";
 import "./designLayers.css";
 
@@ -37,8 +47,6 @@ type Props = {
 type Gesture = { mode: string; points: LayerPoint[]; initial: LayerBox | null };
 const tabs = ["Properties", "Outline", "Code", "Tweaks", "Theme"];
 const appearance = [
-  "color",
-  "background-color",
   "font-size",
   "font-family",
   "font-weight",
@@ -81,6 +89,70 @@ const propertyGroups = {
   "Grid and alignment": ["grid-template-rows", "grid-column", "grid-row", "align-self", "justify-self", "flex-wrap"],
 };
 let copiedLayer: Element | null = null;
+// Recently picked colours shared across all Properties and Theme pickers and
+// remembered across restarts. Only committed picks land here (not drag frames).
+const RECENT_COLORS_KEY = "apex-design-recent-colors";
+const MAX_RECENT_COLORS = 8;
+const recentListeners = new Set<() => void>();
+let recentColorsMemory: string[] = [];
+let recentColorsRaw: string | null | undefined = undefined;
+
+function readRecentColors(): string[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_COLORS_KEY);
+    if (raw === recentColorsRaw) return recentColorsMemory;
+    recentColorsRaw = raw;
+    if (!raw) {
+      recentColorsMemory = [];
+      return recentColorsMemory;
+    }
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      recentColorsMemory = Array.from(
+        new Set(
+          parsed
+            .filter((v): v is string => typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v))
+            .map((v) => v.toLowerCase()),
+        ),
+      ).slice(0, MAX_RECENT_COLORS);
+      return recentColorsMemory;
+    }
+    recentColorsMemory = [];
+  } catch {
+    // Storage unavailable; keep the in-memory list.
+  }
+  return recentColorsMemory;
+}
+
+function recordRecentColor(hex: string) {
+  const clean = /^#[0-9a-f]{6}$/i.test(hex) ? hex.toLowerCase() : null;
+  if (!clean) return;
+  const current = readRecentColors();
+  const next = [clean, ...current.filter((c) => c !== clean)].slice(0, MAX_RECENT_COLORS);
+  if (next.length === current.length && next.every((c, i) => c === current[i])) return;
+  recentColorsMemory = next;
+  try {
+    const serialized = JSON.stringify(next);
+    window.localStorage.setItem(RECENT_COLORS_KEY, serialized);
+    recentColorsRaw = serialized;
+  } catch {
+    // Ignore storage quota / privacy errors.
+  }
+  recentListeners.forEach((fn) => fn());
+}
+
+function useRecentColors(): string[] {
+  const [colors, setColors] = useState<string[]>(() => readRecentColors());
+  useEffect(() => {
+    const sync = () => setColors(readRecentColors());
+    recentListeners.add(sync);
+    sync();
+    return () => {
+      recentListeners.delete(sync);
+    };
+  }, []);
+  return colors;
+}
 let copiedStyle: string | null = null;
 
 function Field({
@@ -118,6 +190,372 @@ function Field({
       <span>{label}</span>
       {multiline ? <textarea {...common} /> : <input {...common} />}
     </label>
+  );
+}
+
+function ColorField({
+  label,
+  value,
+  apply,
+  open,
+  onToggle,
+  onClose,
+}: {
+  label: string;
+  value: string;
+  apply: (value: string) => void;
+  open: boolean;
+  onToggle: () => void;
+  onClose: () => void;
+}) {
+  const parsed = parseColor(value);
+  const recents = useRecentColors();
+  const fieldRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const systemRef = useRef<HTMLInputElement>(null);
+  const draggingPad = useRef(false);
+  const pendingRecent = useRef<string | null>(null);
+  const [hex, setHex] = useState(parsed?.hex ?? "#000000");
+  const [alpha, setAlpha] = useState(String(Math.round(parsed?.alpha ?? 100)));
+  const [text, setText] = useState(value);
+  const [hsv, setHsv] = useState(() =>
+    parsed && parsed.alpha > 0 ? hexToHsv(parsed.hex) : { h: 210, s: 75, v: 85 },
+  );
+  const flushRecent = useCallback(() => {
+    if (!pendingRecent.current) return;
+    recordRecentColor(pendingRecent.current);
+    pendingRecent.current = null;
+  }, []);
+  useEffect(() => {
+    const next = parseColor(value);
+    const nextHex = next?.hex ?? "#000000";
+    setHex(nextHex);
+    setAlpha(String(Math.round(next?.alpha ?? 100)));
+    setText(value);
+    if (!draggingPad.current && next && next.alpha > 0) {
+      const converted = hexToHsv(nextHex);
+      setHsv((prev) => ({
+        h: converted.s > 0 && converted.v > 0 ? converted.h : prev.h,
+        s: converted.s,
+        v: converted.v,
+      }));
+    }
+  }, [value]);
+  useEffect(() => {
+    if (!open) {
+      flushRecent();
+      return;
+    }
+    popoverRef.current?.scrollIntoView({ block: "nearest" });
+    const onPointerDown = (e: globalThis.PointerEvent) => {
+      if (!fieldRef.current?.contains(e.target as Node)) {
+        flushRecent();
+        onClose();
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [open, onClose, flushRecent]);
+  useEffect(() => {
+    const input = systemRef.current;
+    if (!input) return;
+    const onNativeChange = () => flushRecent();
+    input.addEventListener("change", onNativeChange);
+    return () => input.removeEventListener("change", onNativeChange);
+  }, [open, flushRecent]);
+  useEffect(() => () => flushRecent(), [flushRecent]);
+  const commit = (nextHex: string, nextAlpha: string, record: "now" | "defer" | "none") => {
+    const a = Number.parseFloat(nextAlpha);
+    const nextValue = colorValue(nextHex, Number.isFinite(a) ? a : 100);
+    setText(nextValue);
+    apply(nextValue);
+    if (record === "now") {
+      pendingRecent.current = null;
+      recordRecentColor(nextHex);
+    } else if (record === "defer") {
+      pendingRecent.current = nextHex;
+    }
+  };
+  // Picking a colour on a transparent/unset layer (such as a heading whose
+  // computed background-color is rgba(0, 0, 0, 0) or an SVG paint of none)
+  // paints at full opacity instead of silently writing alpha 0.
+  const pickHex = (nextHex: string, record: "now" | "defer") => {
+    const clean = nextHex.toLowerCase();
+    const nextAlpha = Number.parseFloat(alpha) > 0 ? alpha : "100";
+    setHex(clean);
+    if (nextAlpha !== alpha) setAlpha(nextAlpha);
+    commit(clean, nextAlpha, record);
+  };
+  const pickHsv = (nextH: number, nextS: number, nextV: number, record: "now" | "defer") => {
+    const clampedH = ((nextH % 360) + 360) % 360;
+    const clampedS = Math.max(0, Math.min(100, nextS));
+    const clampedV = Math.max(0, Math.min(100, nextV));
+    setHsv({ h: clampedH, s: clampedS, v: clampedV });
+    pickHex(hsvToHex(clampedH, clampedS, clampedV), record);
+  };
+  const updatePadFromPointer = (el: HTMLDivElement, clientX: number, clientY: number) => {
+    const rect = el.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const s = Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100));
+    const v = Math.max(0, Math.min(100, (1 - (clientY - rect.top) / rect.height) * 100));
+    pickHsv(hsv.h, s, v, "defer");
+  };
+  const parsedAlpha = Number.parseFloat(alpha);
+  const liveAlpha = Number.isFinite(parsedAlpha) ? parsedAlpha : 100;
+  const isClear = !parsed || liveAlpha === 0;
+  const alphaNum = Math.round(liveAlpha);
+  return (
+    <div
+      ref={fieldRef}
+      className={"dl-field dl-color" + (isClear ? " is-unset" : "") + (open ? " is-open" : "")}
+      onKeyDown={(e) => {
+        if (open && e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          flushRecent();
+          onClose();
+          triggerRef.current?.focus();
+        }
+      }}
+    >
+      <span>{label}</span>
+      <div className="dl-color-row">
+        <button
+          ref={triggerRef}
+          type="button"
+          className="dl-color-trigger"
+          aria-label={label + " swatch"}
+          aria-expanded={open}
+          aria-haspopup="dialog"
+          title={isClear ? "Pick " + label : text}
+          onClick={onToggle}
+        >
+          <span
+            className={"dl-color-chip" + (isClear ? " is-unset" : "")}
+            style={
+              isClear
+                ? undefined
+                : ({ "--chip": colorValue(hex, liveAlpha) } as CSSProperties)
+            }
+            aria-hidden="true"
+          />
+          <span className="dl-color-caret" aria-hidden="true">▾</span>
+        </button>
+        <input
+          type="text"
+          aria-label={label}
+          spellCheck={false}
+          placeholder="not set"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onBlur={(e) => {
+            // Read the field itself: a blur can arrive before React has
+            // re-rendered the state set by the last keystroke.
+            const typed = e.currentTarget.value;
+            if (typed === value) return;
+            if (!typed.trim()) {
+              pendingRecent.current = null;
+              setText("");
+              apply("");
+              return;
+            }
+            const next = parseColor(typed);
+            if (next) {
+              const converted = hexToHsv(next.hex);
+              if (next.alpha > 0) {
+                setHsv((prev) => ({
+                  h: converted.s > 0 && converted.v > 0 ? converted.h : prev.h,
+                  s: converted.s,
+                  v: converted.v,
+                }));
+              }
+              commit(next.hex, String(next.alpha), next.alpha > 0 ? "now" : "none");
+            } else {
+              setText(value);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") e.currentTarget.blur();
+            if (e.key === "Escape") {
+              setText(value);
+              e.stopPropagation();
+            }
+          }}
+        />
+        {!isClear && (
+          <output className="dl-color-pct" aria-label={label + " opacity summary"}>
+            {alphaNum}%
+          </output>
+        )}
+      </div>
+      {open && (
+        <div
+          ref={popoverRef}
+          className="dl-color-popover"
+          role="dialog"
+          aria-label={label + " picker"}
+        >
+          <div
+            className="dl-sv-pad"
+            tabIndex={0}
+            aria-label={label + " saturation and brightness"}
+            style={{ backgroundColor: `hsl(${hsv.h}, 100%, 50%)` }}
+            onPointerDown={(e) => {
+              e.preventDefault();
+              e.currentTarget.focus();
+              e.currentTarget.setPointerCapture(e.pointerId);
+              draggingPad.current = true;
+              updatePadFromPointer(e.currentTarget, e.clientX, e.clientY);
+            }}
+            onPointerMove={(e) => {
+              if (!draggingPad.current) return;
+              updatePadFromPointer(e.currentTarget, e.clientX, e.clientY);
+            }}
+            onPointerUp={(e) => {
+              if (!draggingPad.current) return;
+              draggingPad.current = false;
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+              flushRecent();
+            }}
+            onPointerCancel={() => {
+              draggingPad.current = false;
+              flushRecent();
+            }}
+            onKeyDown={(e) => {
+              const step = e.shiftKey ? 1 : 5;
+              if (e.key === "ArrowLeft") {
+                e.preventDefault();
+                pickHsv(hsv.h, hsv.s - step, hsv.v, "defer");
+              } else if (e.key === "ArrowRight") {
+                e.preventDefault();
+                pickHsv(hsv.h, hsv.s + step, hsv.v, "defer");
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                pickHsv(hsv.h, hsv.s, hsv.v + step, "defer");
+              } else if (e.key === "ArrowDown") {
+                e.preventDefault();
+                pickHsv(hsv.h, hsv.s, hsv.v - step, "defer");
+              }
+            }}
+            onKeyUp={flushRecent}
+            onBlur={flushRecent}
+          >
+            <span
+              className="dl-sv-thumb"
+              style={{
+                left: `${hsv.s}%`,
+                top: `${100 - hsv.v}%`,
+                background: hsvToHex(hsv.h, hsv.s, hsv.v),
+              }}
+              aria-hidden="true"
+            />
+          </div>
+          <label className="dl-slider-row">
+            <span>Hue</span>
+            <input
+              type="range"
+              className="dl-slider dl-hue-slider"
+              min="0"
+              max="360"
+              step="1"
+              aria-label={label + " hue"}
+              value={String(Math.round(hsv.h))}
+              onChange={(e) => pickHsv(Number(e.target.value), hsv.s, hsv.v, "defer")}
+              onPointerUp={flushRecent}
+              onKeyUp={flushRecent}
+              onBlur={flushRecent}
+            />
+            <output>{Math.round(hsv.h)}°</output>
+          </label>
+          <label className="dl-slider-row">
+            <span>Opacity</span>
+            <input
+              type="range"
+              className="dl-slider dl-alpha-slider"
+              min="0"
+              max="100"
+              step="1"
+              aria-label={label + " opacity"}
+              title="Opacity %"
+              style={{ "--alpha-color": hex } as CSSProperties}
+              value={alpha}
+              onChange={(e) => {
+                setAlpha(e.target.value);
+                commit(hex, e.target.value, "none");
+              }}
+            />
+            <output aria-label={label + " opacity value"}>{alphaNum}%</output>
+          </label>
+          {recents.length > 0 && (
+            <div className="dl-recents">
+              <span className="dl-recents-label">Recent</span>
+              <div className="dl-swatches">
+                {recents.map((c) => (
+                  <button
+                    type="button"
+                    key={c}
+                    className="dl-swatch"
+                    aria-label={label + " recent " + c}
+                    title={c}
+                    aria-pressed={c === hex && !isClear}
+                    style={{ "--swatch": c } as CSSProperties}
+                    onClick={() => {
+                      const next = hexToHsv(c);
+                      setHsv((prev) => ({
+                        h: next.s > 0 && next.v > 0 ? next.h : prev.h,
+                        s: next.s,
+                        v: next.v,
+                      }));
+                      setHex(c);
+                      setAlpha("100");
+                      commit(c, "100", "now");
+                    }}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+          <div className="dl-picker-footer">
+            <label className="dl-system-picker">
+              <input
+                ref={systemRef}
+                type="color"
+                aria-label={label + " system picker"}
+                value={hex}
+                onChange={(e) => {
+                  const picked = e.target.value.toLowerCase();
+                  const next = hexToHsv(picked);
+                  setHsv((prev) => ({
+                    h: next.s > 0 && next.v > 0 ? next.h : prev.h,
+                    s: next.s,
+                    v: next.v,
+                  }));
+                  pickHex(picked, "defer");
+                }}
+                onBlur={flushRecent}
+              />
+              <span>System</span>
+            </label>
+            <button
+              type="button"
+              className="dl-color-clear"
+              aria-label={label + " none"}
+              title="Clear colour"
+              onClick={() => {
+                pendingRecent.current = null;
+                setText("");
+                apply("");
+              }}
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -165,6 +603,11 @@ export function DesignLayers({
   const [box, setBox] = useState<LayerBox | null>(null);
   const [css, setCss] = useState<Record<string, string>>({});
   const [tab, setTab] = useState(tabs[0]);
+  const [openPicker, setOpenPicker] = useState<string | null>(null);
+  const closePicker = useCallback(() => setOpenPicker(null), []);
+  useEffect(() => {
+    setOpenPicker(null);
+  }, [selected, tab]);
   const [comment, setComment] = useState("");
   const [pin, setPin] = useState<LayerPoint | null>(null);
   const [hasStyle, setHasStyle] = useState(copiedStyle !== null);
@@ -546,15 +989,47 @@ export function DesignLayers({
     height: box.height + (currentGesture?.mode === "resize" ? delta.y : 0),
   };
   const drawBox = currentGesture && isDrawing ? drawingBounds(currentGesture.points) : null;
+  // HTML layers get text, border and background colour in one place. SVG keeps
+  // its paints in Vector paint below, so the picker is not offered twice.
+  const colorProperties =
+    selectedNode?.namespaceURI === "http://www.w3.org/2000/svg"
+      ? []
+      : ["color", "background-color", "border-color"];
+  // Colours read from computed style so a value inherited from a rule shows up
+  // as a swatch instead of an empty text box. Opacity is part of the colour, so
+  // picking writes exactly one declaration.
+  function setColor(property: string, value: string) {
+    update((el) => el.style.setProperty(property, value));
+  }
   function styles(keys: string[]) {
-    return keys.map((k) => (
-      <Field
-        key={k}
-        label={k}
-        value={selectedNode?.style.getPropertyValue(k) || css[k] || ""}
-        apply={(v) => update((el) => el.style.setProperty(k, v))}
-      />
-    ));
+    return keys.map((k) => {
+      const value = selectedNode?.style.getPropertyValue(k) || css[k] || "";
+      // Only show the colour picker when the property is unset or parses into
+      // hex + alpha; leave oklch(), var(), gradients, and multi-side shorthands
+      // as plain text fields so touching opacity cannot overwrite them with black.
+      if (colorSlot(k) && (value === "" || parseColor(value) !== null)) {
+        const pickerId = "prop:" + k;
+        return (
+          <ColorField
+            key={k}
+            label={k}
+            value={value}
+            apply={(v) => setColor(k, v)}
+            open={openPicker === pickerId}
+            onToggle={() => setOpenPicker((cur) => (cur === pickerId ? null : pickerId))}
+            onClose={closePicker}
+          />
+        );
+      }
+      return (
+        <Field
+          key={k}
+          label={k}
+          value={value}
+          apply={(v) => update((el) => el.style.setProperty(k, v))}
+        />
+      );
+    });
   }
   const themeTarget =
     doc.body.firstElementChild?.localName === "svg" && /^\s*(?:<\?xml[^>]*>\s*)?<svg\b/i.test(source)
@@ -568,6 +1043,23 @@ export function DesignLayers({
       ...Array.from(source.matchAll(/(--[\w-]+)\s*:/g), (m) => m[1]),
     ]),
   ).slice(0, 80);
+  // The Theme tab edits CSS variables on the artboard root. Anything that names
+  // a colour gets the swatch and opacity slider; a value that is not a literal
+  // colour (an alias like var(--brand)) stays a text field so it is not lost.
+  const themeValue = (k: string) =>
+    themeTarget.style.getPropertyValue(k) ||
+    Array.from(source.matchAll(/(--[\w-]+)\s*:\s*([^;}]+)/g))
+      .find((m) => m[1] === k)?.[2]
+      ?.trim() ||
+    "";
+  const themeApply = (k: string) => (v: string) =>
+    change((next, el) => {
+      (themeTarget === doc.documentElement
+        ? next.documentElement
+        : (next.body.firstElementChild as SVGElement)
+      ).style.setProperty(k, v);
+      return el;
+    });
   const inspector = (
     <div className="dl-inspector" aria-label="Layer inspector">
       <nav aria-label="Inspector tabs">
@@ -603,28 +1095,32 @@ export function DesignLayers({
       ) : tab === "Code" ? (
         <Field label="Artboard HTML" multiline value={source} apply={onChange} />
       ) : tab === "Theme" ? (
-        variables.map((k) => (
-          <Field
-            key={k}
-            label={k}
-            value={
-              themeTarget.style.getPropertyValue(k) ||
-              Array.from(source.matchAll(/(--[\w-]+)\s*:\s*([^;}]+)/g))
-                .find((m) => m[1] === k)?.[2]
-                ?.trim() ||
-              ""
-            }
-            apply={(v) =>
-              change((next, el) => {
-                (themeTarget === doc.documentElement
-                  ? next.documentElement
-                  : (next.body.firstElementChild as SVGElement)
-                ).style.setProperty(k, v);
-                return el;
-              })
-            }
-          />
-        ))
+        <>
+          <p>
+            <small>Click a swatch to open the colour picker and recent picks.</small>
+          </p>
+          {variables.map((k) => {
+            const value = themeValue(k);
+            // A value that already parses as a colour always gets the picker; an
+            // unset one only when its name says colour, so `--line-height` stays
+            // a text field.
+            const picker = parseColor(value) !== null || (value === "" && colorVariable(k));
+            const pickerId = "theme:" + k;
+            return picker ? (
+              <ColorField
+                key={k}
+                label={k}
+                value={value}
+                apply={themeApply(k)}
+                open={openPicker === pickerId}
+                onToggle={() => setOpenPicker((cur) => (cur === pickerId ? null : pickerId))}
+                onClose={closePicker}
+              />
+            ) : (
+              <Field key={k} label={k} value={value} apply={themeApply(k)} />
+            );
+          })}
+        </>
       ) : selectedNode ? (
         <div key={selected}>
           <header>
@@ -649,6 +1145,12 @@ export function DesignLayers({
                     })
                   }
                 />
+              )}
+              {colorProperties.length > 0 && (
+                <fieldset className="dl-group dl-colors">
+                  <legend>Colors</legend>
+                  {styles(colorProperties)}
+                </fieldset>
               )}
               {styles(appearance)}
               {Object.entries(propertyGroups).map(([group, keys]) => (

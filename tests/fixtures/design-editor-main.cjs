@@ -303,6 +303,46 @@ app.whenReady().then(async () => {
     })()`);
     assert.deepEqual(quotaRecovery, { latest: true, cleared: true });
     console.log("Quota recovery retained the latest edit and clear after releasing the writer");
+    const undoCoalescing = await run(`(async () => {
+      const { recordDesignEdit, UNDO_COALESCE_MS } = await import("/src/designWorkspace.ts");
+      const state = { undo: [], redo: [], last: null };
+      let current = { "Home.dc.html": "v0" };
+      // 10 distinct edits > 500ms apart create 10 undo entries.
+      for (let i = 1; i <= 10; i++) {
+        current = recordDesignEdit(state, current, { "Home.dc.html": "v" + i }, i * (UNDO_COALESCE_MS + 100));
+      }
+      const beforeDrag = state.undo.length;
+      // 60 rapid edits <= 500ms apart coalesce into a single undo entry.
+      let t = 20_000;
+      for (let i = 1; i <= 60; i++) {
+        t += 20;
+        current = recordDesignEdit(state, current, { "Home.dc.html": "drag-" + i }, t);
+      }
+      const afterDrag = state.undo.length;
+      const dragBase = state.undo[state.undo.length - 1]["Home.dc.html"];
+      // Dragging back to the exact starting state removes the redundant step.
+      current = recordDesignEdit(state, current, { "Home.dc.html": "v10" }, t + 20);
+      const afterReturn = state.undo.length;
+      const lastCleared = state.last === null;
+      // Editing a different file set within 500ms starts a new undo step.
+      current = recordDesignEdit(state, current, { "Home.dc.html": "v11" }, t + 40);
+      current = recordDesignEdit(state, current, { "Home.dc.html": "v12", "canvas.json": "m2" }, t + 60);
+      const afterDifferentFiles = state.undo.length;
+      // A backwards clock jump starts a fresh undo step rather than coalescing.
+      current = recordDesignEdit(state, current, { "Home.dc.html": "v13", "canvas.json": "m3" }, t + 10);
+      const afterBackwardsClock = state.undo.length;
+      return { beforeDrag, afterDrag, dragBase, afterReturn, lastCleared, afterDifferentFiles, afterBackwardsClock };
+    })()`);
+    assert.deepEqual(undoCoalescing, {
+      beforeDrag: 10,
+      afterDrag: 11,
+      dragBase: "v10",
+      afterReturn: 10,
+      lastCleared: true,
+      afterDifferentFiles: 12,
+      afterBackwardsClock: 13,
+    });
+    console.log("Undo coalescing preserved history, split different files, and cleaned round-trips");
     app.exit(0);
   } catch (error) {
     console.error(error);

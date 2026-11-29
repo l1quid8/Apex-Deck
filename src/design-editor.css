@@ -140,11 +140,47 @@
 .de-inspector {
   position: absolute;
   z-index: 3;
-  overflow: auto;
+  overflow: hidden;
+  display: flex;
   background: var(--surface, var(--panel));
   box-shadow: 0 4px 16px #0005;
 }
+/* The grip is a sibling of the portalled inspector, and `order` keeps it on the
+   canvas edge whichever way React mounts them. */
+.de-inspector .de-grip {
+  order: 1;
+}
+.de-inspector .dl-inspector {
+  order: 2;
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+  min-width: 0;
+}
+.de-grip {
+  position: relative;
+  flex: 0 0 auto;
+  touch-action: none;
+  user-select: none;
+}
+.de-grip::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  border-radius: 3px;
+  background: var(--line);
+}
+.de-grip:hover::after,
+.de-grip:focus-visible::after {
+  background: var(--accent);
+}
+.de-grip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 .de-inspector.is-sheet {
+  flex-direction: column;
   left: 0;
   right: 0;
   bottom: 0;
@@ -153,12 +189,29 @@
   border-top: 1px solid var(--line);
   border-radius: var(--radius-md) var(--radius-md) 0 0;
 }
+.de-inspector.is-sheet .de-grip {
+  height: 10px;
+  cursor: row-resize;
+}
+.de-inspector.is-sheet .de-grip::after {
+  width: 34px;
+  height: 3px;
+}
 .de-inspector.is-side {
+  flex-direction: row;
   top: 0;
   right: 0;
   bottom: 0;
   width: min(300px, 45%);
   border-left: 1px solid var(--line);
+}
+.de-inspector.is-side .de-grip {
+  width: 10px;
+  cursor: col-resize;
+}
+.de-inspector.is-side .de-grip::after {
+  width: 3px;
+  height: 34px;
 }
 .de-conflict {
   border: 1px solid var(--accent);

@@ -49,6 +49,7 @@ test(
       assert.match(out.output, /pinned design passed/);
       assert.match(out.output, /Destroyed windows recovered independently/);
       assert.match(out.output, /Quota recovery retained the latest edit and clear/);
+      assert.match(out.output, /Undo coalescing preserved history, split different files, and cleaned round-trips/);
 
       const restart = path.join(temp, "restart");
       await fs.mkdir(restart);
