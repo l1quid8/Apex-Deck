@@ -271,7 +271,7 @@ function observeLayers() {
       if (!e.isTrusted || !(e.target instanceof Element)) return;
       const link = e.target.closest("a[href],[data-navigate]");
       const file = link?.getAttribute("data-navigate") ?? link?.getAttribute("href") ?? "";
-      if (/^(?:\.\/)?[\w .-]+\.html?$/i.test(file)) {
+      if (/\.html?$/i.test(file) && !/^\/|[\\:?#]/.test(file)) {
         e.preventDefault();
         report("navigate", { file });
       }

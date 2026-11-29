@@ -438,7 +438,7 @@ function PaneBody({ snapshot, route, title, ptyId, url, previewSource, openExter
                 focused
                 visible
                 attach
-                onOpenDesign={(path) => send({ type: "open-design", path, ...(cwd ? { cwd, host: snapshot.hostId ?? "local" } : {}) })}
+                onOpenDesign={(path, originCwd = cwd) => send({ type: "open-design", path, cwd: originCwd, host: snapshot.hostId ?? "local" })}
                 workspaceName={bundle.workspaceName || workspaceName}
                 profiles={bundle.profiles}
                 onProfilesChange={profilesChanged}
@@ -636,7 +636,7 @@ function TabBody({ snapshot, backend, route, title, url, rows, taskRows, taskPro
                   focused={false}
                   visible={false}
                   attach
-                  onOpenDesign={(path) => send({ type: "open-design", path, ...(cwd ? { cwd } : {}), ...(hostId ? { host: hostId } : {}) })}
+                  onOpenDesign={(path, originCwd = cwd) => send({ type: "open-design", path, cwd: originCwd, ...(hostId ? { host: hostId } : {}) })}
                   workspaceName={bundle.workspaceName || workspaceName}
                   profiles={bundle.profiles}
                   onProfilesChange={profilesChanged}

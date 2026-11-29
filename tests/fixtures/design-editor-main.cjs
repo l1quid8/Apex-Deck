@@ -183,6 +183,25 @@ app.whenReady().then(async () => {
       "fixture.disks.beta[fixture.artboard] === '<p>Unrelated unsaved board</p>'",
     );
 
+    // A save in another window arrives while Home has an unsaved edit.
+    await edit("<p>Local concurrent edit</p>");
+    await run(`fixture.disks.beta["design/Draft/External.dc.html"] = "<p>Concurrent external edit</p>";
+      const bus = new BroadcastChannel("apex-design-saves");
+      bus.postMessage({key: JSON.stringify(["deck-design-draft","beta","/beta",fixture.manifest]), files:["External.dc.html"]});
+      bus.close();`);
+    await wait('fixture.context()?.files[fixture.artboard] === "<p>Local concurrent edit</p>" && !fixture.context().dirty && fixture.context().files["design/Draft/External.dc.html"] === "<p>Concurrent external edit</p>"');
+    const revisions = await run(`(async () => {
+      const {readRevisions} = await import("/src/designRevisions.ts");
+      return readRevisions(JSON.stringify(["deck-design-draft","beta","/beta",fixture.manifest]));
+    })()`);
+    assert.deepEqual(revisions.filter(row => row.files["Home.dc.html"] === "<p>Local concurrent edit</p>").map(row => row.files["External.dc.html"]), ["<p>Concurrent external edit</p>"]);
+
+    await click("Outline");
+    await run("document.querySelector('.dl-outline button').click()");
+    await wait("fixture.context()?.selection?.path");
+    await click("External.dc.html");
+    await wait("fixture.context()?.artboardId === 'external' && fixture.context().selection === null");
+
     // Two simultaneous writers keep independent drafts. Destroy each native
     // window before autosave, then reopen both drafts from the owner.
     const children = [];

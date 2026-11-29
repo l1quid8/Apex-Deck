@@ -267,7 +267,7 @@ interface Props {
   /** The side panel's Artifacts tab. Without one the panel sits beside the conversation. */
   artifactsHost?: ArtifactsHost;
   /** A design opens in the right sidebar's one Design tab, wherever it was opened from. */
-  onOpenDesign?: (designPath: string) => void;
+  onOpenDesign?: (designPath: string, originCwd?: string) => void;
   /** A detached Artifacts tab observes the owner's saved file instead of collecting a second copy. */
   followArtifacts?: boolean;
   /** Where the Artifacts and Changes counts render, when the host names the slot itself
@@ -2408,12 +2408,14 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     const timer = window.setTimeout(() => setArtifactGlow(0), 2200);
     return () => window.clearTimeout(timer);
   }, [artifactGlow]);
+  const openTurnDesign = onOpenDesign && ((path: string, seq?: number | null) =>
+    onOpenDesign(path, seq == null ? cwd : changeFolder(mountHistory, seq, cwd)));
   const announceArtifact = (artifactId: string, n: number) => {
     // A design is not a document to read: it opens in the Design tab. Same
     // checks either way — writing one is not consent to take the screen.
     const artifact = latestArtifacts.current.artifacts.find((item) => item.id === artifactId);
     const designPath = artifact?.kind === "design" ? artifact.path : null;
-    const open = () => { if (designPath && onOpenDesign) onOpenDesign(designPath); else showVersion(artifactId, n); };
+    const open = () => { if (designPath && openTurnDesign) openTurnDesign(designPath, artifact?.versions.find(version => version.n === n)?.seq); else showVersion(artifactId, n); };
     const typing = Date.now() - lastComposerKey.current < 2000;
     // In the side panel, only open it where it hides nothing and covers nothing.
     const roomy = artifactsHost ? artifactsHost.free && !artifactsHost.overlay && artifactsHost.target === pane.id : !narrow;
@@ -4100,7 +4102,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                   const files = turnFiles.get(entry.message.seq);
                   if (!files?.length) return null;
                   const designs = onOpenDesign ? files.filter((file) => kindForPath(file.path) === "design") : [];
-                  return <>{designs.map((design) => <DesignChip key={design.path} path={design.path} onOpen={onOpenDesign!} />)}<ChangedFilesStrip files={files} expanded={Boolean(gitMenuRequest && gitCardSeq === entry.message.seq)} onOpenTurn={() => openTurnDiff(entry.message.seq)} />{gitCardSeq === entry.message.seq && <div className="git-changes-slot" ref={setGitCardTarget} />}</>;
+                  return <>{designs.map((design) => <DesignChip key={design.path} path={design.path} onOpen={path => openTurnDesign!(path, entry.message.seq)} />)}<ChangedFilesStrip files={files} expanded={Boolean(gitMenuRequest && gitCardSeq === entry.message.seq)} onOpenTurn={() => openTurnDiff(entry.message.seq)} />{gitCardSeq === entry.message.seq && <div className="git-changes-slot" ref={setGitCardTarget} />}</>;
                 })()}
                 {entry.message.seq === decisionSeq && decisionCard}
                 {inlineSteps && !busy && lastMessage?.seq === entry.message.seq && inlineSteps.by === entry.message.speaker.id &&
@@ -4259,7 +4261,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           onOpenLink={openTarget}
           backend={backend}
           problem={artifactProblem}
-          onOpenDesign={onOpenDesign}
+          onOpenDesign={openTurnDesign}
         />
       )}
       {!profileMode && !talkOnly && artifactsHost && dockedHere && artifactsHost.slot && createPortal(
@@ -4279,7 +4281,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           onOpenLink={openTarget}
           backend={backend}
           problem={artifactProblem}
-          onOpenDesign={onOpenDesign}
+          onOpenDesign={openTurnDesign}
         />, artifactsHost.slot)}
       {!profileMode && !talkOnly && !(panel && !artifactsHost) && modDock.length > 0 && <ModDock panes={modDock} overlay={narrow} />}
       </div>}

@@ -105,6 +105,7 @@ app.whenReady().then(async () => {
     await run(chat, "document.querySelector('.design-chip').click(); true");
     await waitFor(win, "(document.querySelector('.design-title') || {}).textContent === 'Home'", "home from chat");
     await waitFor(win, "document.querySelector('.design-board-frame')", "Home artboard loaded");
+    await waitFor(win, 'document.querySelector(".design-path [title]")?.title === "/test/original-worktree"', "historical worktree pinned");
     const afterChat = JSON.parse(await run(win, composerState));
     if (process.env.APEX_DESIGN_WINDOW_SCREENSHOT) {
       await sleep(400);

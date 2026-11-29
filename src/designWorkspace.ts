@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { openDraftJournal, type Draft } from "./designDraftJournal";
 import type { RoomEvent } from "./types";
 import {
@@ -63,6 +63,8 @@ export function useDesignWorkspace(
   });
   const generation = useRef(0);
   const busy = useRef(false);
+  const externalChanges = useMemo(() => new Map<string, symbol>(), [key]);
+  const [refreshVersion, requestRefresh] = useState(0);
   const journal =
     useRef<Awaited<ReturnType<typeof openDraftJournal>>>(undefined);
 
@@ -262,6 +264,19 @@ export function useDesignWorkspace(
     replace(next);
   }
 
+  // Leave a notification queued if a local edit or save interrupts the disk read.
+  const needsRefresh = useCallback(async (interrupted: () => boolean) => {
+    for (const [file, notification] of externalChanges) {
+      if (interrupted()) return false;
+      const disk = await read(file);
+      if (interrupted()) return false;
+      if (disk !== (base.current[file] ?? null)) return true;
+      if (externalChanges.get(file) !== notification) return true;
+      externalChanges.delete(file);
+    }
+    return false;
+  }, [externalChanges, read]);
+
   const save = useCallback(async () => {
     if (
       !capable ||
@@ -307,6 +322,20 @@ export function useDesignWorkspace(
       let historyAvailable = true;
       if (pending.length) {
         channel.current?.postMessage({ key, files: pending });
+        // A reload reads the complete manifest and boards before recording history.
+        // If typing continued during this save, finish those edits first.
+        if (await needsRefresh(() => id !== generation.current)) {
+          if (Object.keys(working.current).some(file => working.current[file] !== base.current[file])) {
+            setStatus("Unsaved edits");
+            setChanged(n => n + 1);
+          } else {
+            externalChanges.clear();
+            setReady(false);
+            reload(n => n + 1);
+          }
+          return;
+        }
+        if (id !== generation.current) return;
         try {
           await recordRevision(key, snapshot);
           const rows = await readRevisions(key);
@@ -336,7 +365,7 @@ export function useDesignWorkspace(
         setSaving(false);
       }
     }
-  }, [backend, capable, conflict, cwd, key, location, persist, read, ready]);
+  }, [backend, capable, conflict, cwd, externalChanges, key, location, needsRefresh, persist, read, ready]);
 
   const dirty = Object.keys(files).some(
     (file) => base.current[file] !== files[file],
@@ -348,34 +377,35 @@ export function useDesignWorkspace(
   }, [changed, conflict, dirty, save]);
 
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || dirty || saving || !externalChanges.size) return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      const snapshot = working.current;
+      const interrupted = () => cancelled || busy.current || working.current !== snapshot;
+      try {
+        if (await needsRefresh(interrupted) && !interrupted()) {
+          externalChanges.clear();
+          setReady(false);
+          reload(n => n + 1);
+        }
+      } catch {
+        /* Keep the files queued until the host reconnects and the next refresh runs. */
+      }
+    }, 200);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [dirty, externalChanges, needsRefresh, ready, refreshVersion, saving]);
+
+  useEffect(() => {
     let closed = false;
     let off: (() => void) | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const candidates = new Set<string>();
     const refresh = (names: string[]) => {
-      if (closed || dirty || busy.current) return;
-      names.forEach((file) => candidates.add(file));
-      clearTimeout(timer);
-      timer = setTimeout(async () => {
-        const snapshot = working.current;
-        const names = [...candidates];
-        candidates.clear();
-        try {
-          for (const file of names) {
-            if (closed || busy.current || working.current !== snapshot) return;
-            if ((await read(file)) !== (base.current[file] ?? null)) {
-              if (!closed && !busy.current && working.current === snapshot)
-                reload((n) => n + 1);
-              return;
-            }
-          }
-        } catch {
-          /* A disconnected host remains readable from the current view. */
-        }
-      }, 200);
+      if (closed || !names.length) return;
+      names.forEach(file => externalChanges.set(file, Symbol()));
+      requestRefresh(n => n + 1);
     };
-    const opened = Object.keys(files);
     const checkDrafts = () => {
       void journal.current
         ?.hasOtherDrafts()
@@ -385,10 +415,10 @@ export function useDesignWorkspace(
         .catch(() => {});
     };
     const onFocus = () => {
-      refresh(opened);
+      refresh(Object.keys(working.current));
       checkDrafts();
     };
-    checkDrafts();
+    if (ready) checkDrafts();
     const bus = new BroadcastChannel("apex-design-saves");
     channel.current = bus;
     bus.onmessage = (event) => {
@@ -402,8 +432,12 @@ export function useDesignWorkspace(
     };
     const subscription = backend?.onRoomEvent?.((_room, event) => {
       if (event.type === "changed") {
-        const name = event.change.path.replaceAll("\\", "/").split("/").pop();
-        if (name && opened.includes(name)) refresh([name]);
+        const changed = event.change.path.replaceAll("\\", "/");
+        const matches = Object.keys(working.current).filter(file => {
+          const path = location(file).replaceAll("\\", "/");
+          return changed === file || changed === path || changed.endsWith("/" + path);
+        });
+        if (matches.length) refresh(matches);
       }
     });
     void subscription
@@ -415,13 +449,12 @@ export function useDesignWorkspace(
     window.addEventListener("focus", onFocus);
     return () => {
       closed = true;
-      clearTimeout(timer);
       off?.();
       window.removeEventListener("focus", onFocus);
       bus.close();
       if (channel.current === bus) channel.current = null;
     };
-  }, [backend, dirty, files, key, read, ready]);
+  }, [backend, externalChanges, key, location, ready]);
 
   async function resolve(keep: boolean) {
     if (!conflict || busy.current) return;

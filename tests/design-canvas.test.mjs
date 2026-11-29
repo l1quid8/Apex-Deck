@@ -11,6 +11,7 @@ import {
   designFolder,
   fitZoom,
   parseCanvas,
+  resolveArtboardLink,
   ZOOM_MAX,
   ZOOM_MIN,
 } from '../src/designCanvas.ts';
@@ -104,4 +105,13 @@ test('a canvas path and its artboards resolve inside the same folder', () => {
   assert.equal(artboardPath('design/Draft', 'Draft.dc.html'), 'design/Draft/Draft.dc.html');
   assert.equal(artboardPath('C:\\work\\Draft', 'Draft.dc.html'), 'C:\\work\\Draft\\Draft.dc.html');
   assert.equal(artboardPath('', 'Draft.dc.html'), 'Draft.dc.html');
+});
+
+test('prototype links resolve from their board and stay inside the design', () => {
+  const from = 'mobile/home.dc.html';
+  assert.equal(resolveArtboardLink(from, 'detail.dc.html'), 'mobile/detail.dc.html');
+  assert.equal(resolveArtboardLink(from, '../desktop/detail.dc.html'), 'desktop/detail.dc.html');
+  for (const href of ['../../outside.dc.html', '/root.dc.html', 'https://outside/detail.dc.html']) {
+    assert.equal(resolveArtboardLink(from, href), null);
+  }
 });

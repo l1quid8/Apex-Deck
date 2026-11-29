@@ -8,6 +8,7 @@ import {
   designFolder,
   fitZoom,
   parseCanvas,
+  resolveArtboardLink,
   ZOOM_MAX,
   ZOOM_MIN,
 } from "./designCanvas";
@@ -85,8 +86,8 @@ function Editor({
   } | null>(null);
   const [prototype, setPrototype] = useState(false);
   const [tool, setTool] = useState("select");
-  const [layer, setLayer] = useState("");
-  const [layerPath, setLayerPath] = useState("");
+  const [selectedLayer, setSelectedLayer] = useState<{boardId: string; label: string; path: string} | null>(null);
+  const selection = selectedLayer?.boardId === board?.id ? selectedLayer : null;
   const [inspect, setInspect] = useState(false);
   const [inspectorHost, setInspectorHost] = useState<HTMLElement | null>(null);
   const [manage, setManage] = useState(false);
@@ -164,7 +165,7 @@ function Editor({
       designPath,
       pageId: page?.id ?? "",
       artboardId: board?.id ?? null,
-      selection: layer ? { label: layer, path: layerPath } : null,
+      selection: selection && { label: selection.label, path: selection.path },
       dirty: !historical && work.dirty,
       files: snapshot,
     });
@@ -180,8 +181,7 @@ function Editor({
     canvas.artboards,
     page?.id,
     board?.id,
-    layer,
-    layerPath,
+    selection,
   ]);
 
   function editManifest(
@@ -300,15 +300,14 @@ function Editor({
     setTool(id === tool ? "select" : id);
     if (id === "comment") setInspect(true);
   }
-  function navigate(file: string) {
-    const next = canvas.artboards.find(
-      (b) => b.file === file.replace(/^\.\//, ""),
-    );
+  function navigate(from: string, file: string) {
+    const target = resolveArtboardLink(from, file);
+    const next = canvas.artboards.find((b) => b.file.replaceAll("\\", "/") === target);
     if (!next || (!prototype && !playing)) return;
     setPage(next.page);
     setBoard(next.id);
     setPlaying(next.id);
-    setLayer("");
+    setSelectedLayer(null);
   }
   function panStart(e: ReactPointerEvent<HTMLDivElement>) {
     if ((!spacePan && tool !== "hand") || !scroll.current || prototype) return;
@@ -481,7 +480,7 @@ function Editor({
           onChange={(e) => {
             setPage(e.target.value);
             setBoard("");
-            setLayer("");
+            setSelectedLayer(null);
             setPlaying("");
           }}
         >
@@ -586,7 +585,7 @@ function Editor({
             value={board?.id ?? ""}
             onChange={(e) => {
               setBoard(e.target.value);
-              setLayer("");
+              setSelectedLayer(null);
             }}
           >
             {boards.map((b) => (
@@ -795,11 +794,10 @@ function Editor({
                           onChange={(s) => {
                             if (valid && !live) work.edit({ [b.file]: s });
                           }}
-                          onNavigate={navigate}
+                          onNavigate={file => navigate(b.file, file)}
                           onSelection={(label, path?: string) => {
                             setBoard(b.id);
-                            setLayer(label);
-                            setLayerPath(path ?? "");
+                            setSelectedLayer(label ? { boardId: b.id, label, path: path ?? "" } : null);
                             if (label && tool !== "hand") setInspect(true);
                           }}
                         />

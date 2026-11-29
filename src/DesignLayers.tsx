@@ -221,10 +221,9 @@ export function DesignLayers({
       if (m.type === "navigate") {
         if (
           (tool === "play" || tool === "select") &&
-          typeof m.file === "string" &&
-          /^(?:\.\/)?[\w .-]+\.html?$/i.test(m.file)
+          typeof m.file === "string"
         )
-          onNavigate(m.file.replace(/^\.\//, ""));
+          onNavigate(m.file);
         return;
       }
       if (

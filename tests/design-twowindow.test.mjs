@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import electron from "electron";
-import { createServer } from "vite";
+import { createServer, normalizePath } from "vite";
 import { runElectronScenario } from "./helpers/electron-test.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -29,12 +29,12 @@ test("two windows: the tool picker closes detached Design, and detached Artifact
         name: "design-twowindow-fixture",
         enforce: "pre",
         resolveId(source, importer) {
-          if (/\/src\/(backend\.ts|PopoutApp\.tsx)$/.test(importer ?? "") && /^\.\/electronShell(?:\.ts)?$/.test(source)) {
+          if (/\/src\/(backend\.ts|PopoutApp\.tsx)$/.test(normalizePath(importer ?? "")) && /^\.\/electronShell(?:\.ts)?$/.test(source)) {
             return path.join(here, "fixtures/design-twowindow-app.tsx");
           }
         },
         transform(code, id) {
-          if (id === path.join(root, "src/backend.ts")) return code + "\nexport { demoBackend };";
+          if (normalizePath(id) === normalizePath(path.join(root, "src/backend.ts"))) return code + "\nexport { demoBackend };";
         },
         configureServer(vite) {
           vite.middlewares.use(async (req, res, next) => {
@@ -53,7 +53,7 @@ test("two windows: the tool picker closes detached Design, and detached Artifact
 
     const preload = path.join(root, "desktop/preload.cjs");
     const main = path.join(temp, "main.cjs");
-    fs.writeFileSync(main, fs.readFileSync(path.join(here, "fixtures", "design-twowindow-main.cjs"), "utf8").replace("__PAGE__", page).replace("__PRELOAD__", preload));
+    fs.writeFileSync(main, fs.readFileSync(path.join(here, "fixtures", "design-twowindow-main.cjs"), "utf8").replace("__PAGE__", page).replace('"__PRELOAD__"', () => JSON.stringify(preload)));
 
     const result = await runElectronScenario(electron, main, temp, { timeoutMs: 220000 });
     assert.equal(result.code, 0, result.output);

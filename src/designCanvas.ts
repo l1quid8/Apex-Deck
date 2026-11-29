@@ -20,6 +20,24 @@ export type DesignArtboard = {
   interactive: boolean;
 };
 
+/** Resolve only local prototype links within this design folder. */
+export function resolveArtboardLink(from: string, href: string): string | null {
+  if (!/\.html?$/i.test(href)) return null;
+  if (/^\/|[\\:?#\x00-\x1f]/.test(href)) return null;
+  const parts = from.replaceAll("\\", "/").split("/").slice(0, -1);
+  for (const segment of href.split("/")) {
+    if (segment === ".") continue;
+    if (!segment) return null;
+    if (segment === "..") {
+      if (!parts.length) return null;
+      parts.pop();
+    } else {
+      parts.push(segment);
+    }
+  }
+  return parts.join("/");
+}
+
 export type DesignPage = { id: string; name: string };
 
 export type DesignCanvas = {

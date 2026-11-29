@@ -62,7 +62,7 @@ interface Props {
   docked?: boolean;
   expandable?: boolean;
   /** A design is not a document to read: it opens in the Design tab. */
-  onOpenDesign?: (designPath: string) => void;
+  onOpenDesign?: (designPath: string, seq: number | null) => void;
 }
 
 const TABS: { id: ArtifactTab; label: string }[] = [
@@ -141,7 +141,7 @@ export function ArtifactsPanel({ file, view, onView, onClose, overlay, nameOf, c
               {newestFirst(file).map((artifact) => {
                 const latest = artifact.versions[artifact.versions.length - 1];
                 return (
-                  <button key={artifact.id} aria-current={artifact.id === picked?.artifact.id ? "true" : undefined} onClick={() => { if (artifact.kind === "design" && artifact.path && onOpenDesign) { onOpenDesign(artifact.path); return; } set({ artifactId: artifact.id, n: null, list: false }); }}>
+                  <button key={artifact.id} aria-current={artifact.id === picked?.artifact.id ? "true" : undefined} onClick={() => { if (artifact.kind === "design" && artifact.path && onOpenDesign) { onOpenDesign(artifact.path, latest.seq); return; } set({ artifactId: artifact.id, n: null, list: false }); }}>
                     <span className="artifacts-kind">{KIND_ICON[artifact.kind]}</span>
                     <span className="artifacts-row">
                       <strong>{artifact.title}</strong>

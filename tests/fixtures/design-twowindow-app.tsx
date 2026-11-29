@@ -37,7 +37,7 @@ export async function electronBackend() {
     }),
     sessionSave: async () => {},
     roomCreate: async () => transcript,
-    roomState: async () => ({recovery_seq:1,snapshot:transcript,active:[],approvals:[]}),
+    roomState: async () => ({recovery_seq:2,mounts:[{seq:2,from:"/test/original-worktree",to:folder}],snapshot:transcript,active:[],approvals:[]}),
     artifactsLoad: async () => artifactFile,
     artifactsSave: async () => {},
     workspaceRead: async (file: string) => sources[file] ?? null,
