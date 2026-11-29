@@ -29,6 +29,20 @@ type Props = {
   pinned?: boolean;
 };
 
+// Open/closed is a user preference, not a reaction to selection: selecting a
+// layer never opens the Inspector, and closing it keeps it closed.
+const INSPECTOR_OPEN_KEY = "apex-design-inspector-open";
+// At this stage width the Inspector becomes a right-hand column instead of a
+// bottom sheet. Either way it overlays the canvas, so Fit and zoom never move.
+export const INSPECTOR_SIDE_MIN_WIDTH = 600;
+function readInspectorOpen() {
+  try {
+    return localStorage.getItem(INSPECTOR_OPEN_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
 export function DesignPanel(props: Props) {
   if (!props.designPath)
     return (
@@ -88,8 +102,17 @@ function Editor({
   const [tool, setTool] = useState("select");
   const [selectedLayer, setSelectedLayer] = useState<{boardId: string; label: string; path: string} | null>(null);
   const selection = selectedLayer?.boardId === board?.id ? selectedLayer : null;
-  const [inspect, setInspect] = useState(false);
+  const [inspect, setInspectState] = useState(readInspectorOpen);
+  const setInspect = useCallback((open: boolean) => {
+    setInspectState(open);
+    try {
+      localStorage.setItem(INSPECTOR_OPEN_KEY, String(open));
+    } catch {
+      // The panel still toggles for this session when storage is unavailable.
+    }
+  }, []);
   const [inspectorHost, setInspectorHost] = useState<HTMLElement | null>(null);
+  const [cover, setCover] = useState({ w: 0, h: 0 });
   const [manage, setManage] = useState(false);
   const [menu, setMenu] = useState(false);
   const [notice, setNotice] = useState("");
@@ -134,6 +157,41 @@ function Editor({
     observer.observe(stage.current);
     return () => observer.disconnect();
   }, [fit, fitView]);
+  const side = viewport.w + 32 >= INSPECTOR_SIDE_MIN_WIDTH;
+  const covering = inspect && !prototype && !!inspectorHost;
+  useEffect(() => {
+    if (!inspectorHost) return setCover({ w: 0, h: 0 });
+    const measure = () =>
+      setCover({ w: inspectorHost.offsetWidth, h: inspectorHost.offsetHeight });
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(inspectorHost);
+    return () => observer.disconnect();
+  }, [inspectorHost]);
+  // The Inspector overlays the canvas. When it would hide the selected layer,
+  // scroll just enough to show it; the extra scroll padding above makes room.
+  useEffect(() => {
+    if (!covering || !selection || !inspectorHost) return;
+    const frame = requestAnimationFrame(() => {
+      const el = scroll.current;
+      const box = stage.current?.querySelector(
+        ".design-board.selected .dl-selection",
+      );
+      if (!el || !box) return;
+      const b = box.getBoundingClientRect();
+      const p = inspectorHost.getBoundingClientRect();
+      const s = el.getBoundingClientRect();
+      const gap = 12;
+      if (side) {
+        const left = Math.min(b.right - (p.left - gap), b.left - (s.left + gap));
+        if (b.right > p.left - gap && left > 0) el.scrollBy({ left });
+      } else {
+        const top = Math.min(b.bottom - (p.top - gap), b.top - (s.top + gap));
+        if (b.bottom > p.top - gap && top > 0) el.scrollBy({ top });
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [covering, selection, inspectorHost, side, cover.w, cover.h]);
   const zoomBy = (delta: number) => {
     setFitView(false);
     setZoom((z) =>
@@ -311,6 +369,8 @@ function Editor({
   }
   function panStart(e: ReactPointerEvent<HTMLDivElement>) {
     if ((!spacePan && tool !== "hand") || !scroll.current || prototype) return;
+    // A board in Play keeps its own clicks even while Hand is the active tool.
+    if ((e.target as HTMLElement).closest(".design-board.is-live")) return;
     drag.current = {
       x: e.clientX,
       y: e.clientY,
@@ -672,6 +732,13 @@ function Editor({
         ) : (
           <div
             ref={scroll}
+            style={
+              covering
+                ? side
+                  ? { paddingRight: cover.w + 16 }
+                  : { paddingBottom: cover.h + 20 }
+                : undefined
+            }
             className={
               "design-scroll" +
               ((spacePan || tool === "hand") && !prototype ? " de-pan" : "")
@@ -696,7 +763,9 @@ function Editor({
                   <div
                     key={b.id}
                     className={
-                      "design-board" + (board?.id === b.id ? " selected" : "")
+                      "design-board" +
+                      (board?.id === b.id ? " selected" : "") +
+                      (live ? " is-live" : "")
                     }
                     style={{
                       left: (b.x - bounds.x) * zoom,
@@ -798,7 +867,6 @@ function Editor({
                           onSelection={(label, path?: string) => {
                             setBoard(b.id);
                             setSelectedLayer(label ? { boardId: b.id, label, path: path ?? "" } : null);
-                            if (label && tool !== "hand") setInspect(true);
                           }}
                         />
                       )}
@@ -808,6 +876,13 @@ function Editor({
               })}
             </div>
           </div>
+        )}
+        {inspect && !prototype && valid && (
+          <aside
+            className={"de-inspector " + (side ? "is-side" : "is-sheet")}
+            ref={setInspectorHost}
+            aria-label="Layer inspector"
+          />
         )}
       </div>
       {!prototype && (
@@ -827,13 +902,6 @@ function Editor({
             </button>
           ))}
         </div>
-      )}
-      {inspect && !prototype && valid && (
-        <aside
-          className="de-inspector"
-          ref={setInspectorHost}
-          aria-label="Layer inspector"
-        />
       )}
       <div className="de-footer">
         <button
