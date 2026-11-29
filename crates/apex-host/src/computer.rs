@@ -10,7 +10,14 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 const POLICY_DEADLINE: Duration = Duration::from_secs(2);
+#[cfg(feature = "dev-computer-use")]
+const HELPER_ID: &str = "dev.apexdeck.unified-computer-use.dev";
+#[cfg(not(feature = "dev-computer-use"))]
 const HELPER_ID: &str = apex_provenance::channel::HELPER_ID;
+#[cfg(feature = "dev-computer-use")]
+const HELPER_FOLDER: &str = "Apex Unified Computer Use Dev";
+#[cfg(not(feature = "dev-computer-use"))]
+const HELPER_FOLDER: &str = apex_provenance::channel::HELPER_FOLDER;
 
 /// This stamp is derived from a saved assistant, rather than a model's tool
 /// arguments or the similarly named access mode of an ordinary Work room.
@@ -339,6 +346,16 @@ fn bundle() -> Option<PathBuf> {
         }
         ancestor = dir.parent();
     }
+    #[cfg(feature = "dev-computer-use")]
+    if let Some(home) = std::env::var_os("HOME") {
+        let helper = PathBuf::from(home)
+            .join("Library/Application Support")
+            .join(HELPER_FOLDER)
+            .join("Unified Computer Use Dev.app");
+        if helper.join("Contents/Helpers/SpikeMCP").is_file() {
+            return Some(helper);
+        }
+    }
     None
 }
 /// Cheap identity of the helper bundle's signed contents: one entry per file
@@ -415,7 +432,7 @@ fn socket_path() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| {
         PathBuf::from(h)
             .join("Library/Application Support")
-            .join(apex_provenance::channel::HELPER_FOLDER)
+            .join(HELPER_FOLDER)
             .join("control.sock")
     })
 }
@@ -1521,12 +1538,22 @@ mod tests {
 
     #[test]
     fn helper_identity_and_socket_follow_active_channel() {
-        assert_eq!(HELPER_ID, apex_provenance::channel::HELPER_ID);
+        #[cfg(feature = "dev-computer-use")]
+        let (expected_id, expected_folder) = (
+            "dev.apexdeck.unified-computer-use.dev",
+            "Apex Unified Computer Use Dev",
+        );
+        #[cfg(not(feature = "dev-computer-use"))]
+        let (expected_id, expected_folder) = (
+            apex_provenance::channel::HELPER_ID,
+            apex_provenance::channel::HELPER_FOLDER,
+        );
+        assert_eq!(HELPER_ID, expected_id);
         if let Some(socket) = socket_path() {
             assert!(
                 socket.ends_with(
                     Path::new("Library/Application Support")
-                        .join(apex_provenance::channel::HELPER_FOLDER)
+                        .join(expected_folder)
                         .join("control.sock")
                 ),
                 "{}",

@@ -183,6 +183,14 @@ final class TurnRegistry {
       return ["control": dup(turn.control), "params": ["threadId": turn.thread, "participantId": turn.participant, "turnToken": token]]
     }
   }
+  #if APEX_DEV_HMR
+  private static func devDaemonPath(_ process: pid_t) -> String? {
+    var buffer = [CChar](repeating: 0, count: 4096)
+    let length = proc_pidpath(process, &buffer, UInt32(buffer.count))
+    guard length > 0 else { return nil }
+    return String(cString: buffer)
+  }
+  #else
   private static func requirement(_ identifier: String) -> SecRequirement? {
     let text = "anchor apple generic and identifier \"\(identifier)\" and certificate leaf[subject.OU] = \"75N5HW62JH\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
     var requirement: SecRequirement?
@@ -219,6 +227,7 @@ final class TurnRegistry {
       SecCodeCopySigningInformation(daemon, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess else { return nil }
     return (info as? [String: Any])?[kSecCodeInfoUnique as String] as? Data
   }
+  #endif
   private static func daemonServeMode(_ process: pid_t) -> Bool {
     // Kernel argv is a second boundary: signed --stdio and --codex-hook modes
     // can be relays and must never act as a computer-use host.
@@ -230,6 +239,12 @@ final class TurnRegistry {
     var audit = [UInt32](repeating: 0, count: 8)
     var size = socklen_t(audit.count * MemoryLayout<UInt32>.size)
     let status = audit.withUnsafeMutableBytes { getsockopt(socket, SOL_LOCAL, LOCAL_PEERTOKEN, $0.baseAddress, &size) }
+    #if APEX_DEV_HMR
+    guard status == 0, size == 32, audit[1] == geteuid(), audit[5] > 0, audit[5] <= UInt32(Int32.max) else { return false }
+    let pid = pid_t(audit[5])
+    guard daemonServeMode(pid), let path = devDaemonPath(pid) else { return false }
+    return path.hasSuffix("/target/debug/apex-daemon") || path.hasSuffix("/target/release/apex-daemon")
+    #else
     guard status == 0, size == 32, audit[5] > 0, audit[5] <= UInt32(Int32.max),
       daemonServeMode(pid_t(audit[5])),
       let requirement = requirement("apex-daemon") else { return false }
@@ -245,6 +260,7 @@ final class TurnRegistry {
     if let expected = expectedDaemonHash(refresh: false), actual == expected { return true }
     guard let fresh = expectedDaemonHash(refresh: true) else { return false }
     return actual == fresh
+    #endif
   }
 }
 

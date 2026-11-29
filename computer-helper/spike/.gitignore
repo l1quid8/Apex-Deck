@@ -1,4 +1,5 @@
 .build/
 .build-nightly/
+.build-dev/
 .swiftpm/
 .DS_Store

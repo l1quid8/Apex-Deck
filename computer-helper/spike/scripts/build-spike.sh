@@ -20,8 +20,14 @@ case "$channel" in
     scratch_path=".build-nightly"
     swift_flags=(-Xswiftc -DAPEX_NIGHTLY)
     ;;
+  dev)
+    helper_id="dev.apexdeck.unified-computer-use.dev"
+    helper_name="Unified Computer Use Dev"
+    scratch_path=".build-dev"
+    swift_flags=(-Xswiftc -DAPEX_DEV_HMR)
+    ;;
   *)
-    echo "Invalid APEX_CHANNEL: $channel (expected stable or nightly)" >&2
+    echo "Invalid APEX_CHANNEL: $channel (expected stable, nightly, or dev)" >&2
     exit 1
     ;;
 esac

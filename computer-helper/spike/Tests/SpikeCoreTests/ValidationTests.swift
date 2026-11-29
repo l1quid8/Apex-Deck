@@ -7,19 +7,28 @@ final class ValidationTests: XCTestCase {
     for s in ["com.apple.TextEdit ", "", "nodots", "com.apple.", "com.apple.bad/char", String(repeating: "a.", count: 128)] { XCTAssertFalse(Policy.target(s, fullAccess: true), s) }
   }
   func testHelperBundleNeedsFullAccess() {
-    for s in ["dev.apexdeck.unified-computer-use", "dev.apexdeck.unified-computer-use.nightly", "Dev.ApexDeck.Unified-Computer-Use"] {
+    for s in ["dev.apexdeck.unified-computer-use", "dev.apexdeck.unified-computer-use.nightly", "dev.apexdeck.unified-computer-use.dev", "Dev.ApexDeck.Unified-Computer-Use"] {
       XCTAssertFalse(Policy.target(s)); XCTAssertFalse(Policy.target(s, fullAccess: false)); XCTAssertTrue(Policy.target(s, fullAccess: true))
     }
   }
   func testHelperChannelSocketAndIdentifiersAreScoped() {
     #if APEX_NIGHTLY
     XCTAssertTrue(HelperChannel.nightly)
+    XCTAssertFalse(HelperChannel.dev)
     XCTAssertEqual(HelperChannel.helperId, "dev.apexdeck.unified-computer-use.nightly")
     XCTAssertEqual(HelperChannel.parentAppId, "dev.apexdeck.app.nightly")
     XCTAssertEqual(HelperChannel.helperFolder, "Apex Unified Computer Use Nightly")
     XCTAssertEqual(HelperChannel.cursorFolder, "Apex Deck Nightly")
+    #elseif APEX_DEV_HMR
+    XCTAssertFalse(HelperChannel.nightly)
+    XCTAssertTrue(HelperChannel.dev)
+    XCTAssertEqual(HelperChannel.helperId, "dev.apexdeck.unified-computer-use.dev")
+    XCTAssertEqual(HelperChannel.parentAppId, "dev.apexdeck.app.dev")
+    XCTAssertEqual(HelperChannel.helperFolder, "Apex Unified Computer Use Dev")
+    XCTAssertEqual(HelperChannel.cursorFolder, "Apex Deck Dev")
     #else
     XCTAssertFalse(HelperChannel.nightly)
+    XCTAssertFalse(HelperChannel.dev)
     XCTAssertEqual(HelperChannel.helperId, "dev.apexdeck.unified-computer-use")
     XCTAssertEqual(HelperChannel.parentAppId, "dev.apexdeck.app")
     XCTAssertEqual(HelperChannel.helperFolder, "Apex Unified Computer Use")

@@ -27,12 +27,21 @@ public enum SafariWebApp {
 public enum HelperChannel {
   #if APEX_NIGHTLY
   public static let nightly = true
+  public static let dev = false
   public static let helperId = "dev.apexdeck.unified-computer-use.nightly"
   public static let parentAppId = "dev.apexdeck.app.nightly"
   public static let helperFolder = "Apex Unified Computer Use Nightly"
   public static let cursorFolder = "Apex Deck Nightly"
+  #elseif APEX_DEV_HMR
+  public static let nightly = false
+  public static let dev = true
+  public static let helperId = "dev.apexdeck.unified-computer-use.dev"
+  public static let parentAppId = "dev.apexdeck.app.dev"
+  public static let helperFolder = "Apex Unified Computer Use Dev"
+  public static let cursorFolder = "Apex Deck Dev"
   #else
   public static let nightly = false
+  public static let dev = false
   public static let helperId = "dev.apexdeck.unified-computer-use"
   public static let parentAppId = "dev.apexdeck.app"
   public static let helperFolder = "Apex Unified Computer Use"
@@ -61,7 +70,9 @@ public enum Policy {
   /// Format checks only. The helper's own bundle is refused unless the turn has full access.
   public static func target(_ s: String, fullAccess: Bool = false) -> Bool {
     let lower = s.lowercased()
-    if !fullAccess && (lower == "dev.apexdeck.unified-computer-use" || lower == "dev.apexdeck.unified-computer-use.nightly") { return false }
+    if !fullAccess && (lower == "dev.apexdeck.unified-computer-use"
+      || lower == "dev.apexdeck.unified-computer-use.nightly"
+      || lower == "dev.apexdeck.unified-computer-use.dev") { return false }
     return s.count <= 255 && s.contains(".") && !s.hasSuffix(".")
       && s.unicodeScalars.allSatisfy { CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_").contains($0) }
   }

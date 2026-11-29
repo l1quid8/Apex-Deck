@@ -67,6 +67,7 @@ default = ["remote"]
 # Test builds only (enabled by the self dev-dependency below). Compiling it opts
 # nothing in: only the apex-daemon-fixture binary's own main does.
 test-support = ["apex-host/test-support"]
+dev-computer-use = ["apex-host/dev-computer-use"]
 remote = ["dep:iroh", "dep:apex-pairing", "dep:qrcode", "dep:apex-iroh-mobile"]
 
 [dev-dependencies]

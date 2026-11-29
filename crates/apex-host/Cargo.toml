@@ -42,3 +42,5 @@ async-trait.workspace = true
 [features]
 # Explicit in-process fixtures only; no environment or CLI switch enables this.
 test-support = []
+# Local Dev-HMR only; never enabled in release or packaged builds.
+dev-computer-use = []
