@@ -16,6 +16,13 @@ name = "apex-daemon-fixture"
 path = "src/bin_fixture.rs"
 required-features = ["test-support"]
 
+# Debug-only unprivileged Dev HMR backend for ~/Library/Application Support/Apex Deck Test Data/Dev-HMR.
+# Never built in release mode, never installed or packaged.
+[[bin]]
+name = "apex-daemon-dev"
+path = "src/bin_dev.rs"
+required-features = ["dev-hmr"]
+
 # Prints the wire types as JSON Schema; `scripts/gen-protocol-types.mjs` turns
 # that into src/generated/protocol.ts for the desktop, phone and CLI clients.
 [[bin]]
@@ -68,6 +75,9 @@ default = ["remote"]
 # nothing in: only the apex-daemon-fixture binary's own main does.
 test-support = ["apex-host/test-support"]
 dev-computer-use = ["apex-host/dev-computer-use"]
+# Debug-only unprivileged Dev HMR backend. Compiling it opts nothing in: only
+# the apex-daemon-dev binary's own main enables it.
+dev-hmr = ["apex-host/dev-hmr"]
 remote = ["dep:iroh", "dep:apex-pairing", "dep:qrcode", "dep:apex-iroh-mobile"]
 
 [dev-dependencies]

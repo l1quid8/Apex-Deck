@@ -4,6 +4,8 @@ import { spawn } from 'node:child_process';
 import electron from 'electron';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import fs from 'node:fs';
+import * as devTest from './dev-test/profile.mjs';
 import { createServer } from 'vite';
 import { developmentDataDir, developmentHostDataDir } from './sidecar.mjs';
 
@@ -21,6 +23,19 @@ const attachLive = process.env.APEX_DECK_USE_LIVE_DAEMON === '1' || Boolean(expl
 env.APEX_DECK_DATA_DIR = attachLive
   ? (explicitDataDir || developmentDataDir(repo, env))
   : developmentHostDataDir(developmentDataDir(repo, env));
+// On macOS, default `npm run desktop:dev` uses the separate unprivileged Dev-HMR
+// store and debug-only `apex-daemon-dev` backend, leaving Stable, Nightly, and
+// the protected Dev Test store untouched.
+const hmrBin = devTest.hmrDaemon(repo);
+if (process.platform === 'darwin' && fs.existsSync(hmrBin) &&
+    (!attachLive || explicitDataDir === devTest.hmrFolder)) {
+  env.APEX_DECK_DATA_DIR = devTest.hmrFolder;
+  env.APEX_DAEMON_BIN = hmrBin;
+} else if (process.platform === 'darwin' && fs.existsSync(devTest.daemon) &&
+    explicitDataDir === devTest.folder) {
+  env.APEX_DECK_DATA_DIR = devTest.folder;
+  env.APEX_DAEMON_BIN = devTest.daemon;
+}
 const app = spawn(electron, ['.'], { stdio: 'inherit', env });
 app.on('exit', async (code) => {
   await server.close();

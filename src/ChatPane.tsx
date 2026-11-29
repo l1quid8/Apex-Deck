@@ -726,6 +726,10 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const [changes, setChanges] = useState<MadeChange[]>([]);
   /** Files written this turn, by path, with who wrote them; see collectWritten. */
   const written = useRef(new Map<string, string>());
+  /** Bots currently mid-turn; post-fold `changed` events arrive once they are idle. */
+  const activeBots = useRef(new Set<string>());
+  /** Design paths already checked against `changes` so silent backfill runs once per path. */
+  const backfilledDesigns = useRef(new Set<string>());
   const collectWritten = useRef<(bot: string) => void>(() => {});
   /** HTML or SVG fenced in a reply as it arrives; see collectReply below. */
   const collectReply = useRef<(message: { seq: number; text: string; speaker: Speaker }) => void>(() => {});
@@ -1236,6 +1240,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           setAccessFrom(({ [event.id]: _settled, ...rest }) => rest);
           setDrafts(({ [event.id]: _done, ...rest }) => rest);
           setWorking(({ [event.id]: _done, ...rest }) => rest);
+          activeBots.current.delete(event.id);
           reportApprovals();
           turnQueue.idle(event.id);
           heard.current.delete(event.id);
@@ -1243,6 +1248,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           refreshSteps.current();
           break;
         case "turn_started":
+          activeBots.current.add(event.id);
           turnQueue.started(event.id);
           setDrafts((d) => ({ ...d, [event.id]: "" }));
           setNow(Date.now());
@@ -1286,6 +1292,11 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
             setChanges((list) => [...list, { seq, by: event.id, change: event.change }]);
           }
           written.current.set(event.change.path, event.id);
+          backfilledDesigns.current.add(event.change.path);
+          // Bot-copy folds emit `changed` after `participant_idle`, once the
+          // files have landed in the main folder. Collect immediately when the
+          // bot is no longer mid-turn instead of waiting for a future turn.
+          if (!activeBots.current.has(event.id)) collectWritten.current(event.id);
           break;
         case "allowed_changed":
           setAllowed(event.allowed);
@@ -1324,6 +1335,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         case "passed":
           setDrafts(({ [event.id]: _gone, ...rest }) => rest);
           setWorking(({ [event.id]: _gone, ...rest }) => rest);
+          activeBots.current.delete(event.id);
           notify(`${nameOf(event.id)} had nothing to add.`);
           break;
         case "journal_warning":
@@ -1333,6 +1345,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           turnQueue.error(event.id);
           setDrafts(({ [event.id]: _gone, ...rest }) => rest);
           setWorking(({ [event.id]: _gone, ...rest }) => rest);
+          activeBots.current.delete(event.id);
           round.current.failed.push(nameOf(event.id));
           notify(`${nameOf(event.id)} could not reply: ${event.error}`, "error", retryFor(event.id, [...namesRef.current.keys()]) ?? undefined);
           break;
@@ -1366,6 +1379,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         case "stopped":
           setDrafts({});
           setWorking({});
+          activeBots.current.clear();
           round.current.stopped = true;
           notify("Stopped.");
           break;
@@ -1383,6 +1397,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           setBusy(turnQueue.active);
           setDrafts({});
           setWorking({});
+          activeBots.current.clear();
           break;
         }
       }
@@ -1424,6 +1439,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           flashForm(`${nameOf(before.ask.id)}'s question was dropped when Deck restarted`);
         }
         reportApprovals();
+        activeBots.current = new Set(state.active);
         setWorking(Object.fromEntries(state.active.map(id => {
           const text = state.streams?.[id] ?? "";
           const activity = state.activity?.[id];
@@ -2311,6 +2327,10 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         artifactsReadable.current = !followArtifacts;
         setArtifactProblem("");
         setArtifactsLoaded(true);
+        if (artifactsReadable.current) {
+          const idleWriters = [...new Set([...written.current.values()].filter((bot) => !activeBots.current.has(bot)))];
+          for (const bot of idleWriters) collectWritten.current(bot);
+        }
       } catch {
         if (!live) return;
         setArtifactProblem("Artifacts couldn't be read, so changes here won't be saved.");
@@ -2426,10 +2446,10 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const announceArtifactLatest = useRef(announceArtifact);
   announceArtifactLatest.current = announceArtifact;
   collectWritten.current = (bot: string) => {
-    if (talkOnly || followArtifacts) return;
+    if (talkOnly || followArtifacts || !artifactsReadable.current) return;
     const paths = [...written.current].filter(([path, by]) => by === bot && kindForPath(path)).map(([path]) => path);
+    if (paths.length === 0) return;
     for (const path of paths) written.current.delete(path);
-    if (paths.length === 0 || !artifactsReadable.current) return;
     for (const path of paths) {
       backend.workspaceRead(path, cwd || null).then((source) => {
         if (source === null) return;
@@ -2440,6 +2460,46 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       }, () => {});
     }
   };
+
+  // A design folded while this pane was closed, away, or reloading still sits in
+  // `changes` even if it missed live collection. Backfill it silently into the
+  // thread's Artifacts list so it can always be opened in the Design tab.
+  const backfillGen = useRef(0);
+  useEffect(() => {
+    backfillGen.current += 1;
+    backfilledDesigns.current.clear();
+    return () => { backfillGen.current += 1; };
+  }, [pane.id, cwd]);
+  useEffect(() => {
+    if (!artifactsLoaded || !artifactsReadable.current || talkOnly || followArtifacts || !cwd) return;
+    const missing = new Map<string, string>();
+    for (const record of changes) {
+      const path = record.change.path;
+      if (kindForPath(path) !== "design") continue;
+      if (backfilledDesigns.current.has(path)) continue;
+      if (latestArtifacts.current.artifacts.some((a) => a.path === path)) {
+        backfilledDesigns.current.add(path);
+        continue;
+      }
+      missing.set(path, record.by);
+    }
+    if (missing.size === 0) return;
+    const gen = backfillGen.current;
+    for (const [path, by] of missing) {
+      backfilledDesigns.current.add(path);
+      backend.workspaceRead(path, cwd).then((source) => {
+        if (gen !== backfillGen.current || source === null) return;
+        const out = upsertFromFile(
+          latestArtifacts.current,
+          path,
+          { source, by, seq: null, at: Date.now() },
+          `art-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`,
+        );
+        if (!out.added) return;
+        changeArtifacts(out.file);
+      }, () => {});
+    }
+  }, [artifactsLoaded, backend, changes, cwd, followArtifacts, talkOnly]);
 
   // HTML or SVG fenced in a live reply opens the same way. Replies loaded
   // with the thread don't: those were seen already.

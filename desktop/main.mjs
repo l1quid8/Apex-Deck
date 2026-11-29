@@ -30,6 +30,7 @@ import { linuxLocalDaemon, resolveLinuxLaunch, launchLinuxUI } from './linuxServ
 import { callDaemon, hasRemoteAccessKey, importSavedRemoteAccess, setPhoneConnections } from './remoteSwitch.mjs';
 import { renderDesignExport } from './designExport.mjs';
 import { beginPdfExport, pdfPageSize, pdfRequestAllowed } from './pdfExport.mjs';
+import * as devTest from './dev-test/profile.mjs';
 import { assertTrustedStartup, attestFrame, needsAttestation, protectWindowsProcess, requestUpdate } from './provenance.mjs';
 import { createLinuxSaves } from './linuxSaves.mjs';
 import { Updater, WINDOWS_FEED_URL, disabledReason, fetchDownload, fetchManifest, packageVerifier, teamFrom, windowsInstaller, windowsLauncher, windowsSigner, windowsVerifier } from './updater.mjs';
@@ -388,9 +389,20 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
       if (hostId === LOCAL && plan.protectedSubmissionError) throw new Error(plan.protectedSubmissionError);
       if (hostId !== LOCAL) throw new Error('Protected assistant submissions currently require the installed UI on the same Mac as the project host.');
       const folder = plan.scope?.role==='app' ? plan.dataDir : fs.realpathSync(await dataFolder(bin, dataDir));
-      const signed = await attestFrame(frame, { dataDir: folder });
-      if (event.sender.isDestroyed() || !fromUi(event)) return;
-      line = JSON.stringify(signed);
+      const hmrProfile = devTest.hmrSelected({platform: process.platform, packaged: app.isPackaged, dataDir: folder, binary: bin, repo});
+      if (hmrProfile) {
+        if (!devTest.hmrAllowed(frame)) throw new Error('Protected actions are disabled in unprivileged Dev HMR mode.');
+        if (event.sender.isDestroyed() || !fromUi(event)) return;
+        line = JSON.stringify(frame);
+      } else {
+        const testProfile = devTest.selected({platform: process.platform, packaged: app.isPackaged, dataDir: folder, binary: bin});
+        const ordinary = testProfile && await devTest.ordinaryPost(frame, async id =>
+          callDaemon(await socketFile(), 'room_state', { id }));
+        if (testProfile && !ordinary) throw new Error('Protected Dev Test actions are disabled.');
+        const outgoing = ordinary ? frame : await attestFrame(frame, { dataDir: folder });
+        if (event.sender.isDestroyed() || !fromUi(event)) return;
+        line = JSON.stringify(outgoing);
+      }
     } catch (error) {
       if (!event.sender.isDestroyed()) event.sender.send('daemon:line', hostId, gen, JSON.stringify({id:frame.id,err:error.message}));
       return;
@@ -1311,6 +1323,9 @@ function oldAppClosed() {
 }
 
 app.whenReady().then(async () => {
+  if (process.platform === 'darwin' && !app.isPackaged && devUrl) {
+    app.dock.setIcon(path.join(repo, 'build', 'icons', 'dev-dock.png'));
+  }
   // A copy the broker can't trust never touches the daemon or the LaunchAgent:
   // it opens the protected copy and steps aside (trustedInstall.mjs).
   if (!await runLaunchPlan(plan, {

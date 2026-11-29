@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const script = fileURLToPath(new URL('../scripts/trusted-dev.py', import.meta.url));
 // The helper is macOS tooling: it runs under /usr/bin/python3 and its build
@@ -212,6 +215,113 @@ test('exited zombie children do not count as active work', UNIX_ONLY, () => pyth
 d.run=lambda *a,**k:types.SimpleNamespace(stdout=' 20 10 501 Z (codex)\\n 21 10 501 S claude\\n')
 assert d.processes()==[(21,10,501,'claude')]
 `));
+
+test('a slow catalog scan still gives transient children time to exit and rechecks all activity', UNIX_ONLY, () => python(`
+from unittest.mock import Mock
+clock=[0];worker=(13,11,501,'agy')
+def scan(*args):
+    clock[0]+=40
+    return set()
+def wait(delta): clock[0]+=delta
+d.time.monotonic=lambda:clock[0];d.time.sleep=wait
+d.check_idle=Mock(side_effect=scan)
+d.processes=Mock(side_effect=[[worker],[worker],[],[]])
+d.check_idle_service(pathlib.Path('/no-registered-workers'),11,501,lambda:11,lambda *args:None)
+assert d.check_idle.call_count==2
+d.check_idle=Mock(side_effect=[set(),RuntimeError('new active turn')])
+d.processes=Mock(side_effect=[[worker],[]])
+try: d.check_idle_service(pathlib.Path('/no-registered-workers'),11,501,lambda:11,lambda *args:None)
+except RuntimeError as error: assert str(error)=='new active turn'
+else: raise AssertionError('failed to check for new work after child exit')
+d.check_idle=scan;d.processes=lambda:[worker]
+try: d.check_idle_service(pathlib.Path('/no-registered-workers'),11,501,lambda:11,lambda *args:None)
+except d.UnverifiedDaemonChild as error: assert error.pid==13
+else: raise AssertionError('accepted an unverifiable running child')
+`));
+
+test('only independently verified Test daemons are exempt from the Primary handoff', UNIX_ONLY, () => python(`
+from unittest.mock import patch
+with tempfile.TemporaryDirectory() as td:
+    home=pathlib.Path(td).resolve()
+    for app, folder in [
+        (d.ROOT.parent/'Apex Deck Nightly Provenance/TrustedUI/Apex Deck Nightly.app',home/'Library/Application Support/dev.apexdeck.app.nightly'),
+        (d.DEV_TEST_ROOT/'TrustedUI/Apex Deck.app',home/'Library/Application Support/Apex Deck Test Data/Dev'),
+    ]:
+        folder.mkdir(parents=True)
+        record=folder/'daemon.json';record.write_text('{"pid":41}')
+        daemon=str(app/'Contents/Resources/bin/apex-daemon')
+        rows=[(41,1,501,daemon),(42,1,501,str(app/'Contents/MacOS'/app.stem)),
+              (43,1,501,'/other/Contents/Resources/bin/apex-daemon'),(44,1,502,daemon),
+              (45,1,501,str(app/'Contents/Resources/bin/apex'))]
+        with patch.object(d,'protected'), patch.object(d,'test_socket_pid',return_value=41) as peer:
+            assert d.independent_test_processes(home,501,rows)=={41}
+            peer.assert_called_once_with(folder)
+            peer.return_value=43
+            assert not d.independent_test_processes(home,501,rows)
+            peer.return_value=41;record.write_text('{"pid":43}')
+            assert not d.independent_test_processes(home,501,rows)
+            record.unlink()
+            assert not d.independent_test_processes(home,501,rows)
+        (folder/'daemon.sock').symlink_to(home/'another-socket')
+        try: d.test_socket_pid(folder)
+        except RuntimeError: pass
+        else: raise AssertionError('followed a linked Test socket')
+`));
+
+test('rebuilding active Dev promotes the staged bundle through the protected handoff', UNIX_ONLY, () => python(`
+from unittest.mock import patch
+spec=importlib.util.spec_from_file_location('profile',pathlib.Path(d.__file__).with_name('mac-profile-launch.py'))
+p=importlib.util.module_from_spec(spec);spec.loader.exec_module(p)
+fresh=pathlib.Path('/stage/new/Apex Deck.app')
+with patch.object(p,'owner',return_value='dev'),patch.object(p.guard,'MacSystem') as system,patch.object(p.guard,'read_json',return_value={'pid':42}),patch.object(p.guard,'check_idle_service') as idle,patch.object(p,'quit_primary_ui') as close,patch.object(p.subprocess,'run') as run,patch.object(p,'show') as show:
+    p.launch('dev','primary')
+    run.assert_not_called()
+    p.launch('dev','primary',fresh)
+    idle.assert_called_once();close.assert_called_once()
+    assert close.call_args.args[0]=='dev'
+    system.return_value.preflight.assert_called_once_with('dev')
+    assert run.call_args.args[0][-2:]==['start',str(fresh)]
+    assert show.call_args.args==(p.primary_apps['dev'],p.primary)
+    run.reset_mock();close.reset_mock();idle.side_effect=RuntimeError('active work')
+    try: p.launch('dev','primary',fresh)
+    except RuntimeError: pass
+    else: raise AssertionError('allowed active work')
+    close.assert_not_called()
+    assert run.call_args_list[0].args[0]==['/usr/bin/sudo','-v'] and run.call_count==1
+    def partial_close(name,closed):
+        closed.add(42)
+        raise RuntimeError('helper still open')
+    idle.side_effect=None;close.side_effect=partial_close;show.reset_mock()
+    try: p.launch('dev','primary',fresh)
+    except RuntimeError as error: assert 'helper still open' in str(error)
+    else: raise AssertionError('ignored a helper refusal')
+    show.assert_called_once_with(p.primary_apps['dev'],p.primary)
+`));
+
+test('publishing Dev retains previous snapshots and updates the ready link', UNIX_ONLY, async t => {
+  const {publishSnapshot} = await import('../scripts/trusted-dev.mjs');
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'apex-dev-stage-'));
+  t.after(() => fs.rmSync(work, {recursive:true, force:true}));
+  const ready = path.join(work, 'ready');
+  fs.mkdirSync(ready); fs.writeFileSync(path.join(ready,'manifest.json'),'original');
+  const manifest = path.join(work,'new.json');
+  function stage(stamp) {
+    const app = path.join(work, 'incoming.app');
+    fs.mkdirSync(app);
+    fs.writeFileSync(manifest, stamp);
+    return publishSnapshot(work, app, manifest, stamp);
+  }
+  assert.equal(stage('first'), ready);
+  const first = fs.realpathSync(ready);
+  assert.equal(stage('second'), ready);
+  assert.match(fs.realpathSync(ready), /\.xcarchive\/Products\/Applications$/);
+  assert.equal(fs.readFileSync(path.join(first,'manifest.json'),'utf8'),'first');
+  assert.equal(fs.readFileSync(path.join(ready,'manifest.json'),'utf8'),'second');
+  assert.throws(() => publishSnapshot(work,path.join(work,'missing.app'),manifest,'bad'));
+  assert.equal(fs.readFileSync(path.join(ready,'manifest.json'),'utf8'),'second');
+  const previous = fs.readdirSync(path.join(work,'archives')).find(name => name.startsWith('Previous Dev '));
+  assert.equal(fs.readFileSync(path.join(work,'archives',previous,'Products/Applications/manifest.json'),'utf8'),'original');
+});
 
 test('broker restart waits for asynchronous launchd removal before bootstrap', UNIX_ONLY, () => python(`
 system=object.__new__(d.MacSystem);events=[];checks={'n':0};booted={'out':False}

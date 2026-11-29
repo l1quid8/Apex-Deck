@@ -137,6 +137,8 @@ fn local_registry(path: &Path) -> bool {
     #[cfg(test)] { let _ = path; return true; }
     #[cfg(all(not(test), feature = "test-support"))]
     if apex_host::test_support::isolated(path) { return true; }
+    #[cfg(all(not(test), debug_assertions, feature = "dev-hmr"))]
+    if apex_host::dev_hmr::is_dev_hmr_path(path) { return true; }
     #[cfg(not(test))] { let _ = path; false }
 }
 
