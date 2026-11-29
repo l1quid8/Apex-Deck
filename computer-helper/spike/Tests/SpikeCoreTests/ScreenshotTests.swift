@@ -41,10 +41,18 @@ final class ScreenshotTests: XCTestCase {
     // The capture list shortens long titles, and another window of the app is not ambiguous.
     XCTAssertEqual(try ScreenshotPolicy.select([candidate(title: "long…title"), candidate(43)], id: 42, pid: 123, frame: frame).id, 42)
     for candidates in [[], [candidate(), candidate()], [candidate(43)], [candidate(pid: 321)],
-      [candidate(bundle: "com.apple.SecurityAgent")],
-      [candidate(rect: frame.offsetBy(dx: 1, dy: 0))], [candidate(safe: false)]] {
+      [candidate(bundle: "dev.apexdeck.unified-computer-use")],
+      [candidate(rect: frame.offsetBy(dx: 1, dy: 0))]] {
       XCTAssertThrowsError(try ScreenshotPolicy.select(candidates, id: 42, pid: 123, frame: frame))
     }
+  }
+  func testSelectIgnoresSafeAndHonoursFullAccess() throws {
+    let frame = CGRect(x: 1, y: 2, width: 300, height: 200)
+    func w(_ b: String, safe: Bool = true) -> ScreenshotWindow { ScreenshotWindow(id: 42, pid: 123, bundle: b, title: "t", frame: frame, safe: safe) }
+    XCTAssertEqual(try ScreenshotPolicy.select([w("com.apple.TextEdit", safe: false)], id: 42, pid: 123, frame: frame).id, 42)
+    XCTAssertEqual(try ScreenshotPolicy.select([w("com.apple.systempreferences")], id: 42, pid: 123, frame: frame).id, 42)
+    XCTAssertThrowsError(try ScreenshotPolicy.select([w("dev.apexdeck.unified-computer-use")], id: 42, pid: 123, frame: frame))
+    XCTAssertEqual(try ScreenshotPolicy.select([w("dev.apexdeck.unified-computer-use")], id: 42, pid: 123, frame: frame, fullAccess: true).id, 42)
   }
   // Catches MIME spoofing, oversized payloads and output dimensions bypassing encoder limits.
   func testImageValidationUsesDecodedJPEGAndBounds() throws {

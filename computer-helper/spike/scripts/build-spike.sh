@@ -28,7 +28,6 @@ esac
 identity="${APEX_DECK_SIGN_IDENTITY:-Developer ID Application: Tyler Caldwell (75N5HW62JH)}"
 # Never installs, launches, replaces, or changes permissions on an existing app.
 if [[ -e "$bundle" ]]; then echo 'Output already exists; choose a fresh build directory' >&2; exit 1; fi
-cargo build --locked --manifest-path ../engine/Cargo.toml --release -p apex-computer-engine --lib
 swift build -c release --scratch-path "$scratch_path" ${swift_flags[@]+"${swift_flags[@]}"} --product SpikeApp
 swift build -c release --scratch-path "$scratch_path" ${swift_flags[@]+"${swift_flags[@]}"} --product SpikeMCP
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$bundle/Contents/Resources"
@@ -41,8 +40,6 @@ else
 <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${helper_id}</string><key>CFBundleExecutable</key><string>SpikeApp</string><key>CFBundleName</key><string>${helper_name}</string><key>CFBundleDisplayName</key><string>${helper_name}</string><key>CFBundleVersion</key><string>1</string><key>CFBundleShortVersionString</key><string>1.0</string><key>LSUIElement</key><true/><key>NSHighResolutionCapable</key><true/></dict></plist>
 PLIST
 fi
-cp ../engine/vendor/LICENSE-agent-desktop "$bundle/Contents/Resources/LICENSE-agent-desktop"
-cp ../engine/PROVENANCE.md "$bundle/Contents/Resources/agent-desktop-PROVENANCE.md"
 cp ../../branding/macos/Assets.xcassets/ApexDeckMenuBar.imageset/ApexDeckMenuBar@1x.png "$bundle/Contents/Resources/MenuBarTemplate.png"
 cp ../../branding/macos/Assets.xcassets/ApexDeckMenuBar.imageset/ApexDeckMenuBar@2x.png "$bundle/Contents/Resources/MenuBarTemplate@2x.png"
 git rev-parse HEAD > "$bundle/Contents/Resources/source-commit.txt"

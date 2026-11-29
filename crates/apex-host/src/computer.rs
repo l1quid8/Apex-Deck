@@ -341,8 +341,53 @@ fn bundle() -> Option<PathBuf> {
     }
     None
 }
+/// Cheap identity of the helper bundle's signed contents: one entry per file
+/// (path, mtime ns, ctime ns, len, inode). Metadata only; no process spawn.
+type Fingerprint = Vec<(PathBuf, i128, i128, u64, u64)>;
+static VERIFIED: std::sync::OnceLock<Mutex<Option<(PathBuf, Fingerprint)>>> = std::sync::OnceLock::new();
+
+#[cfg(unix)]
+fn fingerprint(bundle: &Path) -> Option<Fingerprint> {
+    use std::os::unix::fs::MetadataExt;
+    let contents = bundle.join("Contents");
+    let mut files = vec![
+        contents.join("_CodeSignature/CodeResources"),
+        contents.join("Info.plist"),
+    ];
+    // Main executable (Contents/MacOS/*) and the relay (Contents/Helpers/*).
+    for dir in ["MacOS", "Helpers"] {
+        for entry in std::fs::read_dir(contents.join(dir)).ok()?.flatten() {
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    let mut out = Vec::with_capacity(files.len());
+    for file in files {
+        let m = std::fs::metadata(&file).ok()?;
+        let t = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
+        out.push((file, t(m.mtime(), m.mtime_nsec()), t(m.ctime(), m.ctime_nsec()), m.len(), m.ino()));
+    }
+    // CodeResources and the SpikeMCP relay must both be present.
+    (out.iter().any(|f| f.0.ends_with("_CodeSignature/CodeResources"))
+        && out.iter().any(|f| f.0.ends_with("Helpers/SpikeMCP")))
+    .then_some(out)
+}
+#[cfg(not(unix))]
+fn fingerprint(_: &Path) -> Option<Fingerprint> { None }
+
+fn cached_ok(cache: &Option<(PathBuf, Fingerprint)>, path: &Path, now: &Fingerprint) -> bool {
+    cache.as_ref().is_some_and(|(p, f)| p == path && f == now)
+}
+
 async fn verified_bundle() -> Result<PathBuf, String> {
     let path = bundle().ok_or("Unified Computer Use is available in the installed macOS app.")?;
+    let before = fingerprint(&path);
+    let cache = VERIFIED.get_or_init(Default::default);
+    if let Some(now) = &before {
+        if cached_ok(&cache.lock().unwrap_or_else(|e| e.into_inner()), &path, now) {
+            return Ok(path);
+        }
+    }
     let requirement = format!("anchor apple generic and identifier \"{HELPER_ID}\" and certificate leaf[subject.OU] = \"75N5HW62JH\"");
     let output = tokio::time::timeout(
         Duration::from_secs(5),
@@ -357,6 +402,12 @@ async fn verified_bundle() -> Result<PathBuf, String> {
     .map_err(|_| "Unified Computer Use signature check failed")?;
     if !output.status.success() {
         return Err("Unified Computer Use signature could not be verified.".into());
+    }
+    // Store only if the bundle did not change while codesign ran.
+    if let Some(before) = before {
+        if fingerprint(&path).as_ref() == Some(&before) {
+            *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.clone(), before));
+        }
     }
     Ok(path)
 }
@@ -906,6 +957,15 @@ impl Host {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn verification_cache_decision() {
+        let fp = |len| -> Fingerprint { vec![(PathBuf::from("a"), 1, 2, len, 3)] };
+        let cache = Some((PathBuf::from("/x.app"), fp(10)));
+        assert!(cached_ok(&cache, Path::new("/x.app"), &fp(10)));
+        assert!(!cached_ok(&cache, Path::new("/y.app"), &fp(10)));
+        assert!(!cached_ok(&cache, Path::new("/x.app"), &fp(11)));
+        assert!(!cached_ok(&None, Path::new("/x.app"), &fp(10)));
+    }
     use super::*;
     #[test]
     fn trusted_full_stamp_requires_the_saved_assistant_owner_and_current_profile() {

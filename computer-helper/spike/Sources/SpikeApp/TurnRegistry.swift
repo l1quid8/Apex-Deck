@@ -150,6 +150,13 @@ final class TurnRegistry {
     guard let turn = turns[token], !turn.stopped else { return false }
     return turn.promptFree && turn.access == "full"
   }
+  /// Full-access turns may also target the helper's own bundle.
+  func isFullAccess(_ token: String?) -> Bool {
+    guard let token = token else { return false }
+    lock.lock(); defer { lock.unlock() }
+    guard let turn = turns[token], !turn.stopped else { return false }
+    return turn.access == "full"
+  }
   /// Away mode holds the Mac awake only while such a turn is live.
   func hasActivePromptFree() -> Bool {
     lock.lock(); defer { lock.unlock() }
@@ -182,7 +189,15 @@ final class TurnRegistry {
     guard SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess else { return nil }
     return requirement
   }
-  private static let expectedDaemonHash: Data? = {
+  private static let daemonHashLock = NSLock()
+  private static var cachedDaemonHash: Data?
+  /// Cached so a helper that outlives an Apex Deck update can re-read the new daemon.
+  static func expectedDaemonHash(refresh: Bool) -> Data? {
+    daemonHashLock.lock(); defer { daemonHashLock.unlock() }
+    if refresh || cachedDaemonHash == nil { cachedDaemonHash = computeExpectedDaemonHash() }
+    return cachedDaemonHash
+  }
+  private static func computeExpectedDaemonHash() -> Data? {
     // Resolve only the daemon shipped alongside this helper inside a verified
     // signed Deck bundle. Standalone helper copies have no control authority.
     let helper = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL
@@ -203,7 +218,7 @@ final class TurnRegistry {
       SecStaticCodeCheckValidity(daemon, strict, daemonRequirement) == errSecSuccess,
       SecCodeCopySigningInformation(daemon, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess else { return nil }
     return (info as? [String: Any])?[kSecCodeInfoUnique as String] as? Data
-  }()
+  }
   private static func daemonServeMode(_ process: pid_t) -> Bool {
     // Kernel argv is a second boundary: signed --stdio and --codex-hook modes
     // can be relays and must never act as a computer-use host.
@@ -216,7 +231,7 @@ final class TurnRegistry {
     var size = socklen_t(audit.count * MemoryLayout<UInt32>.size)
     let status = audit.withUnsafeMutableBytes { getsockopt(socket, SOL_LOCAL, LOCAL_PEERTOKEN, $0.baseAddress, &size) }
     guard status == 0, size == 32, audit[5] > 0, audit[5] <= UInt32(Int32.max),
-      daemonServeMode(pid_t(audit[5])), let expected = expectedDaemonHash,
+      daemonServeMode(pid_t(audit[5])),
       let requirement = requirement("apex-daemon") else { return false }
     let auditData = audit.withUnsafeBytes { Data($0) }
     var code: SecCode?
@@ -227,7 +242,9 @@ final class TurnRegistry {
       SecCodeCopyStaticCode(code, [], &peerStatic) == errSecSuccess, let peerStatic = peerStatic,
       SecCodeCopySigningInformation(peerStatic, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
       let actual = (info as? [String: Any])?[kSecCodeInfoUnique as String] as? Data else { return false }
-    return actual == expected
+    if let expected = expectedDaemonHash(refresh: false), actual == expected { return true }
+    guard let fresh = expectedDaemonHash(refresh: true) else { return false }
+    return actual == fresh
   }
 }
 
@@ -271,7 +288,7 @@ struct AppIdentity: Equatable {
   }
   static func capture(_ url: URL, bundle: String) throws -> AppIdentity {
     let url = url.resolvingSymlinksInPath().standardizedFileURL
-    guard Policy.target(bundle), let app = Bundle(url: url), app.bundleIdentifier == bundle else { throw Refusal("protected_or_invalid_app") }
+    guard Policy.target(bundle, fullAccess: true), let app = Bundle(url: url), app.bundleIdentifier == bundle else { throw Refusal("protected_or_invalid_app") }
     let executable = app.executableURL?.resolvingSymlinksInPath().path
     guard executable != nil || SafariWebApp.manifest(bundle: bundle, info: app.infoDictionary ?? [:]) else { throw Refusal("protected_or_invalid_app") }
     var code: SecStaticCode?

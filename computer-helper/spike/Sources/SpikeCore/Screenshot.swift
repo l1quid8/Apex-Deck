@@ -40,13 +40,13 @@ public enum ScreenshotPolicy {
   }
   /// Matches the exact CoreGraphics window. Titles cannot be compared: the capture
   /// list shortens long ones with an ellipsis, so they differ from the AX title.
-  public static func select(_ windows: [ScreenshotWindow], id: UInt32, pid: Int32, frame: CGRect) throws -> ScreenshotWindow {
+  public static func select(_ windows: [ScreenshotWindow], id: UInt32, pid: Int32, frame: CGRect, fullAccess: Bool = false) throws -> ScreenshotWindow {
     guard id != 0, pid > 0, dimensions(width: frame.width, height: frame.height) != nil,
       frame.origin.x.isFinite, frame.origin.y.isFinite else { throw Refusal("window_identity_unavailable") }
     // Do not discard protected candidates first: a duplicate must remain ambiguous.
     let matches = windows.filter { $0.id == id && $0.pid == pid && $0.frame == frame }
     guard matches.count == 1, let match = matches.first,
-      Policy.target(match.bundle), match.safe else { throw Refusal("window_unverified_or_protected") }
+      Policy.target(match.bundle, fullAccess: fullAccess) else { throw Refusal("window_unverified_or_protected") }
     return match
   }
   public static func validate(_ data: Data, mime: String) throws {
@@ -68,12 +68,12 @@ public enum ScreenshotPolicy {
     let width = properties[kCGImagePropertyPixelWidth] as! Int
     let height = properties[kCGImagePropertyPixelHeight] as! Int
     let f = window.frame
-    let metadata = "\nimage_snapshot: \(snapshot)\nwindow_id: \(window.id)\npid: \(window.pid)\napp: \(window.bundle)\nframe_points: \(f.origin.x),\(f.origin.y),\(f.width),\(f.height)\npixels: \(width)x\(height)\nscale_xy: \(Double(width)/f.width),\(Double(height)/f.height)\nwindow-only JPEG; click_point takes x/y in these image pixels and requires image_snapshot"
+    let metadata = "\nimage_snapshot: \(snapshot)\nwindow_id: \(window.id)\npid: \(window.pid)\napp: \(window.bundle)\nframe_points: \(f.origin.x),\(f.origin.y),\(f.width),\(f.height)\npixels: \(width)x\(height)\nscale_xy: \(Double(width)/f.width),\(Double(height)/f.height)\nwindow-only JPEG; click_point, drag and scroll take x/y in these image pixels"
     return ["content": [["type": "text", "text": text + metadata],
       ["type": "image", "mimeType": "image/jpeg", "data": jpeg.base64EncodedString()]]]
   }
   public static var tool: [String: Any] {
-    ["name": "get_screenshot", "description": "Read one verified granted app window as bounded JPEG; never launches/focuses or requests permission. An image of a fully covered browser window can be older than the page.",
+    ["name": "get_screenshot", "description": "Capture the granted app's window as a JPEG. Use its image_snapshot and pixel x/y with click_point, drag and scroll.",
       "inputSchema": ["type": "object", "properties": [String: Any](), "required": [String](), "additionalProperties": false],
       "annotations": ["readOnlyHint": true, "destructiveHint": false, "openWorldHint": false]]
   }

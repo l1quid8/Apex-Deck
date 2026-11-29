@@ -2,9 +2,6 @@
 import PackageDescription
 import Foundation
 
-let engineLibrary = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-  .appendingPathComponent("../engine/target/release").standardizedFileURL.path
-
 let package = Package(
   name: "ApexComputerSpike", platforms: [.macOS(.v13)],
   products: [
@@ -12,15 +9,11 @@ let package = Package(
     .executable(name: "SpikeMCP", targets: ["SpikeMCP"]),
   ],
   targets: [
-    .systemLibrary(name: "CNativeEngine"),
     .target(name: "SpikeCore"),
-    .executableTarget(name: "SpikeApp", dependencies: ["SpikeCore", "CNativeEngine"],
-      linkerSettings: [.unsafeFlags(["-L", engineLibrary]),
-        .linkedFramework("ApplicationServices"), .linkedFramework("AppKit"),
+    .executableTarget(name: "SpikeApp", dependencies: ["SpikeCore"],
+      linkerSettings: [.linkedFramework("ApplicationServices"), .linkedFramework("AppKit"),
         .linkedFramework("CoreFoundation"), .linkedFramework("CoreGraphics"),
-        .linkedFramework("Security"), .linkedFramework("Carbon"),
-        .linkedFramework("IOKit"), .linkedFramework("LocalAuthentication"), .linkedLibrary("z"),
-        .linkedLibrary("iconv")]),
+        .linkedFramework("Security"), .linkedFramework("ScreenCaptureKit")]),
     .executableTarget(name: "SpikeMCP", dependencies: ["SpikeCore"]),
     .executableTarget(name: "SpikeEventProbe", dependencies: ["SpikeCore"]),
     .testTarget(name: "SpikeCoreTests", dependencies: ["SpikeCore"]),

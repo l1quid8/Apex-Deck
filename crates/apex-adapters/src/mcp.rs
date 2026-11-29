@@ -27,6 +27,8 @@ pub(crate) fn redacted_step(tool: &str, arguments: &Value) -> RedactedStep {
             None => "Type text".into(),
         },
         "click" => "Click a control".into(),
+        "click_point" => "Click a point".into(),
+        "drag" => "Drag".into(),
         "press_key" => "Press a key".into(),
         "scroll" => "Scroll".into(),
         "reveal" => "Reveal a control".into(),

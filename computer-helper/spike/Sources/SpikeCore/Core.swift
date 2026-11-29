@@ -58,13 +58,11 @@ public enum Policy {
     }
     return false
   }
-  public static func target(_ s: String) -> Bool {
-    let protected = ["com.apple.systempreferences", "com.apple.systemsettings", "com.apple.securityagent",
-      "com.apple.loginwindow", "com.apple.coreautha", "com.apple.authorizationhost",
-      "com.apple.keychainaccess", "com.apple.passwords",
-      "dev.apexdeck.unified-computer-use", "dev.apexdeck.unified-computer-use.nightly"]
+  /// Format checks only. The helper's own bundle is refused unless the turn has full access.
+  public static func target(_ s: String, fullAccess: Bool = false) -> Bool {
     let lower = s.lowercased()
-    return s.count <= 255 && s.contains(".") && !s.hasSuffix(".") && !protected.contains(lower) && !lower.hasPrefix("com.apple.authenticationservices") && !lower.hasPrefix("com.apple.authkit")
+    if !fullAccess && (lower == "dev.apexdeck.unified-computer-use" || lower == "dev.apexdeck.unified-computer-use.nightly") { return false }
+    return s.count <= 255 && s.contains(".") && !s.hasSuffix(".")
       && s.unicodeScalars.allSatisfy { CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_").contains($0) }
   }
   public static func key(_ s: String) -> (UInt16, UInt64)? {

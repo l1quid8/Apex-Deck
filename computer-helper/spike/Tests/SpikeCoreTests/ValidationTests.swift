@@ -1,9 +1,15 @@
 import XCTest
 @testable import SpikeCore
 final class ValidationTests: XCTestCase {
-  func testGeneralAppsAllowedAndSystemSecurityAppsProtected() {
-    for s in ["com.apple.TextEdit", "local.ds4.app", "com.apple.Terminal"] { XCTAssertTrue(Policy.target(s)) }
-    for s in ["com.apple.TextEdit ", "", "com.apple.systempreferences", "com.apple.SecurityAgent", "com.apple.Passwords", "dev.apexdeck.unified-computer-use", "dev.apexdeck.unified-computer-use.nightly"] { XCTAssertFalse(Policy.target(s)) }
+  func testSystemAppsAllowedAndFormatStillChecked() {
+    for s in ["com.apple.TextEdit", "local.ds4.app", "com.apple.Terminal", "com.apple.systempreferences", "com.apple.systemsettings",
+      "com.apple.keychainaccess", "com.apple.Passwords", "com.apple.SecurityAgent", "com.apple.authenticationservices.foo"] { XCTAssertTrue(Policy.target(s), s) }
+    for s in ["com.apple.TextEdit ", "", "nodots", "com.apple.", "com.apple.bad/char", String(repeating: "a.", count: 128)] { XCTAssertFalse(Policy.target(s, fullAccess: true), s) }
+  }
+  func testHelperBundleNeedsFullAccess() {
+    for s in ["dev.apexdeck.unified-computer-use", "dev.apexdeck.unified-computer-use.nightly", "Dev.ApexDeck.Unified-Computer-Use"] {
+      XCTAssertFalse(Policy.target(s)); XCTAssertFalse(Policy.target(s, fullAccess: false)); XCTAssertTrue(Policy.target(s, fullAccess: true))
+    }
   }
   func testHelperChannelSocketAndIdentifiersAreScoped() {
     #if APEX_NIGHTLY

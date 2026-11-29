@@ -10,6 +10,17 @@ final class ActivityTap {
   var source: CFRunLoopSource?
   private var activation: NSObjectProtocol?
   init(_ latch: Latch) { self.latch = latch }
+  /// The helper bringing a target forward itself is not the person switching to it.
+  private static let ownLock = NSLock()
+  private static var ownActivation: (pid: Int32, until: Double)?
+  static func expectOwnActivation(_ pid: Int32) {
+    ownLock.lock(); ownActivation = (pid, ProcessInfo.processInfo.systemUptime + 2); ownLock.unlock()
+  }
+  static func isOwnActivation(_ pid: Int32) -> Bool {
+    ownLock.lock(); defer { ownLock.unlock() }
+    guard let own = ownActivation, own.pid == pid, ProcessInfo.processInfo.systemUptime < own.until else { return false }
+    return true
+  }
   func add(_ value: Latch) -> UUID {
     let key = UUID(); listenersLock.lock(); listeners[key] = value; listenersLock.unlock()
     value.setTap(latch.state().2); return key
@@ -58,7 +69,8 @@ final class ActivityTap {
       activation = NSWorkspace.shared.notificationCenter.addObserver(
         forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil
       ) { [weak self] note in
-        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+          !ActivityTap.isOwnActivation(app.processIdentifier) else { return }
         self?.all { $0.activated(app.processIdentifier) }
       }
     }
@@ -100,127 +112,183 @@ final class ActivityTap {
     health(true)
   }
 }
-/// The only input this helper sends. Everything is aimed at one process or one element,
-/// so nothing passes through the session's event stream or moves the person's pointer.
+/// The only input this helper sends: real HID events aimed at one verified, focused window.
 final class Input {
   let ax: Accessibility
   let latch: Latch
-  let source = CGEventSource(stateID: .privateState)
-  init(ax: Accessibility, latch: Latch) {
+  let fullAccess: Bool
+  private let source = CGEventSource(stateID: .privateState)
+  init(ax: Accessibility, latch: Latch, fullAccess: Bool) {
     self.ax = ax
     self.latch = latch
+    self.fullAccess = fullAccess
   }
-  private func guardFocus(_ s: Snapshot, _ id: String, _ deadline: Double) throws -> AXUIElement {
-    try latch.check(id, epoch: s.epoch)
-    guard ProcessInfo.processInfo.systemUptime < deadline else { throw Refusal("action_deadline") }
-    let focus = try ax.liveFocus(s)
-    try latch.check(id, epoch: s.epoch)
-    guard ProcessInfo.processInfo.systemUptime < deadline else { throw Refusal("action_deadline") }
-    return focus
+
+  private func pause(_ seconds: Double) { Thread.sleep(forTimeInterval: seconds) }
+  private func post(_ event: CGEvent?) throws {
+    guard let event = event else { throw Refusal("event_creation_failed") }
+    event.post(tap: .cghidEventTap)
   }
-  private func pair(code: UInt16, flags: CGEventFlags, snapshot: Snapshot, id: String, deadline: Double) throws {
+  private func validPoint(_ point: CGPoint, _ target: WindowTarget) throws {
+    guard point.x.isFinite, point.y.isFinite, target.frame.contains(point) else {
+      throw Refusal("point_outside_window")
+    }
+  }
+  /// Front-most visible window at the point; refuse if it belongs to this helper (its own prompts).
+  private func guardSelfApproval(_ point: CGPoint) throws {
+    guard !fullAccess else { return }
+    let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    for row in rows {
+      guard (row[kCGWindowLayer as String] as? Int ?? 0) >= 0,
+        (row[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+        let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+        let frame = CGRect(dictionaryRepresentation: bounds), frame.contains(point)
+      else { continue }
+      if let owner = row[kCGWindowOwnerPID as String] as? Int32, owner == ProcessInfo.processInfo.processIdentifier {
+        throw Refusal("point_on_computer_use_prompt")
+      }
+      return
+    }
+  }
+  /// Common prologue: latch, focus, verify, self-approval guard for pointer actions.
+  private func prepare(_ target: WindowTarget, id: String, point: CGPoint? = nil) throws {
+    try latch.check(id)
+    try ax.focus(target)
+    try ax.verify(target)
+    if let point = point { try guardSelfApproval(point) }
+  }
+  private func mouseEvent(_ type: CGEventType, _ point: CGPoint, _ button: CGMouseButton) -> CGEvent? {
+    CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button)
+  }
+
+  func click(at point: CGPoint, button: String, count: Int, target: WindowTarget, id: String) throws {
+    guard let (down, up, mouse): (CGEventType, CGEventType, CGMouseButton) = [
+      "left": (.leftMouseDown, .leftMouseUp, .left),
+      "right": (.rightMouseDown, .rightMouseUp, .right),
+      "middle": (.otherMouseDown, .otherMouseUp, .center),
+    ][button], (1...3).contains(count) else { throw Refusal("invalid_arguments") }
+    try validPoint(point, target)
+    try prepare(target, id: id, point: point)
+    CursorOverlayIntegration.show(at: point, pid: target.app.processIdentifier, label: "Click", action: .point)
+    latch.beginAction(id)
+    defer { latch.endAction(id) }
+    try post(mouseEvent(.mouseMoved, point, .left))
+    pause(0.02)
+    for i in 1...count {
+      try latch.check(id)
+      let d = mouseEvent(down, point, mouse), u = mouseEvent(up, point, mouse)
+      d?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+      u?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+      try post(d)
+      pause(0.03)
+      try post(u)
+      if i < count { pause(0.06) }
+    }
+  }
+
+  func drag(from: CGPoint, to: CGPoint, target: WindowTarget, id: String) throws {
+    try validPoint(from, target)
+    try validPoint(to, target)
+    try prepare(target, id: id, point: from)
+    try guardSelfApproval(to)
+    CursorOverlayIntegration.show(at: from, pid: target.app.processIdentifier, label: "Drag", action: .point)
+    latch.beginAction(id)
+    defer { latch.endAction(id) }
+    try post(mouseEvent(.mouseMoved, from, .left))
+    pause(0.02)
+    try post(mouseEvent(.leftMouseDown, from, .left))
+    let steps = 12
+    for step in 1...steps {
+      try latch.check(id)
+      let t = Double(step) / Double(steps)
+      let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+      pause(0.015)
+      try post(mouseEvent(.leftMouseDragged, p, .left))
+    }
+    try post(mouseEvent(.leftMouseUp, to, .left))
+  }
+
+  func scroll(at point: CGPoint, direction: String, amount: Int, target: WindowTarget, id: String) throws {
+    guard ["up", "down", "left", "right"].contains(direction), (1...20).contains(amount) else {
+      throw Refusal("invalid_arguments")
+    }
+    try validPoint(point, target)
+    try prepare(target, id: id, point: point)
+    CursorOverlayIntegration.show(at: point, pid: target.app.processIdentifier, label: "Scroll", action: .scroll)
+    latch.beginAction(id)
+    defer { latch.endAction(id) }
+    try post(mouseEvent(.mouseMoved, point, .left))
+    pause(0.02)
+    var dy: Int32 = 0, dx: Int32 = 0
+    switch direction {
+    case "up": dy = 3
+    case "down": dy = -3
+    case "left": dx = 3
+    default: dx = -3
+    }
+    for _ in 0..<amount {
+      try latch.check(id)
+      try post(CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0))
+      pause(0.015)
+    }
+  }
+
+  private func press(code: UInt16, flags: CGEventFlags = [], id: String) throws {
     guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
       let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
     else { throw Refusal("event_creation_failed") }
     down.flags = flags
     up.flags = flags
-    let pid = snapshot.app.processIdentifier
-    try latch.dispatch(id, epoch: snapshot.epoch, validate: {
-      _ = try self.guardFocus(snapshot, id, deadline)
-    }, post: {
-      down.postToPid(pid)
-      Thread.sleep(forTimeInterval: 0.03) // Chromium can drop a key whose up arrives with its down.
-      up.postToPid(pid)
-    })
+    try post(down)
+    pause(0.03) // Chromium can drop a key whose up arrives with its down.
+    try post(up)
   }
-  /// Prompt-free turns only: activate the granted app and wait until it is frontmost.
-  private func bringToFront(_ app: NSRunningApplication) throws {
-    if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier { return }
-    _ = app.activate()
-    let until = ProcessInfo.processInfo.systemUptime + 1.5
-    while ProcessInfo.processInfo.systemUptime < until {
-      if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier { return }
-      Thread.sleep(forTimeInterval: 0.03)
+
+  func type(_ text: String, target: WindowTarget, id: String) throws {
+    guard text.utf16.count <= 65_536 else { throw Refusal("invalid_arguments") }
+    try prepare(target, id: id)
+    CursorOverlayIntegration.show(at: CGPoint(x: target.frame.midX, y: target.frame.midY),
+      pid: target.app.processIdentifier, label: "Type", action: .type)
+    latch.beginAction(id)
+    defer { latch.endAction(id) }
+    var chunk = [UniChar]()
+    func flush() throws {
+      guard !chunk.isEmpty else { return }
+      try latch.check(id)
+      guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+        let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
+      else { throw Refusal("event_creation_failed") }
+      down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+      up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+      try post(down)
+      try post(up)
+      chunk.removeAll(keepingCapacity: true)
+      pause(0.008)
     }
-    throw Refusal("shortcut_needs_foreground")
-  }
-  func key(_ key: String, s: Snapshot, id: String, promptFree: Bool = false) throws {
-    guard let (code, flags) = Policy.key(key) else { throw Refusal("unsupported_key") }
-    if Policy.needsForeground(flags: flags) {
-      guard promptFree else { throw Refusal("shortcut_needs_foreground") }
-      guard !Policy.blockedShortcut(code: code, flags: flags) else { throw Refusal("shortcut_blocked") }
-      try bringToFront(s.app)
-    }
-    guard !(s.window.map(BackgroundSupport.isMinimized) ?? false) else { throw Refusal("key_needs_visible_window") }
-    let deadline = ProcessInfo.processInfo.systemUptime + 2
-    Thread.current.threadDictionary["axDeadline"] = deadline
-    defer { Thread.current.threadDictionary.removeObject(forKey: "axDeadline") }
-    let focus = try guardFocus(s, id, deadline)
-    if let value = s.value {
-      guard string(focus, kAXValueAttribute) == value else {
-        throw Refusal("editable_state_changed")
+    for unit in text.utf16 {
+      if unit == 10 {
+        try flush()
+        try latch.check(id)
+        try press(code: 36, id: id)
+        pause(0.008)
+        continue
+      }
+      chunk.append(unit)
+      if chunk.count >= 20 {
+        // Don't split a surrogate pair across chunks.
+        if UTF16.isLeadSurrogate(unit) { continue }
+        try flush()
       }
     }
-    if let range = s.range {
-      guard let live = selectedRange(focus), live.location == range.location,
-        live.length == range.length
-      else { throw Refusal("selection_changed") }
-    }
-    if let semantic = Policy.semanticAction(key: key), actions(focus).contains(semantic) {
-      try latch.dispatch(id, epoch: s.epoch, validate: {
-        _ = try self.guardFocus(s, id, deadline)
-      }, post: {
-        try perform(focus, semantic, failure: "key_action_failed")
-      })
-      return
-    }
-    if Policy.browserConfirmNeedsVisibleWindow(key: key, browser: ax.browser(s.app),
-      frontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier == s.app.processIdentifier,
-      insidePage: insidePage(focus), covered: s.window.flatMap(windowNumber).map(windowFullyCovered) ?? false) {
-      throw Refusal("browser_control_needs_visible_window")
-    }
-    try pair(code: code, flags: CGEventFlags(rawValue: flags), snapshot: s, id: id, deadline: deadline)
+    try flush()
   }
-}
 
-extension Input {
-  private func pointGuard(scope: ScreenshotScope, s: Snapshot, id: String, deadline: Double) throws -> AXUIElement {
-    try latch.check(id, epoch: s.epoch)
-    guard ProcessInfo.processInfo.systemUptime < deadline else { throw Refusal("action_deadline") }
-    try ax.validate(s)
-    guard s.screenshotSafe, let window = s.window, rect(window) == scope.frame,
-      windowNumber(window) == scope.windowID else { throw Refusal("screenshot_window_changed") }
-    return window
-  }
-  /// Asks the target app, not the screen, so a covered window answers for itself.
-  private func control(at point: CGPoint, window: AXUIElement, s: Snapshot) throws -> AXUIElement {
-    let root = AXUIElementCreateApplication(s.app.processIdentifier)
-    AXUIElementSetMessagingTimeout(root, 0.2)
-    var hit: AXUIElement?
-    guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success, let hit = hit else {
-      throw Refusal("pixel_target_has_no_control")
-    }
-    guard pid(hit) == s.app.processIdentifier, safe(hit) else { throw Refusal("point_foreign_secure_or_unknown") }
-    let control = try PointPress.nearest(hit) { current in
-      if same(current, window) { return (true, false, nil) }
-      return (false, actions(current).contains(kAXPressAction), element(current, kAXParentAttribute))
-    }
-    guard attr(control, kAXEnabledAttribute) as? Bool != false else { throw Refusal("element_disabled") }
-    return control
-  }
-  func point(x: Double, y: Double, scope: ScreenshotScope, s: Snapshot, id: String) throws {
-    let point = try scope.point(x: x, y: y)
-    let deadline = ProcessInfo.processInfo.systemUptime + 2
-    Thread.current.threadDictionary["axDeadline"] = deadline
-    defer { Thread.current.threadDictionary.removeObject(forKey: "axDeadline") }
-    let window = try pointGuard(scope: scope, s: s, id: id, deadline: deadline)
-    let target = try control(at: point, window: window, s: s)
-    CursorOverlayIntegration.show(at: point, pid: s.app.processIdentifier, label: "Click", action: .point)
-    try latch.dispatch(id, epoch: s.epoch, validate: {
-      let window = try self.pointGuard(scope: scope, s: s, id: id, deadline: deadline)
-      guard same(try self.control(at: point, window: window, s: s), target) else { throw Refusal("point_target_changed") }
-    }, post: {
-      try perform(target, kAXPressAction, failure: "press_failed")
-    })
+  func key(_ name: String, target: WindowTarget, id: String) throws {
+    guard let (code, flags) = Policy.key(name) else { throw Refusal("unsupported_key") }
+    guard !Policy.blockedShortcut(code: code, flags: flags) else { throw Refusal("shortcut_blocked") }
+    try prepare(target, id: id)
+    latch.beginAction(id)
+    defer { latch.endAction(id) }
+    try press(code: code, flags: CGEventFlags(rawValue: flags), id: id)
   }
 }
