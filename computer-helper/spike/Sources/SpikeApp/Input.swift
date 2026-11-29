@@ -147,6 +147,11 @@ final class Input {
     guard !minimized, !hidden else { throw Refusal(backgroundNeedsWindow) }
     return .background
   }
+  /// Input goes only to a window macOS confirmed it selected (status 0). Any other status, or no
+  /// SkyLight at all, means the keys could land in whichever window that app last had selected.
+  static func requireBackgroundFocus(_ status: Int32?) throws {
+    guard status == 0 else { throw Refusal(backgroundFocusFailed) }
+  }
   /// Decided before anything touches the app, so a refusal leaves everything as it was.
   func mode(for target: WindowTarget, foreground: Bool) throws -> DeliveryMode {
     try Self.deliveryMode(foregroundRequested: foreground, skyLightAvailable: SkyLight.isAvailable,
@@ -196,9 +201,8 @@ final class Input {
       if !fullAccess && target.app.processIdentifier == ProcessInfo.processInfo.processIdentifier {
         throw Refusal("point_on_computer_use_prompt")
       }
-      guard let status = SkyLight.activateWithoutRaise(pid: target.app.processIdentifier, windowID: target.windowID),
-        status != SkyLight.invalidConnectionStatus else { throw Refusal(Self.backgroundFocusFailed) }
-      if status == 0 { pause(0.05) } // let AppKit/Chromium update key-window routing
+      try Self.requireBackgroundFocus(SkyLight.activateWithoutRaise(pid: target.app.processIdentifier, windowID: target.windowID))
+      pause(0.05) // let AppKit/Chromium update key-window routing
     case .foreground:
       try ax.focus(target)
       try ax.verify(target)

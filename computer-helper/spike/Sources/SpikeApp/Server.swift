@@ -408,23 +408,34 @@ final class Server {
       try ax.focus(target)
       // Coming to the front repaints the title bar; that must not count as the action's effect.
       if !wasFront { Thread.sleep(forTimeInterval: 0.15) }
+    }, front: {
+      let app = NSWorkspace.shared.frontmostApplication
+      return (app?.processIdentifier, app?.localizedName ?? "")
     }, prepare: { try prepare(mode) }, observe: { observe(target, id: id) }, act: { try body(mode) },
       wait: { Thread.sleep(forTimeInterval: $0) }, now: { ProcessInfo.processInfo.systemUptime })
     var note = ActionCheck.note(action: action, target: app.localizedName ?? app.bundleIdentifier ?? "the app",
       targetPID: app.processIdentifier, before: before, after: after, strayFront: strayFront, background: mode == .background)
-    if mode == .background, let restored = restoreFront(before: before, after: after) {
-      note += "\nfront_app_restored: \(restored) was put back in front."
+    if mode == .background, let line = restoreFront(targetPID: app.processIdentifier, before: before, after: after) {
+      note += "\n" + line
     }
     return done("\(verb) (\(mode.rawValue))", note)
   }
   /// Background input must leave the person's front app alone. If the target pulled itself forward
-  /// anyway (Chromium does on Cmd-T), hand the front back to the app that had it.
-  private func restoreFront(before: ActionView, after: ActionView) -> String? {
-    guard let original = before.frontPID, let now = after.frontPID, now != original,
+  /// anyway (Chromium does on Cmd-T), hand the front back, then say what macOS reports is in front.
+  /// Another app in front is left alone: it may be the person's own switch.
+  private func restoreFront(targetPID: Int32, before: ActionView, after: ActionView) -> String? {
+    guard let original = ActionCheck.restoreTo(targetPID: targetPID, before: before, after: after),
       let app = NSRunningApplication(processIdentifier: original), !app.isTerminated else { return nil }
+    let name = app.localizedName ?? before.frontName
     ActivityTap.expectOwnActivation(original)
     if #available(macOS 14, *) { app.activate() } else { app.activate(options: [.activateIgnoringOtherApps]) }
-    return app.localizedName ?? before.frontName
+    var now = NSWorkspace.shared.frontmostApplication
+    for _ in 0..<5 where now?.processIdentifier != original {
+      Thread.sleep(forTimeInterval: 0.05)
+      now = NSWorkspace.shared.frontmostApplication
+    }
+    return ActionCheck.restoreNote(original: original, originalName: name, nowFront: now?.processIdentifier,
+      nowName: now?.localizedName ?? "")
   }
   /// Optional "foreground": absent means background. Must be a JSON bool if present.
   private func wantForeground(_ args: [String: Any]) throws -> Bool {

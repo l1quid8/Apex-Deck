@@ -104,4 +104,14 @@ final class SkyLightTests: XCTestCase {
     XCTAssertTrue(SkyLight.isAvailable)
     XCTAssertTrue(SkyLight.isFocusWithoutRaiseAvailable)
   }
+
+  // asstra PR #110 finding 3: only a confirmed window selection lets keystrokes through.
+  func testBackgroundFocusNeedsStatusZero() {
+    XCTAssertNoThrow(try Input.requireBackgroundFocus(0))
+    for status: Int32? in [nil, SkyLight.invalidConnectionStatus, -50, 1, -25204] {
+      XCTAssertThrowsError(try Input.requireBackgroundFocus(status), "status \(String(describing: status))") {
+        XCTAssertTrue(($0 as? Refusal)?.code.hasPrefix("background_focus_failed") == true)
+      }
+    }
+  }
 }

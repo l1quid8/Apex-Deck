@@ -191,4 +191,38 @@ final class ActionCheckTests: XCTestCase {
     var moved = flat; for i in 0..<200 { moved[i] = 200 }
     XCTAssertEqual(ActionCheck.note(action: "click", target: "TextEdit", targetPID: 7, before: view(flat), after: view(moved)), "")
   }
+
+  // asstra PR #110 finding 1: the person switching apps mid-action is theirs to keep.
+  func testPersonsOwnSwitchIsNeverUndone() {
+    let before = ActionView(frontPID: 9, frontName: "Deck")
+    XCTAssertNil(ActionCheck.restoreTo(targetPID: 7, before: before, after: ActionView(frontPID: 12, frontName: "Mail")))
+    XCTAssertNil(ActionCheck.restoreTo(targetPID: 7, before: before, after: ActionView(frontPID: nil)))
+    XCTAssertNil(ActionCheck.restoreTo(targetPID: 7, before: before, after: before))
+    XCTAssertNil(ActionCheck.restoreTo(targetPID: 7, before: ActionView(frontPID: 7), after: ActionView(frontPID: 7)))
+    XCTAssertEqual(ActionCheck.restoreTo(targetPID: 7, before: before, after: ActionView(frontPID: 7, frontName: "Brave")), 9)
+  }
+  func testRestoreIsReportedOnlyWhenMacOSConfirmsIt() {
+    XCTAssertEqual(ActionCheck.restoreNote(original: 9, originalName: "Deck", nowFront: 9, nowName: "Deck"),
+      "front_app_restored: Deck was put back in front.")
+    XCTAssertEqual(ActionCheck.restoreNote(original: 9, originalName: "Deck", nowFront: 7, nowName: "Brave Browser"),
+      "front_app_not_restored: tried to put Deck back in front, but Brave Browser is in front.")
+    XCTAssertEqual(ActionCheck.restoreNote(original: 9, originalName: "Deck", nowFront: nil, nowName: ""),
+      "front_app_not_restored: tried to put Deck back in front, but the app in front couldn't be determined.")
+  }
+  // asstra PR #110 finding 2: a field click that raises the target must not become the baseline.
+  func testFieldClickThatRaisesTargetIsStillReported() throws {
+    let state = Box()  // person's app 9 in front
+    var clock = 0.0
+    let (before, after, stray) = try ActionCheck.run(targetPID: 7, background: true, validate: {}, focus: {},
+      front: { (state.front, "Spotlight") },
+      prepare: { state.front = 7 },  // the field click raised TextEdit, and it stays in front
+      observe: { state.log.append("observe"); return state.current() },
+      act: { state.value = 2 }, wait: { clock += $0 }, now: { clock })
+    XCTAssertEqual(before.frontPID, 9, "the baseline's front app is the one before the field click")
+    XCTAssertEqual(before.focusedValue, 1)
+    XCTAssertEqual(ActionCheck.restoreTo(targetPID: 7, before: before, after: after), 9)
+    let text = ActionCheck.note(action: "typing", target: "TextEdit", targetPID: 7, before: before, after: after,
+      strayFront: stray, background: true)
+    XCTAssertTrue(text.contains("front_app_changed: TextEdit came to the front during this typing"), text)
+  }
 }

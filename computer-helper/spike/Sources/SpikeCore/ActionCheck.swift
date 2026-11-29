@@ -65,13 +65,19 @@ public enum ActionCheck {
   ///
   /// In `background` delivery the app in front should stay whatever the person had in front, so a
   /// stray sample is one that names any other app, including the target bringing itself forward.
+  ///
+  /// `front` reads only the app in front. It runs before `prepare`, so a field click that raises
+  /// the target can't become the baseline's front app; the rest of the baseline stays after it.
   public static func run(targetPID: Int32, background: Bool = false, validate: () throws -> Void, focus: () throws -> Void,
+    front: (() -> (pid: Int32?, name: String))? = nil,
     prepare: () throws -> Void, observe: () -> ActionView, act: () throws -> Void, wait: (Double) -> Void, now: () -> Double) throws
     -> (before: ActionView, after: ActionView, strayFront: ActionView?) {
     try validate()
     try focus()
+    let original = front?()
     try prepare()
-    let before = observe()
+    var before = observe()
+    if let original { before.frontPID = original.pid; before.frontName = original.name }
     try act()
     let until = now() + 1
     wait(0.25)
@@ -90,6 +96,19 @@ public enum ActionCheck {
   /// person's own front app for background delivery. nil when macOS couldn't name it beforehand.
   public static func expectedFront(targetPID: Int32, background: Bool, before: ActionView) -> Int32? {
     background ? before.frontPID : targetPID
+  }
+  /// Which app to hand the front back to after a background action, or nil to leave it alone.
+  /// Only the target pulling itself forward is undone. Any other app in front may be the person's
+  /// own switch (to Mail, say), and taking that away from them is worse than the stray tab.
+  public static func restoreTo(targetPID: Int32, before: ActionView, after: ActionView) -> Int32? {
+    guard let original = before.frontPID, original != targetPID, after.frontPID == targetPID else { return nil }
+    return original
+  }
+  /// The reply line after trying to restore, from what macOS says is in front once it settled.
+  public static func restoreNote(original: Int32, originalName: String, nowFront: Int32?, nowName: String) -> String {
+    if nowFront == original { return "front_app_restored: \(originalName) was put back in front." }
+    let now = nowFront == nil ? "the app in front couldn't be determined" : "\(nowName.isEmpty ? "another app" : nowName) is in front"
+    return "front_app_not_restored: tried to put \(originalName) back in front, but \(now)."
   }
   /// A sample that identified the wrong app in front. An unidentified front app is never a switch.
   public static func isStray(_ view: ActionView, targetPID: Int32, background: Bool, before: ActionView) -> Bool {
