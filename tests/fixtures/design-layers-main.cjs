@@ -200,20 +200,72 @@ app
       () => js('document.querySelector(".dl-colors .dl-color")?.textContent.startsWith("color")'),
       "colour rows render for the selected layer",
     );
-    await press('.dl-swatches button[aria-label="color #635bdb"]');
+    // Start with a clean recent-picks store: no hardcoded pre-fill swatches.
+    await js('localStorage.removeItem("apex-design-recent-colors")');
+    await press('[aria-label="color swatch"]');
+    await until(
+      () =>
+        js(
+          '!!document.querySelector(\'[role="dialog"][aria-label="color picker"]\') && !document.querySelector(".dl-swatches")',
+        ),
+      "dropdown picker opens with no hardcoded pre-fill swatches",
+    );
+    // Escape closes the dropdown without deselecting the layer.
+    await js(
+      'document.querySelector(\'[role="dialog"][aria-label="color picker"]\').dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}))',
+    );
+    await until(
+      () =>
+        js(
+          '!document.querySelector(\'[role="dialog"][aria-label="color picker"]\') && !!document.querySelector(".dl-colors .dl-color")',
+        ),
+      "Escape closes the dropdown picker",
+    );
+    await setField("color", "#635bdb");
     await until(
       () => js('document.querySelector("#source").textContent.includes("color: rgb(99, 91, 219)")'),
-      "swatch click recolours the layer",
+      "typed hex recolours the layer",
+    );
+    await press('[aria-label="color swatch"]');
+    await until(
+      () => js('!!document.querySelector(\'[aria-label="color recent #635bdb"]\')'),
+      "committed pick appears in recent colours",
     );
     await setField("color opacity", "40");
     await until(
       async () => (await headingStyle("color")) === "rgba(99, 91, 219, 0.4)",
       "opacity slider writes the alpha into the colour",
     );
-    await press('.dl-swatches button[aria-label="background-color #80ceca"]');
+    // Opening another colour field's dropdown closes the first one and shares recents.
+    await press('[aria-label="background-color swatch"]');
     await until(
-      async () => (await headingStyle("background-color")) === "rgb(128, 206, 202)",
-      "swatch click on a transparent background paints at full opacity",
+      () =>
+        js(
+          '!document.querySelector(\'[aria-label="color picker"]\') && !!document.querySelector(\'[aria-label="background-color recent #635bdb"]\')',
+        ),
+      "opening a second dropdown closes the first and shares recent picks",
+    );
+    await press('[aria-label="background-color recent #635bdb"]');
+    await until(
+      async () => (await headingStyle("background-color")) === "rgb(99, 91, 219)",
+      "recent swatch click on a transparent background paints at full opacity",
+    );
+    // Dragging across the 2D saturation/brightness pad updates live but records
+    // only the final colour on release (never flooding recent picks).
+    await js(`(() => {
+      const pad = document.querySelector('[aria-label="background-color saturation and brightness"]');
+      const r = pad.getBoundingClientRect();
+      pad.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1, clientX: r.left + r.width * 0.2, clientY: r.top + r.height * 0.2 }));
+      pad.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 1, clientX: r.left + r.width * 0.5, clientY: r.top + r.height * 0.3 }));
+      pad.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 1, clientX: r.left + r.width * 0.85, clientY: r.top + r.height * 0.15 }));
+      pad.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1, clientX: r.left + r.width * 0.85, clientY: r.top + r.height * 0.15 }));
+    })()`);
+    await until(
+      () =>
+        js(
+          'JSON.parse(localStorage.getItem("apex-design-recent-colors") || "[]").length === 2',
+        ),
+      "2D pad drag records only the released colour in recent picks",
     );
     await setField("background-color", "#0AF");
     await until(
@@ -230,10 +282,11 @@ app
       async () => !(await headingStyle("background-color")),
       "blank text clears the colour",
     );
-    await press('.dl-swatches button[aria-label="border-color #e0533d"]');
+    await press('[aria-label="border-color swatch"]');
+    await press('[aria-label="border-color recent #00aaff"]');
     await until(
-      async () => (await headingStyle("border-color")) === "rgb(224, 83, 61)",
-      "border colour written",
+      async () => (await headingStyle("border-color")) === "rgb(0, 170, 255)",
+      "border colour written from recent picks",
     );
     await press('[aria-label="border-color none"]');
     await until(async () => !(await headingStyle("border-color")), "none clears the colour");
@@ -245,7 +298,7 @@ app
     await until(
       () =>
         js(
-          'document.querySelector(\'[aria-label="color"]\')?.value === "oklch(0.6 0.15 240)" && !document.querySelector(\'[aria-label="color swatch"]\') && !document.querySelector(\'[aria-label="color opacity"]\')',
+          'document.querySelector(\'[aria-label="color"]\')?.value === "oklch(0.6 0.15 240)" && !document.querySelector(\'[aria-label="color swatch"]\')',
         ),
       "unparseable colour falls back to plain text field",
     );
@@ -254,15 +307,16 @@ app
       () => js('!!document.querySelector(\'[aria-label="color swatch"]\')'),
       "parseable colour restores the picker",
     );
-    // Theme: a colour variable gets the same picker and writes through to root.
+    // Theme: a colour variable gets the same dropdown picker and recent picks.
     await press('.dl-inspector nav button:nth-of-type(5)');
     await until(
       () => js('!!document.querySelector(\'[aria-label="--accent swatch"]\')'),
       "theme variable offers a swatch",
     );
-    await press('[aria-label="--accent #80ceca"]');
+    await press('[aria-label="--accent swatch"]');
+    await press('[aria-label="--accent recent #00aaff"]');
     await until(
-      () => js('document.querySelector("#source").textContent.includes("--accent: #80ceca")'),
+      () => js('document.querySelector("#source").textContent.includes("--accent: #00aaff")'),
       "theme colour writes to the artboard root",
     );
     app.exit(0);

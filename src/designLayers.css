@@ -146,74 +146,255 @@
   font-weight: 600;
   opacity: 0.8;
 }
-/* A colour row is swatch, value, opacity and its readout on one line, with the
-   presets underneath. Everything wraps before it can squeeze the number field. */
+/* Compact colour row: swatch dropdown trigger, editable CSS value, and opacity
+   summary. Clicking the swatch opens an in-flow dropdown picker with a 2D pad,
+   hue/opacity sliders, recent picks, system picker, and clear action. */
 .dl-color {
   grid-template-columns: 1fr;
   gap: 3px;
-  margin: 8px 0;
+  margin: 7px 0;
 }
 .dl-color-row {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+/* Prefix with `.dl-inspector` so rules beat `.de-editor button` (which imports
+   after this sheet with equal specificity to a single-class button rule). */
+.dl-inspector button.dl-color-trigger {
+  display: inline-flex;
   align-items: center;
   gap: 4px;
-}
-.dl-color-row input[type="color"] {
-  width: 26px;
-  height: 22px;
-  padding: 1px;
+  height: 26px;
+  padding: 3px 6px 3px 4px;
+  border-radius: 5px;
+  border: 1px solid var(--line, #555);
+  background: var(--panel-2, #181818);
+  color: var(--text, #eee);
   flex: 0 0 auto;
   cursor: pointer;
 }
-.dl-color-row input[type="text"] {
+.dl-inspector button.dl-color-trigger:hover {
+  border-color: color-mix(in srgb, var(--accent, #80ceca) 55%, var(--line, #555));
+}
+.dl-inspector button.dl-color-trigger[aria-expanded="true"] {
+  border-color: var(--accent, #80ceca);
+}
+.dl-color-chip {
+  position: relative;
+  width: 18px;
+  height: 18px;
+  border-radius: 3px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--text, #eee) 24%, transparent);
+  background:
+    repeating-conic-gradient(#7774 0% 25%, #fff2 0% 50%) 50% / 8px 8px;
+  flex: 0 0 auto;
+}
+.dl-color-chip::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--chip, transparent);
+}
+.dl-color-chip.is-unset::after {
+  background: linear-gradient(
+    -45deg,
+    transparent 43%,
+    var(--danger, #f87171) 43%,
+    var(--danger, #f87171) 57%,
+    transparent 57%
+  );
+}
+.dl-color-caret {
+  font-size: 9px;
+  line-height: 1;
+  opacity: 0.7;
+  transition: transform 120ms ease;
+}
+.dl-inspector button.dl-color-trigger[aria-expanded="true"] .dl-color-caret {
+  transform: rotate(180deg);
+}
+.dl-inspector .dl-color-row input[type="text"] {
   flex: 1 1 72px;
+  min-width: 0;
+  height: 26px;
+  padding: 2px 6px;
+  line-height: 1.4;
   font-family: var(--mono, ui-monospace, monospace);
 }
-.dl-color-row input[type="range"] {
-  flex: 1 1 56px;
-  border: 0;
-  padding: 0;
-  accent-color: var(--accent, #aba2ff);
-}
-.dl-color-row output {
+.dl-color-pct {
   flex: 0 0 auto;
-  min-width: 32px;
+  min-width: 30px;
+  text-align: right;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.7;
+}
+.dl-color-popover {
+  display: grid;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line, #444);
+  background: var(--panel, #16171d);
+  box-shadow: 0 6px 18px #0006;
+}
+.dl-sv-pad {
+  position: relative;
+  height: 116px;
+  border-radius: 5px;
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+  border: 1px solid color-mix(in srgb, var(--text, #eee) 18%, transparent);
+  background-image:
+    linear-gradient(to top, #000, transparent),
+    linear-gradient(to right, #fff, transparent);
+}
+.dl-sv-pad:focus-visible {
+  outline: 2px solid var(--accent, #80ceca);
+  outline-offset: 2px;
+}
+.dl-sv-thumb {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  border: 2px solid #fff;
+  box-shadow: 0 0 0 1px #000a, 0 1px 3px #0008;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.dl-slider-row {
+  display: grid;
+  grid-template-columns: 46px minmax(0, 1fr) 34px;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+.dl-slider-row span {
+  opacity: 0.75;
+}
+.dl-slider-row output {
   text-align: right;
   font-variant-numeric: tabular-nums;
   opacity: 0.75;
 }
-/* A variable that has no colour yet still gets a picker; the swatch is dimmed
-   until something is picked so it does not read as a chosen black. */
-.dl-color.is-unset input[type="color"] {
-  opacity: 0.45;
+.dl-inspector input.dl-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 12px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--text, #eee) 18%, transparent);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.dl-inspector input.dl-hue-slider {
+  background: linear-gradient(
+    to right,
+    #ff0000 0%,
+    #ffff00 17%,
+    #00ff00 33%,
+    #00ffff 50%,
+    #0000ff 67%,
+    #ff00ff 83%,
+    #ff0000 100%
+  );
+}
+.dl-inspector input.dl-alpha-slider {
+  background:
+    linear-gradient(to right, transparent, var(--alpha-color, #000000)),
+    repeating-conic-gradient(#7774 0% 25%, #fff2 0% 50%) 50% / 8px 8px;
+}
+.dl-inspector input.dl-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #fff;
+  border: 1px solid #0008;
+  box-shadow: 0 1px 3px #0008;
+}
+.dl-recents {
+  display: grid;
+  gap: 4px;
+}
+.dl-recents-label {
+  font-size: 11px;
+  opacity: 0.7;
 }
 .dl-swatches {
   display: flex;
   flex-wrap: wrap;
-  gap: 3px;
+  gap: 5px;
 }
-.dl-swatches button {
-  width: 16px;
-  height: 16px;
+.dl-inspector button.dl-swatch {
+  width: 20px;
+  height: 20px;
   padding: 0;
-  border-radius: 3px;
-  border: 1px solid var(--line, #555);
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--text, #eee) 24%, transparent);
+  background: var(--swatch);
+  box-shadow: inset 0 0 0 1px #0004;
   cursor: pointer;
+  flex: 0 0 auto;
 }
-.dl-swatches button[aria-pressed="true"] {
-  outline: 2px solid var(--accent, #aba2ff);
+.dl-inspector button.dl-swatch[aria-pressed="true"] {
+  background: var(--swatch);
+  border-color: var(--accent, #80ceca);
+  outline: 2px solid var(--accent, #80ceca);
   outline-offset: 1px;
 }
-.dl-swatch-none {
-  color: var(--text, #eee);
-  background: transparent;
-  font-size: 10px;
-  line-height: 1;
+.dl-picker-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line, #333);
 }
-.dl-color-row input:focus-visible,
-.dl-swatches button:focus-visible {
-  outline: 2px solid var(--accent, #aba2ff);
+.dl-system-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  opacity: 0.85;
+  cursor: pointer;
+}
+.dl-inspector .dl-system-picker input[type="color"] {
+  width: 22px;
+  height: 20px;
+  padding: 1px;
+  border-radius: 4px;
+  border: 1px solid var(--line, #555);
+  background: transparent;
+  cursor: pointer;
+}
+.dl-inspector button.dl-color-clear {
+  padding: 3px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--line, #555);
+  background: transparent;
+  color: var(--text, #eee);
+  font-size: 11px;
+  cursor: pointer;
+}
+.dl-inspector button.dl-color-clear:hover {
+  border-color: var(--danger, #f87171);
+  color: var(--danger, #f87171);
+}
+.dl-inspector .dl-color-row input:focus-visible,
+.dl-inspector button.dl-color-trigger:focus-visible,
+.dl-inspector button.dl-swatch:focus-visible,
+.dl-inspector button.dl-color-clear:focus-visible,
+.dl-inspector input.dl-slider:focus-visible {
+  outline: 2px solid var(--accent, #80ceca);
   outline-offset: 1px;
 }
 .dl-outline {

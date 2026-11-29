@@ -171,19 +171,43 @@ app.whenReady().then(async () => {
         // one undo step instead of flooding the 40-step history. One Cmd/Ctrl+Z
         // returns to the colour before the drag, and earlier undo steps survive.
         const boardHtml = () => run("fixture.context()?.files[fixture.artboard] || ''");
-        await until("!!document.querySelector('[aria-label=\"color #635bdb\"]')", "colour swatches");
-        await run("document.querySelector('[aria-label=\"background-color #80ceca\"]').click()");
+        const typeColor = async (label, value) => {
+          await until(`!!document.querySelector('[aria-label="${label}"]')`, label + " input");
+          await run(`(() => {
+            const input = document.querySelector('[aria-label="${label}"]');
+            const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+            input.focus();
+            setValue.call(input, ${JSON.stringify(value)});
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.blur();
+          })()`);
+        };
+        await typeColor("background-color", "#80ceca");
         await until(
           "fixture.context()?.files[fixture.artboard]?.includes('background-color: rgb(128, 206, 202)')",
           "prior background edit",
         );
         await delay(550);
-        await run("document.querySelector('[aria-label=\"color #635bdb\"]').click()");
+        await typeColor("color", "#635bdb");
         await until(
           "fixture.context()?.files[fixture.artboard]?.includes('color: rgb(99, 91, 219)')",
           "pre-drag colour edit",
         );
         await delay(550);
+        // Open the dropdown picker and verify recent swatch CSS is not crushed
+        // by `.de-editor button` (padding must stay 0, box 20x20).
+        await run("document.querySelector('[aria-label=\"color swatch\"]').click()");
+        await until("!!document.querySelector('[aria-label=\"color opacity\"]')", "dropdown opacity slider");
+        const swatchBox = await run(`(() => {
+          const btn = document.querySelector('[aria-label="color recent #635bdb"]');
+          const style = getComputedStyle(btn);
+          const rect = btn.getBoundingClientRect();
+          return { width: Math.round(rect.width), height: Math.round(rect.height), padding: style.padding, bg: style.backgroundColor };
+        })()`);
+        assert.equal(swatchBox.width, 20, "recent swatch width crushed: " + JSON.stringify(swatchBox));
+        assert.equal(swatchBox.height, 20, "recent swatch height crushed: " + JSON.stringify(swatchBox));
+        assert.equal(swatchBox.padding, "0px", "recent swatch padding overridden: " + JSON.stringify(swatchBox));
+        assert.equal(swatchBox.bg, "rgb(99, 91, 219)", "active recent swatch background overridden: " + JSON.stringify(swatchBox));
         await run(`(() => {
           const slider = document.querySelector('[aria-label="color opacity"]');
           const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
