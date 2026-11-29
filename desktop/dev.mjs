@@ -18,7 +18,8 @@ const env = { ...process.env, APEX_DECK_DEV_URL: url };
 // requested, connect directly to that data directory / live daemon socket so
 // development can test against real assistants and settings. Otherwise,
 // keep the dev host socket separate from an installed service.
-const explicitDataDir = process.env.APEX_DECK_DATA_DIR?.trim();
+const rawDataDir = process.env.APEX_DECK_DATA_DIR?.trim();
+const explicitDataDir = rawDataDir ? path.resolve(rawDataDir) : undefined;
 const attachLive = process.env.APEX_DECK_USE_LIVE_DAEMON === '1' || Boolean(explicitDataDir);
 env.APEX_DECK_DATA_DIR = attachLive
   ? (explicitDataDir || developmentDataDir(repo, env))

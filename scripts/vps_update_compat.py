@@ -108,6 +108,11 @@ NATIVE_REGIONS = (
         # exception beside PersonalBrowserSession. Raw calls retain the receipt
         # gate and confined devices retain their live authorization check.
         "4026f0eb80d70917086b624f6bf0dd1f3680f0f577b51eefc23db3ff52d24cb4",
+        # Adds the Dev HMR seam to call_from and call_from_device. It is gated on
+        # cfg(all(debug_assertions, feature = "dev-hmr")), so release builds and
+        # Linux admission compile exactly as the entry above. The device path
+        # defers to call_from so one dev_hmr::admits_command check covers both.
+        "476f3aa8980db94f14b06a17bc2ef267359a9d80793e6c93c4e775b304ffd627",
     }),
 )
 

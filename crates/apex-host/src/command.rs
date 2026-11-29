@@ -656,7 +656,7 @@ impl Host {
         #[cfg(feature="test-support")]
         if crate::test_support::isolated(self.data_dir()) { return self.dispatch_command(command, caller).await; }
         #[cfg(all(debug_assertions, feature = "dev-hmr"))]
-        if crate::dev_hmr::is_registered(self.data_dir()) { return self.dispatch_command(command, caller).await; }
+        if crate::dev_hmr::is_registered(self.data_dir()) { return self.call_from(command, caller).await; }
         let assistant_room = match intent["args"]["id"].as_str() {
             Some(id) => self.assistant_tasks.execution(id).map_err(|e| e.to_string())?.is_some(),
             None => false,
