@@ -380,29 +380,25 @@ final class Server {
     CursorOverlayIntegration.hideAfterAction()
     return ["content": [["type": "text", "text": text + extra + "\nTake a screenshot or read_screen before acting on anything that may have changed."]]]
   }
-  private func observe(_ app: NSRunningApplication, id: String) -> ActionView {
-    var view = ax.view(app)
-    if #available(macOS 14.2, *) { view.pixels = WindowScreenshot(latch: latch).thumbnail(id: id, app: app) }
+  private func observe(_ target: WindowTarget, id: String) -> ActionView {
+    var view = ax.view(target.app)
+    if #available(macOS 14.2, *) {
+      view.pixels = WindowScreenshot(latch: latch).thumbnail(id: id, app: target.app, windowID: view.windowID ?? target.windowID)
+    }
     return view
   }
   /// Runs one action and says in its reply when nothing visibly changed or another app took the front,
   /// so "clicked" never stands for a click that landed nowhere.
-  private func checked(_ verb: String, _ action: String, _ target: WindowTarget, id: String, _ body: () throws -> Void) throws -> [String: Any] {
+  private func checked(_ verb: String, _ action: String, _ target: WindowTarget, id: String,
+    validate: () throws -> Void, prepare: () throws -> Void = {}, _ body: () throws -> Void) throws -> [String: Any] {
     let app = target.app
-    let wasFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
-    // Coming to the front repaints the title bar; that must not count as the action's effect.
-    try ax.focus(target)
-    if !wasFront { Thread.sleep(forTimeInterval: 0.15) }
-    let before = observe(app, id: id)
-    try body()
-    let until = ProcessInfo.processInfo.systemUptime + 1
-    Thread.sleep(forTimeInterval: 0.25)
-    var after = observe(app, id: id)
-    // Pages and menus can take a moment to react; only "nothing changed" is worth waiting out.
-    while ActionCheck.changed(before, after) == false, ProcessInfo.processInfo.systemUptime < until {
-      Thread.sleep(forTimeInterval: 0.2)
-      after = observe(app, id: id)
-    }
+    let (before, after) = try ActionCheck.run(validate: validate, focus: {
+      let wasFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+      try ax.focus(target)
+      // Coming to the front repaints the title bar; that must not count as the action's effect.
+      if !wasFront { Thread.sleep(forTimeInterval: 0.15) }
+    }, prepare: prepare, observe: { observe(target, id: id) }, act: body,
+      wait: { Thread.sleep(forTimeInterval: $0) }, now: { ProcessInfo.processInfo.systemUptime })
     return done(verb, ActionCheck.note(action: action, target: app.localizedName ?? app.bundleIdentifier ?? "the app",
       targetPID: app.processIdentifier, before: before, after: after))
   }
@@ -461,7 +457,9 @@ final class Server {
       guard Set(args.keys).isSubset(of: ["snapshot", "x", "y", "button", "clicks"]) else { throw Refusal("invalid_arguments") }
       let (point, target) = try imagePoint(args, x: "x", y: "y")
       let button = try clickButton(args), count = try clickCount(args)
-      return try checked("clicked", "click", target, id: id) {
+      return try checked("clicked", "click", target, id: id, validate: {
+        try InputRequest.click(button: button, count: count); try InputRequest.point(point, in: target.frame)
+      }) {
         try input.click(at: point, button: button, count: count, target: target, id: id)
       }
     case "click":
@@ -469,7 +467,9 @@ final class Server {
       guard Set(args.keys).isSubset(of: ["snapshot", "element", "button", "clicks"]) else { throw Refusal("invalid_arguments") }
       let (point, target) = try elementPoint(args)
       let button = try clickButton(args), count = try clickCount(args)
-      return try checked("clicked", "click", target, id: id) {
+      return try checked("clicked", "click", target, id: id, validate: {
+        try InputRequest.click(button: button, count: count); try InputRequest.point(point, in: target.frame)
+      }) {
         try input.click(at: point, button: button, count: count, target: target, id: id)
       }
     case "drag":
@@ -477,13 +477,17 @@ final class Server {
       guard Set(args.keys) == ["snapshot", "from_x", "from_y", "to_x", "to_y"] else { throw Refusal("invalid_arguments") }
       let (from, target) = try imagePoint(args, x: "from_x", y: "from_y")
       let (to, _) = try imagePoint(args, x: "to_x", y: "to_y")
-      return try checked("dragged", "drag", target, id: id) { try input.drag(from: from, to: to, target: target, id: id) }
+      return try checked("dragged", "drag", target, id: id, validate: {
+        try InputRequest.point(from, in: target.frame); try InputRequest.point(to, in: target.frame)
+      }) { try input.drag(from: from, to: to, target: target, id: id) }
     case "scroll":
       _ = try controlToken()
       guard Set(args.keys).isSubset(of: ["snapshot", "element", "x", "y", "direction", "amount"]),
         let direction = args["direction"] as? String, let amount = args["amount"] as? Int else { throw Refusal("invalid_arguments") }
       let (point, target) = args["element"] != nil ? try elementPoint(args) : try imagePoint(args, x: "x", y: "y")
-      return try checked("scrolled", "scroll", target, id: id) {
+      return try checked("scrolled", "scroll", target, id: id, validate: {
+        try InputRequest.scroll(direction: direction, amount: amount); try InputRequest.point(point, in: target.frame)
+      }) {
         try input.scroll(at: point, direction: direction, amount: amount, target: target, id: id)
       }
     case "type_text":
@@ -492,15 +496,18 @@ final class Server {
       var target = try currentTarget()
       var field: CGPoint?
       if args["element"] != nil { (field, target) = try elementPoint(args) }
-      return try checked("typed", "typing", target, id: id) {
-        if let point = field { try input.click(at: point, button: "left", count: 1, target: target, id: id) }
+      return try checked("typed", "typing", target, id: id, validate: { try InputRequest.type(text) }, prepare: {
+        guard let point = field else { return }
+        try input.click(at: point, button: "left", count: 1, target: target, id: id)
+        Thread.sleep(forTimeInterval: 0.1)  // let focus land before the baseline
+      }) {
         try input.type(text, target: target, id: id)
       }
     case "press_key":
       _ = try controlToken()
       guard Set(args.keys).isSubset(of: ["snapshot", "key"]), let key = args["key"] as? String else { throw Refusal("invalid_arguments") }
       let target = try currentTarget()
-      return try checked("pressed", "key press", target, id: id) { try input.key(key, target: target, id: id) }
+      return try checked("pressed", "key press", target, id: id, validate: { try InputRequest.key(key) }) { try input.key(key, target: target, id: id) }
     case "reveal":
       throw Refusal("reveal_is_for_deck_browser; in a native app, scroll with x/y from a screenshot")
     default:

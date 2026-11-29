@@ -130,9 +130,7 @@ final class Input {
     event.post(tap: .cghidEventTap)
   }
   private func validPoint(_ point: CGPoint, _ target: WindowTarget) throws {
-    guard point.x.isFinite, point.y.isFinite, target.frame.contains(point) else {
-      throw Refusal("point_outside_window")
-    }
+    try InputRequest.point(point, in: target.frame)
   }
   /// Front-most visible window at the point; refuse if it belongs to this helper (its own prompts).
   private func guardSelfApproval(_ point: CGPoint) throws {
@@ -168,7 +166,8 @@ final class Input {
       "left": (.leftMouseDown, .leftMouseUp, .left),
       "right": (.rightMouseDown, .rightMouseUp, .right),
       "middle": (.otherMouseDown, .otherMouseUp, .center),
-    ][button], (1...3).contains(count) else { throw Refusal("invalid_arguments") }
+    ][button] else { throw Refusal("invalid_arguments") }
+    try InputRequest.click(button: button, count: count)
     try validPoint(point, target)
     try prepare(target, id: id, point: point)
     CursorOverlayIntegration.show(at: point, pid: target.app.processIdentifier, label: "Click", action: .point)
@@ -211,9 +210,7 @@ final class Input {
   }
 
   func scroll(at point: CGPoint, direction: String, amount: Int, target: WindowTarget, id: String) throws {
-    guard ["up", "down", "left", "right"].contains(direction), (1...20).contains(amount) else {
-      throw Refusal("invalid_arguments")
-    }
+    try InputRequest.scroll(direction: direction, amount: amount)
     try validPoint(point, target)
     try prepare(target, id: id, point: point)
     CursorOverlayIntegration.show(at: point, pid: target.app.processIdentifier, label: "Scroll", action: .scroll)
@@ -249,7 +246,7 @@ final class Input {
   func type(_ rawText: String, target: WindowTarget, id: String) throws {
     // Treat CRLF and lone CR as one Return each.
     let text = rawText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-    guard text.utf16.count <= 65_536 else { throw Refusal("invalid_arguments") }
+    try InputRequest.type(text)
     try prepare(target, id: id)
     CursorOverlayIntegration.show(at: CGPoint(x: target.frame.midX, y: target.frame.midY),
       pid: target.app.processIdentifier, label: "Type", action: .type)
@@ -288,8 +285,7 @@ final class Input {
   }
 
   func key(_ name: String, target: WindowTarget, id: String) throws {
-    guard let (code, flags) = Policy.key(name) else { throw Refusal("unsupported_key") }
-    guard !Policy.blockedShortcut(code: code, flags: flags) else { throw Refusal("shortcut_blocked") }
+    let (code, flags) = try InputRequest.key(name)
     try prepare(target, id: id)
     latch.beginAction(id)
     defer { latch.endAction(id) }

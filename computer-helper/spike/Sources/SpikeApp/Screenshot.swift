@@ -50,9 +50,9 @@ final class WindowScreenshot {
     }
   }
 
-  /// A small greyscale thumbnail of the app's frontmost on-screen window, for telling whether
+  /// A small greyscale thumbnail of one on-screen window of the app, for telling whether
   /// an action changed anything. Nil when it can't be taken; never prompts for permission.
-  func thumbnail(id: String, app: NSRunningApplication) -> [UInt8]? {
+  func thumbnail(id: String, app: NSRunningApplication, windowID: UInt32) -> [UInt8]? {
     guard CGPreflightScreenCaptureAccess(), !app.isHidden else { return nil }
     let deadline = ProcessInfo.processInfo.systemUptime + 1
     let pid = app.processIdentifier
@@ -61,10 +61,10 @@ final class WindowScreenshot {
         if let value = value, error == nil { done(.success(value)) } else { done(.failure(Refusal("unavailable"))) }
       }
     }) else { return nil }
-    // Windows come front to back; the first normal-layer one is what the person sees.
-    guard let selected = available.windows.first(where: {
-      $0.owningApplication?.processID == pid && $0.windowLayer == 0 && $0.frame.width >= 8 && $0.frame.height >= 8
-    }) else { return nil }
+    // The exact window the action observed; another window of the same app must not stand in.
+    guard let selected = ActionCheck.thumbnailWindow(available.windows, windowID: windowID, pid: pid,
+      id: { $0.windowID }, owner: { $0.owningApplication?.processID }),
+      selected.frame.width >= 8, selected.frame.height >= 8 else { return nil }
     let width = 96, height = max(8, min(192, Int((96 * selected.frame.height / selected.frame.width).rounded())))
     let filter = SCContentFilter(desktopIndependentWindow: selected)
     let configuration = SCStreamConfiguration()

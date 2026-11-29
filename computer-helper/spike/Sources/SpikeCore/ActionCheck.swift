@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 /// What the target looked like just before or just after an action. Cheap to take:
 /// a few accessibility reads and, when Screen Recording allows, a tiny greyscale thumbnail.
@@ -24,8 +25,57 @@ public struct ActionView: Equatable {
   }
 }
 
+/// Argument checks that need no app, run before anything is brought to the front,
+/// so a refused command never interrupts the person.
+public enum InputRequest {
+  public static let buttons: Set<String> = ["left", "right", "middle"]
+  public static func point(_ p: CGPoint, in frame: CGRect) throws {
+    guard p.x.isFinite, p.y.isFinite, frame.contains(p) else { throw Refusal("point_outside_window") }
+  }
+  public static func click(button: String, count: Int) throws {
+    guard buttons.contains(button), (1...3).contains(count) else { throw Refusal("invalid_arguments") }
+  }
+  public static func scroll(direction: String, amount: Int) throws {
+    guard ["up", "down", "left", "right"].contains(direction), (1...20).contains(amount) else { throw Refusal("invalid_arguments") }
+  }
+  public static func type(_ text: String) throws {
+    guard text.utf16.count <= 65_536 else { throw Refusal("invalid_arguments") }
+  }
+  @discardableResult
+  public static func key(_ name: String) throws -> (UInt16, UInt64) {
+    guard let (code, flags) = Policy.key(name) else { throw Refusal("unsupported_key") }
+    guard !Policy.blockedShortcut(code: code, flags: flags) else { throw Refusal("shortcut_blocked") }
+    return (code, flags)
+  }
+}
+
 /// Decides whether an action did anything, so a reply never claims a success it can't see.
 public enum ActionCheck {
+  /// The order every checked action runs in. Validation comes before focus, so a refusal leaves
+  /// the front app alone. The baseline is taken after `prepare` (such as clicking a field before
+  /// typing), so that step's own effect can't stand in for the action's.
+  public static func run(validate: () throws -> Void, focus: () throws -> Void, prepare: () throws -> Void,
+    observe: () -> ActionView, act: () throws -> Void, wait: (Double) -> Void, now: () -> Double) throws -> (before: ActionView, after: ActionView) {
+    try validate()
+    try focus()
+    try prepare()
+    let before = observe()
+    try act()
+    let until = now() + 1
+    wait(0.25)
+    var after = observe()
+    // Pages and menus can take a moment to react; only "nothing changed" is worth waiting out.
+    while changed(before, after) == false, now() < until {
+      wait(0.2)
+      after = observe()
+    }
+    return (before, after)
+  }
+  /// The thumbnail window: the exact window the view observed, never just the app's first one.
+  public static func thumbnailWindow<W>(_ windows: [W], windowID: UInt32, pid: Int32,
+    id: (W) -> UInt32, owner: (W) -> Int32?) -> W? {
+    windows.first { id($0) == windowID && owner($0) == pid }
+  }
   public static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
   /// A blinking caret or antialiasing jitter is not a change; a scrolled page or new text is.
   public static func pixelsDiffer(_ a: [UInt8], _ b: [UInt8]) -> Bool {

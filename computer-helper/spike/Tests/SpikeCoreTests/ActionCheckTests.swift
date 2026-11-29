@@ -45,4 +45,52 @@ final class ActionCheckTests: XCTestCase {
   func testMismatchedThumbnailsCountAsChange() {
     XCTAssertTrue(ActionCheck.pixelsDiffer(flat, [UInt8](repeating: 40, count: 96 * 61)))
   }
+
+  /// Runs the shared step order with fakes and records what happened, in order.
+  func run(validate: @escaping () throws -> Void = {}, prepare: @escaping () -> Void = {},
+    act: @escaping () -> Void = {}, state: Box) throws -> (ActionView, ActionView) {
+    var clock = 0.0
+    return try ActionCheck.run(validate: validate, focus: { state.log.append("focus"); state.front = 7 },
+      prepare: { state.log.append("prepare"); prepare() },
+      observe: { state.log.append("observe"); return state.current() },
+      act: { state.log.append("act"); act() }, wait: { clock += $0 }, now: { clock })
+  }
+  final class Box {
+    var log = [String](); var front: Int32 = 9; var focused = 11; var value = 1
+    let flat = [UInt8](repeating: 40, count: 96 * 60)
+    func current() -> ActionView {
+      ActionView(frontPID: front, windowID: 3, windowTitle: "Doc", windowCount: 1, focusedElement: focused,
+        focusedRole: "AXTextField", focusedValue: value, pixels: flat)
+    }
+  }
+  func testRejectedCommandNeverFocuses() {
+    let state = Box()
+    XCTAssertThrowsError(try run(validate: { try InputRequest.key("NotAKey") }, state: state)) {
+      XCTAssertEqual(($0 as? Refusal)?.code, "unsupported_key")
+    }
+    XCTAssertThrowsError(try run(validate: { try InputRequest.scroll(direction: "down", amount: 99) }, state: state))
+    XCTAssertThrowsError(try run(validate: { try InputRequest.point(CGPoint(x: 500, y: 5), in: CGRect(x: 0, y: 0, width: 100, height: 100)) }, state: state))
+    XCTAssertEqual(state.log, [], "a refused command must not bring the app forward")
+    XCTAssertEqual(state.front, 9, "the person's app stays in front")
+  }
+  func testFieldClickIsInsideTheBaseline() throws {
+    // A read-only field: clicking moves focus to it, typing changes nothing.
+    let state = Box()
+    let (before, after) = try run(prepare: { state.focused = 42 }, state: state)
+    XCTAssertEqual(Array(state.log.prefix(4)), ["focus", "prepare", "observe", "act"])
+    let text = ActionCheck.note(action: "typing", target: "TextEdit", targetPID: 7, before: before, after: after)
+    XCTAssertTrue(text.contains("no_visible_change"), "focus moved by the click must not hide ignored typing: \(text)")
+  }
+  func testWorkingTypingAfterFieldClickAddsNothing() throws {
+    let state = Box()
+    let (before, after) = try run(prepare: { state.focused = 42 }, act: { state.value = 2 }, state: state)
+    XCTAssertEqual(ActionCheck.note(action: "typing", target: "TextEdit", targetPID: 7, before: before, after: after), "")
+  }
+  func testThumbnailUsesTheObservedWindowNotTheFirst() {
+    // Two windows of the same app, front to back; the action observed the second.
+    let windows: [(UInt32, Int32)] = [(10, 7), (20, 7), (20, 8)]
+    let chosen = ActionCheck.thumbnailWindow(windows, windowID: 20, pid: 7, id: { $0.0 }, owner: { $0.1 })
+    XCTAssertEqual(chosen?.0, 20); XCTAssertEqual(chosen?.1, 7)
+    XCTAssertNil(ActionCheck.thumbnailWindow(windows, windowID: 30, pid: 7, id: { $0.0 }, owner: { $0.1 }))
+  }
 }
