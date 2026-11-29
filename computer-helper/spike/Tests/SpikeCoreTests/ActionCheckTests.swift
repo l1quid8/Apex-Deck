@@ -93,4 +93,23 @@ final class ActionCheckTests: XCTestCase {
     XCTAssertEqual(chosen?.0, 20); XCTAssertEqual(chosen?.1, 7)
     XCTAssertNil(ActionCheck.thumbnailWindow(windows, windowID: 30, pid: 7, id: { $0.0 }, owner: { $0.1 }))
   }
+  func testOffscreenTypingFieldIsRefusedBeforeFocus() {
+    let state = Box(), window = CGRect(x: 0, y: 0, width: 100, height: 100)
+    XCTAssertThrowsError(try run(validate: { try InputRequest.typing("hi", field: CGPoint(x: 50, y: 400), in: window) }, state: state)) {
+      XCTAssertEqual(($0 as? Refusal)?.code, "point_outside_window")
+    }
+    XCTAssertEqual(state.log, [], "an offscreen field must not bring the app forward")
+    XCTAssertEqual(state.front, 9)
+    XCTAssertNoThrow(try InputRequest.typing("hi", field: CGPoint(x: 50, y: 50), in: window))
+    XCTAssertNoThrow(try InputRequest.typing("hi", field: nil, in: window))
+  }
+  func testThumbnailFollowsTargetWindowNotFocusedDialog() {
+    // A dialog (window 5) holds focus while the action targets the document behind it (window 3).
+    var requested = [UInt32]()
+    let focused = ActionView(windowID: 5, windowTitle: "Dialog")
+    let seen = ActionCheck.observe(focused, targetWindowID: 3) { requested.append($0); return [1, 2, 3] }
+    XCTAssertEqual(requested, [3], "pixels must come from the target window")
+    XCTAssertEqual(seen.windowID, 5, "the focused window stays a separate signal")
+    XCTAssertEqual(seen.pixels, [1, 2, 3])
+  }
 }

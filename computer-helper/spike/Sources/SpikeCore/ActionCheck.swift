@@ -41,6 +41,11 @@ public enum InputRequest {
   public static func type(_ text: String) throws {
     guard text.utf16.count <= 65_536 else { throw Refusal("invalid_arguments") }
   }
+  /// Typing, plus the field it clicks first when one was named.
+  public static func typing(_ text: String, field: CGPoint?, in frame: CGRect) throws {
+    try type(text)
+    if let field { try point(field, in: frame) }
+  }
   @discardableResult
   public static func key(_ name: String) throws -> (UInt16, UInt64) {
     guard let (code, flags) = Policy.key(name) else { throw Refusal("unsupported_key") }
@@ -70,6 +75,13 @@ public enum ActionCheck {
       after = observe()
     }
     return (before, after)
+  }
+  /// Adds the thumbnail to an accessibility view. Pixels always come from the action's target
+  /// window; a dialog holding focus is a separate signal (`windowID`), never the one photographed.
+  public static func observe(_ view: ActionView, targetWindowID: UInt32, thumbnail: (UInt32) -> [UInt8]?) -> ActionView {
+    var view = view
+    view.pixels = thumbnail(targetWindowID)
+    return view
   }
   /// The thumbnail window: the exact window the view observed, never just the app's first one.
   public static func thumbnailWindow<W>(_ windows: [W], windowID: UInt32, pid: Int32,

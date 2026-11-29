@@ -381,11 +381,10 @@ final class Server {
     return ["content": [["type": "text", "text": text + extra + "\nTake a screenshot or read_screen before acting on anything that may have changed."]]]
   }
   private func observe(_ target: WindowTarget, id: String) -> ActionView {
-    var view = ax.view(target.app)
-    if #available(macOS 14.2, *) {
-      view.pixels = WindowScreenshot(latch: latch).thumbnail(id: id, app: target.app, windowID: view.windowID ?? target.windowID)
+    ActionCheck.observe(ax.view(target.app), targetWindowID: target.windowID) { windowID in
+      guard #available(macOS 14.2, *) else { return nil }
+      return WindowScreenshot(latch: latch).thumbnail(id: id, app: target.app, windowID: windowID)
     }
-    return view
   }
   /// Runs one action and says in its reply when nothing visibly changed or another app took the front,
   /// so "clicked" never stands for a click that landed nowhere.
@@ -496,7 +495,7 @@ final class Server {
       var target = try currentTarget()
       var field: CGPoint?
       if args["element"] != nil { (field, target) = try elementPoint(args) }
-      return try checked("typed", "typing", target, id: id, validate: { try InputRequest.type(text) }, prepare: {
+      return try checked("typed", "typing", target, id: id, validate: { try InputRequest.typing(text, field: field, in: target.frame) }, prepare: {
         guard let point = field else { return }
         try input.click(at: point, button: "left", count: 1, target: target, id: id)
         Thread.sleep(forTimeInterval: 0.1)  // let focus land before the baseline
