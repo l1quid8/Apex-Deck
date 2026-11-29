@@ -22,7 +22,7 @@ function App() {
         onNavigate={() => {}}
       />
       <aside ref={setHost}></aside>
-      <output hidden>{source}</output>
+      <output hidden id="source">{source}</output>
       {["select", "rectangle", "comment", "play"].map((id) => (
         <button key={id} id={id} onClick={() => setTool(id)}>
           {id}

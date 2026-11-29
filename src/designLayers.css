@@ -134,6 +134,88 @@
   height: 36vh;
   font-family: monospace;
 }
+.dl-group {
+  border: 0;
+  margin: 10px 0;
+  padding: 0;
+  min-width: 0;
+}
+.dl-group legend {
+  padding: 0;
+  margin-bottom: 4px;
+  font-weight: 600;
+  opacity: 0.8;
+}
+/* A colour row is swatch, value, opacity and its readout on one line, with the
+   presets underneath. Everything wraps before it can squeeze the number field. */
+.dl-color {
+  grid-template-columns: 1fr;
+  gap: 3px;
+  margin: 8px 0;
+}
+.dl-color-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.dl-color-row input[type="color"] {
+  width: 26px;
+  height: 22px;
+  padding: 1px;
+  flex: 0 0 auto;
+  cursor: pointer;
+}
+.dl-color-row input[type="text"] {
+  flex: 1 1 72px;
+  font-family: var(--mono, ui-monospace, monospace);
+}
+.dl-color-row input[type="range"] {
+  flex: 1 1 56px;
+  border: 0;
+  padding: 0;
+  accent-color: var(--accent, #aba2ff);
+}
+.dl-color-row output {
+  flex: 0 0 auto;
+  min-width: 32px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.75;
+}
+/* A variable that has no colour yet still gets a picker; the swatch is dimmed
+   until something is picked so it does not read as a chosen black. */
+.dl-color.is-unset input[type="color"] {
+  opacity: 0.45;
+}
+.dl-swatches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+.dl-swatches button {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 3px;
+  border: 1px solid var(--line, #555);
+  cursor: pointer;
+}
+.dl-swatches button[aria-pressed="true"] {
+  outline: 2px solid var(--accent, #aba2ff);
+  outline-offset: 1px;
+}
+.dl-swatch-none {
+  color: var(--text, #eee);
+  background: transparent;
+  font-size: 10px;
+  line-height: 1;
+}
+.dl-color-row input:focus-visible,
+.dl-swatches button:focus-visible {
+  outline: 2px solid var(--accent, #aba2ff);
+  outline-offset: 1px;
+}
 .dl-outline {
   display: grid;
 }

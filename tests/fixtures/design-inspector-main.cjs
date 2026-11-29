@@ -78,6 +78,94 @@ app.whenReady().then(async () => {
       assert.deepEqual(open.board.slice(2), prior.board.slice(2), "Inspector rescaled the artboard");
       assert.equal(await run("localStorage.getItem('apex-design-inspector-open')"), "true");
 
+      // The Inspector is draggable and stretchable. A drag on its grip resizes
+      // only the panel: the stage and the artboard keep their size, the size is
+      // remembered, and a double-click goes back to the default.
+      const panel = () =>
+        run(
+          "JSON.stringify((()=>{const r=document.querySelector('.de-inspector').getBoundingClientRect();return {w:Math.round(r.width),h:Math.round(r.height)}})())",
+        ).then(JSON.parse);
+      const gripAt = () =>
+        run(
+          "JSON.stringify((r=>({x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}))(document.querySelector('.de-grip').getBoundingClientRect()))",
+        ).then(JSON.parse);
+      const axis = mode === "is-side" ? "w" : "h";
+      const key = mode === "is-side" ? "apex-design-inspector-side" : "apex-design-inspector-sheet";
+      const start = await panel();
+      // Electron's own input injection is used here: CDP mouse moves are dropped
+      // for a hidden window, while these go through the input pipeline. A paint
+      // first, and a few attempts, keep a loaded machine from dropping the drag.
+      const steps = mode === "is-side"
+        ? [[-8, 0], [-16, 0], [-24, 0], [-32, 0], [-40, 0]]
+        : [[0, -8], [0, -16], [0, -24], [0, -32], [0, -40]];
+      let dragged = start;
+      for (let attempt = 0; attempt < 4 && dragged[axis] < start[axis] + 16; attempt++) {
+        const grip = await gripAt();
+        await win.webContents.capturePage();
+        await delay(80);
+        wc.focus();
+        wc.sendInputEvent({ type: "mouseDown", x: grip.x, y: grip.y, button: "left", clickCount: 1 });
+        for (const [dx, dy] of steps) {
+          await delay(70);
+          wc.sendInputEvent({
+            type: "mouseMove",
+            x: grip.x + dx,
+            y: grip.y + dy,
+            button: "left",
+            modifiers: ["leftButtonDown"],
+          });
+        }
+        const [lastX, lastY] = steps[steps.length - 1];
+        await delay(150);
+        wc.sendInputEvent({ type: "mouseUp", x: grip.x + lastX, y: grip.y + lastY, button: "left", clickCount: 1 });
+        for (let i = 0; i < 20 && dragged[axis] < start[axis] + 16; i++) {
+          await delay(40);
+          dragged = await panel();
+        }
+      }
+      assert.ok(
+        dragged[axis] >= start[axis] + 16,
+        mode + " grip drag did not resize the panel: " + start[axis] + " -> " + dragged[axis],
+      );
+      assert.ok(
+        Number(await run("localStorage.getItem('" + key + "')")) >= start[axis] + 16,
+        mode + " grip size was not saved",
+      );
+      const resized = JSON.parse(await layout());
+      assert.deepEqual(resized.stage, prior.stage, "resizing the Inspector resized the canvas");
+      assert.deepEqual(resized.board.slice(2), prior.board.slice(2), "resizing the Inspector rescaled the artboard");
+      await toggle();
+      await until("!document.querySelector('.de-inspector')", "Inspector closed after resize");
+      await toggle();
+      await until("document.querySelector('.de-inspector." + mode + " .dl-inspector')", mode + " Inspector reopened");
+      await delay(200);
+      const reopened = await panel();
+      assert.ok(
+        Math.abs(reopened[axis] - dragged[axis]) <= 2,
+        mode + " did not remember its size: " + dragged[axis] + " -> " + reopened[axis],
+      );
+      // Keyboard: the grip is a splitter, so the arrows and Home/End work too.
+      await run(
+        "document.querySelector('.de-grip').dispatchEvent(new KeyboardEvent('keydown',{key:'" +
+          (mode === "is-side" ? "ArrowLeft" : "ArrowUp") +
+          "',bubbles:true}))",
+      );
+      await delay(120);
+      const nudged = await panel();
+      assert.ok(
+        Math.abs(nudged[axis] - (reopened[axis] + 16)) <= 1,
+        mode + " grip ignored the arrow key: " + reopened[axis] + " -> " + nudged[axis],
+      );
+      await run("document.querySelector('.de-grip').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}))");
+      await delay(150);
+      const reset = await panel();
+      assert.ok(
+        Math.abs(reset[axis] - start[axis]) <= 2,
+        mode + " double-click did not reset the size: " + JSON.stringify(reset),
+      );
+      assert.equal(await run("localStorage.getItem('" + key + "')"), null);
+      console.log("Inspector " + mode + " grip resized " + start[axis] + " -> " + dragged[axis] + "px at " + width + "px");
+
       await toggle();
       await until("!document.querySelector('.de-inspector')", "Inspector closed");
       assert.equal(await run("localStorage.getItem('apex-design-inspector-open')"), "false");

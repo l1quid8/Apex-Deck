@@ -14,7 +14,15 @@ import {
   serializeLayers,
 } from "./designLayerSource.ts";
 import type { LayerBox, LayerPoint } from "./designLayerSource.ts";
-import { arrangeLayers, arrangementActions, snapPoint } from "./designLayerGeometry.ts";
+import {
+  arrangeLayers,
+  arrangementActions,
+  colorSlot,
+  colorValue,
+  colorVariable,
+  parseColor,
+  snapPoint,
+} from "./designLayerGeometry.ts";
 import type { MeasuredLayer } from "./designLayerGeometry.ts";
 import "./designLayers.css";
 
@@ -37,8 +45,6 @@ type Props = {
 type Gesture = { mode: string; points: LayerPoint[]; initial: LayerBox | null };
 const tabs = ["Properties", "Outline", "Code", "Tweaks", "Theme"];
 const appearance = [
-  "color",
-  "background-color",
   "font-size",
   "font-family",
   "font-weight",
@@ -81,6 +87,9 @@ const propertyGroups = {
   "Grid and alignment": ["grid-template-rows", "grid-column", "grid-row", "align-self", "justify-self", "flex-wrap"],
 };
 let copiedLayer: Element | null = null;
+// Recently picked colours, kept for the session so a palette is a click away.
+let recentColors: string[] = [];
+const presetColors = ["#ffffff", "#181818", "#635bdb", "#80ceca", "#e0533d", "#f2b705"];
 let copiedStyle: string | null = null;
 
 function Field({
@@ -118,6 +127,126 @@ function Field({
       <span>{label}</span>
       {multiline ? <textarea {...common} /> : <input {...common} />}
     </label>
+  );
+}
+
+function ColorField({
+  label,
+  value,
+  apply,
+}: {
+  label: string;
+  value: string;
+  apply: (value: string) => void;
+}) {
+  const parsed = parseColor(value);
+  const [hex, setHex] = useState(parsed?.hex ?? "#000000");
+  const [alpha, setAlpha] = useState(String(Math.round(parsed?.alpha ?? 100)));
+  const [text, setText] = useState(value);
+  useEffect(() => {
+    const next = parseColor(value);
+    setHex(next?.hex ?? "#000000");
+    setAlpha(String(Math.round(next?.alpha ?? 100)));
+    setText(value);
+  }, [value]);
+  const commit = (nextHex: string, nextAlpha: string) => {
+    const a = Number.parseFloat(nextAlpha);
+    const value = colorValue(nextHex, Number.isFinite(a) ? a : 100);
+    setText(value);
+    apply(value);
+    recentColors = [nextHex, ...recentColors.filter((c) => c !== nextHex)].slice(0, 6);
+  };
+  // Picking a swatch or colour on a transparent/unset layer (such as a heading
+  // whose computed background-color is rgba(0, 0, 0, 0) or an SVG paint of
+  // none) paints at full opacity instead of silently writing alpha 0.
+  const pickHex = (nextHex: string) => {
+    const nextAlpha = Number.parseFloat(alpha) > 0 ? alpha : "100";
+    setHex(nextHex);
+    if (nextAlpha !== alpha) setAlpha(nextAlpha);
+    commit(nextHex, nextAlpha);
+  };
+  const isClear = !parsed || parsed.alpha === 0;
+  return (
+    <div className={"dl-field dl-color" + (isClear ? " is-unset" : "")}>
+      <span>{label}</span>
+      <div className="dl-color-row">
+        <input
+          type="color"
+          aria-label={label + " swatch"}
+          value={hex}
+          onChange={(e) => pickHex(e.target.value)}
+        />
+        <input
+          type="text"
+          aria-label={label}
+          spellCheck={false}
+          placeholder="not set"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onBlur={(e) => {
+            // Read the field itself: a blur can arrive before React has
+            // re-rendered the state set by the last keystroke.
+            const typed = e.currentTarget.value;
+            if (typed === value) return;
+            if (!typed.trim()) {
+              setText("");
+              apply("");
+              return;
+            }
+            const next = parseColor(typed);
+            if (next) commit(next.hex, String(next.alpha));
+            else setText(value);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") e.currentTarget.blur();
+            if (e.key === "Escape") {
+              setText(value);
+              e.stopPropagation();
+            }
+          }}
+        />
+        <input
+          type="range"
+          min="0"
+          max="100"
+          step="1"
+          aria-label={label + " opacity"}
+          title="Opacity %"
+          value={alpha}
+          onChange={(e) => {
+            setAlpha(e.target.value);
+            commit(hex, e.target.value);
+          }}
+        />
+        <output aria-label={label + " opacity value"}>{Math.round(Number(alpha) || 0)}%</output>
+      </div>
+      <div className="dl-swatches">
+        {Array.from(new Set([...recentColors, ...presetColors])).map((c) => (
+          <button
+            type="button"
+            key={c}
+            aria-label={label + " " + c}
+            title={c}
+            aria-pressed={c === hex && text !== "" && Number(alpha) > 0}
+            style={{ background: c }}
+            onClick={() => pickHex(c)}
+          />
+        ))}
+        <button
+          type="button"
+          className="dl-swatch-none"
+          aria-label={label + " none"}
+          title="None"
+          aria-pressed={text === "" || isClear}
+          onClick={() => {
+            setText("");
+            apply("");
+          }}
+        >
+          ⊘
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -546,15 +675,39 @@ export function DesignLayers({
     height: box.height + (currentGesture?.mode === "resize" ? delta.y : 0),
   };
   const drawBox = currentGesture && isDrawing ? drawingBounds(currentGesture.points) : null;
+  // HTML layers get text, border and background colour in one place. SVG keeps
+  // its paints in Vector paint below, so the picker is not offered twice.
+  const colorProperties =
+    selectedNode?.namespaceURI === "http://www.w3.org/2000/svg"
+      ? []
+      : ["color", "background-color", "border-color"];
+  // Colours read from computed style so a value inherited from a rule shows up
+  // as a swatch instead of an empty text box. Opacity is part of the colour, so
+  // picking writes exactly one declaration.
+  function setColor(property: string, value: string) {
+    update((el) => el.style.setProperty(property, value));
+  }
   function styles(keys: string[]) {
-    return keys.map((k) => (
-      <Field
-        key={k}
-        label={k}
-        value={selectedNode?.style.getPropertyValue(k) || css[k] || ""}
-        apply={(v) => update((el) => el.style.setProperty(k, v))}
-      />
-    ));
+    return keys.map((k) => {
+      const slot = colorSlot(k);
+      if (slot)
+        return (
+          <ColorField
+            key={k}
+            label={k}
+            value={selectedNode?.style.getPropertyValue(k) || css[k] || ""}
+            apply={(v) => setColor(k, v)}
+          />
+        );
+      return (
+        <Field
+          key={k}
+          label={k}
+          value={selectedNode?.style.getPropertyValue(k) || css[k] || ""}
+          apply={(v) => update((el) => el.style.setProperty(k, v))}
+        />
+      );
+    });
   }
   const themeTarget =
     doc.body.firstElementChild?.localName === "svg" && /^\s*(?:<\?xml[^>]*>\s*)?<svg\b/i.test(source)
@@ -568,6 +721,23 @@ export function DesignLayers({
       ...Array.from(source.matchAll(/(--[\w-]+)\s*:/g), (m) => m[1]),
     ]),
   ).slice(0, 80);
+  // The Theme tab edits CSS variables on the artboard root. Anything that names
+  // a colour gets the swatch and opacity slider; a value that is not a literal
+  // colour (an alias like var(--brand)) stays a text field so it is not lost.
+  const themeValue = (k: string) =>
+    themeTarget.style.getPropertyValue(k) ||
+    Array.from(source.matchAll(/(--[\w-]+)\s*:\s*([^;}]+)/g))
+      .find((m) => m[1] === k)?.[2]
+      ?.trim() ||
+    "";
+  const themeApply = (k: string) => (v: string) =>
+    change((next, el) => {
+      (themeTarget === doc.documentElement
+        ? next.documentElement
+        : (next.body.firstElementChild as SVGElement)
+      ).style.setProperty(k, v);
+      return el;
+    });
   const inspector = (
     <div className="dl-inspector" aria-label="Layer inspector">
       <nav aria-label="Inspector tabs">
@@ -603,28 +773,23 @@ export function DesignLayers({
       ) : tab === "Code" ? (
         <Field label="Artboard HTML" multiline value={source} apply={onChange} />
       ) : tab === "Theme" ? (
-        variables.map((k) => (
-          <Field
-            key={k}
-            label={k}
-            value={
-              themeTarget.style.getPropertyValue(k) ||
-              Array.from(source.matchAll(/(--[\w-]+)\s*:\s*([^;}]+)/g))
-                .find((m) => m[1] === k)?.[2]
-                ?.trim() ||
-              ""
-            }
-            apply={(v) =>
-              change((next, el) => {
-                (themeTarget === doc.documentElement
-                  ? next.documentElement
-                  : (next.body.firstElementChild as SVGElement)
-                ).style.setProperty(k, v);
-                return el;
-              })
-            }
-          />
-        ))
+        <>
+          <p>
+            <small>Colour variables get a swatch and an opacity slider.</small>
+          </p>
+          {variables.map((k) => {
+            const value = themeValue(k);
+            // A value that already parses as a colour always gets the picker; an
+            // unset one only when its name says colour, so `--line-height` stays
+            // a text field.
+            const picker = parseColor(value) !== null || (value === "" && colorVariable(k));
+            return picker ? (
+              <ColorField key={k} label={k} value={value} apply={themeApply(k)} />
+            ) : (
+              <Field key={k} label={k} value={value} apply={themeApply(k)} />
+            );
+          })}
+        </>
       ) : selectedNode ? (
         <div key={selected}>
           <header>
@@ -649,6 +814,12 @@ export function DesignLayers({
                     })
                   }
                 />
+              )}
+              {colorProperties.length > 0 && (
+                <fieldset className="dl-group dl-colors">
+                  <legend>Colors</legend>
+                  {styles(colorProperties)}
+                </fieldset>
               )}
               {styles(appearance)}
               {Object.entries(propertyGroups).map(([group, keys]) => (

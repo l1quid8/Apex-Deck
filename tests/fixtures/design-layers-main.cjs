@@ -34,7 +34,7 @@ app
         label +
           " " +
           (await js(
-            'JSON.stringify([document.querySelector(".dl-root")?.getBoundingClientRect(),document.elementFromPoint(200,150)?.outerHTML.slice(0,150),document.querySelector("output").textContent.slice(-500)])',
+            'JSON.stringify([document.querySelector(".dl-root")?.getBoundingClientRect(),document.elementFromPoint(200,150)?.outerHTML.slice(0,150),document.querySelector("#source").textContent.slice(-500)])',
           )),
       );
     }
@@ -70,10 +70,10 @@ app
       return js('document.querySelector("textarea[aria-label=Text]")?.value==="Heading"');
     }, "nested heading selected");
     await js(
-      `const field=document.querySelector('textarea[aria-label=Text]'); field.focus(); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(field,'Revised');field.dispatchEvent(new Event('input',{bubbles:true}));field.blur();`,
+      `(()=>{const field=document.querySelector('textarea[aria-label=Text]'); field.focus(); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(field,'Revised');field.dispatchEvent(new Event('input',{bubbles:true}));field.blur();})()`,
     );
     await until(
-      () => js('document.querySelector("output").textContent.includes("<h2>Revised</h2>")'),
+      () => js('document.querySelector("#source").textContent.includes("<h2>Revised</h2>")'),
       "source text edit persisted",
     );
     await js('document.querySelector("#rectangle").click()');
@@ -86,10 +86,10 @@ app
     await pointer("mouseMoved", 240, 180);
     await pointer("mouseReleased", 240, 180);
     await until(
-      () => js('document.querySelector("output").textContent.includes(\'data-layer-name="Rectangle"\')'),
+      () => js('document.querySelector("#source").textContent.includes(\'data-layer-name="Rectangle"\')'),
       "shape appended to source",
     );
-    const saved = await js('document.querySelector("output").textContent');
+    const saved = await js('document.querySelector("#source").textContent');
     assert.match(saved, /width: 60px/);
     assert.match(saved, /height: 40px/);
     assert.match(saved, /lang="en"/);
@@ -119,7 +119,7 @@ app
     );
     await pointer("mouseReleased", 267, 197);
     await until(
-      () => js('document.querySelector("output").textContent.includes("width: 90px")'),
+      () => js('document.querySelector("#source").textContent.includes("width: 90px")'),
       "drag handle resizes source layer",
     );
     await js('document.querySelector("#comment").click()');
@@ -129,13 +129,13 @@ app
     }, "comment composer opens");
     await delay(100);
     await js(
-      `const note=document.querySelector(".dl-pin input");Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(note,"Pinned review");note.dispatchEvent(new Event("input",{bubbles:true}));`,
+      `(()=>{const note=document.querySelector(".dl-pin input");Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(note,"Pinned review");note.dispatchEvent(new Event("input",{bubbles:true}));})()`, 
     );
     await js('document.querySelector(".dl-pin button").click()');
     await until(
       () =>
         js(
-          'new DOMParser().parseFromString(document.querySelector("output").textContent,"text/html").querySelector("[data-layer-name=Rectangle] > [data-layer-name=Comment]")?.textContent==="Pinned review"',
+          'new DOMParser().parseFromString(document.querySelector("#source").textContent,"text/html").querySelector("[data-layer-name=Rectangle] > [data-layer-name=Comment]")?.textContent==="Pinned review"',
         ),
       "comment anchored inside clicked layer",
     );
@@ -169,8 +169,84 @@ app
       windowsVirtualKeyCode: 13,
     });
     await until(
-      () => js('document.querySelector("output").textContent.includes("<h2>Inline revision</h2>")'),
+      () => js('document.querySelector("#source").textContent.includes("<h2>Inline revision</h2>")'),
       "inline text edit persisted",
+    );
+    // Colour rows: a swatch pick writes one declaration, opacity rides inside
+    // the colour as rgba, and a typed value is normalised before it lands.
+    // Every click waits for its element first: under load a render can still be
+    // in flight, and a null query would fail the whole scenario.
+    const press = async (selector) => {
+      await until(
+        () => js("!!document.querySelector(" + JSON.stringify(selector) + ")"),
+        "found " + selector,
+      );
+      await js("document.querySelector(" + JSON.stringify(selector) + ").click()");
+    };
+    const setField = async (label, value) => {
+      await until(
+        () => js("!!document.querySelector(" + JSON.stringify(`[aria-label="${label}"]`) + ")"),
+        "found " + label,
+      );
+      await js(
+        `(()=>{const f=document.querySelector('[aria-label="${label}"]');f.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(f,${JSON.stringify(value)});f.dispatchEvent(new Event('input',{bubbles:true}));f.blur();})()`,
+      );
+    };
+    const headingStyle = (property) =>
+      js(
+        `new DOMParser().parseFromString(document.querySelector("#source").textContent,"text/html").querySelector("h2").style.getPropertyValue(${JSON.stringify(property)})`,
+      );
+    await until(
+      () => js('document.querySelector(".dl-colors .dl-color")?.textContent.startsWith("color")'),
+      "colour rows render for the selected layer",
+    );
+    await press('.dl-swatches button[aria-label="color #635bdb"]');
+    await until(
+      () => js('document.querySelector("#source").textContent.includes("color: rgb(99, 91, 219)")'),
+      "swatch click recolours the layer",
+    );
+    await setField("color opacity", "40");
+    await until(
+      async () => (await headingStyle("color")) === "rgba(99, 91, 219, 0.4)",
+      "opacity slider writes the alpha into the colour",
+    );
+    await press('.dl-swatches button[aria-label="background-color #80ceca"]');
+    await until(
+      async () => (await headingStyle("background-color")) === "rgb(128, 206, 202)",
+      "swatch click on a transparent background paints at full opacity",
+    );
+    await setField("background-color", "#0AF");
+    await until(
+      () => js('document.querySelector("#source").textContent.includes("background-color: rgb(0, 170, 255)")'),
+      "typed hex is normalised and applied",
+    );
+    await setField("background-color", "not a colour");
+    await until(
+      () => js('document.querySelector(\'[aria-label="background-color"]\').value==="rgb(0, 170, 255)"'),
+      "invalid colour falls back to the current value",
+    );
+    await setField("background-color", "");
+    await until(
+      async () => !(await headingStyle("background-color")),
+      "blank text clears the colour",
+    );
+    await press('.dl-swatches button[aria-label="border-color #e0533d"]');
+    await until(
+      async () => (await headingStyle("border-color")) === "rgb(224, 83, 61)",
+      "border colour written",
+    );
+    await press('[aria-label="border-color none"]');
+    await until(async () => !(await headingStyle("border-color")), "none clears the colour");
+    // Theme: a colour variable gets the same picker and writes through to root.
+    await press('.dl-inspector nav button:nth-of-type(5)');
+    await until(
+      () => js('!!document.querySelector(\'[aria-label="--accent swatch"]\')'),
+      "theme variable offers a swatch",
+    );
+    await press('[aria-label="--accent #80ceca"]');
+    await until(
+      () => js('document.querySelector("#source").textContent.includes("--accent: #80ceca")'),
+      "theme colour writes to the artboard root",
     );
     app.exit(0);
   })

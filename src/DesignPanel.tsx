@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { PointerEvent as ReactPointerEvent } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import { designName, designWhere } from "./rightPanelModel";
 import {
   artboardPath,
@@ -36,6 +36,29 @@ const INSPECTOR_OPEN_KEY = "apex-design-inspector-open";
 // At this stage width the Inspector becomes a right-hand column instead of a
 // bottom sheet. Either way it overlays the canvas, so Fit and zoom never move.
 export const INSPECTOR_SIDE_MIN_WIDTH = 600;
+// Sizes the person drags are remembered per layout and clamped to the stage so
+// the canvas never disappears behind the panel.
+const INSPECTOR_SHEET_KEY = "apex-design-inspector-sheet";
+const INSPECTOR_SIDE_KEY = "apex-design-inspector-side";
+export const INSPECTOR_SHEET_MIN = 136;
+export const INSPECTOR_SIDE_MIN = 200;
+export const INSPECTOR_SIDE_MAX = 480;
+function readSize(key: string, min: number, max: number) {
+  try {
+    const n = Number(localStorage.getItem(key));
+    return Number.isFinite(n) && n >= min && n <= max ? Math.round(n) : 0;
+  } catch {
+    return 0;
+  }
+}
+function saveSize(key: string, value: number) {
+  try {
+    if (value > 0) localStorage.setItem(key, String(Math.round(value)));
+    else localStorage.removeItem(key);
+  } catch {
+    // The panel still resizes for this session when storage is unavailable.
+  }
+}
 function readInspectorOpen() {
   try {
     return localStorage.getItem(INSPECTOR_OPEN_KEY) === "true";
@@ -114,6 +137,10 @@ function Editor({
   }, []);
   const [inspectorHost, setInspectorHost] = useState<HTMLElement | null>(null);
   const [cover, setCover] = useState({ w: 0, h: 0 });
+  const [sheetSize, setSheetSize] = useState(() => readSize(INSPECTOR_SHEET_KEY, INSPECTOR_SHEET_MIN, 4000));
+  const [sideSize, setSideSize] = useState(() => readSize(INSPECTOR_SIDE_KEY, INSPECTOR_SIDE_MIN, INSPECTOR_SIDE_MAX));
+  const [frame, setFrame] = useState({ w: 0, h: 0 });
+  const grip = useRef<{ kind: "sheet" | "side"; start: number; size: number } | null>(null);
   const [manage, setManage] = useState(false);
   const [menu, setMenu] = useState(false);
   const [notice, setNotice] = useState("");
@@ -151,6 +178,7 @@ function Editor({
     const resize = () => {
       const el = stage.current;
       if (!el) return;
+      setFrame({ w: el.clientWidth, h: el.clientHeight });
       setViewport({
         w: Math.max(1, el.clientWidth - 32),
         h: Math.max(1, el.clientHeight - 56),
@@ -163,6 +191,76 @@ function Editor({
     return () => observer.disconnect();
   }, [fit, fitView]);
   const side = viewport.w + 32 >= INSPECTOR_SIDE_MIN_WIDTH;
+  // Limits follow the stage, so a remembered size can never swallow the canvas
+  // when the window or the pane gets smaller.
+  const grips = {
+    sheet: [INSPECTOR_SHEET_MIN, Math.max(INSPECTOR_SHEET_MIN, Math.round(frame.h * 0.9))] as const,
+    side: [
+      INSPECTOR_SIDE_MIN,
+      Math.max(INSPECTOR_SIDE_MIN, Math.min(INSPECTOR_SIDE_MAX, Math.round(frame.w * 0.7))),
+    ] as const,
+  };
+  const sheetPx = sheetSize && frame.h ? Math.min(sheetSize, grips.sheet[1]) : 0;
+  const sidePx = sideSize && frame.w ? Math.min(sideSize, grips.side[1]) : 0;
+  const resizeInspector = (kind: "sheet" | "side", px: number) => {
+    const [lo, hi] = grips[kind];
+    const next = Math.round(Math.min(hi, Math.max(lo, px)));
+    if (kind === "sheet") setSheetSize(next);
+    else setSideSize(next);
+    saveSize(kind === "sheet" ? INSPECTOR_SHEET_KEY : INSPECTOR_SIDE_KEY, next);
+  };
+  const resetInspectorSize = () => {
+    if (side) {
+      setSideSize(0);
+      saveSize(INSPECTOR_SIDE_KEY, 0);
+    } else {
+      setSheetSize(0);
+      saveSize(INSPECTOR_SHEET_KEY, 0);
+    }
+  };
+  // An unsized panel still has a real height or width; measure it so the first
+  // drag continues from where the panel already is instead of jumping.
+  const gripBase = () => {
+    const rect = inspectorHost?.getBoundingClientRect();
+    if (side) return sidePx || Math.round(rect?.width || 0);
+    return sheetPx || Math.round(rect?.height || 0);
+  };
+  const gripDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    grip.current = {
+      kind: side ? "side" : "sheet",
+      start: side ? e.clientX : e.clientY,
+      size: gripBase(),
+    };
+  };
+  // The grip sits on the panel's inner edge, so dragging towards the canvas
+  // (up or left) makes the panel bigger.
+  const gripMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const g = grip.current;
+    if (!g) return;
+    resizeInspector(g.kind, g.size - ((g.kind === "side" ? e.clientX : e.clientY) - g.start));
+  };
+  const gripEnd = () => {
+    grip.current = null;
+  };
+  const gripKey = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const kind = side ? "side" : "sheet";
+    const step = e.shiftKey ? 64 : 16;
+    const key = e.key;
+    if (key === "ArrowUp" || key === "ArrowLeft" || key === "ArrowDown" || key === "ArrowRight") {
+      e.preventDefault();
+      const grow = key === "ArrowUp" || key === "ArrowLeft";
+      resizeInspector(kind, gripBase() + (grow ? step : -step));
+    } else if (key === "Home" || key === "End") {
+      e.preventDefault();
+      resizeInspector(kind, grips[kind][key === "Home" ? 0 : 1]);
+    } else if (key === "Enter" || key === " ") {
+      e.preventDefault();
+      resetInspectorSize();
+    }
+  };
   const covering = inspect && !prototype && !!inspectorHost;
   useEffect(() => {
     if (!inspectorHost) return setCover({ w: 0, h: 0 });
@@ -960,8 +1058,36 @@ function Editor({
           <aside
             className={"de-inspector " + (side ? "is-side" : "is-sheet")}
             ref={setInspectorHost}
+            style={
+              side
+                ? sidePx
+                  ? { width: sidePx }
+                  : undefined
+                : sheetPx
+                  ? { height: sheetPx }
+                  : undefined
+            }
             aria-label="Layer inspector"
-          />
+          >
+            <div
+              className="de-grip"
+              role="separator"
+              tabIndex={0}
+              aria-orientation={side ? "vertical" : "horizontal"}
+              aria-label={side ? "Resize inspector width" : "Resize inspector height"}
+              aria-valuemin={grips[side ? "side" : "sheet"][0]}
+              aria-valuemax={grips[side ? "side" : "sheet"][1]}
+              aria-valuenow={side ? cover.w || sidePx : cover.h || sheetPx}
+              aria-valuetext={(side ? cover.w || sidePx : cover.h || sheetPx) + " pixels"}
+              title="Drag to resize the inspector; double-click to reset"
+              onPointerDown={gripDown}
+              onPointerMove={gripMove}
+              onPointerUp={gripEnd}
+              onPointerCancel={gripEnd}
+              onKeyDown={gripKey}
+              onDoubleClick={resetInspectorSize}
+            />
+          </aside>
         )}
       </div>
       {!prototype && (
