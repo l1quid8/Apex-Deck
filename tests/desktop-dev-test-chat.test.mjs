@@ -55,7 +55,7 @@ test('the unprivileged Dev-HMR profile only selects its exact non-symlink store 
   };
   assert.equal(hmrSelected(base), true);
   assert.notEqual(hmrFolder, folder);
-  assert.match(hmrDaemon('/repo'), /target\/debug\/apex-daemon-dev$/);
+  assert.equal(hmrDaemon('/repo'), path.join('/repo', 'target', 'debug', 'apex-daemon-dev'));
 
   for (const change of [
     { packaged: true },

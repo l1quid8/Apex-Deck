@@ -5498,18 +5498,31 @@ mod tests {
         assert_eq!(resolve_target(&format!("{abs}:42"), None), Ok(OpenTarget::Path(file.clone())));
         assert_eq!(resolve_target("src/app.rs#L10", Some(&cwd)), Ok(OpenTarget::Path(file.clone())));
         assert_eq!(resolve_target(&format!("file:{abs}"), None), Ok(OpenTarget::Path(file.clone())));
-        assert_eq!(resolve_target(&format!("file://{abs}"), None), Ok(OpenTarget::Path(file.clone())));
-        assert_eq!(resolve_target(&format!("file://localhost{abs}#L10"), None), Ok(OpenTarget::Path(file.clone())));
+        // A real file URL: `file:///C:/a/b` on Windows, `file:///a/b` elsewhere.
+        let file_url = |path: &Path| {
+            let text = path.to_string_lossy();
+            if cfg!(windows) {
+                format!("file:///{}", text.strip_prefix(r"\\?\").unwrap_or(&text).replace('\\', "/"))
+            } else {
+                format!("file://{text}")
+            }
+        };
+        // Windows resolves a URL to `C:/...` while `file` is `\\?\C:\...`.
+        let opens = |target: &str, cwd: Option<&str>, want: &Path| match resolve_target(target, cwd) {
+            Ok(OpenTarget::Path(got)) => std::fs::canonicalize(&got).unwrap() == want,
+            _ => false,
+        };
+        assert!(opens(&file_url(&file), None, &file));
+        assert!(opens(&format!("{}#L10", file_url(&file).replacen("file://", "file://localhost", 1)), None, &file));
         let spaced = dir.join("src").join("my design.html");
         std::fs::write(&spaced, "x").unwrap();
-        let spaced_encoded = spaced.to_string_lossy().replace(' ', "%20");
-        assert_eq!(resolve_target(&format!("file://{spaced_encoded}"), None), Ok(OpenTarget::Path(spaced)));
+        assert!(opens(&file_url(&spaced).replace(' ', "%20"), None, &spaced));
         assert!(resolve_target("file://remote.example/share/file.html", None).is_err());
         let removed_wt = dir.parent().unwrap().join(format!("{}-worktrees", dir.file_name().unwrap().to_string_lossy())).join("agent-bot-pane-1").join("src").join("app.rs");
-        assert_eq!(resolve_target(&format!("file://{}", removed_wt.to_string_lossy()), None), Ok(OpenTarget::Path(file.clone())));
-        assert_eq!(resolve_target(&format!("file://{}", removed_wt.to_string_lossy()), Some(&cwd)), Ok(OpenTarget::Path(file.clone())));
+        assert!(opens(&file_url(&removed_wt), None, &file));
+        assert!(opens(&file_url(&removed_wt), Some(&cwd), &file));
         let escaped_wt = dir.parent().unwrap().join(format!("{}-worktrees", dir.file_name().unwrap().to_string_lossy())).join("agent-bot-pane-1").join("..").join("src").join("app.rs");
-        assert!(resolve_target(&format!("file://{}", escaped_wt.to_string_lossy()), Some(&cwd)).is_err());
+        assert!(resolve_target(&file_url(&escaped_wt), Some(&cwd)).is_err());
         assert_eq!(resolve_target(&cwd, None), Ok(OpenTarget::Path(dir.clone())));
         assert!(resolve_target("src/missing.rs", Some(&cwd)).is_err());
         assert!(resolve_target("src/app.rs", None).is_err());
