@@ -297,6 +297,36 @@ final class ActionCheckTests: XCTestCase {
     XCTAssertEqual(activated, [9])
     XCTAssertEqual(line, "front_app_restored: Deck was put back in front.")
   }
+  // asstra PR #110 re-review 4: Brave raises itself while the person scrolls over Deck. The scroll
+  // went to Deck's window, so it is not the person choosing Brave, and Deck comes back.
+  func testScrollOverOriginalAppWhileTargetIsFrontIsNotATakeover() {
+    let latch = Latch(); latch.start(); latch.setTap(true); latch.setTarget(7)
+    let hands = latch.handsMark()
+    latch.activated(7)
+    latch.human(motion: false, frontmost: 7, under: [9], pointer: true)
+    XCTAssertFalse(latch.handsMoved(since: hands), "a scroll over Deck never reached Brave")
+    var activated = [Int32]()
+    var live: Int32 = 7
+    let line = ActionCheck.restore(targetPID: 7, original: 9, originalName: "Deck", liveFront: { live },
+      tookOver: { latch.handsMoved(since: hands) }, activate: { activated.append($0); live = $0; return true },
+      settled: { _ in (live, "Deck") })
+    XCTAssertEqual(activated, [9])
+    XCTAssertEqual(live, 9, "Deck regains focus")
+    XCTAssertEqual(line, "front_app_restored: Deck was put back in front.")
+  }
+  // The other half: a click that lands in Brave's window is the person taking Brave, so it stays.
+  func testClickIntoTargetWhileTargetIsFrontIsATakeover() {
+    let latch = Latch(); latch.start(); latch.setTap(true); latch.setTarget(7)
+    let hands = latch.handsMark()
+    latch.human(motion: false, frontmost: 7, under: [7], pointer: true)
+    XCTAssertTrue(latch.handsMoved(since: hands))
+    var activated = [Int32]()
+    let line = ActionCheck.restore(targetPID: 7, original: 9, originalName: "Deck", liveFront: { 7 },
+      tookOver: { latch.handsMoved(since: hands) }, targetName: "Brave Browser",
+      activate: { activated.append($0); return true }, settled: { _ in (7, "") })
+    XCTAssertEqual(activated, [], "Brave stays in front")
+    XCTAssertEqual(line, "front_app_kept: the person used Brave Browser during this action, so it was left in front.")
+  }
   func testFailedValidationNeverRecovers() {
     var recovered = false
     var clock = 0.0

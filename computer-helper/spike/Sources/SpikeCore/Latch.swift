@@ -105,19 +105,25 @@ public final class Latch {
     lock.unlock()
   }
   /// Real input from the session tap. Input in another app can't reach the target, so it is
-  /// ignored. An unknown front app counts, because Tyler's priority must not depend on a lookup.
-  /// `under` is the apps under pointer input, which reaches a window without activating it, so a
-  /// `pointer` event with no known owner counts too.
+  /// ignored. Clicks, drags and scrolls go to the window under the pointer, not the front app, so
+  /// when `under` names that window's apps it alone decides: a scroll over Deck while the target
+  /// is in front never reached the target. Keys go to the front app. An unknown owner counts,
+  /// because Tyler's priority must not depend on a lookup.
   public func human(motion isMotion: Bool, frontmost: Int32?, under: Set<Int32> = [], pointer: Bool = false) {
     lock.lock()
-    let reached = target.map(under.contains) ?? false
-    let elsewhere = target != nil && frontmost != nil && frontmost != target && !reached && !(pointer && under.isEmpty)
+    let reached = Latch.reaches(target, frontmost: frontmost, under: under, pointer: pointer)
     lock.unlock()
-    guard !elsewhere else { return }
+    guard reached else { return }
     if isMotion { motion() } else {
       lock.lock(); hands &+= 1; lock.unlock()
       event()
     }
+  }
+  static func reaches(_ target: Int32?, frontmost: Int32?, under: Set<Int32>, pointer: Bool) -> Bool {
+    guard let target = target else { return true }
+    if !under.isEmpty { return under.contains(target) }
+    if pointer { return true }
+    return frontmost == nil || frontmost == target
   }
   /// A mark to compare against later with `handsMoved(since:)`.
   public func handsMark() -> UInt64 {
