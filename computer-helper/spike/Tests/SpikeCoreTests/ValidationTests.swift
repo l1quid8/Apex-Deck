@@ -313,4 +313,12 @@ final class ValidationTests: XCTestCase {
     XCTAssertFalse(Policy.blockedShortcut(code: save.0, flags: save.1))
     XCTAssertFalse(Policy.blockedShortcut(code: newTab.0, flags: newTab.1))
   }
+  func testDevHelperTrustsTheDevHMRDaemonBinary() {
+    XCTAssertTrue(DevDaemon.trusted(path: "/r/target/debug/apex-daemon"))
+    XCTAssertTrue(DevDaemon.trusted(path: "/r/target/debug/apex-daemon-dev"))
+    XCTAssertTrue(DevDaemon.trusted(path: "/r/target/release/apex-daemon-dev"))
+    XCTAssertFalse(DevDaemon.trusted(path: "/r/target/debug/apex-daemon-fixture"))
+    XCTAssertFalse(DevDaemon.trusted(path: "/tmp/apex-daemon-dev"))
+    XCTAssertFalse(DevDaemon.trusted(path: "/r/target/debug/evil-apex-daemon"))
+  }
 }

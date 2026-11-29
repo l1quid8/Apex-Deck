@@ -49,6 +49,17 @@ public enum HelperChannel {
   #endif
 }
 
+/// Dev-HMR helpers trust a locally built daemon by path. `npm run desktop:dev`
+/// runs the `apex-daemon-dev` binary, so both names must be accepted.
+public enum DevDaemon {
+  static let binaries = ["apex-daemon", "apex-daemon-dev"]
+  public static func trusted(path: String) -> Bool {
+    binaries.contains { name in
+      path.hasSuffix("/target/debug/\(name)") || path.hasSuffix("/target/release/\(name)")
+    }
+  }
+}
+
 public enum Policy {
   public static func protectedRole(_ role: String, _ subrole: String) -> Bool {
     let role = role.lowercased()

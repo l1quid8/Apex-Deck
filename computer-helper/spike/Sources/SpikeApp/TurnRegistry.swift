@@ -243,7 +243,7 @@ final class TurnRegistry {
     guard status == 0, size == 32, audit[1] == geteuid(), audit[5] > 0, audit[5] <= UInt32(Int32.max) else { return false }
     let pid = pid_t(audit[5])
     guard daemonServeMode(pid), let path = devDaemonPath(pid) else { return false }
-    return path.hasSuffix("/target/debug/apex-daemon") || path.hasSuffix("/target/release/apex-daemon")
+    return DevDaemon.trusted(path: path)
     #else
     guard status == 0, size == 32, audit[5] > 0, audit[5] <= UInt32(Int32.max),
       daemonServeMode(pid_t(audit[5])),
