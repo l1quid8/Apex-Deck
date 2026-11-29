@@ -102,6 +102,8 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     workspaceRead: (target, cwd) => call<string | null>("workspace_read", { target, cwd }),
     pathsExist: (targets, cwd) => call<boolean[]>("paths_exist", { targets, cwd }),
     listFolder: (path) => call<FolderListing>("folder_list", { path }),
+    designRead: (path, cwd) => call<string | null>("design_read", { path, cwd }),
+    designSave: (path, cwd, expected, source) => call<string>("design_save", { path, cwd, expected, source }),
     fileRead: (root, path) => call<FilePreview>("file_read", { root, path }),
     fileFind: (root, query) => call<string[]>("file_find", { root, query }),
     fileSearch: (root, query, caseSensitive, folder) => call<FileSearchResult>("file_search", { root, query, caseSensitive, folder }),

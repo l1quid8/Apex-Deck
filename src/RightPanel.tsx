@@ -4,7 +4,7 @@ import { isWindows } from "./paths";
 import { FIXED, KINDS, TAB_GAP, activate, closeTab, fitTabs, moveTab, openTab, outsideViewport, tabIndexAt, tabReleaseAction, type PanelTab, type RightPanelState, type TabFit, type TabKind } from "./rightPanelModel";
 import "./right-panel.css";
 
-export const TAB_LABEL: Record<TabKind, string> = { dashboard: "Dashboard", tasks: "Tasks", details: "Details", artifacts: "Artifacts", browser: "Preview", assistantbrowser: "Browser", files: "Files", worktrees: "Worktrees", phone: "Phone", terminal: "Terminal", plan: "Plan" };
+export const TAB_LABEL: Record<TabKind, string> = { dashboard: "Dashboard", tasks: "Tasks", details: "Details", artifacts: "Artifacts", design: "Design", browser: "Preview", assistantbrowser: "Browser", files: "Files", worktrees: "Worktrees", phone: "Phone", terminal: "Terminal", plan: "Plan" };
 
 /** Tab-strip line icons, drawn on the same 24-unit grid / 1.7 stroke as SidebarIcons. Kept local so the tab strip has no extra imports. */
 const TAB_PATHS: Record<TabKind, ReactNode> = {
@@ -18,13 +18,14 @@ const TAB_PATHS: Record<TabKind, ReactNode> = {
   worktrees: <><circle cx="18" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><path d="M6 3v12" /><path d="M18 9a9 9 0 0 1-9 9" /></>,
   phone: <><rect x="6.5" y="2.5" width="11" height="19" rx="2.5" /><path d="M10.5 18.5h3" /></>,
   plan: <><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" /><path d="M14 3v5h5M9 13h6M9 17h4" /></>,
+  design: <><rect x="3" y="4" width="12" height="10" rx="1.5" /><path d="M7 20h11a2 2 0 0 0 2-2V9" /></>,
   terminal: <><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M7 9l3 3-3 3" /><path d="M12 15h5" /></>,
 };
 
 function TabIcon({ kind }: { kind: TabKind }) {
   return <svg width={14} height={14} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{TAB_PATHS[kind]}</svg>;
 }
-const EMPTY: Partial<Record<TabKind, string>> = { details: "Open a thread to see its details.", artifacts: "Open a thread to see its artifacts." };
+const EMPTY: Partial<Record<TabKind, string>> = { details: "Open a thread to see its details.", artifacts: "Open a thread to see its artifacts.", design: "No design open." };
 
 interface Props {
   state: RightPanelState;
@@ -35,12 +36,14 @@ interface Props {
   taskAttention?: { count: number; details: string };
   /** Pop a tab out into its own window, from its right-click menu. */
   onPopout?: (tabId: string) => void;
+  /** A tool picked from Add tool. The app decides, so a detached Design tab docks instead of duplicating. */
+  onOpenTool?: (kind: TabKind) => void;
   /** A tab dragged out past the window's edge, with where it was dropped. */
   onPopoutDragOut?: (tabId: string, x: number, y: number) => void;
 }
 
 /** The right panel: a row of tabs and the tab in front. Hidden tabs stay mounted so pages and trees keep their place. */
-export function RightPanel({ state, onChange, bodies, onClose, onFull, taskAttention, onPopout, onPopoutDragOut }: Props) {
+export function RightPanel({ state, onChange, bodies, onClose, onFull, taskAttention, onPopout, onPopoutDragOut, onOpenTool }: Props) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [layout, setLayout] = useState<{ fit: TabFit; hidden: string[] }>({ fit: "all", hidden: [] });
@@ -204,7 +207,7 @@ export function RightPanel({ state, onChange, bodies, onClose, onFull, taskAtten
         <hr />
       </>}
       <button role="menuitem" aria-expanded={addOpen} onClick={() => setAddOpen((v) => !v)}><span className="right-panel-menu-glyph">+</span>Add tool<span className="right-panel-menu-key" aria-hidden="true">{addOpen ? "⌄" : "›"}</span></button>
-      {addOpen && addable.map((kind) => <button key={kind} role="menuitem" className="indent" onClick={() => { setMenuOpen(false); onChange(openTab(state, kind, now())); }}><span className="right-panel-menu-glyph"><TabIcon kind={kind} /></span>{TAB_LABEL[kind]}</button>)}
+      {addOpen && addable.map((kind) => <button key={kind} role="menuitem" className="indent" onClick={() => { setMenuOpen(false); if (onOpenTool) onOpenTool(kind); else onChange(openTab(state, kind, now())); }}><span className="right-panel-menu-glyph"><TabIcon kind={kind} /></span>{TAB_LABEL[kind]}</button>)}
       <hr />
       <button role="menuitem" disabled={!canRemove} title={!canRemove && selectedTab ? `${TAB_LABEL[selectedTab.kind]} is a permanent tool` : undefined} onClick={() => { if (!canRemove) return; setMenuOpen(false); onChange(closeTab(state, state.active)); }}><span className="right-panel-menu-glyph">−</span>{selectedTab ? `Remove ${labelOf(selectedTab)}` : "Remove tool"}</button>
       <button role="menuitem" aria-pressed={state.full} onClick={() => { setMenuOpen(false); onFull(!state.full); }}><span className="right-panel-menu-glyph">{state.full ? "⤡" : "⤢"}</span>{state.full ? "Collapse" : "Expand"}</button>

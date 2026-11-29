@@ -228,6 +228,52 @@ test('handoff commands require capability and retain the authenticated assistant
  assert.equal(f.collection.snapshot().selected.hostId,'beta');
 });
 
+test('Alfred sends design source only when attached to the message on the owning machine', async () => {
+  const { publishDesignContext, captureDesignContext } = await import('../src/designContext.ts');
+  const f = fixture();
+  for (const route of Object.values(f.routes)) route.supports = () => true;
+  await f.collection.refresh();
+  const page = 'study/canvas.json';
+  const design = { host: 'local', cwd: '/worktree', designPath: page, pageId: 'home', artboardId: 'phone',
+    selection: { selector: '#save' }, dirty: true, files: { [page]: '{}', 'study/phone.html': '<button id="save">first</button>' } };
+  const clear = publishDesignContext(design);
+  try {
+    const lane = f.collection.lane(ref('mac'));
+    await lane.send('hello');
+    assert.equal(f.calls.at(-1)[2].viewContext?.design, undefined);
+    const attached = captureDesignContext(lane.designRoute, lane.ref.hostId);
+    design.files['study/phone.html'] = 'edited later';
+    await lane.send('Delegate a build from this', attached);
+    const sent = f.calls.at(-1)[2];
+    assert.equal(sent.viewContext.design.explicitlyAttached, true);
+    await assert.rejects(f.collection.lane(ref('beta')).send('Wrong machine', attached), /another machine/);
+    assert.equal(sent.text, 'Delegate a build from this');
+    assert.equal(sent.viewContext.design.host, 'mac');
+    assert.equal(sent.viewContext.design.files['study/phone.html'], '<button id="save">first</button>');
+    assert.equal(sent.viewContext.design.selection.selector, '#save');
+    await f.collection.lane(ref('beta')).send('Other machine');
+    assert.equal(f.calls.at(-1)[2].viewContext?.design, undefined);
+  } finally { clear(); }
+  await f.collection.lane(ref('mac')).send('Design closed');
+  assert.equal(f.calls.at(-1)[2].viewContext?.design, undefined);
+});
+
+test('oversized design pins exact UTF-8 bytes outside the human message', async () => {
+  const { stageDesignContext } = await import('../src/designContext.ts');
+  const source = '☀'.repeat(40_000);
+  const original = {host:'mac',cwd:'/w',designPath:'canvas.json',pageId:'home',artboardId:'mobile',selection:null,dirty:true,
+    files:{'canvas.json':'{}','phone.html':source}};
+  const saved = new Map();
+  const result = await stageDesignContext(original, async (name, bytes) => {
+    saved.set(name, new TextDecoder().decode(bytes));
+    return 'C:\\Deck\\attachments\\' + name;
+  });
+  assert.equal(saved.get(result.attachments['phone.html'].name), source);
+  assert.match(result.attachments['phone.html'].sha256, /^[a-f0-9]{64}$/);
+  assert.equal(result.files['phone.html'], '');
+  assert.equal(original.files['phone.html'], source);
+});
+
 test('pull request cards and Ship it reach only a service that supports them, addressed to the lane’s assistant',async()=>{
  const old=fixture();await old.collection.refresh();old.collection.select(ref('alpha'));const plain=old.collection.lane(ref('alpha'));
  assert.equal(plain.shipOffers,undefined);assert.equal(plain.ship,undefined);assert.equal(plain.cancelShip,undefined);

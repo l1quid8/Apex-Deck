@@ -468,6 +468,8 @@ pub struct PersonalMessage {
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PersonalViewContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design: Option<crate::personal_design::DesignContext>,
     pub host_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused_thread_id: Option<String>,
@@ -1017,10 +1019,22 @@ pub struct PersonalEventView {
 
 impl From<&PersonalEvent> for PersonalEventView {
     fn from(e: &PersonalEvent) -> Self {
+        // Desktop and phone poll this projection. The immutable source stays
+        // with its host event and worker, never duplicating files in UI polls.
+        let source = match &e.source {
+            EventSource::Human { text, view_context: Some(view) } if view.design.is_some() => {
+                EventSource::Human { text: text.clone(), view_context: Some(PersonalViewContext {
+                    host_id: view.host_id.clone(), focused_thread_id: view.focused_thread_id.clone(),
+                    open_thread_ids: view.open_thread_ids.clone(), followed_thread_ids: view.followed_thread_ids.clone(),
+                    design: None,
+                }) }
+            }
+            other => other.clone(),
+        };
         Self {
             id: e.id.clone(),
             request_id: e.request_id.clone(),
-            source: e.source.clone(),
+            source,
             received_at: e.received_at,
             state: e.state,
             attempts: e.attempts,
@@ -1452,10 +1466,15 @@ impl crate::Host {
         self.personal_send_with_context(id, request_id, text, None)
     }
 
-    pub(crate) fn personal_send_with_context(&self, id: &str, request_id: &str, text: &str, view_context: Option<PersonalViewContext>) -> Result<Accepted, String> {
+    pub(crate) fn personal_send_with_context(&self, id: &str, request_id: &str, text: &str, mut view_context: Option<PersonalViewContext>) -> Result<Accepted, String> {
         let text = message_text(text)?;
-        if let Some(view) = &view_context {
+        if let Some(view) = &mut view_context {
             let assistant = self.personal_get(id)?;
+            // Older clients sent ambient editor state even for unrelated chats.
+            if view.design.as_ref().is_some_and(|design| !design.explicitly_attached) {
+                view.design = None;
+            }
+            if let Some(design) = &view.design { design.validate(&assistant.host_id, &self.attachment_dir(id)?)?; }
             if view.host_id != assistant.host_id { return Err("The view context belongs to another machine.".into()); }
             if view.open_thread_ids.len() > 64 || view.followed_thread_ids.len() > 64 || view.open_thread_ids.iter().chain(view.followed_thread_ids.iter()).chain(view.focused_thread_id.iter()).any(|id| id.is_empty() || id.len() > 256) {
                 return Err("The view context contains too many or invalid thread identities.".into());

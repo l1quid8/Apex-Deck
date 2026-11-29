@@ -9,6 +9,7 @@ import { assistantIdentityKey, projectIdentityKey } from "./assistantIdentity.ts
 import type { TaskDelegationTarget, TaskWorkerThreadCreator } from "./taskManagerDelegation.ts";
 import type { PersonalTaskSource, WorkspaceTaskRow } from "./workspaceTasks";
 import type { Backend } from "./backend";
+import { designPlaceOf } from "./rightPanelModel";
 import { ChatPane, type ThreadMenuRequest } from "./ChatPane";
 import type { DashRow } from "./dashboardModel";
 import { detailsOverlay, type DetailsSection } from "./detailsLayout";
@@ -22,6 +23,8 @@ import { SharedBrowser } from "./SharedBrowser";
 import { RightBrowser } from "./RightBrowser";
 import { RightDashboard } from "./RightDashboard";
 import { RightFilesTab } from "./RightFiles";
+import { observeDesignContext } from "./designContext";
+import { DesignPanel } from "./DesignPanel";
 import { RightPhone } from "./RightPhone";
 import { RightWorktreesTab } from "./RightWorktrees";
 import { DEFAULT_LANDING_TEXTURE } from "./settings";
@@ -176,6 +179,10 @@ export function PopoutApp({ token }: { token: string }) {
       off();
     };
   }, [token]);
+
+  useEffect(() => observeDesignContext(design => {
+    void window.apexDeck?.popout?.sendAction(token, { type: "design-context", design }).catch(() => {});
+  }), [token]);
 
   const send = (action: PopoutAction) => {
     window.apexDeck?.popout?.sendAction(token, action).catch(() => {});
@@ -431,6 +438,7 @@ function PaneBody({ snapshot, route, title, ptyId, url, previewSource, openExter
                 focused
                 visible
                 attach
+                onOpenDesign={(path, originCwd = cwd) => send({ type: "open-design", path, cwd: originCwd, host: snapshot.hostId ?? "local" })}
                 workspaceName={bundle.workspaceName || workspaceName}
                 profiles={bundle.profiles}
                 onProfilesChange={profilesChanged}
@@ -567,6 +575,17 @@ function TabBody({ snapshot, backend, route, title, url, rows, taskRows, taskPro
   if (tabKind === "plan") {
     return <div className="right-panel-empty"><p className="muted">This thread's plan is in the main Deck window, where you can approve or stop it.</p><button type="button" className="popout-return" onClick={() => window.close()}>Return to Deck</button></div>;
   }
+  if (tabKind === "design") {
+    // Read through the design's own host when it was pinned there; only fall back to
+    // this window's connection when the tab carries no whole pair.
+    const place = designPlaceOf(snapshot, { cwd: cwd ?? null, host: hostId });
+    let designRoute: Backend | null = route ?? null;
+    if (place.host !== hostId) {
+      // Same rule as App's hostBackend: "local" is the base connection, anything else a saved machine.
+      try { designRoute = place.host === "local" ? backend : backend.machines?.get(place.host) ?? null; } catch { designRoute = null; }
+    }
+    return <DesignPanel key={JSON.stringify([place.host, place.cwd, snapshot.designPath])} active host={place.host} designPath={snapshot.designPath} cwd={place.cwd} backend={designRoute} pinned={place.pinned} />;
+  }
   if (tabKind === "phone") {
     return <RightPhone phone={backend.phone} visible />;
   }
@@ -617,6 +636,7 @@ function TabBody({ snapshot, backend, route, title, url, rows, taskRows, taskPro
                   focused={false}
                   visible={false}
                   attach
+                  onOpenDesign={(path, originCwd = cwd) => send({ type: "open-design", path, cwd: originCwd, ...(hostId ? { host: hostId } : {}) })}
                   workspaceName={bundle.workspaceName || workspaceName}
                   profiles={bundle.profiles}
                   onProfilesChange={profilesChanged}

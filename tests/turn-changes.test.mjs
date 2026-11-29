@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { turnFilesFor } from "../src/turnChanges.ts";
 
+import { messageDedup } from "../src/roomRecovery.ts";
+
 const human = (seq, text = "hi") => ({ seq, speaker: { kind: "human" }, text });
 const bot = (seq, id, text = "done") => ({ seq, speaker: { kind: "bot", id }, text });
 const change = (seq, by, path, added = 1, removed = 0) => ({
@@ -52,4 +54,23 @@ test('failed old-checkout changes cannot attach to the next checkout reply at th
   const changes = [change(2,'opus','same.ts',9),change(3,'opus','same.ts',2)];
   const out=turnFilesFor([human(0),bot(1,'opus'),human(2),bot(3,'opus')],changes,[{seq:2,changeCount:1,from:'/a',to:'/b'}]);
   assert.deepEqual(out.get(3),[{path:'same.ts',added:2,removed:0}]);
+});
+
+test("a design written between consecutive replies stays on its producing reply after restore", () => {
+  const messages = [bot(7, "opus")];
+  const cursor = messageDedup();
+  cursor.restore(messages);
+  const edits = [change(cursor.nextSeq(), "opus", "design/Phone/canvas.json")];
+  assert.equal(turnFilesFor(messages, edits).size, 0);
+  const reply = bot(8, "opus");
+  cursor.accept(reply);
+  assert.equal(cursor.nextSeq(), 9);
+  const complete = [...messages, reply];
+  const live = turnFilesFor(complete, edits);
+  assert.deepEqual([...live.keys()], [8]);
+  assert.deepEqual(live, turnFilesFor(complete, [change(8, "opus", "design/Phone/canvas.json")]));
+  cursor.truncate(8);
+  assert.equal(cursor.nextSeq(), 8);
+  cursor.restore([]);
+  assert.equal(cursor.nextSeq(), 0);
 });

@@ -1,7 +1,7 @@
 // Where a popped-out pane or side-panel tab sat, so it can go back.
 // Pure data + pure functions: no windows, no React, tested on its own.
 
-import type { PanelTab, RightPanelState, TabKind } from "./rightPanelModel.ts";
+import { openDesignTab, type PanelTab, type RightPanelState, type TabKind } from "./rightPanelModel.ts";
 import type { ChipParts } from "./botChip";
 import type { DashboardDestination, DashRow } from "./dashboardModel";
 import type { ServerChoice } from "./PreviewPane";
@@ -76,6 +76,10 @@ export interface PopoutSnapshot {
   /** Side-panel tab kind + url when kind is tab. */
   tabKind?: TabKind;
   url?: string;
+  /** The canvas file a Design tab is showing, so the window opens on the same one. */
+  designPath?: string;
+  designCwd?: string;
+  designHost?: string;
   /** Which project/pane is selected in the main window (Files/Details/Worktrees follow it). */
   activePaneId?: string;
   /** A thread's agents, saved Agents and settings, so a popped chat works like the owner's. */
@@ -134,6 +138,9 @@ export interface TabSpot {
 
 /** What a pop-out asks its owner to do. Starts, closes and saves run in the owner, never in the pop-out. */
 export type PopoutAction =
+  /** A detached Artifacts list asking the owner to open a design in the sidebar. */
+  | { type: "design-context"; design: import("./designContext").DesignContext | null }
+  | { type: "open-design"; path: string; cwd?: string; host?: string }
   | { type: "mount-worktree"; id: string; path: string }
   | { type: "cancel-mount"; id: string }
   | { type: "restart-terminal" }
@@ -219,6 +226,25 @@ export function takeTabOut(panel: RightPanelState, tabId: string): TabTakeout | 
  *  The tab has left the strip, so strip updates alone would lose the navigation. */
 export function retargetPoppedTab<T extends { token: string; tab: PanelTab }>(list: T[], token: string, url: string): T[] {
   return list.map((rec) => (rec.token === token ? { ...rec, tab: { ...rec.tab, url } } : rec));
+}
+
+/** Opening a design while its side-panel tab is popped out docks that window.
+ *  The record carries the new design, so the window that closes and the tab that
+ *  returns agree on which design is selected. */
+export function dockPoppedDesign<T extends { token: string; tab: PanelTab; spot: TabSpot }>(
+  popped: readonly T[],
+  designPath: string,
+  now: number,
+  place?: { cwd?: string | null; host?: string | null },
+): { popped: T[]; closeToken: string | null; apply: (panel: RightPanelState) => RightPanelState } {
+  const rec = popped.find((p) => p.tab.kind === "design");
+  return {
+    popped: rec ? popped.filter((p) => p.token !== rec.token) : [...popped],
+    closeToken: rec?.token ?? null,
+    // A transform, not a new panel: callers hand it to a state setter, so a
+    // bridge callback applies it to whatever the panel is by then.
+    apply: (panel) => openDesignTab(rec ? restoreTab(panel, { ...rec.tab, designPath }, rec.spot) : panel, designPath, now, place),
+  };
 }
 
 /** Put a popped-out tab back where it was, clamped when tabs were added or closed meanwhile. */

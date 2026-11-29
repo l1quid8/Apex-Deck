@@ -127,6 +127,8 @@ export interface Backend {
   pathsExist(targets: string[], cwd: string | null): Promise<boolean[]>;
   /** What is in a folder on the host, for picking one there. Null is the home folder. */
   listFolder(path: string | null): Promise<FolderListing>;
+  designRead(path: string, cwd: string): Promise<string | null>;
+  designSave(path: string, cwd: string, expected: string | null, source: string): Promise<string>;
   fileRead(root: string, path: string): Promise<FilePreview>;
   fileFind(root: string, query: string): Promise<string[]>;
   fileSearch(root: string, query: string, caseSensitive: boolean, folder: string | null): Promise<FileSearchResult>;
@@ -847,6 +849,8 @@ function demoBackend(): Backend {
       else throw new Error("files cannot be opened in the browser demo");
     },
     workspaceRead: async () => null,
+    designRead: async () => null,
+    designSave: async () => { throw new Error("Design saving requires a connected host"); },
     pathsExist: async (targets) => targets.map(() => false),
     listFolder: async () => { throw new Error("folders cannot be listed in the browser demo"); },
     fileRead: async () => { throw new Error("Files can't be read in the browser demo"); },

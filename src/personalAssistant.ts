@@ -127,7 +127,8 @@ export type PersonalLane = {
   /** Why the lane can't be used, such as an older service. */
   problem?: string;
   setUp?: () => Promise<void>;
-  send(text: string): Promise<void>;
+  designRoute?: string;
+  send(text: string, design?: import("./designContext").CapturedDesign): Promise<void>;
   answerResponsibility?(messageId: string, text: string): Promise<void>;
   handoffSelect?(draft: PendingHandoff, selection: HandoffSelection): Promise<HandoffSelectReceipt>;
   handoffOptions?(draftId: string): Promise<HandoffOptions>;

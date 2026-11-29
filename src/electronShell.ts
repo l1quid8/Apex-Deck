@@ -62,6 +62,7 @@ export interface DeckBridge {
     exportFile(name: string, contents: string): Promise<string>;
     /** Render HTML to a PDF in Downloads. Null is not used; failure throws. */
     exportPdf(name: string, html: string): Promise<string>;
+    exportDesign(name: string, html: string, format: "pdf" | "png" | "jpeg", width: number, height: number): Promise<string>;
     /** Write to the exports folder and open in its default app. */
     openArtifact(name: string, contents: string): Promise<void>;
     openExternal(url: string): Promise<void>;

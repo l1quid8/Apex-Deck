@@ -324,6 +324,8 @@ pub enum Command {
     SearchCancel { lane: crate::search::SearchLane },
     FileCreate { root: String, parent: String, name: String, folder: bool },
     FileWrite { root: String, path: String, text: String, expected: Option<String> },
+    DesignRead { path: String, cwd: String },
+    DesignSave { path: String, cwd: String, expected: Option<String>, source: String },
     FileRename { root: String, path: String, name: String },
     FileDuplicate { root: String, path: String },
     FileTrash { root: String, path: String },
@@ -452,7 +454,7 @@ impl Command {
             | ApiQuote { .. } => Policy::OPEN,
             // File
             StartupFolders { .. } | FolderAccept { .. } | FolderWithdraw { .. } | WorkspaceRead { .. } | PathsExist { .. } | FolderList { .. } | FileRead { .. }
-            | FileFind { .. } | FileSearch { .. } | FileCreate { .. } | FileWrite { .. } | FileRename { .. } | FileDuplicate { .. } | FileTrash { .. }
+            | FileFind { .. } | FileSearch { .. } | FileCreate { .. } | FileWrite { .. } | DesignRead { .. } | DesignSave { .. } | FileRename { .. } | FileDuplicate { .. } | FileTrash { .. }
             | WorktreeList { .. } | BotCopiesSetCheck { .. } | WorktreeAdd { .. } | WorktreeRemove { .. } | WorktreeForget { .. } | WorktreePrune { .. } => Policy::OPEN,
             // Pty
             PtySpawn { .. } | PtyList { .. } | PtyRename { .. } | PtyAttach { .. } | PtyWrite { .. } | PtyResize { .. } | PtyKill { .. } => Policy::OPEN,
@@ -1086,6 +1088,8 @@ impl Host {
             SearchCancel { lane } => reply(self.search.cancel(caller.session.as_ref(), lane)?),
             FileCreate { root, parent, name, folder } => reply(self.file_create(root, parent, name, folder).await?),
             FileWrite { root, path, text, expected } => reply(self.file_write(root, path, text, expected).await?),
+            DesignRead { path, cwd } => reply(self.design_read(path, cwd).await?),
+            DesignSave { path, cwd, expected, source } => reply(self.design_save(path, cwd, expected, source).await?),
             FileRename { root, path, name } => reply(self.file_rename(root, path, name).await?),
             FileDuplicate { root, path } => reply(self.file_duplicate(root, path).await?),
             FileTrash { root, path } => reply(self.file_trash(root, path).await?),
@@ -1458,8 +1462,10 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 259);
+        assert_eq!(names.len(), 261);
         for name in [
+            "design_read",
+            "design_save",
             "session_save_layout",
             "search_open",
             "search",

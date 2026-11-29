@@ -79,7 +79,7 @@ const KIND_BY_EXTENSION: Record<string, OutputKind> = {
   html: 'view', htm: 'view', svg: 'view',
 };
 
-const KIND_BY_ARTIFACT: Record<ArtifactKind, OutputKind> = { markdown: 'doc', html: 'view', svg: 'view' };
+const KIND_BY_ARTIFACT: Record<ArtifactKind, OutputKind> = { markdown: 'doc', html: 'view', svg: 'view', design: 'view' };
 
 export const OUTPUT_MARK: Record<OutputKind, string> = { doc: '▤', data: '{}', view: '◇' };
 export const OUTPUT_LABEL: Record<OutputKind, string> = { doc: 'Document', data: 'Data', view: 'View' };

@@ -1,3 +1,4 @@
+import { observeDesignContext, captureDesignContext, publishDesignContext } from '../src/designContext.ts';
 import { historyHookFor } from './helpers/composer-history-hook.mjs';
 import { assistantHistoryTexts } from '../src/composerHistory.ts';
 import { setAssistantComposerField } from '../src/assistantComposerDrafts.ts';
@@ -69,7 +70,7 @@ function harness(props, { effects = false, voice = {} } = {}) {
     const settings = readVoiceSettings(input.settings);
     return { settings, candidates: [], slot: { live: false, look: settings.look }, hint: undefined, who: () => undefined, ...voice };
   };
-  const bindings = { HandoffPillView: HandoffPillStub, HandoffDraftView: HandoffDraftStub, HandoffTaskQuestion: HandoffQuestionStub, HandoffControlConfirmationView: () => null, useShipOffers: () => ({ offers: [], refresh() {} }), ShipOfferCard: () => null, projectTaskKey, useComposerHistory: historyHookFor(hooks), assistantHistoryTexts, PersonalTaskTiming: () => null, assistantConversationMessages, PersonalAlwaysPermission: () => null, taskMessageDeleted, assistantComposerDraftFor, useAssistantComposerDraftState: draftHookFor(hooks), React, Markdown: MarkdownStub, LegacyBadge: LegacyBadgeStub, ...hooks, mergeProjectConversations, replyTarget, laneMentions, mentionedLane, mentionsAll, withoutLaneMentions, PersonalPanels: PersonalPanelsStub, PersonalCall: PersonalCallStub, TaskViewContext, personalTaskGroup, personalTaskKey, ApexAgentMessageActions: ApexAgentMessageActionsStub, ApexAgentReplyQuote: ApexAgentReplyQuoteStub, ApexAgentComposerTools: ApexAgentComposerToolsStub, findTrigger, mentionFor, parseComposer, assistantDisplayName, formatApexAgentQuote, messageStateKey, retryMessageText, LandingTexture: LandingTextureStub, useAssistantVoice, composerButton, withTldr, ThreadComposerBox, ComposerModeControls, VoiceCallBar: VoiceCallBarStub, VoiceCallControls: VoiceCallControlsStub, VoiceCallCapsule: VoiceCallCapsuleStub, VoiceSessionStrip: VoiceSessionStripStub, createPortal: children => children };
+  const bindings = { observeDesignContext, captureDesignContext, HandoffPillView: HandoffPillStub, HandoffDraftView: HandoffDraftStub, HandoffTaskQuestion: HandoffQuestionStub, HandoffControlConfirmationView: () => null, useShipOffers: () => ({ offers: [], refresh() {} }), ShipOfferCard: () => null, projectTaskKey, useComposerHistory: historyHookFor(hooks), assistantHistoryTexts, PersonalTaskTiming: () => null, assistantConversationMessages, PersonalAlwaysPermission: () => null, taskMessageDeleted, assistantComposerDraftFor, useAssistantComposerDraftState: draftHookFor(hooks), React, Markdown: MarkdownStub, LegacyBadge: LegacyBadgeStub, ...hooks, mergeProjectConversations, replyTarget, laneMentions, mentionedLane, mentionsAll, withoutLaneMentions, PersonalPanels: PersonalPanelsStub, PersonalCall: PersonalCallStub, TaskViewContext, personalTaskGroup, personalTaskKey, ApexAgentMessageActions: ApexAgentMessageActionsStub, ApexAgentReplyQuote: ApexAgentReplyQuoteStub, ApexAgentComposerTools: ApexAgentComposerToolsStub, findTrigger, mentionFor, parseComposer, assistantDisplayName, formatApexAgentQuote, messageStateKey, retryMessageText, LandingTexture: LandingTextureStub, useAssistantVoice, composerButton, withTldr, ThreadComposerBox, ComposerModeControls, VoiceCallBar: VoiceCallBarStub, VoiceCallControls: VoiceCallControlsStub, VoiceCallCapsule: VoiceCallCapsuleStub, VoiceSessionStrip: VoiceSessionStripStub, createPortal: children => children };
   const component = new Function(...Object.keys(bindings), `${compiled}\nreturn ApexAgentAll;`)(...Object.values(bindings));
   const replies = [], mutations = [];
   const callbacks = { onReply: async (...args) => { replies.push(args); }, onMutate: async (...args) => { mutations.push(args); }, onSetUp() {}, onClose() {} };
@@ -1196,4 +1197,29 @@ test('real conversation passes lane and project disconnection into its handoff p
    const pill=find(h.render(),n=>n.type===HandoffPillStub);
    assert.ok(pill);assert.equal(pill.props.offline,true);
  }
+});
+
+test('attaching a design in Alfred freezes one revision for one message', async () => {
+  const {lane} = personalLane();
+  const sends = [];
+  lane.ref = {hostId:'mac', assistantId:'alfred'};
+  lane.designRoute = 'local';
+  lane.send = async (...args) => sends.push(args);
+  const h = harness({embedded:true, personal:lane, workspaces:projects, monitors:[monitor('mobile')]}, {effects:true});
+  const design = {host:'local', cwd:'/origin', designPath:'ui/canvas.json', pageId:'home', artboardId:null, selection:null, dirty:true, files:{'ui/canvas.json':'original'}};
+  const close = publishDesignContext(design);
+  try {
+    h.render(); h.flushEffects();
+    find(h.render(), node => node.type === 'button' && textOf(node).includes('Attach design')).props.onClick();
+    design.files['ui/canvas.json'] = 'edited';
+    const send = async message => {
+      find(h.render(), node => node.type === 'textarea').props.onChange({target:{value:message}});
+      find(h.render(), node => node.type === 'form').props.onSubmit({preventDefault() {}});
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    await send('Implement this in Mobile launch');
+    assert.equal(sends[0][1].files['ui/canvas.json'], 'original');
+    await send('Other task');
+    assert.equal(sends[1][1], undefined);
+  } finally { close(); }
 });

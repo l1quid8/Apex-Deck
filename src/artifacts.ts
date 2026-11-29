@@ -2,9 +2,10 @@
 // version. Saved beside the thread in rooms/<id>.artifacts.json; the desktop
 // side treats the file as opaque JSON. See the spec, section 2.
 
-import "./paths.ts";
+import { pathBase } from "./paths.ts";
+import { designName } from "./designId.ts";
 
-export type ArtifactKind = "html" | "svg" | "markdown";
+export type ArtifactKind = "html" | "svg" | "markdown" | "design";
 
 export interface ArtifactVersion {
   /** Its number, from 1: always its position in the list. */
@@ -38,11 +39,11 @@ export type NewVersion = Omit<ArtifactVersion, "n">;
 export const EMPTY_ARTIFACTS: ArtifactFile = { version: 1, artifacts: [] };
 /** The largest version that can be opened, in characters. */
 export const MAX_SOURCE = 512 * 1024;
-export const KIND_LABEL: Record<ArtifactKind, string> = { html: "HTML", svg: "SVG", markdown: "Markdown" };
+export const KIND_LABEL: Record<ArtifactKind, string> = { html: "HTML", svg: "SVG", markdown: "Markdown", design: "Design" };
 
-const KINDS: ArtifactKind[] = ["html", "svg", "markdown"];
-const FALLBACK_TITLE: Record<ArtifactKind, string> = { html: "HTML page", svg: "SVG image", markdown: "Document" };
-const EXTENSION: Record<ArtifactKind, string> = { html: "html", svg: "svg", markdown: "md" };
+const KINDS: ArtifactKind[] = ["html", "svg", "markdown", "design"];
+const FALLBACK_TITLE: Record<ArtifactKind, string> = { html: "HTML page", svg: "SVG image", markdown: "Document", design: "Design" };
+const EXTENSION: Record<ArtifactKind, string> = { html: "html", svg: "svg", markdown: "md", design: "json" };
 
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {});
 
@@ -121,7 +122,11 @@ export function addVersion(file: ArtifactFile, artifactId: string, version: NewV
 
 /** The kind a file can open as, from its extension; null when it can't. */
 export function kindForPath(path: string): ArtifactKind | null {
-  const ext = path.match(/\.([A-Za-z]+)$/)?.[1]?.toLowerCase();
+  // A design is one artifact per folder, opened from the canvas file that names its artboards.
+  if (pathBase(path).toLowerCase() === "canvas.json") return "design";
+  // An artboard belongs to its design. Listing one row per file would bury the design itself.
+  if (/\.dc\.html$/i.test(path)) return null;
+  const ext = pathBase(path).match(/\.([A-Za-z]+)$/)?.[1]?.toLowerCase();
   if (ext === "html" || ext === "htm") return "html";
   if (ext === "svg") return "svg";
   if (ext === "md" || ext === "markdown") return "markdown";
@@ -139,10 +144,15 @@ export function upsertFromFile(file: ArtifactFile, path: string, version: NewVer
   if (existing) {
     const next = addVersion(file, existing.id, version);
     const artifact = next.file.artifacts.find((a) => a.id === existing.id) ?? existing;
+    // Two designs are two rows the same kind: the folder's name is what tells them apart.
+    if (kind === "design" && artifact.title !== designName(path)) {
+      const renamed = { ...artifact, title: designName(path) };
+      return { file: { version: 1, artifacts: next.file.artifacts.map((a) => (a.id === renamed.id ? renamed : a)) }, artifact: renamed, added: next.file !== file };
+    }
     return { file: next.file, artifact, added: next.file !== file };
   }
   const made = addArtifact(file, newId, kind, version);
-  const artifact = { ...made.artifact, path };
+  const artifact = { ...made.artifact, path, ...(kind === "design" ? { title: designName(path) } : {}) };
   return { file: { version: 1, artifacts: [...file.artifacts, artifact] }, artifact, added: true };
 }
 
@@ -225,4 +235,15 @@ export function artifactAutoOpen(): boolean {
 
 export function setArtifactAutoOpen(on: boolean) {
   try { localStorage.setItem(AUTO_OPEN_KEY, on ? "on" : "off"); } catch { /* not saved */ }
+}
+
+/**
+ * Whether something a bot just wrote may open itself beside the chat. It may
+ * when its pane is already open, or when the person has not dismissed it, is
+ * not typing, the window is wide enough to share, and auto-open is on. A
+ * design tab follows the same rule as an artifact: writing one is not consent
+ * to take the screen.
+ */
+export function opensItself(at: { wasOpen: boolean; autoOpen: boolean; dismissed: boolean; typing: boolean; roomy: boolean }): boolean {
+  return at.wasOpen || (at.autoOpen && !at.dismissed && !at.typing && at.roomy);
 }

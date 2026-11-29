@@ -42,6 +42,7 @@ import type { AllowedRule, Curation, NextStep, PlanRun, PlanWindow, RevertPlan, 
 import { resolveMessage, type MessageTarget } from "./globalSearch.ts";
 import { QuickResets } from "./PlanResets";
 import { ArtifactButton, type CodeChoice } from "./ArtifactButton";
+import { DesignChip } from "./DesignChip";
 import { CodeRunBox, RunButton, outputForMessage } from "./CodeRunBox";
 import { commandFrom, isRunnable } from "./codeRun.ts";
 import { useCodeRuns } from "./useCodeRuns.ts";
@@ -50,7 +51,7 @@ import { parseBlocks } from "./markdownText";
 import { ModDock, useMods } from "./ModView";
 import { modHost } from "./mods/host";
 import { ArtifactsPanel, DEFAULT_VIEW, type ArtifactsHost, type PanelView } from "./ArtifactsPanel";
-import { EMPTY_ARTIFACTS, MAX_SOURCE, addArtifact, addVersion, codeChoices, kindForPath, kindOf, pickVersion, readArtifacts, artifactAutoOpen, upsertFromFile, fromReply, type ArtifactFile } from "./artifacts";
+import { EMPTY_ARTIFACTS, MAX_SOURCE, addArtifact, addVersion, codeChoices, kindForPath, kindOf, pickVersion, opensItself, readArtifacts, artifactAutoOpen, upsertFromFile, fromReply, type ArtifactFile } from "./artifacts";
 import { parseServerRequests, resolveServerRequests } from "./serverRequests";
 import { findServerUrls, isLocalHost, normalizeAddress } from "./previewAddress";
 import { applyHistoryChange, historyConfirmation, planHistoryChange, retryBot } from "./threadHistoryActions";
@@ -265,6 +266,8 @@ interface Props {
   details?: DetailsHost;
   /** The side panel's Artifacts tab. Without one the panel sits beside the conversation. */
   artifactsHost?: ArtifactsHost;
+  /** A design opens in the right sidebar's one Design tab, wherever it was opened from. */
+  onOpenDesign?: (designPath: string, originCwd?: string) => void;
   /** A detached Artifacts tab observes the owner's saved file instead of collecting a second copy. */
   followArtifacts?: boolean;
   /** Where the Artifacts and Changes counts render, when the host names the slot itself
@@ -624,7 +627,7 @@ function AgentTile({ name, seed, color, picked, onToggle }: { name: string; seed
 /** No renames to apply: one array, so the default never looks like a change. */
 const NO_RENAMES: CopyRename[] = [];
 
-export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, onOpenTerminal }: Props) {
+export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, onOpenTerminal }: Props) {
   // Hydrate on first display, then keep the DOM so switching chats preserves
   // selection, scroll position, expanded messages and loaded media.
   const transcriptMounted = useRef(visible);
@@ -1277,7 +1280,11 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           break;
         case "changed":
           if (recoveredState?.recovery_seq == null) void durableRecovery.refresh();
-          else setChanges((list) => [...list, { seq: list.length, by: event.id, change: event.change }]);
+          else {
+            // Match the daemon's next transcript position even before React paints.
+            const seq = messageNumbers.nextSeq();
+            setChanges((list) => [...list, { seq, by: event.id, change: event.change }]);
+          }
           written.current.set(event.change.path, event.id);
           break;
         case "allowed_changed":
@@ -2401,12 +2408,18 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     const timer = window.setTimeout(() => setArtifactGlow(0), 2200);
     return () => window.clearTimeout(timer);
   }, [artifactGlow]);
+  const openTurnDesign = onOpenDesign && ((path: string, seq?: number | null) =>
+    onOpenDesign(path, seq == null ? cwd : changeFolder(mountHistory, seq, cwd)));
   const announceArtifact = (artifactId: string, n: number) => {
+    // A design is not a document to read: it opens in the Design tab. Same
+    // checks either way — writing one is not consent to take the screen.
+    const artifact = latestArtifacts.current.artifacts.find((item) => item.id === artifactId);
+    const designPath = artifact?.kind === "design" ? artifact.path : null;
+    const open = () => { if (designPath && openTurnDesign) openTurnDesign(designPath, artifact?.versions.find(version => version.n === n)?.seq); else showVersion(artifactId, n); };
     const typing = Date.now() - lastComposerKey.current < 2000;
-    if (panelWasOpen.current) { showVersion(artifactId, n); return; }
     // In the side panel, only open it where it hides nothing and covers nothing.
     const roomy = artifactsHost ? artifactsHost.free && !artifactsHost.overlay && artifactsHost.target === pane.id : !narrow;
-    if (artifactAutoOpen() && !panelDismissed.current && !typing && roomy) { showVersion(artifactId, n); return; }
+    if (opensItself({ wasOpen: panelWasOpen.current, autoOpen: artifactAutoOpen(), dismissed: panelDismissed.current, typing, roomy })) { open(); return; }
     setUnseenArtifacts((count) => count + 1);
     setArtifactGlow(Date.now());
   };
@@ -4088,7 +4101,8 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                 {(() => {
                   const files = turnFiles.get(entry.message.seq);
                   if (!files?.length) return null;
-                  return <><ChangedFilesStrip files={files} expanded={Boolean(gitMenuRequest && gitCardSeq === entry.message.seq)} onOpenTurn={() => openTurnDiff(entry.message.seq)} />{gitCardSeq === entry.message.seq && <div className="git-changes-slot" ref={setGitCardTarget} />}</>;
+                  const designs = onOpenDesign ? files.filter((file) => kindForPath(file.path) === "design") : [];
+                  return <>{designs.map((design) => <DesignChip key={design.path} path={design.path} onOpen={path => openTurnDesign!(path, entry.message.seq)} />)}<ChangedFilesStrip files={files} expanded={Boolean(gitMenuRequest && gitCardSeq === entry.message.seq)} onOpenTurn={() => openTurnDiff(entry.message.seq)} />{gitCardSeq === entry.message.seq && <div className="git-changes-slot" ref={setGitCardTarget} />}</>;
                 })()}
                 {entry.message.seq === decisionSeq && decisionCard}
                 {inlineSteps && !busy && lastMessage?.seq === entry.message.seq && inlineSteps.by === entry.message.speaker.id &&
@@ -4247,6 +4261,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           onOpenLink={openTarget}
           backend={backend}
           problem={artifactProblem}
+          onOpenDesign={openTurnDesign}
         />
       )}
       {!profileMode && !talkOnly && artifactsHost && dockedHere && artifactsHost.slot && createPortal(
@@ -4266,6 +4281,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           onOpenLink={openTarget}
           backend={backend}
           problem={artifactProblem}
+          onOpenDesign={openTurnDesign}
         />, artifactsHost.slot)}
       {!profileMode && !talkOnly && !(panel && !artifactsHost) && modDock.length > 0 && <ModDock panes={modDock} overlay={narrow} />}
       </div>}

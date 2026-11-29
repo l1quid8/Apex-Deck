@@ -6,6 +6,10 @@ export interface MountBoundary { seq: number; from: string; to: string; note?: s
 export function chatFolder(pane: (Pick<Pane, 'mount'> & {executionPath?: string}) | null | undefined, workspace: Pick<Workspace, 'path'> | null | undefined): string {
   return pane?.executionPath ?? pane?.mount ?? workspace?.path ?? '';
 }
+/** Pin the origin that actually supplied the artifact, including task-owned pane routes. */
+export function designOrigin(pane: (Pick<Pane, 'mount'> & {executionPath?: string; hostId?: string}) | null | undefined, workspace: Pick<Workspace,'path'|'hostId'> | null | undefined) {
+  return {cwd: chatFolder(pane, workspace), host: pane?.hostId ?? workspace?.hostId ?? "local"};
+}
 export function changeFolder(mounts: MountBoundary[], seq: number, cwd: string): string {
   let folder = mounts[0]?.from ?? cwd;
   for (const mount of mounts) { if (seq < mount.seq) break; folder = mount.to; }

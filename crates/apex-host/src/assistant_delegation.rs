@@ -626,6 +626,14 @@ impl crate::host::Host {
             context.notes.retain(|note| note.scope != "assistant");
             contexts.push(serde_json::to_value(context).map_err(|e|e.to_string())?);
         }
+        if let EventSource::Human { view_context: Some(view), .. } = &event.source {
+            if let Some(design) = view.design.as_ref().filter(|d| d.available_to(assistant)) {
+                let evidence = design.evidence();
+                if crate::personal_design::worker_can_read(&evidence, &input.project.host_id, &input.project.cwd) {
+                    contexts.push(json!({"designSnapshot": evidence}));
+                }
+            }
+        }
         plan.preparation.context = Some(json!(contexts));
         let response = self.change_personal(|assistants| {
             let current = assistants.iter().find(|a| a.id == input.assistant_id && a.host_id == reference.host_id).ok_or("Assistant is unavailable.")?;
