@@ -223,7 +223,18 @@ export function DesignLayers({
         return;
       if (m.type === "zoom") {
         const rect = frame.current?.getBoundingClientRect();
-        if (rect && onZoomGesture && [m.x, m.y, m.delta].every(Number.isFinite))
+        // The point is in the frame's own coordinates; only a point on this
+        // artboard may anchor the canvas zoom.
+        if (
+          rect &&
+          onZoomGesture &&
+          zoom > 0 &&
+          [m.x, m.y, m.delta].every(Number.isFinite) &&
+          m.x >= 0 &&
+          m.y >= 0 &&
+          m.x * zoom <= rect.width &&
+          m.y * zoom <= rect.height
+        )
           onZoomGesture(rect.left + m.x * zoom, rect.top + m.y * zoom, m.delta);
         return;
       }

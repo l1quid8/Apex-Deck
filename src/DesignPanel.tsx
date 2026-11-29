@@ -377,6 +377,7 @@ function Editor({
     auto: boolean;
     x: number;
     y: number;
+    pad: { x: number; y: number };
   } | null>(null);
   function rememberView() {
     if (editView.current) return;
@@ -387,6 +388,8 @@ function Editor({
       auto: fitView,
       x: scroll.current?.scrollLeft ?? 0,
       y: scroll.current?.scrollTop ?? 0,
+      // Prototype fits, which clears the leading offset; bring it back too.
+      pad,
     };
   }
   function returnToCanvas() {
@@ -401,6 +404,7 @@ function Editor({
     setBoard(view.board);
     setFitView(view.auto);
     setZoom(view.zoom);
+    setPad(view.pad);
     requestAnimationFrame(() => scroll.current?.scrollTo(view.x, view.y));
   }
   function focusBoard(id: string) {

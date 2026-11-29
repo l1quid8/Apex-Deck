@@ -59,14 +59,65 @@ app.whenReady().then(async () => {
     const gap = JSON.parse(
       await run("JSON.stringify((r=>({x:Math.round(r.left+6),y:Math.round(r.top+6)}))(document.querySelector('.design-scroll').getBoundingClientRect()))"),
     );
+    // Keep zooming out until scrolling is spent and the leading offset is used.
+    const padding = () => run("(s=>s.marginLeft+' '+s.marginTop)(document.querySelector('.design-canvas').style)");
     await wheel(gap, 100, 4);
+    const outAtCorner = await zoom();
+    assert.ok(outAtCorner < pinched, "⌘+wheel on canvas did not zoom out: " + pinched + " -> " + outAtCorner);
+    // Zooming out around the middle of the pane uses up the scroll, then the
+    // leading offset keeps the anchor.
+    const middle = JSON.parse(
+      await run("JSON.stringify((r=>({x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/3)}))(document.querySelector('.design-scroll').getBoundingClientRect()))"),
+    );
+    for (let i = 0; i < 8 && (await padding()) === "0px 0px"; i++) await wheel(middle, 30, 4);
     const out = await zoom();
     assert.ok(out < pinched, "⌘+wheel on canvas did not zoom out: " + pinched + " -> " + out);
     console.log("Cmd+wheel on canvas zoomed out to " + out + "%");
 
+    // Prototype and back keeps the zoomed-out view where it was, including the
+    // leading offset that holds the pointer anchor.
+    const pad = await padding();
+    assert.notEqual(pad, "0px 0px", "zoom-out did not use the leading offset: " + pad);
+    const before = await frame();
+    const segment = (label) =>
+      run("[...document.querySelectorAll('.de-segment button')].find(b=>b.textContent===" + JSON.stringify(label) + ")?.click()");
+    await until("!document.querySelectorAll('.de-segment button')[1].disabled", "Prototype enabled");
+    await segment("Prototype");
+    await until("document.querySelectorAll('.de-segment button')[1].getAttribute('aria-pressed')==='true'", "Prototype on");
+    await delay(200);
+    await segment("Canvas");
+    await until("document.querySelectorAll('.de-segment button')[0].getAttribute('aria-pressed')==='true'", "Canvas on");
+    await delay(300);
+    const after = await frame();
+    assert.equal(await zoom(), out, "Prototype round trip changed zoom");
+    assert.ok(
+      before.every((v, i) => Math.abs(v - after[i]) < 1),
+      "Prototype round trip moved the artboard: " + before + " -> " + after,
+    );
+    console.log("Prototype round trip kept zoom and artboard position");
+
+    // The relay forwards only a zoom's coordinates and delta, and the editor
+    // ignores points outside the artboard.
+    await run("window.__relayed = []; addEventListener('message', e => { if (e.data?.designLayer === 1 && e.data.type === 'zoom') window.__relayed.push(Object.keys(e.data).sort().join(',')); }); true");
+    const forge = (x, y) =>
+      inner().executeJavaScript(
+        "parent.postMessage({designLayer:1,type:'zoom',x:" + x + ",y:" + y + ",delta:-30,id:'0',file:'x.dc.html',values:[1]},'*'); true",
+      );
+    await forge(99999, 10);
+    await forge(-5, 10);
+    await delay(200);
+    assert.equal(await zoom(), out, "a zoom point outside the artboard moved the canvas");
+    await forge(20, 20);
+    await delay(200);
+    assert.ok((await zoom()) > out, "an in-bounds relayed zoom was ignored");
+    const keys = JSON.parse(await run("JSON.stringify(window.__relayed)"));
+    assert.ok(keys.length >= 3 && keys.every((k) => k === "delta,designLayer,generation,type,x,y"), "relay forwarded extra fields: " + keys);
+    console.log("Relay forwards only zoom coordinates and rejects off-board points");
+    const relayedZoom = await zoom();
+
     // Plain scroll pans; it never zooms.
     await wheel(at, 120, 0);
-    assert.equal(await zoom(), out, "plain scroll changed zoom");
+    assert.equal(await zoom(), relayedZoom, "plain scroll changed zoom");
     console.log("Plain scroll left zoom alone");
     wc.debugger.detach();
     win.destroy();

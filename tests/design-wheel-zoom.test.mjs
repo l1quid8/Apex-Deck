@@ -48,6 +48,8 @@ test(
       assert.equal(out.code, 0, out.output);
       assert.match(out.output, /Pinch over artboard zoomed .* around the pointer/);
       assert.match(out.output, /Cmd\+wheel on canvas zoomed out/);
+      assert.match(out.output, /Prototype round trip kept zoom and artboard position/);
+      assert.match(out.output, /Relay forwards only zoom coordinates and rejects off-board points/);
       assert.match(out.output, /Plain scroll left zoom alone/);
     } finally {
       if (original === undefined) delete process.env.DESIGN_TEST_URL;
