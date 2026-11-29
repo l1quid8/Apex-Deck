@@ -8,7 +8,7 @@ import { createServer } from "vite";
 import { runElectronScenario } from "./helpers/electron-test.mjs";
 
 test(
-  "Design selection keeps the Inspector closed and the Inspector overlays the canvas",
+  "Design selection keeps the Inspector closed, the Inspector overlays the canvas, and Play works under Hand",
   { timeout: 120000 },
   async () => {
     const temp = await fs.mkdtemp(path.join(os.tmpdir(), "deck-inspector-"));
@@ -48,6 +48,7 @@ test(
       assert.equal(out.code, 0, out.output);
       assert.match(out.output, /Inspector is-sheet at 460px kept/);
       assert.match(out.output, /Inspector is-side at 720px kept/);
+      assert.match(out.output, /Play received clicks with Hand active/);
     } finally {
       if (original === undefined) delete process.env.DESIGN_TEST_URL;
       else process.env.DESIGN_TEST_URL = original;

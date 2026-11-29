@@ -82,6 +82,41 @@ app.whenReady().then(async () => {
       await until("!document.querySelector('.de-inspector')", "Inspector closed");
       assert.equal(await run("localStorage.getItem('apex-design-inspector-open')"), "false");
       console.log("Inspector " + mode + " at " + width + "px kept " + before);
+      if (width === 460) {
+        // Play must take clicks on the artboard even while Hand is active.
+        await run("[...document.querySelectorAll('button')].find(b=>b.getAttribute('aria-label')==='Hand').click()");
+        await until("document.querySelector('.design-scroll.de-pan')", "Hand tool");
+        await run("[...document.querySelectorAll('.design-board-label button')].find(b=>b.textContent==='Play').click()");
+        await until("[...document.querySelectorAll('.design-board-label button')].some(b=>b.textContent==='Edit')", "Play");
+        await delay(300);
+        const press = JSON.parse(
+          await inner().executeJavaScript(
+            "JSON.stringify((r=>[r.x+r.width/2,r.y+r.height/2])(document.querySelector('button').getBoundingClientRect()))",
+          ),
+        );
+        const frame = JSON.parse(await layout()).board;
+        const target = {
+          x: Math.round(frame[0] + press[0] * scale),
+          y: Math.round(frame[1] + press[1] * scale),
+        };
+        for (let i = 0; i < 30 && !(await inner().executeJavaScript("document.querySelector('button').textContent==='Pressed'")); i++) {
+          for (const type of ["mousePressed", "mouseReleased"])
+            await wc.debugger.sendCommand("Input.dispatchMouseEvent", {
+              type,
+              ...target,
+              button: "left",
+              clickCount: 1,
+              buttons: type === "mousePressed" ? 1 : 0,
+            });
+          await delay(100);
+        }
+        assert.equal(
+          await inner().executeJavaScript("document.querySelector('button').textContent"),
+          "Pressed",
+          "Play ignored the click while Hand was active",
+        );
+        console.log("Play received clicks with Hand active");
+      }
       wc.debugger.detach();
       win.destroy();
     }

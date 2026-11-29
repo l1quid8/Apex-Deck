@@ -67,6 +67,12 @@
 .de-pan .design-board-clip {
   pointer-events: none;
 }
+.de-pan .design-board.is-live .design-board-clip {
+  pointer-events: auto;
+}
+.de-pan .design-board.is-live {
+  cursor: auto;
+}
 .de-grid {
   background-image: radial-gradient(var(--muted) 1px, transparent 1px);
   background-size: 12px 12px;

@@ -369,6 +369,8 @@ function Editor({
   }
   function panStart(e: ReactPointerEvent<HTMLDivElement>) {
     if ((!spacePan && tool !== "hand") || !scroll.current || prototype) return;
+    // A board in Play keeps its own clicks even while Hand is the active tool.
+    if ((e.target as HTMLElement).closest(".design-board.is-live")) return;
     drag.current = {
       x: e.clientX,
       y: e.clientY,
@@ -761,7 +763,9 @@ function Editor({
                   <div
                     key={b.id}
                     className={
-                      "design-board" + (board?.id === b.id ? " selected" : "")
+                      "design-board" +
+                      (board?.id === b.id ? " selected" : "") +
+                      (live ? " is-live" : "")
                     }
                     style={{
                       left: (b.x - bounds.x) * zoom,
