@@ -1,0 +1,155 @@
+import XCTest
+@testable import SpikeCore
+
+final class ActionCheckTests: XCTestCase {
+  let flat = [UInt8](repeating: 40, count: 96 * 60)
+  func view(_ pixels: [UInt8]? = nil, title: String = "Doc", role: String = "AXTextArea", value: Int? = 1, front: Int32 = 7) -> ActionView {
+    ActionView(frontPID: front, frontName: front == 7 ? "TextEdit" : "Open and Save Panel Service", windowID: 3,
+      windowTitle: title, windowCount: 1, focusedElement: 11, focusedRole: role, focusedValue: value, pixels: pixels)
+  }
+  func note(_ action: String, _ before: ActionView, _ after: ActionView) -> String {
+    ActionCheck.note(action: action, target: "TextEdit", targetPID: 7, before: before, after: after)
+  }
+
+  func testVisibleEffectAddsNothing() {
+    var moved = flat; for i in 0..<200 { moved[i] = 200 }
+    XCTAssertEqual(note("scroll", view(flat), view(moved)), "")
+    XCTAssertEqual(note("typing", view(flat, value: 1), view(flat, value: 2)), "")
+    XCTAssertEqual(note("key press", view(flat, title: "Pull requests"), view(flat, title: "New Tab")), "")
+  }
+  func testIdenticalWindowSaysNoVisibleChange() {
+    let text = note("click", view(flat), view(flat))
+    XCTAssertTrue(text.hasPrefix("\nno_visible_change: TextEdit's window"), text)
+    XCTAssertFalse(text.contains("No text field"))
+  }
+  func testCaretBlinkIsNotAChange() {
+    var blink = flat; for i in 0..<10 { blink[i * 96] = 255 }  // 10 of 5,760 pixels
+    XCTAssertFalse(ActionCheck.pixelsDiffer(flat, blink))
+    XCTAssertTrue(note("click", view(flat), view(blink)).contains("no_visible_change"))
+  }
+  func testTypingWithoutTextFieldSaysSo() {
+    let text = note("typing", view(flat, role: "AXWebArea"), view(flat, role: "AXWebArea"))
+    XCTAssertTrue(text.contains("no_visible_change") && text.contains("No text field had focus"), text)
+  }
+  func testAnotherAppInFrontIsReported() {
+    var moved = flat; for i in 0..<200 { moved[i] = 200 }
+    let text = note("click", view(flat), view(moved, front: 9))
+    XCTAssertTrue(text.contains("front_app_changed: Open and Save Panel Service is now in front, not TextEdit"), text)
+    XCTAssertFalse(text.contains("no_visible_change"))
+  }
+  func testNoThumbnailAndNoTextChangeIsUnchecked() {
+    XCTAssertNil(ActionCheck.changed(view(), view()))
+    XCTAssertTrue(note("click", view(), view()).contains("change_not_checked"))
+    XCTAssertEqual(ActionCheck.changed(view(), view(title: "Other")), true)
+  }
+  func testMismatchedThumbnailsCountAsChange() {
+    XCTAssertTrue(ActionCheck.pixelsDiffer(flat, [UInt8](repeating: 40, count: 96 * 61)))
+  }
+
+  /// Runs the shared step order with fakes and records what happened, in order.
+  func run(validate: @escaping () throws -> Void = {}, prepare: @escaping () -> Void = {},
+    act: @escaping () -> Void = {}, state: Box) throws -> (ActionView, ActionView, ActionView?) {
+    var clock = 0.0
+    return try ActionCheck.run(targetPID: 7, validate: validate, focus: { state.log.append("focus"); state.front = 7 },
+      prepare: { state.log.append("prepare"); prepare() },
+      observe: { state.log.append("observe"); return state.current() },
+      act: { state.log.append("act"); act() }, wait: { clock += $0 }, now: { clock })
+  }
+  final class Box {
+    var log = [String](); var front: Int32? = 9; var focused = 11; var value = 1
+    /// Front app for each observation after the baseline, in order (nil: macOS named none);
+    /// `front` once these run out.
+    var frontsAfter = [Int32?]()
+    let flat = [UInt8](repeating: 40, count: 96 * 60)
+    func current() -> ActionView {
+      let observed = log.filter { $0 == "observe" }.count
+      if observed >= 2, observed - 2 < frontsAfter.count { front = frontsAfter[observed - 2] }
+      return ActionView(frontPID: front, frontName: front == nil ? "" : front == 7 ? "TextEdit" : "Spotlight", windowID: 3, windowTitle: "Doc", windowCount: 1, focusedElement: focused,
+        focusedRole: "AXTextField", focusedValue: value, pixels: flat)
+    }
+  }
+  func testRejectedCommandNeverFocuses() {
+    let state = Box()
+    XCTAssertThrowsError(try run(validate: { try InputRequest.key("NotAKey") }, state: state)) {
+      XCTAssertEqual(($0 as? Refusal)?.code, "unsupported_key")
+    }
+    XCTAssertThrowsError(try run(validate: { try InputRequest.scroll(direction: "down", amount: 99) }, state: state))
+    XCTAssertThrowsError(try run(validate: { try InputRequest.point(CGPoint(x: 500, y: 5), in: CGRect(x: 0, y: 0, width: 100, height: 100)) }, state: state))
+    XCTAssertEqual(state.log, [], "a refused command must not bring the app forward")
+    XCTAssertEqual(state.front, 9, "the person's app stays in front")
+  }
+  func testFieldClickIsInsideTheBaseline() throws {
+    // A read-only field: clicking moves focus to it, typing changes nothing.
+    let state = Box()
+    let (before, after, _) = try run(prepare: { state.focused = 42 }, state: state)
+    XCTAssertEqual(Array(state.log.prefix(4)), ["focus", "prepare", "observe", "act"])
+    let text = ActionCheck.note(action: "typing", target: "TextEdit", targetPID: 7, before: before, after: after)
+    XCTAssertTrue(text.contains("no_visible_change"), "focus moved by the click must not hide ignored typing: \(text)")
+  }
+  func testWorkingTypingAfterFieldClickAddsNothing() throws {
+    let state = Box()
+    let (before, after, _) = try run(prepare: { state.focused = 42 }, act: { state.value = 2 }, state: state)
+    XCTAssertEqual(ActionCheck.note(action: "typing", target: "TextEdit", targetPID: 7, before: before, after: after), "")
+  }
+  func testThumbnailUsesTheObservedWindowNotTheFirst() {
+    // Two windows of the same app, front to back; the action observed the second.
+    let windows: [(UInt32, Int32)] = [(10, 7), (20, 7), (20, 8)]
+    let chosen = ActionCheck.thumbnailWindow(windows, windowID: 20, pid: 7, id: { $0.0 }, owner: { $0.1 })
+    XCTAssertEqual(chosen?.0, 20); XCTAssertEqual(chosen?.1, 7)
+    XCTAssertNil(ActionCheck.thumbnailWindow(windows, windowID: 30, pid: 7, id: { $0.0 }, owner: { $0.1 }))
+  }
+  func testOffscreenTypingFieldIsRefusedBeforeFocus() {
+    let state = Box(), window = CGRect(x: 0, y: 0, width: 100, height: 100)
+    XCTAssertThrowsError(try run(validate: { try InputRequest.typing("hi", field: CGPoint(x: 50, y: 400), in: window) }, state: state)) {
+      XCTAssertEqual(($0 as? Refusal)?.code, "point_outside_window")
+    }
+    XCTAssertEqual(state.log, [], "an offscreen field must not bring the app forward")
+    XCTAssertEqual(state.front, 9)
+    XCTAssertNoThrow(try InputRequest.typing("hi", field: CGPoint(x: 50, y: 50), in: window))
+    XCTAssertNoThrow(try InputRequest.typing("hi", field: nil, in: window))
+  }
+  func testThumbnailFollowsTargetWindowNotFocusedDialog() {
+    // A dialog (window 5) holds focus while the action targets the document behind it (window 3).
+    var requested = [UInt32]()
+    let focused = ActionView(windowID: 5, windowTitle: "Dialog")
+    let seen = ActionCheck.observe(focused, targetWindowID: 3) { requested.append($0); return [1, 2, 3] }
+    XCTAssertEqual(requested, [3], "pixels must come from the target window")
+    XCTAssertEqual(seen.windowID, 5, "the focused window stays a separate signal")
+    XCTAssertEqual(seen.pixels, [1, 2, 3])
+  }
+  func testAppThatBrieflyTookTheFrontIsStillReported() throws {
+    // TextEdit is in front, another app takes the front on the first check after the click,
+    // and TextEdit is back by the retry. The window never changes, so the loop retries.
+    let state = Box(); state.frontsAfter = [9, 7]
+    let (before, after, stray) = try run(state: state)
+    XCTAssertEqual(after.frontPID, 7, "the last sample alone would hide the switch")
+    XCTAssertEqual(stray?.frontPID, 9)
+    let text = ActionCheck.note(action: "click", target: "TextEdit", targetPID: 7, before: before, after: after, strayFront: stray)
+    XCTAssertTrue(text.contains("front_app_changed: Spotlight briefly came to the front during this click; TextEdit is in front again"), text)
+    XCTAssertTrue(text.contains("no_visible_change"), text)
+  }
+  func testAppStillInFrontIsNotCalledBrief() throws {
+    let state = Box(); state.frontsAfter = [9]
+    let (before, after, stray) = try run(state: state)
+    let text = ActionCheck.note(action: "click", target: "TextEdit", targetPID: 7, before: before, after: after, strayFront: stray)
+    XCTAssertTrue(text.contains("Spotlight is now in front, not TextEdit"), text)
+    XCTAssertFalse(text.contains("briefly"), text)
+  }
+  func testUnknownFrontSampleDoesNotHideALaterSwitch() throws {
+    // TextEdit → unknown → Spotlight → TextEdit: the unknown sample must not take the slot.
+    let state = Box(); state.frontsAfter = [nil, 9, 7]
+    let (before, after, stray) = try run(state: state)
+    XCTAssertEqual(stray?.frontPID, 9)
+    let text = ActionCheck.note(action: "click", target: "TextEdit", targetPID: 7, before: before, after: after, strayFront: stray)
+    XCTAssertTrue(text.contains("front_app_changed: Spotlight briefly came to the front during this click; TextEdit is in front again"), text)
+  }
+  func testUnknownFinalFrontIsNotCalledBack() throws {
+    // TextEdit → Spotlight → unknown: nothing established that TextEdit came back.
+    let state = Box(); state.frontsAfter = [9, nil]
+    let (before, after, stray) = try run(state: state)
+    XCTAssertNil(after.frontPID)
+    let text = ActionCheck.note(action: "click", target: "TextEdit", targetPID: 7, before: before, after: after, strayFront: stray)
+    XCTAssertTrue(text.contains("front_app_changed: Spotlight came to the front during this click, and the app in front now couldn't be determined"), text)
+    XCTAssertFalse(text.contains("in front again"), text)
+  }
+}

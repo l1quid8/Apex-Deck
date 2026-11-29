@@ -1,0 +1,142 @@
+import Foundation
+import CoreGraphics
+
+/// What the target looked like just before or just after an action. Cheap to take:
+/// a few accessibility reads and, when Screen Recording allows, a tiny greyscale thumbnail.
+public struct ActionView: Equatable {
+  public var frontPID: Int32?
+  public var frontName: String
+  public var windowID: UInt32?
+  public var windowTitle: String
+  public var windowCount: Int
+  /// Hash of the focused element, consistent with CFEqual.
+  public var focusedElement: Int?
+  public var focusedRole: String
+  public var focusedValue: Int?
+  public var selection: [Int]?
+  /// Greyscale thumbnail of the target window, or nil if it could not be captured.
+  public var pixels: [UInt8]?
+  public init(frontPID: Int32? = nil, frontName: String = "", windowID: UInt32? = nil, windowTitle: String = "",
+    windowCount: Int = 0, focusedElement: Int? = nil, focusedRole: String = "", focusedValue: Int? = nil,
+    selection: [Int]? = nil, pixels: [UInt8]? = nil) {
+    self.frontPID = frontPID; self.frontName = frontName; self.windowID = windowID; self.windowTitle = windowTitle
+    self.windowCount = windowCount; self.focusedElement = focusedElement; self.focusedRole = focusedRole
+    self.focusedValue = focusedValue; self.selection = selection; self.pixels = pixels
+  }
+}
+
+/// Argument checks that need no app, run before anything is brought to the front,
+/// so a refused command never interrupts the person.
+public enum InputRequest {
+  public static let buttons: Set<String> = ["left", "right", "middle"]
+  public static func point(_ p: CGPoint, in frame: CGRect) throws {
+    guard p.x.isFinite, p.y.isFinite, frame.contains(p) else { throw Refusal("point_outside_window") }
+  }
+  public static func click(button: String, count: Int) throws {
+    guard buttons.contains(button), (1...3).contains(count) else { throw Refusal("invalid_arguments") }
+  }
+  public static func scroll(direction: String, amount: Int) throws {
+    guard ["up", "down", "left", "right"].contains(direction), (1...20).contains(amount) else { throw Refusal("invalid_arguments") }
+  }
+  public static func type(_ text: String) throws {
+    guard text.utf16.count <= 65_536 else { throw Refusal("invalid_arguments") }
+  }
+  /// Typing, plus the field it clicks first when one was named.
+  public static func typing(_ text: String, field: CGPoint?, in frame: CGRect) throws {
+    try type(text)
+    if let field { try point(field, in: frame) }
+  }
+  @discardableResult
+  public static func key(_ name: String) throws -> (UInt16, UInt64) {
+    guard let (code, flags) = Policy.key(name) else { throw Refusal("unsupported_key") }
+    guard !Policy.blockedShortcut(code: code, flags: flags) else { throw Refusal("shortcut_blocked") }
+    return (code, flags)
+  }
+}
+
+/// Decides whether an action did anything, so a reply never claims a success it can't see.
+public enum ActionCheck {
+  /// The order every checked action runs in. Validation comes before focus, so a refusal leaves
+  /// the front app alone. The baseline is taken after `prepare` (such as clicking a field before
+  /// typing), so that step's own effect can't stand in for the action's. `strayFront` is the first
+  /// sample after the action that identified an app other than the target in front, kept even when
+  /// a later sample replaces it, so an app that came forward and went away again is still reported.
+  /// A sample where macOS named no front app is unknown, not a switch, and never takes that slot.
+  public static func run(targetPID: Int32, validate: () throws -> Void, focus: () throws -> Void, prepare: () throws -> Void,
+    observe: () -> ActionView, act: () throws -> Void, wait: (Double) -> Void, now: () -> Double) throws
+    -> (before: ActionView, after: ActionView, strayFront: ActionView?) {
+    try validate()
+    try focus()
+    try prepare()
+    let before = observe()
+    try act()
+    let until = now() + 1
+    wait(0.25)
+    var after = observe()
+    func stray(_ view: ActionView) -> Bool { view.frontPID.map { $0 != targetPID } ?? false }
+    var strayFront = stray(after) ? after : nil
+    // Pages and menus can take a moment to react; only "nothing changed" is worth waiting out.
+    while changed(before, after) == false, now() < until {
+      wait(0.2)
+      after = observe()
+      if strayFront == nil, stray(after) { strayFront = after }
+    }
+    return (before, after, strayFront)
+  }
+  /// Adds the thumbnail to an accessibility view. Pixels always come from the action's target
+  /// window; a dialog holding focus is a separate signal (`windowID`), never the one photographed.
+  public static func observe(_ view: ActionView, targetWindowID: UInt32, thumbnail: (UInt32) -> [UInt8]?) -> ActionView {
+    var view = view
+    view.pixels = thumbnail(targetWindowID)
+    return view
+  }
+  /// The thumbnail window: the exact window the view observed, never just the app's first one.
+  public static func thumbnailWindow<W>(_ windows: [W], windowID: UInt32, pid: Int32,
+    id: (W) -> UInt32, owner: (W) -> Int32?) -> W? {
+    windows.first { id($0) == windowID && owner($0) == pid }
+  }
+  public static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
+  /// A blinking caret or antialiasing jitter is not a change; a scrolled page or new text is.
+  public static func pixelsDiffer(_ a: [UInt8], _ b: [UInt8]) -> Bool {
+    guard a.count == b.count, !a.isEmpty else { return true }
+    let moved = zip(a, b).reduce(0) { $0 + (abs(Int($1.0) - Int($1.1)) > 12 ? 1 : 0) }
+    return moved * 1000 > a.count * 3  // more than 0.3% of the thumbnail
+  }
+  /// true: something changed. false: nothing did. nil: the accessibility view matched and
+  /// there was no thumbnail to compare, so this can't tell.
+  public static func changed(_ before: ActionView, _ after: ActionView) -> Bool? {
+    if before.windowID != after.windowID || before.windowTitle != after.windowTitle
+      || before.windowCount != after.windowCount || before.focusedElement != after.focusedElement
+      || before.focusedRole != after.focusedRole || before.focusedValue != after.focusedValue
+      || before.selection != after.selection { return true }
+    guard let a = before.pixels, let b = after.pixels else { return nil }
+    return pixelsDiffer(a, b)
+  }
+  /// Lines to add to an action's reply. Empty when the action visibly worked in the target.
+  /// `strayFront` is a sample that saw another app in front even if `after` no longer does.
+  public static func note(action: String, target: String, targetPID: Int32, before: ActionView, after: ActionView,
+    strayFront: ActionView? = nil) -> String {
+    var lines = [String]()
+    if let front = after.frontPID, front != targetPID {
+      let name = after.frontName.isEmpty ? "another app" : after.frontName
+      lines.append("front_app_changed: \(name) is now in front, not \(target). The input may have gone to \(name), or \(target) opened something that runs as a separate app.")
+    } else if let stray = strayFront, let front = stray.frontPID, front != targetPID {
+      let name = stray.frontName.isEmpty ? "another app" : stray.frontName
+      if after.frontPID == targetPID {
+        lines.append("front_app_changed: \(name) briefly came to the front during this \(action); \(target) is in front again. The input may have gone to \(name).")
+      } else {
+        lines.append("front_app_changed: \(name) came to the front during this \(action), and the app in front now couldn't be determined. The input may have gone to \(name).")
+      }
+    }
+    switch changed(before, after) {
+    case .some(false):
+      var line = "no_visible_change: \(target)'s window looked the same afterwards, so this \(action) may not have reached anything."
+      if action == "typing", !textRoles.contains(before.focusedRole) { line += " No text field had focus; click one first." }
+      lines.append(line)
+    case .none:
+      lines.append("change_not_checked: no screenshot was possible (Screen Recording off?) and the window's text didn't change.")
+    case .some(true): break
+    }
+    return lines.map { "\n" + $0 }.joined()
+  }
+}

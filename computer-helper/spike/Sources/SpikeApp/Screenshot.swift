@@ -50,6 +50,43 @@ final class WindowScreenshot {
     }
   }
 
+  /// A small greyscale thumbnail of one on-screen window of the app, for telling whether
+  /// an action changed anything. Nil when it can't be taken; never prompts for permission.
+  func thumbnail(id: String, app: NSRunningApplication, windowID: UInt32) -> [UInt8]? {
+    guard CGPreflightScreenCaptureAccess(), !app.isHidden else { return nil }
+    let deadline = ProcessInfo.processInfo.systemUptime + 1
+    let pid = app.processIdentifier
+    guard let available: SCShareableContent = try? wait(id, deadline: deadline, start: { done in
+      SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { value, error in
+        if let value = value, error == nil { done(.success(value)) } else { done(.failure(Refusal("unavailable"))) }
+      }
+    }) else { return nil }
+    // The exact window the action observed; another window of the same app must not stand in.
+    guard let selected = ActionCheck.thumbnailWindow(available.windows, windowID: windowID, pid: pid,
+      id: { $0.windowID }, owner: { $0.owningApplication?.processID }),
+      selected.frame.width >= 8, selected.frame.height >= 8 else { return nil }
+    let width = 96, height = max(8, min(192, Int((96 * selected.frame.height / selected.frame.width).rounded())))
+    let filter = SCContentFilter(desktopIndependentWindow: selected)
+    let configuration = SCStreamConfiguration()
+    configuration.width = width; configuration.height = height
+    configuration.showsCursor = false
+    configuration.capturesAudio = false
+    configuration.ignoreShadowsSingleWindow = true
+    guard let image: CGImage = try? wait(id, deadline: deadline, start: { done in
+      SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { image, error in
+        if let image = image, error == nil { done(.success(image)) } else { done(.failure(Refusal("unavailable"))) }
+      }
+    }) else { return nil }
+    var pixels = [UInt8](repeating: 0, count: width * height)
+    let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
+      guard let context = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+        bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+      context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+      return true
+    }
+    return drawn ? pixels : nil
+  }
+
   /// One window lookup and one capture. No accessibility reads happen here.
   func capture(id: String, target: WindowTarget, snapshot: String) throws -> ([String: Any], ScreenshotScope) {
     try ScreenshotPolicy.guarded(latch: latch, id: id) {
