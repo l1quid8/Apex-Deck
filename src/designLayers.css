@@ -393,9 +393,94 @@
 .dl-inspector button.dl-color-trigger:focus-visible,
 .dl-inspector button.dl-swatch:focus-visible,
 .dl-inspector button.dl-color-clear:focus-visible,
-.dl-inspector input.dl-slider:focus-visible {
+.dl-inspector input.dl-slider:focus-visible,
+.dl-inspector .dl-image-row input:focus-visible,
+.dl-inspector button.dl-image-upload:focus-visible,
+.dl-inspector button.dl-image-clear:focus-visible {
   outline: 2px solid var(--accent, #80ceca);
   outline-offset: 1px;
+}
+/* Compact image field: preview thumbnail, editable text/URL input, native
+   Upload button, and Clear action. Prefixed with `.dl-inspector` so `.de-editor button`
+   cannot inflate padding or crush the controls. */
+.dl-image {
+  grid-template-columns: 1fr;
+  gap: 3px;
+  margin: 7px 0;
+}
+.dl-image-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.dl-image-preview {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 5px;
+  overflow: hidden;
+  flex: 0 0 auto;
+  border: 1px solid var(--line, #555);
+  background:
+    repeating-conic-gradient(#7774 0% 25%, #fff2 0% 50%) 50% / 8px 8px;
+  color: var(--muted, #999);
+}
+.dl-image-preview.is-empty {
+  background: var(--panel-2, #181818);
+}
+.dl-image-preview img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.dl-inspector .dl-image-row input[type="text"] {
+  flex: 1 1 72px;
+  min-width: 0;
+  height: 26px;
+  padding: 2px 6px;
+  line-height: 1.4;
+  font-family: var(--mono, ui-monospace, monospace);
+}
+.dl-inspector button.dl-image-upload {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--line, #555);
+  background: var(--panel-2, #181818);
+  color: var(--text, #eee);
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  cursor: pointer;
+}
+.dl-inspector button.dl-image-upload:hover {
+  border-color: color-mix(in srgb, var(--accent, #80ceca) 55%, var(--line, #555));
+}
+.dl-inspector button.dl-image-clear {
+  width: 24px;
+  height: 26px;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid var(--line, #555);
+  background: transparent;
+  color: var(--text, #eee);
+  font-size: 14px;
+  line-height: 1;
+  flex: 0 0 auto;
+  cursor: pointer;
+}
+.dl-inspector button.dl-image-clear:hover {
+  border-color: var(--danger, #f87171);
+  color: var(--danger, #f87171);
+}
+.dl-image-error {
+  font-size: 11px;
+  color: var(--danger, #f87171);
 }
 .dl-outline {
   display: grid;

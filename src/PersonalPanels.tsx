@@ -102,9 +102,9 @@ function settingsPatch(a: PersonalAssistantRecord, d: Draft): Partial<PersonalSe
 }
 
 /** One panel for the personal assistant: tabs on top, one scrollable view below. */
-export type PersonalPanelsProps = { lane: PersonalLane; initial?: PanelName; initialProject?: ProjectRef; delegatedTasks?: AssistantTask[]; onClose: () => void; embedded?: boolean; onOpenBrowser?: () => void };
+export type PersonalPanelsProps = { lane: PersonalLane; initial?: PanelName; initialProject?: ProjectRef; delegatedTasks?: AssistantTask[]; onClose: () => void; embedded?: boolean; onOpenBrowser?: () => void; pickLocalFolder?: () => Promise<string | null> };
 
-export function PersonalPanels({ lane, initial = 'activity', initialProject, delegatedTasks = [], onClose, embedded = false, onOpenBrowser }: PersonalPanelsProps) {
+export function PersonalPanels({ lane, initial = 'activity', initialProject, delegatedTasks = [], onClose, embedded = false, onOpenBrowser, pickLocalFolder }: PersonalPanelsProps) {
   const ownerKey = JSON.stringify([lane.ref?.hostId ?? lane.assistant?.hostId, lane.ref?.assistantId ?? lane.assistant?.id]);
   const [panel, setPanel] = useState<PanelName>(initial);
   const [notebooks, setNotebooks] = useState<Record<string, string>>(initialProject ? { [ownerKey]: JSON.stringify([initialProject.hostId, initialProject.workspaceId, initialProject.cwd]) } : {});
@@ -487,7 +487,16 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
     const github = connectors.find((item) => item.kind === 'github');
     const googleOn = connectors.some((item) => (item.kind === 'gmail' || item.kind === 'drive') && item.connected);
     const browser = connectors.find((item) => item.kind === 'browser');
-    const signIn = typeof window === 'undefined' ? undefined : (window as unknown as { apexDeck?: { googleSignIn?: (args: { clientId: string; clientSecret: string }) => Promise<{ refreshToken: string }> } }).apexDeck?.googleSignIn;
+    const desktopBridge = typeof window === 'undefined'
+      ? undefined
+      : (window as unknown as {
+          apexDeck?: {
+            googleSignIn?: (args: { clientId: string; clientSecret: string }) => Promise<{ refreshToken: string }>;
+            shell?: { pickPath?: (kind: 'directory' | 'file', title: string) => Promise<string | null> };
+          };
+        }).apexDeck;
+    const signIn = desktopBridge?.googleSignIn;
+    const browseFolder = pickLocalFolder ?? (desktopBridge?.shell?.pickPath ? () => desktopBridge.shell!.pickPath!('directory', 'Choose a folder') : undefined);
     const GOOGLE_KEYS = ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'GOOGLE_REFRESH_TOKEN'];
     return (
       <>
@@ -500,6 +509,7 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
             if (value) void run(() => lane.linkThisMac!(value));
           }}>
             <input aria-label={`Folder on ${LOCAL_HOST_REFERENCE}`} value={folder} onChange={(event) => setFolder(event.target.value)} />
+            {browseFolder && <button type="button" disabled={locked} onClick={() => void browseFolder().then((picked) => { if (picked) setFolder(picked); }).catch(() => {})}>Browse…</button>}
             <button type="submit" disabled={locked || !folder.trim()}>Let assistant use {LOCAL_HOST_REFERENCE}</button>
           </form>
         )}

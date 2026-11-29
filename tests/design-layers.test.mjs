@@ -47,6 +47,9 @@ test(
       // pass as a green run.
       assert.match(result.output, /unparseable colour falls back to plain text field/, result.output);
       assert.match(result.output, /theme colour writes to the artboard root/, result.output);
+      assert.match(result.output, /background-image upload embeds data URL with preview and compact summary/, result.output);
+      assert.match(result.output, /img Image source upload writes data URL src/, result.output);
+      assert.match(result.output, /Theme image upload writes url\(data:\.\.\.\) to artboard root/, result.output);
     } finally {
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));

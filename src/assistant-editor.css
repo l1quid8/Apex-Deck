@@ -35,6 +35,9 @@
 .assistant-editor .assistant-setting-row input[type=range]{padding:0;height:auto}
 .assistant-editor .voice-pick{display:flex;align-items:center;gap:8px;max-width:62%;min-width:0}
 .assistant-editor .assistant-setting-row .voice-pick select{max-width:100%;width:auto;flex:1}
+.assistant-editor .assistant-setting-row .assistant-folder-input{display:flex;align-items:center;gap:6px;max-width:66%;min-width:0;flex:0 1 280px}
+.assistant-editor .assistant-setting-row .assistant-folder-input input{width:auto;max-width:none;flex:1 1 auto;min-width:0}
+.assistant-editor .assistant-setting-row .assistant-folder-input button{height:31px;padding:0 10px;border:1px solid var(--line);border-radius:6px;background:var(--panel-2,var(--raised));color:var(--text);font-size:12px;white-space:nowrap;flex:0 0 auto;cursor:pointer}
 .assistant-tools-nav{flex-wrap:wrap}
 .assistant-create-summary{color:var(--text);font-size:11px;overflow-wrap:anywhere}
 .assistant-editor-create .assistant-avatar-details{padding:0;min-width:0}

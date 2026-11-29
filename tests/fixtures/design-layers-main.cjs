@@ -319,6 +319,100 @@ app
       () => js('document.querySelector("#source").textContent.includes("--accent: #00aaff")'),
       "theme colour writes to the artboard root",
     );
+    // Image pickers: upload PNG into background-image, verify compact summary
+    // + thumbnail without stuffing base64 into the text input, reject non-images,
+    // verify <img> Image source upload + clear, and verify Theme image variable.
+    const uploadFile = (selector, name, type, bytes) =>
+      js(`(() => {
+        const input = document.querySelector(${JSON.stringify(selector)});
+        if (!input) throw new Error('missing file input: ' + ${JSON.stringify(selector)});
+        const dt = new DataTransfer();
+        dt.items.add(new File([new Uint8Array(${JSON.stringify(bytes)})], ${JSON.stringify(name)}, { type: ${JSON.stringify(type)} }));
+        input.files = dt.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+    const tinyPngBytes = [
+      137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+      0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196,
+      137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 255, 255, 63,
+      0, 5, 254, 2, 254, 167, 53, 129, 132, 0, 0, 0, 0, 73, 69, 78,
+      68, 174, 66, 96, 130,
+    ];
+    await press(".dl-inspector nav button:nth-of-type(1)");
+    await js(`(() => {
+      const details = Array.from(document.querySelectorAll('.dl-inspector details')).find(d => d.querySelector('summary')?.textContent === 'Fill and effects');
+      if (details) details.open = true;
+    })()`);
+    await until(
+      () => js('!!document.querySelector(\'[aria-label="Upload background-image"]\')'),
+      "background-image shows native upload control",
+    );
+    await uploadFile('[aria-label="background-image image file"]', "hero.png", "image/png", tinyPngBytes);
+    await until(
+      () =>
+        js(
+          '/background-image:\\s*url\\((?:&quot;|["\'])?data:image\\/png;base64,/.test(document.querySelector("#source").textContent) && document.querySelector(\'[aria-label="background-image"]\')?.value === "" && /^Embedded PNG/.test(document.querySelector(\'[aria-label="background-image"]\')?.placeholder || "") && !!document.querySelector(".dl-image-preview img")',
+        ),
+      "background-image upload embeds data URL with preview and compact summary",
+    );
+    // Focusing and blurring without editing must keep the embedded image intact.
+    await js(`(() => { const input = document.querySelector('[aria-label="background-image"]'); input.focus(); input.blur(); })()`);
+    await delay(60);
+    assert.equal(
+      await js('/background-image:\\s*url\\((?:&quot;|["\'])?data:image\\/png;base64,/.test(document.querySelector("#source").textContent)'),
+      true,
+    );
+    // Reject non-image files with an inline alert without mutating the artboard.
+    await uploadFile('[aria-label="background-image image file"]', "notes.txt", "text/plain", [104, 105]);
+    await until(
+      () => js('document.querySelector(".dl-image-error")?.textContent.includes("Choose an image file")'),
+      "non-image upload shows inline validation error",
+    );
+    await press('[aria-label="Clear background-image"]');
+    await until(
+      () => js('!document.querySelector("#source").textContent.includes("background-image:")'),
+      "Clear removes background-image",
+    );
+    // Add an <img> and a Theme image variable via Code, then upload into both.
+    await press(".dl-inspector nav button:nth-of-type(3)");
+    await setField(
+      "Artboard HTML",
+      '<!doctype html><html lang="en"><head><style>:root{--hero-image: ;}body{margin:0}img{width:80px;height:80px;display:block}</style></head><body><img data-layer-name="Photo" alt="Sample"></body></html>',
+    );
+    await press(".dl-inspector nav button:nth-of-type(2)");
+    await until(
+      () => js('Array.from(document.querySelectorAll(".dl-outline button")).some(b => b.textContent.includes("Photo"))'),
+      "img layer appears in Outline",
+    );
+    await js(`Array.from(document.querySelectorAll(".dl-outline button")).find(b => b.textContent.includes("Photo")).click()`);
+    await press(".dl-inspector nav button:nth-of-type(1)");
+    await until(
+      () =>
+        js(
+          '!!document.querySelector(\'[aria-label="Upload Image source"]\') && !document.querySelector(\'textarea[aria-label="Text"]\')',
+        ),
+      "img element offers Image source picker without meaningless Text field",
+    );
+    await uploadFile('[aria-label="Image source image file"]', "photo.png", "image/png", tinyPngBytes);
+    await until(
+      () => js('document.querySelector("#source").textContent.includes(\'src="data:image/png;base64,\')'),
+      "img Image source upload writes data URL src",
+    );
+    await press('[aria-label="Clear Image source"]');
+    await until(
+      () => js('!document.querySelector("#source").textContent.includes("data:image/png;base64,")'),
+      "Clear removes img src",
+    );
+    await press(".dl-inspector nav button:nth-of-type(5)");
+    await until(
+      () => js('!!document.querySelector(\'[aria-label="Upload --hero-image"]\')'),
+      "Theme image variable offers upload control",
+    );
+    await uploadFile('[aria-label="--hero-image image file"]', "banner.png", "image/png", tinyPngBytes);
+    await until(
+      () => js('/--hero-image:\\s*url\\((?:&quot;|["\'])?data:image\\/png;base64,/.test(document.querySelector("#source").textContent)'),
+      "Theme image upload writes url(data:...) to artboard root",
+    );
     app.exit(0);
   })
   .catch((error) => {
