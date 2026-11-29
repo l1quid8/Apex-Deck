@@ -166,6 +166,72 @@ app.whenReady().then(async () => {
       assert.equal(await run("localStorage.getItem('" + key + "')"), null);
       console.log("Inspector " + mode + " grip resized " + start[axis] + " -> " + dragged[axis] + "px at " + width + "px");
 
+      if (width === 460) {
+        // Dragging a live colour control through many values must merge into
+        // one undo step instead of flooding the 40-step history. One Cmd/Ctrl+Z
+        // returns to the colour before the drag, and earlier undo steps survive.
+        const boardHtml = () => run("fixture.context()?.files[fixture.artboard] || ''");
+        await until("!!document.querySelector('[aria-label=\"color #635bdb\"]')", "colour swatches");
+        await run("document.querySelector('[aria-label=\"background-color #80ceca\"]').click()");
+        await until(
+          "fixture.context()?.files[fixture.artboard]?.includes('background-color: rgb(128, 206, 202)')",
+          "prior background edit",
+        );
+        await delay(550);
+        await run("document.querySelector('[aria-label=\"color #635bdb\"]').click()");
+        await until(
+          "fixture.context()?.files[fixture.artboard]?.includes('color: rgb(99, 91, 219)')",
+          "pre-drag colour edit",
+        );
+        await delay(550);
+        await run(`(() => {
+          const slider = document.querySelector('[aria-label="color opacity"]');
+          const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          slider.focus();
+          for (let v = 99; v >= 50; v--) {
+            setValue.call(slider, String(v));
+            slider.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+        })()`);
+        await until(
+          "fixture.context()?.files[fixture.artboard]?.includes('color: rgba(99, 91, 219, 0.5)')",
+          "dragged opacity applied",
+        );
+        // Cmd+Z directly on the focused range slider undoes the whole drag.
+        await run(
+          "document.querySelector('[aria-label=\"color opacity\"]').dispatchEvent(new KeyboardEvent('keydown',{key:'z',metaKey:true,bubbles:true}))",
+        );
+        await until(
+          "fixture.context()?.files[fixture.artboard]?.includes('color: rgb(99, 91, 219)')",
+          "one Cmd+Z restored pre-drag colour",
+        );
+        const afterFirstUndo = await boardHtml();
+        assert.ok(
+          !afterFirstUndo.includes("rgba(99, 91, 219"),
+          "first Cmd+Z left intermediate drag alpha: " + afterFirstUndo,
+        );
+        assert.ok(
+          afterFirstUndo.includes("background-color: rgb(128, 206, 202)"),
+          "first Cmd+Z lost earlier edit: " + afterFirstUndo,
+        );
+        // Earlier undo steps were not pushed out by the 50-tick drag.
+        await run(
+          "document.querySelector('.design-panel').dispatchEvent(new KeyboardEvent('keydown',{key:'z',metaKey:true,bubbles:true}))",
+        );
+        await until(
+          "!fixture.context()?.files[fixture.artboard]?.includes('rgb(99, 91, 219)') && fixture.context()?.files[fixture.artboard]?.includes('background-color: rgb(128, 206, 202)')",
+          "second Cmd+Z restored state before colour pick",
+        );
+        await run(
+          "document.querySelector('.design-panel').dispatchEvent(new KeyboardEvent('keydown',{key:'z',metaKey:true,bubbles:true}))",
+        );
+        await until(
+          "!fixture.context()?.files[fixture.artboard]?.includes('background-color')",
+          "third Cmd+Z restored original board",
+        );
+        console.log("Rapid colour opacity drag coalesced into one Cmd+Z undo step");
+      }
+
       await toggle();
       await until("!document.querySelector('.de-inspector')", "Inspector closed");
       assert.equal(await run("localStorage.getItem('apex-design-inspector-open')"), "false");

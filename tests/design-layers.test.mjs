@@ -45,6 +45,7 @@ test(
       assert.equal(result.code, 0, result.output);
       // The fixture reports each check; an early exit with no output must not
       // pass as a green run.
+      assert.match(result.output, /unparseable colour falls back to plain text field/, result.output);
       assert.match(result.output, /theme colour writes to the artboard root/, result.output);
     } finally {
       server.closeAllConnections();

@@ -588,15 +588,22 @@ function Editor({
         if (!e.currentTarget.contains(e.relatedTarget)) setSpacePan(false);
       }}
       onKeyDown={(e) => {
-        if (
-          e.defaultPrevented ||
-          (e.target as HTMLElement).closest(
-            "input,textarea,select,[contenteditable=true]",
-          )
-        )
-          return;
+        if (e.defaultPrevented) return;
+        const target = e.target as HTMLElement;
         const key = e.key.toLowerCase(),
           mod = e.metaKey || e.ctrlKey;
+        const input = target.closest("input") as HTMLInputElement | null;
+        const nonTextInput =
+          input && ["range", "color", "checkbox", "radio"].includes(input.type);
+        if (
+          target.closest("input,textarea,select,[contenteditable=true]")
+        ) {
+          if (!historical && mod && key === "z" && nonTextInput) {
+            e.preventDefault();
+            work.travel(e.shiftKey ? "redo" : "undo");
+          }
+          return;
+        }
         if (e.code === "Space" && e.target === panel.current) {
           e.preventDefault();
           setSpacePan(true);

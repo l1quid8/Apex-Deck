@@ -53,6 +53,7 @@ test(
       // exits early with no output must not pass as green.
       assert.match(out.output, /is-sheet grip resized \d+ -> \d+px at 460px/);
       assert.match(out.output, /is-side grip resized \d+ -> \d+px at 720px/);
+      assert.match(out.output, /Rapid colour opacity drag coalesced into one Cmd\+Z undo step/);
     } finally {
       if (original === undefined) delete process.env.DESIGN_TEST_URL;
       else process.env.DESIGN_TEST_URL = original;

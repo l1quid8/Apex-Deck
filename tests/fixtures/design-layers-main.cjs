@@ -189,7 +189,7 @@ app
         "found " + label,
       );
       await js(
-        `(()=>{const f=document.querySelector('[aria-label="${label}"]');f.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(f,${JSON.stringify(value)});f.dispatchEvent(new Event('input',{bubbles:true}));f.blur();})()`,
+        `(()=>{const f=document.querySelector('[aria-label="${label}"]');const proto=f.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;f.focus();Object.getOwnPropertyDescriptor(proto,'value').set.call(f,${JSON.stringify(value)});f.dispatchEvent(new Event('input',{bubbles:true}));f.blur();})()`,
       );
     };
     const headingStyle = (property) =>
@@ -237,6 +237,23 @@ app
     );
     await press('[aria-label="border-color none"]');
     await until(async () => !(await headingStyle("border-color")), "none clears the colour");
+    // Unparseable colours (oklch, var(), multi-side border-color) stay plain
+    // text fields so touching opacity cannot overwrite them with black.
+    await press(".dl-inspector nav button:nth-of-type(4)");
+    await setField("Inline CSS", "color: oklch(0.6 0.15 240);");
+    await press(".dl-inspector nav button:nth-of-type(1)");
+    await until(
+      () =>
+        js(
+          'document.querySelector(\'[aria-label="color"]\')?.value === "oklch(0.6 0.15 240)" && !document.querySelector(\'[aria-label="color swatch"]\') && !document.querySelector(\'[aria-label="color opacity"]\')',
+        ),
+      "unparseable colour falls back to plain text field",
+    );
+    await setField("color", "#635bdb");
+    await until(
+      () => js('!!document.querySelector(\'[aria-label="color swatch"]\')'),
+      "parseable colour restores the picker",
+    );
     // Theme: a colour variable gets the same picker and writes through to root.
     await press('.dl-inspector nav button:nth-of-type(5)');
     await until(

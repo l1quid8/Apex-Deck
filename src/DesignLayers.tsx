@@ -689,13 +689,16 @@ export function DesignLayers({
   }
   function styles(keys: string[]) {
     return keys.map((k) => {
-      const slot = colorSlot(k);
-      if (slot)
+      const value = selectedNode?.style.getPropertyValue(k) || css[k] || "";
+      // Only show the colour picker when the property is unset or parses into
+      // hex + alpha; leave oklch(), var(), gradients, and multi-side shorthands
+      // as plain text fields so touching opacity cannot overwrite them with black.
+      if (colorSlot(k) && (value === "" || parseColor(value) !== null))
         return (
           <ColorField
             key={k}
             label={k}
-            value={selectedNode?.style.getPropertyValue(k) || css[k] || ""}
+            value={value}
             apply={(v) => setColor(k, v)}
           />
         );
@@ -703,7 +706,7 @@ export function DesignLayers({
         <Field
           key={k}
           label={k}
-          value={selectedNode?.style.getPropertyValue(k) || css[k] || ""}
+          value={value}
           apply={(v) => update((el) => el.style.setProperty(k, v))}
         />
       );
