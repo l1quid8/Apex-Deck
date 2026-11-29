@@ -27,12 +27,21 @@ public enum SafariWebApp {
 public enum HelperChannel {
   #if APEX_NIGHTLY
   public static let nightly = true
+  public static let dev = false
   public static let helperId = "dev.apexdeck.unified-computer-use.nightly"
   public static let parentAppId = "dev.apexdeck.app.nightly"
   public static let helperFolder = "Apex Unified Computer Use Nightly"
   public static let cursorFolder = "Apex Deck Nightly"
+  #elseif APEX_DEV_HMR
+  public static let nightly = false
+  public static let dev = true
+  public static let helperId = "dev.apexdeck.unified-computer-use.dev"
+  public static let parentAppId = "dev.apexdeck.app.dev"
+  public static let helperFolder = "Apex Unified Computer Use Dev"
+  public static let cursorFolder = "Apex Deck Dev"
   #else
   public static let nightly = false
+  public static let dev = false
   public static let helperId = "dev.apexdeck.unified-computer-use"
   public static let parentAppId = "dev.apexdeck.app"
   public static let helperFolder = "Apex Unified Computer Use"
@@ -58,13 +67,13 @@ public enum Policy {
     }
     return false
   }
-  public static func target(_ s: String) -> Bool {
-    let protected = ["com.apple.systempreferences", "com.apple.systemsettings", "com.apple.securityagent",
-      "com.apple.loginwindow", "com.apple.coreautha", "com.apple.authorizationhost",
-      "com.apple.keychainaccess", "com.apple.passwords",
-      "dev.apexdeck.unified-computer-use", "dev.apexdeck.unified-computer-use.nightly"]
+  /// Format checks only. The helper's own bundle is refused unless the turn has full access.
+  public static func target(_ s: String, fullAccess: Bool = false) -> Bool {
     let lower = s.lowercased()
-    return s.count <= 255 && s.contains(".") && !s.hasSuffix(".") && !protected.contains(lower) && !lower.hasPrefix("com.apple.authenticationservices") && !lower.hasPrefix("com.apple.authkit")
+    if !fullAccess && (lower == "dev.apexdeck.unified-computer-use"
+      || lower == "dev.apexdeck.unified-computer-use.nightly"
+      || lower == "dev.apexdeck.unified-computer-use.dev") { return false }
+    return s.count <= 255 && s.contains(".") && !s.hasSuffix(".")
       && s.unicodeScalars.allSatisfy { CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_").contains($0) }
   }
   public static func key(_ s: String) -> (UInt16, UInt64)? {

@@ -40,22 +40,6 @@ final class CursorOverlayTests: XCTestCase {
     CursorOverlay.shared.cleanup()
   }
 
-  func testOverlayDoesNotUseNativeControlsIndex() {
-    // Blocker 2: bot element number is index into EngineSnapshot.refs, not
-    // Snapshot.controls. Verify that CursorOverlayIntegration.showForElement is
-    // deprecated and Server no longer calls it for engine actions.
-    // This test ensures rectForControl would be wrong if misused:
-    // Suppose native controls count 5, engine refs count 10, element=8.
-    // native controls[7] would be out of bounds or wrong element.
-    let nativeCount = 5
-    let engineRefsCount = 10
-    let element = 8
-    XCTAssertTrue(element <= engineRefsCount)
-    XCTAssertTrue(element > nativeCount, "element beyond native count should be invalid for old logic")
-    // Old logic would have guard failed and fallback to focus, which is wrong.
-    // New logic shows at actual engine target, not via rectForControl.
-  }
-
   func testToggleDoesNotAffectEngine() {
     CursorOverlaySettings.isEnabled = true
     XCTAssertTrue(CursorOverlaySettings.isEnabled)

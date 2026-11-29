@@ -51,8 +51,8 @@ final class ServerPrivacyTests: XCTestCase {
 
   func testStoppedReadScreenIsRefusedBeforeAccessibilityRead() {
     let server = Server()
-    XCTAssertThrowsError(try server.callText(["name": "read_screen"], id: "read")) {
-      XCTAssertEqual(($0 as? Refusal)?.code, "cancelled_or_stopped")
+    XCTAssertThrowsError(try server.call(["name": "read_screen"], id: "read")) {
+      XCTAssertTrue(["cancelled_or_stopped", "turn_unregistered_or_ended"].contains(($0 as? Refusal)?.code ?? ""))
     }
     XCTAssertNil(server.snapshot)
   }

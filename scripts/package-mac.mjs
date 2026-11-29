@@ -135,8 +135,7 @@ function main() {
   const cliSigned = spawnSync('/usr/bin/codesign', cliSigningArgs(identity, activeChannel), { stdio: 'inherit' });
   if (cliSigned.error) throw cliSigned.error;
   if (cliSigned.status !== 0) throw new Error('CLI signing failed; refusing to package');
-  // The native engine is statically linked into the signed permission holder.
-  // Build it here so a DMG cannot silently contain an obsolete external spike.
+  // Build the signed permission holder here so a DMG cannot silently contain an obsolete helper.
   mkdirSync(resolve('build'), { recursive: true });
   const staging = mkdtempSync(resolve('build/.computer-use-'));
   let nightlyStaging = null;

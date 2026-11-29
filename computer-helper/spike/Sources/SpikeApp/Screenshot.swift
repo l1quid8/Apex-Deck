@@ -34,9 +34,8 @@ private final class CaptureResult<T> {
 
 @available(macOS 14.2, *)
 final class WindowScreenshot {
-  let ax: Accessibility
   let latch: Latch
-  init(ax: Accessibility, latch: Latch) { self.ax = ax; self.latch = latch }
+  init(latch: Latch) { self.latch = latch }
 
   private func wait<T>(_ id: String, deadline: Double,
                        start: (@escaping (Result<T, Error>) -> Void) -> Void) throws -> T {
@@ -51,75 +50,33 @@ final class WindowScreenshot {
     }
   }
 
-  private func guardWindow(_ s: Snapshot, _ id: String, title: String, frame: CGRect,
-                           deadline: Double) throws {
-    Thread.current.threadDictionary["axDeadline"] = deadline
-    defer { Thread.current.threadDictionary.removeObject(forKey: "axDeadline") }
-    try latch.check(id)
-    try ax.validate(s)
-    guard s.screenshotSafe, let window = s.window, pid(window) == s.app.processIdentifier,
-      safe(window), rect(window) == frame, string(window, kAXTitleAttribute) == title,
-      !s.app.isTerminated, s.app.launchDate == s.launch,
-      ProcessInfo.processInfo.systemUptime < deadline else { throw Refusal("window_changed_or_protected") }
-    try latch.check(id)
-  }
-
-  private func candidates(_ content: SCShareableContent) -> [ScreenshotWindow] {
-    // Metadata only; this is not a display capture. A missing sharing-state
-    // record is unknown, never permission to include that window.
-    let info = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
-    return content.windows.map { window in
-      let records = info.filter { ($0[kCGWindowNumber as String] as? UInt32) == window.windowID }
-      let record = records.count == 1 ? records.first : nil
-      let sharing = record?[kCGWindowSharingState as String] as? Int
-      let owner = window.owningApplication
-      let visible = window.isOnScreen && window.windowLayer == 0
-      let metadataPID = record?[kCGWindowOwnerPID as String] as? Int32
-      let metadataFrame = (record?[kCGWindowBounds as String] as? [String: Any]).flatMap {
-        CGRect(dictionaryRepresentation: $0 as CFDictionary)
-      }
-      return ScreenshotWindow(id: window.windowID, pid: owner?.processID ?? 0,
-        bundle: owner?.bundleIdentifier ?? "", title: window.title ?? "", frame: window.frame,
-        safe: visible && ScreenshotPolicy.readableSharingState(sharing) && metadataPID == owner?.processID && metadataFrame == window.frame)
-    }
-  }
-
-  func capture(id: String, bind: (Snapshot) throws -> Snapshot) throws -> (Snapshot, [String: Any], ScreenshotScope) {
-    // Like any reading, input can't refuse this. Pixel safety is rechecked around the capture,
-    // and keeping the start count means an overlapped image can't be acted on.
-    let epoch = latch.state().0
-    return try ScreenshotPolicy.guarded(latch: latch, id: id) {
-      guard ax.trusted() else {
+  /// One window lookup and one capture. No accessibility reads happen here.
+  func capture(id: String, target: WindowTarget, snapshot: String) throws -> ([String: Any], ScreenshotScope) {
+    try ScreenshotPolicy.guarded(latch: latch, id: id) {
+      guard AXIsProcessTrustedWithOptions(
+        [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: false] as CFDictionary)
+      else {
         throw Refusal("Accessibility is off. In System Settings → Privacy & Security → Accessibility, enable the exact Unified Computer Use.app; relaunch it if macOS requires.")
       }
       // Preflight is deliberately nonprompting and precedes all SCK requests.
       guard CGPreflightScreenCaptureAccess() else {
         throw Refusal("Screen Recording is off. In System Settings → Privacy & Security → Screen & System Audio Recording (Screen Recording on older macOS), enable the exact Unified Computer Use.app; relaunch it if macOS requires. No permission prompt was requested.")
       }
-      let deadline = ProcessInfo.processInfo.systemUptime + 8
-      let observation = try ax.capture(epoch: epoch)
       // Nothing tells us which apps keep a minimized window's frame current. Chromium doesn't.
-      if let window = observation.window, BackgroundSupport.isMinimized(window) || observation.app.isHidden {
-        throw Refusal("minimized_stale_image")
+      if BackgroundSupport.isMinimized(target.window) || target.app.isHidden {
+        throw Refusal("minimized_or_hidden_window")
       }
-      guard observation.screenshotSafe, let window = observation.window,
-        pid(window) == observation.app.processIdentifier, let frame = rect(window),
-        let number = windowNumber(window)
-      else { throw Refusal("window_missing_foreign_protected_or_incomplete") }
-      let title = string(window, kAXTitleAttribute) ?? ""
-      try guardWindow(observation, id, title: title, frame: frame, deadline: deadline)
-      func content() throws -> SCShareableContent {
-        try wait(id, deadline: deadline) { done in
-          SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { value, error in
-            if let value = value, error == nil { done(.success(value)) }
-            else { done(.failure(Refusal("shareable_window_metadata_unavailable"))) }
-          }
+      let deadline = ProcessInfo.processInfo.systemUptime + 5
+      let pid = target.app.processIdentifier
+      let available: SCShareableContent = try wait(id, deadline: deadline) { done in
+        SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { value, error in
+          if let value = value, error == nil { done(.success(value)) }
+          else { done(.failure(Refusal("shareable_window_metadata_unavailable"))) }
         }
       }
-      let available = try content()
-      let chosen = try ScreenshotPolicy.select(candidates(available), id: number, pid: observation.app.processIdentifier, frame: frame)
-      guard let selected = available.windows.first(where: { $0.windowID == chosen.id }),
-        let size = ScreenshotPolicy.dimensions(width: frame.width, height: frame.height)
+      guard let selected = available.windows.first(where: {
+        $0.windowID == target.windowID && $0.owningApplication?.processID == pid
+      }), let size = ScreenshotPolicy.dimensions(width: target.frame.width, height: target.frame.height)
       else { throw Refusal("window_identity_unavailable") }
       let filter = SCContentFilter(desktopIndependentWindow: selected)
       filter.includeMenuBar = false
@@ -129,30 +86,23 @@ final class WindowScreenshot {
       configuration.capturesAudio = false
       configuration.includeChildWindows = false
       configuration.ignoreShadowsSingleWindow = true
-      try guardWindow(observation, id, title: title, frame: frame, deadline: deadline)
       let image: CGImage = try wait(id, deadline: deadline) { done in
         SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { image, error in
           if let image = image, error == nil { done(.success(image)) }
           else { done(.failure(Refusal("selected_window_capture_failed"))) }
         }
       }
-      try guardWindow(observation, id, title: title, frame: frame, deadline: deadline)
-      let current = try ScreenshotPolicy.select(candidates(try content()), id: number, pid: chosen.pid, frame: frame)
-      guard current.id == chosen.id else { throw Refusal("window_replaced") }
+      try latch.check(id)
       let jpeg = try ScreenshotPolicy.encode(image)
-      let fresh = try ax.capture(epoch: observation.epoch)
-      guard fresh.screenshotSafe, same(fresh.window, observation.window), fresh.launch == observation.launch,
-        fresh.app.processIdentifier == chosen.pid, fresh.document == observation.document
-      else { throw Refusal("window_changed_or_protected") }
-      try guardWindow(fresh, id, title: title, frame: frame, deadline: deadline)
       guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
         let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
         let width = properties[kCGImagePropertyPixelWidth as String] as? Int,
         let height = properties[kCGImagePropertyPixelHeight as String] as? Int else { throw Refusal("image_geometry_unavailable") }
-      // Bound to the engine so numbered controls stay usable after a screenshot.
-      let bound = try bind(fresh)
-      let scope = ScreenshotScope(snapshot: bound.id, windowID: chosen.id, frame: frame, width: width, height: height)
-      return (bound, try ScreenshotPolicy.reply(text: bound.output, snapshot: bound.id, window: chosen, jpeg: jpeg), scope)
+      let window = ScreenshotWindow(id: target.windowID, pid: pid, bundle: target.app.bundleIdentifier ?? "",
+        title: target.title, frame: target.frame, safe: true)
+      let scope = ScreenshotScope(snapshot: snapshot, windowID: target.windowID, frame: target.frame, width: width, height: height)
+      let text = "snapshot: \(snapshot)\napp: \(window.bundle)\nwindow: \"\(target.title)\""
+      return (try ScreenshotPolicy.reply(text: text, snapshot: snapshot, window: window, jpeg: jpeg), scope)
     }
   }
 }

@@ -11,7 +11,21 @@ final class CursorOverlay: NSObject {
   static let shared = CursorOverlay()
 
   private let lock = NSLock()
-  private var windows: [NSWindow] = []
+  private var windows: [NSWindow] = [] { didSet { publishWindowNumbers() } }
+  /// Window numbers of the pass-through pointer overlay, readable from any thread.
+  private static let numbersLock = NSLock()
+  private static var numbers: Set<Int> = []
+
+  /// True when a window number belongs to the click-through pointer overlay, not a real helper prompt.
+  static func isOverlayWindow(_ number: Int) -> Bool {
+    numbersLock.lock(); defer { numbersLock.unlock() }
+    return numbers.contains(number)
+  }
+
+  private func publishWindowNumbers() {
+    let current = Set(windows.map(\.windowNumber))
+    Self.numbersLock.lock(); Self.numbers = current; Self.numbersLock.unlock()
+  }
   private var hideWork: DispatchWorkItem?
   private var generation: Int = 0
 

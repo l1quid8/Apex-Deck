@@ -1,0 +1,40 @@
+import AppKit
+import XCTest
+import SpikeCore
+@testable import SpikeApp
+
+/// Drives a real app through the helper's tool path. It moves the real pointer and brings the
+/// app forward, so it only runs when APEX_LIVE_NATIVE names a bundle ID.
+final class NativeLiveTests: XCTestCase {
+  private func liveServer(_ bundle: String) throws -> Server {
+    let server = Server()
+    let turn: [String: Any] = ["threadId": "thread", "participantId": "agent", "turnToken": String(repeating: "b", count: 64),
+      "enabled": true, "effectiveAccess": "full", "grantScope": "scope"]
+    _ = try server.turns.register(turn, control: -1)
+    server.activeState.token = try server.turns.bind(turn, latch: server.latch)
+    server.latch.setTap(true)
+    server.ax.targetBundle = bundle
+    server.activeState.target = bundle
+    return server
+  }
+  private func text(_ result: [String: Any]) -> String {
+    ((result["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+  }
+  func testReadScreenshotClickAndTypeThroughTheToolPath() throws {
+    guard let bundle = ProcessInfo.processInfo.environment["APEX_LIVE_NATIVE"] else { throw XCTSkip("live only") }
+    let server = try liveServer(bundle)
+    let started = ProcessInfo.processInfo.systemUptime
+    let reading = text(try server.call(["name": "read_screen", "arguments": [:]], id: "r1"))
+    print("LIVE read_screen", bundle, "ms", Int((ProcessInfo.processInfo.systemUptime - started) * 1000), "bytes", reading.utf8.count)
+    XCTAssertTrue(reading.hasPrefix("snapshot: "))
+    guard #available(macOS 14.2, *) else { return }
+    let shot = try server.call(["name": "get_screenshot", "arguments": [:]], id: "s1")
+    let scope = try XCTUnwrap(server.activeState.imageScope)
+    XCTAssertEqual((shot["content"] as? [[String: Any]])?.last?["type"] as? String, "image")
+    let clicked = try server.call(["name": "click_point", "arguments": ["snapshot": scope.snapshot, "x": Double(scope.width) / 2, "y": Double(scope.height) / 2]], id: "c1")
+    XCTAssertTrue(text(clicked).hasPrefix("clicked"))
+    XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.bundleIdentifier, bundle, "the target comes to the front")
+    let pressed = try server.call(["name": "press_key", "arguments": ["snapshot": scope.snapshot, "key": "Escape"]], id: "k1")
+    XCTAssertTrue(text(pressed).hasPrefix("pressed"))
+  }
+}

@@ -6,9 +6,12 @@ final class ClientSession {
   let latch = Latch()
   var token: String?
   var target = ""
+  /// The last screenshot's pixel mapping and the window it showed.
   var imageScope: ScreenshotScope?
+  var imageTarget: WindowTarget?
+  /// The last read_screen, whose numbered elements `click`, `scroll` and `type_text` can name.
   var snapshot: Snapshot?
-  let engine = EngineSession()
+  func clearObservations() { imageScope = nil; imageTarget = nil; snapshot = nil }
   /// The bot chose Deck's own browser. Guarded by the server's `activeLock`.
   var usingBrowser = false
 }
@@ -25,7 +28,7 @@ final class Server {
   let promptsDisplay = AppPromptsDisplay()
   let browser = BrowserBroker()
   lazy var activity = ActivityTap(latch)
-  var input: Input { Input(ax: ax, latch: latch) }
+  var input: Input { Input(ax: ax, latch: latch, fullAccess: turns.isFullAccess(activeState.token)) }
   let queue = DispatchQueue(label: "unified-computer.actions")
   let lease = ActionLease()
   let output = NSLock()
@@ -33,7 +36,6 @@ final class Server {
   var activeID: String?
   var activeState = ClientSession()
   var snapshot: Snapshot? { get { activeState.snapshot } set { activeState.snapshot = newValue } }
-  var engineSession: EngineSession { activeState.engine }
   var fd: Int32 = -1
   var showDialog: (() -> Void)?
   var showSetup: (() -> Void)?
@@ -124,7 +126,7 @@ final class Server {
       if let token = state.token { _ = lease.release(token) }
       activity.remove(listener)
       shutdown(client, SHUT_RDWR)
-      queue.async { state.imageScope = nil; state.snapshot = nil; state.engine.invalidate(); close(client) }
+      queue.async { state.clearObservations(); close(client) }
     }
     // Only the daemon sends frames as large as a screenshot.
     Wire.lines(fd: client, limit: authenticated ? Wire.screenshotResponseLineLimit : Wire.requestLineLimit) { data in
@@ -263,11 +265,6 @@ final class Server {
       if busy { self.queue.async { self.fail(id, "action_busy", client) }; return }
       self.queue.async {
         self.activeState = state
-        state.engine.authorization = { [weak server = self, weak clientState = state] in
-          guard let server = server, let state = clientState, let token = state.token else { throw Refusal("helper_unavailable") }
-          try server.turns.check(token)
-          if try server.turns.canControl(token) { try server.lease.check(token) }
-        }
         defer { self.activeLock.lock(); self.activeID = nil; self.activeLock.unlock() }
         do {
           try self.turns.check(state.token)
@@ -282,24 +279,13 @@ final class Server {
           if tool == "request_app" { self.activeLock.lock(); state.usingBrowser = false; self.activeLock.unlock() }
           _ = Wire.publishScreenshot(["jsonrpc": "2.0", "id": id, "result": result], fd: client, output: self.output,
             check: { try self.replyCheck(state, request) },
-            invalidate: { state.imageScope = nil; state.snapshot = nil; state.engine.invalidate(); state.latch.stop() })
+            invalidate: { state.clearObservations(); state.latch.stop() })
         } catch let error as Refusal {
-          let code = state.engine.failureCode(error.code)
-          if EngineSession.keepsObservation(tool: params["name"] as? String ?? "", code: code) {
-            CursorOverlayIntegration.cleanupOnStop()
-            self.fail(id, code, client)
-            return
-          }
-          state.imageScope = nil; state.snapshot = nil; state.engine.invalidate()
-          if let note = EngineSession.deliveredNote(code, tool: params["name"] as? String ?? "") {
-            CursorOverlayIntegration.hideAfterAction()
-            self.response(id, ["content": [["type": "text", "text": note]]], client)
-            return
-          }
+          // A refusal never invalidates the last screenshot or reading: the window check
+          // before the next action decides whether they still apply.
           CursorOverlayIntegration.cleanupOnStop()
-          self.fail(id, code, client)
+          self.fail(id, error.code, client)
         } catch {
-          state.imageScope = nil; state.snapshot = nil; state.engine.invalidate()
           CursorOverlayIntegration.cleanupOnStop()
           self.fail(id, "internal_error", client)
         }
@@ -354,15 +340,45 @@ final class Server {
       return prompt.decision() ?? .denied
     }
   }
-  func observe(id: String, epoch: UInt64? = nil) throws -> Snapshot {
-    try checkProofHost()
-    // Without a held epoch this is a plain reading, which input never refuses. It records
-    // the count from its start, so input that overlaps it still blocks acting on it.
-    let expected = epoch ?? latch.state().0
-    try latch.check(id, epoch: epoch)
-    let fresh = try ax.capture(epoch: expected)
-    try latch.check(id, epoch: epoch)
-    return fresh
+  /// Everything an action needs from the turn before it touches the app.
+  private func controlToken() throws -> String {
+    guard let token = activeState.token, try turns.canControl(token) else { throw Refusal("observation_only_access") }
+    return token
+  }
+  /// The window the last observation showed, if it is still where it was; otherwise the app's current window.
+  private func currentTarget() throws -> WindowTarget {
+    if let known = activeState.imageTarget ?? activeState.snapshot?.target, (try? ax.verify(known)) != nil { return known }
+    return try ax.window()
+  }
+  /// Optional "button": absent means left; any other non-string is a caller error, not a silent default.
+  private func clickButton(_ args: [String: Any]) throws -> String {
+    guard let raw = args["button"] else { return "left" }
+    guard let button = raw as? String else { throw Refusal("invalid_arguments") }
+    return button
+  }
+  /// Optional "clicks": absent means 1; must be a whole JSON number (not a boolean or fraction).
+  private func clickCount(_ args: [String: Any]) throws -> Int {
+    guard let raw = args["clicks"] else { return 1 }
+    guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+      let count = Int(exactly: number.doubleValue) else { throw Refusal("invalid_arguments") }
+    return count
+  }
+  private func imagePoint(_ args: [String: Any], x: String, y: String) throws -> (CGPoint, WindowTarget) {
+    guard let scope = activeState.imageScope, let target = activeState.imageTarget,
+      args["snapshot"] as? String == scope.snapshot else { throw Refusal("screenshot_required; call get_screenshot and use its image_snapshot") }
+    guard let px = (args[x] as? NSNumber)?.doubleValue, let py = (args[y] as? NSNumber)?.doubleValue else { throw Refusal("invalid_arguments") }
+    return (try scope.point(x: px, y: py), target)
+  }
+  private func elementPoint(_ args: [String: Any]) throws -> (CGPoint, WindowTarget) {
+    guard let s = activeState.snapshot, args["snapshot"] as? String == s.id else { throw Refusal("reading_required; call read_screen and use its snapshot") }
+    guard let number = args["element"] as? Int, number >= 1, number <= s.elements.count else { throw Refusal("invalid_element") }
+    let frame = s.elements[number - 1].frame
+    guard frame.width > 0, frame.height > 0 else { throw Refusal("element_has_no_frame; use get_screenshot and click_point") }
+    return (CGPoint(x: frame.midX, y: frame.midY), s.target)
+  }
+  private func done(_ text: String, _ extra: String = "") -> [String: Any] {
+    CursorOverlayIntegration.hideAfterAction()
+    return ["content": [["type": "text", "text": text + extra + "\nTake a screenshot or read_screen before acting on anything that may have changed."]]]
   }
   func call(_ params: [String: Any], id: String) throws -> [String: Any] {
     try turns.check(activeState.token)
@@ -370,24 +386,30 @@ final class Server {
     let name = params["name"] as? String ?? ""
     let args = params["arguments"] as? [String: Any] ?? [:]
     guard let token = activeState.token else { throw Refusal("turn_unregistered_or_ended") }
-    if name == "click_point" { try lease.check(token) }
+    let full = turns.isFullAccess(token)
     if name != "list_apps", try turns.canControl(token), try lease.claim(token) {
       activity.invalidateObservations()
     }
     if name == "list_apps" {
       guard args.isEmpty else { throw Refusal("unexpected_arguments") }
-      let apps = NSWorkspace.shared.runningApplications.filter { NativeAppCandidates.includes($0) && Policy.target($0.bundleIdentifier ?? "") }
+      let apps = NSWorkspace.shared.runningApplications.filter { NativeAppCandidates.includes($0) && Policy.target($0.bundleIdentifier ?? "", fullAccess: full) }
       let rows = [["app": BrowserBroker.resource, "name": BrowserBroker.name]] + apps.prefix(100).map { ["app": $0.bundleIdentifier ?? "", "name": $0.localizedName ?? ""] }
       let bytes = try JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys])
       return ["content": [["type": "text", "text": String(data: bytes, encoding: .utf8) ?? "[]"]]]
     }
-    var launchTookFocus = false
-    if name == "request_app" { launchTookFocus = try requestApp(args, token: token, id: id) }
-    else { try checkProofHost() }
-    if name == "list_windows" {
+    if name == "request_app" {
+      let launchTookFocus = try requestApp(args, token: token, id: id, fullAccess: full)
+      let target = try ax.window()
+      activeState.clearObservations()
+      let reading = ax.read(target)
+      activeState.snapshot = reading
+      return ["content": [["type": "text", "text": reading.output + (launchTookFocus ? "\nlaunch_took_focus" : "")]]]
+    }
+    try checkProofHost()
+    switch name {
+    case "list_windows":
       guard args.isEmpty else { throw Refusal("unexpected_arguments") }
-      let infos = try ax.listWindowInfos()
-      let rows: [[String: Any]] = infos.enumerated().map { (idx, info) in
+      let rows: [[String: Any]] = try ax.listWindowInfos().enumerated().map { (idx, info) in
         var row: [String: Any] = ["index": idx+1, "minimized": info.minimized, "focused": info.focused]
         if let t = info.title { row["title"] = t.prefix(200).description }
         if let n = info.windowNumber { row["windowID"] = "w-\(n)" }
@@ -396,43 +418,71 @@ final class Server {
       }
       let bytes = try JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys])
       return ["content": [["type": "text", "text": String(data: bytes, encoding: .utf8) ?? "[]"]]]
-    }
-    if name == "get_screenshot" {
+    case "get_screenshot":
       guard args.isEmpty else { throw Refusal("unexpected_arguments") }
       guard #available(macOS 14.2, *) else { throw Refusal("screenshot_requires_macOS_14_2") }
-      let session = engineSession
-      let (fresh, result, scope) = try WindowScreenshot(ax: ax, latch: latch).capture(id: id) { [ax, latch] in
-        try session.capture(native: $0, id: id, latch: latch, ax: ax)
-      }
-      snapshot = fresh; activeState.imageScope = scope
+      let target = try ax.window()
+      let (result, scope) = try WindowScreenshot(latch: latch).capture(id: id, target: target, snapshot: UUID().uuidString)
+      activeState.imageScope = scope; activeState.imageTarget = target
       return result
+    case "read_screen":
+      guard args.isEmpty else { throw Refusal("unexpected_arguments") }
+      let reading = ax.read(try ax.window())
+      activeState.snapshot = reading
+      return ["content": [["type": "text", "text": reading.output]]]
+    case "click_point":
+      _ = try controlToken()
+      guard Set(args.keys).isSubset(of: ["snapshot", "x", "y", "button", "clicks"]) else { throw Refusal("invalid_arguments") }
+      let (point, target) = try imagePoint(args, x: "x", y: "y")
+      try input.click(at: point, button: try clickButton(args), count: try clickCount(args), target: target, id: id)
+      return done("clicked")
+    case "click":
+      _ = try controlToken()
+      guard Set(args.keys).isSubset(of: ["snapshot", "element", "button", "clicks"]) else { throw Refusal("invalid_arguments") }
+      let (point, target) = try elementPoint(args)
+      try input.click(at: point, button: try clickButton(args), count: try clickCount(args), target: target, id: id)
+      return done("clicked")
+    case "drag":
+      _ = try controlToken()
+      guard Set(args.keys) == ["snapshot", "from_x", "from_y", "to_x", "to_y"] else { throw Refusal("invalid_arguments") }
+      let (from, target) = try imagePoint(args, x: "from_x", y: "from_y")
+      let (to, _) = try imagePoint(args, x: "to_x", y: "to_y")
+      try input.drag(from: from, to: to, target: target, id: id)
+      return done("dragged")
+    case "scroll":
+      _ = try controlToken()
+      guard Set(args.keys).isSubset(of: ["snapshot", "element", "x", "y", "direction", "amount"]),
+        let direction = args["direction"] as? String, let amount = args["amount"] as? Int else { throw Refusal("invalid_arguments") }
+      let (point, target) = args["element"] != nil ? try elementPoint(args) : try imagePoint(args, x: "x", y: "y")
+      try input.scroll(at: point, direction: direction, amount: amount, target: target, id: id)
+      return done("scrolled")
+    case "type_text":
+      _ = try controlToken()
+      guard Set(args.keys).isSubset(of: ["snapshot", "text", "element"]), let text = args["text"] as? String else { throw Refusal("invalid_arguments") }
+      var target = try currentTarget()
+      if args["element"] != nil {
+        let (point, owner) = try elementPoint(args)
+        try input.click(at: point, button: "left", count: 1, target: owner, id: id)
+        target = owner
+      }
+      try input.type(text, target: target, id: id)
+      return done("typed")
+    case "press_key":
+      _ = try controlToken()
+      guard Set(args.keys).isSubset(of: ["snapshot", "key"]), let key = args["key"] as? String else { throw Refusal("invalid_arguments") }
+      try input.key(key, target: try currentTarget(), id: id)
+      return done("pressed")
+    case "reveal":
+      throw Refusal("reveal_is_for_deck_browser; in a native app, scroll with x/y from a screenshot")
+    default:
+      throw Refusal("unknown_tool")
     }
-    if name == "click_point" {
-      guard try turns.canControl(token), Set(args.keys) == ["snapshot", "x", "y"],
-        let s = snapshot, args["snapshot"] as? String == s.id, let scope = activeState.imageScope,
-        scope.snapshot == s.id, let x = args["x"] as? Double, let y = args["y"] as? Double else { throw Refusal("current_screenshot_and_control_required") }
-      latch.beginAction(id); defer { latch.endAction(id) }
-      try input.point(x: x, y: y, scope: scope, s: s, id: id)
-      activeState.imageScope = nil
-      latch.endAction(id)
-      engineSession.recordUnverifiedInput()
-      snapshot = try observe(id: id)
-      CursorOverlayIntegration.hideAfterAction()
-    } else if name != "request_app" {
-      _ = try callText(params, id: id)
-      CursorOverlayIntegration.hideAfterAction()
-    }
-    activeState.imageScope = nil
-    guard let native = snapshot else { throw Refusal("observation_unavailable") }
-    let bound = try engineSession.capture(native: native, id: id, latch: latch, ax: ax)
-    snapshot = bound
-    return ["content": [["type": "text", "text": bound.output + (launchTookFocus ? "launch_took_focus\n" : "")]]]
   }
-  /// Never touches a running app. True if starting a stopped one took the front.
-  func requestApp(_ args: [String: Any], token: String, id: String) throws -> Bool {
+  /// True if starting a stopped app took the front. A running app is never touched here.
+  func requestApp(_ args: [String: Any], token: String, id: String, fullAccess: Bool) throws -> Bool {
     guard Set(args.keys) == ["app"], let bundle = args["app"] as? String else { throw Refusal("invalid_arguments") }
     guard bundle.allSatisfy(\.isASCII) else { throw Refusal("app_id_not_plain_ascii") }
-    guard Policy.target(bundle) else { throw Refusal("protected_or_unavailable_app") }
+    guard Policy.target(bundle, fullAccess: fullAccess) else { throw Refusal("protected_or_unavailable_app") }
     let open = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).filter(NativeAppCandidates.includes)
     let url = try AppIdentity.source(running: open.map(\.bundleURL), registered: NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle))
     let identity = try AppIdentity.capture(url, bundle: bundle)
@@ -440,7 +490,7 @@ final class Server {
     if let app = open.first { try identity.validate(app) }
     if (try? turns.identity(bundle, token: token)) != identity {
       try ask(identity, name: Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleName") as? String ?? bundle,
-        detail: "\(bundle)\n\(identity.path)\n\nAllow Once ends with this bot's turn. Allow for This Work Thread lets every supported bot in this thread use this app, with no more prompts, until you press Stop or access is revoked. Other threads still ask. Bots work in the background, but starting an app that isn't running can bring it forward. Password fields and system security settings are protected.",
+        detail: "\(bundle)\n\(identity.path)\n\nAllow Once ends with this bot's turn. Allow for This Work Thread lets every supported bot in this thread use this app, with no more prompts, until you press Stop or access is revoked. Other threads still ask. While a bot acts, this app comes to the front and the bot uses your real pointer and keyboard; touching them stops the action. macOS keeps password fields from typed input.",
         token: token, state: activeState, request: id)
     }
     let control = try turns.canControl(token)
@@ -465,67 +515,21 @@ final class Server {
     }
     try turns.check(token)
     activeState.target = bundle; ax.targetBundle = bundle
-    // A new app takes a moment to have a window the engine can name.
+    // A new app takes a moment to show a window.
     let deadline = ProcessInfo.processInfo.systemUptime + (launching ? 5 : 0)
     while true {
       do {
         let app = try ax.running(bundle); try identity.validate(app)
-        let fresh = try observe(id: id)
-        if !launching || fresh.window.flatMap(windowNumber) != nil { snapshot = fresh; break }
+        latch.setTarget(app.processIdentifier)
+        _ = try ax.window()
+        break
       } catch let error as Refusal where ["app_has_no_window", "target_not_running_or_ambiguous"].contains(error.code)
         && ProcessInfo.processInfo.systemUptime < deadline {}
-      guard ProcessInfo.processInfo.systemUptime < deadline else { throw Refusal("app_has_no_window") }
       try turns.check(token); try latch.check(id)
       Thread.sleep(forTimeInterval: 0.1)
     }
     let now = NSWorkspace.shared.frontmostApplication?.processIdentifier
-    return launching && now != front && now == snapshot?.app.processIdentifier
-  }
-  func callText(_ params: [String: Any], id: String) throws -> String {
-    try latch.check(id)
-    try checkProofHost()
-    let name = params["name"] as? String ?? ""
-    let args = params["arguments"] as? [String: Any] ?? [:]
-    if name == "read_screen" { guard args.isEmpty else { throw Refusal("unexpected_arguments") }; snapshot = try observe(id: id); return snapshot!.output }
-    guard let token = activeState.token, try turns.canControl(token) else { throw Refusal("observation_only_access") }
-    guard let s = snapshot, args["snapshot"] as? String == s.id, engineSession.current?.id == s.id else { throw Refusal("fresh_snapshot_required") }
-    latch.beginAction(id); defer { latch.endAction(id) }
-    switch name {
-    case "click":
-      guard Set(args.keys) == ["snapshot", "element"], let number = args["element"] as? Int else { throw Refusal("invalid_arguments") }
-      // Blocker 2: Do NOT infer position from native.controls[element-1]. The
-      // ref-to-target rect is shown inside EngineCheck.validate via the actual
-      // engine-resolved AX element (minimal hook coordinated with Jigga).
-      try engineSession.click(element: number, s: s, id: id, latch: latch, ax: ax)
-    case "type_text":
-      guard Set(args.keys).subtracting(["element"]) == ["snapshot", "text"], let text = args["text"] as? String,
-        args["element"] == nil || args["element"] is Int else { throw Refusal("invalid_arguments") }
-      // Blocker 3: generic label, no echo of submitted content.
-      try engineSession.type(text: text, element: args["element"] as? Int, s: s, id: id, latch: latch, ax: ax)
-    case "press_key":
-      guard Set(args.keys) == ["snapshot", "key"], let key = args["key"] as? String else { throw Refusal("invalid_arguments") }
-      // Generic label for key, show at focus only as fallback before validation
-      CursorOverlayIntegration.showForFocus(snapshot: s, label: key == "" ? "Key" : key, action: .generic)
-      try input.key(key, s: s, id: id, promptFree: turns.isPromptFree(activeState.token))
-      engineSession.recordUnverifiedInput()
-    case "scroll":
-      guard Set(args.keys) == ["snapshot", "element", "direction", "amount"], let number = args["element"] as? Int,
-        let direction = args["direction"] as? String, let amount = args["amount"] as? Int,
-        ["up", "down", "left", "right"].contains(direction), (1...20).contains(amount) else { throw Refusal("invalid_arguments") }
-      // Blocker 2: overlay is shown in EngineCheck at actual resolved target.
-      try engineSession.scroll(element: number, direction: direction, amount: amount, s: s, id: id, latch: latch, ax: ax)
-    case "control":
-      guard Set(args.keys).subtracting(["value"]) == ["snapshot", "element", "action"], let number = args["element"] as? Int,
-        let action = args["action"] as? String, args["value"] == nil || args["value"] is String else { throw Refusal("invalid_arguments") }
-      try engineSession.control(element: number, action: action, value: args["value"] as? String, s: s, id: id, latch: latch, ax: ax)
-    case "reveal":
-      guard Set(args.keys) == ["snapshot", "element"], let number = args["element"] as? Int else { throw Refusal("invalid_arguments") }
-      try engineSession.reveal(element: number, s: s, id: id, latch: latch, ax: ax)
-    default: throw Refusal("unknown_tool")
-    }
-    latch.endAction(id)
-    snapshot = try observe(id: id)
-    return snapshot!.output
+    return launching && now != front && now == (try? ax.running(bundle))?.processIdentifier
   }
   static var tools: [[String: Any]] {
     func tool(_ name: String, _ description: String, _ properties: [String: Any], _ required: [String], _ read: Bool = false) -> [String: Any] {
@@ -535,22 +539,24 @@ final class Server {
     let str: [String: Any] = ["type": "string"]
     let snap: [String: Any] = ["snapshot": str]
     let element: [String: Any] = ["type": "integer", "minimum": 1]
-    return [tool("list_apps", "List running eligible native apps, plus \(BrowserBroker.resource), Deck's own background browser. Requires an enabled active session.", [:], [], true),
-      tool("request_app", "Request a per-app session grant by bundle ID. Never brings a running app forward. Starting a stopped app needs a writable session and can bring it forward, which the reply reports as launch_took_focus. Request \(BrowserBroker.resource) for websites: it has no window, keeps Take over sign-ins, and uses neither the person's pointer nor focus. Once requested, the tools below act on that browser until another app is requested.", ["app": str], ["app"]),
+    let pixel: [String: Any] = ["type": "number", "minimum": 0]
+    let button: [String: Any] = ["button": ["type": "string", "enum": ["left", "right", "middle"]], "clicks": ["type": "integer", "minimum": 1, "maximum": 3]]
+    return [tool("list_apps", "List running native apps an agent can use, plus \(BrowserBroker.resource), Deck's own background browser.", [:], [], true),
+      tool("request_app", "Ask for one app by bundle ID and make it the target of the tools below. Returns a reading of its window. For websites, request \(BrowserBroker.resource): it has no window and never uses the person's pointer or focus. A native app instead comes to the front while an agent acts on it, with the real pointer and keyboard.", ["app": str], ["app"]),
       tool("navigate", "Open an http or https address in Deck's own background browser. Requires the \(BrowserBroker.resource) grant.", ["url": str], ["url"]),
       tool("browser_tabs", "List the tabs of Deck's browser this thread may use, and who holds each. Tabs belonging to the person or other threads aren't shown. Each bot works in its current tab, and bots work at the same time in separate tabs.", [:], [], true),
       tool("browser_new_tab", "Open a new tab in Deck's browser for this thread and work in it. The url is optional.", ["url": str], []),
       tool("browser_use_tab", "Switch to working in another tab this thread may use. If another bot holds it, you can read it but not act on it.", ["tab": str], ["tab"]),
       tool("browser_close_tab", "Close a tab this thread may use, unless someone else holds it.", ["tab": str], ["tab"]),
-      tool("read_screen", "Read the granted app's window and retained element references. Works behind other windows and on minimized windows, and reports visibility: frontmost, partly_visible, covered, minimized or hidden. Controls marked offscreen can still be used. While a browser window is fully covered its page can lag, and a page loaded then can return web_content_unavailable. No tool fixes that from the background: the window has to be showing.", [:], [], true),
+      tool("read_screen", "Read the target window as text: numbered elements with role, label, value and frame. Fast and bounded; large windows end with truncated. Use the numbers with click, scroll or type_text and this reading's snapshot id. For anything drawn rather than labelled, use get_screenshot.", [:], [], true),
       tool("list_windows", "List windows of the granted app with minimized/focused state.", [:], [], true),
       ScreenshotPolicy.tool,
-      tool("click", "Press one retained numbered control in a fresh snapshot, in the background. The pointer never moves. A disabled control returns element_disabled.", snap.merging(["element": element]) { $1 }, ["snapshot", "element"]),
-      tool("control", "Operate one retained numbered control in a fresh snapshot without the pointer or keyboard. action is toggle, check, uncheck, expand, collapse, select (value = the option's label, for pop-up menus, lists and tabs) or set_value (value = the field's full new text; prefer type_text for typing). More reliable than click for checkboxes, switches, disclosure triangles, pop-ups and sliders. Password fields are refused.", snap.merging(["element": element, "action": ["type": "string", "enum": ["toggle", "check", "uncheck", "expand", "collapse", "select", "set_value"]], "value": ["type": "string", "maxLength": 16384]]) { $1 }, ["snapshot", "element", "action"]),
-      tool("click_point", "Press the control under a point in the current screenshot. x/y are image pixels; requires its image_snapshot and a writable session. The pointer never moves, so pixel_target_has_no_control is returned where nothing pressable is under the point, such as a canvas.", snap.merging(["x": ["type": "number", "minimum": 0], "y": ["type": "number", "minimum": 0]]) { $1 }, ["snapshot", "x", "y"]),
-      tool("type_text", "Type into a numbered text control, or the app's focused field if element is omitted. Works in the background and is verified by reading the field back. Password fields are refused.", snap.merging(["text": ["type": "string", "maxLength": 65536], "element": element]) { $1 }, ["snapshot", "text"]),
-      tool("press_key", "Press a named key, such as Return, Tab, Space, PageDown or Shift-Tab, on the app's focused control. Delivery is not verified, so read the screen and never repeat it blindly. Cmd- and Control- shortcuts return shortcut_needs_foreground unless app prompts are skipped for this Full-access agent, which brings the app to the front first; quit and force-quit shortcuts are always blocked. Minimized windows return key_needs_visible_window. Return in a browser's own controls, such as the address bar, returns browser_control_needs_visible_window while the window is fully covered.", snap.merging(["key": str]) { $1 }, ["snapshot", "key"]),
-      tool("scroll", "Scroll one retained native control by accessibility. Web pages usually return scroll_not_supported_use_reveal.", snap.merging(["element": element, "direction": ["type": "string", "enum": ["up", "down", "left", "right"]], "amount": ["type": "integer", "minimum": 1, "maximum": 20]]) { $1 }, ["snapshot", "element", "direction", "amount"]),
-      tool("reveal", "Scroll a retained numbered control into view. This is the way to scroll a web page.", snap.merging(["element": element]) { $1 }, ["snapshot", "element"])]
+      tool("click", "Click the middle of a numbered element from read_screen with the real mouse. The app comes to the front first.", snap.merging(["element": element]) { $1 }.merging(button) { $1 }, ["snapshot", "element"]),
+      tool("click_point", "Click at x/y image pixels of the current screenshot with the real mouse. button is left, right or middle; clicks is 1 to 3 (2 = double-click). The app comes to the front first. Works on canvases and custom-drawn controls.", snap.merging(["x": pixel, "y": pixel]) { $1 }.merging(button) { $1 }, ["snapshot", "x", "y"]),
+      tool("drag", "Press at one image point of the current screenshot, move to another and release, with the real mouse.", snap.merging(["from_x": pixel, "from_y": pixel, "to_x": pixel, "to_y": pixel]) { $1 }, ["snapshot", "from_x", "from_y", "to_x", "to_y"]),
+      tool("type_text", "Type text with the real keyboard into the focused control. With element, clicks that read_screen element first. A newline presses Return. macOS blocks typing into password fields.", snap.merging(["text": ["type": "string", "maxLength": 65536], "element": element]) { $1 }, ["snapshot", "text"]),
+      tool("press_key", "Press a key or shortcut with the real keyboard, such as Return, Tab, PageDown, Shift-Tab or Cmd-L. Quit and force-quit are blocked. snapshot is the latest screenshot or reading.", snap.merging(["key": str]) { $1 }, ["snapshot", "key"]),
+      tool("scroll", "Scroll with the real mouse wheel at x/y image pixels of the current screenshot, or over a numbered read_screen element. amount is 1 to 20 steps.", snap.merging(["element": element, "x": pixel, "y": pixel, "direction": ["type": "string", "enum": ["up", "down", "left", "right"]], "amount": ["type": "integer", "minimum": 1, "maximum": 20]]) { $1 }, ["snapshot", "direction", "amount"]),
+      tool("reveal", "Deck's browser only: scroll a numbered element into view.", snap.merging(["element": element]) { $1 }, ["snapshot", "element"])]
   }
 }
