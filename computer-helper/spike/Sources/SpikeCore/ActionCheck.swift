@@ -62,8 +62,11 @@ public enum ActionCheck {
   /// sample after the action that identified an app other than the target in front, kept even when
   /// a later sample replaces it, so an app that came forward and went away again is still reported.
   /// A sample where macOS named no front app is unknown, not a switch, and never takes that slot.
-  public static func run(targetPID: Int32, validate: () throws -> Void, focus: () throws -> Void, prepare: () throws -> Void,
-    observe: () -> ActionView, act: () throws -> Void, wait: (Double) -> Void, now: () -> Double) throws
+  ///
+  /// In `background` delivery the app in front should stay whatever the person had in front, so a
+  /// stray sample is one that names any other app, including the target bringing itself forward.
+  public static func run(targetPID: Int32, background: Bool = false, validate: () throws -> Void, focus: () throws -> Void,
+    prepare: () throws -> Void, observe: () -> ActionView, act: () throws -> Void, wait: (Double) -> Void, now: () -> Double) throws
     -> (before: ActionView, after: ActionView, strayFront: ActionView?) {
     try validate()
     try focus()
@@ -73,7 +76,7 @@ public enum ActionCheck {
     let until = now() + 1
     wait(0.25)
     var after = observe()
-    func stray(_ view: ActionView) -> Bool { view.frontPID.map { $0 != targetPID } ?? false }
+    func stray(_ view: ActionView) -> Bool { isStray(view, targetPID: targetPID, background: background, before: before) }
     var strayFront = stray(after) ? after : nil
     // Pages and menus can take a moment to react; only "nothing changed" is worth waiting out.
     while changed(before, after) == false, now() < until {
@@ -82,6 +85,18 @@ public enum ActionCheck {
       if strayFront == nil, stray(after) { strayFront = after }
     }
     return (before, after, strayFront)
+  }
+  /// The app that should be in front after the action: the target for foreground delivery, the
+  /// person's own front app for background delivery. nil when macOS couldn't name it beforehand.
+  public static func expectedFront(targetPID: Int32, background: Bool, before: ActionView) -> Int32? {
+    background ? before.frontPID : targetPID
+  }
+  /// A sample that identified the wrong app in front. An unidentified front app is never a switch.
+  public static func isStray(_ view: ActionView, targetPID: Int32, background: Bool, before: ActionView) -> Bool {
+    guard let front = view.frontPID else { return false }
+    if let expected = expectedFront(targetPID: targetPID, background: background, before: before) { return front != expected }
+    // Background with no known starting app: only the target taking the front is known to be wrong.
+    return front == targetPID
   }
   /// Adds the thumbnail to an accessibility view. Pixels always come from the action's target
   /// window; a dialog holding focus is a separate signal (`windowID`), never the one photographed.
@@ -115,17 +130,26 @@ public enum ActionCheck {
   /// Lines to add to an action's reply. Empty when the action visibly worked in the target.
   /// `strayFront` is a sample that saw another app in front even if `after` no longer does.
   public static func note(action: String, target: String, targetPID: Int32, before: ActionView, after: ActionView,
-    strayFront: ActionView? = nil) -> String {
+    strayFront: ActionView? = nil, background: Bool = false) -> String {
     var lines = [String]()
-    if let front = after.frontPID, front != targetPID {
-      let name = after.frontName.isEmpty ? "another app" : after.frontName
-      lines.append("front_app_changed: \(name) is now in front, not \(target). The input may have gone to \(name), or \(target) opened something that runs as a separate app.")
-    } else if let stray = strayFront, let front = stray.frontPID, front != targetPID {
-      let name = stray.frontName.isEmpty ? "another app" : stray.frontName
-      if after.frontPID == targetPID {
-        lines.append("front_app_changed: \(name) briefly came to the front during this \(action); \(target) is in front again. The input may have gone to \(name).")
+    func name(_ view: ActionView) -> String {
+      view.frontPID == targetPID ? target : (view.frontName.isEmpty ? "another app" : view.frontName)
+    }
+    let expected = expectedFront(targetPID: targetPID, background: background, before: before)
+    let expectedName = background ? (before.frontName.isEmpty ? "the app you were using" : before.frontName) : target
+    if isStray(after, targetPID: targetPID, background: background, before: before) {
+      if background {
+        lines.append("front_app_changed: \(name(after)) came to the front during this \(action), although the input was sent in the background. "
+          + (after.frontPID == targetPID ? "\(target) brought itself forward." : "\(target) may have opened something that runs as a separate app."))
       } else {
-        lines.append("front_app_changed: \(name) came to the front during this \(action), and the app in front now couldn't be determined. The input may have gone to \(name).")
+        lines.append("front_app_changed: \(name(after)) is now in front, not \(target). The input may have gone to \(name(after)), or \(target) opened something that runs as a separate app.")
+      }
+    } else if let stray = strayFront, isStray(stray, targetPID: targetPID, background: background, before: before) {
+      let tail = background ? "" : " The input may have gone to \(name(stray))."
+      if let expected, after.frontPID == expected {
+        lines.append("front_app_changed: \(name(stray)) briefly came to the front during this \(action); \(expectedName) is in front again.\(tail)")
+      } else {
+        lines.append("front_app_changed: \(name(stray)) came to the front during this \(action), and the app in front now couldn't be determined.\(tail)")
       }
     }
     switch changed(before, after) {

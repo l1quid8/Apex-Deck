@@ -152,4 +152,43 @@ final class ActionCheckTests: XCTestCase {
     XCTAssertTrue(text.contains("front_app_changed: Spotlight came to the front during this click, and the app in front now couldn't be determined"), text)
     XCTAssertFalse(text.contains("in front again"), text)
   }
+
+  // Background delivery: the person's app (9, "Spotlight" here) is in front and must stay there.
+  func runBackground(state: Box) throws -> (ActionView, ActionView, ActionView?) {
+    var clock = 0.0
+    return try ActionCheck.run(targetPID: 7, background: true, validate: {}, focus: { state.log.append("focus") },
+      prepare: {}, observe: { state.log.append("observe"); return state.current() },
+      act: { state.value = 2 }, wait: { clock += $0 }, now: { clock })
+  }
+  func testBackgroundLeavesPersonsAppInFrontWithNoNote() throws {
+    let state = Box()  // front stays 9 throughout
+    let (before, after, stray) = try runBackground(state: state)
+    XCTAssertNil(stray)
+    XCTAssertEqual(ActionCheck.note(action: "key press", target: "TextEdit", targetPID: 7, before: before, after: after,
+      strayFront: stray, background: true), "")
+  }
+  func testBackgroundTargetPullingItselfForwardIsReported() throws {
+    // Chromium's Cmd-T: the key went in the background, then the app activated itself.
+    let state = Box(); state.frontsAfter = [7]
+    let (before, after, stray) = try runBackground(state: state)
+    let text = ActionCheck.note(action: "key press", target: "TextEdit", targetPID: 7, before: before, after: after,
+      strayFront: stray, background: true)
+    XCTAssertTrue(text.contains("front_app_changed: TextEdit came to the front during this key press, although the input was sent in the background. TextEdit brought itself forward."), text)
+  }
+  func testBackgroundBriefSwitchNamesThePersonsAppAsBack() throws {
+    let state = Box(); state.frontsAfter = [7, 9]
+    state.value = 1
+    var clock = 0.0
+    let (before, after, stray) = try ActionCheck.run(targetPID: 7, background: true, validate: {}, focus: {}, prepare: {},
+      observe: { state.log.append("observe"); return state.current() }, act: {}, wait: { clock += $0 }, now: { clock })
+    let text = ActionCheck.note(action: "click", target: "TextEdit", targetPID: 7, before: before, after: after,
+      strayFront: stray, background: true)
+    XCTAssertTrue(text.contains("front_app_changed: TextEdit briefly came to the front during this click; Spotlight is in front again."), text)
+    XCTAssertFalse(text.contains("The input may have gone"), text)
+  }
+  func testForegroundTargetInFrontIsStillFine() {
+    // The same front app that is a problem in background is the expected one in foreground.
+    var moved = flat; for i in 0..<200 { moved[i] = 200 }
+    XCTAssertEqual(ActionCheck.note(action: "click", target: "TextEdit", targetPID: 7, before: view(flat), after: view(moved)), "")
+  }
 }

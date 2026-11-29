@@ -75,6 +75,7 @@ final class Server {
     cursorOverlayDict["labelsEnabled"] = CursorOverlaySettings.showLabel
     return ["accessibilityTrusted": ax.trusted(), "screenCaptureAccess": CGPreflightScreenCaptureAccess(),
       "listenEventAccess": CGPreflightListenEventAccess(), "tapHealthy": state.2,
+      "skyLightAvailable": SkyLight.isAvailable, "skyLightKeyboardAuth": SkyLight.isKeyboardAuthAvailable,
       "cursorOverlayEnabled": CursorOverlaySettings.isEnabled,
       "cursorOverlayLabelsEnabled": CursorOverlaySettings.showLabel,
       "cursorOverlay": cursorOverlayDict,
@@ -308,7 +309,12 @@ final class Server {
       }
       _ = try turns.identity(BrowserBroker.resource, token: token)
       let owner = try turns.requester(token)
-      let result = try browser.call(tool == "request_app" ? "read_screen" : tool, tool == "request_app" ? [:] : args,
+      // Deck's browser is always in the background; a native-app foreground flag means nothing there.
+      var browserArgs = args
+      if let raw = browserArgs["foreground"] as? NSNumber, CFGetTypeID(raw) == CFBooleanGetTypeID() {
+        browserArgs.removeValue(forKey: "foreground")
+      }
+      let result = try browser.call(tool == "request_app" ? "read_screen" : tool, tool == "request_app" ? [:] : browserArgs,
         turn: ["threadId": owner.0, "participantId": owner.1, "turnToken": token],
         send: { message in
           guard let control = self.turns.controlConnection(token) else { return }
@@ -388,18 +394,43 @@ final class Server {
   }
   /// Runs one action and says in its reply when nothing visibly changed or another app took the front,
   /// so "clicked" never stands for a click that landed nowhere.
-  private func checked(_ verb: String, _ action: String, _ target: WindowTarget, id: String,
-    validate: () throws -> Void, prepare: () throws -> Void = {}, _ body: () throws -> Void) throws -> [String: Any] {
+  /// Background is the default; foreground only when the agent passed foreground: true.
+  private func checked(_ verb: String, _ action: String, _ target: WindowTarget, id: String, foreground: Bool,
+    validate: () throws -> Void, prepare: (DeliveryMode) throws -> Void = { _ in }, _ body: (DeliveryMode) throws -> Void) throws -> [String: Any] {
     let app = target.app
-    let (before, after, strayFront) = try ActionCheck.run(targetPID: app.processIdentifier, validate: validate, focus: {
+    var mode = DeliveryMode.background
+    let (before, after, strayFront) = try ActionCheck.run(targetPID: app.processIdentifier, background: !foreground, validate: {
+      try validate()
+      mode = try input.mode(for: target, foreground: foreground)
+    }, focus: {
+      guard mode == .foreground else { return }
       let wasFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
       try ax.focus(target)
       // Coming to the front repaints the title bar; that must not count as the action's effect.
       if !wasFront { Thread.sleep(forTimeInterval: 0.15) }
-    }, prepare: prepare, observe: { observe(target, id: id) }, act: body,
+    }, prepare: { try prepare(mode) }, observe: { observe(target, id: id) }, act: { try body(mode) },
       wait: { Thread.sleep(forTimeInterval: $0) }, now: { ProcessInfo.processInfo.systemUptime })
-    return done(verb, ActionCheck.note(action: action, target: app.localizedName ?? app.bundleIdentifier ?? "the app",
-      targetPID: app.processIdentifier, before: before, after: after, strayFront: strayFront))
+    var note = ActionCheck.note(action: action, target: app.localizedName ?? app.bundleIdentifier ?? "the app",
+      targetPID: app.processIdentifier, before: before, after: after, strayFront: strayFront, background: mode == .background)
+    if mode == .background, let restored = restoreFront(before: before, after: after) {
+      note += "\nfront_app_restored: \(restored) was put back in front."
+    }
+    return done("\(verb) (\(mode.rawValue))", note)
+  }
+  /// Background input must leave the person's front app alone. If the target pulled itself forward
+  /// anyway (Chromium does on Cmd-T), hand the front back to the app that had it.
+  private func restoreFront(before: ActionView, after: ActionView) -> String? {
+    guard let original = before.frontPID, let now = after.frontPID, now != original,
+      let app = NSRunningApplication(processIdentifier: original), !app.isTerminated else { return nil }
+    ActivityTap.expectOwnActivation(original)
+    if #available(macOS 14, *) { app.activate() } else { app.activate(options: [.activateIgnoringOtherApps]) }
+    return app.localizedName ?? before.frontName
+  }
+  /// Optional "foreground": absent means background. Must be a JSON bool if present.
+  private func wantForeground(_ args: [String: Any]) throws -> Bool {
+    guard let raw = args["foreground"] else { return false }
+    guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { throw Refusal("invalid_arguments") }
+    return number.boolValue
   }
   func call(_ params: [String: Any], id: String) throws -> [String: Any] {
     try turns.check(activeState.token)
@@ -453,60 +484,63 @@ final class Server {
       return ["content": [["type": "text", "text": reading.output]]]
     case "click_point":
       _ = try controlToken()
-      guard Set(args.keys).isSubset(of: ["snapshot", "x", "y", "button", "clicks"]) else { throw Refusal("invalid_arguments") }
+      guard Set(args.keys).isSubset(of: ["snapshot", "x", "y", "button", "clicks", "foreground"]) else { throw Refusal("invalid_arguments") }
       let (point, target) = try imagePoint(args, x: "x", y: "y")
       let button = try clickButton(args), count = try clickCount(args)
-      return try checked("clicked", "click", target, id: id, validate: {
+      return try checked("clicked", "click", target, id: id, foreground: try wantForeground(args), validate: {
         try InputRequest.click(button: button, count: count); try InputRequest.point(point, in: target.frame)
-      }) {
-        try input.click(at: point, button: button, count: count, target: target, id: id)
+      }) { mode in
+        try input.click(at: point, button: button, count: count, target: target, id: id, mode: mode)
       }
     case "click":
       _ = try controlToken()
-      guard Set(args.keys).isSubset(of: ["snapshot", "element", "button", "clicks"]) else { throw Refusal("invalid_arguments") }
+      guard Set(args.keys).isSubset(of: ["snapshot", "element", "button", "clicks", "foreground"]) else { throw Refusal("invalid_arguments") }
       let (point, target) = try elementPoint(args)
       let button = try clickButton(args), count = try clickCount(args)
-      return try checked("clicked", "click", target, id: id, validate: {
+      return try checked("clicked", "click", target, id: id, foreground: try wantForeground(args), validate: {
         try InputRequest.click(button: button, count: count); try InputRequest.point(point, in: target.frame)
-      }) {
-        try input.click(at: point, button: button, count: count, target: target, id: id)
+      }) { mode in
+        try input.click(at: point, button: button, count: count, target: target, id: id, mode: mode)
       }
     case "drag":
       _ = try controlToken()
-      guard Set(args.keys) == ["snapshot", "from_x", "from_y", "to_x", "to_y"] else { throw Refusal("invalid_arguments") }
+      guard Set(args.keys).isSubset(of: ["snapshot", "from_x", "from_y", "to_x", "to_y", "foreground"]),
+        Set(["snapshot", "from_x", "from_y", "to_x", "to_y"]).isSubset(of: args.keys) else { throw Refusal("invalid_arguments") }
       let (from, target) = try imagePoint(args, x: "from_x", y: "from_y")
       let (to, _) = try imagePoint(args, x: "to_x", y: "to_y")
-      return try checked("dragged", "drag", target, id: id, validate: {
+      return try checked("dragged", "drag", target, id: id, foreground: try wantForeground(args), validate: {
         try InputRequest.point(from, in: target.frame); try InputRequest.point(to, in: target.frame)
-      }) { try input.drag(from: from, to: to, target: target, id: id) }
+      }) { mode in try input.drag(from: from, to: to, target: target, id: id, mode: mode) }
     case "scroll":
       _ = try controlToken()
-      guard Set(args.keys).isSubset(of: ["snapshot", "element", "x", "y", "direction", "amount"]),
+      guard Set(args.keys).isSubset(of: ["snapshot", "element", "x", "y", "direction", "amount", "foreground"]),
         let direction = args["direction"] as? String, let amount = args["amount"] as? Int else { throw Refusal("invalid_arguments") }
       let (point, target) = args["element"] != nil ? try elementPoint(args) : try imagePoint(args, x: "x", y: "y")
-      return try checked("scrolled", "scroll", target, id: id, validate: {
+      return try checked("scrolled", "scroll", target, id: id, foreground: try wantForeground(args), validate: {
         try InputRequest.scroll(direction: direction, amount: amount); try InputRequest.point(point, in: target.frame)
-      }) {
-        try input.scroll(at: point, direction: direction, amount: amount, target: target, id: id)
+      }) { mode in
+        try input.scroll(at: point, direction: direction, amount: amount, target: target, id: id, mode: mode)
       }
     case "type_text":
       _ = try controlToken()
-      guard Set(args.keys).isSubset(of: ["snapshot", "text", "element"]), let text = args["text"] as? String else { throw Refusal("invalid_arguments") }
+      guard Set(args.keys).isSubset(of: ["snapshot", "text", "element", "foreground"]), let text = args["text"] as? String else { throw Refusal("invalid_arguments") }
       var target = try currentTarget()
       var field: CGPoint?
       if args["element"] != nil { (field, target) = try elementPoint(args) }
-      return try checked("typed", "typing", target, id: id, validate: { try InputRequest.typing(text, field: field, in: target.frame) }, prepare: {
+      return try checked("typed", "typing", target, id: id, foreground: try wantForeground(args),
+        validate: { try InputRequest.typing(text, field: field, in: target.frame) }, prepare: { mode in
         guard let point = field else { return }
-        try input.click(at: point, button: "left", count: 1, target: target, id: id)
+        try input.click(at: point, button: "left", count: 1, target: target, id: id, mode: mode)
         Thread.sleep(forTimeInterval: 0.1)  // let focus land before the baseline
-      }) {
-        try input.type(text, target: target, id: id)
+      }) { mode in
+        try input.type(text, target: target, id: id, mode: mode)
       }
     case "press_key":
       _ = try controlToken()
-      guard Set(args.keys).isSubset(of: ["snapshot", "key"]), let key = args["key"] as? String else { throw Refusal("invalid_arguments") }
+      guard Set(args.keys).isSubset(of: ["snapshot", "key", "foreground"]), let key = args["key"] as? String else { throw Refusal("invalid_arguments") }
       let target = try currentTarget()
-      return try checked("pressed", "key press", target, id: id, validate: { try InputRequest.key(key) }) { try input.key(key, target: target, id: id) }
+      return try checked("pressed", "key press", target, id: id, foreground: try wantForeground(args),
+        validate: { try InputRequest.key(key) }) { mode in try input.key(key, target: target, id: id, mode: mode) }
     case "reveal":
       throw Refusal("reveal_is_for_deck_browser; in a native app, scroll with x/y from a screenshot")
     default:
@@ -525,7 +559,7 @@ final class Server {
     if let app = open.first { try identity.validate(app) }
     if (try? turns.identity(bundle, token: token)) != identity {
       try ask(identity, name: Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleName") as? String ?? bundle,
-        detail: "\(bundle)\n\(identity.path)\n\nAllow Once ends with this bot's turn. Allow for This Work Thread lets every supported bot in this thread use this app, with no more prompts, until you press Stop or access is revoked. Other threads still ask. While a bot acts, this app comes to the front and the bot uses your real pointer and keyboard; touching them stops the action. macOS keeps password fields from typed input.",
+        detail: "\(bundle)\n\(identity.path)\n\nAllow Once ends with this bot's turn. Allow for This Work Thread lets every supported bot in this thread use this app, with no more prompts, until you press Stop or access is revoked. Other threads still ask. A bot works in this app in the background: your pointer, keyboard and front app stay yours. Only if a bot asks for foreground does this app come to the front and use your real pointer and keyboard; touching them then stops the action. macOS keeps password fields from typed input.",
         token: token, state: activeState, request: id)
     }
     let control = try turns.canControl(token)
@@ -575,9 +609,10 @@ final class Server {
     let snap: [String: Any] = ["snapshot": str]
     let element: [String: Any] = ["type": "integer", "minimum": 1]
     let pixel: [String: Any] = ["type": "number", "minimum": 0]
+    let fg: [String: Any] = ["foreground": ["type": "boolean"]]
     let button: [String: Any] = ["button": ["type": "string", "enum": ["left", "right", "middle"]], "clicks": ["type": "integer", "minimum": 1, "maximum": 3]]
     return [tool("list_apps", "List running native apps an agent can use, plus \(BrowserBroker.resource), Deck's own background browser.", [:], [], true),
-      tool("request_app", "Ask for one app by bundle ID and make it the target of the tools below. Returns a reading of its window. For websites, request \(BrowserBroker.resource): it has no window and never uses the person's pointer or focus. A native app instead comes to the front while an agent acts on it, with the real pointer and keyboard.", ["app": str], ["app"]),
+      tool("request_app", "Ask for one app by bundle ID and make it the target of the tools below. Returns a reading of its window. For websites, request \(BrowserBroker.resource). Native apps are driven in the background by default: input goes to the app's process and the person's pointer, keyboard and front app are left alone. Pass foreground: true on an action only if an app ignores background input; that brings it forward and uses the real pointer.", ["app": str], ["app"]),
       tool("navigate", "Open an http or https address in Deck's own background browser. Requires the \(BrowserBroker.resource) grant.", ["url": str], ["url"]),
       tool("browser_tabs", "List the tabs of Deck's browser this thread may use, and who holds each. Tabs belonging to the person or other threads aren't shown. Each bot works in its current tab, and bots work at the same time in separate tabs.", [:], [], true),
       tool("browser_new_tab", "Open a new tab in Deck's browser for this thread and work in it. The url is optional.", ["url": str], []),
@@ -586,12 +621,12 @@ final class Server {
       tool("read_screen", "Read the target window as text: numbered elements with role, label, value and frame. Fast and bounded; large windows end with truncated. Use the numbers with click, scroll or type_text and this reading's snapshot id. For anything drawn rather than labelled, use get_screenshot.", [:], [], true),
       tool("list_windows", "List windows of the granted app with minimized/focused state.", [:], [], true),
       ScreenshotPolicy.tool,
-      tool("click", "Click the middle of a numbered element from read_screen with the real mouse. The app comes to the front first.", snap.merging(["element": element]) { $1 }.merging(button) { $1 }, ["snapshot", "element"]),
-      tool("click_point", "Click at x/y image pixels of the current screenshot with the real mouse. button is left, right or middle; clicks is 1 to 3 (2 = double-click). The app comes to the front first. Works on canvases and custom-drawn controls.", snap.merging(["x": pixel, "y": pixel]) { $1 }.merging(button) { $1 }, ["snapshot", "x", "y"]),
-      tool("drag", "Press at one image point of the current screenshot, move to another and release, with the real mouse.", snap.merging(["from_x": pixel, "from_y": pixel, "to_x": pixel, "to_y": pixel]) { $1 }, ["snapshot", "from_x", "from_y", "to_x", "to_y"]),
-      tool("type_text", "Type text with the real keyboard into the focused control. With element, clicks that read_screen element first. A newline presses Return. macOS blocks typing into password fields.", snap.merging(["text": ["type": "string", "maxLength": 65536], "element": element]) { $1 }, ["snapshot", "text"]),
-      tool("press_key", "Press a key or shortcut with the real keyboard, such as Return, Tab, PageDown, Shift-Tab or Cmd-L. Quit and force-quit are blocked. snapshot is the latest screenshot or reading.", snap.merging(["key": str]) { $1 }, ["snapshot", "key"]),
-      tool("scroll", "Scroll with the real mouse wheel at x/y image pixels of the current screenshot, or over a numbered read_screen element. amount is 1 to 20 steps.", snap.merging(["element": element, "x": pixel, "y": pixel, "direction": ["type": "string", "enum": ["up", "down", "left", "right"]], "amount": ["type": "integer", "minimum": 1, "maximum": 20]]) { $1 }, ["snapshot", "direction", "amount"]),
+      tool("click", "Click the middle of a numbered element from read_screen. Runs in the background by default; foreground: true brings the app forward and uses the real pointer and keyboard, so use it only when background input had no effect.", snap.merging(["element": element]) { $1 }.merging(button) { $1 }.merging(fg) { $1 }, ["snapshot", "element"]),
+      tool("click_point", "Click at x/y image pixels of the current screenshot. button is left, right or middle; clicks is 1 to 3 (2 = double-click). Works on canvases and custom-drawn controls. Runs in the background by default; foreground: true brings the app forward and uses the real pointer and keyboard, so use it only when background input had no effect.", snap.merging(["x": pixel, "y": pixel]) { $1 }.merging(button) { $1 }.merging(fg) { $1 }, ["snapshot", "x", "y"]),
+      tool("drag", "Press at one image point of the current screenshot, move to another and release. Runs in the background by default; foreground: true brings the app forward and uses the real pointer and keyboard, so use it only when background input had no effect.", snap.merging(["from_x": pixel, "from_y": pixel, "to_x": pixel, "to_y": pixel]) { $1 }.merging(fg) { $1 }, ["snapshot", "from_x", "from_y", "to_x", "to_y"]),
+      tool("type_text", "Type text into the focused control. With element, clicks that read_screen element first. A newline presses Return. macOS blocks typing into password fields. Runs in the background by default; foreground: true brings the app forward and uses the real pointer and keyboard, so use it only when background input had no effect.", snap.merging(["text": ["type": "string", "maxLength": 65536], "element": element]) { $1 }.merging(fg) { $1 }, ["snapshot", "text"]),
+      tool("press_key", "Press a key or shortcut, such as Return, Tab, PageDown, Shift-Tab or Cmd-L. Quit and force-quit are blocked. snapshot is the latest screenshot or reading. Runs in the background by default; foreground: true brings the app forward and uses the real pointer and keyboard, so use it only when background input had no effect.", snap.merging(["key": str]) { $1 }.merging(fg) { $1 }, ["snapshot", "key"]),
+      tool("scroll", "Scroll at x/y image pixels of the current screenshot, or over a numbered read_screen element. amount is 1 to 20 steps. Runs in the background by default; foreground: true brings the app forward and uses the real pointer and keyboard, so use it only when background input had no effect.", snap.merging(["element": element, "x": pixel, "y": pixel, "direction": ["type": "string", "enum": ["up", "down", "left", "right"]], "amount": ["type": "integer", "minimum": 1, "maximum": 20]]) { $1 }.merging(fg) { $1 }, ["snapshot", "direction", "amount"]),
       tool("reveal", "Deck's browser only: scroll a numbered element into view.", snap.merging(["element": element]) { $1 }, ["snapshot", "element"])]
   }
 }
