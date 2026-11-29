@@ -4,7 +4,7 @@ import type { FormEvent } from 'react';
 import type { Backend } from './backend';
 import type { Pane, ParticipantConfig, Workspace } from './types';
 import { workspaceHost } from './hostSession.ts';
-import { compatibleMonitorProfiles, defaultMonitorProfileId, parseProjectFiles, type ProjectMonitor } from './apexAgentModel.ts';
+import { compatibleMonitorProfiles, defaultMonitorProfileId, parseProjectFiles, projectRelativePath, type ProjectMonitor } from './apexAgentModel.ts';
 import { assistantDisplayName } from './assistantName.ts';
 import './apex-agent-sources.css';
 
@@ -251,8 +251,27 @@ export function ApexAgentSources({ workspace, backend, profiles, panes, onBack, 
     event.preventDefault();
     const added = parseProjectFiles(fileDraft);
     if (!added.length) return;
+    setError('');
     editFiles((current) => [...new Set([...current, ...added])]);
     setFileDraft('');
+  };
+
+  const browseFile = async () => {
+    if (busy || typeof backend.pickPath !== 'function') return;
+    const requestOwner = owner;
+    try {
+      const picked = await backend.pickPath('file', 'Choose a file in this project');
+      if (!componentAlive.current || !ownsCurrentRequest(requestOwner) || !picked) return;
+      const relative = projectRelativePath(monitor?.cwd ?? workspace.path, picked);
+      if (!relative) {
+        setError('Choose a file inside this project folder.');
+        return;
+      }
+      setError('');
+      editFiles((current) => [...new Set([...current, relative])]);
+    } catch (cause) {
+      if (componentAlive.current && ownsCurrentRequest(requestOwner)) setError(messageOf(cause));
+    }
   };
 
   const saveSources = () => {
@@ -286,6 +305,7 @@ export function ApexAgentSources({ workspace, backend, profiles, panes, onBack, 
       {selectedFiles.length === 0 && <p className="apex-agent-muted">No files yet.</p>}
       <form className="apex-agent-sources-add" onSubmit={addFiles}>
         <input aria-label="Add a file path" placeholder="Path relative to the project" value={fileDraft} disabled={busy} onChange={(event) => setFileDraft(event.target.value)} />
+        {typeof backend.pickPath === 'function' && <button type="button" disabled={busy} onClick={() => void browseFile()}>Browse…</button>}
         <button type="submit" disabled={busy || parseProjectFiles(fileDraft).length === 0}>Add file</button>
       </form>
     </section>

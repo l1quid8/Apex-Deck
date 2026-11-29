@@ -103,7 +103,15 @@ export function RightWorktreesTab({ root, backend, visible, onOpen, mounted, pen
         <button type="button" aria-pressed={!request.newBranch} onClick={() => setRequest((value) => ({ ...value, newBranch: false, base: null }))}>Existing branch</button>
       </div>
       {request.newBranch && <label>New branch from<input value={request.base ?? ""} onChange={(event) => setRequest((value) => ({ ...value, base: event.target.value }))} /></label>}
-      <label>Folder<input value={request.folder ?? ""} onChange={(event) => setRequest((value) => ({ ...value, folder: event.target.value || null }))} required /></label>
+      <div className="right-worktrees-field">
+        <label htmlFor="right-worktrees-folder">Folder</label>
+        <div className="right-worktrees-folder-row">
+          <input id="right-worktrees-folder" value={request.folder ?? ""} onChange={(event) => setRequest((value) => ({ ...value, folder: event.target.value || null }))} required />
+          {typeof backend.pickPath === "function" && (
+            <button type="button" disabled={!!busy} onClick={() => void backend.pickPath("directory", "Choose a worktree folder").then((picked) => { if (picked) setRequest((value) => ({ ...value, folder: picked })); }).catch((cause) => setError(worktreeErrorMessage(cause)))}>Browse…</button>
+          )}
+        </div>
+      </div>
       <button type="submit" disabled={!!busy || !request.branch.trim()}>{busy === "add" ? "Adding…" : "Add worktree"}</button>
       {error && <p className="right-worktrees-error" role="alert">{error}</p>}
     </form>}

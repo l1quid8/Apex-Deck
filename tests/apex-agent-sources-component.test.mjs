@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
-import { compatibleMonitorProfiles } from '../src/apexAgentModel.ts';
+import { compatibleMonitorProfiles, projectRelativePath } from '../src/apexAgentModel.ts';
 import { assistantDisplayName } from '../src/assistantName.ts';
 
 const require = createRequire(import.meta.url);
@@ -24,10 +24,11 @@ function harness() {
     useMemo(fn) { cursor++; return fn(); },
     useEffect(fn, deps) { const i = cursor++; const prev = effects[i]; if (!prev || !deps || deps.some((v, j) => !Object.is(v, prev.deps[j]))) effects[i] = { fn, deps, changed: true }; },
   };
-  const component = new Function('React', 'useState', 'useRef', 'useMemo', 'useEffect', 'compatibleMonitorProfiles', 'defaultMonitorProfileId', 'parseProjectFiles', 'workspaceHost', 'assistantDisplayName', 'window', `${compiled}; return ApexAgentSources;`)(
+  const component = new Function('React', 'useState', 'useRef', 'useMemo', 'useEffect', 'compatibleMonitorProfiles', 'defaultMonitorProfileId', 'parseProjectFiles', 'projectRelativePath', 'workspaceHost', 'assistantDisplayName', 'window', `${compiled}; return ApexAgentSources;`)(
     React, hooks.useState, hooks.useRef, hooks.useMemo, hooks.useEffect,
     compatibleMonitorProfiles, (_profiles, stored) => stored ?? 'profile-1',
     text => text.split('\n').map(line => line.trim()).filter(path => path && !path.startsWith('../') && !path.startsWith('/')),
+    projectRelativePath,
     w => w.hostId ?? 'local',
     assistantDisplayName,
     { confirm: () => true, localStorage: { getItem: () => null, setItem() {} }, setInterval: fn => { intervals.add(fn); return fn; }, clearInterval: fn => intervals.delete(fn) },
@@ -110,5 +111,28 @@ test('a save with nothing removed still confirms it saved', async () => {
   find(tree, node => node.type === 'button' && node.children?.[0] === 'Save sources')?.props.onClick();
   await tick(); tree = h.render(props(backend));
   assert.match(visibleText(tree), /Saved\./);
+  h.unmount();
+});
+
+test('Browse adds a picked project file as a relative path and rejects files outside the project', async () => {
+  const picks = ['/billing/src/invoice.ts', '/elsewhere/secret.env'];
+  const backend = {
+    host: { id: 'host-a' },
+    call: async () => monitor({ files: ['README.md'] }),
+    pickPath: async (kind) => { assert.equal(kind, 'file'); return picks.shift() ?? null; },
+  };
+  const h = harness();
+  let tree = h.render(props(backend)); await tick(); tree = h.render(props(backend));
+  const browse = find(tree, node => node.type === 'button' && node.children?.[0] === 'Browse…');
+  assert.ok(browse);
+  browse.props.onClick();
+  await tick(); tree = h.render(props(backend));
+  assert.ok(find(tree, node => node.type === 'button' && node.props['aria-label'] === 'Remove src/invoice.ts'));
+  assert.doesNotMatch(visibleText(tree), /Choose a file inside this project folder\./);
+
+  find(tree, node => node.type === 'button' && node.children?.[0] === 'Browse…').props.onClick();
+  await tick(); tree = h.render(props(backend));
+  assert.match(visibleText(tree), /Choose a file inside this project folder\./);
+  assert.equal(find(tree, node => node.type === 'button' && node.props['aria-label'] === 'Remove /elsewhere/secret.env'), null);
   h.unmount();
 });

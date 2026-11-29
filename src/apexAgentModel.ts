@@ -92,6 +92,21 @@ export function parseProjectFiles(value: string): string[] {
   return files;
 }
 
+/** Turn a picked file path inside `projectRoot` into a validated project-relative path. */
+export function projectRelativePath(projectRoot: string | null | undefined, pickedPath: string): string | null {
+  const rawRoot = projectRoot?.trim().replace(/\\/g, '/') ?? '';
+  const rawPicked = pickedPath.trim().replace(/\\/g, '/');
+  if (!rawRoot || !rawPicked) return null;
+  const root = rawRoot === '/' || /^[a-zA-Z]:\/$/.test(rawRoot) ? rawRoot : rawRoot.replace(/\/+$/, '');
+  const windows = /^[a-zA-Z]:\//.test(root) || root.startsWith('//');
+  const compareRoot = windows ? root.toLowerCase() : root;
+  const comparePicked = windows ? rawPicked.toLowerCase() : rawPicked;
+  const prefix = compareRoot.endsWith('/') ? compareRoot : `${compareRoot}/`;
+  if (!comparePicked.startsWith(prefix)) return null;
+  const relative = rawPicked.slice(prefix.length).replace(/^\/+/, '');
+  return parseProjectFiles(relative)[0] ?? null;
+}
+
 export function monitorStatusLabel(monitor: ProjectMonitor | null): string {
   if (!monitor) return 'Not set up';
   if (monitor.completed) return 'Complete';

@@ -301,3 +301,16 @@ test('Connections browser action opens the shared Chat browser without mounting 
   button(h.render(), 'Open browser / Take over').props.onClick();
   assert.equal(opens, 1);
 });
+
+test('Connections folder Browse fills the local folder input from the native picker', async () => {
+  const { lane } = fakeLane({ linkThisMac: async () => {} });
+  const h = mount({ lane, initial: 'connections', pickLocalFolder: async () => '/Users/tyler/Projects' });
+  let tree = h.render();
+  const browse = button(tree, 'Browse…');
+  assert.ok(browse);
+  browse.props.onClick();
+  await Promise.resolve();
+  tree = h.render();
+  const folderInput = find(tree, node => node.type === 'input' && /Folder on /.test(node.props?.['aria-label'] ?? ''));
+  assert.equal(folderInput.props.value, '/Users/tyler/Projects');
+});

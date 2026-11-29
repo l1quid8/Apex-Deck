@@ -26,6 +26,16 @@ import {
   snapPoint,
 } from "./designLayerGeometry.ts";
 import type { MeasuredLayer } from "./designLayerGeometry.ts";
+import {
+  describeEmbeddedImage,
+  extractImageDataUrl,
+  formatImageValue,
+  isImageStyleProperty,
+  isImageThemeVariable,
+  isStandaloneEmbeddedImage,
+  readImageAsDataUrl,
+  validateImageFile,
+} from "./designImage.ts";
 import "./designLayers.css";
 
 type Layer = HTMLElement | SVGElement;
@@ -559,6 +569,149 @@ function ColorField({
   );
 }
 
+function ImageField({
+  label,
+  value,
+  apply,
+  cssUrl = false,
+  artboardBytes,
+}: {
+  label: string;
+  value: string;
+  apply: (v: string) => void;
+  cssUrl?: boolean;
+  artboardBytes: number;
+}) {
+  const embeddedUrl = extractImageDataUrl(value, cssUrl);
+  const standaloneEmbedded = isStandaloneEmbeddedImage(value, cssUrl);
+  const [text, setText] = useState(standaloneEmbedded ? "" : value);
+  const [dirty, setDirty] = useState(false);
+  const [error, setError] = useState("");
+  const fileInput = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setText(isStandaloneEmbeddedImage(value, cssUrl) ? "" : value);
+    setDirty(false);
+    setError("");
+  }, [value, cssUrl]);
+
+  const commitText = () => {
+    if (!dirty) return;
+    setDirty(false);
+    setError("");
+    apply(text.trim());
+  };
+
+  const handleFile = async (file: File | undefined) => {
+    if (!file) return;
+    const problem = validateImageFile(file, artboardBytes, value.length);
+    if (problem) {
+      setError(problem);
+      return;
+    }
+    try {
+      const dataUrl = await readImageAsDataUrl(file);
+      setError("");
+      setDirty(false);
+      apply(formatImageValue(dataUrl, cssUrl));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }
+  };
+
+  const summary = embeddedUrl ? describeEmbeddedImage(embeddedUrl) : "";
+  const hasValue = value.trim() !== "" && value.trim().toLowerCase() !== "none";
+  const placeholder = standaloneEmbedded
+    ? summary
+    : cssUrl
+      ? "Image or CSS gradient"
+      : "Image URL or upload…";
+
+  return (
+    <div className="dl-field dl-image">
+      <span className="dl-field-label">{label}</span>
+      <div className="dl-image-row">
+        <span
+          className={"dl-image-preview" + (embeddedUrl ? "" : " is-empty")}
+          title={summary || undefined}
+          aria-hidden="true"
+        >
+          {embeddedUrl ? (
+            <img src={embeddedUrl} alt="" />
+          ) : (
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="3" y="5" width="18" height="14" rx="2" />
+              <circle cx="8.5" cy="10" r="1.5" />
+              <path d="M21 16l-5-5-4 4-2-2-5 5" />
+            </svg>
+          )}
+        </span>
+        <input
+          type="text"
+          aria-label={label}
+          value={text}
+          placeholder={placeholder}
+          title={standaloneEmbedded ? summary : undefined}
+          onChange={(e) => {
+            setText(e.target.value);
+            setDirty(true);
+            setError("");
+          }}
+          onBlur={commitText}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commitText();
+            }
+          }}
+        />
+        <input
+          ref={fileInput}
+          type="file"
+          accept="image/*"
+          hidden
+          aria-label={label + " image file"}
+          onChange={(e) => {
+            const file = e.currentTarget.files?.[0];
+            e.currentTarget.value = "";
+            void handleFile(file);
+          }}
+        />
+        <button
+          type="button"
+          className="dl-image-upload"
+          aria-label={"Upload " + label}
+          title="Choose an image from your computer"
+          onClick={() => fileInput.current?.click()}
+        >
+          Upload…
+        </button>
+        {hasValue && (
+          <button
+            type="button"
+            className="dl-image-clear"
+            aria-label={"Clear " + label}
+            title="Clear image"
+            onClick={() => {
+              setError("");
+              setDirty(false);
+              setText("");
+              apply("");
+            }}
+          >
+            ×
+          </button>
+        )}
+      </div>
+      {error && (
+        <span className="dl-image-error" role="alert">
+          {error}
+        </span>
+      )}
+    </div>
+  );
+}
+
 function validBox(box: LayerBox) {
   return box && [box.x, box.y, box.width, box.height].every((n) => Number.isFinite(n) && Math.abs(n) < 1e6);
 }
@@ -995,6 +1148,7 @@ export function DesignLayers({
     selectedNode?.namespaceURI === "http://www.w3.org/2000/svg"
       ? []
       : ["color", "background-color", "border-color"];
+  const sourceBytes = useMemo(() => new TextEncoder().encode(source).length, [source]);
   // Colours read from computed style so a value inherited from a rule shows up
   // as a swatch instead of an empty text box. Opacity is part of the colour, so
   // picking writes exactly one declaration.
@@ -1003,7 +1157,9 @@ export function DesignLayers({
   }
   function styles(keys: string[]) {
     return keys.map((k) => {
-      const value = selectedNode?.style.getPropertyValue(k) || css[k] || "";
+      const inlineValue = selectedNode?.style.getPropertyValue(k) || "";
+      const computedValue = css[k] || "";
+      const value = inlineValue || computedValue;
       // Only show the colour picker when the property is unset or parses into
       // hex + alpha; leave oklch(), var(), gradients, and multi-side shorthands
       // as plain text fields so touching opacity cannot overwrite them with black.
@@ -1018,6 +1174,25 @@ export function DesignLayers({
             open={openPicker === pickerId}
             onToggle={() => setOpenPicker((cur) => (cur === pickerId ? null : pickerId))}
             onClose={closePicker}
+          />
+        );
+      }
+      if (isImageStyleProperty(k)) {
+        const imageValue = inlineValue || (computedValue === "none" ? "" : computedValue);
+        return (
+          <ImageField
+            key={k}
+            label={k}
+            value={imageValue}
+            cssUrl
+            artboardBytes={sourceBytes}
+            apply={(v) =>
+              update((el) => {
+                if (v) el.style.setProperty(k, v);
+                else if (inlineValue) el.style.removeProperty(k);
+                else el.style.setProperty(k, "none");
+              })
+            }
           />
         );
       }
@@ -1048,7 +1223,7 @@ export function DesignLayers({
   // colour (an alias like var(--brand)) stays a text field so it is not lost.
   const themeValue = (k: string) =>
     themeTarget.style.getPropertyValue(k) ||
-    Array.from(source.matchAll(/(--[\w-]+)\s*:\s*([^;}]+)/g))
+    Array.from(source.matchAll(/(?:^|[;{\s])(--[\w-]+)\s*:\s*((?:url\([^)]*\)|"[^"]*"|'[^']*'|[^;}])+)/g))
       .find((m) => m[1] === k)?.[2]
       ?.trim() ||
     "";
@@ -1105,6 +1280,7 @@ export function DesignLayers({
             // unset one only when its name says colour, so `--line-height` stays
             // a text field.
             const picker = parseColor(value) !== null || (value === "" && colorVariable(k));
+            const imagePicker = !picker && isImageThemeVariable(k, value);
             const pickerId = "theme:" + k;
             return picker ? (
               <ColorField
@@ -1115,6 +1291,15 @@ export function DesignLayers({
                 open={openPicker === pickerId}
                 onToggle={() => setOpenPicker((cur) => (cur === pickerId ? null : pickerId))}
                 onClose={closePicker}
+              />
+            ) : imagePicker ? (
+              <ImageField
+                key={k}
+                label={k}
+                value={value}
+                cssUrl
+                artboardBytes={sourceBytes}
+                apply={themeApply(k)}
               />
             ) : (
               <Field key={k} label={k} value={value} apply={themeApply(k)} />
@@ -1134,7 +1319,41 @@ export function DesignLayers({
                 value={selectedNode.getAttribute("data-layer-name") || ""}
                 apply={(v) => update((el) => el.setAttribute("data-layer-name", v))}
               />
-              {!selectedNode.children.length && (
+              {selectedNode.localName === "img" && (
+                <ImageField
+                  label="Image source"
+                  value={selectedNode.getAttribute("src") || ""}
+                  artboardBytes={sourceBytes}
+                  apply={(v) =>
+                    update((el) => {
+                      if (v) el.setAttribute("src", v);
+                      else el.removeAttribute("src");
+                    })
+                  }
+                />
+              )}
+              {selectedNode.localName === "image" &&
+                selectedNode.namespaceURI === "http://www.w3.org/2000/svg" && (
+                  <ImageField
+                    label="Image source"
+                    value={
+                      selectedNode.getAttribute("href") ||
+                      selectedNode.getAttribute("xlink:href") ||
+                      ""
+                    }
+                    artboardBytes={sourceBytes}
+                    apply={(v) =>
+                      update((el) => {
+                        el.removeAttribute("xlink:href");
+                        if (v) el.setAttribute("href", v);
+                        else el.removeAttribute("href");
+                      })
+                    }
+                  />
+                )}
+              {!selectedNode.children.length &&
+                selectedNode.localName !== "img" &&
+                !(selectedNode.localName === "image" && selectedNode.namespaceURI === "http://www.w3.org/2000/svg") && (
                 <Field
                   label="Text"
                   multiline

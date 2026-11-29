@@ -470,3 +470,16 @@ test('existing granted valid projects are preserved and not dropped when project
  assert.equal(h.calls.length, 1);
  assert.deepEqual(h.calls[0].projects, [{ project: initialProject, tools: 'ask' }]);
 });
+
+test('create form Browse button fills Allowed project folder from backend.pickPath',async()=>{
+ const calls=[];
+ const h=mount({lane:undefined,backend:{pickPath:async(kind)=>{calls.push(kind);return '/Users/tyler/PickedFolder';}}});
+ let tree=await h.ready();
+ const browse=find(tree,n=>n.type==='button'&&text(n)==='Browse…');
+ assert.ok(browse);
+ browse.props.onClick();
+ await tick();
+ tree=h.render();
+ assert.deepEqual(calls,['directory']);
+ assert.equal(input(tree,'Allowed project folder').props.value,'/Users/tyler/PickedFolder');
+});
