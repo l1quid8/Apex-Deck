@@ -152,4 +152,211 @@ final class ActionCheckTests: XCTestCase {
     XCTAssertTrue(text.contains("front_app_changed: Spotlight came to the front during this click, and the app in front now couldn't be determined"), text)
     XCTAssertFalse(text.contains("in front again"), text)
   }
+
+  // Background delivery: the person's app (9, "Spotlight" here) is in front and must stay there.
+  func runBackground(state: Box) throws -> (ActionView, ActionView, ActionView?) {
+    var clock = 0.0
+    return try ActionCheck.run(targetPID: 7, background: true, validate: {}, focus: { state.log.append("focus") },
+      prepare: {}, observe: { state.log.append("observe"); return state.current() },
+      act: { state.value = 2 }, wait: { clock += $0 }, now: { clock })
+  }
+  func testBackgroundLeavesPersonsAppInFrontWithNoNote() throws {
+    let state = Box()  // front stays 9 throughout
+    let (before, after, stray) = try runBackground(state: state)
+    XCTAssertNil(stray)
+    XCTAssertEqual(ActionCheck.note(action: "key press", target: "TextEdit", targetPID: 7, before: before, after: after,
+      strayFront: stray, background: true), "")
+  }
+  func testBackgroundTargetPullingItselfForwardIsReported() throws {
+    // Chromium's Cmd-T: the key went in the background, then the app activated itself.
+    let state = Box(); state.frontsAfter = [7]
+    let (before, after, stray) = try runBackground(state: state)
+    let text = ActionCheck.note(action: "key press", target: "TextEdit", targetPID: 7, before: before, after: after,
+      strayFront: stray, background: true)
+    XCTAssertTrue(text.contains("front_app_changed: TextEdit came to the front during this key press, although the input was sent in the background. TextEdit brought itself forward."), text)
+  }
+  func testBackgroundBriefSwitchNamesThePersonsAppAsBack() throws {
+    let state = Box(); state.frontsAfter = [7, 9]
+    state.value = 1
+    var clock = 0.0
+    let (before, after, stray) = try ActionCheck.run(targetPID: 7, background: true, validate: {}, focus: {}, prepare: {},
+      observe: { state.log.append("observe"); return state.current() }, act: {}, wait: { clock += $0 }, now: { clock })
+    let text = ActionCheck.note(action: "click", target: "TextEdit", targetPID: 7, before: before, after: after,
+      strayFront: stray, background: true)
+    XCTAssertTrue(text.contains("front_app_changed: TextEdit briefly came to the front during this click; Spotlight is in front again."), text)
+    XCTAssertFalse(text.contains("The input may have gone"), text)
+  }
+  func testForegroundTargetInFrontIsStillFine() {
+    // The same front app that is a problem in background is the expected one in foreground.
+    var moved = flat; for i in 0..<200 { moved[i] = 200 }
+    XCTAssertEqual(ActionCheck.note(action: "click", target: "TextEdit", targetPID: 7, before: view(flat), after: view(moved)), "")
+  }
+
+  // asstra PR #110 finding 1: the person switching apps mid-action is theirs to keep.
+  func testPersonsOwnSwitchIsNeverUndone() {
+    XCTAssertNil(ActionCheck.restoreTo(targetPID: 7, original: 9, liveFront: 12))
+    XCTAssertNil(ActionCheck.restoreTo(targetPID: 7, original: 9, liveFront: nil))
+    XCTAssertNil(ActionCheck.restoreTo(targetPID: 7, original: 9, liveFront: 9))
+    XCTAssertNil(ActionCheck.restoreTo(targetPID: 7, original: 7, liveFront: 7))
+    XCTAssertNil(ActionCheck.restoreTo(targetPID: 7, original: nil, liveFront: 7))
+    XCTAssertEqual(ActionCheck.restoreTo(targetPID: 7, original: 9, liveFront: 7), 9)
+  }
+  // asstra PR #110 re-review finding 1: the person switched to Mail while the last sample's
+  // screenshot was being captured. That sample still says Brave; the live read says Mail.
+  func testSwitchDuringScreenshotCaptureIsNotUndone() throws {
+    let state = Box()  // Deck (9) in front
+    var clock = 0.0
+    var live: Int32 = 9
+    let (before, after, _) = try ActionCheck.run(targetPID: 7, background: true, validate: {}, focus: {},
+      front: { (state.front, "Deck") }, prepare: {},
+      observe: {
+        let view = state.current()
+        if state.value == 2 { live = 12 }  // Brave was in front when sampled; Mail by the time capture returned
+        return view
+      },
+      act: { state.value = 2; state.front = 7; live = 7 }, wait: { clock += $0 }, now: { clock })
+    XCTAssertEqual(after.frontPID, 7, "the stale sample saw Brave")
+    var activated = [Int32]()
+    let line = ActionCheck.restore(targetPID: 7, original: before.frontPID, originalName: before.frontName,
+      liveFront: { live }, activate: { activated.append($0); return true }, settled: { _ in (live, "Mail") })
+    XCTAssertNil(line)
+    XCTAssertEqual(activated, [], "Deck must not be reactivated over the person's Mail")
+  }
+  func testRestoreActivatesOnlyWhileTargetIsLiveInFront() {
+    var activated = [Int32]()
+    let line = ActionCheck.restore(targetPID: 7, original: 9, originalName: "Deck", liveFront: { 7 },
+      activate: { activated.append($0); return true }, settled: { _ in (9, "Deck") })
+    XCTAssertEqual(activated, [9])
+    XCTAssertEqual(line, "front_app_restored: Deck was put back in front.")
+    XCTAssertNil(ActionCheck.restore(targetPID: 7, original: 9, originalName: "Deck", liveFront: { 7 },
+      activate: { _ in false }, settled: { _ in (7, "Brave") }), "a quit original app is not reported as restored")
+  }
+  // asstra PR #110 re-review finding 2: the field click raises Brave, then typing throws.
+  func testFailedTypingAfterRaisingClickStillRestoresAndKeepsError() {
+    let state = Box()  // Deck (9) in front
+    var clock = 0.0
+    var live: Int32 = 9
+    var activated = [Int32]()
+    var restoreLine: String?
+    XCTAssertThrowsError(try ActionCheck.run(targetPID: 7, background: true, validate: {}, focus: {},
+      front: { (live, "Deck") },
+      prepare: { live = 7 },  // the field click raised Brave
+      observe: { state.current() },
+      act: { throw Refusal("typing_failed_example") }, wait: { clock += $0 }, now: { clock },
+      recover: { original in
+        restoreLine = ActionCheck.restore(targetPID: 7, original: original?.pid, originalName: original?.name ?? "",
+          liveFront: { live }, activate: { activated.append($0); live = $0; return true }, settled: { _ in (live, "Deck") })
+      })) { error in
+      XCTAssertEqual((error as? Refusal)?.code, "typing_failed_example", "the original error comes back unchanged")
+    }
+    XCTAssertEqual(activated, [9])
+    XCTAssertEqual(live, 9, "Deck ends up in front")
+    XCTAssertEqual(restoreLine, "front_app_restored: Deck was put back in front.")
+  }
+  // asstra PR #110 re-review 3: the person clicks into Brave and types while the agent types there.
+  // The helper stops with human_input_during_action and must leave Brave, the person's choice, in front.
+  func testHumanTakeoverRefusalLeavesTargetInFront() {
+    let latch = Latch(); latch.start(); latch.setTap(true); latch.setTarget(7)
+    let hands = latch.handsMark()
+    let state = Box()
+    var clock = 0.0
+    var live: Int32 = 9  // Deck in front
+    var activated = [Int32]()
+    var restoreLine: String?
+    XCTAssertThrowsError(try ActionCheck.run(targetPID: 7, background: true, validate: {}, focus: {},
+      front: { (live, "Deck") }, prepare: {}, observe: { state.current() },
+      act: {
+        latch.beginAction("a"); defer { latch.endAction("a") }
+        live = 7  // the person clicked into Brave...
+        latch.human(motion: false, frontmost: 7, under: [7], pointer: true)
+        latch.human(motion: false, frontmost: 7)  // ...and typed
+        try latch.check("a")
+      }, wait: { clock += $0 }, now: { clock },
+      recover: { original in
+        restoreLine = ActionCheck.restore(targetPID: 7, original: original?.pid, originalName: original?.name ?? "",
+          liveFront: { live }, tookOver: { latch.handsMoved(since: hands) }, targetName: "Brave Browser",
+          activate: { activated.append($0); live = $0; return true }, settled: { _ in (live, "") })
+      })) { error in
+      XCTAssertEqual((error as? Refusal)?.code, "human_input_during_action")
+    }
+    XCTAssertEqual(activated, [], "Deck is never pulled over the person's Brave")
+    XCTAssertEqual(live, 7, "Brave stays in front")
+    XCTAssertEqual(restoreLine, "front_app_kept: the person used Brave Browser during this action, so it was left in front.")
+  }
+  // Brave raising itself on Cmd-T is an activation, not the person's hands, so Deck still comes back.
+  func testTargetSelfActivationIsNotATakeover() {
+    let latch = Latch(); latch.start(); latch.setTap(true); latch.setTarget(7)
+    let hands = latch.handsMark()
+    latch.activated(7)
+    latch.human(motion: true, frontmost: 9)  // pointer drifting over Deck
+    latch.human(motion: false, frontmost: 9)  // typing in Deck can't reach Brave
+    XCTAssertFalse(latch.handsMoved(since: hands))
+    var activated = [Int32]()
+    let line = ActionCheck.restore(targetPID: 7, original: 9, originalName: "Deck", liveFront: { 7 },
+      tookOver: { latch.handsMoved(since: hands) }, activate: { activated.append($0); return true }, settled: { _ in (9, "Deck") })
+    XCTAssertEqual(activated, [9])
+    XCTAssertEqual(line, "front_app_restored: Deck was put back in front.")
+  }
+  // asstra PR #110 re-review 4: Brave raises itself while the person scrolls over Deck. The scroll
+  // went to Deck's window, so it is not the person choosing Brave, and Deck comes back.
+  func testScrollOverOriginalAppWhileTargetIsFrontIsNotATakeover() {
+    let latch = Latch(); latch.start(); latch.setTap(true); latch.setTarget(7)
+    let hands = latch.handsMark()
+    latch.activated(7)
+    latch.human(motion: false, frontmost: 7, under: [9], pointer: true)
+    XCTAssertFalse(latch.handsMoved(since: hands), "a scroll over Deck never reached Brave")
+    var activated = [Int32]()
+    var live: Int32 = 7
+    let line = ActionCheck.restore(targetPID: 7, original: 9, originalName: "Deck", liveFront: { live },
+      tookOver: { latch.handsMoved(since: hands) }, activate: { activated.append($0); live = $0; return true },
+      settled: { _ in (live, "Deck") })
+    XCTAssertEqual(activated, [9])
+    XCTAssertEqual(live, 9, "Deck regains focus")
+    XCTAssertEqual(line, "front_app_restored: Deck was put back in front.")
+  }
+  // The other half: a click that lands in Brave's window is the person taking Brave, so it stays.
+  func testClickIntoTargetWhileTargetIsFrontIsATakeover() {
+    let latch = Latch(); latch.start(); latch.setTap(true); latch.setTarget(7)
+    let hands = latch.handsMark()
+    latch.human(motion: false, frontmost: 7, under: [7], pointer: true)
+    XCTAssertTrue(latch.handsMoved(since: hands))
+    var activated = [Int32]()
+    let line = ActionCheck.restore(targetPID: 7, original: 9, originalName: "Deck", liveFront: { 7 },
+      tookOver: { latch.handsMoved(since: hands) }, targetName: "Brave Browser",
+      activate: { activated.append($0); return true }, settled: { _ in (7, "") })
+    XCTAssertEqual(activated, [], "Brave stays in front")
+    XCTAssertEqual(line, "front_app_kept: the person used Brave Browser during this action, so it was left in front.")
+  }
+  func testFailedValidationNeverRecovers() {
+    var recovered = false
+    var clock = 0.0
+    XCTAssertThrowsError(try ActionCheck.run(targetPID: 7, background: true, validate: { throw Refusal("unsupported_key") },
+      focus: {}, front: { (9, "Deck") }, prepare: {}, observe: { ActionView() }, act: {},
+      wait: { clock += $0 }, now: { clock }, recover: { _ in recovered = true }))
+    XCTAssertFalse(recovered)
+  }
+  func testRestoreIsReportedOnlyWhenMacOSConfirmsIt() {
+    XCTAssertEqual(ActionCheck.restoreNote(original: 9, originalName: "Deck", nowFront: 9, nowName: "Deck"),
+      "front_app_restored: Deck was put back in front.")
+    XCTAssertEqual(ActionCheck.restoreNote(original: 9, originalName: "Deck", nowFront: 7, nowName: "Brave Browser"),
+      "front_app_not_restored: tried to put Deck back in front, but Brave Browser is in front.")
+    XCTAssertEqual(ActionCheck.restoreNote(original: 9, originalName: "Deck", nowFront: nil, nowName: ""),
+      "front_app_not_restored: tried to put Deck back in front, but the app in front couldn't be determined.")
+  }
+  // asstra PR #110 finding 2: a field click that raises the target must not become the baseline.
+  func testFieldClickThatRaisesTargetIsStillReported() throws {
+    let state = Box()  // person's app 9 in front
+    var clock = 0.0
+    let (before, after, stray) = try ActionCheck.run(targetPID: 7, background: true, validate: {}, focus: {},
+      front: { (state.front, "Spotlight") },
+      prepare: { state.front = 7 },  // the field click raised TextEdit, and it stays in front
+      observe: { state.log.append("observe"); return state.current() },
+      act: { state.value = 2 }, wait: { clock += $0 }, now: { clock })
+    XCTAssertEqual(before.frontPID, 9, "the baseline's front app is the one before the field click")
+    XCTAssertEqual(before.focusedValue, 1)
+    XCTAssertEqual(ActionCheck.restoreTo(targetPID: 7, original: before.frontPID, liveFront: after.frontPID), 9)
+    let text = ActionCheck.note(action: "typing", target: "TextEdit", targetPID: 7, before: before, after: after,
+      strayFront: stray, background: true)
+    XCTAssertTrue(text.contains("front_app_changed: TextEdit came to the front during this typing"), text)
+  }
 }

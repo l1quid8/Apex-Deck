@@ -112,7 +112,18 @@ final class ActivityTap {
     health(true)
   }
 }
-/// The only input this helper sends: real HID events aimed at one verified, focused window.
+/// How input reaches the target window.
+enum DeliveryMode: String {
+  /// Posted straight to the app's process: the person's pointer, keyboard and front app stay put.
+  case background
+  /// Real HID events after bringing the window forward. Only when an agent asks for it.
+  case foreground
+}
+
+/// Sends input to one verified window. Background delivery (SkyLight, posted to the app's process)
+/// is the default and never moves the pointer or changes the front app. Foreground delivery uses the
+/// real pointer and keyboard and happens only when an action passes foreground: true; background
+/// never quietly turns into foreground.
 final class Input {
   let ax: Accessibility
   let latch: Latch
@@ -124,10 +135,39 @@ final class Input {
     self.fullAccess = fullAccess
   }
 
+  static let backgroundUnavailable = "background_input_unavailable; this Mac's SkyLight input functions didn't load. Pass foreground: true to use the real pointer and keyboard"
+  static let backgroundNeedsWindow = "background_needs_visible_window; the window is minimized or the app is hidden. Pass foreground: true to bring it forward"
+  static let backgroundFocusFailed = "background_focus_failed; macOS refused to route input to this window in the background. Pass foreground: true to use the real pointer and keyboard"
+
+  /// Background unless foreground was asked for. Refuses rather than falling back, so the person's
+  /// pointer is never taken without an agent saying so.
+  static func deliveryMode(foregroundRequested: Bool, skyLightAvailable: Bool, minimized: Bool, hidden: Bool) throws -> DeliveryMode {
+    if foregroundRequested { return .foreground }
+    guard skyLightAvailable else { throw Refusal(backgroundUnavailable) }
+    guard !minimized, !hidden else { throw Refusal(backgroundNeedsWindow) }
+    return .background
+  }
+  /// Input goes only to a window macOS confirmed it selected (status 0). Any other status, or no
+  /// SkyLight at all, means the keys could land in whichever window that app last had selected.
+  static func requireBackgroundFocus(_ status: Int32?) throws {
+    guard status == 0 else { throw Refusal(backgroundFocusFailed) }
+  }
+  /// Decided before anything touches the app, so a refusal leaves everything as it was.
+  func mode(for target: WindowTarget, foreground: Bool) throws -> DeliveryMode {
+    try Self.deliveryMode(foregroundRequested: foreground, skyLightAvailable: SkyLight.isAvailable,
+      minimized: BackgroundSupport.isMinimized(target.window), hidden: target.app.isHidden)
+  }
+
   private func pause(_ seconds: Double) { Thread.sleep(forTimeInterval: seconds) }
-  private func post(_ event: CGEvent?) throws {
+  private func postGlobal(_ event: CGEvent?) throws {
     guard let event = event else { throw Refusal("event_creation_failed") }
     event.post(tap: .cghidEventTap)
+  }
+  private func postBackground(_ event: CGEvent?, pid: pid_t, attachAuth: Bool) throws {
+    guard let event = event else { throw Refusal("event_creation_failed") }
+    if !SkyLight.postToPid(pid, event: event, attachAuth: attachAuth) {
+      event.postToPid(pid)
+    }
   }
   private func validPoint(_ point: CGPoint, _ target: WindowTarget) throws {
     try InputRequest.point(point, in: target.frame)
@@ -150,74 +190,140 @@ final class Input {
       return
     }
   }
-  /// Common prologue: latch, focus, verify, self-approval guard for pointer actions.
-  private func prepare(_ target: WindowTarget, id: String, point: CGPoint? = nil) throws {
+  /// Common prologue. Background: verify, then make the window key for input without raising it.
+  /// Foreground: bring the window in front, verify, and guard this helper's own prompts.
+  private func prepare(_ target: WindowTarget, id: String, points: [CGPoint] = [], mode: DeliveryMode) throws {
     try latch.check(id)
-    try ax.focus(target)
-    try ax.verify(target)
-    if let point = point { try guardSelfApproval(point) }
+    switch mode {
+    case .background:
+      try ax.verify(target)
+      // Background events go only to the target process, so only the helper itself can be its own prompt.
+      if !fullAccess && target.app.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+        throw Refusal("point_on_computer_use_prompt")
+      }
+      try Self.requireBackgroundFocus(SkyLight.activateWithoutRaise(pid: target.app.processIdentifier, windowID: target.windowID))
+      pause(0.05) // let AppKit/Chromium update key-window routing
+    case .foreground:
+      try ax.focus(target)
+      try ax.verify(target)
+      for point in points { try guardSelfApproval(point) }
+    }
   }
   private func mouseEvent(_ type: CGEventType, _ point: CGPoint, _ button: CGMouseButton) -> CGEvent? {
-    CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button)
+    let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button)
+    event?.flags = []
+    return event
   }
 
-  func click(at point: CGPoint, button: String, count: Int, target: WindowTarget, id: String) throws {
-    guard let (down, up, mouse): (CGEventType, CGEventType, CGMouseButton) = [
-      "left": (.leftMouseDown, .leftMouseUp, .left),
-      "right": (.rightMouseDown, .rightMouseUp, .right),
-      "middle": (.otherMouseDown, .otherMouseUp, .center),
+  func click(at point: CGPoint, button: String, count: Int, target: WindowTarget, id: String, mode: DeliveryMode) throws {
+    guard let (down, up, mouse, buttonNumber): (CGEventType, CGEventType, CGMouseButton, Int64) = [
+      "left": (.leftMouseDown, .leftMouseUp, .left, 0),
+      "right": (.rightMouseDown, .rightMouseUp, .right, 1),
+      "middle": (.otherMouseDown, .otherMouseUp, .center, 2),
     ][button] else { throw Refusal("invalid_arguments") }
     try InputRequest.click(button: button, count: count)
     try validPoint(point, target)
-    try prepare(target, id: id, point: point)
+    try prepare(target, id: id, points: [point], mode: mode)
     CursorOverlayIntegration.show(at: point, pid: target.app.processIdentifier, label: "Click", action: .point)
     latch.beginAction(id)
     defer { latch.endAction(id) }
-    try post(mouseEvent(.mouseMoved, point, .left))
+    if mode == .background {
+      let pid = target.app.processIdentifier
+      let gestureID = SkyLight.nextGestureID()
+      let steps = SkyLight.backgroundClickPlan(screen: point, windowOrigin: target.frame.origin,
+        buttonNumber: buttonNumber, count: count)
+      for step in steps {
+        try latch.check(id)
+        let (eventType, cgButton): (CGEventType, CGMouseButton)
+        switch step.kind {
+        case .move: (eventType, cgButton) = (.mouseMoved, .left)
+        case .primerDown: (eventType, cgButton) = (.leftMouseDown, .left)
+        case .primerUp: (eventType, cgButton) = (.leftMouseUp, .left)
+        case .down: (eventType, cgButton) = (down, mouse)
+        case .up: (eventType, cgButton) = (up, mouse)
+        }
+        guard let ev = mouseEvent(eventType, step.screenPoint, cgButton) else { throw Refusal("event_creation_failed") }
+        SkyLight.stampMouseEvent(ev, pid: pid, windowID: target.windowID, windowLocation: step.windowLocation,
+          gestureID: gestureID, phase: step.phase, clickState: step.clickState,
+          buttonNumber: step.buttonNumber, subtype: step.subtype)
+        try postBackground(ev, pid: pid, attachAuth: false)
+        if step.delayAfterSeconds > 0 { pause(step.delayAfterSeconds) }
+      }
+      return
+    }
+    try postGlobal(mouseEvent(.mouseMoved, point, .left))
     pause(0.02)
     for i in 1...count {
       try latch.check(id)
       let d = mouseEvent(down, point, mouse), u = mouseEvent(up, point, mouse)
       d?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
       u?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-      try post(d)
+      try postGlobal(d)
       pause(0.03)
-      try post(u)
+      try postGlobal(u)
       if i < count { pause(0.06) }
     }
   }
 
-  func drag(from: CGPoint, to: CGPoint, target: WindowTarget, id: String) throws {
+  func drag(from: CGPoint, to: CGPoint, target: WindowTarget, id: String, mode: DeliveryMode) throws {
     try validPoint(from, target)
     try validPoint(to, target)
-    try prepare(target, id: id, point: from)
-    try guardSelfApproval(to)
+    try prepare(target, id: id, points: [from, to], mode: mode)
     CursorOverlayIntegration.show(at: from, pid: target.app.processIdentifier, label: "Drag", action: .point)
     latch.beginAction(id)
     defer { latch.endAction(id) }
-    try post(mouseEvent(.mouseMoved, from, .left))
-    pause(0.02)
-    try post(mouseEvent(.leftMouseDown, from, .left))
     let steps = 12
+    if mode == .background {
+      let pid = target.app.processIdentifier
+      let gestureID = SkyLight.nextGestureID()
+      let origin = target.frame.origin
+      func send(_ type: CGEventType, at p: CGPoint, phase: Int64, clickState: Int64, subtype: Int64) throws {
+        guard let ev = mouseEvent(type, p, .left) else { throw Refusal("event_creation_failed") }
+        let loc = SkyLight.stampedWindowLocation(screen: p, windowOrigin: origin)
+        SkyLight.stampMouseEvent(ev, pid: pid, windowID: target.windowID, windowLocation: loc,
+          gestureID: gestureID, phase: phase, clickState: clickState, buttonNumber: 0, subtype: subtype)
+        try postBackground(ev, pid: pid, attachAuth: false)
+      }
+      let offScreen = CGPoint(x: -1, y: -1)
+      try send(.mouseMoved, at: from, phase: 2, clickState: 0, subtype: 3)
+      pause(0.015)
+      try send(.leftMouseDown, at: offScreen, phase: 1, clickState: 1, subtype: 3)
+      pause(0.001)
+      try send(.leftMouseUp, at: offScreen, phase: 2, clickState: 1, subtype: 3)
+      pause(0.100)
+      try latch.check(id)
+      try send(.leftMouseDown, at: from, phase: 3, clickState: 1, subtype: 0)
+      pause(0.030)
+      for step in 1...steps {
+        try latch.check(id)
+        let t = Double(step) / Double(steps)
+        let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+        try send(.leftMouseDragged, at: p, phase: 3, clickState: 1, subtype: 0)
+        pause(step == steps ? 0.050 : 0.015)
+      }
+      try send(.leftMouseUp, at: to, phase: 3, clickState: 1, subtype: 0)
+      return
+    }
+    try postGlobal(mouseEvent(.mouseMoved, from, .left))
+    pause(0.02)
+    try postGlobal(mouseEvent(.leftMouseDown, from, .left))
     for step in 1...steps {
       try latch.check(id)
       let t = Double(step) / Double(steps)
       let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
       pause(0.015)
-      try post(mouseEvent(.leftMouseDragged, p, .left))
+      try postGlobal(mouseEvent(.leftMouseDragged, p, .left))
     }
-    try post(mouseEvent(.leftMouseUp, to, .left))
+    try postGlobal(mouseEvent(.leftMouseUp, to, .left))
   }
 
-  func scroll(at point: CGPoint, direction: String, amount: Int, target: WindowTarget, id: String) throws {
+  func scroll(at point: CGPoint, direction: String, amount: Int, target: WindowTarget, id: String, mode: DeliveryMode) throws {
     try InputRequest.scroll(direction: direction, amount: amount)
     try validPoint(point, target)
-    try prepare(target, id: id, point: point)
+    try prepare(target, id: id, points: [point], mode: mode)
     CursorOverlayIntegration.show(at: point, pid: target.app.processIdentifier, label: "Scroll", action: .scroll)
     latch.beginAction(id)
     defer { latch.endAction(id) }
-    try post(mouseEvent(.mouseMoved, point, .left))
-    pause(0.02)
     var dy: Int32 = 0, dx: Int32 = 0
     switch direction {
     case "up": dy = 3
@@ -225,33 +331,66 @@ final class Input {
     case "left": dx = 3
     default: dx = -3
     }
+    if mode == .background {
+      let pid = target.app.processIdentifier
+      let stamped = SkyLight.stampedWindowLocation(screen: point, windowOrigin: target.frame.origin)
+      if let move = mouseEvent(.mouseMoved, point, .left) {
+        SkyLight.stampMouseEvent(move, pid: pid, windowID: target.windowID, windowLocation: stamped,
+          gestureID: SkyLight.nextGestureID(), phase: 2, clickState: 0, buttonNumber: 0, subtype: 3)
+        try postBackground(move, pid: pid, attachAuth: false)
+        pause(0.015)
+      }
+      for _ in 0..<amount {
+        try latch.check(id)
+        guard let ev = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else {
+          throw Refusal("event_creation_failed")
+        }
+        ev.flags = []
+        SkyLight.stampScrollEvent(ev, pid: pid, windowID: target.windowID, screenPoint: point, windowLocation: stamped)
+        try postBackground(ev, pid: pid, attachAuth: false)
+        pause(0.025)
+      }
+      return
+    }
+    try postGlobal(mouseEvent(.mouseMoved, point, .left))
+    pause(0.02)
     for _ in 0..<amount {
       try latch.check(id)
-      try post(CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0))
+      try postGlobal(CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0))
       pause(0.015)
     }
   }
 
-  private func press(code: UInt16, flags: CGEventFlags = [], id: String) throws {
+  private func press(code: UInt16, flags: CGEventFlags = [], pid: pid_t, mode: DeliveryMode) throws {
     guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
       let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
     else { throw Refusal("event_creation_failed") }
     down.flags = flags
+    if mode == .background {
+      // Omit Command on background key-up so Catalyst/AppKit apps don't latch the chord.
+      up.flags = flags.subtracting(.maskCommand)
+      try postBackground(down, pid: pid, attachAuth: true)
+      pause(0.012)
+      try postBackground(up, pid: pid, attachAuth: true)
+      return
+    }
     up.flags = flags
-    try post(down)
+    try postGlobal(down)
     pause(0.03) // Chromium can drop a key whose up arrives with its down.
-    try post(up)
+    try postGlobal(up)
   }
 
-  func type(_ rawText: String, target: WindowTarget, id: String) throws {
+  func type(_ rawText: String, target: WindowTarget, id: String, mode: DeliveryMode) throws {
     // Treat CRLF and lone CR as one Return each.
     let text = rawText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
     try InputRequest.type(text)
-    try prepare(target, id: id)
+    try prepare(target, id: id, mode: mode)
     CursorOverlayIntegration.show(at: CGPoint(x: target.frame.midX, y: target.frame.midY),
       pid: target.app.processIdentifier, label: "Type", action: .type)
     latch.beginAction(id)
     defer { latch.endAction(id) }
+    let pid = target.app.processIdentifier
+    let maxChunk = mode == .background ? 16 : 20
     var chunk = [UniChar]()
     func flush() throws {
       guard !chunk.isEmpty else { return }
@@ -259,23 +398,31 @@ final class Input {
       guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
         let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
       else { throw Refusal("event_creation_failed") }
+      down.flags = []
+      up.flags = []
       down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
       up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-      try post(down)
-      try post(up)
+      if mode == .background {
+        try postBackground(down, pid: pid, attachAuth: true)
+        pause(0.008)
+        try postBackground(up, pid: pid, attachAuth: true)
+      } else {
+        try postGlobal(down)
+        try postGlobal(up)
+      }
       chunk.removeAll(keepingCapacity: true)
       pause(0.008)
     }
     for unit in text.utf16 {
-      if unit == 10 {
+      if unit == 10 || unit == 9 {
         try flush()
         try latch.check(id)
-        try press(code: 36, id: id)
+        try press(code: unit == 10 ? 36 : 48, pid: pid, mode: mode)
         pause(0.008)
         continue
       }
       chunk.append(unit)
-      if chunk.count >= 20 {
+      if chunk.count >= maxChunk {
         // Don't split a surrogate pair across chunks.
         if UTF16.isLeadSurrogate(unit) { continue }
         try flush()
@@ -284,11 +431,11 @@ final class Input {
     try flush()
   }
 
-  func key(_ name: String, target: WindowTarget, id: String) throws {
+  func key(_ name: String, target: WindowTarget, id: String, mode: DeliveryMode) throws {
     let (code, flags) = try InputRequest.key(name)
-    try prepare(target, id: id)
+    try prepare(target, id: id, mode: mode)
     latch.beginAction(id)
     defer { latch.endAction(id) }
-    try press(code: code, flags: CGEventFlags(rawValue: flags), id: id)
+    try press(code: code, flags: CGEventFlags(rawValue: flags), pid: target.app.processIdentifier, mode: mode)
   }
 }

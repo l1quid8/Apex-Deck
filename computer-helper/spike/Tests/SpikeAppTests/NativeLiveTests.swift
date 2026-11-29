@@ -3,8 +3,8 @@ import XCTest
 import SpikeCore
 @testable import SpikeApp
 
-/// Drives a real app through the helper's tool path. It moves the real pointer and brings the
-/// app forward, so it only runs when APEX_LIVE_NATIVE names a bundle ID.
+/// Drives a real app through the helper's tool path, in the background and then in the foreground.
+/// The foreground half moves the real pointer, so it only runs when APEX_LIVE_NATIVE names a bundle ID.
 final class NativeLiveTests: XCTestCase {
   private func liveServer(_ bundle: String) throws -> Server {
     let server = Server()
@@ -31,10 +31,18 @@ final class NativeLiveTests: XCTestCase {
     let shot = try server.call(["name": "get_screenshot", "arguments": [:]], id: "s1")
     let scope = try XCTUnwrap(server.activeState.imageScope)
     XCTAssertEqual((shot["content"] as? [[String: Any]])?.last?["type"] as? String, "image")
-    let clicked = try server.call(["name": "click_point", "arguments": ["snapshot": scope.snapshot, "x": Double(scope.width) / 2, "y": Double(scope.height) / 2]], id: "c1")
-    XCTAssertTrue(text(clicked).hasPrefix("clicked"))
-    XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.bundleIdentifier, bundle, "the target comes to the front")
-    let pressed = try server.call(["name": "press_key", "arguments": ["snapshot": scope.snapshot, "key": "Escape"]], id: "k1")
+    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    let pointer = NSEvent.mouseLocation
+    let quiet = try server.call(["name": "click_point", "arguments": ["snapshot": scope.snapshot, "x": Double(scope.width) / 2, "y": Double(scope.height) / 2]], id: "c0")
+    XCTAssertTrue(text(quiet).hasPrefix("clicked (background)"), text(quiet))
+    XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.processIdentifier, front, "background leaves the front app alone")
+    XCTAssertEqual(NSEvent.mouseLocation, pointer, "background leaves the pointer alone")
+    _ = try server.call(["name": "get_screenshot", "arguments": [:]], id: "s2")
+    let again = try XCTUnwrap(server.activeState.imageScope)
+    let clicked = try server.call(["name": "click_point", "arguments": ["snapshot": again.snapshot, "x": Double(again.width) / 2, "y": Double(again.height) / 2, "foreground": true]], id: "c1")
+    XCTAssertTrue(text(clicked).hasPrefix("clicked (foreground)"), text(clicked))
+    XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.bundleIdentifier, bundle, "foreground: true brings the target forward")
+    let pressed = try server.call(["name": "press_key", "arguments": ["snapshot": again.snapshot, "key": "Escape"]], id: "k1")
     XCTAssertTrue(text(pressed).hasPrefix("pressed"))
   }
 }

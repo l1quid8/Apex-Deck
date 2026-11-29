@@ -46,6 +46,9 @@ public final class Latch {
   /// Every real input, including pointer motion that leaves readings usable.
   private var input: UInt64 = 0
   private var actions = [String: UInt64]()
+  /// Real keys, clicks and scrolls that reached the target, and nothing else: not pointer motion,
+  /// not an app activating (the target raising itself on Cmd-T must not count as the person).
+  private var hands: UInt64 = 0
   private var tapHealthy = false
   private var counters = [String: Int]()
   /// The process this bot acts on. Input can only reach it through that app.
@@ -102,16 +105,35 @@ public final class Latch {
     lock.unlock()
   }
   /// Real input from the session tap. Input in another app can't reach the target, so it is
-  /// ignored. An unknown front app counts, because Tyler's priority must not depend on a lookup.
-  /// `under` is the apps under pointer input, which reaches a window without activating it, so a
-  /// `pointer` event with no known owner counts too.
+  /// ignored. Clicks, drags and scrolls go to the window under the pointer, not the front app, so
+  /// when `under` names that window's apps it alone decides: a scroll over Deck while the target
+  /// is in front never reached the target. Keys go to the front app. An unknown owner counts,
+  /// because Tyler's priority must not depend on a lookup.
   public func human(motion isMotion: Bool, frontmost: Int32?, under: Set<Int32> = [], pointer: Bool = false) {
     lock.lock()
-    let reached = target.map(under.contains) ?? false
-    let elsewhere = target != nil && frontmost != nil && frontmost != target && !reached && !(pointer && under.isEmpty)
+    let reached = Latch.reaches(target, frontmost: frontmost, under: under, pointer: pointer)
     lock.unlock()
-    guard !elsewhere else { return }
-    if isMotion { motion() } else { event() }
+    guard reached else { return }
+    if isMotion { motion() } else {
+      lock.lock(); hands &+= 1; lock.unlock()
+      event()
+    }
+  }
+  static func reaches(_ target: Int32?, frontmost: Int32?, under: Set<Int32>, pointer: Bool) -> Bool {
+    guard let target = target else { return true }
+    if !under.isEmpty { return under.contains(target) }
+    if pointer { return true }
+    return frontmost == nil || frontmost == target
+  }
+  /// A mark to compare against later with `handsMoved(since:)`.
+  public func handsMark() -> UInt64 {
+    lock.lock(); defer { lock.unlock() }
+    return hands
+  }
+  /// Whether the person pressed, clicked or scrolled in the target since `mark`.
+  public func handsMoved(since mark: UInt64) -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    return hands != mark
   }
   /// Tyler switching to the target arrives before his first event in it.
   public func activated(_ pid: Int32) {
