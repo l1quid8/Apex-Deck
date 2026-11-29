@@ -2,12 +2,25 @@ fn main() {
     println!("cargo:rerun-if-env-changed=APEX_CHANNEL");
     let channel = std::env::var_os("APEX_CHANNEL").unwrap_or_else(|| "stable".into());
     let channel = channel.to_str().expect("APEX_CHANNEL must be stable or nightly");
+    let dev_test = channel == "dev-test";
+    if dev_test {
+        assert_eq!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("macos"));
+        assert_eq!(std::env::var("PROFILE").as_deref(), Ok("debug"));
+    }
+    let channel = if dev_test { "stable" } else { channel };
     assert!(matches!(channel, "stable" | "nightly"), "Invalid APEX_CHANNEL");
     println!("cargo:rerun-if-changed=../../desktop/channels.json");
     let table: serde_json::Value = serde_json::from_str(include_str!("../../desktop/channels.json")).unwrap();
     let mut source = format!("pub const NIGHTLY: bool = {};\n", channel == "nightly");
     for (name, value) in table[channel].as_object().unwrap() {
-        source.push_str(&format!("pub const {name}: &str = {:?};\n", value.as_str().unwrap()));
+        let identity = match (dev_test, name.as_str()) {
+            (true, "DOMAIN") => "apex-provenance-dev-test-v1",
+            (true, "MAC_ROOT") => "/Library/Application Support/Apex Deck Dev Test Provenance",
+            (true, "MAC_SOCKET") => "/var/run/dev.apexdeck.provenance.dev-test.sock",
+            (true, "MAC_SERVICE") => "dev.apexdeck.provenance.dev-test",
+            _ => value.as_str().unwrap(),
+        };
+        source.push_str(&format!("pub const {name}: &str = {:?};\n", identity));
     }
     let other = if channel == "nightly" { "stable" } else { "nightly" };
     source.push_str(&format!(

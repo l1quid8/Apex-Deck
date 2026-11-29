@@ -7,10 +7,11 @@ broker's exact trust pins and switches the user's daemon service.
 
 ## Start or rebuild
 
-Finish agent work, close terminal sessions, quit Apex Deck and Unified Computer
-Use, and avoid sending work from phones or other clients during the switch.
-Pause scheduled work that could start during the switch. Then, as your normal
-user:
+To compile the current checkout and open the resulting Dev build on Primary
+data, run the following as your normal user. Finish active Primary work before
+the handoff. The command checks activity and asks the current Primary window
+to quit normally. Independent Nightly and Dev Test services can keep running
+when the handoff verifies which process owns each Test socket.
 
 ```sh
 cd /Users/tylercaldwell/Downloads/apex-deck
@@ -35,8 +36,8 @@ it does not cache authority or replay requests.
 The signed app starts against
 `~/Library/Application Support/dev.apexdeck.app`; its UI and daemon carry the
 same `COMMIT-dev-CONTENTHASH` source stamp. UI/backend edits require another
-snapshot build/relaunch; this mode has no Vite hot reload. Run the same command
-after closing the dev UI to rebuild and replace the active snapshot.
+snapshot build/relaunch. Run the same command again to rebuild an active Dev
+snapshot. Choosing Primary data in the Dev launcher opens the installed build.
 
 To build and inspect before changing any running service:
 
@@ -46,7 +47,8 @@ npm run desktop:dev:build
 npm run desktop:dev:activate
 ```
 
-Activation refuses if the checkout changed after that build. A failed build
+The build command can run while you're working. The activate command opens the
+ready snapshot and checks that it still matches the checkout. A failed build
 leaves the running mode untouched. An activation error attempts to restore
 production; if recovery cannot finish, its root-owned state is retained and the
 error explains that `desktop:dev:stop` is required.
@@ -102,8 +104,8 @@ remains disabled until stop restores it. If neither starts, run stop to recover.
 - While dev is active, quit before opening another production copy. Do not
   install a production update during dev mode. Stop refuses stale trust
   restoration if another operation changed the pins or production signatures.
-- Build outputs use the ignored `staging/trusted-dev` directory: one ready app,
-  one temporary build, and local logs. The protected `TrustedDev` slot contains
+- Build outputs use the ignored `staging/trusted-dev` directory. The `ready`
+  link points into the latest signed archive. The protected `TrustedDev` slot contains
   one active app and recovery state. No release cleanup touches unrelated files.
 
 If a build process is forcibly killed, `staging/trusted-dev/build.lock` can remain.

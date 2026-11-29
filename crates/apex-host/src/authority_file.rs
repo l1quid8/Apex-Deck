@@ -111,7 +111,7 @@ fn local_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write(&fixture_path(path), bytes)
 }
 /// Replace `path` in one rename, owner-only, synced to disk.
-#[cfg(any(test, feature = "test-support", target_os = "linux"))]
+#[cfg(any(test, feature = "test-support", all(debug_assertions, feature = "dev-hmr"), target_os = "linux"))]
 fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     #[cfg(unix)]
@@ -168,6 +168,10 @@ pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
     if crate::test_support::isolated(path) {
         return local_read(path);
     }
+    #[cfg(all(debug_assertions, feature = "dev-hmr"))]
+    if crate::dev_hmr::is_dev_hmr_path(path) {
+        return std::fs::read(path);
+    }
     #[cfg(target_os = "linux")]
     if plain(path) { return plain_read(path); }
     let (folder, name) = scope(path)?;
@@ -193,6 +197,10 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     #[cfg(feature = "test-support")]
     if crate::test_support::isolated(path) {
         return local_write(path, bytes);
+    }
+    #[cfg(all(debug_assertions, feature = "dev-hmr"))]
+    if crate::dev_hmr::is_dev_hmr_path(path) {
+        return atomic_write(path, bytes);
     }
     #[cfg(target_os = "linux")]
     if plain(path) { return plain_write(path, bytes); }

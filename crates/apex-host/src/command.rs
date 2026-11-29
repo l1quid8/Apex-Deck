@@ -587,6 +587,13 @@ impl Host {
     pub async fn call_from(self: &Arc<Self>, command: Command, caller: Caller) -> Result<Value, String> {
         #[cfg(feature="test-support")]
         if crate::test_support::isolated(self.data_dir()) {return self.dispatch_command(command,caller).await;}
+        #[cfg(all(debug_assertions, feature = "dev-hmr"))]
+        if crate::dev_hmr::is_registered(self.data_dir()) {
+            if crate::dev_hmr::admits_command(&command) {
+                return self.dispatch_command(command, caller).await;
+            }
+            return Err("Broker receipts and standalone backend stop are disabled in unprivileged Dev HMR mode.".into());
+        }
         use Command::*;
         let needs_receipt = |command:&Command| -> Result<bool,String> {
             if command.requires_provenance() {
@@ -648,6 +655,8 @@ impl Host {
         }
         #[cfg(feature="test-support")]
         if crate::test_support::isolated(self.data_dir()) { return self.dispatch_command(command, caller).await; }
+        #[cfg(all(debug_assertions, feature = "dev-hmr"))]
+        if crate::dev_hmr::is_registered(self.data_dir()) { return self.call_from(command, caller).await; }
         let assistant_room = match intent["args"]["id"].as_str() {
             Some(id) => self.assistant_tasks.execution(id).map_err(|e| e.to_string())?.is_some(),
             None => false,

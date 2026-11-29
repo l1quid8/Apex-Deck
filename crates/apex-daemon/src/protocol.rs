@@ -184,20 +184,40 @@ impl Daemon {
         cfg!(target_os = "linux")
     }
 
+    fn start_host(paths: &apex_host::HostPaths) -> Result<Arc<Host>, String> {
+        #[cfg(test)]
+        {
+            return Ok(apex_host::test_support::isolated_host_assuming_verified_ui(
+                paths.clone(),
+                tokio::runtime::Handle::current(),
+            ));
+        }
+        #[cfg(not(test))]
+        {
+            // Construction is broker-only unless this process's own main
+            // (apex-daemon-fixture or apex-daemon-dev) opted in; compiling a
+            // feature opts nothing in.
+            #[cfg(feature = "test-support")]
+            if crate::test_support::assumed() {
+                return Ok(apex_host::test_support::isolated_host_assuming_verified_ui(
+                    paths.clone(),
+                    tokio::runtime::Handle::current(),
+                ));
+            }
+            #[cfg(all(debug_assertions, feature = "dev-hmr"))]
+            if crate::dev_hmr::enabled() {
+                return apex_host::dev_hmr::unprivileged_host(
+                    paths.clone(),
+                    tokio::runtime::Handle::current(),
+                );
+            }
+            Host::try_new(paths.clone(), tokio::runtime::Handle::current())
+        }
+    }
+
     /// Open the host on `paths` with a new boot id. Call inside the runtime.
     pub fn start(paths: &apex_host::HostPaths, token: Option<String>) -> Result<Arc<Daemon>, String> {
-        #[cfg(test)]
-        let host = apex_host::test_support::isolated_host_assuming_verified_ui(paths.clone(),tokio::runtime::Handle::current());
-        // Construction is broker-only unless this process's own main (the
-        // test fixture binary) opted in; compiling the feature opts nothing in.
-        #[cfg(all(not(test), feature = "test-support"))]
-        let host = if crate::test_support::assumed() {
-            apex_host::test_support::isolated_host_assuming_verified_ui(paths.clone(),tokio::runtime::Handle::current())
-        } else {
-            Host::try_new(paths.clone(), tokio::runtime::Handle::current())?
-        };
-        #[cfg(all(not(test), not(feature = "test-support")))]
-        let host = Host::try_new(paths.clone(), tokio::runtime::Handle::current())?;
+        let host = Self::start_host(paths)?;
         // The daemon's arguments (`--data-dir PATH`) are not workspaces.
         host.set_startup_folders(Vec::new());
         let devices = Arc::new(Devices::open(&paths.data));
@@ -210,10 +230,10 @@ impl Daemon {
             apex_host::test_support::register_deterministic_avatar_adapter(&host)?;
         }
         // The worker needs the protected assistant list, which the broker only
-        // serves to a build it has pinned. Exiting here would happen before the
-        // socket is bound, leaving the window on its splash screen with nothing
-        // to act on. Start without the worker instead; it returns once the
-        // broker is installed or re-pinned for this build.
+        // serves to a build it has pinned (or local Dev-HMR ledgers). Exiting
+        // here would happen before the socket is bound, leaving the window on
+        // its splash screen with nothing to act on. Start without the worker
+        // instead; it returns once the broker is installed or re-pinned.
         if let Err(why) = host.start_personal_worker() {
             eprintln!(
                 "[apex-deck] personal assistant worker unavailable ({why}); starting without it. Install or re-pin the provenance broker for this build."
@@ -1019,6 +1039,14 @@ fn management_grant(name: &str) -> bool {
 }
 
 async fn run_management_receipt(daemon: Arc<Daemon>, receipt: apex_provenance::Signed) -> Result<Value, crate::pair_commands::Refusal> {
+    #[cfg(all(not(test), debug_assertions, feature = "dev-hmr"))]
+    if crate::dev_hmr::enabled() {
+        let _ = (&daemon, &receipt);
+        return Err(crate::pair_commands::Refusal::new(
+            "Protected management receipts are disabled in unprivileged Dev HMR mode.",
+            "forbidden",
+        ));
+    }
     let admission = |why| crate::pair_commands::Refusal::new(why, "provenance");
     let folder = daemon.data.clone();
     let original = tokio::task::spawn_blocking(move || apex_provenance::io::consume(&receipt, &folder))

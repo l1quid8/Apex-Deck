@@ -8,6 +8,8 @@ pub mod cursor_overlay;
 mod journal;
 #[cfg(feature="test-support")]
 pub mod test_support;
+#[cfg(feature="dev-hmr")]
+pub mod dev_hmr;
 pub mod agents;
 pub mod changes;
 pub mod git_changes;
@@ -85,6 +87,10 @@ pub mod project_process;
 /// True only when this build compiled the in-process test fixtures. Production
 /// builds, and `cargo test -p apex-host-production-check`, must see false.
 pub const TEST_SUPPORT_COMPILED: bool = cfg!(feature = "test-support");
+
+/// True only when this build compiled the debug-only unprivileged Dev HMR seam.
+/// Production builds, and `cargo test -p apex-host-production-check`, must see false.
+pub const DEV_HMR_COMPILED: bool = cfg!(feature = "dev-hmr");
 
 pub use storage::LAYOUT_SAVE_CHANGES_PROFILES;
 pub use command::{Caller, Command, attested_on_linux, local_linux_cli_admitted, local_linux_cli_surface};

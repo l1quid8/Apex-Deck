@@ -13,6 +13,10 @@ fn this_target_is_built_without_the_test_support_feature(){
         !apex_host::TEST_SUPPORT_COMPILED,
         "apex-host was built with test-support; run `cargo test -p apex-host-production-check` on its own"
     );
+    assert!(
+        !apex_host::DEV_HMR_COMPILED,
+        "apex-host was built with dev-hmr; production builds must never enable dev-hmr"
+    );
 }
 #[cfg(target_os = "macos")]
 #[test]

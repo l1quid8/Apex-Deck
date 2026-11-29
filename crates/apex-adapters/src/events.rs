@@ -1243,11 +1243,12 @@ impl EventReader {
                                 }
                             }
                         } else if state == Some("DONE") {
-                            if let Some(id) = step["step_index"].as_u64().map(|n| n.to_string()) {
-                                if let Some(changes) = self.edits.remove(&id) {
-                                    steps.extend(changes.into_iter().map(Step::Change));
-                                }
-                            }
+                            let changes = step["step_index"]
+                                .as_u64()
+                                .map(|n| n.to_string())
+                                .and_then(|id| self.edits.remove(&id))
+                                .unwrap_or_else(|| self.antigravity_changes(tool_name, params));
+                            steps.extend(changes.into_iter().map(Step::Change));
                         }
                     }
                     Some("agent_response") => {
@@ -1313,11 +1314,11 @@ impl EventReader {
 
     fn antigravity_activity(&self, tool: &str, params: &Value) -> String {
         let field = |key: &str| params[key].as_str().map(str::trim).filter(|s| !s.is_empty());
-        let path = || field("AbsolutePath").or_else(|| field("TargetFile")).or_else(|| field("path")).map(|p| self.short_path(p));
+        let path = || field("AbsolutePath").or_else(|| field("TargetFile")).or_else(|| field("Path")).or_else(|| field("path")).map(|p| self.short_path(p));
         let line = match tool {
-            "view_file" => path().map(|p| format!("Reading {p}")),
-            "replace_file_content" | "multi_replace_file_content" | "sed_file" => path().map(|p| format!("Editing {p}")),
-            "write_to_file" => path().map(|p| format!("Writing {p}")),
+            "view_file" | "read_file" => path().map(|p| format!("Reading {p}")),
+            "replace_file_content" | "multi_replace_file_content" | "sed_file" | "edit_file" => path().map(|p| format!("Editing {p}")),
+            "write_to_file" | "write_file" => path().map(|p| format!("Writing {p}")),
             "run_command" => field("CommandLine").map(|c| format!("Running: {}", one_line(c))),
             "grep_search" => field("query").map(|q| format!("Searching for {q}")),
             "find_by_name" => field("pattern").map(|p| format!("Looking for files matching {p}")),
@@ -1331,13 +1332,20 @@ impl EventReader {
 
     fn antigravity_changes(&self, tool: &str, params: &Value) -> Vec<FileChange> {
         let text = |val: &Value| val.as_str().unwrap_or("").to_string();
-        let Some(path) = params["TargetFile"].as_str().or_else(|| params["AbsolutePath"].as_str()) else {
+        let Some(path) = params["TargetFile"]
+            .as_str()
+            .or_else(|| params["AbsolutePath"].as_str())
+            .or_else(|| params["Path"].as_str())
+            .or_else(|| params["path"].as_str())
+        else {
             return Vec::new();
         };
         let path = self.short_path(path);
         let diff = match tool {
             "replace_file_content" => replaced(&text(&params["TargetContent"]), &text(&params["ReplacementContent"])),
+            "edit_file" => replaced(&text(&params["Target"]), &text(&params["Replacement"])),
             "write_to_file" => replaced("", &text(&params["CodeContent"])),
+            "write_file" => replaced("", &text(&params["Content"])),
             _ => return Vec::new(),
         };
         vec![FileChange::new(path, diff)]
@@ -2353,6 +2361,24 @@ mod tests {
                 window_tokens: 1_000_000,
             }]
         );
+    }
+
+    #[test]
+    fn antigravity_cli_write_edit_and_read_file_tools_report_activity_and_changes() {
+        let stream = r#"{"event":"step_update","step_update":{"step_index":0,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"parameters":{"Path":"/workspace/src/app.ts"}}}}
+{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"parameters":{"Path":"/workspace/src/app.ts"}}}}
+{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"write_file","tool_info":{"parameters":{"Path":"/workspace/design/studio/canvas.json","Content":"{\"name\":\"Studio\"}"}}}}
+{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"parameters":{"Path":"/workspace/design/studio/canvas.json"}}}}
+{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"edit_file","tool_info":{"parameters":{"Path":"/workspace/src/app.ts","Target":"a","Replacement":"b"}}}}
+{"event":"result","result":{"status":"SUCCESS","response":"Done."}}
+"#;
+        let mut reader = EventReader::new(OutputFormat::AntigravityStream, Some("/workspace".into()));
+        let steps = reader.push(stream);
+
+        assert!(steps.iter().any(|s| matches!(s, Step::Activity(act) if act == "Reading src/app.ts")));
+        assert!(steps.iter().any(|s| matches!(s, Step::Activity(act) if act == "Writing design/studio/canvas.json")));
+        assert!(steps.iter().any(|s| matches!(s, Step::Change(c) if c.path == "design/studio/canvas.json" && c.added == 1)));
+        assert!(steps.iter().any(|s| matches!(s, Step::Change(c) if c.path == "src/app.ts" && c.added == 1 && c.removed == 1)));
     }
 
     #[test]

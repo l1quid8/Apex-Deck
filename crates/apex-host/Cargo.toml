@@ -44,3 +44,6 @@ async-trait.workspace = true
 test-support = []
 # Local Dev-HMR only; never enabled in release or packaged builds.
 dev-computer-use = []
+# Debug-only local Dev HMR backend for the dedicated unprivileged Dev-HMR store.
+# Never enabled in default, release, or packaged builds.
+dev-hmr = []

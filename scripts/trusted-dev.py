@@ -21,6 +21,8 @@ ROOT = Path('/Library/Application Support/Apex Deck Provenance')
 PRODUCTION = ROOT / 'TrustedUI/Apex Deck.app'
 DEV_ROOT = ROOT / 'TrustedDev'
 DEV_APP = DEV_ROOT / 'Apex Deck.app'
+NIGHTLY_PRIMARY_APP = DEV_ROOT / 'NightlyPrimary.app'
+DEV_TEST_ROOT = ROOT.parent / 'Apex Deck Dev Test Provenance'
 STATE = DEV_ROOT / 'state.json'
 CONFIG = ROOT / 'config.json'
 BROKER = 'system/dev.apexdeck.provenance'
@@ -258,6 +260,12 @@ def room_is_idle(state):
     return not (state['active'] or state.get('approvals') or state.get('questions') or runner.get('phase') in ('running', 'scheduled', 'waiting'))
 
 
+class UnverifiedDaemonChild(RuntimeError):
+    def __init__(self, pid, command):
+        self.pid = pid
+        super().__init__('Daemon child %s (%s) is active or cannot be verified as an idle CLI session. Finish its work before switching.' % (pid, Path(command).name))
+
+
 def check_idle_children(data, rows, daemon_pid, uid, idle_rooms, birth=process_birth, group=os.getpgid, recheck=None):
     allowed = []
     registry = data / 'worker-processes'
@@ -289,11 +297,41 @@ def check_idle_children(data, rows, daemon_pid, uid, idle_rooms, birth=process_b
                     except (OSError, RuntimeError, ValueError):
                         continue
         if len(verified) != 1:
-            raise RuntimeError('Daemon child %s (%s) is active or cannot be verified as an idle CLI session. Finish its work before switching.' % (pid, Path(command).name))
+            raise UnverifiedDaemonChild(pid, command)
         if recheck is not None and not recheck(verified[0]):
             raise RuntimeError('Thread %s started work during the idle check; finish it before switching.' % verified[0])
         allowed.append(pid)
     return allowed
+
+
+def check_idle_service(data, pid, uid, owner, query, confirm_unknown=None):
+    exited_children = 0
+    while True:
+        if owner() != pid:
+            raise RuntimeError('Daemon owner changed during activity inspection.')
+        rooms = check_idle(query, confirm_unknown)
+        try:
+            check_idle_children(data, processes(), pid, uid, rooms,
+                                recheck=lambda room: room_is_idle(query('room_state', {'id': room})))
+        except UnverifiedDaemonChild as child:
+            # Scanning a large chat catalog can take longer than the lifetime
+            # of a startup worker. Start its wait when we actually observe it.
+            if exited_children >= 3:
+                raise
+            deadline = time.monotonic() + 45
+            while any(row[0] == child.pid for row in processes()):
+                if owner() != pid:
+                    raise RuntimeError('Daemon owner changed while waiting for a child to finish.')
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.2)
+            # An exit alone is insufficient. Repeat all activity and child
+            # checks, even when the previous catalog scan took a long time.
+            exited_children += 1
+            continue
+        if owner() != pid:
+            raise RuntimeError('Daemon owner changed during activity inspection.')
+        return
 
 
 def check_idle(call, confirm_unknown=None):
@@ -338,6 +376,43 @@ def check_idle(call, confirm_unknown=None):
     return idle_rooms
 
 
+def test_socket_pid(folder):
+    # Darwin sys/un.h: SOL_LOCAL, LOCAL_PEERPID. Ask the kernel which process
+    # owns the listener reached through this profile's socket.
+    endpoint = folder / 'daemon.sock'
+    if not stat.S_ISSOCK(endpoint.lstat().st_mode):
+        raise RuntimeError('Test profile endpoint must be a Unix socket')
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(1)
+        peer.connect(str(endpoint))
+        return peer.getsockopt(0, 2)
+
+
+def independent_test_processes(home, uid, rows):
+    support = home / 'Library/Application Support'
+    profiles = (
+        (ROOT.parent / 'Apex Deck Nightly Provenance/TrustedUI/Apex Deck Nightly.app', support / 'dev.apexdeck.app.nightly'),
+        (DEV_TEST_ROOT / 'TrustedUI/Apex Deck.app', support / 'Apex Deck Test Data/Dev'),
+    )
+    owned = {pid: command for pid, _, user, command in rows if user == uid}
+    independent = set()
+    for app, folder in profiles:
+        daemon = str(app / 'Contents/Resources/bin/apex-daemon')
+        if daemon not in owned.values():
+            continue
+        protected(app)
+        try:
+            if folder.resolve() != folder:
+                continue
+            pid = read_json(folder / 'daemon.json')['pid']
+            if owned.get(pid) != daemon or test_socket_pid(folder) != pid:
+                continue
+        except (OSError, RuntimeError, KeyError, TypeError, ValueError):
+            continue
+        independent.add(pid)
+    return independent
+
+
 class MacSystem:
     def __init__(self, uid):
         account = pwd.getpwuid(uid)
@@ -347,6 +422,8 @@ class MacSystem:
         self.prod_plist = self.home / 'Library/LaunchAgents' / (PROD_LABEL + '.plist')
         self.dev_plist = self.home / 'Library/LaunchAgents' / (DEV_LABEL + '.plist')
         self.confirmed_unknown = set()
+        self.active_app = DEV_APP
+        self.expected_data = None
 
     def ctl(self, *args, required=True):
         return run('/bin/launchctl', *args, required=required)
@@ -419,9 +496,12 @@ class MacSystem:
             self.validate_production_agent()
         rows = processes()
         wanted = self.service_pid(mode)
+        independent = independent_test_processes(self.home, self.uid, rows)
         for pid, parent, uid, command in rows:
-            if command.endswith('/Contents/MacOS/Apex Deck') or command.endswith('/Contents/MacOS/SpikeApp'):
-                raise RuntimeError('Quit Apex Deck and Unified Computer Use before switching modes.')
+            if pid in independent and pid != wanted:
+                continue
+            if command.endswith(('/Contents/MacOS/Apex Deck', '/Contents/MacOS/Apex Deck Nightly', '/Contents/MacOS/SpikeApp')):
+                raise RuntimeError('Quit Apex Deck and Unified Computer Use before switching modes (pid %s, executable %s).' % (pid, command))
             if command.endswith('/apex-daemon') and pid != wanted:
                 raise RuntimeError('Another daemon is running (pid %s). Finish its work before switching global trust pins.' % pid)
             if command.endswith('/bin/apex') or '/Standalone/' in command:
@@ -438,15 +518,8 @@ class MacSystem:
             if info.get('pid') != wanted:
                 raise RuntimeError('Foreign data-folder owner; nothing was stopped')
         if wanted:
-            idle = check_idle(self.query, self.confirm_unknown)
-            # Claude/Codex can keep a warm session alive after a completed turn.
-            # Re-read processes after inspecting activity; never treat mere
-            # process existence, or an uninspectable thread, as proof of work.
-            current = processes()
-            if self.service_pid(mode) != wanted:
-                raise RuntimeError('Daemon changed during activity inspection; retry the switch')
-            check_idle_children(self.data, current, wanted, self.uid, idle,
-                                recheck=lambda room: room_is_idle(self.query('room_state', {'id': room})))
+            check_idle_service(self.data, wanted, self.uid, lambda: self.service_pid(mode),
+                               self.query, self.confirm_unknown)
 
     def confirm_unknown(self, ids):
         unchecked = set(ids) - self.confirmed_unknown
@@ -490,7 +563,7 @@ class MacSystem:
     def start_service(self, mode):
         plist = self.dev_plist if mode == 'dev' else self.prod_plist
         if mode == 'dev':
-            value = {'Label': DEV_LABEL, 'ProgramArguments': [str(DEV_APP / 'Contents/Resources/bin/apex-daemon'),
+            value = {'Label': DEV_LABEL, 'ProgramArguments': [str(self.active_app / 'Contents/Resources/bin/apex-daemon'),
                       'serve', '--data-dir', str(self.data)], 'RunAtLoad': True,
                      'KeepAlive': {'SuccessfulExit': False}, 'ThrottleInterval': 10,
                      'StandardErrorPath': str(self.home / 'Library/Logs/Apex Deck/trusted-dev-daemon.log'),
@@ -527,6 +600,27 @@ class MacSystem:
         result = self.ctl('print-disabled', 'gui/%s' % self.uid)
         return bool(re.search(r'"dev\.apexdeck\.daemon"\s*=>\s*true', result.stdout))
 
+    def data_digest(self):
+        # Retain field fingerprints so a mismatch identifies its source without
+        # logging chat text, settings values or assistant names.
+        fields = {}
+        def collect(path, value):
+            if isinstance(value, dict):
+                fields[path] = ('object',)
+                for key, item in value.items():
+                    if path == ('session_load',) and key == 'savedBy':
+                        continue
+                    collect(path + (key,), item)
+            elif isinstance(value, list):
+                fields[path] = ('list', len(value))
+                for index, item in enumerate(value):
+                    collect(path + (index,), item)
+            else:
+                fields[path] = hashlib.sha256(json.dumps(value).encode()).digest()
+        for command in ('personal_list','session_load','settings_load','chat_list'):
+            collect((command,), self.query(command))
+        return fields
+
     def verify(self, mode):
         deadline = time.monotonic() + 30
         error = None
@@ -540,7 +634,7 @@ class MacSystem:
                 # session_load reads a protected ledger; a degraded daemon can
                 # answer hello but cannot pass this check.
                 welcome, _ = self.query('devices_list', with_welcome=True)
-                expected_app = DEV_APP if mode == 'dev' else PRODUCTION
+                expected_app = self.active_app if mode == 'dev' else PRODUCTION
                 expected_executable = str(expected_app / 'Contents/Resources/bin/apex-daemon')
                 if not any(row[0] == pid and row[2] == self.uid and row[3] == expected_executable for row in processes()):
                     raise RuntimeError('Daemon executable or user differs from expected service')
@@ -550,6 +644,11 @@ class MacSystem:
                     raise RuntimeError('Daemon source stamp does not match the selected snapshot')
                 self.query('session_load')
                 self.query('chat_list')
+                if self.expected_data is not None:
+                    current = self.data_digest()
+                    if current != self.expected_data:
+                        changes = sorted({str(key[0]) + ('.' + str(key[1]) if len(key)>1 and isinstance(key[1],str) else '') + ('.' + str(key[2]) if len(key)>2 and isinstance(key[1],int) else '') for key in current.keys() | self.expected_data.keys() if current.get(key) != self.expected_data.get(key)})
+                        raise RuntimeError('Primary data differs: ' + ', '.join(changes[:20]))
                 return
             except (OSError, RuntimeError, ValueError) as why:
                 error = why
@@ -603,9 +702,12 @@ def main():
                 if pins['ui'] != state['production']['uiCdhash'] or pins['daemon'] != state['production']['daemonCdhash']:
                     raise RuntimeError('Production changed during dev mode; refusing stale restore')
                 system.preflight('dev' if system.service_pid('dev') else 'production' if system.service_pid('production') else 'recovery')
+            if state and system.service_pid('dev'):
+                system.expected_data = system.data_digest()
             restore(system)
             print('Production trust and service restored. Open installed Apex Deck.')
             return
+        system.expected_data = system.data_digest()
         if len(sys.argv) != 3:
             raise RuntimeError('Expected one signed dev app')
         system.preflight('dev' if state else 'production')
@@ -628,12 +730,16 @@ def main():
             manifest = snapshot_manifest(stage)
             if manifest.get('production') != {'ui': prod_pins['ui'], 'daemon': prod_pins['daemon']}:
                 raise RuntimeError('Production changed since the snapshot build; rebuild before activation')
+            target_app = NIGHTLY_PRIMARY_APP if manifest.get('macDataProfile') == 'nightly-primary' else DEV_ROOT / 'Apex Deck.app'
+            if manifest.get('macDataProfile') not in (None, 'nightly-primary'):
+                raise RuntimeError('This signed profile cannot own Primary data')
             if state:
                 system.preflight('dev')
                 restore(system)
-            if DEV_APP.exists():
-                shutil.rmtree(DEV_APP)
-            stage.rename(DEV_APP)
+            if target_app.exists():
+                shutil.rmtree(target_app)
+            stage.rename(target_app)
+            system.active_app = target_app
         finally:
             if stage.exists() and not stage.is_symlink():
                 shutil.rmtree(stage)
@@ -641,6 +747,7 @@ def main():
         # Copying and signature validation can take time. Recheck activity
         # immediately before recording the switch and stopping the service.
         system.preflight('production')
+        system.expected_data = system.data_digest()
         activate(system, pins, {'uid': uid, 'team': team, 'source': manifest,
                                'productionBuild': production_welcome.get('build_commit'),
                                'productionDisabled': system.production_disabled()})

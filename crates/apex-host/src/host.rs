@@ -284,6 +284,10 @@ impl Host {
         // protected ownership, except unenrolled Linux scopes retaining their
         // existing plain ledgers. Enrollment evidence closes that fallback.
         let plain = crate::authority_file::plain(&paths.data);
+        #[cfg(all(debug_assertions, feature = "dev-hmr"))]
+        let dev_hmr = crate::dev_hmr::is_registered(&paths.data);
+        #[cfg(not(all(debug_assertions, feature = "dev-hmr")))]
+        let dev_hmr = false;
         #[cfg(test)]
         let ownership = None;
         #[cfg(not(test))]
@@ -292,9 +296,13 @@ impl Host {
             let fixture = crate::test_support::isolated(&paths.data);
             #[cfg(not(feature = "test-support"))]
             let fixture = false;
-            if fixture || plain { None } else { Some(apex_provenance::HostOwnership::acquire(&paths.data)) }
+            if fixture || plain || dev_hmr { None } else { Some(apex_provenance::HostOwnership::acquire(&paths.data)) }
         };
-        let (ownership, mut unavailable) = admit_host_ownership(ownership)?;
+        let (ownership, mut unavailable) = if dev_hmr {
+            (None, None)
+        } else {
+            admit_host_ownership(ownership)?
+        };
         #[cfg(all(not(test), target_os="linux"))]
         {
             #[cfg(feature="test-support")]
@@ -306,9 +314,9 @@ impl Host {
             }
         }
         // Without ownership startup may degrade. Once ownership succeeds, or
-        // on Linux plain files, partial authority must never coexist with
-        // empty fallback stores: a ledger that can't be read stops startup.
-        let strict = ownership.is_some() || plain;
+        // on Linux plain files or Dev-HMR local files, partial authority must
+        // never coexist with empty fallback stores.
+        let strict = dev_hmr || ownership.is_some() || plain;
         let tasks_path = paths.data.join("assistant-tasks-v1.json");
         let assistant_tasks = open_initial_ledger(strict, &mut unavailable,
             || crate::assistant_tasks::AssistantTasks::open(&tasks_path),
@@ -4723,6 +4731,78 @@ enum OpenTarget {
     Path(PathBuf),
 }
 
+fn percent_decode_path(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let byte = ((hi << 4) | lo) as u8;
+            if byte == 0 {
+                return None;
+            }
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// When a bot linked a file inside a temporary `<project>-worktrees/<copy>/...`
+/// worktree that was later folded and removed, map `<rel>` back to `<project>/<rel>`
+/// if that file exists. Only normal relative path components are allowed.
+fn fallback_from_removed_worktree(path: &Path, cwd: Option<&str>) -> Option<PathBuf> {
+    use std::path::Component;
+    let components: Vec<Component<'_>> = path.components().collect();
+    for (idx, comp) in components.iter().enumerate() {
+        let Component::Normal(name) = comp else { continue };
+        let Some(project_name) = name.to_str().and_then(|s| s.strip_suffix("-worktrees")) else {
+            continue;
+        };
+        if project_name.is_empty() {
+            continue;
+        }
+        // Expect `<parent>/<project>-worktrees/<worktree-dir>/<rel...>`.
+        let Some(Component::Normal(_worktree_dir)) = components.get(idx + 1) else {
+            continue;
+        };
+        let rel_components = components.get(idx + 2..)?;
+        if rel_components.is_empty() || !rel_components.iter().all(|c| matches!(c, Component::Normal(_))) {
+            continue;
+        }
+        let mut parent = PathBuf::new();
+        for c in &components[..idx] {
+            parent.push(c.as_os_str());
+        }
+        let mut rel = PathBuf::new();
+        for c in rel_components {
+            rel.push(c.as_os_str());
+        }
+        let candidates: Vec<PathBuf> = [
+            cwd.filter(|c| !c.is_empty()).map(PathBuf::from),
+            Some(parent.join(project_name)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        for root in candidates {
+            if !root.is_dir() {
+                continue;
+            }
+            let mapped = root.join(&rel);
+            if mapped.is_absolute() && mapped.exists() {
+                return Some(mapped);
+            }
+        }
+    }
+    None
+}
+
 /// Decide what a link in a message refers to. Only web addresses and files
 /// or folders that exist are accepted, so a message cannot make the app
 /// run something or open an address with some other scheme.
@@ -4731,10 +4811,32 @@ fn resolve_target(target: &str, cwd: Option<&str>) -> Result<OpenTarget, String>
     if target.starts_with("http://") || target.starts_with("https://") {
         return Ok(OpenTarget::Web(target.to_string()));
     }
-    if target.contains("://") {
+    let decoded_file_url;
+    let raw = if let Some(rest) = target.strip_prefix("file://") {
+        let path_part = if rest.starts_with('/') {
+            rest
+        } else if let Some(local) = rest.strip_prefix("localhost").filter(|s| s.starts_with('/')) {
+            local
+        } else {
+            return Err("only web addresses and files can be opened".to_string());
+        };
+        let path_part = path_part.split(['?', '#']).next().unwrap_or(path_part);
+        let path_part = if cfg!(windows) {
+            path_part
+                .strip_prefix('/')
+                .filter(|s| s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':')
+                .unwrap_or(path_part)
+        } else {
+            path_part
+        };
+        decoded_file_url = percent_decode_path(path_part)
+            .ok_or_else(|| "only web addresses and files can be opened".to_string())?;
+        decoded_file_url.as_str()
+    } else if target.contains("://") {
         return Err("only web addresses and files can be opened".to_string());
-    }
-    let raw = target.strip_prefix("file:").unwrap_or(target);
+    } else {
+        target.strip_prefix("file:").unwrap_or(target)
+    };
     // Bots often point at a line: `src/app.rs:42` or `src/app.rs#L42`.
     let without_line = match raw.rfind([':', '#']) {
         Some(at) if at > 0 && raw[at + 1..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':') => &raw[..at],
@@ -4751,8 +4853,13 @@ fn resolve_target(target: &str, cwd: Option<&str>) -> Result<OpenTarget, String>
                 path = Path::new(cwd).join(path);
             }
         }
-        if path.is_absolute() && path.exists() {
-            return Ok(OpenTarget::Path(path));
+        if path.is_absolute() {
+            if path.exists() {
+                return Ok(OpenTarget::Path(path));
+            }
+            if let Some(mapped) = fallback_from_removed_worktree(&path, cwd) {
+                return Ok(OpenTarget::Path(mapped));
+            }
         }
     }
     Err("no such file or folder".to_string())
@@ -5391,6 +5498,31 @@ mod tests {
         assert_eq!(resolve_target(&format!("{abs}:42"), None), Ok(OpenTarget::Path(file.clone())));
         assert_eq!(resolve_target("src/app.rs#L10", Some(&cwd)), Ok(OpenTarget::Path(file.clone())));
         assert_eq!(resolve_target(&format!("file:{abs}"), None), Ok(OpenTarget::Path(file.clone())));
+        // A real file URL: `file:///C:/a/b` on Windows, `file:///a/b` elsewhere.
+        let file_url = |path: &Path| {
+            let text = path.to_string_lossy();
+            if cfg!(windows) {
+                format!("file:///{}", text.strip_prefix(r"\\?\").unwrap_or(&text).replace('\\', "/"))
+            } else {
+                format!("file://{text}")
+            }
+        };
+        // Windows resolves a URL to `C:/...` while `file` is `\\?\C:\...`.
+        let opens = |target: &str, cwd: Option<&str>, want: &Path| match resolve_target(target, cwd) {
+            Ok(OpenTarget::Path(got)) => std::fs::canonicalize(&got).unwrap() == want,
+            _ => false,
+        };
+        assert!(opens(&file_url(&file), None, &file));
+        assert!(opens(&format!("{}#L10", file_url(&file).replacen("file://", "file://localhost", 1)), None, &file));
+        let spaced = dir.join("src").join("my design.html");
+        std::fs::write(&spaced, "x").unwrap();
+        assert!(opens(&file_url(&spaced).replace(' ', "%20"), None, &spaced));
+        assert!(resolve_target("file://remote.example/share/file.html", None).is_err());
+        let removed_wt = dir.parent().unwrap().join(format!("{}-worktrees", dir.file_name().unwrap().to_string_lossy())).join("agent-bot-pane-1").join("src").join("app.rs");
+        assert!(opens(&file_url(&removed_wt), None, &file));
+        assert!(opens(&file_url(&removed_wt), Some(&cwd), &file));
+        let escaped_wt = dir.parent().unwrap().join(format!("{}-worktrees", dir.file_name().unwrap().to_string_lossy())).join("agent-bot-pane-1").join("..").join("src").join("app.rs");
+        assert!(resolve_target(&file_url(&escaped_wt), Some(&cwd)).is_err());
         assert_eq!(resolve_target(&cwd, None), Ok(OpenTarget::Path(dir.clone())));
         assert!(resolve_target("src/missing.rs", Some(&cwd)).is_err());
         assert!(resolve_target("src/app.rs", None).is_err());
