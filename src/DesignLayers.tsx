@@ -28,6 +28,8 @@ type Props = {
   height: number;
   onNavigate: (file: string) => void;
   onSelection: (label: string, path?: string) => void;
+  /** Pinch or ⌘/Ctrl+scroll over the artboard, in editor client coordinates. */
+  onZoomGesture?: (clientX: number, clientY: number, deltaY: number) => void;
   snap?: number;
   inspectorHost?: HTMLElement | null;
   title?: string;
@@ -144,6 +146,7 @@ export function DesignLayers({
   zoom,
   onSelection,
   onNavigate,
+  onZoomGesture,
   inspectorHost,
   title,
   snap = 0,
@@ -218,6 +221,12 @@ export function DesignLayers({
       const m = e.data;
       if (e.source !== frame.current?.contentWindow || m?.generation !== generation || m.designLayer !== 1)
         return;
+      if (m.type === "zoom") {
+        const rect = frame.current?.getBoundingClientRect();
+        if (rect && onZoomGesture && [m.x, m.y, m.delta].every(Number.isFinite))
+          onZoomGesture(rect.left + m.x * zoom, rect.top + m.y * zoom, m.delta);
+        return;
+      }
       if (m.type === "navigate") {
         if (
           (tool === "play" || tool === "select") &&
@@ -282,7 +291,7 @@ export function DesignLayers({
     };
     window.addEventListener("message", receive);
     return () => window.removeEventListener("message", receive);
-  }, [generation, nodes, tool, selected, multiple, choose, measure, onNavigate]);
+  }, [generation, nodes, tool, selected, multiple, choose, measure, onNavigate, onZoomGesture, zoom]);
 
   function change(fn: (next: Document, el?: Layer) => Layer | undefined) {
     const next = readLayerDocument(source);

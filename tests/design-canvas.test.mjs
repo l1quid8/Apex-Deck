@@ -14,6 +14,7 @@ import {
   resolveArtboardLink,
   ZOOM_MAX,
   ZOOM_MIN,
+  wheelZoom,
 } from '../src/designCanvas.ts';
 
 const draft = JSON.stringify({
@@ -114,4 +115,13 @@ test('prototype links resolve from their board and stay inside the design', () =
   for (const href of ['../../outside.dc.html', '/root.dc.html', 'https://outside/detail.dc.html']) {
     assert.equal(resolveArtboardLink(from, href), null);
   }
+});
+
+test('wheelZoom steps smoothly for pinch, caps mouse notches, and stays in range', () => {
+  assert.ok(Math.abs(wheelZoom(1, -4) - Math.exp(0.04)) < 1e-9);
+  assert.equal(wheelZoom(1, 100), wheelZoom(1, 30));
+  assert.ok(wheelZoom(1, -30) > 1 && wheelZoom(1, 30) < 1);
+  assert.equal(wheelZoom(ZOOM_MAX, -30), ZOOM_MAX);
+  assert.equal(wheelZoom(ZOOM_MIN, 30), ZOOM_MIN);
+  assert.equal(wheelZoom(0.5, Number.NaN), 0.5);
 });
