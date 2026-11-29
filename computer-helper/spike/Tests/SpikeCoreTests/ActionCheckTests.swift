@@ -50,20 +50,21 @@ final class ActionCheckTests: XCTestCase {
   func run(validate: @escaping () throws -> Void = {}, prepare: @escaping () -> Void = {},
     act: @escaping () -> Void = {}, state: Box) throws -> (ActionView, ActionView, ActionView?) {
     var clock = 0.0
-    return try ActionCheck.run(validate: validate, focus: { state.log.append("focus"); state.front = 7 },
+    return try ActionCheck.run(targetPID: 7, validate: validate, focus: { state.log.append("focus"); state.front = 7 },
       prepare: { state.log.append("prepare"); prepare() },
       observe: { state.log.append("observe"); return state.current() },
       act: { state.log.append("act"); act() }, wait: { clock += $0 }, now: { clock })
   }
   final class Box {
-    var log = [String](); var front: Int32 = 9; var focused = 11; var value = 1
-    /// Front app for each observation after the baseline, in order; `front` once these run out.
-    var frontsAfter = [Int32]()
+    var log = [String](); var front: Int32? = 9; var focused = 11; var value = 1
+    /// Front app for each observation after the baseline, in order (nil: macOS named none);
+    /// `front` once these run out.
+    var frontsAfter = [Int32?]()
     let flat = [UInt8](repeating: 40, count: 96 * 60)
     func current() -> ActionView {
       let observed = log.filter { $0 == "observe" }.count
       if observed >= 2, observed - 2 < frontsAfter.count { front = frontsAfter[observed - 2] }
-      return ActionView(frontPID: front, frontName: front == 7 ? "TextEdit" : "Spotlight", windowID: 3, windowTitle: "Doc", windowCount: 1, focusedElement: focused,
+      return ActionView(frontPID: front, frontName: front == nil ? "" : front == 7 ? "TextEdit" : "Spotlight", windowID: 3, windowTitle: "Doc", windowCount: 1, focusedElement: focused,
         focusedRole: "AXTextField", focusedValue: value, pixels: flat)
     }
   }
@@ -133,5 +134,22 @@ final class ActionCheckTests: XCTestCase {
     let text = ActionCheck.note(action: "click", target: "TextEdit", targetPID: 7, before: before, after: after, strayFront: stray)
     XCTAssertTrue(text.contains("Spotlight is now in front, not TextEdit"), text)
     XCTAssertFalse(text.contains("briefly"), text)
+  }
+  func testUnknownFrontSampleDoesNotHideALaterSwitch() throws {
+    // TextEdit → unknown → Spotlight → TextEdit: the unknown sample must not take the slot.
+    let state = Box(); state.frontsAfter = [nil, 9, 7]
+    let (before, after, stray) = try run(state: state)
+    XCTAssertEqual(stray?.frontPID, 9)
+    let text = ActionCheck.note(action: "click", target: "TextEdit", targetPID: 7, before: before, after: after, strayFront: stray)
+    XCTAssertTrue(text.contains("front_app_changed: Spotlight briefly came to the front during this click; TextEdit is in front again"), text)
+  }
+  func testUnknownFinalFrontIsNotCalledBack() throws {
+    // TextEdit → Spotlight → unknown: nothing established that TextEdit came back.
+    let state = Box(); state.frontsAfter = [9, nil]
+    let (before, after, stray) = try run(state: state)
+    XCTAssertNil(after.frontPID)
+    let text = ActionCheck.note(action: "click", target: "TextEdit", targetPID: 7, before: before, after: after, strayFront: stray)
+    XCTAssertTrue(text.contains("front_app_changed: Spotlight came to the front during this click, and the app in front now couldn't be determined"), text)
+    XCTAssertFalse(text.contains("in front again"), text)
   }
 }

@@ -391,7 +391,7 @@ final class Server {
   private func checked(_ verb: String, _ action: String, _ target: WindowTarget, id: String,
     validate: () throws -> Void, prepare: () throws -> Void = {}, _ body: () throws -> Void) throws -> [String: Any] {
     let app = target.app
-    let (before, after, strayFront) = try ActionCheck.run(validate: validate, focus: {
+    let (before, after, strayFront) = try ActionCheck.run(targetPID: app.processIdentifier, validate: validate, focus: {
       let wasFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
       try ax.focus(target)
       // Coming to the front repaints the title bar; that must not count as the action's effect.

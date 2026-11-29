@@ -59,9 +59,10 @@ public enum ActionCheck {
   /// The order every checked action runs in. Validation comes before focus, so a refusal leaves
   /// the front app alone. The baseline is taken after `prepare` (such as clicking a field before
   /// typing), so that step's own effect can't stand in for the action's. `strayFront` is the first
-  /// sample after the action that saw a different app in front, kept even when a later sample
-  /// replaces it, so an app that came forward and went away again is still reported.
-  public static func run(validate: () throws -> Void, focus: () throws -> Void, prepare: () throws -> Void,
+  /// sample after the action that identified an app other than the target in front, kept even when
+  /// a later sample replaces it, so an app that came forward and went away again is still reported.
+  /// A sample where macOS named no front app is unknown, not a switch, and never takes that slot.
+  public static func run(targetPID: Int32, validate: () throws -> Void, focus: () throws -> Void, prepare: () throws -> Void,
     observe: () -> ActionView, act: () throws -> Void, wait: (Double) -> Void, now: () -> Double) throws
     -> (before: ActionView, after: ActionView, strayFront: ActionView?) {
     try validate()
@@ -72,12 +73,13 @@ public enum ActionCheck {
     let until = now() + 1
     wait(0.25)
     var after = observe()
-    var strayFront = after.frontPID != before.frontPID ? after : nil
+    func stray(_ view: ActionView) -> Bool { view.frontPID.map { $0 != targetPID } ?? false }
+    var strayFront = stray(after) ? after : nil
     // Pages and menus can take a moment to react; only "nothing changed" is worth waiting out.
     while changed(before, after) == false, now() < until {
       wait(0.2)
       after = observe()
-      if strayFront == nil, after.frontPID != before.frontPID { strayFront = after }
+      if strayFront == nil, stray(after) { strayFront = after }
     }
     return (before, after, strayFront)
   }
@@ -120,7 +122,11 @@ public enum ActionCheck {
       lines.append("front_app_changed: \(name) is now in front, not \(target). The input may have gone to \(name), or \(target) opened something that runs as a separate app.")
     } else if let stray = strayFront, let front = stray.frontPID, front != targetPID {
       let name = stray.frontName.isEmpty ? "another app" : stray.frontName
-      lines.append("front_app_changed: \(name) briefly came to the front during this \(action); \(target) is in front again. The input may have gone to \(name).")
+      if after.frontPID == targetPID {
+        lines.append("front_app_changed: \(name) briefly came to the front during this \(action); \(target) is in front again. The input may have gone to \(name).")
+      } else {
+        lines.append("front_app_changed: \(name) came to the front during this \(action), and the app in front now couldn't be determined. The input may have gone to \(name).")
+      }
     }
     switch changed(before, after) {
     case .some(false):
