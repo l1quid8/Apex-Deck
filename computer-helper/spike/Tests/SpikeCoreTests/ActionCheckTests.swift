@@ -194,12 +194,72 @@ final class ActionCheckTests: XCTestCase {
 
   // asstra PR #110 finding 1: the person switching apps mid-action is theirs to keep.
   func testPersonsOwnSwitchIsNeverUndone() {
-    let before = ActionView(frontPID: 9, frontName: "Deck")
-    XCTAssertNil(ActionCheck.restoreTo(targetPID: 7, before: before, after: ActionView(frontPID: 12, frontName: "Mail")))
-    XCTAssertNil(ActionCheck.restoreTo(targetPID: 7, before: before, after: ActionView(frontPID: nil)))
-    XCTAssertNil(ActionCheck.restoreTo(targetPID: 7, before: before, after: before))
-    XCTAssertNil(ActionCheck.restoreTo(targetPID: 7, before: ActionView(frontPID: 7), after: ActionView(frontPID: 7)))
-    XCTAssertEqual(ActionCheck.restoreTo(targetPID: 7, before: before, after: ActionView(frontPID: 7, frontName: "Brave")), 9)
+    XCTAssertNil(ActionCheck.restoreTo(targetPID: 7, original: 9, liveFront: 12))
+    XCTAssertNil(ActionCheck.restoreTo(targetPID: 7, original: 9, liveFront: nil))
+    XCTAssertNil(ActionCheck.restoreTo(targetPID: 7, original: 9, liveFront: 9))
+    XCTAssertNil(ActionCheck.restoreTo(targetPID: 7, original: 7, liveFront: 7))
+    XCTAssertNil(ActionCheck.restoreTo(targetPID: 7, original: nil, liveFront: 7))
+    XCTAssertEqual(ActionCheck.restoreTo(targetPID: 7, original: 9, liveFront: 7), 9)
+  }
+  // asstra PR #110 re-review finding 1: the person switched to Mail while the last sample's
+  // screenshot was being captured. That sample still says Brave; the live read says Mail.
+  func testSwitchDuringScreenshotCaptureIsNotUndone() throws {
+    let state = Box()  // Deck (9) in front
+    var clock = 0.0
+    var live: Int32 = 9
+    let (before, after, _) = try ActionCheck.run(targetPID: 7, background: true, validate: {}, focus: {},
+      front: { (state.front, "Deck") }, prepare: {},
+      observe: {
+        let view = state.current()
+        if state.value == 2 { live = 12 }  // Brave was in front when sampled; Mail by the time capture returned
+        return view
+      },
+      act: { state.value = 2; state.front = 7; live = 7 }, wait: { clock += $0 }, now: { clock })
+    XCTAssertEqual(after.frontPID, 7, "the stale sample saw Brave")
+    var activated = [Int32]()
+    let line = ActionCheck.restore(targetPID: 7, original: before.frontPID, originalName: before.frontName,
+      liveFront: { live }, activate: { activated.append($0); return true }, settled: { _ in (live, "Mail") })
+    XCTAssertNil(line)
+    XCTAssertEqual(activated, [], "Deck must not be reactivated over the person's Mail")
+  }
+  func testRestoreActivatesOnlyWhileTargetIsLiveInFront() {
+    var activated = [Int32]()
+    let line = ActionCheck.restore(targetPID: 7, original: 9, originalName: "Deck", liveFront: { 7 },
+      activate: { activated.append($0); return true }, settled: { _ in (9, "Deck") })
+    XCTAssertEqual(activated, [9])
+    XCTAssertEqual(line, "front_app_restored: Deck was put back in front.")
+    XCTAssertNil(ActionCheck.restore(targetPID: 7, original: 9, originalName: "Deck", liveFront: { 7 },
+      activate: { _ in false }, settled: { _ in (7, "Brave") }), "a quit original app is not reported as restored")
+  }
+  // asstra PR #110 re-review finding 2: the field click raises Brave, then typing throws.
+  func testFailedTypingAfterRaisingClickStillRestoresAndKeepsError() {
+    let state = Box()  // Deck (9) in front
+    var clock = 0.0
+    var live: Int32 = 9
+    var activated = [Int32]()
+    var restoreLine: String?
+    XCTAssertThrowsError(try ActionCheck.run(targetPID: 7, background: true, validate: {}, focus: {},
+      front: { (live, "Deck") },
+      prepare: { live = 7 },  // the field click raised Brave
+      observe: { state.current() },
+      act: { throw Refusal("typing_failed_example") }, wait: { clock += $0 }, now: { clock },
+      recover: { original in
+        restoreLine = ActionCheck.restore(targetPID: 7, original: original?.pid, originalName: original?.name ?? "",
+          liveFront: { live }, activate: { activated.append($0); live = $0; return true }, settled: { _ in (live, "Deck") })
+      })) { error in
+      XCTAssertEqual((error as? Refusal)?.code, "typing_failed_example", "the original error comes back unchanged")
+    }
+    XCTAssertEqual(activated, [9])
+    XCTAssertEqual(live, 9, "Deck ends up in front")
+    XCTAssertEqual(restoreLine, "front_app_restored: Deck was put back in front.")
+  }
+  func testFailedValidationNeverRecovers() {
+    var recovered = false
+    var clock = 0.0
+    XCTAssertThrowsError(try ActionCheck.run(targetPID: 7, background: true, validate: { throw Refusal("unsupported_key") },
+      focus: {}, front: { (9, "Deck") }, prepare: {}, observe: { ActionView() }, act: {},
+      wait: { clock += $0 }, now: { clock }, recover: { _ in recovered = true }))
+    XCTAssertFalse(recovered)
   }
   func testRestoreIsReportedOnlyWhenMacOSConfirmsIt() {
     XCTAssertEqual(ActionCheck.restoreNote(original: 9, originalName: "Deck", nowFront: 9, nowName: "Deck"),
@@ -220,7 +280,7 @@ final class ActionCheckTests: XCTestCase {
       act: { state.value = 2 }, wait: { clock += $0 }, now: { clock })
     XCTAssertEqual(before.frontPID, 9, "the baseline's front app is the one before the field click")
     XCTAssertEqual(before.focusedValue, 1)
-    XCTAssertEqual(ActionCheck.restoreTo(targetPID: 7, before: before, after: after), 9)
+    XCTAssertEqual(ActionCheck.restoreTo(targetPID: 7, original: before.frontPID, liveFront: after.frontPID), 9)
     let text = ActionCheck.note(action: "typing", target: "TextEdit", targetPID: 7, before: before, after: after,
       strayFront: stray, background: true)
     XCTAssertTrue(text.contains("front_app_changed: TextEdit came to the front during this typing"), text)

@@ -68,17 +68,28 @@ public enum ActionCheck {
   ///
   /// `front` reads only the app in front. It runs before `prepare`, so a field click that raises
   /// the target can't become the baseline's front app; the rest of the baseline stays after it.
+  /// If `prepare` or `act` throws, `recover` gets that front app before the error is rethrown,
+  /// so a failed action gets the same guarded front-app restore as a successful one.
   public static func run(targetPID: Int32, background: Bool = false, validate: () throws -> Void, focus: () throws -> Void,
     front: (() -> (pid: Int32?, name: String))? = nil,
-    prepare: () throws -> Void, observe: () -> ActionView, act: () throws -> Void, wait: (Double) -> Void, now: () -> Double) throws
+    prepare: () throws -> Void, observe: () -> ActionView, act: () throws -> Void, wait: (Double) -> Void, now: () -> Double,
+    recover: ((pid: Int32?, name: String)?) -> Void = { _ in }) throws
     -> (before: ActionView, after: ActionView, strayFront: ActionView?) {
     try validate()
     try focus()
     let original = front?()
-    try prepare()
-    var before = observe()
-    if let original { before.frontPID = original.pid; before.frontName = original.name }
-    try act()
+    var before: ActionView
+    do {
+      try prepare()
+      before = observe()
+      if let original { before.frontPID = original.pid; before.frontName = original.name }
+      try act()
+    } catch {
+      // A field click can raise the target and the typing then fail: put the front right,
+      // then hand back the original error unchanged.
+      recover(original)
+      throw error
+    }
     let until = now() + 1
     wait(0.25)
     var after = observe()
@@ -100,9 +111,20 @@ public enum ActionCheck {
   /// Which app to hand the front back to after a background action, or nil to leave it alone.
   /// Only the target pulling itself forward is undone. Any other app in front may be the person's
   /// own switch (to Mail, say), and taking that away from them is worse than the stray tab.
-  public static func restoreTo(targetPID: Int32, before: ActionView, after: ActionView) -> Int32? {
-    guard let original = before.frontPID, original != targetPID, after.frontPID == targetPID else { return nil }
+  /// `liveFront` must be read immediately before activating, not taken from the action's last
+  /// sample: the person may have switched apps while that sample's screenshot was being captured.
+  public static func restoreTo(targetPID: Int32, original: Int32?, liveFront: Int32?) -> Int32? {
+    guard let original, original != targetPID, liveFront == targetPID else { return nil }
     return original
+  }
+  /// The whole restore: read the front app live, activate the original only if the target is
+  /// still the one in front, then report what macOS says is in front once it settled.
+  /// `activate` returns false when the original app is gone. nil means nothing was attempted.
+  public static func restore(targetPID: Int32, original: Int32?, originalName: String, liveFront: () -> Int32?,
+    activate: (Int32) -> Bool, settled: (Int32) -> (pid: Int32?, name: String)) -> String? {
+    guard let pid = restoreTo(targetPID: targetPID, original: original, liveFront: liveFront()), activate(pid) else { return nil }
+    let now = settled(pid)
+    return restoreNote(original: pid, originalName: originalName, nowFront: now.pid, nowName: now.name)
   }
   /// The reply line after trying to restore, from what macOS says is in front once it settled.
   public static func restoreNote(original: Int32, originalName: String, nowFront: Int32?, nowName: String) -> String {
