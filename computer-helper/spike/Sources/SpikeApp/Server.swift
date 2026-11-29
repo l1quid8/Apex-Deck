@@ -399,6 +399,10 @@ final class Server {
     validate: () throws -> Void, prepare: (DeliveryMode) throws -> Void = { _ in }, _ body: (DeliveryMode) throws -> Void) throws -> [String: Any] {
     let app = target.app
     var mode = DeliveryMode.background
+    // Real input in the target from here on means the person took over; their front app is theirs.
+    let latch = self.latch
+    let hands = latch.handsMark()
+    let tookOver = { latch.handsMoved(since: hands) }
     let (before, after, strayFront) = try ActionCheck.run(targetPID: app.processIdentifier, background: !foreground, validate: {
       try validate()
       mode = try input.mode(for: target, foreground: foreground)
@@ -415,12 +419,12 @@ final class Server {
       wait: { Thread.sleep(forTimeInterval: $0) }, now: { ProcessInfo.processInfo.systemUptime },
       recover: { original in
         guard mode == .background else { return }
-        _ = restoreFront(targetPID: app.processIdentifier, original: original?.pid, originalName: original?.name ?? "")
+        _ = restoreFront(target: app, original: original?.pid, originalName: original?.name ?? "", tookOver: tookOver)
       })
     var note = ActionCheck.note(action: action, target: app.localizedName ?? app.bundleIdentifier ?? "the app",
       targetPID: app.processIdentifier, before: before, after: after, strayFront: strayFront, background: mode == .background)
     if mode == .background,
-      let line = restoreFront(targetPID: app.processIdentifier, original: before.frontPID, originalName: before.frontName) {
+      let line = restoreFront(target: app, original: before.frontPID, originalName: before.frontName, tookOver: tookOver) {
       note += "\n" + line
     }
     return done("\(verb) (\(mode.rawValue))", note)
@@ -429,10 +433,11 @@ final class Server {
   /// anyway (Chromium does on Cmd-T), hand the front back, then say what macOS reports is in front.
   /// The front app is read live right before activating; any app other than the target in front
   /// is left alone, since it may be the person's own switch.
-  private func restoreFront(targetPID: Int32, original: Int32?, originalName: String) -> String? {
+  private func restoreFront(target: NSRunningApplication, original: Int32?, originalName: String, tookOver: () -> Bool) -> String? {
     let name = original.flatMap { NSRunningApplication(processIdentifier: $0)?.localizedName } ?? originalName
-    return ActionCheck.restore(targetPID: targetPID, original: original, originalName: name,
-      liveFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
+    return ActionCheck.restore(targetPID: target.processIdentifier, original: original, originalName: name,
+      liveFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier }, tookOver: tookOver,
+      targetName: target.localizedName ?? target.bundleIdentifier ?? "the app",
       activate: { pid in
         guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return false }
         ActivityTap.expectOwnActivation(pid)

@@ -46,6 +46,9 @@ public final class Latch {
   /// Every real input, including pointer motion that leaves readings usable.
   private var input: UInt64 = 0
   private var actions = [String: UInt64]()
+  /// Real keys, clicks and scrolls that reached the target, and nothing else: not pointer motion,
+  /// not an app activating (the target raising itself on Cmd-T must not count as the person).
+  private var hands: UInt64 = 0
   private var tapHealthy = false
   private var counters = [String: Int]()
   /// The process this bot acts on. Input can only reach it through that app.
@@ -111,7 +114,20 @@ public final class Latch {
     let elsewhere = target != nil && frontmost != nil && frontmost != target && !reached && !(pointer && under.isEmpty)
     lock.unlock()
     guard !elsewhere else { return }
-    if isMotion { motion() } else { event() }
+    if isMotion { motion() } else {
+      lock.lock(); hands &+= 1; lock.unlock()
+      event()
+    }
+  }
+  /// A mark to compare against later with `handsMoved(since:)`.
+  public func handsMark() -> UInt64 {
+    lock.lock(); defer { lock.unlock() }
+    return hands
+  }
+  /// Whether the person pressed, clicked or scrolled in the target since `mark`.
+  public func handsMoved(since mark: UInt64) -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    return hands != mark
   }
   /// Tyler switching to the target arrives before his first event in it.
   public func activated(_ pid: Int32) {

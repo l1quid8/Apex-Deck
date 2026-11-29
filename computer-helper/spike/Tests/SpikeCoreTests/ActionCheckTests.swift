@@ -253,6 +253,50 @@ final class ActionCheckTests: XCTestCase {
     XCTAssertEqual(live, 9, "Deck ends up in front")
     XCTAssertEqual(restoreLine, "front_app_restored: Deck was put back in front.")
   }
+  // asstra PR #110 re-review 3: the person clicks into Brave and types while the agent types there.
+  // The helper stops with human_input_during_action and must leave Brave, the person's choice, in front.
+  func testHumanTakeoverRefusalLeavesTargetInFront() {
+    let latch = Latch(); latch.start(); latch.setTap(true); latch.setTarget(7)
+    let hands = latch.handsMark()
+    let state = Box()
+    var clock = 0.0
+    var live: Int32 = 9  // Deck in front
+    var activated = [Int32]()
+    var restoreLine: String?
+    XCTAssertThrowsError(try ActionCheck.run(targetPID: 7, background: true, validate: {}, focus: {},
+      front: { (live, "Deck") }, prepare: {}, observe: { state.current() },
+      act: {
+        latch.beginAction("a"); defer { latch.endAction("a") }
+        live = 7  // the person clicked into Brave...
+        latch.human(motion: false, frontmost: 7, under: [7], pointer: true)
+        latch.human(motion: false, frontmost: 7)  // ...and typed
+        try latch.check("a")
+      }, wait: { clock += $0 }, now: { clock },
+      recover: { original in
+        restoreLine = ActionCheck.restore(targetPID: 7, original: original?.pid, originalName: original?.name ?? "",
+          liveFront: { live }, tookOver: { latch.handsMoved(since: hands) }, targetName: "Brave Browser",
+          activate: { activated.append($0); live = $0; return true }, settled: { _ in (live, "") })
+      })) { error in
+      XCTAssertEqual((error as? Refusal)?.code, "human_input_during_action")
+    }
+    XCTAssertEqual(activated, [], "Deck is never pulled over the person's Brave")
+    XCTAssertEqual(live, 7, "Brave stays in front")
+    XCTAssertEqual(restoreLine, "front_app_kept: the person used Brave Browser during this action, so it was left in front.")
+  }
+  // Brave raising itself on Cmd-T is an activation, not the person's hands, so Deck still comes back.
+  func testTargetSelfActivationIsNotATakeover() {
+    let latch = Latch(); latch.start(); latch.setTap(true); latch.setTarget(7)
+    let hands = latch.handsMark()
+    latch.activated(7)
+    latch.human(motion: true, frontmost: 9)  // pointer drifting over Deck
+    latch.human(motion: false, frontmost: 9)  // typing in Deck can't reach Brave
+    XCTAssertFalse(latch.handsMoved(since: hands))
+    var activated = [Int32]()
+    let line = ActionCheck.restore(targetPID: 7, original: 9, originalName: "Deck", liveFront: { 7 },
+      tookOver: { latch.handsMoved(since: hands) }, activate: { activated.append($0); return true }, settled: { _ in (9, "Deck") })
+    XCTAssertEqual(activated, [9])
+    XCTAssertEqual(line, "front_app_restored: Deck was put back in front.")
+  }
   func testFailedValidationNeverRecovers() {
     var recovered = false
     var clock = 0.0

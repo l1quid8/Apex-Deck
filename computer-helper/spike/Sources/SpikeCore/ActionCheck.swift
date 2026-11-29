@@ -120,9 +120,14 @@ public enum ActionCheck {
   /// The whole restore: read the front app live, activate the original only if the target is
   /// still the one in front, then report what macOS says is in front once it settled.
   /// `activate` returns false when the original app is gone. nil means nothing was attempted.
+  /// `tookOver` is true when the person used the target during the action (such as clicking into
+  /// Brave and typing while the agent typed there). Then the target in front is their choice and stays.
   public static func restore(targetPID: Int32, original: Int32?, originalName: String, liveFront: () -> Int32?,
+    tookOver: () -> Bool = { false }, targetName: String = "the app",
     activate: (Int32) -> Bool, settled: (Int32) -> (pid: Int32?, name: String)) -> String? {
-    guard let pid = restoreTo(targetPID: targetPID, original: original, liveFront: liveFront()), activate(pid) else { return nil }
+    guard let pid = restoreTo(targetPID: targetPID, original: original, liveFront: liveFront()) else { return nil }
+    if tookOver() { return "front_app_kept: the person used \(targetName) during this action, so it was left in front." }
+    guard activate(pid) else { return nil }
     let now = settled(pid)
     return restoreNote(original: pid, originalName: originalName, nowFront: now.pid, nowName: now.name)
   }
