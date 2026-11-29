@@ -814,7 +814,17 @@ test('Windows Task Scheduler registers real taskXml, launches apex-daemon via he
     assert.equal(fs.readFileSync(launcherFile(logFile, path), 'utf8'), launcherScript({ bin, dataDir, logFile }), 'the launcher sits beside the log');
     assert.match(fs.readFileSync(logFile, 'utf8'), /\S/, 'the log holds the daemon output');
     // Real Get-ScheduledTask: the numeric TASK_STATE of a running task.
-    assert.equal(await taskState(scheduledTaskState, taskName), 'running', 'taskState reads the real TASK_STATE');
+    let lastStateError = '';
+    const checkedTaskState = (name) => scheduledTaskState(name).catch((error) => {
+      lastStateError = error.message;
+      throw error;
+    });
+    const runningState = await taskState(checkedTaskState, taskName);
+    assert.equal(
+      runningState,
+      'running',
+      `taskState reads the real TASK_STATE${lastStateError ? ` (${lastStateError})` : ''}`,
+    );
     // Real task list: the registered task is found, a missing one is confirmed absent.
     assert.equal(await taskPresence(schtasks, taskName), 'present');
     // Same, through the full-list path: the named query is forced to fail.

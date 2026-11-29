@@ -250,6 +250,9 @@ function parseTaskList(out) {
 /** Task names this module passes to PowerShell: no quoting needed, nothing to inject. */
 const SAFE_TASK_NAME = /^[A-Za-z0-9_.-]+$/;
 
+/** Cold PowerShell + ScheduledTasks CIM loading can exceed 15 s under logon or CI load. */
+const POWERSHELL_TIMEOUT_MS = 30_000;
+
 /**
  * The logon task's numeric TASK_STATE as PowerShell prints it, e.g. `4\r\n`.
  * schtasks.exe only reports state as localized words, so this asks
@@ -257,15 +260,8 @@ const SAFE_TASK_NAME = /^[A-Za-z0-9_.-]+$/;
  */
 export function scheduledTaskState(taskName = TASK_NAME, env = process.env) {
   if (!SAFE_TASK_NAME.test(taskName)) return Promise.reject(new Error(`Unexpected task name: ${taskName}`));
-  const powershell = path.win32.join(env?.SystemRoot || env?.windir || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const script = `[int](Get-ScheduledTask -TaskPath '\\' -TaskName '${taskName}' -ErrorAction Stop).State`;
-  return new Promise((resolve, reject) => {
-    execFile(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
-      { windowsHide: true, timeout: 15_000 }, (error, stdout, stderr) => {
-        if (error) reject(new Error(String(stderr).trim() || error.message));
-        else resolve(stdout);
-      });
-  });
+  return runPowerShell(script, env);
 }
 
 /**
@@ -313,7 +309,7 @@ function runPowerShell(script, env = process.env, run = execFile) {
   const powershell = path.win32.join(env?.SystemRoot || env?.windir || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   return new Promise((resolve, reject) => {
     run(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
-      { windowsHide: true, timeout: 15_000 }, (error, stdout, stderr) => {
+      { windowsHide: true, timeout: POWERSHELL_TIMEOUT_MS }, (error, stdout, stderr) => {
         if (error) reject(new Error(String(stderr ?? '').trim() || error.message));
         else resolve(stdout);
       });
