@@ -1316,6 +1316,9 @@ impl Room {
             if record.request.as_ref().is_some_and(|prior| prior != &request) { return Err("client message ID reused with different content".into()); }
             return Ok(None);
         }
+        if id.starts_with("apex-print:") {
+            return Err("This message ID prefix is reserved for print mode.".into());
+        }
         let previous_targets = self.last_targets.clone();
         if !keep_default { self.last_targets = request.targets.clone(); }
         let seq = self.transcript.len();
@@ -2281,6 +2284,14 @@ mod approver_tests {
         room.clear();
         assert_eq!(room.snapshot().untagged_responders, vec![ParticipantId::new("jigga")]);
         assert_eq!(serde_json::to_value(Room::new(vec![], RoomOptions::default()).snapshot()).unwrap()["untagged_responders"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn ordinary_messages_cannot_claim_print_provenance() {
+        let mut room = Room::new(vec![], RoomOptions::default());
+        assert!(room.accept_client_message("apex-print:test", "hello", vec![], false, false,
+            &|_| panic!("reserved ID must be refused before persistence")).is_err());
+        assert!(room.transcript().is_empty());
     }
 
     #[test]
