@@ -5,7 +5,7 @@ Status on 2026-10-31: **embedded agent-desktop engine built, signed and source-r
 
 ## Embedded engine proof candidate (2026-10-31)
 
-The signed stable helper now statically embeds agent-desktop core/macOS at `5261b5287b5208e7c4bf3713df6f66faaaf2c4cc`. It reuses memory-only snapshots, retained controls and native action verification, retaining Swift screenshot capture and proof guards. No agent-desktop app or CLI is installed. See `computer-helper/engine/PROVENANCE.md` and `computer-helper/spike/PROOF-HOST-BRIDGE.md`.
+The signed stable helper now statically embeds agent-desktop core/macOS at `5261b5287b5208e7c4bf3713df6f66faaaf2c4cc`. It reuses memory-only snapshots, retained controls and native action verification, retaining Swift screenshot capture and proof guards. No agent-desktop app or CLI is installed. See `computer-helper/engine/PROVENANCE.md`.
 
 Verification: 69 combined Swift tests, 49 scoped Rust tests, TypeScript, a release build and strict bundle signature verification pass. Fresh live relay tests confirm stopped reads/control refuse without returning a screen. These checks do not establish native-task success. Signed artifact hashes and current permission evidence: `/tmp/apex-agent-engine-signed-artifacts.json`; source review: `/tmp/apex-agent-engine-integration-review.md`.
 
