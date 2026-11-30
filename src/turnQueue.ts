@@ -171,6 +171,7 @@ export class ParticipantQueues {
   state: Record<string, "idle" | "working"> = {};
   paused = new Set<string>();
   private halted = new Set<string>();
+  private participantHolds = new Set<string>();
   private serial = 0;
   private accepting: Promise<unknown> = Promise.resolve();
   private draining = false;
@@ -335,6 +336,7 @@ export class ParticipantQueues {
       )
         return "behind";
     }
+    if (this.heldTypedMessage(item)) return "stopped";
     const held = item.to.filter((id) => this.paused.has(id));
     return !held.length
       ? null
@@ -621,11 +623,15 @@ export class ParticipantQueues {
     this.publish();
   }
   resume(id?: string) {
+    this.resumeQueue(id, true);
+  }
+  private resumeQueue(id: string | undefined, releaseParticipant: boolean) {
     if (this.closed || !this.available()) return;
     this.connectionPaused = false;
     if (id) {
       this.paused.delete(id);
       this.halted.delete(id);
+      if (releaseParticipant) this.participantHolds.delete(id);
     } else {
       this.paused.clear();
       this.halted.clear();
@@ -693,7 +699,7 @@ export class ParticipantQueues {
     this.publish();
     try {
       if (this.state[id] === "working") await this.stop(id);
-      this.resume(id);
+      this.resumeQueue(id, false);
     } catch (error) {
       this.failed(error);
     }
@@ -736,6 +742,19 @@ export class ParticipantQueues {
     this.publish();
     void this.drain();
   }
+  isParticipantHalted(id: string): boolean {
+    return this.participantHolds.has(id);
+  }
+  private heldTypedMessage(item: ParticipantMessage, behind?: Set<string>) {
+    return item.kind === "message" && !item.voice &&
+      item.to.some(id => this.participantHolds.has(id) || behind?.has(id));
+  }
+  async haltParticipant(id: string) {
+    if (this.closed) return;
+    this.participantHolds.add(id);
+    this.publish();
+    await this.requestStop(id);
+  }
   async halt(id?: string) {
     if (this.closed) return;
     for (const t of id ? [id] : Object.keys(this.state)) {
@@ -743,6 +762,9 @@ export class ParticipantQueues {
       this.halted.add(t);
     }
     this.publish();
+    await this.requestStop(id);
+  }
+  private async requestStop(id?: string) {
     try {
       await this.stop(id);
     } catch (error) {
@@ -767,6 +789,13 @@ export class ParticipantQueues {
     this.draining = true;
     try {
       const blocked = new Set<string>();
+      // A desktop participant hold preserves typed FIFO, while speech can still run.
+      const heldRecipients = new Set<string>();
+      const waitForResume = (item: ParticipantMessage) => {
+        if (!this.heldTypedMessage(item, heldRecipients)) return false;
+        item.to.forEach(id => heldRecipients.add(id));
+        return true;
+      };
       for (const id of this.items.map((i) => i.id)) {
         const item = this.items.find((i) => i.id === id);
         if (!item) continue;
@@ -800,6 +829,7 @@ export class ParticipantQueues {
           item.to.forEach((t) => blocked.add(t));
           continue;
         }
+        if (waitForResume(item)) continue;
         if (!item.pinned && this.ask) {
           const epoch = this.availabilityEpoch;
           let fresh: string[] | null = null,
@@ -844,6 +874,10 @@ export class ParticipantQueues {
             )
           ) {
             item.to.forEach((t) => blocked.add(t));
+            continue;
+          }
+          if (waitForResume(item)) {
+            this.publish();
             continue;
           }
         }
