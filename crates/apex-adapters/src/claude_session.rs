@@ -819,82 +819,35 @@ pub async fn list_servers_passive(
     cwd: Option<String>,
     path: Option<String>,
 ) -> Result<Vec<apex_core::server_request::ToolServer>, String> {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let user_config = crate::catalog::claude_config();
     let cwd_for_fs = cwd.as_ref().map(std::path::PathBuf::from);
+    #[cfg(unix)]
+    let jailed = crate::linux_jail::should_jail(apex_core::Access::Read);
+    #[cfg(not(unix))]
+    let jailed = false;
     let mut entries = tokio::task::spawn_blocking(move || {
-        crate::mcp::claude_configured_servers(home.as_deref(), cwd_for_fs.as_deref())
-    })
-    .await
-    .map_err(|e| format!("Couldn't read Claude tool config: {e}"))?;
-
-    let plugin_output: Option<std::process::Output> = {
-        #[cfg(unix)]
-        let jailed = crate::linux_jail::should_jail(apex_core::Access::Read);
-        #[cfg(not(unix))]
-        let jailed = false;
+        let config_parent = user_config.as_deref().and_then(std::path::Path::parent);
+        let mut entries = crate::mcp::claude_configured_servers(config_parent, cwd_for_fs.as_deref());
         if jailed {
-            #[cfg(target_os = "linux")]
-            {
-                let bwrap = crate::gateway_sandbox::find_bwrap(path.as_deref());
-                if let (Some(bwrap), crate::linux_jail::JailState::Works) =
-                    (bwrap.as_deref(), crate::linux_jail::state(bwrap.as_deref()))
-                {
-                    let cwd_path = cwd.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
-                    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
-                    let data_dir = home.join(".local/share/apex-deck");
-                    let path_os = path.as_ref().map(std::ffi::OsString::from).unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
-                    let program = crate::executable::program("claude", path.as_deref());
-                    let backend = apex_core::Backend::Agent { tool: apex_core::AgentTool::ClaudeCode, model: None };
-                    let args = vec!["plugin".to_string(), "list".to_string(), "--json".to_string()];
-                    if let Ok(spec) = crate::linux_jail::build_spec(
-                        std::path::Path::new(&program), &args, &cwd_path, apex_core::Access::Read,
-                        Some(&backend), &home, &data_dir, "discovery", "claude", &path_os, &[], &[], &[],
-                    ) {
-                        let registry = crate::owned_process::Registry::default();
-                        if let Ok(mut jailed_cmd) = crate::linux_jail::launch::jailed_command(&spec, &bwrap) {
-                            jailed_cmd.command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-                            if let Ok((mut child, control)) = jailed_cmd.spawn(&registry) {
-                                let net = std::sync::Arc::new(crate::linux_jail::proxy::Internet::default());
-                                let purposes = std::sync::Arc::new(crate::linux_jail::DaemonPurposes::new(net));
-                                tokio::spawn(crate::linux_jail::channel::serve(control, purposes));
-                                let mut stdout = child.stdout.take().unwrap();
-                                let mut stderr = child.stderr.take().unwrap();
-                                let mut out = Vec::new();
-                                let mut err = Vec::new();
-                                let res = tokio::time::timeout(Duration::from_secs(15), async {
-                                    let (status, _, _) = tokio::join!(
-                                        child.wait(),
-                                        tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut out),
-                                        tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut err),
-                                    );
-                                    status.ok().map(|status| std::process::Output { status, stdout: out, stderr: err })
-                                }).await;
-                                res.ok().flatten()
-                            } else { None }
-                        } else { None }
-                    } else { None }
-                } else { None }
+            let registry_dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty())
+                .map(std::path::PathBuf::from).or_else(|| config_parent.map(|dir| dir.join(".claude")));
+            if let Some(dir) = registry_dir {
+                for name in crate::mcp::configured_claude_plugins(&dir, cwd_for_fs.as_deref()) {
+                    if !entries.iter().any(|entry| entry.token == name) {
+                        entries.push(name.into());
+                    }
+                }
             }
-            #[cfg(not(target_os = "linux"))]
-            { None }
-        } else {
-            let mut command = tokio::process::Command::new(crate::executable::program("claude", path.as_deref()));
-            if let Some(path) = &path {
-                command.env("PATH", path);
-            }
-            command
-                .args(["plugin", "list", "--json"])
-                .stdin(std::process::Stdio::null())
-                .kill_on_drop(true);
-            if let Some(cwd) = &cwd {
-                command.current_dir(cwd);
-            }
-            tokio::time::timeout(Duration::from_secs(15), command.output())
-                .await
-                .ok()
-                .and_then(Result::ok)
         }
-    };
+        entries
+    }).await.map_err(|e| format!("Couldn't read Claude tool config: {e}"))?;
+    if jailed { return Ok(entries); }
+
+    let mut command = tokio::process::Command::new(crate::executable::program("claude", path.as_deref()));
+    if let Some(path) = &path { command.env("PATH", path); }
+    if let Some(cwd) = &cwd { command.current_dir(cwd); }
+    command.args(["plugin", "list", "--json"]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let plugin_output = tokio::time::timeout(Duration::from_secs(15), command.output()).await.ok().and_then(Result::ok);
 
     if let Some(output) = plugin_output.filter(|o| o.status.success()) {
         for name in crate::mcp::claude_plugins(&String::from_utf8_lossy(&output.stdout), cwd.as_deref()) {

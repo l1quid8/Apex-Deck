@@ -1195,6 +1195,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       const heardId = heardFrom(event);
       if (heardId) heard.current.set(heardId, Date.now());
       if (event.type === "tool_servers") {
+        inventoryVersions.current.set(event.id, (inventoryVersions.current.get(event.id) ?? 0) + 1);
         setServerErrors(errors => { const next = {...errors}; delete next[event.id]; return next; });
         setServerLists(lists => ({...lists, [event.id]: event.servers}));
         setServerCheckedAt(times => ({...times, [event.id]: Date.now()}));
@@ -2760,6 +2761,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const [serverLists, setServerLists] = useState<Record<string, ToolServer[]>>({});
   const [serverCheckedAt, setServerCheckedAt] = useState<Record<string, number | null>>({});
   const [serverSources, setServerSources] = useState<Record<string, ToolInventorySource>>({});
+  const inventoryVersions = useRef(new Map<string, number>());
   const [serverRefreshing, setServerRefreshing] = useState(false);
   const [serverErrors, setServerErrors] = useState<Record<string, string>>({});
   const outgoing = replies.length ? replyText(text, replies, participants) : text;
@@ -2786,56 +2788,59 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     policy: options.policy,
   });
   const copy = composerCopy(busy, participants.length === 0, { quoting: replies.length > 0, to: recipient, tldr, plan: planOn });
-  const serverMenuOpen = findTrigger(text, caret)?.kind === "server";
+  const inventoryAvailable = backend.supports?.("tool_inventory_v1") !== false;
   useEffect(() => {
     if (!ready || talkOnly) return;
-    let live = true;
+    const versions = new Map<string, number>();
+    inventoryVersions.current = versions;
+    setServerLists({});
+    setServerCheckedAt({});
+    setServerSources({});
     setServerErrors({});
+    setServerRefreshing(false);
     for (const p of participants) {
-      const fetchInventory = backend.toolInventory
-        ? backend.toolInventory(pane.id, p.id).catch(() =>
-            backend.listToolServers(pane.id, p.id).then(servers => ({ servers, checked_at_ms: null, source: "none" as ToolInventorySource }))
-          )
-        : backend.listToolServers(pane.id, p.id).then(servers => ({ servers, checked_at_ms: null, source: "none" as ToolInventorySource }));
+      const fetchInventory = inventoryAvailable && backend.toolInventory
+        ? backend.toolInventory(pane.id, p.id)
+        : backend.listToolServers(pane.id, p.id).then(servers => ({servers, checked_at_ms: null, source: "none" as const}));
+      const current = () => inventoryVersions.current === versions && !versions.has(p.id);
       fetchInventory.then(inv => {
-        if (!live) return;
+        if (!current()) return;
         setServerLists(lists => ({...lists, [p.id]: inv.servers}));
         setServerCheckedAt(times => ({...times, [p.id]: inv.checked_at_ms}));
         setServerSources(sources => ({...sources, [p.id]: inv.source}));
-      }).catch(error => { if (live) setServerErrors(errors => ({...errors, [p.id]: String(error)})); });
+      }).catch(error => { if (current()) setServerErrors(errors => ({...errors, [p.id]: String(error)})); });
     }
-    return () => { live = false; };
-  }, [backend, pane.id, ready, participants, serverMenuOpen]);
+    return () => { inventoryVersions.current = new Map(); };
+  }, [backend, pane.id, ready, talkOnly, participants, inventoryAvailable]);
+  const refreshTargets = participants.filter(p => p.backend.kind === "agent" &&
+    (p.backend.tool === "claude_code" || p.backend.tool === "codex"));
+  const canRefreshTools = inventoryAvailable && !!backend.refreshToolServers && refreshTargets.length > 0;
   const refreshTools = () => {
-    if (serverRefreshing || !backend.refreshToolServers) return;
-    const targets = participants.filter(p => p.backend.kind === "agent" && (p.backend.tool === "claude_code" || p.backend.tool === "codex"));
-    const toRefresh = targets.length ? targets : participants;
-    if (!toRefresh.length) return;
+    if (!canRefreshTools || serverRefreshing) return;
+    const versions = inventoryVersions.current;
     setServerRefreshing(true);
     setServerErrors({});
-    void Promise.allSettled(toRefresh.map(p =>
-      backend.refreshToolServers!(pane.id, p.id).then(inv => {
+    void Promise.allSettled(refreshTargets.map(async p => {
+      const version = (versions.get(p.id) ?? 0) + 1;
+      versions.set(p.id, version);
+      const current = () => inventoryVersions.current === versions && versions.get(p.id) === version;
+      try {
+        const inv = await backend.refreshToolServers!(pane.id, p.id);
+        if (!current()) return;
         setServerLists(lists => ({...lists, [p.id]: inv.servers}));
         setServerCheckedAt(times => ({...times, [p.id]: inv.checked_at_ms}));
         setServerSources(sources => ({...sources, [p.id]: inv.source}));
-      }).catch(error => {
-        setServerErrors(errors => ({...errors, [p.id]: String(error)}));
-      })
-    )).finally(() => setServerRefreshing(false));
+      } catch (error) {
+        if (current()) setServerErrors(errors => ({...errors, [p.id]: String(error)}));
+      }
+    })).finally(() => { if (inventoryVersions.current === versions) setServerRefreshing(false); });
   };
-  const toolsLastChecked = useMemo(() => {
-    const times = participants.map(p => serverCheckedAt[p.id]).filter((t): t is number => typeof t === "number" && t > 0);
-    if (!times.length) return null;
-    const newest = Math.max(...times);
-    const diffSec = Math.max(0, Math.floor((Date.now() - newest) / 1000));
-    if (diffSec < 60) return "Last checked just now";
-    const diffMin = Math.floor(diffSec / 60);
-    if (diffMin < 60) return `Last checked ${diffMin}m ago`;
-    const diffHr = Math.floor(diffMin / 60);
-    if (diffHr < 24) return `Last checked ${diffHr}h ago`;
-    const diffDay = Math.floor(diffHr / 24);
-    return `Last checked ${diffDay}d ago`;
-  }, [participants, serverCheckedAt]);
+  const checkedTimes = Object.values(serverCheckedAt).filter((t): t is number => t !== null && t > 0);
+  const toolsLastChecked = checkedTimes.length
+    ? `Last checked ${new Date(Math.max(...checkedTimes)).toLocaleString()}`
+    : null;
+  const toolsError = participants.filter(p => serverErrors[p.id])
+    .map(p => `${p.display_name}: ${serverErrors[p.id]}`).join(" · ");
   // Tools in the Work bar: every bot's servers, apps and plugins here, once each.
   const workTools: WorkTool[] = [];
   for (const p of participants) for (const server of serverLists[p.id] ?? []) {
@@ -4453,7 +4458,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
             onAction={(action,limits)=>{if(!runner)return;void runnerAction(backend,pane.id,runner,action,limits,runnerClear.current).then(next=>{runnerClear.current=false;setRunner(next);}).catch(error=>notify(String(error),'error'));}}
             onReviewChanges={()=>{setTurnPaths(runner?.changedPaths??[]);setFocusPath(null);details?.show("changes");loadDiff();}}/>
           {runnerMode&&!runnerUnfinished&&<RunnerSetup config={runnerConfig} onConfig={setRunnerConfig} participants={participants.map(p=>({id:p.id,name:p.display_name}))} kind={runnerMode} interval={runnerInterval} onInterval={setRunnerInterval} limits={runnerLimits} onLimits={setRunnerLimits} onCancel={()=>setRunnerMode(null)}/>}
-          <ComposerMenu threadItems={threadItems} threadNotice={threadBlock && <div role="status" className="muted">{threadBlock}{multiWaiting && !multiBlocked && <button type="button" onPointerDown={event => event.preventDefault()} onClick={onOpenMulti}>Open it</button>}</div>} talkOnly={talkOnly} disabled={chatReadOnly} ref={composerMenu} planOn={planOn} disabledCommands={runnerUnfinished?{goal:`A ${runner!.kind} is unfinished here. End it first.`,loop:`A ${runner!.kind} is unfinished here. End it first.`}:planOn?{goal:'Turn off Plan first',loop:'Turn off Plan first'}:backend.supports?.('room_runner_v1')===false?{goal:'Update this host to use goals and loops',loop:'Update this host to use goals and loops'}:{}} participants={participants} mods={modHost.allCommands()} servers={serverTargets.flatMap(agent => (serverLists[agent] ?? []).map(entry => ({agent, ...entry})))} serverStatus={serverTargets.map(id => serverErrors[id] ?? (serverLists[id] ? "" : `Loading ${agentName(id)}’s servers, apps and plugins…`)).filter(Boolean).join(" · ")} serverMeta={toolsLastChecked} refreshingServers={serverRefreshing} onRefreshServers={backend.refreshToolServers ? refreshTools : undefined} trigger={threadTrigger} choose={(item, trigger) => {
+          <ComposerMenu threadItems={threadItems} threadNotice={threadBlock && <div role="status" className="muted">{threadBlock}{multiWaiting && !multiBlocked && <button type="button" onPointerDown={event => event.preventDefault()} onClick={onOpenMulti}>Open it</button>}</div>} talkOnly={talkOnly} disabled={chatReadOnly} ref={composerMenu} planOn={planOn} disabledCommands={runnerUnfinished?{goal:`A ${runner!.kind} is unfinished here. End it first.`,loop:`A ${runner!.kind} is unfinished here. End it first.`}:planOn?{goal:'Turn off Plan first',loop:'Turn off Plan first'}:backend.supports?.('room_runner_v1')===false?{goal:'Update this host to use goals and loops',loop:'Update this host to use goals and loops'}:{}} participants={participants} mods={modHost.allCommands()} servers={serverTargets.flatMap(agent => (serverLists[agent] ?? []).map(entry => ({agent, ...entry})))} serverStatus={serverTargets.map(id => serverErrors[id] ?? (serverLists[id] ? "" : `Loading ${agentName(id)}’s servers, apps and plugins…`)).filter(Boolean).join(" · ")} serverMeta={[toolsLastChecked, toolsError].filter(Boolean).join(" · ")} refreshingServers={serverRefreshing} onRefreshServers={canRefreshTools ? refreshTools : undefined} trigger={threadTrigger} choose={(item, trigger) => {
             if (item.kind === "thread") {
               if (!trigger || threadBlock || item.disabledReason || !onTagThread) return;
               onTagThread(pane.id, { paneId: item.paneId, hostId: item.hostId }, { text, tldr }, trigger.start, trigger.end);
@@ -4511,7 +4516,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           {roundButton.send && pricePill && <span className="media-price-pill" title="What this message is expected to cost">Send · {pricePill}</span>}
           {roundButton.send && <button type="button" className="round-send" aria-label="Send" title={ownSending ? "Sending…" : "Send (↵)"} onClick={() => { if (Date.now() - flippedAt.current > 600) void send(); }} disabled={ownSending || draftImageNotice?.blocked || chatReadOnly || !!chatBlocked || !ready || (!text.trim() && !sendable.length) || saving || participants.length === 0}><SendArrow /></button>}
           {work && !work.started && <WorkBar work={askPicker ? { ...work, pickerRequest: (work.pickerRequest ?? 0) + askPicker } : work} attachedCount={attached.length} files={recent} tools={workTools}
-            toolsWhere={`on ${backend.host?.name ?? LOCAL_HOST_NAME}`} toolsLastChecked={toolsLastChecked} refreshingTools={serverRefreshing} onRefreshTools={backend.refreshToolServers ? refreshTools : undefined}
+            toolsWhere={`on ${backend.host?.name ?? LOCAL_HOST_NAME}`} toolsLastChecked={toolsLastChecked} toolsError={toolsError} refreshingTools={serverRefreshing} onRefreshTools={canRefreshTools ? refreshTools : undefined}
             canCopyFolder={!backend.host || backend.host.id === "local"}
             onAttach={attachPath} onTool={useTool}
             onCopyFolder={() => void backend.pickFolder().then((path) => path && track(`${pathBase(path)}/`, undefined, () => backend.copyAttachment(pane.id, path)))} />}

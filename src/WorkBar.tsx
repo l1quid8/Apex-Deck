@@ -68,13 +68,14 @@ function Searchable<T>({ label, placeholder, items, keyOf, matches, row, onPick,
   </>;
 }
 
-export function WorkBar({ work, attachedCount, files, tools, toolsWhere, toolsLastChecked, refreshingTools, onRefreshTools, canCopyFolder, onAttach, onCopyFolder, onTool }: {
+export function WorkBar({ work, attachedCount, files, tools, toolsWhere, toolsLastChecked, toolsError, refreshingTools, onRefreshTools, canCopyFolder, onAttach, onCopyFolder, onTool }: {
   work: WorkContext;
   attachedCount: number;
   files: RecentFile[];
   tools: WorkTool[];
   /** "on Hetzner-EU" or "on This Mac", for the Tools heading. */
   toolsWhere: string;
+  toolsError?: string;
   toolsLastChecked?: string | null;
   refreshingTools?: boolean;
   onRefreshTools?(): void;
@@ -211,6 +212,7 @@ export function WorkBar({ work, attachedCount, files, tools, toolsWhere, toolsLa
         )}>
         <div className="pop-head">
           From the agents in this thread, {toolsWhere}
+          {toolsError && <div role="status">{toolsError}</div>}
           {toolsLastChecked && <div className="pop-meta">{toolsLastChecked}</div>}
         </div>
         {onRefreshTools && <div className="foot">

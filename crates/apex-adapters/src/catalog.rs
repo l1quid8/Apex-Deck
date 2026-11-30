@@ -159,7 +159,7 @@ pub fn agy_models_from_list(text: &str) -> Vec<ModelChoice> {
 
 /// Claude Code's settings file: `.claude.json` in `$CLAUDE_CONFIG_DIR`, or
 /// in the home folder.
-fn claude_config() -> Option<PathBuf> {
+pub(crate) fn claude_config() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir).join(".claude.json"));
     }

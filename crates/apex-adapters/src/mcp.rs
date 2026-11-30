@@ -103,6 +103,40 @@ pub(crate) fn claude_plugins(listing: &str, cwd: Option<&str>) -> Vec<String> {
     names
 }
 
+/// A jailed CLI sees an isolated home. Read the host's plugin names and
+/// enablement flags without running plugins or copying their code into it.
+pub(crate) fn configured_claude_plugins(dir: &std::path::Path, cwd: Option<&std::path::Path>) -> Vec<String> {
+    let read = |file| std::fs::read(file).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let mut enabled = std::collections::BTreeMap::new();
+    let mut files = vec![dir.join("settings.json")];
+    if let Some(cwd) = cwd {
+        files.extend([".claude/settings.json", ".claude/settings.local.json"].map(|file| cwd.join(file)));
+    }
+    for file in files {
+        if let Some(settings) = read(file) {
+            if let Some(flags) = settings["enabledPlugins"].as_object() {
+                for (id, flag) in flags { enabled.insert(id.clone(), flag.as_bool() == Some(true)); }
+            }
+        }
+    }
+    let Some(registry) = read(dir.join("plugins/installed_plugins.json")) else { return Vec::new(); };
+    let mut names = Vec::new();
+    for (id, active) in enabled {
+        if !active { continue; }
+        let installed = registry["plugins"][&id].as_array().is_some_and(|entries| entries.iter().any(|entry| {
+            match entry["scope"].as_str() {
+                Some("user" | "managed") => true,
+                Some("project" | "local") => entry["projectPath"].as_str().is_some_and(|root| cwd.is_some_and(|cwd| cwd.starts_with(root))),
+                _ => false,
+            }
+        }));
+        if installed {
+            if let Some((name, _)) = id.split_once('@') { names.push(name.to_owned()); }
+        }
+    }
+    names
+}
+
 /// Enabled server names from `codex mcp list --json` (passive CLI output;
 /// never starts MCP servers or opens OAuth flows).
 pub(crate) fn codex_mcp_list(listing: &str) -> Vec<apex_core::server_request::ToolServer> {
@@ -472,6 +506,18 @@ mod tests {
         let tokens: Vec<_> = codex_mcp_list(listing).into_iter().map(|s| s.token).collect();
         assert_eq!(tokens, ["hyperliquid", "x-mcp"]);
         assert!(codex_mcp_list("not json").is_empty());
+    }
+    #[test]
+    fn jailed_discovery_reads_installed_plugins_with_project_overrides() {
+        let dir = std::env::temp_dir().join(format!("apex-plugin-registry-{}", std::process::id()));
+        let cwd = dir.join("work");
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        std::fs::create_dir_all(cwd.join(".claude")).unwrap();
+        std::fs::write(dir.join("settings.json"), r#"{"enabledPlugins":{"one@market":true,"two@market":true,"other@market":true}}"#).unwrap();
+        std::fs::write(cwd.join(".claude/settings.local.json"), r#"{"enabledPlugins":{"two@market":false}}"#).unwrap();
+        std::fs::write(dir.join("plugins/installed_plugins.json"), r#"{"plugins":{"one@market":[{"scope":"user"}],"two@market":[{"scope":"user"}],"other@market":[{"scope":"project","projectPath":"/another"}]}}"#).unwrap();
+        assert_eq!(configured_claude_plugins(&dir, Some(&cwd)), ["one"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn claude_configured_servers_reads_user_project_and_mcpjson_without_disabled() {

@@ -866,7 +866,13 @@ impl Host {
     pub async fn tool_inventory(&self, room: String, agent: String) -> Result<crate::tool_inventory::ToolInventorySnapshot, String> {
         use crate::tool_inventory::{provider_folder_key, ToolInventorySnapshot, ToolInventorySource};
         let handle = self.handle(&room)?;
-        let config = handle.room.lock().await.configs().into_iter().find(|p| p.id.as_str() == agent).ok_or("Unknown participant")?;
+        let config = {
+            let room = handle.room.lock().await;
+            if room.kind().is_chat() {
+                return Err("Provider tools are unavailable in talk-only chats".into());
+            }
+            room.configs().into_iter().find(|p| p.id.as_str() == agent).ok_or("Unknown participant")?
+        };
         let participant = ParticipantId::new(&agent);
         let tool = match config.backend {
             apex_core::Backend::Agent { tool: tool @ (AgentTool::Codex | AgentTool::ClaudeCode), .. } => Some(tool),
@@ -930,11 +936,17 @@ impl Host {
     pub async fn refresh_tool_servers(&self, room: String, agent: String) -> Result<crate::tool_inventory::ToolInventorySnapshot, String> {
         use crate::tool_inventory::{provider_folder_key, ToolInventorySnapshot};
         let handle = self.handle(&room)?;
-        let config = handle.room.lock().await.configs().into_iter().find(|p| p.id.as_str() == agent).ok_or("Unknown participant")?;
         let participant = ParticipantId::new(&agent);
+        let target = {
+            let current = handle.room.lock().await;
+            if current.kind().is_chat() {
+                return Err("Provider tools are unavailable in talk-only chats".into());
+            }
+            current.participant(&participant).ok_or("Unknown participant")?
+        };
         let cwd = handle.context.cwd.clone().map(|p| p.to_string_lossy().into_owned());
         let path = handle.context.path.clone();
-        let (provider_key, names) = match config.backend {
+        let (provider_key, names) = match target.config().backend {
             apex_core::Backend::Agent { tool: AgentTool::Codex, .. } => {
                 let key = provider_folder_key(AgentTool::Codex, handle.context.cwd.as_deref());
                 let names = tokio::time::timeout(
@@ -951,11 +963,19 @@ impl Host {
                 ).await.map_err(|_| "Couldn't list tool servers: timed out")??;
                 (key, names)
             }
-            _ => (None, Vec::new()),
+            _ => return Err("This participant does not support live tool discovery".into()),
         };
+        let current = handle.room.lock().await;
+        let _lifecycle = self.room_lifecycle.lock().unwrap();
+        if handle.deleted.load(Ordering::SeqCst)
+            || !Arc::ptr_eq(&handle.room, &self.handle(&room)?.room)
+            || !current.participant(&participant).is_some_and(|p| Arc::ptr_eq(&p, &target))
+        {
+            return Err("The participant changed during tool discovery".into());
+        }
         let entry = self.tool_inventory.record_live(&room, &agent, provider_key.as_deref(), names);
         let menu = self.computer_tool_menu(&room, &participant, entry.servers);
-        self.room_event(&room, RoomEvent::ToolServers { id: participant, servers: menu.clone() });
+        self.room_event_for(&room, &handle, RoomEvent::ToolServers { id: participant, servers: menu.clone() });
         Ok(ToolInventorySnapshot {
             servers: menu,
             checked_at_ms: Some(entry.checked_at_ms),
@@ -1479,6 +1499,7 @@ impl Host {
                 runtime = runtime.with_write_gate(self.checkout_gate(cwd), Some(owner));
             }
         }
+        self.tool_inventory.clear_room(&id);
         self.rooms
             .lock()
             .unwrap()
@@ -5334,6 +5355,21 @@ mod tests {
 
             assert!(host.list_tool_servers("chat".into(), "missing".into()).await.is_err());
             assert!(host.list_tool_servers("missing".into(), "claude".into()).await.is_err());
+
+            // Remove the participant while its provider is answering Refresh.
+            std::fs::write(&claude_cli, "#!/bin/sh\nif [ \"$1\" = mcp ]; then\n : > checking\n while [ ! -f resume ]; do /bin/sleep 0.02; done\n echo 'stale: fixture - ✔ Connected'\nelse echo '[]'; fi\n").unwrap();
+            let refresh = host.refresh_tool_servers("chat".into(), "claude".into());
+            let remove = async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while !work.join("checking").exists() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+                }).await.unwrap();
+                handle.room.lock().await.remove_participant(&ParticipantId::new("claude"));
+                host.tool_inventory.clear_room_agent("chat", "claude");
+                std::fs::write(work.join("resume"), "").unwrap();
+            };
+            let (result, ()) = tokio::join!(refresh, remove);
+            assert!(result.unwrap_err().contains("participant changed"));
+            assert!(host.tool_inventory.lookup_live_for_room("chat", "claude").is_none());
         });
         host.shutdown();
         drop(host);
