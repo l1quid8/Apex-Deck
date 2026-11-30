@@ -1,20 +1,35 @@
-# `apex exec` design spec
+# `apex -p` design spec (print mode)
 
 Status: draft for review · 2026-11-29 · design only, nothing here is built yet.
 
 ## What it is for
 
-`apex exec` runs one agent turn without a person at the keyboard: from a
-script, a cron job, CI, or another tool. It sends one prompt to one agent in
-one folder, prints what happens as JSON lines, and exits with a code that says
-how it ended.
+`apex -p` (long form `apex --print`) runs one agent turn without a person at
+the keyboard, the way `claude -p` does: from a script, a cron job, CI, or
+another tool. It sends one prompt to one agent in the current folder, prints
+the result, and exits with a code that says how it ended.
 
 ```sh
-apex exec --folder ~/Projects/site --agent claude "Summarise what changed this week"
+apex -p "Summarise what changed this week"
+git diff | apex -p "Review this diff" --agent claude
+apex -p "Fix the failing test" --grant g_7f3a --output-format stream-json
 ```
 
+Like `claude -p`:
+
+- The prompt is the argument after `-p`. Piped stdin is added as context
+  ahead of it. With no prompt argument, the whole of stdin is the prompt.
+- It works in the current directory unless `--folder` says otherwise.
+- By default it prints only the final reply text. `--output-format json`
+  prints one JSON object at the end; `--output-format stream-json` prints the
+  event lines in section 3.
+
+Unlike `claude -p`, it never raises access from a flag alone (section 1), and
+it stops instead of waiting when an approval is needed (section 2).
+
 It is not a second chat client. It never shows menus, never asks questions on
-the terminal, and never approves anything on a person's behalf.
+the terminal, and never approves anything on a person's behalf. `-p` is free
+in today's argument parser (`args.rs` only uses `-h` and `-V`).
 
 ## Why it needs its own rules
 
@@ -26,7 +41,7 @@ Today the CLI is built around a person being present:
   receipt, and `Journal::issue` only signs one for the pinned installed UI
   after an explicit submit.
 
-An unattended run has no one to make that submit. So `exec` cannot mint
+An unattended run has no one to make that submit. So `apex -p` cannot mint
 authority. It may only **use** authority a person granted earlier, through the
 existing broker. Everything below follows from that.
 
@@ -49,11 +64,11 @@ Rules:
 
 - Grants add up; they never widen each other. `edit:src/**` does not let the
   agent run `git commit`.
-- There is no "Ask" level in `exec`. Ask means "show the person first", and
+- There is no "Ask" level in print mode. Ask means "show the person first", and
   there is no person. Anything Ask would have shown becomes an approval stop
   (section 2).
 - A grant can only narrow what the agent's own Deck profile allows. If the
-  agent is set to Edits in Deck, `exec` cannot give it `run:`.
+  agent is set to Edits in Deck, `apex -p` cannot give it `run:`.
 - Any grant above Read must arrive as a signed grant from the broker. Flags on
   the command line only **select** from what that grant covers; they cannot
   create authority. `--allow edit:docs/**` with no matching grant exits 10.
@@ -61,7 +76,7 @@ Rules:
 ## 2. Approval needed: exit, don't wait
 
 When the agent tries something its grants don't cover (an edit outside the
-glob, a command not on the list, a tool that would raise access), `exec`:
+glob, a command not on the list, a tool that would raise access), `apex -p`:
 
 1. Writes an `approval_required` event with what was asked, the tool, the
    path or argv, and the thread id.
@@ -79,8 +94,20 @@ sometimes hangs is worse than one that fails clearly.
 
 ## 3. Output: one JSON event per line
 
-Stdout carries only JSON lines (UTF-8, `\n`-terminated, one object per line).
-Stderr is for people and may change freely; nothing should parse it.
+With `--output-format stream-json`, stdout carries only JSON lines (UTF-8,
+`\n`-terminated, one object per line). Stderr is for people and may change
+freely; nothing should parse it.
+
+The three output formats share one source, so they never disagree:
+
+| `--output-format` | Stdout |
+| ----------------- | ------ |
+| `text` (default)  | The final reply text only. On an approval stop, nothing on stdout; the reason goes to stderr. |
+| `json`            | One object at the end: the `run_finished` event plus `text` (final reply) and `approval` (if any). |
+| `stream-json`     | Every event below, one per line. |
+
+The exit code (section 4) is the same in all three, so a script can rely on
+`$?` even with plain text output.
 
 Every event has:
 
@@ -105,13 +132,13 @@ Event types:
 | `error`             | Something failed before or during the turn | `code`, `message` |
 | `run_finished`      | Always last                            | `exit`, `reason`, `usage` (tokens, cost if known) |
 
-Reply text arrives as whole messages, not token deltas. Callers of `exec`
-want the result, not a typing effect, and whole messages keep the stream
+Reply text arrives as whole messages, not token deltas. Callers of print
+mode want the result, not a typing effect, and whole messages keep the stream
 small and easy to test. Deltas can be a later `--stream-text` flag if someone
 needs them.
 
 Step records come from the same source Deck already saves
-(`.steps.jsonl`), so what `exec` prints matches what the thread shows.
+(`.steps.jsonl`), so what `apex -p` prints matches what the thread shows.
 
 ## 4. Exit codes
 
@@ -135,17 +162,17 @@ unless the process could not start at all (code 2 before any output, or 3).
 
 ## 5. How it fits with apex-provenance signed approvals
 
-The rule: **a person grants, the broker signs, the daemon checks, `exec`
+The rule: **a person grants, the broker signs, the daemon checks, `apex -p`
 only presents.**
 
 ```
 person (Deck UI or interactive signed CLI)
    │  "allow agent X in folder F: edit:src/**, run:npm test, 20 runs, 7 days"
    ▼
-provenance broker ── signs an exec grant receipt (Journal::issue, ui = true)
+provenance broker ── signs a print grant receipt (Journal::issue, ui = true)
    │
    ▼
-apex exec --grant <id> …   (no terminal, no ability to sign)
+apex -p --grant <id> …     (no terminal, no ability to sign)
    │  presents the grant id with each run
    ▼
 daemon ── claims the receipt through the broker (op "claim", fresh nonce)
@@ -157,10 +184,10 @@ Details:
 
 - **Granting stays interactive.** A grant is created where receipts are
   already created today: the installed Deck UI, or the signed, root-installed
-  `dev.apexdeck.cli` in a real terminal. `exec` itself has no way to create or
+  `dev.apexdeck.cli` in a real terminal. `apex -p` itself has no way to create or
   widen a grant.
 - **The grant is a normal broker receipt** whose command is a new
-  `exec_grant` entry binding: data dir, folder, agent, the grant list, expiry,
+  `print_grant` entry binding: data dir, folder, agent, the grant list, expiry,
   and a maximum run count. It goes through the same `issue` path, so it gets
   the same uid, data dir, installation epoch and issuance id checks.
 - **Each run is a claim.** The daemon claims the grant through the broker with
@@ -171,7 +198,7 @@ Details:
   terms, running with a grant is `Raises`, so it gets the same Linux
   attestation and paired-device checks as any access raise. When the turn
   ends, the thread's access returns to what it was.
-- **`exec` never touches the approval surface.** It never sends `room_decide`,
+- **`apex -p` never touches the approval surface.** It never sends `room_decide`,
   `room_answer`, `room_apply_access` or `room_set_plan`. Those stay behind the
   existing receipt flow with a person present. That is why section 2 exits
   instead of approving.
@@ -181,39 +208,44 @@ Details:
 - **Revoking** a grant is one action in Deck (and the interactive CLI). It
   takes effect on the next claim; a run already in progress finishes its
   current turn.
-- **Environment.** `exec` keeps the same `check_environment` refusal of
+- **Environment.** `apex -p` keeps the same `check_environment` refusal of
   `APEX_*`, `DYLD_*`, `LD_PRELOAD` and similar overrides. Only the
-  terminal requirement is dropped, and only for the `exec` entry point.
+  terminal requirement is dropped, and only when `-p` is given.
 
 ## Command shape
 
 ```
-apex exec [--folder <path> | --thread <id>] [--agent <name>]
-          [--grant <id>] [--allow <grant>]... [--timeout <duration>]
-          <prompt | ->
+apex -p [<prompt>] [--agent <name>] [--folder <path> | --thread <id>]
+        [--grant <id>] [--allow <grant>]... [--timeout <duration>]
+        [--output-format text|json|stream-json]
 ```
 
-- `--folder` creates a new thread in that folder; `--thread` continues an
-  existing one. One of them is required. The default for neither is an error
-  (exit 2), not "the current directory", so a script can't run in the wrong
-  place by accident.
-- `-` reads the prompt from stdin. That is the only stdin use.
-- With `--grant` and no `--allow`, the run gets everything the grant covers.
-  With `--allow`, it gets only the listed subset.
+- **Folder.** The current directory, like `claude -p`. `--folder` picks
+  another one; `--thread` continues an existing thread (the flag the CLI
+  already has). A wrong folder is safe: a Read run can't change anything, and
+  a grant is bound to its folder, so it exits 10.
+- **Prompt.** The argument after `-p`. If stdin is piped, it is added as
+  context before the prompt. No argument and no piped stdin is exit 2.
+- **Agent.** `--agent` picks one; otherwise the folder's default agent, the
+  same one the interactive CLI would open.
+- **Grants.** With `--grant` and no `--allow`, the run gets everything the
+  grant covers. With `--allow`, it gets only the listed subset.
+- Without `-p`, `apex` behaves exactly as today. `-p` is what switches off
+  the terminal requirement.
 
 ## Not in scope
 
 - Approving, answering questions, Plan mode, multi-agent rooms, `/fork`,
   `/export`.
 - Running more than one turn per invocation. A loop belongs in the caller.
-- Remote hosts. `exec` talks to the local daemon only in the first version.
+- Remote hosts. `apex -p` talks to the local daemon only in the first version.
 
 ## Build order (for a later plan)
 
-1. Read-only `exec`: entry point, JSON events, exit codes 0/1/2/3/4/30/130.
+1. Read-only `apex -p`: the `-p` flag, the three output formats, exit codes 0/1/2/3/4/30/130.
    No broker or daemon authority changes.
 2. Approval stop: exit 20 path and the "no one to ask" thread marker.
-3. Signed exec grants: `exec_grant` receipt, claim counting, revoke, Deck UI
+3. Signed print grants: `print_grant` receipt, claim counting, revoke, Deck UI
    to create one. This is the only part that touches apex-provenance and gets
    the deeper permission review.
 
