@@ -1581,4 +1581,4 @@
 }
 
 .ph-held-row { max-width: 100%; width: fit-content; }
-.ph-held-row textarea { width: min(76vw, 36rem); min-height: 4.5rem; font: inherit; color: var(--text); background: var(--panel-2); border: 1px solid var(--muted); border-radius: 8px; padding: 8px; }
+.ph-held-row textarea { width: min(76vw, 36rem); min-height: 4.5rem; font-family: inherit; color: var(--text); background: var(--panel-2); border: 1px solid var(--muted); border-radius: 8px; padding: 8px; }
