@@ -1265,12 +1265,20 @@ impl Room {
         &mut self, speaker: Speaker, text: &str, targets: Vec<ParticipantId>, keep_default: bool,
         commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
     ) -> Result<Message, String> {
+        self.accept_post_with_id(speaker, text, targets, keep_default, None, commit)
+    }
+
+    pub(crate) fn accept_post_with_id(
+        &mut self, speaker: Speaker, text: &str, targets: Vec<ParticipantId>, keep_default: bool,
+        client_id: Option<String>, commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
+    ) -> Result<Message, String> {
         let previous_targets = self.last_targets.clone();
         if !keep_default { self.last_targets = targets; }
         let previous_origin = self.next_origin_seq;
         let reply_record = self.reply_client_message_id.as_ref()
             .and_then(|id| self.client_messages.get(id).map(|record| (id.clone(), record.clone())));
         self.push(speaker, text.into(), &|_| {});
+        self.transcript.last_mut().unwrap().client_message_id = client_id;
         if let Err(error) = commit(&self.snapshot()) {
             self.transcript.pop();
             self.last_targets = previous_targets;
@@ -1439,7 +1447,7 @@ impl Room {
         let seen = self.cursors.get(id).copied().unwrap_or(0).max(start).min(self.transcript.len());
         let hidden = self.hidden_ranges();
         let visible = |m: &Message| match input_cutoff {
-            Some(cutoff) => m.seq <= cutoff || hop_seqs.contains(&m.seq),
+            Some(cutoff) => m.seq <= cutoff || hop_seqs.contains(&m.seq) || (matches!(m.speaker, Speaker::Bot(_)) && !m.from_print_run()),
             None => true,
         };
         let shown = match input_cutoff {

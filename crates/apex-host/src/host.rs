@@ -1606,6 +1606,10 @@ impl Host {
     }
 
     fn turn_sink<'a>(&'a self, id: &'a str, handle: &'a RoomHandle, error: &'a Mutex<Option<String>>) -> impl Fn(RoomEvent) + Send + Sync + 'a {
+        self.turn_sink_with_receipts(id, handle, error, true)
+    }
+
+    fn turn_sink_with_receipts<'a>(&'a self, id: &'a str, handle: &'a RoomHandle, error: &'a Mutex<Option<String>>, allow_receipts: bool) -> impl Fn(RoomEvent) + Send + Sync + 'a {
         let turn_models = Mutex::new(HashMap::new());
         move |mut event| {
             // The desktop emits room-wide Idle only after the final snapshot
@@ -1634,7 +1638,7 @@ impl Host {
                 }
             }
             let receipt = match &event {
-                RoomEvent::MessageAdded { message } if crate::thread_git::marker(&message.text).is_some() => {
+                RoomEvent::MessageAdded { message } if allow_receipts && crate::thread_git::marker(&message.text).is_some() => {
                     match &message.speaker {
                         apex_core::Speaker::Bot(by) => turn_models.lock().unwrap().remove(by).map(|(p, plan)| (p, plan, message.text.clone())),
                         _ => None,
@@ -1877,7 +1881,10 @@ impl Host {
         let client_message_id = batch.client_message_id().map(str::to_owned);
         let error = Mutex::new(None);
         let batch = batch.with_reply_decisions(self.reply_suggestions.mode() != crate::reply_suggestions::Mode::Off);
-        handle.runtime.run(batch, &self.turn_sink(id, handle, &error)).await;
+        // Unattended Read turns may emit ordinary text only. The saved profile
+        // can be Full and must never lend its Git authority to a print reply.
+        let allow_receipts = batch.access_override().is_none();
+        handle.runtime.run(batch, &self.turn_sink_with_receipts(id, handle, &error, allow_receipts)).await;
         if let Some(request_id) = client_message_id.as_deref() {
             // A failed provider-progress save leaves the durable ID owned but
             // interrupted; it can never dispatch again under the same ID.

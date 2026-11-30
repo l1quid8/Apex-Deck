@@ -522,6 +522,8 @@ async fn run_inner(
 
     writer.set_run_id(started.run_id.clone());
     writer.emit_run_started(&started);
+    let mut passed = false;
+    let mut failure = None;
 
     loop {
         tokio::select! {
@@ -601,13 +603,10 @@ async fn run_inner(
                         let clean_error = parse_exit_error(&error)
                             .map(|(_, msg)| msg)
                             .unwrap_or(&error);
-                        writer.emit_error(err_kind, clean_error);
-                        writer.finish(code, clean_error);
-                        return code;
+                        failure = Some((err_kind, code, clean_error.to_string()));
                     }
                     RoomEvent::Passed { .. } => {
-                        writer.finish(EXIT_OK, "passed");
-                        return EXIT_OK;
+                        passed = true;
                     }
                     RoomEvent::Stopped => {
                         let msg = "Turn stopped.";
@@ -615,8 +614,14 @@ async fn run_inner(
                         writer.finish(EXIT_INTERRUPTED, msg);
                         return EXIT_INTERRUPTED;
                     }
-                    RoomEvent::ParticipantIdle { .. } => {
-                        writer.finish(EXIT_OK, "completed");
+                    RoomEvent::Idle => {
+                        if let Some((kind, code, msg)) = failure {
+                            return fail_run(&mut writer, kind, code, &msg);
+                        }
+                        if !passed && writer.last_message.is_none() {
+                            return fail_run(&mut writer, "failed", EXIT_TURN_FAILED, "Turn ended without a reply.");
+                        }
+                        writer.finish(EXIT_OK, if passed { "passed" } else { "completed" });
                         return EXIT_OK;
                     }
                     _ => {}

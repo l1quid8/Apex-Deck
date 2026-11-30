@@ -89,10 +89,9 @@ impl TurnBatch {
         self.generated_ui = generated_ui;
         self
     }
-    /// Clamp effective access for this batch without touching saved participant config.
-    pub fn with_access_override(mut self, access: Access) -> Self {
-        self.access_override = Some(access);
-        self
+    /// Per-turn clamp, independent of the saved participant config.
+    pub fn access_override(&self) -> Option<Access> {
+        self.access_override
     }
     /// Honor an explicit one-turn decision, including private continuation attempts.
     pub fn single_reply(mut self) -> Self {
@@ -459,9 +458,9 @@ impl ConcurrentRoom {
         }
         if access == Access::Read {
             if let Some(cfg) = room.configs().into_iter().find(|c| c.id == id) {
-                if matches!(cfg.backend, crate::Backend::Cli { .. }) {
+                if !cfg.backend.enforces_print_read() {
                     return Err(format!(
-                        "Agent '{}' uses a custom command and cannot enforce Read access in print mode.",
+                        "Agent '{}' cannot enforce Read access in print mode.",
                         cfg.display_name
                     ));
                 }
@@ -473,23 +472,27 @@ impl ConcurrentRoom {
         let stop = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
-        {
-            let mut requests = self.voice_requests.lock().unwrap();
+        let message = {
+            let requests = self.voice_requests.lock().unwrap();
             if requests.contains_key(&request_id) {
                 return Err("print request ID reused".into());
             }
             if requests.len() >= 4096 {
                 return Err("print request limit reached; restart host before another run".into());
             }
-            requests.insert(request_id.clone(), RequestEntry {
+            drop(requests);
+            // Admission writers share the room lock. Reserve the ID only after persistence succeeds.
+            let message = room.accept_post_with_id(Speaker::Human, text, vec![id.clone()], true,
+                Some(format!("apex-print:{request_id}")), commit)?;
+            self.voice_requests.lock().unwrap().insert(request_id.clone(), RequestEntry {
                 participant: id.clone(),
                 text: text.to_string(),
                 stop: stop.clone(),
                 active,
                 done,
             });
-        }
-        let message = room.accept_post(Speaker::Human, text, vec![id.clone()], true, commit)?;
+            message
+        };
         let print_seq = message.seq;
         sink(RoomEvent::MessageAdded { message });
         let mut batch = self.batch(
@@ -504,6 +507,11 @@ impl ConcurrentRoom {
         batch.input_cutoff = Some(print_seq);
         Ok(batch)
     }
+    pub fn finish_print_request(&self, request_id: &str) -> bool {
+        self.voice_requests.lock().unwrap().remove(request_id)
+            .is_some_and(|entry| entry.stop.load(Ordering::SeqCst))
+    }
+
     /// Only this request's flag changes; a subsequent same-agent turn is safe,
     /// and cancelling a queued request never revokes an earlier active turn's
     /// lifecycle lease.
@@ -858,12 +866,12 @@ impl ConcurrentRoom {
             )
         };
         if access_override == Some(Access::Read)
-            && matches!(participant.config().backend, crate::Backend::Cli { .. })
+            && !participant.config().backend.enforces_print_read()
         {
             sink(RoomEvent::Failed {
                 id: ticket.id.clone(),
                 error: format!(
-                    "Agent '{}' uses a custom command and cannot enforce Read access in print mode.",
+                    "Agent '{}' cannot enforce Read access in print mode.",
                     participant.config().display_name
                 ),
             });
@@ -1131,7 +1139,11 @@ impl ConcurrentRoom {
         }
         desk.reject_for(&ticket.id);
         room.record_changes(changes.into_inner().unwrap());
-        room.set_reply_client_message(client_message_id);
+        let reply_id = match &ticket.origin {
+            Some((id, _, false)) => Some(format!("apex-print:{id}")),
+            _ => client_message_id,
+        };
+        room.set_reply_client_message(reply_id);
         let before_len = room.transcript().len();
         let next = if cancelled {
             desk.reject_for(&ticket.id);

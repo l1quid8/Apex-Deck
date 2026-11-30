@@ -89,11 +89,11 @@ fn matches_agent(profile: &ParticipantConfig, query: &str) -> bool {
 }
 
 fn check_read_only_enforceable(profile: &ParticipantConfig) -> Result<(), String> {
-    if matches!(profile.backend, Backend::Cli { .. }) {
+    if !profile.backend.enforces_print_read() {
         return Err(exit_error(
             EXIT_ACCESS_REFUSED,
             format!(
-                "Agent '{}' uses a custom command and cannot enforce Read access in print mode.",
+                "Agent '{}' cannot enforce Read access in print mode.",
                 profile.display_name
             ),
         ));
@@ -277,7 +277,7 @@ impl Host {
                     })?,
                 None => profiles
                     .iter()
-                    .find(|p| !matches!(p.backend, Backend::Cli { .. }))
+                    .find(|p| p.backend.enforces_print_read())
                     .cloned()
                     .or_else(|| profiles.into_iter().next())
                     .ok_or_else(|| {
@@ -366,6 +366,7 @@ impl Host {
         };
         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             handle.runtime.stop_request(&participant_id, &run_id);
+            handle.runtime.finish_print_request(&run_id);
             return Err(exit_error(
                 EXIT_TIMEOUT,
                 "Print turn cancelled before starting.",
@@ -396,6 +397,7 @@ impl Host {
             } else {
                 run_fut.await
             };
+            let stopped = bg_handle.runtime.finish_print_request(&bg_run_id);
             if let Err(error) = res {
                 let event = RoomEvent::Failed {
                     id: bg_participant.clone(),
@@ -405,12 +407,17 @@ impl Host {
                 host.room_event(
                     &bg_thread,
                     RoomEvent::VoiceEvent {
-                        client_turn_id: bg_run_id,
-                        id: bg_participant,
+                        client_turn_id: bg_run_id.clone(),
+                        id: bg_participant.clone(),
                         event: Box::new(event),
                     },
                 );
             }
+            host.room_event(&bg_thread, RoomEvent::VoiceEvent {
+                client_turn_id: bg_run_id,
+                id: bg_participant,
+                event: Box::new(if stopped { RoomEvent::Stopped } else { RoomEvent::Idle }),
+            });
         });
 
         Ok(PrintTurnStarted {
@@ -439,6 +446,26 @@ mod tests {
         config: ParticipantConfig,
         seen: Arc<Mutex<Vec<TurnRequest>>>,
         reply: String,
+    }
+
+    #[test]
+    fn print_admission_refuses_prompt_only_read_controls() {
+        let mut config = apex_core::testing::ScriptedParticipant::new("reader", &[]).config().clone();
+        config.backend = Backend::Agent { tool: apex_core::AgentTool::Gemini, model: None };
+        let refusal = check_read_only_enforceable(&config).unwrap_err();
+        assert_eq!(parse_exit_error(&refusal).unwrap().0, EXIT_ACCESS_REFUSED);
+    }
+
+    #[tokio::test]
+    async fn print_id_can_be_retried_after_storage_failure() {
+        let bot = apex_core::testing::ScriptedParticipant::new("reader", &[]);
+        let room = apex_core::ConcurrentRoom::new(apex_core::Room::new(vec![Arc::new(bot)], RoomOptions::default()));
+        let reader = ParticipantId::new("reader");
+        let failed = room.begin_print_post("hello", reader.clone(), "retry".into(), Access::Read,
+            &|_| Err("storage unavailable".into()), &|_| {}).await;
+        assert_eq!(failed.err().unwrap(), "storage unavailable");
+        assert!(room.begin_print_post("hello", reader, "retry".into(), Access::Read,
+            &|_| Ok(()), &|_| {}).await.is_ok());
     }
 
     #[async_trait]
@@ -556,7 +583,7 @@ mod tests {
                                         got_reply = Some(message.text);
                                     }
                                 }
-                                RoomEvent::ParticipantIdle { .. } => break,
+                                RoomEvent::Idle => break,
                                 _ => {}
                             }
                         }
@@ -1487,6 +1514,8 @@ mod tests {
 
         // Turn 1: queued Full turn — MUST NEVER receive the later print prompt
         assert_eq!(recorded[1].access, Some(Access::Full));
+        assert!(recorded[1].turns.iter().any(|turn| turn.content.contains("reply-0")),
+            "a queued follow-up must see the preceding turn's reply");
         assert!(
             recorded[1].turns.iter().any(|t| t.content.contains("queued full turn")),
             "queued Full turn should see its own prompt"
