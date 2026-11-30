@@ -33,7 +33,8 @@ public class ApexAppInfoPlugin: CAPPlugin, CAPBridgedPlugin {
             ?? (nightly ? "nightly" : "stable")
         let displayName = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
             ?? (nightly ? "Deck Nightly" : "Apex Deck")
-        let urlScheme = nightly ? "apexdeck-nightly" : "apexdeck"
+        let urlTypes = bundle.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]]
+        let urlScheme = (urlTypes?.first?["CFBundleURLSchemes"] as? [String])?.first ?? ""
         call.resolve([
             "bundleId": bundleId,
             "channel": channel,

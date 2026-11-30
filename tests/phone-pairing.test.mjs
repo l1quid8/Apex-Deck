@@ -49,6 +49,15 @@ test("the parser also accepts apexdeck-nightly:// pairing links and refuses unkn
   assert.throws(() => parsePairingLink(otherScheme, now), { message: "This code isn't from Apex Deck." });
 });
 
+test("the dev pairing URL previews and delivers the original invitation to native pairing", () => {
+  const original = link();
+  const dev = original.replace("apexdeck:", "apexdeck-dev:");
+  assert.deepEqual(parsePairingLink(dev, now), parsePairingLink(original, now));
+  let received;
+  startPairing({ pair(url) { received = url; return new Promise(() => {}); } }, dev, "iPhone", () => {});
+  assert.equal(received, original);
+});
+
 test("a link naming another relay is refused", () => {
   assert.throws(() => parsePairingLink(link({ relay: "https://evil.example/" }), now), { message: "This code isn't from Apex Deck." });
 });
