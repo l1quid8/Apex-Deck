@@ -165,18 +165,27 @@ unless the process could not start at all (code 2 before any output, or 3).
 The rule: **a person grants, the broker signs, the daemon checks, `apex -p`
 only presents.**
 
+Broker receipts are single-use: `Journal::claim` consumes a receipt once, and
+an unclaimed receipt expires after 24 hours (`UNCLAIMED_TTL_MS`). So a grant
+that covers 20 runs over 7 days cannot itself be a receipt. The receipt
+authorises *creating* the grant; the grant then lives in a protected ledger
+that the daemon counts down.
+
 ```
 person (Deck UI or interactive signed CLI)
    │  "allow agent X in folder F: edit:src/**, run:npm test, 20 runs, 7 days"
    ▼
-provenance broker ── signs a print grant receipt (Journal::issue, ui = true)
+broker ── issues a print_grant_create receipt (Journal::issue, ui = true)
    │
    ▼
+daemon ── claims it at once (single use), then writes the grant into the
+          protected ledger print-grants-v1.json (Journal::write_document)
+   ⋮
 apex -p --grant <id> …     (no terminal, no ability to sign)
    │  presents the grant id with each run
    ▼
-daemon ── claims the receipt through the broker (op "claim", fresh nonce)
-          checks folder, agent, level, expiry, run count
+daemon ── read_document → checks folder, agent, level, expiry, revoked, uses
+          write_document(expected = revision just read) with uses + 1
           applies the grant to this one turn only
 ```
 
@@ -186,14 +195,31 @@ Details:
   already created today: the installed Deck UI, or the signed, root-installed
   `dev.apexdeck.cli` in a real terminal. `apex -p` itself has no way to create or
   widen a grant.
-- **The grant is a normal broker receipt** whose command is a new
-  `print_grant` entry binding: data dir, folder, agent, the grant list, expiry,
-  and a maximum run count. It goes through the same `issue` path, so it gets
-  the same uid, data dir, installation epoch and issuance id checks.
-- **Each run is a claim.** The daemon claims the grant through the broker with
-  a fresh nonce, the same way it claims submissions now. The journal counts
-  uses, so a grant for 20 runs stops at 20 even if the grant id leaks.
-  Expiry and revocation are checked at claim time.
+- **Create and revoke are ordinary receipts.** Two new verbs,
+  `print_grant_create` and `print_grant_revoke`, are added to `protected()` and
+  given a replay key in `stored_command_key()`. Until then they fail closed,
+  as every new verb does. The create command binds data dir, folder, agent,
+  the grant list, expiry and maximum run count. Both go through the normal
+  `issue` → `claim` path, so they get the same uid, data dir, installation
+  epoch and issuance-id checks. On Linux they use `issue_at_epoch` /
+  `claim_at_epoch` like the other attested verbs. The daemon claims the
+  receipt as soon as the person confirms, so the 24-hour limit never bites.
+- **The grant lives in a protected ledger.** `print-grants-v1.json` is added
+  to the `document_key` allowlist. Only the pinned daemon can read or write
+  it, and it is broker-held, so a user-writable file can't add or extend a
+  grant. Each entry records the grant id, the bound fields above, `uses`,
+  and `revoked`.
+- **Each run is a counted ledger write, not a claim.** The daemon reads the
+  ledger, checks the grant, then writes `uses + 1` with
+  `write_document(expected = revision it read)`. If another `apex -p` run
+  wrote first, the write is rejected ("Protected ledger changed"), the daemon
+  re-reads and re-checks, and only then retries. So concurrent runs can't
+  race past the limit: a grant for 20 runs stops at 20 even if the grant id
+  leaks. A run is counted when its turn starts, not when it finishes, so a
+  crashed run still uses one.
+- **The grant id is a handle, not a secret.** It only works for the same
+  uid, data dir, folder and agent the ledger entry names. Anything else
+  exits 10.
 - **The grant raises access for one turn.** In `authority::access_effect`
   terms, running with a grant is `Raises`, so it gets the same Linux
   attestation and paired-device checks as any access raise. When the turn
@@ -205,9 +231,10 @@ Details:
 - **Read runs skip all of this.** No grant, no broker call, no receipt. That
   keeps the common "summarise / review / explain" case simple and keeps
   unattended runs from becoming a reason to loosen the broker.
-- **Revoking** a grant is one action in Deck (and the interactive CLI). It
-  takes effect on the next claim; a run already in progress finishes its
-  current turn.
+- **Revoking** a grant is one action in Deck (and the interactive CLI): a
+  `print_grant_revoke` receipt, after which the daemon sets `revoked` in the
+  ledger. It takes effect on the next run; a run already in progress
+  finishes its current turn.
 - **Environment.** `apex -p` keeps the same `check_environment` refusal of
   `APEX_*`, `DYLD_*`, `LD_PRELOAD` and similar overrides. Only the
   terminal requirement is dropped, and only when `-p` is given.
@@ -245,8 +272,9 @@ apex -p [<prompt>] [--agent <name>] [--folder <path> | --thread <id>]
 1. Read-only `apex -p`: the `-p` flag, the three output formats, exit codes 0/1/2/3/4/30/130.
    No broker or daemon authority changes.
 2. Approval stop: exit 20 path and the "no one to ask" thread marker.
-3. Signed print grants: `print_grant` receipt, claim counting, revoke, Deck UI
-   to create one. This is the only part that touches apex-provenance and gets
+3. Signed print grants: `print_grant_create` / `print_grant_revoke` receipts,
+   the `print-grants-v1.json` ledger with compare-and-swap run counting, and
+   the Deck UI to create one. This is the only part that touches apex-provenance and gets
    the deeper permission review.
 
 ## Open questions
