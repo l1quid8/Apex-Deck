@@ -268,6 +268,22 @@ pub enum Command {
     ChatPromoteAbandon { source: String, #[serde(alias = "request_id")] request_id: String },
     RoomState { id: String },
     RoomPost { id: String, text: String, #[serde(default, alias = "interactive_answers")] interactive_answers: Option<bool>, #[serde(default, alias = "client_message_id")] client_message_id: Option<String> },
+    /// Unattended print-mode (`apex -p`) turn. Access is enforced inside the daemon.
+    PrintTurn {
+        #[serde(default)]
+        folder: Option<String>,
+        #[serde(default)]
+        thread: Option<String>,
+        #[serde(default)]
+        agent: Option<String>,
+        prompt: String,
+        #[serde(default)]
+        grant: Option<String>,
+        #[serde(default)]
+        allow: Vec<String>,
+        #[serde(default, alias = "client_turn_id")]
+        client_turn_id: Option<String>,
+    },
     RoomTargets { id: String, text: String },
     RoomRefreshPlans { id: String },
     RoomApplyAccess { id: String, participant: ParticipantId },
@@ -400,9 +416,9 @@ impl Command {
             ProviderSetupBegin { .. } | AgentProfileSave { .. } | RoomImport { .. } | RoomCreate { .. } | RoomSetTrashed { .. } | RoomDecide { .. }
             | RoomSetPlan { .. } | RoomAnswer { .. } | RoomSetOptions { .. } | RoomAddParticipant { .. } | RoomUpdateParticipant { .. }
             | RoomRemoveParticipant { .. } | RoomRunnerStart { .. } | RoomRunnerAction { .. } => Policy::PROTECTED_TERMINAL,
-            // The terminal app may send these without a receipt: a plain post, and
-            // bounded attachment bytes into one thread.
-            SaveAttachment { .. } | RoomPost { .. } => Policy::OPEN_TERMINAL,
+            // The terminal app may send these without a receipt: a plain post,
+            // read-only print turn, and bounded attachment bytes into one thread.
+            SaveAttachment { .. } | RoomPost { .. } | PrintTurn { .. } => Policy::OPEN_TERMINAL,
             // Protected: changes what a bot may do, acts for the person, spends,
             // or rewrites a ledger. Needs a receipt from the installed UI (or the
             // broker's device path); a bare same-user socket is refused.
@@ -542,6 +558,7 @@ fn local_linux_cli_room(command: &Command) -> Option<&str> {
         Command::RoomRunnerStart { input } => Some(&input.id),
         Command::RoomRunnerAction { input } => Some(&input.id),
         Command::SaveAttachment { room, .. } => Some(room),
+        Command::PrintTurn { thread, .. } => thread.as_deref(),
         _ => None,
     }
 }
@@ -573,20 +590,62 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + 
     tokio::task::spawn_blocking(work).await.map_err(|_| "The key store stopped answering.".to_string())?
 }
 
-/// Who is calling, as the transport knows it. Neither field is ever read from
-/// a command: the daemon supplies both, so no frame and no receipt can set them.
+/// Cancellation signal tied to a daemon client connection. Cancelled when the
+/// client disconnects so in-flight admission (such as `print_turn`) aborts
+/// instead of starting work after the caller has already exited.
+#[derive(Debug, Default)]
+pub struct SessionCancel {
+    cancelled: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl SessionCancel {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn cancel(&self) {
+        if !self.cancelled.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Register the waiter before checking `is_cancelled` so a
+            // concurrent `cancel()` cannot slip between the check and `.await`.
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Who is calling, as the transport knows it. None of these fields are ever read
+/// from a command: the daemon supplies them, so no frame and no receipt can set them.
 #[derive(Debug, Clone)]
 pub struct Caller {
     pub capability: apex_core::GeneratedUiCapability,
     /// The daemon's id for the connection this command arrived on. `None` for
     /// an in-process call, which therefore can never hold a search grant.
     pub session: Option<Arc<str>>,
+    /// Cancelled when the caller's connection closes. Always `None` for
+    /// in-process calls.
+    pub cancel: Option<Arc<SessionCancel>>,
 }
 
 impl Caller {
     /// A caller with no connection: `Host::call` and other in-process paths.
     pub fn in_process(capability: apex_core::GeneratedUiCapability) -> Self {
-        Self { capability, session: None }
+        Self { capability, session: None, cancel: None }
     }
 }
 
@@ -658,7 +717,7 @@ impl Host {
         // gate: ordinary reads/chat work, protected commands still need a receipt.
         // The session is the daemon's own id for this connection, the same one
         // the device receipt below is bound to.
-        let caller = Caller { capability, session: Some(Arc::from(session.as_str())) };
+        let caller = Caller { capability, session: Some(Arc::from(session.as_str())), cancel: None };
         if cfg!(target_os = "linux") {
             // The one exception: a chat becoming a Work thread. There is no
             // receipt to check here, so the machine's own folder list is the
@@ -761,7 +820,7 @@ impl Host {
     /// `session`. Admission tests use the real entry points instead.
     #[cfg(test)]
     pub(crate) async fn call_from_session_assuming_verified_ui_for_test(self:&Arc<Self>,command:Command,session:&str)->Result<Value,String>{
-        self.dispatch_command(command,Caller{capability:apex_core::GeneratedUiCapability::Unsupported,session:Some(Arc::from(session))}).await
+        self.dispatch_command(command,Caller{capability:apex_core::GeneratedUiCapability::Unsupported,session:Some(Arc::from(session)),cancel:None}).await
     }
     async fn dispatch_command(self:&Arc<Self>,command:Command,caller:Caller)->Result<Value,String>{
         use Command::*;
@@ -1056,6 +1115,9 @@ impl Host {
                 Some(request_id) if self.store().room(&id)?.ok_or("This room has no saved data")?.snapshot.kind.is_chat() => reply(self.room_client_post(id, text, None, request_id, false, true, None, interactive_answers, capability).await?),
                 _ => reply(self.room_post_with_answer_guidance(id, text, interactive_answers, capability).await?),
             },
+            PrintTurn { folder, thread, agent, prompt, grant, allow, client_turn_id } => {
+                reply(self.print_turn_with_cancel(folder, thread, agent, prompt, grant, allow, client_turn_id, caller.cancel).await?)
+            }
             RoomTargets { id, text } => reply(self.room_targets(id, text).await?),
             RoomRefreshPlans { id } => reply(self.room_refresh_plans(id)?),
             RoomApplyAccess { id, participant } => reply(self.room_apply_access(id, participant).await?),
@@ -1505,8 +1567,9 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 268);
+        assert_eq!(names.len(), 269);
         for name in [
+            "print_turn",
             "design_read",
             "design_save",
             "session_save_layout",

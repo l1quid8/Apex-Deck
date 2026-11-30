@@ -26,7 +26,7 @@ fn percentile(sorted: &[Duration], p: f64) -> Duration {
 }
 
 fn caller(session: &str) -> Caller {
-    Caller { capability: GeneratedUiCapability::Unsupported, session: Some(Arc::from(session)) }
+    Caller { capability: GeneratedUiCapability::Unsupported, session: Some(Arc::from(session)), cancel: None }
 }
 
 async fn ask(host: &Arc<Host>, session: &str, query: &str) -> Duration {

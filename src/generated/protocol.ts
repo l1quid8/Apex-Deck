@@ -2613,6 +2613,17 @@ export type Command = {
   cmd: "room_post";
 } | {
   args: {
+    agent?: string | null;
+    allow?: Array<string>;
+    clientTurnId?: string | null;
+    folder?: string | null;
+    grant?: string | null;
+    prompt: string;
+    thread?: string | null;
+  };
+  cmd: "print_turn";
+} | {
+  args: {
     id: string;
     text: string;
   };
@@ -4407,6 +4418,15 @@ export interface Commands {
   post_capabilities: Record<string, never>;
   preview_probe: {
     address: string;
+  };
+  print_turn: {
+    agent?: string | null;
+    allow?: Array<string>;
+    clientTurnId?: string | null;
+    folder?: string | null;
+    grant?: string | null;
+    prompt: string;
+    thread?: string | null;
   };
   project_add: {
     name?: string | null;

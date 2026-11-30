@@ -1304,6 +1304,9 @@ impl Room {
         if self.client_messages.contains_key(&message.id) {
             return Err("client message ID already accepted".into());
         }
+        if message.id.starts_with("apex-print:") {
+            return Err("This message ID prefix is reserved for print mode.".into());
+        }
         self.update_participant_holds(|holds| holds.enqueue(participant, pause_id, message), commit)
     }
 
@@ -1340,12 +1343,20 @@ impl Room {
         &mut self, speaker: Speaker, text: &str, targets: Vec<ParticipantId>, keep_default: bool,
         commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
     ) -> Result<Message, String> {
+        self.accept_post_with_id(speaker, text, targets, keep_default, None, commit)
+    }
+
+    pub(crate) fn accept_post_with_id(
+        &mut self, speaker: Speaker, text: &str, targets: Vec<ParticipantId>, keep_default: bool,
+        client_id: Option<String>, commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
+    ) -> Result<Message, String> {
         let previous_targets = self.last_targets.clone();
         if !keep_default { self.last_targets = targets; }
         let previous_origin = self.next_origin_seq;
         let reply_record = self.reply_client_message_id.as_ref()
             .and_then(|id| self.client_messages.get(id).map(|record| (id.clone(), record.clone())));
         self.push(speaker, text.into(), &|_| {});
+        self.transcript.last_mut().unwrap().client_message_id = client_id;
         if let Err(error) = commit(&self.snapshot()) {
             self.transcript.pop();
             self.last_targets = previous_targets;
@@ -1391,6 +1402,9 @@ impl Room {
         &mut self, id: &str, text: &str, request: ClientMessageRequest, keep_default: bool,
         commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
     ) -> Result<Message, String> {
+        if id.starts_with("apex-print:") {
+            return Err("This message ID prefix is reserved for print mode.".into());
+        }
         let previous_targets = self.last_targets.clone();
         if !keep_default { self.last_targets = request.targets.clone(); }
         let seq = self.transcript.len();
@@ -1505,6 +1519,19 @@ impl Room {
     }
 
     pub(crate) fn request_for_capability(&self, id: &ParticipantId, answers: bool, capability: GeneratedUiCapability) -> Option<(Arc<dyn Participant>, TurnRequest)> {
+        self.request_for_turn(id, answers, capability, None, None, &[])
+            .map(|(participant, request, _)| (participant, request))
+    }
+
+    pub(crate) fn request_for_turn(
+        &self,
+        id: &ParticipantId,
+        answers: bool,
+        capability: GeneratedUiCapability,
+        access_override: Option<crate::Access>,
+        input_cutoff: Option<usize>,
+        hop_seqs: &[usize],
+    ) -> Option<(Arc<dyn Participant>, TurnRequest, usize)> {
         let participant = self.roster.iter().find(|p| &p.config().id == id)?.clone();
         let configs = self.configs();
         let plan = self.plan.load(Ordering::SeqCst);
@@ -1512,29 +1539,53 @@ impl Room {
         let start = self.compacted_upto();
         let seen = self.cursors.get(id).copied().unwrap_or(0).max(start).min(self.transcript.len());
         let hidden = self.hidden_ranges();
+        let visible = |m: &Message| match input_cutoff {
+            Some(cutoff) => m.seq <= cutoff || hop_seqs.contains(&m.seq) || (matches!(m.speaker, Speaker::Bot(_)) && !m.from_print_run()),
+            None => true,
+        };
+        let shown = match input_cutoff {
+            Some(cutoff) => self.transcript.iter().take_while(|m| m.seq <= cutoff).count(),
+            None => self.transcript.len(),
+        };
         let unseen = self.transcript[seen..]
             .iter()
-            .filter(|m| m.speaker != Speaker::Bot(id.clone()) && !curation::contains(&hidden, m.seq))
+            .filter(|m| visible(m) && m.speaker != Speaker::Bot(id.clone()) && !curation::contains(&hidden, m.seq))
             .cloned()
             .collect();
-        let mut request = TurnRequest {
+        let effective_access = if plan {
+            crate::Access::Read
+        } else {
+            access_override.unwrap_or(participant.config().access)
+        };
+        let mut system_config = participant.config().clone();
+        if let Some(override_access) = access_override {
+            system_config.access = override_access;
+        }
+        let turns = if input_cutoff.is_some() {
+            let visible_view: Vec<Message> = self.transcript[start..]
+                .iter()
+                .filter(|m| visible(m))
+                .cloned()
+                .collect();
+            render_view_hiding(self.summary(), &visible_view, &hidden, id, &configs)
+        } else {
+            render_view_hiding(self.summary(), &self.transcript[start..], &hidden, id, &configs)
+        };
+        let request = TurnRequest {
             admin:None,
             computer: None,
             effort_override: None,
-            access: Some(participant.config().access),
-            notes: self.transcript.iter().rev().find(|m| m.speaker == Speaker::Human)
+            access: Some(effective_access),
+            notes: self.transcript.iter().rev().find(|m| visible(m) && m.speaker == Speaker::Human)
                 .map(|m| crate::server_request::prompt_section(&m.text)).unwrap_or_default(),
             room_reply: true,
-            system: self.turn_system(participant.config(), answers, capability, plan),
-            turns: render_view_hiding(self.summary(), &self.transcript[start..], &hidden, id, &configs),
+            system: self.turn_system(&system_config, answers, capability, plan),
+            turns,
             unseen,
             plan,
             cwd: None,
         };
-        if plan {
-            request.access = Some(crate::Access::Read);
-        }
-        Some((participant, request))
+        Some((participant, request, shown))
     }
 
     /// What to send `id` for suggested next prompts after its latest reply:
@@ -1584,7 +1635,11 @@ impl Room {
         outcome: Result<Reply, ParticipantError>,
         on_event: EventSink<'_>,
     ) -> Vec<ParticipantId> {
-        self.cursors.insert(id.clone(), shown);
+        let bounded = shown.min(self.transcript.len());
+        self.cursors
+            .entry(id.clone())
+            .and_modify(|cursor| *cursor = (*cursor).max(bounded).min(self.transcript.len()))
+            .or_insert(bounded);
         match outcome {
             Err(error) => {
                 on_event(RoomEvent::Failed { id: id.clone(), error: error.to_string() });
@@ -2319,6 +2374,14 @@ mod approver_tests {
         room.clear();
         assert_eq!(room.snapshot().untagged_responders, vec![ParticipantId::new("jigga")]);
         assert_eq!(serde_json::to_value(Room::new(vec![], RoomOptions::default()).snapshot()).unwrap()["untagged_responders"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn ordinary_messages_cannot_claim_print_provenance() {
+        let mut room = Room::new(vec![], RoomOptions::default());
+        assert!(room.accept_client_message("apex-print:test", "hello", vec![], false, false,
+            &|_| panic!("reserved ID must be refused before persistence")).is_err());
+        assert!(room.transcript().is_empty());
     }
 
     #[test]

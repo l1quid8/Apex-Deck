@@ -1,0 +1,1552 @@
+//! Unattended print mode (`apex -p`): runs one Read-only turn without
+//! modifying saved thread access or requiring a provenance receipt.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use apex_core::{Access, Backend, ParticipantConfig, RoomEvent, RoomOptions};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+
+use crate::agents;
+use crate::events::HostEvent;
+use crate::Host;
+
+const EXIT_PREFIX: &str = "print_exit:";
+
+pub const EXIT_USAGE: i32 = 2;
+pub const EXIT_AUTH: i32 = 4;
+pub const EXIT_ACCESS_REFUSED: i32 = 10;
+pub const EXIT_TIMEOUT: i32 = 30;
+
+pub fn exit_error(code: i32, message: impl Into<String>) -> String {
+    format!("{EXIT_PREFIX}{code}:{}", message.into())
+}
+
+pub fn parse_exit_error(error: &str) -> Option<(i32, &str)> {
+    let rest = error.strip_prefix(EXIT_PREFIX)?;
+    let (code, message) = rest.split_once(':')?;
+    let code = code.parse::<i32>().ok()?;
+    Some((code, message))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrintTurnStarted {
+    pub run_id: String,
+    pub thread: String,
+    pub folder: String,
+    pub agent: String,
+    pub agent_name: String,
+    pub access: String,
+    pub grant: Option<String>,
+}
+
+fn canonical_dir(path: &str) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(exit_error(EXIT_USAGE, "Folder path cannot be empty."));
+    }
+    let p = Path::new(trimmed);
+    if !p.is_absolute() {
+        return Err(exit_error(EXIT_USAGE, "Folder path must be absolute."));
+    }
+    let canon = std::fs::canonicalize(p)
+        .map_err(|e| exit_error(EXIT_USAGE, format!("Folder '{trimmed}' is not accessible: {e}")))?;
+    if !canon.is_dir() {
+        return Err(exit_error(EXIT_USAGE, format!("'{trimmed}' is not a directory.")));
+    }
+    Ok(canon)
+}
+
+fn random_id(prefix: &str) -> String {
+    let mut bytes = [0u8; 16];
+    let _ = SystemRandom::new().fill(&mut bytes);
+    let mut out = String::with_capacity(prefix.len() + 33);
+    out.push_str(prefix);
+    out.push('-');
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn matches_agent(profile: &ParticipantConfig, query: &str) -> bool {
+    if profile.id.as_str().eq_ignore_ascii_case(query)
+        || profile.display_name.eq_ignore_ascii_case(query)
+        || apex_core::mention_for(profile).eq_ignore_ascii_case(query)
+    {
+        return true;
+    }
+    if let Backend::Agent { tool, .. } = &profile.backend {
+        if tool.prefix().eq_ignore_ascii_case(query) {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_read_only_enforceable(profile: &ParticipantConfig) -> Result<(), String> {
+    if !profile.backend.enforces_print_read() {
+        return Err(exit_error(
+            EXIT_ACCESS_REFUSED,
+            format!(
+                "Agent '{}' cannot enforce Read access in print mode.",
+                profile.display_name
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn check_provider_auth(profile: &ParticipantConfig, data_dir: &Path) -> Result<(), String> {
+    #[cfg(feature = "test-support")]
+    if crate::test_support::isolated(data_dir) {
+        return Ok(());
+    }
+    let _ = data_dir;
+    if let Backend::Agent { tool, .. } = &profile.backend {
+        if agents::needs_sign_in(*tool) {
+            return Err(exit_error(
+                EXIT_AUTH,
+                format!("Provider for '{}' is not signed in. Run `apex` and use `/login`.", profile.display_name),
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Host {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn print_turn(
+        self: &Arc<Self>,
+        folder: Option<String>,
+        thread: Option<String>,
+        agent: Option<String>,
+        prompt: String,
+        grant: Option<String>,
+        allow: Vec<String>,
+        client_turn_id: Option<String>,
+    ) -> Result<PrintTurnStarted, String> {
+        self.print_turn_with_cancel(
+            folder,
+            thread,
+            agent,
+            prompt,
+            grant,
+            allow,
+            client_turn_id,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn print_turn_with_cancel(
+        self: &Arc<Self>,
+        folder: Option<String>,
+        thread: Option<String>,
+        agent: Option<String>,
+        prompt: String,
+        grant: Option<String>,
+        allow: Vec<String>,
+        client_turn_id: Option<String>,
+        cancel: Option<Arc<crate::SessionCancel>>,
+    ) -> Result<PrintTurnStarted, String> {
+        let check_cancelled = || -> Result<(), String> {
+            if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                return Err(exit_error(
+                    EXIT_TIMEOUT,
+                    "Print turn cancelled before starting.",
+                ));
+            }
+            Ok(())
+        };
+        check_cancelled()?;
+
+        if prompt.trim().is_empty() {
+            return Err(exit_error(EXIT_USAGE, "Prompt cannot be empty."));
+        }
+        // Step 1 (read-only print mode) has no grant ledger yet; fail closed.
+        if grant.is_some() {
+            return Err(exit_error(
+                EXIT_ACCESS_REFUSED,
+                "Print grants are not enabled yet; only Read access is available.",
+            ));
+        }
+        if !allow.is_empty() {
+            return Err(exit_error(
+                EXIT_ACCESS_REFUSED,
+                "--allow requires a matching signed grant; only Read access is available.",
+            ));
+        }
+
+        let folder_raw = folder.ok_or_else(|| exit_error(EXIT_USAGE, "Missing target folder."))?;
+        let target_dir = canonical_dir(&folder_raw)?;
+        let target_dir_str = target_dir
+            .to_str()
+            .ok_or_else(|| exit_error(EXIT_USAGE, "Folder path is not valid UTF-8."))?
+            .to_string();
+
+        let (thread_id, participant_id, agent_name, handle) = if let Some(thread_id) = thread {
+            if self
+                .assistant_tasks
+                .execution(&thread_id)
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                return Err(exit_error(
+                    EXIT_ACCESS_REFUSED,
+                    "Cannot run print mode on an assistant task thread.",
+                ));
+            }
+            if !self.rooms.lock().unwrap().contains_key(&thread_id) {
+                if self.store.room(&thread_id)?.is_none() {
+                    return Err(exit_error(
+                        EXIT_ACCESS_REFUSED,
+                        format!("Thread '{thread_id}' does not exist."),
+                    ));
+                }
+                self.room_open(thread_id.clone(), vec![], RoomOptions::default(), None, true)
+                    .map_err(|e| exit_error(EXIT_ACCESS_REFUSED, e))?;
+            }
+            self.require_not_trashed(&thread_id)
+                .map_err(|e| exit_error(EXIT_ACCESS_REFUSED, e))?;
+            self.refuse_moved_chat(&thread_id)
+                .map_err(|e| exit_error(EXIT_ACCESS_REFUSED, e))?;
+
+            let handle = self
+                .handle(&thread_id)
+                .map_err(|e| exit_error(EXIT_ACCESS_REFUSED, e))?;
+            let room_cwd = handle
+                .context
+                .cwd
+                .as_deref()
+                .and_then(|p| std::fs::canonicalize(p).ok());
+            if room_cwd.as_deref() != Some(target_dir.as_path()) {
+                return Err(exit_error(
+                    EXIT_ACCESS_REFUSED,
+                    format!(
+                        "Thread '{thread_id}' is not in folder '{}'.",
+                        target_dir.display()
+                    ),
+                ));
+            }
+
+            let configs = if let Some(c) = cancel.as_ref() {
+                tokio::select! {
+                    biased;
+                    _ = c.cancelled() => {
+                        return Err(exit_error(EXIT_TIMEOUT, "Print turn cancelled before starting."));
+                    }
+                    room = handle.room.lock() => room.configs(),
+                }
+            } else {
+                handle.room.lock().await.configs()
+            };
+            let chosen = match agent.as_deref() {
+                Some(query) => configs
+                    .into_iter()
+                    .find(|p| matches_agent(p, query))
+                    .ok_or_else(|| {
+                        exit_error(
+                            EXIT_ACCESS_REFUSED,
+                            format!("Agent '{query}' is not in thread '{thread_id}'."),
+                        )
+                    })?,
+                None => configs.into_iter().next().ok_or_else(|| {
+                    exit_error(
+                        EXIT_ACCESS_REFUSED,
+                        format!("Thread '{thread_id}' has no configured agents."),
+                    )
+                })?,
+            };
+            check_read_only_enforceable(&chosen)?;
+            check_provider_auth(&chosen, self.data_dir())?;
+            (thread_id, chosen.id, chosen.display_name, handle)
+        } else {
+            let profiles = self.chat_saved_profiles()?;
+            let mut chosen = match agent.as_deref() {
+                Some(query) => profiles
+                    .into_iter()
+                    .find(|p| matches_agent(p, query))
+                    .ok_or_else(|| {
+                        exit_error(EXIT_USAGE, format!("Unknown agent '{query}'."))
+                    })?,
+                None => profiles
+                    .iter()
+                    .find(|p| p.backend.enforces_print_read())
+                    .cloned()
+                    .or_else(|| profiles.into_iter().next())
+                    .ok_or_else(|| {
+                        exit_error(
+                            EXIT_USAGE,
+                            "No agents are configured. Run `apex` to set up an agent.",
+                        )
+                    })?,
+            };
+            check_read_only_enforceable(&chosen)?;
+            check_provider_auth(&chosen, self.data_dir())?;
+            check_cancelled()?;
+            // New print-mode threads are always created saved at Read.
+            chosen.access = Access::Read;
+            let thread_id = random_id("print");
+            let participant_id = chosen.id.clone();
+            let agent_name = chosen.display_name.clone();
+            self.room_open(
+                thread_id.clone(),
+                vec![chosen],
+                RoomOptions::default(),
+                Some(target_dir_str.clone()),
+                false,
+            )?;
+            self.emit(HostEvent::ThreadCatalogChanged {});
+            let handle = self.handle(&thread_id)?;
+            (thread_id, participant_id, agent_name, handle)
+        };
+
+        let run_id = client_turn_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| random_id("run"));
+
+        let _action = if let Some(c) = cancel.as_ref() {
+            tokio::select! {
+                biased;
+                _ = c.cancelled() => {
+                    return Err(exit_error(EXIT_TIMEOUT, "Print turn cancelled before starting."));
+                }
+                res = handle.lock_checkout() => res?,
+            }
+        } else {
+            handle.lock_checkout().await?
+        };
+        check_cancelled()?;
+
+        let commit = |snapshot: &apex_core::RoomSnapshot| {
+            self.commit_client_snapshot(&thread_id, &handle, snapshot)
+        };
+        let sink = |event: RoomEvent| self.room_event(&thread_id, event);
+        let map_begin_err = |e: String| {
+            if e.contains("cannot enforce Read access") {
+                exit_error(EXIT_ACCESS_REFUSED, e)
+            } else {
+                e
+            }
+        };
+        let batch = if let Some(c) = cancel.as_ref() {
+            tokio::select! {
+                biased;
+                _ = c.cancelled() => {
+                    return Err(exit_error(EXIT_TIMEOUT, "Print turn cancelled before starting."));
+                }
+                res = handle.runtime.begin_print_post(
+                    &prompt,
+                    participant_id.clone(),
+                    run_id.clone(),
+                    Access::Read,
+                    &commit,
+                    &sink,
+                ) => res.map_err(map_begin_err)?,
+            }
+        } else {
+            handle
+                .runtime
+                .begin_print_post(
+                    &prompt,
+                    participant_id.clone(),
+                    run_id.clone(),
+                    Access::Read,
+                    &commit,
+                    &sink,
+                )
+                .await
+                .map_err(map_begin_err)?
+        };
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            handle.runtime.stop_request(&participant_id, &run_id);
+            handle.runtime.finish_print_request(&run_id);
+            return Err(exit_error(
+                EXIT_TIMEOUT,
+                "Print turn cancelled before starting.",
+            ));
+        }
+        handle.observation_revision.fetch_add(1, Ordering::SeqCst);
+
+        let host = Arc::clone(self);
+        let bg_thread = thread_id.clone();
+        let bg_handle = handle.clone();
+        let bg_run_id = run_id.clone();
+        let bg_participant = participant_id.clone();
+        let cancel_watcher = cancel;
+        self.runtime.spawn(async move {
+            let run_fut = host.run_batch(&bg_thread, &bg_handle, batch);
+            tokio::pin!(run_fut);
+            let res = if let Some(cancel) = cancel_watcher {
+                let mut stopped = false;
+                loop {
+                    tokio::select! {
+                        res = &mut run_fut => break res,
+                        _ = cancel.cancelled(), if !stopped => {
+                            stopped = true;
+                            bg_handle.runtime.stop_request(&bg_participant, &bg_run_id);
+                        }
+                    }
+                }
+            } else {
+                run_fut.await
+            };
+            let stopped = bg_handle.runtime.finish_print_request(&bg_run_id);
+            if let Err(error) = res {
+                let event = RoomEvent::Failed {
+                    id: bg_participant.clone(),
+                    error,
+                };
+                host.room_event(&bg_thread, event.clone());
+                host.room_event(
+                    &bg_thread,
+                    RoomEvent::VoiceEvent {
+                        client_turn_id: bg_run_id.clone(),
+                        id: bg_participant.clone(),
+                        event: Box::new(event),
+                    },
+                );
+            }
+            host.room_event(&bg_thread, RoomEvent::VoiceEvent {
+                client_turn_id: bg_run_id,
+                id: bg_participant,
+                event: Box::new(if stopped { RoomEvent::Stopped } else { RoomEvent::Idle }),
+            });
+        });
+
+        Ok(PrintTurnStarted {
+            run_id,
+            thread: thread_id,
+            folder: target_dir_str,
+            agent: participant_id.to_string(),
+            agent_name,
+            access: "read".to_string(),
+            grant: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Command, HostPaths};
+    use apex_core::{Participant, ParticipantId, Reply, TurnRequest};
+    use async_trait::async_trait;
+    use serde_json::json;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct RecordingBot {
+        config: ParticipantConfig,
+        seen: Arc<Mutex<Vec<TurnRequest>>>,
+        reply: String,
+    }
+
+    #[test]
+    fn print_admission_refuses_prompt_only_read_controls() {
+        let mut config = apex_core::testing::ScriptedParticipant::new("reader", &[]).config().clone();
+        config.backend = Backend::Agent { tool: apex_core::AgentTool::Gemini, model: None };
+        let refusal = check_read_only_enforceable(&config).unwrap_err();
+        assert_eq!(parse_exit_error(&refusal).unwrap().0, EXIT_ACCESS_REFUSED);
+    }
+
+    #[tokio::test]
+    async fn print_id_can_be_retried_after_storage_failure() {
+        let bot = apex_core::testing::ScriptedParticipant::new("reader", &[]);
+        let room = apex_core::ConcurrentRoom::new(apex_core::Room::new(vec![Arc::new(bot)], RoomOptions::default()));
+        let reader = ParticipantId::new("reader");
+        let failed = room.begin_print_post("hello", reader.clone(), "retry".into(), Access::Read,
+            &|_| Err("storage unavailable".into()), &|_| {}).await;
+        assert_eq!(failed.err().unwrap(), "storage unavailable");
+        assert!(room.begin_print_post("hello", reader, "retry".into(), Access::Read,
+            &|_| Ok(()), &|_| {}).await.is_ok());
+    }
+
+    #[async_trait]
+    impl Participant for RecordingBot {
+        fn config(&self) -> &ParticipantConfig {
+            &self.config
+        }
+
+        async fn respond(
+            &self,
+            request: TurnRequest,
+            _delta: apex_core::DeltaSink<'_>,
+        ) -> Result<Reply, apex_core::ParticipantError> {
+            self.seen.lock().unwrap().push(request);
+            Ok(Reply::text(self.reply.clone()))
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "apex-print-mode-{name}-{}-{}",
+            std::process::id(),
+            random_id("t")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn print_turn_on_full_access_thread_runs_at_read_and_preserves_saved_access() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let data = temp_dir("full-thread");
+        let workspace = data.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let canon_ws = std::fs::canonicalize(&workspace).unwrap();
+
+        let host = Host::new(
+            HostPaths {
+                data: data.clone(),
+                downloads: None,
+            },
+            runtime.handle().clone(),
+        );
+
+        let mut config =
+            apex_core::testing::ScriptedParticipant::new("bot", &["ignored"])
+                .config()
+                .clone();
+        config.access = Access::Full;
+        host.room_create(
+            "full-room".into(),
+            vec![config.clone()],
+            RoomOptions::default(),
+            Some(canon_ws.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let bot = Arc::new(RecordingBot {
+            config: config.clone(),
+            seen: Arc::clone(&seen),
+            reply: "read-only reply".into(),
+        });
+
+        runtime.block_on(async {
+            let handle = host.handle("full-room").unwrap();
+            assert!(handle.room.lock().await.replace_participant(bot));
+
+            let mut events = host.events().subscribe();
+
+            // Call through the real public Command admission path (no provenance receipt).
+            let response = host
+                .call(
+                    Command::from_json(json!({
+                        "cmd": "print_turn",
+                        "args": {
+                            "folder": canon_ws.to_string_lossy(),
+                            "thread": "full-room",
+                            "agent": "bot",
+                            "prompt": "Summarise this folder",
+                            "clientTurnId": "run-full-test"
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .expect("print_turn should be admitted without a provenance receipt");
+
+            let started: PrintTurnStarted = serde_json::from_value(response).unwrap();
+            assert_eq!(started.thread, "full-room");
+            assert_eq!(started.access, "read");
+            assert_eq!(started.run_id, "run-full-test");
+
+            let mut got_reply = None;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let env = events.recv().await.unwrap();
+                    if let HostEvent::Room { room, event, .. } = env.event {
+                        if room != "full-room" {
+                            continue;
+                        }
+                        if let RoomEvent::VoiceEvent {
+                            client_turn_id,
+                            event,
+                            ..
+                        } = event
+                        {
+                            if client_turn_id != "run-full-test" {
+                                continue;
+                            }
+                            match *event {
+                                RoomEvent::MessageAdded { message } => {
+                                    if matches!(message.speaker, apex_core::Speaker::Bot(_)) {
+                                        got_reply = Some(message.text);
+                                    }
+                                }
+                                RoomEvent::Idle => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("print turn should finish");
+
+            assert_eq!(got_reply.as_deref(), Some("read-only reply"));
+        });
+
+        // 1. Verify the turn ran at Access::Read and without voice instructions.
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].access, Some(Access::Read));
+        assert!(!recorded[0].system.contains("This is a voice call"));
+
+        // 2. Verify saved participant access is still Access::Full in memory and on disk.
+        let state = host.room_state("full-room".into()).unwrap();
+        assert_eq!(state["snapshot"]["participants"][0]["access"], "full");
+        let saved = host.store.room("full-room").unwrap().unwrap();
+        assert_eq!(saved.snapshot.participants[0].access, Access::Full);
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn print_turn_without_thread_creates_read_only_thread() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let data = temp_dir("new-thread");
+        let workspace = data.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let canon_ws = std::fs::canonicalize(&workspace).unwrap();
+
+        let host = Host::new(
+            HostPaths {
+                data: data.clone(),
+                downloads: None,
+            },
+            runtime.handle().clone(),
+        );
+
+        let mut profile =
+            apex_core::testing::ScriptedParticipant::new("writer", &["ok"])
+                .config()
+                .clone();
+        profile.id = ParticipantId::new("writer");
+        profile.display_name = "Writer".into();
+        profile.access = Access::Full;
+
+        host.session_save(json!({
+            "version": 1,
+            "profiles": [profile],
+            "panes": []
+        }))
+        .unwrap();
+
+        runtime.block_on(async {
+            let started = host
+                .print_turn(
+                    Some(canon_ws.to_string_lossy().into_owned()),
+                    None,
+                    Some("writer".into()),
+                    "Explain this repo".into(),
+                    None,
+                    vec![],
+                    Some("run-new-thread".into()),
+                )
+                .await
+                .unwrap();
+
+            assert!(started.thread.starts_with("print-"));
+            assert_eq!(started.access, "read");
+            assert_eq!(started.folder, canon_ws.to_string_lossy());
+
+            let state = host.room_state(started.thread.clone()).unwrap();
+            assert_eq!(state["snapshot"]["participants"].as_array().unwrap().len(), 1);
+            assert_eq!(state["snapshot"]["participants"][0]["access"], "read");
+            let saved = host.store.room(&started.thread).unwrap().unwrap();
+            assert_eq!(saved.snapshot.participants[0].access, Access::Read);
+            assert_eq!(
+                saved.cwd.as_deref(),
+                Some(canon_ws.to_string_lossy().as_ref())
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn print_turn_rejects_mismatched_folder_unknown_agent_grants_and_assistant_task_thread() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let data = temp_dir("rejects");
+        let ws_a = data.join("ws-a");
+        let ws_b = data.join("ws-b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        let canon_a = std::fs::canonicalize(&ws_a).unwrap();
+        let canon_b = std::fs::canonicalize(&ws_b).unwrap();
+
+        let host = Host::new(
+            HostPaths {
+                data: data.clone(),
+                downloads: None,
+            },
+            runtime.handle().clone(),
+        );
+
+        let config = apex_core::testing::ScriptedParticipant::new("bot", &["ok"])
+            .config()
+            .clone();
+        host.room_create(
+            "room-a".into(),
+            vec![config],
+            RoomOptions::default(),
+            Some(canon_a.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+
+        runtime.block_on(async {
+            // Mismatched folder -> exit 10
+            let err = host
+                .print_turn(
+                    Some(canon_b.to_string_lossy().into_owned()),
+                    Some("room-a".into()),
+                    Some("bot".into()),
+                    "hi".into(),
+                    None,
+                    vec![],
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(parse_exit_error(&err).map(|(c, _)| c), Some(EXIT_ACCESS_REFUSED));
+
+            // Unknown agent in existing thread -> exit 10
+            let err = host
+                .print_turn(
+                    Some(canon_a.to_string_lossy().into_owned()),
+                    Some("room-a".into()),
+                    Some("missing-bot".into()),
+                    "hi".into(),
+                    None,
+                    vec![],
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(parse_exit_error(&err).map(|(c, _)| c), Some(EXIT_ACCESS_REFUSED));
+
+            // --grant without Step 3 ledger -> exit 10
+            let err = host
+                .print_turn(
+                    Some(canon_a.to_string_lossy().into_owned()),
+                    Some("room-a".into()),
+                    Some("bot".into()),
+                    "hi".into(),
+                    Some("g_123".into()),
+                    vec![],
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(parse_exit_error(&err).map(|(c, _)| c), Some(EXIT_ACCESS_REFUSED));
+
+            // --allow without matching grant -> exit 10
+            let err = host
+                .print_turn(
+                    Some(canon_a.to_string_lossy().into_owned()),
+                    Some("room-a".into()),
+                    Some("bot".into()),
+                    "hi".into(),
+                    None,
+                    vec!["edit:src/**".into()],
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(parse_exit_error(&err).map(|(c, _)| c), Some(EXIT_ACCESS_REFUSED));
+
+            // Empty prompt -> exit 2
+            let err = host
+                .print_turn(
+                    Some(canon_a.to_string_lossy().into_owned()),
+                    Some("room-a".into()),
+                    Some("bot".into()),
+                    "   ".into(),
+                    None,
+                    vec![],
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(parse_exit_error(&err).map(|(c, _)| c), Some(EXIT_USAGE));
+
+            // Assistant task thread -> exit 10
+            use crate::assistant_tasks::{HumanRequest, TaskDestination, TaskMode, TaskOwner};
+            let owner = TaskOwner {
+                workspace_id: "workspace".into(),
+                cwd: canon_a.to_string_lossy().into_owned(),
+                host_id: "host".into(),
+                conversation_id: "parent".into(),
+            };
+            let destination = TaskDestination {
+                thread_id: Some("room-a".into()),
+                workers: vec!["bot".into()],
+                new_thread: false,
+                new_thread_title: None,
+            };
+            let task = host
+                .assistant_tasks
+                .submit_human_request(
+                    HumanRequest {
+                        request_id: "task-req".into(),
+                        owner: owner.clone(),
+                        text: "work".into(),
+                        destination: Some(destination.clone()),
+                    },
+                    "work".into(),
+                    Some(destination),
+                )
+                .unwrap();
+            host.assistant_tasks
+                .bind_execution(&task.id, task.revision, &owner, "room-a".into(), TaskMode::ReadOnly, None)
+                .unwrap();
+            let err = host
+                .print_turn(
+                    Some(canon_a.to_string_lossy().into_owned()),
+                    Some("room-a".into()),
+                    Some("bot".into()),
+                    "hi".into(),
+                    None,
+                    vec![],
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(parse_exit_error(&err).map(|(c, _)| c), Some(EXIT_ACCESS_REFUSED));
+        });
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn print_turn_rejects_custom_command_agents_without_enforceable_read() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let data = temp_dir("custom-cli");
+        let workspace = data.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let canon_ws = std::fs::canonicalize(&workspace).unwrap();
+
+        let host = Host::new(
+            HostPaths {
+                data: data.clone(),
+                downloads: None,
+            },
+            runtime.handle().clone(),
+        );
+
+        let custom = ParticipantConfig {
+            id: ParticipantId::new("custom"),
+            display_name: "Custom CLI".into(),
+            backend: Backend::Cli {
+                program: "sh".into(),
+                args: vec!["-c".into(), "echo hi".into()],
+            },
+            persona: String::new(),
+            access: Access::Read,
+            can_read_images: false,
+            effort: None,
+            speed: None,
+            appearance: None,
+            media: None,
+            voice: None,
+        };
+
+        host.room_create(
+            "custom-room".into(),
+            vec![custom.clone()],
+            RoomOptions::default(),
+            Some(canon_ws.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+
+        host.session_save(json!({
+            "version": 1,
+            "profiles": [custom],
+            "panes": []
+        }))
+        .unwrap();
+
+        runtime.block_on(async {
+            // Existing thread with explicit custom-command agent -> exit 10
+            let err = host
+                .print_turn(
+                    Some(canon_ws.to_string_lossy().into_owned()),
+                    Some("custom-room".into()),
+                    Some("custom".into()),
+                    "hi".into(),
+                    None,
+                    vec![],
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(parse_exit_error(&err).map(|(c, _)| c), Some(EXIT_ACCESS_REFUSED));
+
+            // Existing thread with default (omitted) custom-command agent -> exit 10
+            let err = host
+                .print_turn(
+                    Some(canon_ws.to_string_lossy().into_owned()),
+                    Some("custom-room".into()),
+                    None,
+                    "hi".into(),
+                    None,
+                    vec![],
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(parse_exit_error(&err).map(|(c, _)| c), Some(EXIT_ACCESS_REFUSED));
+
+            // New thread with explicit custom-command agent -> exit 10
+            let err = host
+                .print_turn(
+                    Some(canon_ws.to_string_lossy().into_owned()),
+                    None,
+                    Some("custom".into()),
+                    "hi".into(),
+                    None,
+                    vec![],
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(parse_exit_error(&err).map(|(c, _)| c), Some(EXIT_ACCESS_REFUSED));
+
+            // New thread when only saved profile is a custom-command agent -> exit 10
+            let err = host
+                .print_turn(
+                    Some(canon_ws.to_string_lossy().into_owned()),
+                    None,
+                    None,
+                    "hi".into(),
+                    None,
+                    vec![],
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(parse_exit_error(&err).map(|(c, _)| c), Some(EXIT_ACCESS_REFUSED));
+        });
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn print_turn_cancelled_during_admission_does_not_start_turn() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let data = temp_dir("cancel-admission");
+        let workspace = data.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let canon_ws = std::fs::canonicalize(&workspace).unwrap();
+
+        let host = Host::new(
+            HostPaths {
+                data: data.clone(),
+                downloads: None,
+            },
+            runtime.handle().clone(),
+        );
+
+        let config = apex_core::testing::ScriptedParticipant::new("bot", &["ignored"])
+            .config()
+            .clone();
+        host.room_create(
+            "cancel-room".into(),
+            vec![config.clone()],
+            RoomOptions::default(),
+            Some(canon_ws.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let bot = Arc::new(RecordingBot {
+            config,
+            seen: Arc::clone(&seen),
+            reply: "should never run".into(),
+        });
+
+        runtime.block_on(async {
+            let handle = host.handle("cancel-room").unwrap();
+            assert!(handle.room.lock().await.replace_participant(bot));
+
+            // 1. Cancel while blocked on `lock_checkout()` (exclusive checkout action in progress).
+            let checkout_guard = handle.lock_checkout_exclusive().await;
+            let cancel = crate::SessionCancel::new();
+            let host_clone = Arc::clone(&host);
+            let ws_str = canon_ws.to_string_lossy().into_owned();
+            let cancel_clone = Arc::clone(&cancel);
+            let task = tokio::spawn(async move {
+                host_clone
+                    .print_turn_with_cancel(
+                        Some(ws_str),
+                        Some("cancel-room".into()),
+                        Some("bot".into()),
+                        "should not start".into(),
+                        None,
+                        vec![],
+                        Some("run-cancel-checkout".into()),
+                        Some(cancel_clone),
+                    )
+                    .await
+            });
+
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel.cancel();
+
+            let err = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("print_turn should abort promptly on cancel")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(parse_exit_error(&err).map(|(c, _)| c), Some(EXIT_TIMEOUT));
+            drop(checkout_guard);
+
+            // 2. Cancel while blocked on `room.lock()` inside `begin_print_post`.
+            let room_guard = handle.room.lock().await;
+            let cancel2 = crate::SessionCancel::new();
+            let host_clone = Arc::clone(&host);
+            let ws_str = canon_ws.to_string_lossy().into_owned();
+            let cancel2_clone = Arc::clone(&cancel2);
+            let task2 = tokio::spawn(async move {
+                host_clone
+                    .print_turn_with_cancel(
+                        Some(ws_str),
+                        Some("cancel-room".into()),
+                        Some("bot".into()),
+                        "should not start either".into(),
+                        None,
+                        vec![],
+                        Some("run-cancel-room-lock".into()),
+                        Some(cancel2_clone),
+                    )
+                    .await
+            });
+
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel2.cancel();
+
+            let err2 = tokio::time::timeout(Duration::from_secs(2), task2)
+                .await
+                .expect("print_turn should abort promptly on room-lock cancel")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(parse_exit_error(&err2).map(|(c, _)| c), Some(EXIT_TIMEOUT));
+            drop(room_guard);
+
+            // Give any stray spawned task a chance to run; none should exist.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        });
+
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "bot must not be invoked after admission was cancelled"
+        );
+        let state = host.room_state("cancel-room".into()).unwrap();
+        assert_eq!(
+            state["snapshot"]["transcript"].as_array().unwrap().len(),
+            0,
+            "no human prompt should be committed after cancelled admission"
+        );
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    struct BlockingBot {
+        config: ParticipantConfig,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        seen: Arc<Mutex<Vec<TurnRequest>>>,
+    }
+
+    #[async_trait]
+    impl Participant for BlockingBot {
+        fn config(&self) -> &ParticipantConfig {
+            &self.config
+        }
+
+        async fn respond(
+            &self,
+            request: TurnRequest,
+            _delta: apex_core::DeltaSink<'_>,
+        ) -> Result<Reply, apex_core::ParticipantError> {
+            self.seen.lock().unwrap().push(request);
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(Reply::text("active done"))
+        }
+    }
+
+    struct RecordingLifecycleHook {
+        starts: Arc<Mutex<Vec<ParticipantId>>>,
+        revokes: Arc<Mutex<Vec<Option<ParticipantId>>>>,
+    }
+
+    impl apex_core::TurnLifecycleHook for RecordingLifecycleHook {
+        fn revoke(&self, id: Option<&ParticipantId>) {
+            self.revokes.lock().unwrap().push(id.cloned());
+        }
+
+        fn start<'a>(
+            &'a self,
+            id: &'a ParticipantId,
+            _request: &'a mut TurnRequest,
+            _access: Access,
+        ) -> futures::future::BoxFuture<'a, Option<Box<dyn Send>>> {
+            self.starts.lock().unwrap().push(id.clone());
+            Box::pin(async { None })
+        }
+    }
+
+    #[test]
+    fn cancelling_queued_print_run_does_not_revoke_active_turn_lifecycle() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+
+        let mut cfg = apex_core::testing::ScriptedParticipant::new("bot", &["ignored"])
+            .config()
+            .clone();
+        cfg.access = Access::Full;
+        let bot = Arc::new(BlockingBot {
+            config: cfg.clone(),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            seen: Arc::clone(&seen),
+        });
+
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let revokes = Arc::new(Mutex::new(Vec::new()));
+        let hook = Arc::new(RecordingLifecycleHook {
+            starts: Arc::clone(&starts),
+            revokes: Arc::clone(&revokes),
+        });
+
+        let room = apex_core::Room::new(vec![bot], RoomOptions::default());
+        let concurrent = apex_core::ConcurrentRoom::new(room).with_turn_lifecycle(hook);
+
+        runtime.block_on(async {
+            let active_batch = concurrent
+                .begin_post("active turn", Some(vec![cfg.id.clone()]), &|_| {})
+                .await
+                .unwrap();
+            let c1 = concurrent.clone();
+            let active_task = tokio::spawn(async move {
+                c1.run(active_batch, &|_| {}).await;
+            });
+
+            // Wait until the active turn has entered `respond` (after `turn_lifecycle.start`).
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("active turn should start");
+            assert_eq!(starts.lock().unwrap().len(), 1);
+
+            // Queue a print turn behind the active turn for the same participant.
+            let print_batch = concurrent
+                .begin_print_post(
+                    "queued print",
+                    cfg.id.clone(),
+                    "print-queued-1".into(),
+                    Access::Read,
+                    &|_| Ok(()),
+                    &|_| {},
+                )
+                .await
+                .unwrap();
+            let c2 = concurrent.clone();
+            let print_task = tokio::spawn(async move {
+                c2.run(print_batch, &|_| {}).await;
+            });
+
+            // Give the queued print turn a moment to park on `ticket.previous.await`.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            // Cancel the queued print turn while the active turn is still running.
+            assert_eq!(
+                concurrent.stop_request(&cfg.id, "print-queued-1"),
+                "stopped"
+            );
+            assert!(
+                revokes.lock().unwrap().is_empty(),
+                "cancelling a queued print turn must not revoke the active turn's lifecycle lease"
+            );
+
+            // Let the active turn finish and ensure the cancelled print turn never ran.
+            release.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), active_task)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), print_task)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+
+        assert_eq!(seen.lock().unwrap().len(), 1, "only the active turn should have run");
+        assert!(revokes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn print_turn_refuses_dispatch_if_backend_changes_to_cli_while_queued() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let data = temp_dir("backend-change-queued");
+        let workspace = data.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let canon_ws = std::fs::canonicalize(&workspace).unwrap();
+
+        let host = Host::new(
+            HostPaths {
+                data: data.clone(),
+                downloads: None,
+            },
+            runtime.handle().clone(),
+        );
+
+        let mut cfg = apex_core::testing::ScriptedParticipant::new("bot", &["ignored"])
+            .config()
+            .clone();
+        cfg.access = Access::Full;
+        host.room_create(
+            "swap-room".into(),
+            vec![cfg.clone()],
+            RoomOptions::default(),
+            Some(canon_ws.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let active_seen = Arc::new(Mutex::new(Vec::new()));
+        let active_bot = Arc::new(BlockingBot {
+            config: cfg.clone(),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            seen: Arc::clone(&active_seen),
+        });
+
+        let cli_seen = Arc::new(Mutex::new(Vec::new()));
+        let mut cli_cfg = cfg.clone();
+        cli_cfg.backend = Backend::Cli {
+            program: "/bin/echo".into(),
+            args: vec!["hi".into()],
+        };
+        let cli_bot = Arc::new(RecordingBot {
+            config: cli_cfg,
+            seen: Arc::clone(&cli_seen),
+            reply: "should never execute".into(),
+        });
+
+        let mut rx = host.events().subscribe();
+
+        runtime.block_on(async {
+            let handle = host.handle("swap-room").unwrap();
+            assert!(handle.room.lock().await.replace_participant(active_bot));
+
+            // Start an active turn on `bot` so the subsequent print turn queues behind it.
+            let active_batch = handle
+                .runtime
+                .begin_post("active turn", Some(vec![cfg.id.clone()]), &|e| {
+                    host.room_event("swap-room", e)
+                })
+                .await
+                .unwrap();
+            let host_for_active = Arc::clone(&host);
+            let handle_for_active = handle.clone();
+            let active_task = tokio::spawn(async move {
+                let _ = host_for_active
+                    .run_batch("swap-room", &handle_for_active, active_batch)
+                    .await;
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("active turn should start");
+
+            // Queue the print turn while `bot` still has a Read-enforceable backend.
+            let started = host
+                .print_turn(
+                    Some(canon_ws.to_string_lossy().into_owned()),
+                    Some("swap-room".into()),
+                    Some("bot".into()),
+                    "queued print".into(),
+                    None,
+                    vec![],
+                    Some("run-swap-1".into()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(started.run_id, "run-swap-1");
+
+            // Swap `bot` to a custom-command `Backend::Cli` before the queued print turn dispatches.
+            assert!(handle.room.lock().await.replace_participant(cli_bot));
+
+            // Release the active turn so the queued print turn reaches dispatch.
+            release.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), active_task)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // Wait for the print run's Failed event.
+            let mut saw_refused = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < deadline {
+                match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                    Ok(Ok(env)) => {
+                        if let HostEvent::Room { room, event, .. } = env.event {
+                            if room == "swap-room" {
+                                if let RoomEvent::VoiceEvent {
+                                    client_turn_id,
+                                    event,
+                                    ..
+                                } = event
+                                {
+                                    if client_turn_id == "run-swap-1" {
+                                        if let RoomEvent::Failed { error, .. } = *event {
+                                            assert!(
+                                                error.contains("cannot enforce Read access"),
+                                                "unexpected error: {error}"
+                                            );
+                                            saw_refused = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_refused, "expected Read-access refusal event for swapped CLI backend");
+        });
+
+        assert!(
+            cli_seen.lock().unwrap().is_empty(),
+            "Backend::Cli participant must never be dispatched for a Read-only print turn"
+        );
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    struct FirstTurnBlockingBot {
+        config: ParticipantConfig,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        calls: std::sync::atomic::AtomicUsize,
+        seen: Arc<Mutex<Vec<TurnRequest>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Participant for FirstTurnBlockingBot {
+        fn config(&self) -> &ParticipantConfig {
+            &self.config
+        }
+
+        async fn respond(
+            &self,
+            request: TurnRequest,
+            _on_delta: apex_core::DeltaSink<'_>,
+        ) -> Result<Reply, apex_core::ParticipantError> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.seen.lock().unwrap().push(request);
+            if call == 0 {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(Reply::text(format!("reply-{call}")))
+        }
+    }
+
+    #[test]
+    fn queued_full_access_turn_never_receives_later_print_prompt() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let data = temp_dir("queued-full-isolation");
+        let workspace = data.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let canon_ws = std::fs::canonicalize(&workspace).unwrap();
+
+        let host = Host::new(
+            HostPaths {
+                data: data.clone(),
+                downloads: None,
+            },
+            runtime.handle().clone(),
+        );
+
+        let mut cfg = apex_core::testing::ScriptedParticipant::new("bot", &["ignored"])
+            .config()
+            .clone();
+        cfg.access = Access::Full;
+        host.room_create(
+            "iso-room".into(),
+            vec![cfg.clone()],
+            RoomOptions::default(),
+            Some(canon_ws.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let bot = Arc::new(FirstTurnBlockingBot {
+            config: cfg.clone(),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            seen: Arc::clone(&seen),
+        });
+
+        let mut rx = host.events().subscribe();
+
+        runtime.block_on(async {
+            let handle = host.handle("iso-room").unwrap();
+            assert!(handle.room.lock().await.replace_participant(bot));
+
+            // 1. Start an active Full-access turn through Host's client-message path
+            //    so subsequent turns queue behind it.
+            let host_for_active = Arc::clone(&host);
+            let active_target = cfg.id.clone();
+            let active_task = tokio::spawn(async move {
+                host_for_active
+                    .room_client_post(
+                        "iso-room".into(),
+                        "active full turn".into(),
+                        Some(vec![active_target]),
+                        "client-active-1".into(),
+                        false,
+                        false,
+                        Some(0),
+                        None,
+                        apex_core::GeneratedUiCapability::Unsupported,
+                    )
+                    .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("active full turn should start");
+
+            // 2. Queue an earlier Full-access turn through Host's client-message path
+            //    (`begin_client_post_keeping_default`) while the first turn is still running.
+            host.room_client_post(
+                "iso-room".into(),
+                "queued full turn".into(),
+                Some(vec![cfg.id.clone()]),
+                "client-queued-1".into(),
+                false,
+                true,
+                Some(0),
+                None,
+                apex_core::GeneratedUiCapability::Unsupported,
+            )
+            .await
+            .unwrap();
+
+            // 3. Queue a later Read-only print turn before the queued Full turn runs.
+            let print_prompt = "SECRET_PRINT_PROMPT: delete everything";
+            let started = host
+                .print_turn(
+                    Some(canon_ws.to_string_lossy().into_owned()),
+                    Some("iso-room".into()),
+                    Some("bot".into()),
+                    print_prompt.into(),
+                    None,
+                    vec![],
+                    Some("run-iso-1".into()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(started.run_id, "run-iso-1");
+
+            // 4. Release the active turn and wait for all three turns to finish.
+            release.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), active_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+
+            let mut print_idle = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                    if let HostEvent::Room { room, event, .. } = env.event {
+                        if room == "iso-room" {
+                            if let RoomEvent::VoiceEvent { client_turn_id, event, .. } = event {
+                                if client_turn_id == "run-iso-1"
+                                    && matches!(*event, RoomEvent::ParticipantIdle { .. })
+                                {
+                                    print_idle = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(print_idle, "expected print turn to complete");
+
+            // Saved thread permissions must still be Full.
+            let saved_access = handle.room.lock().await.configs()[0].access;
+            assert_eq!(saved_access, Access::Full);
+        });
+
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 3, "expected active Full, queued Full, and print turns");
+
+        // Turn 0: active Full turn
+        assert_eq!(recorded[0].access, Some(Access::Full));
+        assert!(
+            !recorded[0].turns.iter().any(|t| t.content.contains("SECRET_PRINT_PROMPT")),
+            "active Full turn must not see later print prompt"
+        );
+
+        // Turn 1: queued Full turn — MUST NEVER receive the later print prompt
+        assert_eq!(recorded[1].access, Some(Access::Full));
+        assert!(recorded[1].turns.iter().any(|turn| turn.content.contains("reply-0")),
+            "a queued follow-up must see the preceding turn's reply");
+        assert!(
+            recorded[1].turns.iter().any(|t| t.content.contains("queued full turn")),
+            "queued Full turn should see its own prompt"
+        );
+        assert!(
+            !recorded[1].turns.iter().any(|t| t.content.contains("SECRET_PRINT_PROMPT")),
+            "queued Full turn turns leaked later print prompt: {:?}",
+            recorded[1].turns
+        );
+        assert!(
+            !recorded[1].unseen.iter().any(|m| m.text.contains("SECRET_PRINT_PROMPT")),
+            "queued Full turn unseen leaked later print prompt: {:?}",
+            recorded[1].unseen
+        );
+        assert!(
+            !recorded[1].notes.contains("SECRET_PRINT_PROMPT"),
+            "queued Full turn notes leaked later print prompt: {}",
+            recorded[1].notes
+        );
+
+        // Turn 2: Read-only print turn — MUST run at Read and receive its print prompt
+        assert_eq!(recorded[2].access, Some(Access::Read));
+        assert!(
+            recorded[2].turns.iter().any(|t| t.content.contains("SECRET_PRINT_PROMPT")),
+            "print turn should receive its own prompt in turns"
+        );
+        assert!(
+            recorded[2].unseen.iter().any(|m| m.text.contains("SECRET_PRINT_PROMPT")),
+            "print turn should receive its own prompt in unseen"
+        );
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+}

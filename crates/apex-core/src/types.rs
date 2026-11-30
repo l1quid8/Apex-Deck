@@ -154,6 +154,16 @@ pub struct ParticipantConfig {
     pub voice: Option<String>,
 }
 
+impl Backend {
+    pub fn enforces_print_read(&self) -> bool {
+        match self {
+            Self::Cli { .. } | Self::Agent { tool: AgentTool::Gemini, .. } => false,
+            Self::Agent { tool: AgentTool::ClaudeCode | AgentTool::Codex | AgentTool::Grok | AgentTool::Muse, .. }
+                | Self::OpenAiCompatible { .. } | Self::Scripted { .. } => true,
+        }
+    }
+}
+
 impl ParticipantConfig {
     /// Whether Deck gives this agent its command line (`"$APEX_DECK_BIN"`).
     pub fn has_deck_cli(&self) -> bool {
@@ -244,6 +254,13 @@ pub struct Message {
     /// saved before this was recorded have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
+}
+
+impl Message {
+    pub fn from_print_run(&self) -> bool {
+        self.client_message_id.as_deref().into_iter().chain(self.reply_to_client_message_id.as_deref())
+            .any(|id| id.starts_with("apex-print:"))
+    }
 }
 
 /// How full a participant's context window was on its latest request: the

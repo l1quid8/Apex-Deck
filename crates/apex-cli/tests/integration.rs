@@ -117,6 +117,43 @@ fn options() -> Value {
 }
 
 #[tokio::test]
+async fn print_binary_receives_scripted_reply_from_local_daemon() {
+    let mut fixture = Fixture::start();
+    let (client, _events, _) = fixture.connect().await;
+    let profile = json!({"id":"fixture","display_name":"Fixture","access":"full",
+        "backend":{"kind":"scripted","lines":["text reply", "json reply", "stream reply"]}});
+    client.request("room_create", json!({
+        "id":"print-test","participants":[profile],"options":options(),"cwd":fixture.data
+    })).await.unwrap();
+    for format in ["text", "json", "stream-json"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_apex"))
+            .env_clear()
+            .env("HOME", &fixture.data)
+            .current_dir(&fixture.data)
+            .args(["-p", "Reply once", "--thread", "print-test", "--data-dir"])
+            .arg(&fixture.data)
+            .args(["--timeout", "10s", "--output-format", format])
+            .output().unwrap();
+        assert!(result.status.success(), "stderr: {}", String::from_utf8_lossy(&result.stderr));
+        let out = String::from_utf8(result.stdout).unwrap();
+        if format == "text" {
+            assert_eq!(out, "text reply\n");
+        } else {
+            let records: Vec<Value> = out.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            let finished = records.last().unwrap();
+            assert_eq!(finished["type"], "run_finished");
+            assert_eq!(finished["exit"], 0);
+            if format == "json" {
+                assert_eq!(records.len(), 1);
+                assert_eq!(finished["text"], "json reply");
+            } else {
+                assert!(records.iter().any(|e| e["type"] == "message" && e["text"] == "stream reply"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn desktop_and_cli_share_project_and_thread_lifecycle_across_restart() {
     use apex_cli::{controller::{dispatch,action},state::Action};
     let mut fixture = Fixture::start();

@@ -23,6 +23,7 @@ pub mod export;
 pub mod images;
 pub mod mods;
 pub mod preview;
+pub mod print_mode;
 pub mod pty;
 pub mod reply_images;
 pub mod storage;
@@ -94,7 +95,7 @@ pub const TEST_SUPPORT_COMPILED: bool = cfg!(feature = "test-support");
 pub const DEV_HMR_COMPILED: bool = cfg!(feature = "dev-hmr");
 
 pub use storage::LAYOUT_SAVE_CHANGES_PROFILES;
-pub use command::{Caller, Command, attested_on_linux, local_linux_cli_admitted, local_linux_cli_surface};
+pub use command::{Caller, Command, SessionCancel, attested_on_linux, local_linux_cli_admitted, local_linux_cli_surface};
 pub use host::{Host, HostPaths};
 pub use apex_core::{ClientCapabilities, GeneratedUiCapability};
 

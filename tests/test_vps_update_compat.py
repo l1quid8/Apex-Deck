@@ -59,7 +59,12 @@ class SourceCompatibilityTests(unittest.TestCase):
         current = self.command.read_text()
         # The retired route shipped before the debug-only Dev HMR seam existed.
         gate = '        #[cfg(all(debug_assertions, feature = "dev-hmr"))]\n'
-        pre_hmr = current
+        # Restore the historical device Caller and terminal room lookup, which
+        # both predate print-mode connection cancellation.
+        pre_hmr = current.replace(
+            "session: Some(Arc::from(session.as_str())), cancel: None",
+            "session: Some(Arc::from(session.as_str()))",
+        ).replace("        Command::PrintTurn { thread, .. } => thread.as_deref(),\n", "")
         for seam in (
             gate + "        if crate::dev_hmr::is_registered(self.data_dir()) {\n"
             "            if crate::dev_hmr::admits_command(&command) {\n"

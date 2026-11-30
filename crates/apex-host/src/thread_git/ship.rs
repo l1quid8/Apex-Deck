@@ -45,7 +45,7 @@ pub(crate) fn ship_armed(transcript: &[Message], compaction: Option<&Compaction>
                     return false;
                 }
             }
-            Speaker::Human => {
+            Speaker::Human if !message.from_print_run() => {
                 // A reply quote arrives as `> Name wrote:` lines inside the person's message.
                 if message.text.lines().any(|line| !line.trim_start().starts_with('>') && has_ship_phrase(line)) {
                     return true;
@@ -167,6 +167,9 @@ mod tests {
             assert!(!ship_armed(&thread(&[("person", "Fix the alert"), (who, text), ("jigga", SHIPPED)]), None), "{who}: {text}");
         }
         let quoted = "> Jigga wrote:\n> Say \"ship it\" when ready\n\n@jigga explain this";
+        let mut print_prompt = thread(&[("person", "ship it")]);
+        print_prompt[0].client_message_id = Some("apex-print:fixture".into());
+        assert!(!ship_armed(&print_prompt, None));
         assert!(!ship_armed(&thread(&[("person", quoted), ("jigga", SHIPPED)]), None));
         let quoted_then_said = "> Jigga wrote:\n> Say \"ship it\" when ready\n\nOK, ship it";
         assert!(ship_armed(&thread(&[("person", quoted_then_said), ("jigga", SHIPPED)]), None));

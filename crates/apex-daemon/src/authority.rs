@@ -71,6 +71,7 @@ pub fn command_needs(command: &Command) -> Need {
         ChatMessageClaim { .. } => Need::Paired,
         ChatMergeHistory { .. } => Need::Paired,
         RoomPost { .. } => Need::Paired,
+        PrintTurn { .. } => Need::Never, // Local unattended CLI only; remote hosts out of scope.
         RoomPostTo { .. } => Need::Paired,
         RoomTargets { .. } => Need::Paired,
         RoomRefreshPlans { .. } => Need::Paired,
@@ -436,6 +437,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         ChatPromoteAbandon { .. } => None,
         RoomState { .. } => None,
         RoomPost { .. } => None,
+        PrintTurn { .. } => None,
         RoomTargets { .. } => None,
         // Refresh reads quota information; Apply restarts the saved config.
         RoomRefreshPlans { .. } => None,
@@ -760,6 +762,7 @@ pub(crate) mod tests {
             ("api_balance", false, json!({ "baseUrl": "http://x" })),
             ("api_quote", false, json!({ "baseUrl": "http://x", "model": "m" })),
             ("preview_probe", false, json!({ "address": "http://x" })),
+            ("print_turn", false, json!({ "prompt": "hi" })),
             ("mod_read", false, json!({ "dir": "x" })),
             ("mod_install", false, json!({ "source": "x" })),
             ("mod_process_run", false, json!({ "argv": ["true"] })),
