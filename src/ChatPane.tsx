@@ -2788,7 +2788,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     policy: options.policy,
   });
   const copy = composerCopy(busy, participants.length === 0, { quoting: replies.length > 0, to: recipient, tldr, plan: planOn });
-  const inventoryAvailable = backend.supports?.("tool_inventory_v1") !== false;
+  const inventoryAvailable = backend.demo || backend.supports?.("tool_inventory_v1") === true;
   useEffect(() => {
     if (!ready || talkOnly) return;
     const versions = new Map<string, number>();
@@ -2839,8 +2839,9 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const toolsLastChecked = checkedTimes.length
     ? `Last checked ${new Date(Math.max(...checkedTimes)).toLocaleString()}`
     : null;
+  const toolsUpdateNotice = !inventoryAvailable && refreshTargets.length ? "Update the Apex Deck service on this host to refresh tools." : "";
   const toolsError = participants.filter(p => serverErrors[p.id])
-    .map(p => `${p.display_name}: ${serverErrors[p.id]}`).join(" · ");
+    .map(p => `${p.display_name}: ${serverErrors[p.id]}`).join(" · ") || toolsUpdateNotice;
   // Tools in the Work bar: every bot's servers, apps and plugins here, once each.
   const workTools: WorkTool[] = [];
   for (const p of participants) for (const server of serverLists[p.id] ?? []) {

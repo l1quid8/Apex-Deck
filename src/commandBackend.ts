@@ -24,6 +24,14 @@ export type Shell = Pick<Backend, "pickFolder" | "pickPath" | "startupFolders" |
 
 export function commandBackend(transport: Transport, shell: Shell): Backend {
   const call = transport.call.bind(transport);
+  async function listToolServers(room: string, agent: string) {
+    try {
+      return await call<ToolServer[]>("list_tool_servers", { room, agent });
+    } catch (error) {
+      if (String(error).includes("Tool inventory is not loaded yet.")) return [];
+      throw error;
+    }
+  }
   return {
     demo: false,
     ...shell,
@@ -40,9 +48,24 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
       giveBack: () => call<PhoneStatus>("phone_give_back"),
       chatQueued: (room) => call<void>("phone_chat_queued", { room }),
     },
-    listToolServers: (room, agent) => call<ToolServer[]>("list_tool_servers", { room, agent }),
-    toolInventory: (room, agent) => call<ToolInventorySnapshot>("tool_inventory", { room, agent }),
-    refreshToolServers: (room, agent) => call<ToolInventorySnapshot>("refresh_tool_servers", { room, agent }),
+    listToolServers,
+    toolInventory: async (room, agent) => {
+      try {
+        return await call<ToolInventorySnapshot>("tool_inventory", { room, agent });
+      } catch (error) {
+        if (!String(error).includes("unknown variant `tool_inventory`")) throw error;
+        const servers = await listToolServers(room, agent);
+        return { servers, checked_at_ms: null, source: "none" };
+      }
+    },
+    refreshToolServers: async (room, agent) => {
+      try {
+        return await call<ToolInventorySnapshot>("refresh_tool_servers", { room, agent });
+      } catch (error) {
+        if (!String(error).includes("unknown variant `refresh_tool_servers`")) throw error;
+        throw new Error("Update the Apex Deck service on this host to refresh tools.");
+      }
+    },
     detectAgents: () => call<AgentInfo[]>("agents_detect"),
     sessionLoad: () => call<AppSession | null>("session_load"),
     sessionSave: (session) => call("session_save", { session }),
