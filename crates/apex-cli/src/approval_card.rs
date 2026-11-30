@@ -708,11 +708,17 @@ fn diff_lines(diff: &str) -> (usize, usize, Vec<(Option<usize>, char, String)>) 
     let (mut added, mut removed) = (0, 0);
     let (mut old, mut new) = (1usize, 1usize);
     let mut out = Vec::new();
+    let mut in_hunk = false;
     for raw in diff.lines() {
-        if raw.starts_with("+++") || raw.starts_with("---") || raw.starts_with("diff ") || raw.starts_with("index ") {
+        if raw.starts_with("diff ") {
+            in_hunk = false;
+            continue;
+        }
+        if !in_hunk && (raw.starts_with("+++ ") || raw.starts_with("--- ") || raw.starts_with("index ")) {
             continue;
         }
         if let Some(h) = raw.strip_prefix("@@") {
+            in_hunk = true;
             // @@ -a,b +c,d @@
             let mut parts = h.split_whitespace();
             let num = |p: Option<&str>, sign: char| {
@@ -1194,6 +1200,17 @@ mod tests {
         ] {
             assert_eq!(shell_wrapper(odd), None, "{odd}");
         }
+    }
+
+    #[test]
+    fn preserves_header_like_content_in_hunks() {
+        let (added, removed, lines) = diff_lines("--- a/x\n+++ b/x\n@@ -6,2 +6,2 @@\n--- old\n+++ new\n next");
+        assert_eq!((added, removed), (1, 1));
+        assert_eq!(lines, vec![
+            (Some(6), '-', "-- old".into()),
+            (Some(6), '+', "++ new".into()),
+            (Some(7), ' ', "next".into()),
+        ]);
     }
 
     #[test]
