@@ -96,6 +96,8 @@ def _fixed_shape(text):
 NATIVE_REGIONS = (
     ("pub fn local_linux_cli_surface(", "fn reply<T:", {
         "a3704e5a993f7614d5fd51420b2feb06d6cfd341870031bb66a24a6641aa2bf3",
+        # PrintTurn exposes its optional thread to the existing assistant-room check.
+        "99b6d3ceed44be167062c03462f13ef28e4e0cf577ff1de52e12e31019a5a006",
     }),
     ("    pub async fn call_with_client_capability(", "    // Tests of downstream behavior", {
         "527fd0f45c92aa4a6c39de64832278e4041601b78fd1074828021279dc7dacb8",  # before Search Deck
@@ -113,6 +115,8 @@ NATIVE_REGIONS = (
         # Linux admission compile exactly as the entry above. The device path
         # defers to call_from so one dev_hmr::admits_command check covers both.
         "476f3aa8980db94f14b06a17bc2ef267359a9d80793e6c93c4e775b304ffd627",
+        # The authenticated device Caller initializes the new cancellation field to None.
+        "5fb155e579f2ddd968f5e9faee75e52f6300656b9e79bf5e95c71bcae43fb83e",
     }),
 )
 
