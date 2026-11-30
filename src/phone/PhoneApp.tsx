@@ -90,7 +90,7 @@ import {
 } from "../phoneRules";
 import { mentionTarget, recipientName } from "../recipients";
 import { mentionFor } from "../slug";
-import { ageWords, homeShort, hostTints, noteActive, sidebarSections, unarchiveThreads } from "../sidebarModel";
+import { ageWords, homeShort, hostTints, noteActive, sidebarSections } from "../sidebarModel";
 import { webSocketConnect } from "../daemon/webSocketLink";
 import { FinalError, LOST, type Connect } from "../daemon/client";
 import { irohConnect } from "../daemon/irohLink";
@@ -275,9 +275,22 @@ function toLink(status: HostConnection["status"]): LinkStatus {
   return "connecting";
 }
 
-function readSession(): AppSession | null {
+// A reconciled cache can include VPS catalog rows absent from the Mac layout.
+type PhoneSession = AppSession & { macPaneIds?: string[] };
+const macLayout = (session: AppSession): PhoneSession => ({ ...session, macPaneIds: session.panes.map(pane => pane.id) });
+const WORK_FLAGS_KEY = "apex-deck.phone.work-flags.v1";
+type WorkFlags = { pinned?: boolean; unread?: boolean };
+function readWorkFlags(): Record<string, WorkFlags> {
   try {
-    const parsed = JSON.parse(localStorage.getItem(SESSION_KEY) ?? "") as AppSession;
+    const flags = JSON.parse(localStorage.getItem(WORK_FLAGS_KEY) ?? "{}");
+    return flags && typeof flags === "object" && !Array.isArray(flags) ? flags : {};
+  }
+  catch { return {}; }
+}
+
+function readSession(): PhoneSession | null {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(SESSION_KEY) ?? "") as PhoneSession;
     return parsed?.version === 1 && Array.isArray(parsed.workspaces) && Array.isArray(parsed.panes) ? parsed : null;
   } catch {
     return null;
@@ -499,7 +512,7 @@ export function PhoneApp() {
   const gateRef = useRef<PairingGate | null>(null);
   const noticeRef = useRef<(message: string) => void>(() => {});
   const [tick, setTick] = useState(0);
-  const [session, setSession] = useState<AppSession | null>(readSession);
+  const [session, setSession] = useState<PhoneSession | null>(readSession);
   const sessionRef = useRef(session);
   sessionRef.current = session;
   const pendingSessionEvents = useRef<AppSession[]>([]);
@@ -803,11 +816,11 @@ export function PhoneApp() {
     macHost.backend.sessionLoad().then((loaded) => {
       if (!live || !loaded || loaded.version !== 1) return;
       const next = sessionEventVersion.current === eventVersion
-        ? loaded
-        : sessionRef.current ?? pendingSessionEvents.current.reduce(
+        ? macLayout(loaded)
+        : sessionRef.current ?? macLayout(pendingSessionEvents.current.reduce(
           (current, remote) => mergePhoneSessionChange(current, remote, { tag: phoneSaveTag.current, seq: phoneSaveSeq.current }),
           loaded,
-        );
+        ));
       pendingSessionEvents.current = [];
       sessionRef.current = next;
       setSession(next);
@@ -829,9 +842,10 @@ export function PhoneApp() {
       const next = mergePhoneSessionChange(current, remote, { tag: phoneSaveTag.current, seq: phoneSaveSeq.current });
       if (next === current) return;
       sessionEventVersion.current++;
-      sessionRef.current = next;
-      setSession(next);
-      try { localStorage.setItem(SESSION_KEY, JSON.stringify(next)); } catch { /* the list still updates in memory */ }
+      const updated = macLayout(next);
+      sessionRef.current = updated;
+      setSession(updated);
+      try { localStorage.setItem(SESSION_KEY, JSON.stringify(updated)); } catch { /* the list still updates in memory */ }
     }).then((unlisten) => { if (live) stop = unlisten; else unlisten(); }).catch(() => {});
     return () => { live = false; stop(); };
   }, [macHost, macOnline]);
@@ -911,7 +925,18 @@ export function PhoneApp() {
     try { localStorage.setItem(SESSION_KEY, JSON.stringify(next)); } catch { /* memory still updates */ }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [catalog, savedPanes, workspaces, onlineKey]);
-  const humanPanes = useMemo(() => presentation.panes.map((pane) => (seen[pane.id] ?? 0) > (pane.activeAt ?? 0) ? { ...pane, activeAt: seen[pane.id] } : pane), [presentation.panes, seen]);
+  const [workFlags, setWorkFlags] = useState(readWorkFlags);
+  const humanPanes = useMemo(() => presentation.panes.map(pane => {
+    const hostId = linkOfPane(pane)?.id;
+    const flags = hostId ? workFlags[machineThreadKey(hostId, pane.id)] : null;
+    const activeAt = seen[pane.id] ?? 0;
+    return {
+      ...pane,
+      ...(flags?.pinned !== undefined && { pinned: flags.pinned || undefined }),
+      ...(flags?.unread !== undefined && { unread: flags.unread ? true as const : undefined }),
+      ...(activeAt > (pane.activeAt ?? 0) && { activeAt }),
+    };
+  }), [presentation, seen, workFlags, hosts]);
   const panes = useMemo(() => withoutTrashedPanes(mergeAssistantPanes(humanPanes, visibleAssistantRegistry), workspaces, catalog), [humanPanes, visibleAssistantRegistry, workspaces, catalog]);
   const sections = useMemo(() => sidebarSections(panes, workspaces, "threads", new Set()), [panes, workspaces]);
   // The queue outlives renders, so it reads the machines and who is working as they are now.
@@ -1522,16 +1547,54 @@ export function PhoneApp() {
       if (!fresh) throw new Error("The Mac has no saved threads.");
       const next = { ...await change(fresh), savedBy: `${phoneSaveTag.current}:${++phoneSaveSeq.current}` };
       await macHost.backend.sessionSave(next);
-      sessionRef.current = next;
-      setSession(next);
-      try { localStorage.setItem(SESSION_KEY, JSON.stringify(next)); } catch { /* saved on the Mac */ }
+      const updated = macLayout(next);
+      sessionRef.current = updated;
+      setSession(updated);
+      try { localStorage.setItem(SESSION_KEY, JSON.stringify(updated)); } catch { /* saved on the Mac */ }
       return next;
     });
   }
 
-  /** Change one saved thread on the Mac. */
-  function patchPane(id: string, change: (pane: Pane) => Pane) {
-    saveSession((current) => ({ ...current, panes: current.panes.map((item) => item.id === id ? change(item) : item) })).catch((error) => setNotice(words(error)));
+  type ThreadPatch = Partial<Pick<Pane, "title" | "pinned" | "unread">> & { archived?: boolean };
+  async function savePanePatch(pane: Pane, patch: ThreadPatch) {
+    const hostId = sessionHost(pane);
+    const row = findRoom(catalogRef.current, hostId, pane.id);
+    const host = phoneHost(hostId);
+    if (host?.machine.kind === "server" && row?.kind === "work") {
+      if (patch.title !== undefined || patch.archived !== undefined) {
+        await host.backend.call("chat_update_meta", { id: pane.id, title: patch.title, archived: patch.archived });
+        const listed = await refreshChats(hostId);
+        if (!listed?.some(item => item.id === pane.id && item.kind === "work")) {
+          throw new Error(`Couldn’t refresh this thread on ${host.machine.name} after saving.`);
+        }
+      }
+      if (!("pinned" in patch || "unread" in patch)) return;
+      const key = machineThreadKey(hostId, pane.id);
+      const all = readWorkFlags();
+      const flags = all[key];
+      const macOwnsPane = session?.macPaneIds?.includes(pane.id);
+      if (flags || !macOwnsPane || (!macOnline && patch.archived)) {
+        all[key] = {
+          ...flags,
+          ...("pinned" in patch && { pinned: !!patch.pinned }),
+          ...("unread" in patch && { unread: !!patch.unread }),
+        };
+        localStorage.setItem(WORK_FLAGS_KEY, JSON.stringify(all));
+        setWorkFlags(all);
+        return;
+      }
+    }
+    await saveSession(current => {
+      if (!current.panes.some(item => item.id === pane.id)) throw new Error("This thread is no longer in the saved thread list.");
+      const { archived, ...fields } = patch;
+      return { ...current, panes: current.panes.map(item => item.id === pane.id
+        ? { ...item, ...fields, ...(archived !== undefined && { archived: archived || undefined, closed: true }) }
+        : item) };
+    });
+  }
+
+  function patchPane(pane: Pane, patch: ThreadPatch) {
+    void savePanePatch(pane, patch).catch(error => setNotice(words(error)));
   }
 
   // ---- Agents: created and changed from the Agents tab, saved to the same list the Mac's Agents page reads.
@@ -1595,7 +1658,7 @@ export function PhoneApp() {
     setMenu(null);
     setAsk(null);
     const pane = panes.find((item) => item.id === id);
-    if (pane?.unread) patchPane(id, (item) => ({ ...item, unread: undefined }));
+    if (pane?.unread) patchPane(pane, { unread: undefined });
   }
 
   function canStartOn(workspace: Workspace) {
@@ -2342,11 +2405,11 @@ export function PhoneApp() {
     }
   }
 
-  /** Bring an archived thread back on the Mac, then open it here, as the Mac's Archived list does. */
-  async function restoreArchived(id: string) {
+  /** Bring an archived thread back to its project, then open it here, as the Mac's Archived list does. */
+  async function restoreArchived(pane: Pane) {
     try {
-      await saveSession((current) => ({ ...current, panes: unarchiveThreads(current.panes, [id]) }));
-      openThread(id);
+      await savePanePatch(pane, { archived: false });
+      openThread(pane.id);
     } catch (error) {
       setNotice(words(error));
     }
@@ -3541,12 +3604,12 @@ export function PhoneApp() {
                   <ChevronRight size={18} />
                 </button>
               )}
-              <MenuRow label={menuPane.pinned ? "Unpin" : "Pin"} onClick={() => { patchPane(menuPane.id, (item) => ({ ...item, pinned: item.pinned ? undefined : true })); setMenu(null); }} />
+              <MenuRow label={menuPane.pinned ? "Unpin" : "Pin"} onClick={() => { patchPane(menuPane, { pinned: !menuPane.pinned }); setMenu(null); }} />
               <MenuRow label="Rename…" onClick={() => setMenu({ kind: "rename", id: menuPane.id, text: menuPane.title })} />
-              {!menuPane.unread && <MenuRow label="Mark as unread" onClick={() => { patchPane(menuPane.id, (item) => ({ ...item, unread: true })); setMenu(null); if (openId === menuPane.id) setOpenId(null); }} />}
+              {!menuPane.unread && <MenuRow label="Mark as unread" onClick={() => { patchPane(menuPane, { unread: true }); setMenu(null); if (openId === menuPane.id) setOpenId(null); }} />}
               {workspace?.path && <MenuRow label="Copy folder path" onClick={() => { copyPath(workspace.path); setMenu(null); }} />}
               <MenuRow label="Artifacts" detail="Pages, drawings and documents its replies made" onClick={() => setMenu({ kind: "artifacts", id: menuPane.id })} />
-              <MenuRow label="Archive" danger onClick={() => { patchPane(menuPane.id, (item) => ({ ...item, archived: true, pinned: undefined })); setMenu(null); if (openId === menuPane.id) setOpenId(null); }} />
+              <MenuRow label="Archive" danger onClick={() => { patchPane(menuPane, { archived: true, pinned: false }); setMenu(null); if (openId === menuPane.id) setOpenId(null); }} />
               <MenuRow label="Delete thread…" danger onClick={() => setMenu({ kind: "delete", id: menuPane.id })} />
             </Sheet>
           );
@@ -3649,7 +3712,7 @@ export function PhoneApp() {
         })()}
         {menu?.kind === "rename" && menuPane && (
           <Sheet title="Rename thread" onClose={() => setMenu(null)}>
-            <form onSubmit={(event) => { event.preventDefault(); const title = menu.text.trim(); if (!title) return; patchPane(menu.id, (item) => ({ ...item, title })); setMenu(null); }}>
+            <form onSubmit={(event) => { event.preventDefault(); const title = menu.text.trim(); if (!title) return; patchPane(menuPane, { title }); setMenu(null); }}>
               <label className="ph-label">Thread title<input value={menu.text} autoFocus onChange={(event) => setMenu({ ...menu, text: event.target.value })} /></label>
               <button type="submit" className="primary ph-wide" disabled={!menu.text.trim()}>Save</button>
               <button type="button" className="ph-plain ph-wide" onClick={() => setMenu(null)}>Cancel</button>
@@ -3683,7 +3746,7 @@ export function PhoneApp() {
               const workspace = workspaces.find((item) => item.id === pane.workspaceId) ?? null;
               const link = workspace ? hostOf(workspace) : null;
               return (
-                <button key={pane.id} type="button" className="ph-arch-row" onClick={() => { void restoreArchived(pane.id); }}>
+                <button key={pane.id} type="button" className="ph-arch-row" onClick={() => { void restoreArchived(pane); }}>
                   <strong>{pane.title}</strong>
                   <small>{archivedDetail({ project: workspace?.name, machine: link?.name, age: pane.activeAt ? ageWords(Date.now() - pane.activeAt) : undefined })}</small>
                 </button>
