@@ -13,6 +13,26 @@ fn progress_command_is_cli_only_and_parses_as_a_read_view() {
 }
 
 #[test]
+fn diff_command_is_on_cli_surface_and_targets_room_diff() {
+    let row = catalog()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.key == "diff")
+        .expect("diff command should be available on CLI surface");
+    assert_eq!(row.handler, apex_cli::commands::HandlerId::Diff);
+    assert_eq!(row.argument_mode, "none");
+    assert!(matches!(
+        parse_input("/diff"),
+        ParsedInput::Command { key, args } if key == "diff" && args.is_empty()
+    ));
+    assert!(apex_host::Command::from_json(serde_json::json!({
+        "cmd": "room_diff",
+        "args": { "id": "room-1" }
+    }))
+    .is_ok());
+}
+
+#[test]
 fn stale_session_rows_do_not_resurrect_deleted_remote_or_removed_project_threads() {
     use apex_cli::controller::merge_threads;
     use serde_json::json;

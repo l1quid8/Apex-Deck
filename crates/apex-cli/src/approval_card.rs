@@ -773,9 +773,41 @@ fn fit(spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
     }
     Line::from(out)
 }
+/// Render a unified diff into line-numbered, colorized, wrapped lines.
+/// Returns `(added, removed, lines)`.
+pub fn render_diff_lines(diff: &str, width: usize) -> (usize, usize, Vec<Line<'static>>) {
+    let clean_diff = clean(diff);
+    let width = width.max(10);
+    let (added, removed, lines) = diff_lines(&clean_diff);
+    let mut rendered = Vec::new();
+    for (number, mark, text) in lines {
+        let num = number
+            .map(|n| format!("{n:>5}  "))
+            .unwrap_or_else(|| "       ".into());
+        let (sign, color) = match mark {
+            '+' => ("+ ", MINT),
+            '-' => ("− ", RED),
+            _ => ("  ", GRAY),
+        };
+        // Long lines wrap under themselves so expanded/full diff views show all of them.
+        for (row, chunk) in wrap(&text, width.saturating_sub(9)).into_iter().enumerate() {
+            let (num, sign) = if row == 0 {
+                (num.clone(), sign)
+            } else {
+                ("       ".into(), "  ")
+            };
+            rendered.push(fit(
+                vec![styled(num, DIM), styled(format!("{sign}{chunk}"), color)],
+                width,
+            ));
+        }
+    }
+    (added, removed, rendered)
+}
+
 /// Wrap plain text to `width` columns, keeping every character.
 /// Pushing a trailing space past the edge is harmless: rows are `fit`.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
     let mut out = Vec::new();
     for raw in text.lines() {
@@ -936,21 +968,9 @@ pub fn view(s: &AppState, width: u16, max_body: usize) -> Option<View> {
             }
         }
         "edit" => {
-            let (added, removed, lines) = diff_lines(&detail);
+            let (added, removed, rendered) = render_diff_lines(&detail, width);
             first.push(styled(format!("   +{added} −{removed} lines"), GRAY));
-            for (number, mark, text) in lines {
-                let num = number.map(|n| format!("{n:>5}  ")).unwrap_or_else(|| "       ".into());
-                let (sign, color) = match mark {
-                    '+' => ("+ ", MINT),
-                    '-' => ("− ", RED),
-                    _ => ("  ", GRAY),
-                };
-                // Long lines wrap under themselves so D shows all of them.
-                for (row, chunk) in wrap(&text, width.saturating_sub(9)).into_iter().enumerate() {
-                    let (num, sign) = if row == 0 { (num.clone(), sign) } else { ("       ".into(), "  ") };
-                    body.push(fit(vec![styled(num, DIM), styled(format!("{sign}{chunk}"), color)], width));
-                }
-            }
+            body.extend(rendered);
         }
         _ => {
             for l in wrap(&detail, width) {

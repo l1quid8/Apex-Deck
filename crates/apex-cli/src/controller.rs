@@ -23,6 +23,8 @@ pub struct Outcome {
     pub refresh: bool,
     /// Open the settings panel on this row, optionally on one agent.
     pub settings: Option<(crate::settings::Row, Option<String>)>,
+    /// Open the read-only scrollable `/diff` view with this `ThreadDiff` payload.
+    pub diff: Option<Value>,
 }
 /// The sign-in choices for one provider. On Linux they sign in Deck's own
 /// login, the one jailed agents use, and Codex leads with the device code
@@ -626,6 +628,13 @@ pub async fn dispatch(text: &str, c: &Context) -> Result<Outcome, String> {
                 json!({"id":id,"on":c.state["plan"]!=true}),
             )
             .await?;
+        }
+        HandlerId::Diff => {
+            let diff = c.client.request("room_diff", json!({"id": id})).await?;
+            return Ok(Outcome {
+                diff: Some(diff),
+                ..Outcome::default()
+            });
         }
         HandlerId::Goal | HandlerId::Loop => return runner(c, &key, &arg).await,
         _ => return Err("Command unavailable on terminal surface".into()),

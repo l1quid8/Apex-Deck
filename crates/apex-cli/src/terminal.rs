@@ -68,8 +68,8 @@ pub enum Intent {
 }
 pub fn handle_event(s: &mut AppState, event: Event) -> Intent {
     match event {
-        // Never let a paste land behind the card unseen.
-        Event::Paste(_) if s.card.is_some() => Intent::None,
+        // Never let a paste land behind the card or diff view unseen.
+        Event::Paste(_) if s.card.is_some() || s.diff.is_some() => Intent::None,
         Event::Paste(text) => {
             s.menu = None;
             s.editor.insert(&text);
@@ -77,6 +77,22 @@ pub fn handle_event(s: &mut AppState, event: Event) -> Intent {
             Intent::None
         }
         Event::Key(key) if key.kind != KeyEventKind::Release => {
+            if let Some(diff) = &s.diff {
+                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                    return Intent::Quit;
+                }
+                let offset = diff.scroll.get();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => s.diff = None,
+                    KeyCode::Up | KeyCode::Char('k') => diff.scroll.set(offset.saturating_sub(1)),
+                    KeyCode::Down | KeyCode::Char('j') => diff.scroll.set(offset.saturating_add(1)),
+                    KeyCode::PageUp => diff.scroll.set(offset.saturating_sub(10)),
+                    KeyCode::PageDown => diff.scroll.set(offset.saturating_add(10)),
+                    KeyCode::Home => diff.scroll.set(0),
+                    _ => {}
+                }
+                return Intent::None;
+            }
             if s.progress_open {
                 match key.code {
                     KeyCode::Esc => { s.progress_request=s.progress_request.wrapping_add(1);s.progress_open=false; s.progress_detail=None; return Intent::None; },
@@ -92,6 +108,7 @@ pub fn handle_event(s: &mut AppState, event: Event) -> Intent {
             let composer_context = s.menu.is_none()
                 && s.settings.is_none()
                 && s.card.is_none()
+                && s.diff.is_none()
                 && !s.answering
                 && s.agent_wizard.is_none()
                 && !s.workspace_prompt

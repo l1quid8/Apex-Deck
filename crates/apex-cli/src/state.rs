@@ -80,6 +80,11 @@ pub struct Menu {
     pub selected: usize,
     pub completion: bool,
 }
+#[derive(Clone, Debug, Default)]
+pub struct DiffView {
+    pub data: Value,
+    pub scroll: std::cell::Cell<usize>,
+}
 #[derive(Default)]
 pub struct AppState {
     pub composition: crate::composition::Composition,
@@ -98,6 +103,8 @@ pub struct AppState {
     pub menu: Option<Menu>,
     /// The approval card (`crate::approval_card`), when open.
     pub card: Option<crate::approval_card::Card>,
+    /// Read-only scrollable `/diff` view, when open.
+    pub diff: Option<DiffView>,
     pub notice: String,
     pub drafts: HashMap<String, Editor>,
     pub answering: bool,
@@ -146,6 +153,7 @@ impl AppState {
         self.applied = None;
         self.announced.clear();
         self.card = None;
+        self.diff = None;
         self.overflowed = false;
     }
     /// Call on every (re)connect. A fresh backend or failed replay drops all
@@ -169,6 +177,7 @@ impl AppState {
         self.answering = false;
         self.settings = None;
         self.card = None;
+        self.diff = None;
         self.selected = Some(id);
         self.progress_open = false;
         self.progress_rows.clear();
@@ -214,7 +223,7 @@ impl AppState {
         if self.card.is_some() {
             return false;
         }
-        if self.menu.is_none() && self.settings.is_none() && !answering && self.editor.text.is_empty() {
+        if self.menu.is_none() && self.settings.is_none() && self.diff.is_none() && !answering && self.editor.text.is_empty() {
             return true;
         }
         self.notice = "An agent is waiting for your approval or answer · F2 Requests".into();
