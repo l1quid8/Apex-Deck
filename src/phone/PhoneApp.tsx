@@ -1600,7 +1600,7 @@ export function PhoneApp() {
 
   function startIn(workspace: Workspace) {
     const target = hostOf(workspace);
-    const gate = newThreadGate(mac, target ?? undefined);
+    const gate = newThreadGate(target ?? undefined);
     if (!gate.ok) { setNotice(gate.reason); return; }
     const action = pressNewThread(pending ? { workspaceId: pending.workspaceId, text: draftFor(pending.id).text, files: draftFor(pending.id).files.length } : null, workspace.id);
     if (action === "blocked" && pending) { setNotice("Send or clear the draft you already started."); openThread(pending.id); return; }
@@ -1903,13 +1903,15 @@ export function PhoneApp() {
     stick(true);
     setSending(true);
     try {
+      const serverCatalog = host.machine.kind === "server" && host.supports("chat_rooms");
       let pane = openPane;
       const loaded = room && pane && room.id === pane.id ? room : null;
       let participants = loaded ? loaded.participants : [];
       let transcriptLength = loaded ? loaded.messages.length : 0;
       if (viewingPending && pending) {
         if (!pendingAgents.length) { setNotice("Choose an agent before sending this thread's first message."); setMenu({ kind: "draft-bots" }); return; }
-        const made = pendingRoomIds.current[pending.id] ?? { id: `pane-${Date.now().toString(36)}`, workspaceId: pending.workspaceId, kind: "chat" as const, title: "New thread" };
+        const previous = pendingRoomIds.current[pending.id];
+        const made = previous?.workspaceId === pending.workspaceId ? previous : { id: `pane-${crypto.randomUUID()}`, workspaceId: pending.workspaceId, kind: "chat" as const, title: "New thread" };
         pendingRoomIds.current[pending.id] = made;
         // Open the room before saving or showing it, so a second open keeps the chosen agents.
         const state = await loadRoomState(host.backend, made.id, pendingAgents, NEW_THREAD, openPath);
@@ -1917,7 +1919,17 @@ export function PhoneApp() {
           made.id,
           pendingDraftPlans[pending.id] ?? false,
           (roomId, enabled) => host.backend.roomSetPlan(roomId, enabled),
-          () => saveSession((current) => ({ ...current, panes: [...current.panes, made] })).then(() => undefined),
+          async () => {
+            if (serverCatalog) {
+              await host.backend.call("chat_update_meta", { id: made.id, title: threadTitleFromMessage(draft.text) });
+              const rows = await refreshChats(host.machine.id);
+              if (!rows?.some(row => row.id === made.id && row.kind === "work")) {
+                throw new Error(`Couldn’t confirm the thread on ${host.machine.name}. Your draft is still here.`);
+              }
+            } else {
+              await saveSession(current => current.panes.some(item => item.id === made.id) ? current : { ...current, panes: [...current.panes, made] });
+            }
+          },
         );
         pane = made;
         participants = state.snapshot.participants.map(toPerson);
@@ -1931,7 +1943,7 @@ export function PhoneApp() {
         setPending(null);
         delete pendingRoomIds.current[pending.id];
         setPendingDraftPlans((all) => { const next = { ...all }; delete next[pending.id]; return next; });
-        setOpenHost(null);
+        setOpenHost(serverCatalog ? host.machine.id : null);
         setOpenId(made.id);
       } else if (pane && room?.id !== pane.id) {
         const state = await loadRoomState(host.backend, pane.id, [], NEW_THREAD, openPath);
@@ -1979,6 +1991,10 @@ export function PhoneApp() {
       });
       if (sentQuotes.length) setQuotes((all) => ({ ...all, [sentBox]: (all[sentBox] ?? []).filter((quote) => !sentQuotes.includes(quote)) }));
       setNotice("");
+      if (serverCatalog && (viewingPending || !macOnline)) {
+        setSeen(all => ({ ...all, [sentPane.id]: Date.now() }));
+        return;
+      }
       // One save for the title and Recents, so the two can't overwrite each other.
       const title = transcriptLength === 0 || sentPane.title === "New thread" ? threadTitleFromMessage(draft.text) : "New thread";
       await saveSession((current) => ({
@@ -2595,7 +2611,7 @@ export function PhoneApp() {
   /** An unsent draft has no room yet, so pointing it elsewhere only changes where it will be saved. */
   function pointDraft(target: Workspace) {
     if (!pending) return;
-    const gate = newThreadGate(mac, hostOf(target) ?? undefined);
+    const gate = newThreadGate(hostOf(target) ?? undefined);
     if (!gate.ok) { setNotice(gate.reason); return; }
     if (pending.workspaceId !== target.id) setPending({ ...pending, workspaceId: target.id });
     setSheet(null);

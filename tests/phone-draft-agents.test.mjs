@@ -29,30 +29,33 @@ test('the first Send creates the room with the chosen agents and an empty select
   assert.ok(start >= 0 && end > start);
   const code = transform(source.slice(start, end) + '\n}', { transforms: ['typescript'] }).code;
   const create = new Function('env', `with(env){return (async()=>{${code}})()}`);
-  for (const picked of [['jigga'], ['jigga', 'null'], []]) {
+  for (const [machine, picked] of [['mac', ['jigga']], ['vps', ['jigga','null']], ['mac', []]]) {
     const profiles = [{id:'null'}, {id:'jigga'}];
     const opened = [];
     const env = {
       viewingPending:true, pending:{id:'draft',workspaceId:'ws',agents:picked},
       pendingAgents:agentEdit.draftAgents(profiles,picked), pendingRoomIds:{current:{}},
-      pane:null, participants:[], transcriptLength:0, host:{backend:{},machine:{id:'mac'}},
+      pane:null, participants:[], transcriptLength:0, serverCatalog:machine === 'vps', host:{backend:{call:async (method,args)=>{assert.equal(method,'chat_update_meta'); env.registered=args;}},machine:{id:machine}},
       NEW_THREAD:{}, openPath:'/project', pendingDraftPlans:{}, movedRef:{current:{}},
       draft:{text:'hello',files:[]}, saved:{panes:[]}, drafts:{draft:{text:'hello',files:[]}},
       async loadRoomState(_backend,id,agents) { opened.push(agents); return {snapshot:{participants:agents,transcript:[]}}; },
       async setPlanBeforeContinuation(_id,_enabled,_set,save) { await save(); },
-      async saveSession(update) { env.saved=update(env.saved); },
+      async saveSession(update) { assert.equal(machine,'mac','Mac session unavailable on VPS'); env.saved=update(env.saved); },
+      async refreshChats(id) { assert.equal(id,'vps'); return [{id:env.registered.id,kind:'work'}]; },
+      threadTitleFromMessage:text=>text,
       toPerson:config=>config, threadKey:(pane,host)=>`${host}:${pane.id}`,
       setDrafts:update=>{env.drafts=update(env.drafts);}, tldrOf:()=>false,
       setPending:value=>{env.nextPending=value;}, setPendingDraftPlans:()=>{},
-      setOpenHost:()=>{}, setOpenId:id=>{env.openId=id;},
+      setOpenHost:id=>{env.openHost=id;}, setOpenId:id=>{env.openId=id;},
       setNotice:text=>{env.notice=text;}, setMenu:value=>{env.menu=value;},
     };
     await create(env);
     assert.deepEqual(opened.map(agents=>agents.map(agent=>agent.id)), picked.length ? [picked] : []);
     if (picked.length) {
-      assert.equal(env.saved.panes.length,1);
+      assert.equal(env.saved.panes.length,machine === 'mac' ? 1 : 0);
+      assert.equal(env.openHost,machine === 'vps' ? machine : null);
       assert.equal(env.nextPending,null);
-      assert.equal(env.drafts[`mac:${env.openId}`].text,'hello');
+      assert.equal(env.drafts[`${machine}:${env.openId}`].text,'hello');
       assert.equal(env.drafts.draft,undefined);
     } else {
       assert.equal(env.saved.panes.length,0);
