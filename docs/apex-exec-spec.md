@@ -1,0 +1,228 @@
+# `apex exec` design spec
+
+Status: draft for review · 2026-11-29 · design only, nothing here is built yet.
+
+## What it is for
+
+`apex exec` runs one agent turn without a person at the keyboard: from a
+script, a cron job, CI, or another tool. It sends one prompt to one agent in
+one folder, prints what happens as JSON lines, and exits with a code that says
+how it ended.
+
+```sh
+apex exec --folder ~/Projects/site --agent claude "Summarise what changed this week"
+```
+
+It is not a second chat client. It never shows menus, never asks questions on
+the terminal, and never approves anything on a person's behalf.
+
+## Why it needs its own rules
+
+Today the CLI is built around a person being present:
+
+- `authority::assert_trusted_startup` refuses to start without a terminal on
+  stdin and stdout.
+- Protected commands (runners, approvals, access changes) need a broker
+  receipt, and `Journal::issue` only signs one for the pinned installed UI
+  after an explicit submit.
+
+An unattended run has no one to make that submit. So `exec` cannot mint
+authority. It may only **use** authority a person granted earlier, through the
+existing broker. Everything below follows from that.
+
+## 1. Access starts at Read
+
+Every run starts at `Access::Read`. With no flags, the agent may read files in
+the folder and reply. It may not edit files or run commands. A Read run needs
+no grant and never talks to the provenance broker, which matches the rule in
+`controller.rs`: reads never ask the broker for authority.
+
+Anything above Read must be granted **explicitly** and **narrowly**:
+
+| Grant          | What it allows                                        | How narrow                                   |
+| -------------- | ----------------------------------------------------- | -------------------------------------------- |
+| `edit:<glob>`  | Edit files matching the glob                          | Globs are relative to the folder; no `..`, no absolute paths, no bare `**` |
+| `run:<argv>`   | Run one exact command prefix, e.g. `run:npm test`     | Matched on parsed argv, not a shell string; no pipes, redirects or `sh -c` |
+| `full`         | Everything Full allows today                          | Only through a signed grant (section 5), never a flag alone |
+
+Rules:
+
+- Grants add up; they never widen each other. `edit:src/**` does not let the
+  agent run `git commit`.
+- There is no "Ask" level in `exec`. Ask means "show the person first", and
+  there is no person. Anything Ask would have shown becomes an approval stop
+  (section 2).
+- A grant can only narrow what the agent's own Deck profile allows. If the
+  agent is set to Edits in Deck, `exec` cannot give it `run:`.
+- Any grant above Read must arrive as a signed grant from the broker. Flags on
+  the command line only **select** from what that grant covers; they cannot
+  create authority. `--allow edit:docs/**` with no matching grant exits 10.
+
+## 2. Approval needed: exit, don't wait
+
+When the agent tries something its grants don't cover (an edit outside the
+glob, a command not on the list, a tool that would raise access), `exec`:
+
+1. Writes an `approval_required` event with what was asked, the tool, the
+   path or argv, and the thread id.
+2. Stops the turn (the same effect as `room_stop`), so the run does not hold
+   the thread's write slot while nobody is watching.
+3. Leaves the request visible in the Deck thread, marked
+   "Stopped: approval needed, no one to ask", so a person can see it later.
+4. Exits with code **20**.
+
+It never waits, never retries, and never approves. The caller decides what to
+do: widen the grant and run again, or send it to a person.
+
+There is no timeout-based fallback to "wait a bit for a human". A script that
+sometimes hangs is worse than one that fails clearly.
+
+## 3. Output: one JSON event per line
+
+Stdout carries only JSON lines (UTF-8, `\n`-terminated, one object per line).
+Stderr is for people and may change freely; nothing should parse it.
+
+Every event has:
+
+```json
+{"v":1,"type":"…","run":"<run id>","seq":0,"ts":"2026-11-29T18:04:05.123Z"}
+```
+
+- `v` is the schema version. New fields may be added within a version;
+  removing or renaming a field bumps it.
+- `seq` starts at 0 and increases by one, so a reader can spot a gap.
+- The **last** line is always `run_finished`, except when the process is
+  killed. A stream without `run_finished` means the run did not end cleanly.
+
+Event types:
+
+| `type`              | When                                   | Main fields |
+| ------------------- | -------------------------------------- | ----------- |
+| `run_started`       | Before the prompt is sent              | `thread`, `folder`, `agent`, `access`, `grant` (id or null) |
+| `step`              | Each agent work step (tool call, read, edit, command) | `kind`, `summary`, `path` or `argv` |
+| `message`           | Agent reply text, once per finished message | `text` |
+| `approval_required` | Section 2                              | `tool`, `path` or `argv`, `reason` |
+| `error`             | Something failed before or during the turn | `code`, `message` |
+| `run_finished`      | Always last                            | `exit`, `reason`, `usage` (tokens, cost if known) |
+
+Reply text arrives as whole messages, not token deltas. Callers of `exec`
+want the result, not a typing effect, and whole messages keep the stream
+small and easy to test. Deltas can be a later `--stream-text` flag if someone
+needs them.
+
+Step records come from the same source Deck already saves
+(`.steps.jsonl`), so what `exec` prints matches what the thread shows.
+
+## 4. Exit codes
+
+This list is fixed. New codes may be added only in unused numbers; existing
+numbers never change meaning.
+
+| Code | Meaning |
+| ---- | ------- |
+| 0    | Turn finished normally |
+| 1    | Turn failed: the agent or provider reported an error |
+| 2    | Usage error: bad flags, bad glob, unknown agent, no prompt |
+| 3    | Deck is not reachable (daemon down, socket missing, version mismatch) |
+| 4    | Provider not signed in, or out of quota |
+| 10   | Access refused: no grant, grant expired, used up, revoked, or doesn't cover the folder, agent or level asked for |
+| 20   | Approval needed (section 2) |
+| 30   | Time limit reached (`--timeout`, default 30 minutes); turn stopped |
+| 130  | Interrupted (SIGINT or SIGTERM); turn stopped |
+
+Every non-zero exit still writes `run_finished` with the same code first,
+unless the process could not start at all (code 2 before any output, or 3).
+
+## 5. How it fits with apex-provenance signed approvals
+
+The rule: **a person grants, the broker signs, the daemon checks, `exec`
+only presents.**
+
+```
+person (Deck UI or interactive signed CLI)
+   │  "allow agent X in folder F: edit:src/**, run:npm test, 20 runs, 7 days"
+   ▼
+provenance broker ── signs an exec grant receipt (Journal::issue, ui = true)
+   │
+   ▼
+apex exec --grant <id> …   (no terminal, no ability to sign)
+   │  presents the grant id with each run
+   ▼
+daemon ── claims the receipt through the broker (op "claim", fresh nonce)
+          checks folder, agent, level, expiry, run count
+          applies the grant to this one turn only
+```
+
+Details:
+
+- **Granting stays interactive.** A grant is created where receipts are
+  already created today: the installed Deck UI, or the signed, root-installed
+  `dev.apexdeck.cli` in a real terminal. `exec` itself has no way to create or
+  widen a grant.
+- **The grant is a normal broker receipt** whose command is a new
+  `exec_grant` entry binding: data dir, folder, agent, the grant list, expiry,
+  and a maximum run count. It goes through the same `issue` path, so it gets
+  the same uid, data dir, installation epoch and issuance id checks.
+- **Each run is a claim.** The daemon claims the grant through the broker with
+  a fresh nonce, the same way it claims submissions now. The journal counts
+  uses, so a grant for 20 runs stops at 20 even if the grant id leaks.
+  Expiry and revocation are checked at claim time.
+- **The grant raises access for one turn.** In `authority::access_effect`
+  terms, running with a grant is `Raises`, so it gets the same Linux
+  attestation and paired-device checks as any access raise. When the turn
+  ends, the thread's access returns to what it was.
+- **`exec` never touches the approval surface.** It never sends `room_decide`,
+  `room_answer`, `room_apply_access` or `room_set_plan`. Those stay behind the
+  existing receipt flow with a person present. That is why section 2 exits
+  instead of approving.
+- **Read runs skip all of this.** No grant, no broker call, no receipt. That
+  keeps the common "summarise / review / explain" case simple and keeps
+  unattended runs from becoming a reason to loosen the broker.
+- **Revoking** a grant is one action in Deck (and the interactive CLI). It
+  takes effect on the next claim; a run already in progress finishes its
+  current turn.
+- **Environment.** `exec` keeps the same `check_environment` refusal of
+  `APEX_*`, `DYLD_*`, `LD_PRELOAD` and similar overrides. Only the
+  terminal requirement is dropped, and only for the `exec` entry point.
+
+## Command shape
+
+```
+apex exec [--folder <path> | --thread <id>] [--agent <name>]
+          [--grant <id>] [--allow <grant>]... [--timeout <duration>]
+          <prompt | ->
+```
+
+- `--folder` creates a new thread in that folder; `--thread` continues an
+  existing one. One of them is required. The default for neither is an error
+  (exit 2), not "the current directory", so a script can't run in the wrong
+  place by accident.
+- `-` reads the prompt from stdin. That is the only stdin use.
+- With `--grant` and no `--allow`, the run gets everything the grant covers.
+  With `--allow`, it gets only the listed subset.
+
+## Not in scope
+
+- Approving, answering questions, Plan mode, multi-agent rooms, `/fork`,
+  `/export`.
+- Running more than one turn per invocation. A loop belongs in the caller.
+- Remote hosts. `exec` talks to the local daemon only in the first version.
+
+## Build order (for a later plan)
+
+1. Read-only `exec`: entry point, JSON events, exit codes 0/1/2/3/4/30/130.
+   No broker or daemon authority changes.
+2. Approval stop: exit 20 path and the "no one to ask" thread marker.
+3. Signed exec grants: `exec_grant` receipt, claim counting, revoke, Deck UI
+   to create one. This is the only part that touches apex-provenance and gets
+   the deeper permission review.
+
+## Open questions
+
+1. Should a stopped approval (section 2) be resumable from Deck, so a person
+   can approve it and let the turn continue? This spec stops the turn to free
+   the write slot; resuming would need the turn kept alive.
+2. Is a per-grant run count enough, or does the person also want a spend cap
+   per grant?
+3. Should grants be per agent, or may one grant cover several agents in the
+   same folder?
