@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { emptyCatalog, parseChatList, withListedRooms, promotedWork } from '../src/chatCatalog.ts';
 import React from 'react';
-import { reconcileWorkPanes, workPresentation } from '../src/workThreadMetadata.ts';
+import { discoverWorkspaces, reconcileWorkPanes, workPresentation } from '../src/workThreadMetadata.ts';
 import { withoutTrashedPanes, closeTrashedPanes } from '../src/threadTrash.ts';
 import { sidebarSections } from '../src/sidebarModel.ts';
 import { pruneOpenThreads, openKeyParts } from '../src/phone/openThreads.ts';
@@ -45,6 +45,7 @@ function phone(storage = new Map()) {
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key,value) => storage.set(key,value) },
     linkOfPane: pane => env.linkOf(env.session.workspaces.find(w => w.id === pane.workspaceId)?.hostId ?? 'local'),
     useState: init => [init(), () => {}],
+    discoverWorkspaces, workSpace: (host, path) => `chat-work:${host}:${path}`, folderName: path => path.split("/").pop(),
     reconcileWorkPanes, workPresentation, withoutTrashedPanes, closeTrashedPanes, sidebarSections,
     mergeAssistantPanes: panes => panes, linkOf: id => env.links.find(link => link.id === id),
     useMemo: fn => fn(), useEffect: fn => fn(),
@@ -67,6 +68,26 @@ test('actual phone saved Work presentation hides a missing folder and restores i
   p.env.catalog = listed([{cwdAvailable:true}], 2);
   assert.equal(p.render().sections.projects[0].panes[0].id, 'thread');
   assert.equal(p.env.session.panes.length, 1);
+});
+
+test('a phone paired only to the VPS groups rooms by project and includes empty projects', () => {
+  const p = phone();
+  p.env.session = null;
+  p.env.links = [{id:'vps', status:'online'}];
+  const rooms = [
+    {id:'one', kind:'work', cwd:'/srv/Apex-Deck'},
+    {id:'two', kind:'work', cwd:'/srv/worktrees/fix', projectCwd:'/srv/Apex-Deck'},
+    {id:'three', kind:'work', cwd:'/srv/arcane_trader'},
+  ];
+  p.env.catalog = withListedRooms(emptyCatalog(), 'vps', 'Server', parseChatList('vps', {rooms}), 1);
+  p.env.catalog.hosts.vps.projects = [{name:'Empty', path:'/srv/empty', removed:false, revision:1}];
+  p.render();
+  const {sections, panes} = p.render();
+  assert.equal(panes.find(pane => pane.id === 'two').mount, '/srv/worktrees/fix');
+  assert.deepEqual(Object.fromEntries(sections.projects.map(({workspace, panes}) => {
+    assert.equal(workspace.hostId, 'vps');
+    return [workspace.path, panes.map(p => p.id).sort()];
+  })), {'/srv/Apex-Deck':['one','two'], '/srv/arcane_trader':['three'], '/srv/empty':[]});
 });
 
 function vpsThreadFixture(macPanes = []) {

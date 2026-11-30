@@ -129,7 +129,7 @@ import { handOffChoices, handOffLabel, MORE_DETAILS, moreDetailsText, partQuote,
 import { applyHistoryChange, historyConfirmation, planHistoryChange, retryBot } from "../threadHistoryActions";
 import { failedLine, saveGoBackAlways, type GoBack } from "../revertConfirm";
 import { archivedDetail, foldChoice, machineNote, readFolds, threadState } from "./threadListRules";
-import { reconcileWorkPanes, workPresentation } from "../workThreadMetadata.ts";
+import { discoverWorkspaces, reconcileWorkPanes, workPresentation } from "../workThreadMetadata.ts";
 import { changeProject } from "../projectLifecycle.ts";
 import { closeTrashedPanes, withoutTrashedPanes } from "../threadTrash.ts";
 import { stepDraft } from "./stepDraft";
@@ -914,12 +914,15 @@ export function PhoneApp() {
   useEffect(() => {
     const previous = priorWorkCatalog.current;
     priorWorkCatalog.current = catalog;
-    if (!session) return;
-    const reconciled = reconcileWorkPanes(session.panes, session.workspaces, catalog, previous, (hostId) => linkOf(hostId)?.status === "online");
-    const nextPanes = closeTrashedPanes(reconciled, session.workspaces, catalog);
-    if (nextPanes === session.panes) return;
+    const saved = session?.workspaces ?? [];
+    const projects = discoverWorkspaces(saved, catalog, hostId => hostId !== "local" && linkOf(hostId)?.status === "online", workSpace, folderName);
+    if (!session && projects.length === 0) return;
+    const base: PhoneSession = session ?? { version: 1, workspaces: [], panes: [], profiles: [], macPaneIds: [], activeWorkspace: null, focusedPane: null, section: "threads" };
+    const reconciled = reconcileWorkPanes(base.panes, projects, catalog, previous, (hostId) => linkOf(hostId)?.status === "online");
+    const nextPanes = closeTrashedPanes(reconciled, projects, catalog);
+    if (nextPanes === base.panes && projects === saved) return;
     // Host metadata updates the phone's cache, never writes a stale layout back to the Mac.
-    const next = { ...session, panes: nextPanes };
+    const next = { ...base, workspaces: projects, panes: nextPanes };
     sessionRef.current = next;
     setSession(next);
     try { localStorage.setItem(SESSION_KEY, JSON.stringify(next)); } catch { /* memory still updates */ }
@@ -1008,7 +1011,19 @@ export function PhoneApp() {
   const openPane = pickOpenPane(panes, chatPlaces.panes, openId, openHost, sessionHost);
   const pendingWorkspace = workspaces.find((workspace) => workspace.id === pending?.workspaceId) ?? null;
   const viewingPending = pending !== null && openId === pending.id;
-  const pendingAgents = draftAgents(session?.profiles ?? [], pending?.agents);
+  const draftHostId = pendingWorkspace ? workspaceHost(pendingWorkspace) : null;
+  const needsHostProfiles = !!draftHostId && draftHostId !== "local" && !session?.profiles.length;
+  const [draftRoster, setDraftRoster] = useState<{ hostId: string; profiles: ParticipantConfig[] } | null>(null);
+  useEffect(() => {
+    if (!needsHostProfiles || !draftHostId || linkOf(draftHostId)?.status !== "online") return;
+    let live = true;
+    chatProfilesOn(draftHostId).then(rows => {
+      if (live) setDraftRoster({ hostId: draftHostId, profiles: rows.filter(row => row.ok).map(row => row.profile) });
+    }).catch(error => { if (live) setNotice(words(error)); });
+    return () => { live = false; };
+  }, [draftHostId, needsHostProfiles, onlineKey]);
+  const draftProfiles = draftRoster && needsHostProfiles && draftRoster.hostId === draftHostId ? draftRoster.profiles : session?.profiles ?? [];
+  const pendingAgents = draftAgents(draftProfiles, pending?.agents);
   const openWorkspace = viewingPending ? pendingWorkspace : workspaces.find((workspace) => workspace.id === openPane?.workspaceId) ?? chatPlaces.workspaces.find((workspace) => workspace.id === openPane?.workspaceId) ?? null;
   /** The open chat's row, when the open thread is a chat. Null for every Work thread. */
   const openChat = openPane && isChatSpace(openPane.workspaceId) && openPane.hostId ? findRoom(chatView, openPane.hostId, openPane.id) : null;
@@ -1019,7 +1034,7 @@ export function PhoneApp() {
   /** Where the open thread's draft, quotes and TL;DR are kept: its machine and its id, so a same-id thread
    *  on another machine never shares them. */
   const openKey = openPane ? threadKey(openPane, openHostId) : openId;
-  const openPath = openPane?.executionPath ?? openWorkspace?.path ?? "";
+  const openPath = openPane?.executionPath ?? openPane?.mount ?? openWorkspace?.path ?? "";
   const openLink = linkOf(openHostId) ?? hostOf(openWorkspace);
   const cardHost = phoneHost(openHostId);
   const cardConnection = cardHost?.connection.get();
@@ -3617,7 +3632,7 @@ export function PhoneApp() {
         {(menu?.kind === "draft-bots" || botPanel?.pull) && viewingPending && pending && (
           <Sheet title="Agents for this thread" pull={botPanel?.pull} onClose={() => { setMenu(null); setBotPanel(null); }}>
             <p className="ph-sheet-text">Choose who joins before the first message. These choices apply to this thread.</p>
-            <div className="ph-bot-list">{(session?.profiles ?? []).map(config => {
+            <div className="ph-bot-list">{draftProfiles.map(config => {
               const who = toPerson(config);
               const picked = pendingAgents.some(agent => agent.id === config.id);
               return <div className="ph-bot-entry" key={config.id}><div className="ph-bot-row">
@@ -3628,7 +3643,7 @@ export function PhoneApp() {
                 }}>{picked ? <Check size={18} /> : <Plus size={18} />}</button>
               </div></div>;
             })}</div>
-            {!(session?.profiles.length) && <p className="ph-sheet-text">No saved agents yet. Add one in Agents first.</p>}
+            {!draftProfiles.length && <p className="ph-sheet-text">No saved agents yet. Add one in Agents first.</p>}
             {!pendingAgents.length && <p className="ph-sheet-text ph-amber">Choose at least one agent to send a message.</p>}
             <button type="button" className="primary ph-wide" onClick={() => { setMenu(null); setBotPanel(null); }}>Done</button>
           </Sheet>
@@ -3730,12 +3745,12 @@ export function PhoneApp() {
                 <p className="ph-meta">{threadCount(count)}</p>
               </div>
               <MenuRow label="New thread here" onClick={() => startIn(menuProject)} />
-              <MenuRow label={menuProject.pinned ? "Unpin project" : "Pin project"} onClick={() => {
+              {!menuProject.id.startsWith("chat-work:") && <MenuRow label={menuProject.pinned ? "Unpin project" : "Pin project"} onClick={() => {
                 saveSession((current) => ({ ...current, workspaces: current.workspaces.map((item) => item.id === menuProject.id ? { ...item, pinned: item.pinned ? undefined : true } : item) })).catch((error) => setNotice(words(error)));
                 setMenu(null);
-              }} />
+              }} />}
               {menuProject.path && <MenuRow label="Copy folder path" detail={folderCopyText(menuProject.path)} onClick={() => { copyPath(menuProject.path); setMenu(null); }} />}
-              <MenuRow label="Remove project…" danger onClick={() => setMenu({ kind: "remove", id: menuProject.id })} />
+              {!menuProject.id.startsWith("chat-work:") && <MenuRow label="Remove project…" danger onClick={() => setMenu({ kind: "remove", id: menuProject.id })} />}
             </Sheet>
           );
         })()}
