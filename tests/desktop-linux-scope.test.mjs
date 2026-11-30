@@ -72,3 +72,22 @@ test('Linux submissions reject the other channel even with a valid signature',as
   assert.equal((await provenance.attestFrame(frame,{...options,issue:receipt(channel.DOMAIN)})).cmd,'provenance_execute');
   await assert.rejects(provenance.attestFrame(frame,{...options,issue:receipt(foreignDomain)}),/Receipt does not match/);
 });
+
+test('room creation retries transient Linux readiness before issuing one submission',async()=>{
+  const frame={id:1,cmd:'room_create',args:{}};
+  const ops=[];
+  const nonces=new Set();
+  const send=async request=>{
+    ops.push(request.op);
+    if(request.op==='scope'){
+      nonces.add(request.nonce);
+      if(nonces.size===1)throw new Error('Installed daemon readiness probe failed');
+      return envelope(scope(request.nonce));
+    }
+    return envelope({domain:channel.DOMAIN,kind:'submission',receipt:{uid:1000,dataDir:'/home/dev/deck',command:request.command,installationEpoch:7}});
+  };
+  const result=await provenance.attestFrame(frame,{platform:'linux',uid:1000,publicKey,issue:send});
+  assert.equal(result.cmd,'provenance_execute');
+  assert.deepEqual(ops,['scope','scope','issue']);
+  assert.equal(nonces.size,2);
+});

@@ -14,7 +14,7 @@ export function authorityPaths(platform=process.platform){
 }
 export const {root:ROOT,socket:SOCKET}=authorityPaths();
 const LIMIT=1024*1024;
-export const protectedCommands=new Set(['agent_profile_save','provider_setup_begin','backend_stop','computer_set_enabled','computer_set_app_prompts','computer_set_action_labels','computer_setup','assistant_message','assistant_task_action','personal_send','personal_admin_trust_set','personal_admin_execute','personal_admin_undo','personal_ship','personal_decide_always','personal_decide','room_post','room_post_to','room_turn','room_decide','room_answer','personal_create','personal_configure','personal_workspace_configure','personal_handoff_select','personal_handoff_control','personal_project_delegate','personal_project_delegate_ui','personal_project_propose_ui','personal_avatar_generate','personal_avatar_cancel','personal_permission_set','personal_rule_add','personal_rule_remove','personal_machine_link','personal_machine_unlink','personal_machine_claim','personal_machine_allow','personal_pause','personal_cancel','personal_task_lifecycle','project_task_lifecycle','personal_todo','personal_archive','personal_reply_cancel','personal_schedule_cancel','personal_browser_session','room_set_trashed','room_create','room_import','room_fork','chat_promote','room_update_participant','room_add_participant','room_remove_participant','room_set_options','room_forget_allowed','room_set_plan','room_thread_git_action','room_runner_start','room_runner_action','room_mount','personal_memory_add','personal_memory_correct','personal_memory_forget','project_memory_save','project_memory_forget','project_memory_stage','project_memory_promote','legacy_import_apply','devices_add','pair_approve','search_open']);
+export const protectedCommands=new Set(['agent_profile_save','provider_setup_begin','backend_stop','computer_set_enabled','computer_set_app_prompts','computer_set_action_labels','computer_setup','assistant_message','assistant_task_action','personal_send','personal_admin_trust_set','personal_admin_execute','personal_admin_undo','personal_ship','personal_decide_always','personal_decide','room_post','room_post_to','room_turn','room_decide','room_answer','personal_create','personal_configure','personal_workspace_configure','personal_handoff_select','personal_handoff_control','personal_project_delegate','personal_project_delegate_ui','personal_project_propose_ui','personal_avatar_generate','personal_avatar_cancel','personal_permission_set','personal_rule_add','personal_rule_remove','personal_machine_link','personal_machine_unlink','personal_machine_claim','personal_machine_allow','personal_pause','personal_cancel','personal_task_lifecycle','project_task_lifecycle','personal_todo','personal_archive','personal_reply_cancel','personal_schedule_cancel','personal_browser_session','room_set_trashed','room_create','room_import','room_fork','chat_promote','room_update_participant','room_add_participant','room_remove_participant','room_set_options','room_forget_allowed','room_set_plan','room_thread_git_action','room_runner_start','room_runner_action','room_mount','personal_memory_add','personal_memory_correct','personal_memory_forget','project_memory_save','project_memory_forget','project_memory_stage','project_memory_promote','legacy_import_apply','devices_add','pair_approve','search_open','refresh_tool_servers']);
 
 // Open on the Mac. On Linux the engine refuses them from the local socket
 // (they can raise access), so the broker-launched window proves them with a
@@ -28,7 +28,7 @@ export function needsAttestation(cmd, remote = false) {
   if (typeof cmd !== 'string') return false;
   // search_open: this Mac's receipt means nothing to another machine, which
   // checks the connection itself (a paired device, or it asks to be paired).
-  if (remote && (cmd.startsWith('room_') || ['devices_add', 'pair_approve', 'personal_browser_session', 'search_open'].includes(cmd))) return false;
+  if (remote && (cmd.startsWith('room_') || ['devices_add', 'pair_approve', 'personal_browser_session', 'search_open','refresh_tool_servers'].includes(cmd))) return false;
   return protectedCommands.has(cmd);
 }
 
@@ -137,6 +137,23 @@ export async function linuxIdentity({uid=process.getuid?.(),publicKey=protectedP
   return value;
 }
 
+// Retry only the read-only scope challenge. The caller submits its command once.
+export async function probeLinuxIdentity(options, {
+  identity = linuxIdentity,
+  attempts = 3,
+  wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
+} = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await identity(options);
+    } catch (error) {
+      const transient = ['Installed daemon readiness probe failed', 'Installed daemon readiness probe timed out'].includes(error.message);
+      if (!transient || attempt >= attempts) throw error;
+      await wait(500);
+    }
+  }
+}
+
 // Close this process to other programs, its own user's included, before it can
 // approve anything. The service refuses a client that isn't closed.
 export function protectWindowsProcess(run=execFileSync){
@@ -158,7 +175,7 @@ export async function attestFrame(frame,{dataDir,uid=process.getuid?.(),publicKe
   let linuxScope;
   if(platform==='linux') {
     rawKey??=protectedPublicKey({platform});
-    linuxScope=await linuxIdentity({uid,publicKey:rawKey,send,dataDir});
+    linuxScope=await probeLinuxIdentity({uid,publicKey:rawKey,send,dataDir});
     if(linuxScope.role!=='app')throw new Error('Protected Linux submissions require the broker-launched installed UI.');
     dataDir=linuxScope.dataDir;
   }

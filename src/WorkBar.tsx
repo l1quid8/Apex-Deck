@@ -68,13 +68,17 @@ function Searchable<T>({ label, placeholder, items, keyOf, matches, row, onPick,
   </>;
 }
 
-export function WorkBar({ work, attachedCount, files, tools, toolsWhere, canCopyFolder, onAttach, onCopyFolder, onTool }: {
+export function WorkBar({ work, attachedCount, files, tools, toolsWhere, toolsLastChecked, toolsError, refreshingTools, onRefreshTools, canCopyFolder, onAttach, onCopyFolder, onTool }: {
   work: WorkContext;
   attachedCount: number;
   files: RecentFile[];
   tools: WorkTool[];
   /** "on Hetzner-EU" or "on This Mac", for the Tools heading. */
   toolsWhere: string;
+  toolsError?: string;
+  toolsLastChecked?: string | null;
+  refreshingTools?: boolean;
+  onRefreshTools?(): void;
   canCopyFolder: boolean;
   onAttach(path: string): void;
   onCopyFolder(): void;
@@ -199,14 +203,24 @@ export function WorkBar({ work, attachedCount, files, tools, toolsWhere, canCopy
     <div className="proj-picker tools-pop" role="dialog" aria-label="Tools">
       <Searchable label="Search tools" placeholder="Search tools…" items={tools} keyOf={(t) => `${t.bot}:${t.token}`}
         matches={(t, q) => `${t.label} ${t.token} ${t.bot}`.toLowerCase().includes(q.trim().toLowerCase())}
-        none={tools.length ? "No tools match." : "The agents here have no servers, apps or plugins yet."}
+        none={tools.length ? "No tools match." : "No tools found."}
         onPick={(t) => { close(); onTool(t.token); }}
         row={(t, lit) => (
           <button className={`pk-row ${lit ? "hl" : ""}`} role="option" aria-selected={false} onClick={() => { close(); onTool(t.token); }}>
             <Glyph name="plug" size={15} /><span className="nm">{t.label}</span><span className="host mono">!{t.token}</span><span className="end">{t.bot}</span>
           </button>
         )}>
-        <div className="pop-head">From the agents in this thread, {toolsWhere}</div>
+        <div className="pop-head">
+          From the agents in this thread, {toolsWhere}
+          {toolsError && <div role="status">{toolsError}</div>}
+          {toolsLastChecked && <div className="pop-meta">{toolsLastChecked}</div>}
+        </div>
+        {onRefreshTools && <div className="foot">
+          <button type="button" className="pk-row" disabled={refreshingTools} onClick={() => onRefreshTools()}>
+            <Glyph name="refresh" size={14} style={refreshingTools ? { animation: "spin 1s linear infinite" } : undefined} />
+            <span>{refreshingTools ? "Refreshing tools…" : "Refresh tools"}</span>
+          </button>
+        </div>}
       </Searchable>
     </div>
   );

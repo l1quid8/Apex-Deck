@@ -745,11 +745,7 @@ pub async fn list_servers(
                 }
             };
 
-            let (servers, plugins) = tokio::join!(
-                run_jailed(&["mcp", "list"]),
-                tokio::time::timeout(Duration::from_secs(15), run_jailed(&["plugin", "list", "--json"]))
-            );
-            let output = servers.map_err(|e| format!("Couldn't list Claude tool servers: {e}"))?;
+            let output = run_jailed(&["mcp", "list"]).await?;
             if !output.status.success() {
                 return Err("Couldn't list Claude tool servers".into());
             }
@@ -758,15 +754,7 @@ pub async fn list_servers(
                     .into_iter()
                     .map(Into::into)
                     .collect();
-            let plugins = plugins.ok().and_then(Result::ok).filter(|o| o.status.success()).map(|o| {
-                crate::mcp::claude_plugins(&String::from_utf8_lossy(&o.stdout), cwd.as_deref())
-            });
-            for name in plugins.unwrap_or_default() {
-                let entry = apex_core::server_request::ToolServer::from(name);
-                if !entries.iter().any(|known| known.token == entry.token) {
-                    entries.push(entry);
-                }
-            }
+            append_host_plugins(&mut entries, cwd.as_deref().map(std::path::Path::new));
             return Ok(entries);
         }
         #[cfg(not(target_os = "linux"))]
@@ -806,6 +794,63 @@ pub async fn list_servers(
         let entry = apex_core::server_request::ToolServer::from(name);
         if !entries.iter().any(|known| known.token == entry.token) {
             entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
+/// The Linux jail has a temporary home. Display plugin metadata from the
+/// host registry consistently, without introducing plugins into the jail.
+pub(crate) fn append_host_plugins(entries: &mut Vec<apex_core::server_request::ToolServer>, cwd: Option<&std::path::Path>) {
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| crate::catalog::claude_config()?.parent().map(|dir| dir.join(".claude")));
+    if let Some(dir) = dir {
+        for name in crate::mcp::configured_claude_plugins(&dir, cwd) {
+            let plugin = apex_core::server_request::ToolServer::from(name);
+            if !entries.iter().any(|entry| entry.token == plugin.token) {
+                entries.push(plugin);
+            }
+        }
+    }
+}
+
+/// Passive Claude tool inventory: reads MCP server names from `~/.claude.json`
+/// and `<cwd>/.mcp.json` on disk, and queries `claude plugin list --json`
+/// (which reads the local plugin registry without connecting to MCP servers or
+/// opening OAuth flows). Never runs `claude mcp list`.
+pub async fn list_servers_passive(
+    cwd: Option<String>,
+    path: Option<String>,
+) -> Result<Vec<apex_core::server_request::ToolServer>, String> {
+    let user_config = crate::catalog::claude_config();
+    let cwd_for_fs = cwd.as_ref().map(std::path::PathBuf::from);
+    #[cfg(unix)]
+    let jailed = crate::linux_jail::should_jail(apex_core::Access::Read);
+    #[cfg(not(unix))]
+    let jailed = false;
+    let mut entries = tokio::task::spawn_blocking(move || {
+        let config_parent = user_config.as_deref().and_then(std::path::Path::parent);
+        let mut entries = crate::mcp::claude_configured_servers(config_parent, cwd_for_fs.as_deref());
+        if jailed {
+            append_host_plugins(&mut entries, cwd_for_fs.as_deref());
+        }
+        entries
+    }).await.map_err(|e| format!("Couldn't read Claude tool config: {e}"))?;
+    if jailed { return Ok(entries); }
+
+    let mut command = tokio::process::Command::new(crate::executable::program("claude", path.as_deref()));
+    if let Some(path) = &path { command.env("PATH", path); }
+    if let Some(cwd) = &cwd { command.current_dir(cwd); }
+    command.args(["plugin", "list", "--json"]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let plugin_output = tokio::time::timeout(Duration::from_secs(15), command.output()).await.ok().and_then(Result::ok);
+
+    if let Some(output) = plugin_output.filter(|o| o.status.success()) {
+        for name in crate::mcp::claude_plugins(&String::from_utf8_lossy(&output.stdout), cwd.as_deref()) {
+            let entry = apex_core::server_request::ToolServer::from(name);
+            if !entries.iter().any(|known| known.token == entry.token) {
+                entries.push(entry);
+            }
         }
     }
     Ok(entries)

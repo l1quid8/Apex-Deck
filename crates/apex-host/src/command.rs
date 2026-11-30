@@ -178,6 +178,8 @@ pub enum Command {
     StartupFolders {},
     AgentsDetect {},
     ListToolServers { room: String, agent: String },
+    ToolInventory { room: String, agent: String },
+    RefreshToolServers { room: String, agent: String },
     PtySpawn { id: String, agent: Option<String>, cwd: Option<String>, #[serde(default)] name: Option<String>, cols: u16, rows: u16 },
     PtyList { #[serde(default)] query: Option<String> },
     PtyRename { id: String, name: String },
@@ -402,7 +404,7 @@ impl Command {
             // same proof as acting for the person. It is not on the terminal
             // surface: a same-user socket peer on Linux (SSH, the terminal
             // app, a Full-access agent) cannot open it; a paired device can.
-            SearchOpen { .. } => Policy::PROTECTED,
+            SearchOpen { .. } | RefreshToolServers { .. } => Policy::PROTECTED,
             // Open at this gate, and useless without a grant: the search
             // module refuses both before any store is read.
             Search { .. } | SearchCancel { .. } => Policy::OPEN,
@@ -417,7 +419,7 @@ impl Command {
             // Artifacts
             ArtifactsLoad { .. } | ArtifactsSave { .. } | AnswersLoad { .. } | AnswerSave { .. } | ArtifactExport { .. } => Policy::OPEN,
             // Room
-            RoomSteps { .. } | RoomDelete { .. } | ListToolServers { .. } | RoomDiff { .. } | RoomGitStatus { .. } | RoomGitAction { .. } | RoomState { .. } | RoomReplyDecision { .. } | RoomReplyDecisionDismiss { .. } | PersonalShipOffers { .. }
+            RoomSteps { .. } | RoomDelete { .. } | ListToolServers { .. } | ToolInventory { .. } | RoomDiff { .. } | RoomGitStatus { .. } | RoomGitAction { .. } | RoomState { .. } | RoomReplyDecision { .. } | RoomReplyDecisionDismiss { .. } | PersonalShipOffers { .. }
             | RoomTargets { .. } | RoomRefreshPlans { .. } | RoomApplyAccess { .. } | RoomPostTo { .. } | PostCapabilities { .. } | VoiceCapabilities { .. }
             | RoomStopRequest { .. } | RoomTurn { .. } | RoomStop { .. } | RoomClear { .. } | RoomRewind { .. } | RoomRevertPlan { .. } | RoomRevert { .. }
             | RoomPin { .. } | RoomUnpin { .. } | RoomCompact { .. } | RoomCurate { .. } | RoomCurateUndo { .. } | RoomClose { .. } | RoomBotModels { .. }
@@ -969,6 +971,8 @@ impl Host {
             StartupFolders {} => reply(self.startup_folders()),
             AgentsDetect {} => reply(self.agents_detect()),
             ListToolServers { room, agent } => reply(self.list_tool_servers(room, agent).await?),
+            ToolInventory { room, agent } => reply(self.tool_inventory(room, agent).await?),
+            RefreshToolServers { room, agent } => reply(self.refresh_tool_servers(room, agent).await?),
             PtySpawn { id, agent, cwd, name, cols, rows } => reply(self.pty_spawn(id, agent, cwd, name, cols, rows)?),
             PtyList { query } => reply(self.pty_list(query)),
             PtyRename { id, name } => reply(self.pty_rename(id, name)?),
@@ -1283,6 +1287,7 @@ mod tests {
         let error = runtime.block_on(host.call(proposal)).unwrap_err();
         assert!(error.contains("protected provenance receipt"), "{error}");
         for value in [
+            json!({"cmd":"refresh_tool_servers","args":{"room":"r","agent":"claude"}}),
             json!({"cmd":"room_runner_start","args":{"id":"r","requestId":"forged","runner":{"schemaVersion":1,"kind":"goal","objective":"unauthorized","workers":["w"],"limits":{"schemaVersion":1,"maxTurns":1,"maxInvocations":1,"lifetimeMs":60000}}}}),
             json!({"cmd":"room_runner_action","args":{"id":"r","runnerId":"r","expectedRevision":1,"requestId":"forged-action","action":{"action":"resume"}}}),
         ] {
@@ -1471,7 +1476,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 261);
+        assert_eq!(names.len(), 263);
         for name in [
             "design_read",
             "design_save",

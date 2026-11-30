@@ -1,4 +1,4 @@
-import {linuxIdentity, issue, protectedPublicKey} from './provenance.mjs';
+import {linuxIdentity, probeLinuxIdentity, issue, protectedPublicKey} from './provenance.mjs';
 import {channel} from './channel.mjs';
 import {randomBytes, createPublicKey, verify} from 'node:crypto';
 import path from 'node:path';
@@ -6,20 +6,8 @@ import path from 'node:path';
 export async function resolveLinuxLaunch({plan,bundle,identity=linuxIdentity,dataDir,wait=ms=>new Promise(resolve=>setTimeout(resolve,ms))}) {
   if(!plan.protectedInstallationDetected)return plan;
   try {
-    let scope;
-    // A restarting engine can still be loading its protected documents when
-    // the broker first probes it. Yield between read-only discovery attempts
-    // so startup can make progress; no submission or launch is replayed.
-    // About a minute: an arm64 engine took 26 s to listen after a restart,
-    // and giving up shows a "requires repair" box for a healthy install.
-    const attempts=120;
-    for(let attempt=0;attempt<attempts;attempt++) {
-      try { scope=await identity({dataDir});break; }
-      catch(error) {
-        if(attempt===attempts-1 || !['Installed daemon readiness probe failed','Installed daemon readiness probe timed out'].includes(error.message))throw error;
-        await wait(500);
-      }
-    }
+    // A newly started arm64 engine can take tens of seconds to listen.
+    const scope=await probeLinuxIdentity({dataDir},{identity,wait,attempts:120});
     if(scope.role==='app') {
       if(bundle!==path.posix.join(scope.tree,'resources/app.asar'))throw new Error('The supervised UI does not match the installed bundle.');
       return {...plan,kind:'run',daemon:path.posix.join(scope.tree,'resources/bin/apex-daemon'),dataDir:scope.dataDir,scope,protectedSubmissionError:undefined,notice:undefined};
@@ -45,7 +33,7 @@ export async function launchLinuxUI({scope,env=process.env,send=issue,publicKey=
 export async function linuxLocalDaemon({ plan, startPortable, identity=linuxIdentity }) {
   if (plan.protectedInstallationDetected) {
     if(plan.scope?.role==='app' && !plan.protectedSubmissionError) {
-      const current=await identity({dataDir:plan.dataDir});
+      const current=await probeLinuxIdentity({dataDir:plan.dataDir},{identity});
       for(const field of ['uid','dataDir','tree','epoch','manifestSha256','brokerInstance'])if(current[field]!==plan.scope[field])throw new Error('Installed Linux scope changed; relaunch the UI.');
       if(current.role!=='app' || current.daemonPid===null)throw new Error('Installed Linux engine is unavailable; repair the service.');
       return {socket:current.daemonEndpoint,owned:false,child:null,alive:()=>true,stop:async()=>{}};

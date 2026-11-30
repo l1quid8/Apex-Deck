@@ -1,6 +1,6 @@
 import type { HostCommandArgs } from "./daemon/requests.ts";
 import type { AnswerSaveResult, AnswersFile, InputValues } from "./interactiveAnswers/contract.ts";
-import type { ToolServer } from "./types";
+import type { ToolInventorySnapshot, ToolServer } from "./types";
 // Everything the UI needs from the desktop shell goes through this
 // interface. In the Electron app it talks to apex-daemon (electronShell.ts).
 // In a plain browser (npm run dev alone) it falls back to a small stand-in so the UI
@@ -38,6 +38,8 @@ export interface Backend {
   /** True when running in a browser with no desktop shell behind it. */
   demo: boolean;
   listToolServers(room: string, agent: string): Promise<ToolServer[]>;
+  toolInventory?(room: string, agent: string): Promise<ToolInventorySnapshot>;
+  refreshToolServers?(room: string, agent: string): Promise<ToolInventorySnapshot>;
   detectAgents(): Promise<AgentInfo[]>;
   pickFolder(): Promise<string | null>;
   /** Ask for one folder or file, for a setting. */
@@ -689,6 +691,8 @@ function demoBackend(): Backend {
   return {
     demo: true,
     listToolServers: async () => ["x-mcp", "hyperliquid", "computer-use"].map(token => ({token, label: token, aliases: []})),
+    toolInventory: async () => ({ servers: ["x-mcp", "hyperliquid", "computer-use"].map(token => ({token, label: token, aliases: []})), checked_at_ms: Date.now(), source: "live" }),
+    refreshToolServers: async () => ({ servers: ["x-mcp", "hyperliquid", "computer-use"].map(token => ({token, label: token, aliases: []})), checked_at_ms: Date.now(), source: "live" }),
     detectAgents: async () => [
       { key: "claude", label: "Claude Code", program: "claude", found: true },
       { key: "codex", label: "Codex", program: "codex", found: true },
