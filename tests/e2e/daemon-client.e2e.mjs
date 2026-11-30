@@ -9,6 +9,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { DaemonClient } from '../../src/daemon/client.ts';
+import { resolveDraftRoster, draftAgents } from '../../src/phone/agentEdit.ts';
 import { socketLink } from './link.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -92,7 +93,7 @@ test('a client chats, resumes after a drop mid-turn, and is told to resync after
   await until('the resync', () => statuses.at(-1) === 'resync');
 });
 
-test('VPS-only first send authenticates using the profile selected from its redacted phone roster', { timeout: 30000 }, async t => {
+test('VPS first send uses its saved credential with the Mac offline and its roster cached', { timeout: 30000 }, async t => {
   const data = fs.mkdtempSync('/tmp/ade-vps-');
   const daemon = await serve(data, { ...process.env, DECK_TEST_PROFILE_KEY: 'fixture-token' });
   const phone = new DaemonClient(() => socketLink(path.join(data, 'daemon.sock')));
@@ -124,12 +125,18 @@ test('VPS-only first send authenticates using the profile selected from its reda
   const { profiles } = await phone.call('chat_profiles');
   assert.equal(profiles[0].chatOk, true);
   assert.equal(profiles[0].profile.backend.api_key_env, null);
+  const cachedMac = [{ id: 'api', display_name: 'Mac API', backend: { ...backend, api_key_env: 'MAC_ONLY_KEY' } }];
+  const redacted = profiles.map(row => row.profile);
+  assert.deepEqual(resolveDraftRoster('vps', cachedMac, null), { profileHostId: 'vps', profiles: [] });
+  assert.deepEqual(resolveDraftRoster('vps', cachedMac, { hostId: 'another-vps', profiles: redacted }).profiles, []);
+  const selected = draftAgents(resolveDraftRoster('vps', cachedMac, { hostId: 'vps', profiles: redacted }).profiles);
+  assert.deepEqual(selected, redacted);
   const cwd = path.join(data, '..', path.basename(data) + '-project');
   fs.mkdirSync(cwd);
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
   const id = 'first-send';
   await assert.rejects(phone.call('room_create', { id, cwd, options, participants: { profiles: ['deleted'] } }), /no saved agent/);
-  await phone.call('room_create', { id, cwd, options, participants: { profiles: [profiles[0].profile.id] } });
+  await phone.call('room_create', { id, cwd, options, participants: { profiles: selected.map(profile => profile.id) } });
   await phone.call('room_post', { id, text: '@api hello' });
   const { snapshot } = await phone.call('room_state', { id });
   assert.equal(snapshot.transcript.at(-1).text, 'Authenticated reply');

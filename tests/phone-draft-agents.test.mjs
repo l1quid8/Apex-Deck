@@ -31,11 +31,14 @@ test('the first Send creates the room with the chosen agents and an empty select
   const create = new Function('env', `with(env){return (async()=>{${code}})()}`);
   for (const [machine, picked] of [['mac', ['jigga']], ['vps', ['jigga','null']], ['mac', []], ['old-vps', ['jigga']]]) {
     const profiles = [{id:'null',backend:{kind:'agent'}}, {id:'jigga',backend:{kind:'open_ai_compatible',api_key_env:null}}];
+    const cachedMac = profiles.map(profile => ({ ...profile, backend: { ...profile.backend, api_key_env: 'MAC_ONLY_KEY' } }));
+    const hostId = machine === 'mac' ? 'local' : machine;
+    const { profileHostId, profiles: draftProfiles } = agentEdit.resolveDraftRoster(hostId, cachedMac, { hostId, profiles });
     const opened = [];
     const env = {
       openWorkspace:{id:"ws"}, canStartOn:()=>({ok:true}), viewingPending:true, pending:{id:'draft',workspaceId:'ws',agents:picked},
-      pendingAgents:agentEdit.draftAgents(profiles,picked), pendingRoomIds:{current:{}},
-      pane:null, participants:[], transcriptLength:0, serverCatalog:machine === 'vps', needsHostProfiles:machine !== 'mac',
+      pendingAgents:agentEdit.draftAgents(draftProfiles,picked), pendingRoomIds:{current:{}},
+      pane:null, participants:[], transcriptLength:0, serverCatalog:machine === 'vps', profileHostId,
       host:{supports:cap => machine === 'vps' && cap === 'work_profile_ids_v1', backend:{call:async (method,args)=>{
         if (method === 'room_create') {
           assert.deepEqual(args.participants,{profiles:picked});

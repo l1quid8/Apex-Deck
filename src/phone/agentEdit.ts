@@ -20,6 +20,16 @@ import { mediaKind } from "../media.ts";
 /** What the sheet edits. The Mac's form has more; these are the ones that pay for themselves on a phone. */
 export type AgentDraft = { name: string; brief: string; access: Access; model: string; effort: string; speed: string };
 
+/** A VPS draft waits for its own roster, including when a Mac roster is cached. */
+export function resolveDraftRoster(
+  hostId: string | null,
+  macProfiles: ParticipantConfig[] | undefined,
+  roster: { hostId: string; profiles: ParticipantConfig[] } | null,
+) {
+  if (!hostId || hostId === "local") return { profileHostId: null, profiles: macProfiles ?? [] };
+  return { profileHostId: hostId, profiles: roster?.hostId === hostId ? roster.profiles : [] };
+}
+
 /** An untouched draft starts with the first saved agent. Explicit picks, including none, stay explicit. */
 export function draftAgents(profiles: readonly ParticipantConfig[], picked?: readonly string[]): ParticipantConfig[] {
   if (picked === undefined) return profiles.slice(0, 1);

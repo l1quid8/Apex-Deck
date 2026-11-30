@@ -114,7 +114,7 @@ import { PhoneArtifacts } from "./ArtifactSheet";
 import { LockRow } from "./LockRow";
 import { deleteThreadGate, deleteThreadWords, removeThreadFrom } from "./threadDelete";
 import { AgentSheet } from "./AgentSheet";
-import { draftAgents, removeAgent, saveAgentDraft, type AgentSave } from "./agentEdit";
+import { draftAgents, resolveDraftRoster, removeAgent, saveAgentDraft, type AgentSave } from "./agentEdit";
 import { createPhoneChatDelivery } from "./phoneChatDelivery";
 import { carriedEntry } from "../threadState";
 import { leftBehindWords, type ChatDeliveryStatus } from "../chatDelivery";
@@ -1012,17 +1012,16 @@ export function PhoneApp() {
   const pendingWorkspace = workspaces.find((workspace) => workspace.id === pending?.workspaceId) ?? null;
   const viewingPending = pending !== null && openId === pending.id;
   const draftHostId = pendingWorkspace ? workspaceHost(pendingWorkspace) : null;
-  const needsHostProfiles = !!draftHostId && draftHostId !== "local" && !session?.profiles.length;
   const [draftRoster, setDraftRoster] = useState<{ hostId: string; profiles: ParticipantConfig[] } | null>(null);
+  const { profileHostId, profiles: draftProfiles } = resolveDraftRoster(draftHostId, session?.profiles, draftRoster);
   useEffect(() => {
-    if (!needsHostProfiles || !draftHostId || linkOf(draftHostId)?.status !== "online") return;
+    if (!profileHostId || linkOf(profileHostId)?.status !== "online") return;
     let live = true;
-    chatProfilesOn(draftHostId).then(rows => {
-      if (live) setDraftRoster({ hostId: draftHostId, profiles: rows.filter(row => row.ok).map(row => row.profile) });
+    chatProfilesOn(profileHostId).then(rows => {
+      if (live) setDraftRoster({ hostId: profileHostId, profiles: rows.filter(row => row.ok).map(row => row.profile) });
     }).catch(error => { if (live) setNotice(words(error)); });
     return () => { live = false; };
-  }, [draftHostId, needsHostProfiles, onlineKey]);
-  const draftProfiles = draftRoster && needsHostProfiles && draftRoster.hostId === draftHostId ? draftRoster.profiles : session?.profiles ?? [];
+  }, [profileHostId, onlineKey]);
   const pendingAgents = draftAgents(draftProfiles, pending?.agents);
   const openWorkspace = viewingPending ? pendingWorkspace : workspaces.find((workspace) => workspace.id === openPane?.workspaceId) ?? chatPlaces.workspaces.find((workspace) => workspace.id === openPane?.workspaceId) ?? null;
   /** The open chat's row, when the open thread is a chat. Null for every Work thread. */
@@ -1999,8 +1998,8 @@ export function PhoneApp() {
         const made = previous?.workspaceId === pending.workspaceId ? previous : { id: `pane-${crypto.randomUUID()}`, workspaceId: pending.workspaceId, kind: "chat" as const, title: "New thread" };
         pendingRoomIds.current[pending.id] = made;
         // Open the room before saving or showing it, so a second open keeps the chosen agents.
-        const useHostProfiles = needsHostProfiles && host.supports("work_profile_ids_v1");
-        if (needsHostProfiles && !useHostProfiles && pendingAgents.some(agent => agent.backend.kind === "open_ai_compatible")) {
+        const useHostProfiles = profileHostId && host.supports("work_profile_ids_v1");
+        if (profileHostId && !useHostProfiles && pendingAgents.some(agent => agent.backend.kind === "open_ai_compatible")) {
           throw new Error("Update the VPS helper to start a Work thread with a saved API agent. Your draft is still here.");
         }
         const snapshot = useHostProfiles
