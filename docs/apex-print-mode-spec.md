@@ -73,6 +73,44 @@ Rules:
   the command line only **select** from what that grant covers; they cannot
   create authority. `--allow edit:docs/**` with no matching grant exits 10.
 
+## 1a. One daemon command runs the turn
+
+Today's commands can't run a Read turn safely without a person:
+
+- `RoomCreate` is `Policy::PROTECTED_TERMINAL` (`command.rs`), so making a new
+  thread needs a broker receipt, which an unattended run can't get.
+- `RoomPost` is open, but it runs the turn at the thread's **saved** access.
+  `apex -p --thread <id>` on a thread saved at Edits or Full would run at that
+  level. That breaks "starts at Read".
+- Changing access first (`room_apply_access`) is the approval surface, which
+  `apex -p` must never touch (section 5), and it would change the saved
+  setting a person chose.
+
+So `apex -p` sends one new daemon command and nothing else:
+
+```
+PrintTurn { folder | thread, agent, prompt, grant: Option<id>, allow: Vec<grant> }
+```
+
+- **Admission.** `Policy::OPEN_TERMINAL`, like `RoomPost`. It is safe to leave
+  open because it can't raise access on its own: with no `grant` the turn is
+  Read; with a `grant` the daemon checks the ledger (section 5) before the
+  turn starts. The client never sends an access level.
+- **Access is set for this turn only, inside the daemon.** The turn runs at
+  Read, or at what the grant and `allow` cover, whatever the thread is saved
+  at. The saved access is never read as the turn's access and never written.
+  A thread saved at Read is not raised; a thread saved at Full is not used at
+  Full.
+- **New threads.** With no `--thread`, the daemon creates the thread itself,
+  saved at Read, with the one agent and the folder as its `cwd`. This is not
+  `RoomCreate` and takes no receipt: a Read thread with one agent grants
+  nothing. It is shown in Deck as a print-mode thread.
+- **Existing threads.** `--thread` must name a thread in the same folder that
+  has the named agent and is not an assistant task thread (those already need
+  a receipt to post to). Anything else exits 10.
+- **Write slot.** `PrintTurn` waits for the thread's write slot like any turn,
+  bounded by `--timeout` (exit 30). It never stops another turn.
+
 ## 2. Approval needed: exit, don't wait
 
 When the agent tries something its grants don't cover (an edit outside the
@@ -222,8 +260,9 @@ Details:
   exits 10.
 - **The grant raises access for one turn.** In `authority::access_effect`
   terms, running with a grant is `Raises`, so it gets the same Linux
-  attestation and paired-device checks as any access raise. When the turn
-  ends, the thread's access returns to what it was.
+  attestation and paired-device checks as any access raise. The raise lives
+  only in that `PrintTurn` (section 1a); the thread's saved access is never
+  changed, so there is nothing to put back afterwards.
 - **`apex -p` never touches the approval surface.** It never sends `room_decide`,
   `room_answer`, `room_apply_access` or `room_set_plan`. Those stay behind the
   existing receipt flow with a person present. That is why section 2 exits
@@ -269,8 +308,11 @@ apex -p [<prompt>] [--agent <name>] [--folder <path> | --thread <id>]
 
 ## Build order (for a later plan)
 
-1. Read-only `apex -p`: the `-p` flag, the three output formats, exit codes 0/1/2/3/4/30/130.
-   No broker or daemon authority changes.
+1. Read-only `apex -p`: the `-p` flag, the three output formats, exit codes
+   0/1/2/3/4/10/30/130, and the `PrintTurn` daemon command (section 1a) with
+   Read as the only access. This adds one open daemon command whose turn is
+   clamped to Read in the daemon. It adds no broker verbs, changes no existing
+   command's policy, and never changes a thread's saved access.
 2. Approval stop: exit 20 path and the "no one to ask" thread marker.
 3. Signed print grants: `print_grant_create` / `print_grant_revoke` receipts,
    the `print-grants-v1.json` ledger with compare-and-swap run counting, and
