@@ -1598,9 +1598,14 @@ export function PhoneApp() {
     if (pane?.unread) patchPane(id, (item) => ({ ...item, unread: undefined }));
   }
 
-  function startIn(workspace: Workspace) {
+  function canStartOn(workspace: Workspace) {
     const target = hostOf(workspace);
-    const gate = newThreadGate(target ?? undefined);
+    const needsLegacySave = target?.kind === "server" && !phoneHost(target.id)?.supports("chat_rooms");
+    return newThreadGate(target ?? undefined, needsLegacySave && !macOnline);
+  }
+
+  function startIn(workspace: Workspace) {
+    const gate = canStartOn(workspace);
     if (!gate.ok) { setNotice(gate.reason); return; }
     const action = pressNewThread(pending ? { workspaceId: pending.workspaceId, text: draftFor(pending.id).text, files: draftFor(pending.id).files.length } : null, workspace.id);
     if (action === "blocked" && pending) { setNotice("Send or clear the draft you already started."); openThread(pending.id); return; }
@@ -1909,6 +1914,8 @@ export function PhoneApp() {
       let participants = loaded ? loaded.participants : [];
       let transcriptLength = loaded ? loaded.messages.length : 0;
       if (viewingPending && pending) {
+        const admission = canStartOn(openWorkspace);
+        if (!admission.ok) { setNotice(admission.reason); return; }
         if (!pendingAgents.length) { setNotice("Choose an agent before sending this thread's first message."); setMenu({ kind: "draft-bots" }); return; }
         const previous = pendingRoomIds.current[pending.id];
         const made = previous?.workspaceId === pending.workspaceId ? previous : { id: `pane-${crypto.randomUUID()}`, workspaceId: pending.workspaceId, kind: "chat" as const, title: "New thread" };
@@ -1943,7 +1950,7 @@ export function PhoneApp() {
         setPending(null);
         delete pendingRoomIds.current[pending.id];
         setPendingDraftPlans((all) => { const next = { ...all }; delete next[pending.id]; return next; });
-        setOpenHost(serverCatalog ? host.machine.id : null);
+        setOpenHost(null);
         setOpenId(made.id);
       } else if (pane && room?.id !== pane.id) {
         const state = await loadRoomState(host.backend, pane.id, [], NEW_THREAD, openPath);
@@ -2611,7 +2618,7 @@ export function PhoneApp() {
   /** An unsent draft has no room yet, so pointing it elsewhere only changes where it will be saved. */
   function pointDraft(target: Workspace) {
     if (!pending) return;
-    const gate = newThreadGate(hostOf(target) ?? undefined);
+    const gate = canStartOn(target);
     if (!gate.ok) { setNotice(gate.reason); return; }
     if (pending.workspaceId !== target.id) setPending({ ...pending, workspaceId: target.id });
     setSheet(null);

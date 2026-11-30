@@ -205,9 +205,10 @@ export function threadSend(links: LinkView[], hostId: string, draft: string, att
 }
 
 /** Admission follows the machine that owns the project's folder. */
-export function newThreadGate(target: LinkView | undefined): { ok: boolean; reason: string } {
+export function newThreadGate(target: LinkView | undefined, legacySaveUnavailable = false): { ok: boolean; reason: string } {
   if (!target) return { ok: false, reason: "This thread's machine isn't paired with this phone." };
   if (target.status !== "online") return { ok: false, reason: downLine(target) };
+  if (legacySaveUnavailable) return { ok: false, reason: `Update Deck on ${target.name} to start threads while your Mac is offline.` };
   return { ok: true, reason: "" };
 }
 

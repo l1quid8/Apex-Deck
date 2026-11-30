@@ -57,6 +57,7 @@ test('a new thread needs only the machine it runs on', () => {
   const up = { id: 'hetzner', name: 'Hetzner-EU', kind: 'server', status: 'online' };
   assert.match(newThreadGate(asleep).reason, /reconnects/);
   assert.equal(newThreadGate(up).ok, true);
+  assert.match(newThreadGate(up, true).reason, /Update Deck on Hetzner-EU/);
   assert.equal(newThreadGate(undefined).ok, false);
 });
 

@@ -33,7 +33,7 @@ test('the first Send creates the room with the chosen agents and an empty select
     const profiles = [{id:'null'}, {id:'jigga'}];
     const opened = [];
     const env = {
-      viewingPending:true, pending:{id:'draft',workspaceId:'ws',agents:picked},
+      openWorkspace:{id:"ws"}, canStartOn:()=>({ok:true}), viewingPending:true, pending:{id:'draft',workspaceId:'ws',agents:picked},
       pendingAgents:agentEdit.draftAgents(profiles,picked), pendingRoomIds:{current:{}},
       pane:null, participants:[], transcriptLength:0, serverCatalog:machine === 'vps', host:{backend:{call:async (method,args)=>{assert.equal(method,'chat_update_meta'); env.registered=args;}},machine:{id:machine}},
       NEW_THREAD:{}, openPath:'/project', pendingDraftPlans:{}, movedRef:{current:{}},
@@ -53,7 +53,7 @@ test('the first Send creates the room with the chosen agents and an empty select
     assert.deepEqual(opened.map(agents=>agents.map(agent=>agent.id)), picked.length ? [picked] : []);
     if (picked.length) {
       assert.equal(env.saved.panes.length,machine === 'mac' ? 1 : 0);
-      assert.equal(env.openHost,machine === 'vps' ? machine : null);
+      assert.equal(env.openHost,null);
       assert.equal(env.nextPending,null);
       assert.equal(env.drafts[`${machine}:${env.openId}`].text,'hello');
       assert.equal(env.drafts.draft,undefined);
