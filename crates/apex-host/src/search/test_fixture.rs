@@ -32,7 +32,7 @@ pub(super) fn fixture(name: &str) -> Fixture {
 }
 
 pub(super) fn caller(session: &str) -> Caller {
-    Caller { capability: apex_core::GeneratedUiCapability::Unsupported, session: Some(Arc::from(session)) }
+    Caller { capability: apex_core::GeneratedUiCapability::Unsupported, session: Some(Arc::from(session)), cancel: None }
 }
 
 pub(super) fn command(cmd: &str, args: Value) -> Command {

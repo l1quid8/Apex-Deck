@@ -128,10 +128,14 @@ pub(crate) struct RoomHandle {
 impl RoomHandle {
     #[cfg(test)]
     pub(crate) fn test_approvals(&self) -> Arc<apex_core::ApprovalDesk> {self.approvals.clone()}
-    async fn lock_checkout(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, String> {
+    pub(crate) async fn lock_checkout(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, String> {
         let guard = self.checkout_action.read().await;
         if self.deleted.load(Ordering::SeqCst) { return Err("The chat folder changed. Reopen the chat.".into()); }
         Ok(guard)
+    }
+    #[cfg(test)]
+    pub(crate) async fn lock_checkout_exclusive(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.checkout_action.write().await
     }
     pub(crate) fn has_open_questions(&self) -> bool { !self.live.lock().unwrap().view.questions.is_empty() }
     pub(crate) fn has_pending_human_waits(&self) -> bool {
@@ -170,9 +174,9 @@ pub struct Host {
     /// Protected primary and saved-chat ownership lasts as long as this host.
     _ownership: Option<apex_provenance::HostOwnership>,
     /// Runs background work (plan usage, chains started by `room_post_to`).
-    runtime: tokio::runtime::Handle,
+    pub(crate) runtime: tokio::runtime::Handle,
     events: Bus,
-    store: Store,
+    pub(crate) store: Store,
     settings_write: Mutex<()>,
     pub(crate) personal_admin: crate::personal_admin::AdminState,
     pub(crate) thread_git: crate::thread_git::ThreadGit,
@@ -188,7 +192,7 @@ pub struct Host {
     quit: QuitGate,
     tool_inventory: crate::tool_inventory::ToolInventoryStore,
     ptys: PtyManager,
-    rooms: Mutex<HashMap<String, RoomHandle>>,
+    pub(crate) rooms: Mutex<HashMap<String, RoomHandle>>,
     /// Turn chains running now, counted until they have saved.
     chains: AtomicUsize,
     /// Set by a shell whose command line isn't a list of folders (the daemon).
@@ -1334,7 +1338,7 @@ impl Host {
     }
 
     /// A read may attach to saved authority, but cannot create a new manifest.
-    fn room_open(self: &Arc<Self>, id: String, participants: Vec<ParticipantConfig>, options: RoomOptions, cwd: Option<String>, saved_only: bool) -> Result<RoomSnapshot, String> {
+    pub(crate) fn room_open(self: &Arc<Self>, id: String, participants: Vec<ParticipantConfig>, options: RoomOptions, cwd: Option<String>, saved_only: bool) -> Result<RoomSnapshot, String> {
         self.room_open_with_kind(id, apex_core::RoomKind::Work, participants, options, cwd, saved_only, false, None)
     }
 
@@ -1602,6 +1606,10 @@ impl Host {
     }
 
     fn turn_sink<'a>(&'a self, id: &'a str, handle: &'a RoomHandle, error: &'a Mutex<Option<String>>) -> impl Fn(RoomEvent) + Send + Sync + 'a {
+        self.turn_sink_with_receipts(id, handle, error, true)
+    }
+
+    fn turn_sink_with_receipts<'a>(&'a self, id: &'a str, handle: &'a RoomHandle, error: &'a Mutex<Option<String>>, allow_receipts: bool) -> impl Fn(RoomEvent) + Send + Sync + 'a {
         let turn_models = Mutex::new(HashMap::new());
         move |mut event| {
             // The desktop emits room-wide Idle only after the final snapshot
@@ -1630,7 +1638,7 @@ impl Host {
                 }
             }
             let receipt = match &event {
-                RoomEvent::MessageAdded { message } if crate::thread_git::marker(&message.text).is_some() => {
+                RoomEvent::MessageAdded { message } if allow_receipts && crate::thread_git::marker(&message.text).is_some() => {
                     match &message.speaker {
                         apex_core::Speaker::Bot(by) => turn_models.lock().unwrap().remove(by).map(|(p, plan)| (p, plan, message.text.clone())),
                         _ => None,
@@ -1806,7 +1814,7 @@ impl Host {
 
     /// A chat that has moved to a Work thread, or is moving now, takes no new
     /// messages: they would land in the old chat, never in the Work thread.
-    fn refuse_moved_chat(&self, id: &str) -> Result<(), String> {
+    pub(crate) fn refuse_moved_chat(&self, id: &str) -> Result<(), String> {
         let Some(meta) = self.store.chat_meta(id)? else { return Ok(()) };
         if meta.trashed_at.is_some() {return Err("Restore this thread from Trash before starting work.".into())}
         if meta.promoting.is_some() { return Err("This chat is moving to a Work thread. Send once the move finishes.".into()); }
@@ -1873,7 +1881,10 @@ impl Host {
         let client_message_id = batch.client_message_id().map(str::to_owned);
         let error = Mutex::new(None);
         let batch = batch.with_reply_decisions(self.reply_suggestions.mode() != crate::reply_suggestions::Mode::Off);
-        handle.runtime.run(batch, &self.turn_sink(id, handle, &error)).await;
+        // Unattended Read turns may emit ordinary text only. The saved profile
+        // can be Full and must never lend its Git authority to a print reply.
+        let allow_receipts = batch.access_override().is_none();
+        handle.runtime.run(batch, &self.turn_sink_with_receipts(id, handle, &error, allow_receipts)).await;
         if let Some(request_id) = client_message_id.as_deref() {
             // A failed provider-progress save leaves the durable ID owned but
             // interrupted; it can never dispatch again under the same ID.
@@ -1987,7 +1998,7 @@ impl Host {
 
     /// The commit closure runs under the transcript mutex, always before a
     /// human-message event or provider invocation. Claim uses that same mutex.
-    fn commit_client_snapshot(&self, id: &str, handle: &RoomHandle, snapshot: &RoomSnapshot) -> Result<(), String> {
+    pub(crate) fn commit_client_snapshot(&self, id: &str, handle: &RoomHandle, snapshot: &RoomSnapshot) -> Result<(), String> {
         let _boundary = handle.recovery.lock().unwrap();
         let mut checkpoint = handle.checkpoint.lock().unwrap();
         if handle.deleted.load(Ordering::SeqCst) { return Err("This chat was deleted".into()); }

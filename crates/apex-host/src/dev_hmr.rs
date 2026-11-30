@@ -261,6 +261,7 @@ mod inner {
             let caller = Caller {
                 capability: GeneratedUiCapability::Unsupported,
                 session: Some(std::sync::Arc::from("dev-hmr-session")),
+                cancel: None,
             };
             let create = Command::from_json(json!({
                 "cmd": "room_create",

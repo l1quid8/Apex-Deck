@@ -11,6 +11,7 @@ pub mod client;
 pub mod commands;
 pub mod controller;
 pub mod input;
+pub mod print_mode;
 pub mod runtime;
 pub mod settings;
 pub mod state;
