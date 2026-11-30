@@ -83,3 +83,41 @@ test('participant chip offers an accessible Resume action with an empty queue', 
   assert.equal(queue.isParticipantHalted('sam'), false);
   assert.equal(queue.isParticipantHalted('maya'), true);
 });
+
+for (const control of ['queue row', 'participant chip']) {
+  test(`${control} Resume preserves the held draft's recipient after Maya changes the default`, async () => {
+    const sent = [];
+    let defaultRecipient = 'sam';
+    const route = async text => text.startsWith('@maya') ? ['maya'] : [defaultRecipient];
+    const queue = new ParticipantQueues(route, async (text, to) => {
+      sent.push({ text, to });
+      defaultRecipient = to[0];
+    }, async () => {}, () => {}, undefined, undefined, true, route);
+
+    await queue.haltParticipant('sam');
+    const text = 'Investigate the crash';
+    await queue.admit({
+      kind: 'message', routing: text, to: null, label: text, keep: false,
+      prepare: async () => ({ text }),
+    }).done;
+    assert.deepEqual(sent, []);
+    const [item] = queue.items;
+    assert.equal(queue.holdOf(item), 'stopped');
+    await queue.send('@maya Review installer logs');
+    queue.idle('maya');
+    assert.deepEqual(sent, [{ text: '@maya Review installer logs', to: ['maya'] }]);
+
+    const tree = control === 'queue row'
+      ? row(queue, item, queue.holdOf(item))
+      : controls.ParticipantPause({ id: 'sam', name: 'Sam', queue, disabled: false });
+    const [button] = buttons(tree);
+    button.props.onClick();
+    button.props.onClick();
+    await tick();
+
+    assert.deepEqual(sent, [
+      { text: '@maya Review installer logs', to: ['maya'] },
+      { text, to: ['sam'] },
+    ]);
+  });
+}

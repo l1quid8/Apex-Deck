@@ -114,6 +114,7 @@ export interface ItemMeta {
 export interface ParticipantMessage extends QueuedMessage {
   to: string[];
   pinned?: boolean;
+  resumedRecipients?: true;
   failed?: boolean;
   oneOff?: true;
   routing?: string;
@@ -631,7 +632,12 @@ export class ParticipantQueues {
     if (id) {
       this.paused.delete(id);
       this.halted.delete(id);
-      if (releaseParticipant) this.participantHolds.delete(id);
+      if (releaseParticipant && this.participantHolds.delete(id)) {
+        // Resume commits the displayed recipients even if another post changed the default.
+        for (const item of this.items)
+          if (item.kind === "message" && !item.voice && !item.unmade && item.to.includes(id))
+            item.resumedRecipients = true;
+      }
     } else {
       this.paused.clear();
       this.halted.clear();
@@ -655,6 +661,7 @@ export class ParticipantQueues {
     this.requireAvailable(epoch);
     if (!this.items.includes(item)) return;
     const next = { ...item, text, kind, to };
+    if (!keepTo) delete next.resumedRecipients;
     delete next.refused;
     if (item.refused) next.failed = false;
     delete next.routing;
@@ -834,7 +841,7 @@ export class ParticipantQueues {
           continue;
         }
         if (waitForResume(item)) continue;
-        if (!item.pinned && this.ask) {
+        if (!item.pinned && !item.resumedRecipients && this.ask) {
           const epoch = this.availabilityEpoch;
           let fresh: string[] | null = null,
             lost: unknown = null;
@@ -852,6 +859,8 @@ export class ParticipantQueues {
           )
             break;
           if (!this.items.includes(item)) continue;
+          // A participant Stop or Resume can arrive while routing is in flight.
+          if (item.resumedRecipients || waitForResume(item)) continue;
           if (!fresh) {
             item.to.forEach((t) => {
               blocked.add(t);
