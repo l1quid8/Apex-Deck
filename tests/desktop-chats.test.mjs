@@ -11,7 +11,7 @@ test('CLI Work discovers projects on their host without reopening removed projec
     {id:'hidden-thread',kind:'work',cwd:'/hidden'},
     {id:'trash',kind:'work',cwd:'/trash',trashedAt:1},
   ]);
-  const both = listed(catalog, 'vps', [{id:'remote',kind:'work',cwd:'/repo'}]);
+  const both = listed(catalog, 'vps', [{id:'remote',kind:'work',cwd:'/repo',updatedAt:12345}]);
   let n = 0;
   const projects = discoverWorkspaces([hidden], both, () => true, () => `ws-${++n}`, path => path.split('/').pop());
   assert.equal(projects.length, 3);
@@ -20,6 +20,7 @@ test('CLI Work discovers projects on their host without reopening removed projec
   assert.equal(projects[1].path, '/repo');
   assert.equal(projects[2].hostId, 'vps');
   const panes = reconcileWorkPanes([], projects, both, emptyCatalog(), () => true);
+  assert.equal(panes.find(p => p.id === 'remote').activeAt, 12345);
   assert.equal(panes.find(p => p.id === 'cli').title, 'Plans');
   assert.equal(panes.find(p => p.id === 'cli').closed, true);
   assert.equal(discoverWorkspaces(projects, both, () => true, () => 'unused', () => ''), projects);
