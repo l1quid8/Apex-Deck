@@ -801,7 +801,7 @@ fn draw_diff(f: &mut Frame, s: &AppState, diff: &crate::state::DiffView, area: R
         rows[0],
     );
 
-    let width = usize::from(rows[1].width).max(10);
+    let width = usize::from(rows[1].width).max(1);
     let mut cache = diff.layout.borrow_mut();
     if cache.as_ref().map(|layout| layout.width) != Some(width) {
         *cache = Some(crate::state::DiffLayout {
@@ -875,7 +875,7 @@ fn diff_body(s: &AppState, diff: &crate::state::DiffView, width: usize) -> Vec<L
                     Style::default().fg(DIM_GRAY),
                 ));
             }
-            lines.push(Line::from(title));
+            lines.extend(wrapped(title, width));
             let patch = file["patch"].as_str().unwrap_or("");
             if patch.trim().is_empty() {
                 lines.push(Line::from(Span::styled(

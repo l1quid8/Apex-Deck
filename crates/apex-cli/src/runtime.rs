@@ -33,6 +33,7 @@ enum Update {
     },
     Done {
         generation: u64,
+        diff_request: Option<u64>,
         result: Result<Outcome, String>,
         draft: Option<String>,
         release_busy: bool,
@@ -232,6 +233,10 @@ fn restore_pending_draft(s:&mut AppState) {
         }
     }
 }
+fn current_completion(s: &AppState, generation: u64, diff_request: Option<u64>) -> bool {
+    generation == s.generation && diff_request.is_none_or(|request| request == s.diff_request)
+}
+
 fn submit(s: &mut AppState, client: &Option<Client>, data: &Path, tx: &mpsc::Sender<Update>) {
     let ordinary = !s.workspace_prompt && s.agent_wizard.is_none() && !s.answering;
     if ordinary && matches!(parse_input(&s.editor.text), ParsedInput::Command{key,..} if key=="progress") {
@@ -266,7 +271,9 @@ fn submit(s: &mut AppState, client: &Option<Client>, data: &Path, tx: &mpsc::Sen
         }
         return;
     }
-    let independent = matches!(parse_input(&s.editor.text),ParsedInput::Command{key,..} if matches!(key.as_str(),"threads"|"help"|"agents"|"usage"|"stop"|"new"|"diff"));
+    let parsed = parse_input(&s.editor.text);
+    let is_diff = matches!(&parsed, ParsedInput::Command { key, .. } if key == "diff");
+    let independent = matches!(parsed,ParsedInput::Command{key,..} if matches!(key.as_str(),"threads"|"help"|"agents"|"usage"|"stop"|"new"|"diff"));
     if s.busy && !independent {
         s.notice =
             "A submission is still pending. Esc can stop active work; /threads switches threads."
@@ -329,6 +336,10 @@ fn submit(s: &mut AppState, client: &Option<Client>, data: &Path, tx: &mpsc::Sen
     }
     s.notice.clear();if ordinary {record_input(s,data);}
     let draft = s.editor.take();
+    let diff_request = is_diff.then(|| {
+        s.diff_request = s.diff_request.wrapping_add(1);
+        s.diff_request
+    });
     if !independent {
         s.busy = true;
     }
@@ -340,6 +351,7 @@ fn submit(s: &mut AppState, client: &Option<Client>, data: &Path, tx: &mpsc::Sen
         let _ = tx
             .send(Update::Done {
                 generation,
+                diff_request,
                 result,
                 draft: Some(draft),
                 release_busy: !independent,
@@ -369,6 +381,7 @@ fn navigate(
         let _ = tx
             .send(Update::Done {
                 generation,
+                diff_request: None,
                 result,
                 draft: None,
                 release_busy: false,
@@ -557,6 +570,7 @@ fn run_action(
                 let _ = tx
                     .send(Update::Done {
                         generation,
+                        diff_request: None,
                         result,
                         draft: None,
                         release_busy: !independent,
@@ -730,6 +744,19 @@ async fn setup_agents(command:&str,s:&mut AppState,client:Option<&Client>,data:&
 mod request_tests {
     use super::*;
     use crate::terminal::{handle_event, Intent};
+
+    #[test]
+    fn old_diff_completions_do_not_reopen_the_dismissed_view() {
+        let mut state = AppState::default();
+        state.select("work".into());
+        state.diff_request = 2;
+        assert!(current_completion(&state, state.generation, Some(2)));
+        assert!(!current_completion(&state, state.generation, Some(1)));
+        assert!(current_completion(&state, state.generation, None));
+        let previous_room = state.generation;
+        state.select("other".into());
+        assert!(!current_completion(&state, previous_room, Some(2)));
+    }
 
     fn screen(s: &AppState, w: u16, h: u16) -> String {
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
@@ -1104,7 +1131,7 @@ pub async fn run(args: Args) -> Result<(), String> {
                         dirty=false;
                     }}
                 },
-                Update::Done{generation,result,draft,release_busy}=>{if generation!=s.generation{dirty=true;continue;}if release_busy{s.busy=false;}
+                Update::Done{generation,diff_request,result,draft,release_busy}=>{if !current_completion(&s,generation,diff_request){dirty=true;continue;}if release_busy{s.busy=false;}
                     match result{Ok(out)=>{
                         if let Some(draft)=&draft {s.pending_messages.retain(|_,(room,text)|Some(room.as_str())!=s.selected.as_deref()||text!=draft.trim());}
                         if apply_outcome(&mut s,out){dirty=true;}

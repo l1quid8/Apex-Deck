@@ -111,6 +111,7 @@ pub struct AppState {
     pub card: Option<crate::approval_card::Card>,
     /// Read-only scrollable `/diff` view, when open.
     pub diff: Option<DiffView>,
+    pub diff_request: u64,
     pub notice: String,
     pub drafts: HashMap<String, Editor>,
     pub answering: bool,
