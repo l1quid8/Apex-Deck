@@ -14,7 +14,7 @@ use std::{io::Write, os::unix::net::UnixStream, time::Duration};
 pub type AuthorityError = String;
 const LIMIT: usize = 1024 * 1024;
 
-fn check_environment(
+pub fn check_environment(
     vars: impl IntoIterator<Item = (String, String)>,
 ) -> Result<(), AuthorityError> {
     for (name, value) in vars {
@@ -61,13 +61,20 @@ pub fn harden_process() {
     }
 }
 
+/// Check environment hygiene without requiring an interactive terminal.
+/// Used by `apex -p` (print mode) so piped stdin and redirected stdout work
+/// while `DYLD_*`, `LD_PRELOAD`, and unsafe `APEX_*` overrides stay refused.
+pub fn assert_trusted_environment() -> Result<(), AuthorityError> {
+    check_environment(std::env::vars())
+}
+
 pub fn assert_trusted_startup() -> Result<(), AuthorityError> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err("Apex CLI requires an interactive terminal; piped commands and stdin submissions are refused.".into());
     }
     // This applies to development binaries too. There is no development
     // authority switch; the broker independently checks the exact signed peer.
-    check_environment(std::env::vars())
+    assert_trusted_environment()
 }
 
 fn supported(name: &str) -> bool {
@@ -116,6 +123,8 @@ fn supported(name: &str) -> bool {
             | "backend_stop"
             | "save_attachment"
             | "room_create"
+            | "print_turn"
+            | "room_stop_request"
     )
 }
 

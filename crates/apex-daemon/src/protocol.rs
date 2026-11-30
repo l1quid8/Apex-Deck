@@ -445,9 +445,10 @@ where
     // This connection's id. It is made here and handed to the host with every
     // command; nothing a client sends can name it, or another connection's.
     let session: Arc<str> = Arc::from(crate::identity::random_hex(16));
+    let session_cancel = apex_host::SessionCancel::new();
     // However this function returns (closed, refused, revoked, a resync), the
-    // connection's search grant goes with it and its scans are cancelled.
-    let _search = SearchSession { host: Arc::clone(&daemon.host), session: Arc::clone(&session) };
+    // connection's search grant goes with it and its scans / print turns are cancelled.
+    let _search = SearchSession { host: Arc::clone(&daemon.host), session: Arc::clone(&session), cancel: Arc::clone(&session_cancel) };
     // A device hears of revokes from before its registry check, so one that
     // lands between the check and `hello` is caught by one or the other.
     let mut guard = match &trust {
@@ -621,6 +622,7 @@ where
                         // Treat this local relay frame exactly like input EOF:
                         // stop reading and drain replies already in flight.
                         daemon.host.search().close_session(&session);
+                        session_cancel.cancel();
                         voice.close_all("connection closed");
                         reading = false;
                         drained.as_mut().reset(tokio::time::Instant::now() + DRAIN_GRACE);
@@ -836,6 +838,9 @@ where
                             daemon.require_confinement().await
                         } else { Ok(()) };
                         let allowed = match &guard {
+                            _ if trust != Trust::Local && matches!(&*command, Command::PrintTurn { .. }) => {
+                                Err("Print mode requires a local terminal connection.".into())
+                            }
                             // The downgrade classification relies on the device
                             // route checking old_level under the room lock. A
                             // local/token request cannot claim that exemption.
@@ -869,7 +874,7 @@ where
                                     let frame: Value = serde_json::from_str(&text).expect("request already parsed");
                                     (g.id.clone(), session.to_string(), json!({"cmd":frame["cmd"],"args":frame.get("args").cloned().unwrap_or(json!({}))}))
                                 });
-                                let caller = apex_host::Caller { capability: hello.client_capability, session: Some(Arc::clone(&session)) };
+                                let caller = apex_host::Caller { capability: hello.client_capability, session: Some(Arc::clone(&session)), cancel: Some(Arc::clone(&session_cancel)) };
                                 run(Arc::clone(&daemon), id, *command, context, replies_tx.clone(), caller, device_intent, local_linux_cli);
                             }
                             Err(why) => {
@@ -892,6 +897,7 @@ where
                 }
                 None => {
                     daemon.host.search().close_session(&session);
+                    session_cancel.cancel();
                     voice.close_all("connection closed");
                     reading = false;
                     drained.as_mut().reset(tokio::time::Instant::now() + DRAIN_GRACE);
@@ -990,15 +996,17 @@ where
     Ended::Closed
 }
 
-/// Ends a connection's search grant when `serve` returns, whichever way.
+/// Ends a connection's search grant and cancels in-flight print turns when `serve` returns, whichever way.
 struct SearchSession {
     host: Arc<Host>,
     session: Arc<str>,
+    cancel: Arc<apex_host::SessionCancel>,
 }
 
 impl Drop for SearchSession {
     fn drop(&mut self) {
         self.host.search().close_session(&self.session);
+        self.cancel.cancel();
     }
 }
 
@@ -1876,7 +1884,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_input_closed_is_refused_without_ending_the_session() {
+    async fn remote_local_only_commands_are_refused_without_ending_the_session() {
         let (daemon, _data) = daemon();
         let phone = add(&daemon, 1);
         let mut token = connect_to(&daemon, Trust::Token);
@@ -1889,6 +1897,8 @@ mod tests {
             assert_eq!(client.next().await.unwrap(), json!({ "id": 1, "err": "not allowed from a remote connection" }));
             client.send(json!({ "id": 2, "cmd": "session_load", "args": {} })).await;
             assert_eq!(client.next().await.unwrap()["id"], 2);
+            client.send(json!({ "id": 3, "cmd": "print_turn", "args": { "prompt": "hello" } })).await;
+            assert_eq!(client.until_reply(3).await.last().unwrap()["err"], "Print mode requires a local terminal connection.");
         }
     }
 

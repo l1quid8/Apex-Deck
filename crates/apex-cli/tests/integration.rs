@@ -117,6 +117,27 @@ fn options() -> Value {
 }
 
 #[tokio::test]
+async fn print_binary_receives_scripted_reply_from_local_daemon() {
+    let mut fixture = Fixture::start();
+    let (client, _events, _) = fixture.connect().await;
+    let profile = json!({"id":"fixture","display_name":"Fixture","access":"full",
+        "backend":{"kind":"scripted","lines":["fixture print reply"]}});
+    client.request("room_create", json!({
+        "id":"print-test","participants":[profile],"options":options(),"cwd":fixture.data
+    })).await.unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_apex"))
+        .env_clear()
+        .env("HOME", &fixture.data)
+        .current_dir(&fixture.data)
+        .args(["-p", "Reply once", "--thread", "print-test", "--data-dir"])
+        .arg(&fixture.data)
+        .args(["--timeout", "10s"])
+        .output().unwrap();
+    assert!(result.status.success(), "stderr: {}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(String::from_utf8(result.stdout).unwrap(), "fixture print reply\n");
+}
+
+#[tokio::test]
 async fn desktop_and_cli_share_project_and_thread_lifecycle_across_restart() {
     use apex_cli::{controller::{dispatch,action},state::Action};
     let mut fixture = Fixture::start();
