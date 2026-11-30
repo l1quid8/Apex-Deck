@@ -1,0 +1,5 @@
+// Use with xcodebuild -scheme App -configuration Debug -xcconfig iphone/dev-app.xcconfig.
+// Keep the original separate test app identifier so installs retain its device data.
+PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone.vpstest
+APP_DISPLAY_NAME = Apex Deck - Dev
+ASSETCATALOG_COMPILER_APPICON_NAME = AppIconDev
