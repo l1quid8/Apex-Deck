@@ -268,6 +268,26 @@ with tempfile.TemporaryDirectory() as td:
         else: raise AssertionError('followed a linked Test socket')
 `));
 
+test('start fingerprints Primary data only after argv and preflight pass', UNIX_ONLY, () => python(`
+from unittest.mock import patch
+with tempfile.TemporaryDirectory() as td:
+    root=pathlib.Path(td)
+    with patch.object(d.sys,'platform','darwin'),patch.object(d.os,'geteuid',return_value=0),patch.dict(d.os.environ,{'SUDO_UID':'501'}),patch.object(d,'protected'),patch.object(d,'DEV_ROOT',root),patch.object(d,'MacSystem') as system:
+        system.return_value.read_state.return_value=None
+        with patch.object(d.sys,'argv',['trusted-dev.py','start']):
+            try: d.main()
+            except RuntimeError as error: assert str(error)=='Expected one signed dev app'
+            else: raise AssertionError('accepted a start without an app')
+        system.return_value.data_digest.assert_not_called()
+        system.return_value.preflight.side_effect=RuntimeError('active work')
+        with patch.object(d.sys,'argv',['trusted-dev.py','start','/x.app']):
+            try: d.main()
+            except RuntimeError as error: assert str(error)=='active work'
+            else: raise AssertionError('ignored a preflight refusal')
+        system.return_value.preflight.assert_called_once_with('production')
+        system.return_value.data_digest.assert_not_called()
+`));
+
 test('rebuilding active Dev promotes the staged bundle through the protected handoff', UNIX_ONLY, () => python(`
 from unittest.mock import patch
 spec=importlib.util.spec_from_file_location('profile',pathlib.Path(d.__file__).with_name('mac-profile-launch.py'))

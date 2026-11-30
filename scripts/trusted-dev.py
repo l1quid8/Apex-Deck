@@ -707,10 +707,12 @@ def main():
             restore(system)
             print('Production trust and service restored. Open installed Apex Deck.')
             return
-        system.expected_data = system.data_digest()
         if len(sys.argv) != 3:
             raise RuntimeError('Expected one signed dev app')
         system.preflight('dev' if state else 'production')
+        # Fingerprint only after the request and service owner are accepted,
+        # so a refused start never queries Primary data.
+        system.expected_data = system.data_digest()
         original = state['production'] if state else system.read_config()
         team = signing_team(PRODUCTION)
         prod_pins = validate_app(PRODUCTION, team)
