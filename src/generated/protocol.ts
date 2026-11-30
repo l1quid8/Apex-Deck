@@ -2218,6 +2218,18 @@ export type Command = {
   cmd: "list_tool_servers";
 } | {
   args: {
+    agent: string;
+    room: string;
+  };
+  cmd: "tool_inventory";
+} | {
+  args: {
+    agent: string;
+    room: string;
+  };
+  cmd: "refresh_tool_servers";
+} | {
+  args: {
     agent?: string | null;
     cols: number;
     cwd?: string | null;
@@ -4425,6 +4437,10 @@ export interface Commands {
     offset?: number | null;
     path: string;
   };
+  refresh_tool_servers: {
+    agent: string;
+    room: string;
+  };
   remote_advertise: {
     addrs: Array<string>;
   };
@@ -4691,6 +4707,10 @@ export interface Commands {
   };
   task_status: {
     bot: string;
+    room: string;
+  };
+  tool_inventory: {
+    agent: string;
     room: string;
   };
   trust_status: Record<string, never>;

@@ -6,7 +6,7 @@ import type { AnswerSaveResult } from "./interactiveAnswers/contract.ts";
 
 import type { Backend, KeyState, LibraryItem } from "./backend";
 import { apiModelList } from "./models.ts";
-import type { AgentInfo, AppSession, CurationUndo, CurateReply, FilePreview, FileSearchResult, FolderListing, ModelChoice, ModelMetrics, PersonaDraftResult, PhoneStatus, PhoneView, PreviewProbe, RevertPlan, RoomEvent, RoomSnapshot, ThreadDiff, ToolServer, WorktreeList, Worktree } from "./types";
+import type { AgentInfo, AppSession, CurationUndo, CurateReply, FilePreview, FileSearchResult, FolderListing, ModelChoice, ModelMetrics, PersonaDraftResult, PhoneStatus, PhoneView, PreviewProbe, RevertPlan, RoomEvent, RoomSnapshot, ThreadDiff, ToolInventorySnapshot, ToolServer, WorktreeList, Worktree } from "./types";
 
 /** How commands reach the host and its events come back. */
 export interface Transport {
@@ -41,6 +41,8 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
       chatQueued: (room) => call<void>("phone_chat_queued", { room }),
     },
     listToolServers: (room, agent) => call<ToolServer[]>("list_tool_servers", { room, agent }),
+    toolInventory: (room, agent) => call<ToolInventorySnapshot>("tool_inventory", { room, agent }),
+    refreshToolServers: (room, agent) => call<ToolInventorySnapshot>("refresh_tool_servers", { room, agent }),
     detectAgents: () => call<AgentInfo[]>("agents_detect"),
     sessionLoad: () => call<AppSession | null>("session_load"),
     sessionSave: (session) => call("session_save", { session }),

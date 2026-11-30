@@ -63,6 +63,8 @@ const COMMANDS = [
   ['roomPostTo', ['r','hello',['p'],false,{client_turn_id:'v1',max_bot_hops:0}], 'room_post_to', {id:'r',text:'hello',targets:['p'],interactive_answers:false,client_turn_id:'v1',max_bot_hops:0}],
   ['roomState', ['r'], 'room_state', { id: 'r' }],
   ['listToolServers', ['r', 'a'], 'list_tool_servers', { room: 'r', agent: 'a' }],
+  ['toolInventory', ['r', 'a'], 'tool_inventory', { room: 'r', agent: 'a' }],
+  ['refreshToolServers', ['r', 'a'], 'refresh_tool_servers', { room: 'r', agent: 'a' }],
   ['detectAgents', [], 'agents_detect', undefined],
   ['sessionLoad', [], 'session_load', undefined],
   ['sessionSave', [{ version: 1 }], 'session_save', { session: { version: 1 } }],

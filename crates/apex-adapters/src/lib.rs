@@ -484,7 +484,9 @@ impl Utf8Chunks {
 }
 
 pub use codex_server::list_servers as codex_tool_servers;
+pub use codex_server::list_servers_passive as codex_passive_tool_servers;
 pub use claude_session::list_servers as claude_tool_servers;
+pub use claude_session::list_servers_passive as claude_passive_tool_servers;
 
 #[cfg(test)]
 mod tests {

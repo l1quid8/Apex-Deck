@@ -83,6 +83,7 @@ pub mod private_data;
 pub mod runner;
 pub mod folder_trust;
 pub mod project_process;
+pub mod tool_inventory;
 
 /// True only when this build compiled the in-process test fixtures. Production
 /// builds, and `cargo test -p apex-host-production-check`, must see false.

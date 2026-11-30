@@ -9,6 +9,9 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
   participants: readonly MenuPerson[];
   servers: (ToolServer & {agent: string})[];
   serverStatus?: string;
+  serverMeta?: string | null;
+  refreshingServers?: boolean;
+  onRefreshServers?: () => void;
   threadItems?: Extract<MenuItem, { kind: "thread" }>[];
   threadNotice?: ReactNode;
   /** Commands the running mods registered. */
@@ -30,7 +33,7 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
   disabledCommands?: Record<string, string>;
   disabled?: boolean;
   phone?: boolean;
-}>(({ participants, servers, serverStatus, threadItems, threadNotice, mods = [], trigger, choose, planOn = false, talkOnly = false, canAttach = true, canAttachFolder = true, canUseTools = true, includeAll = true, allMentionDetail, folderUnavailableReason, filesUnavailableReason, disabledCommands = {}, disabled = false, phone = false }, ref) => {
+}>(({ participants, servers, serverStatus, serverMeta, refreshingServers = false, onRefreshServers, threadItems, threadNotice, mods = [], trigger, choose, planOn = false, talkOnly = false, canAttach = true, canAttachFolder = true, canUseTools = true, includeAll = true, allMentionDetail, folderUnavailableReason, filesUnavailableReason, disabledCommands = {}, disabled = false, phone = false }, ref) => {
   const [open, setOpen] = useState(false);
   const [dismissed, setDismissed] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -96,8 +99,12 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
           <span>{item.label}</span><small>{disabledReason ?? item.detail}</small>
         </button>;
         })}
-        {!entries.length && <div className="muted">{trigger?.kind === "server" ? serverStatus || "No matching servers, apps or plugins" : "No matches"}</div>}
+        {!entries.length && <div className="muted">{trigger?.kind === "server" ? serverStatus || "No tools found." : "No matches"}</div>}
       </div>
+      {trigger?.kind === "server" && (serverMeta || onRefreshServers) && <div className="composer-menu-foot">
+        <span className="muted">{serverMeta ?? ""}</span>
+        {onRefreshServers && <button type="button" className="composer-menu-refresh" disabled={refreshingServers} onPointerDown={e => e.preventDefault()} onClick={() => onRefreshServers()}>{refreshingServers ? "Refreshing…" : "Refresh tools"}</button>}
+      </div>}
     </div>}
   </div>;
 });

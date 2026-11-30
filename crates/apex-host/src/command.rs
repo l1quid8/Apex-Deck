@@ -178,6 +178,8 @@ pub enum Command {
     StartupFolders {},
     AgentsDetect {},
     ListToolServers { room: String, agent: String },
+    ToolInventory { room: String, agent: String },
+    RefreshToolServers { room: String, agent: String },
     PtySpawn { id: String, agent: Option<String>, cwd: Option<String>, #[serde(default)] name: Option<String>, cols: u16, rows: u16 },
     PtyList { #[serde(default)] query: Option<String> },
     PtyRename { id: String, name: String },
@@ -417,7 +419,7 @@ impl Command {
             // Artifacts
             ArtifactsLoad { .. } | ArtifactsSave { .. } | AnswersLoad { .. } | AnswerSave { .. } | ArtifactExport { .. } => Policy::OPEN,
             // Room
-            RoomSteps { .. } | RoomDelete { .. } | ListToolServers { .. } | RoomDiff { .. } | RoomGitStatus { .. } | RoomGitAction { .. } | RoomState { .. } | RoomReplyDecision { .. } | RoomReplyDecisionDismiss { .. } | PersonalShipOffers { .. }
+            RoomSteps { .. } | RoomDelete { .. } | ListToolServers { .. } | ToolInventory { .. } | RefreshToolServers { .. } | RoomDiff { .. } | RoomGitStatus { .. } | RoomGitAction { .. } | RoomState { .. } | RoomReplyDecision { .. } | RoomReplyDecisionDismiss { .. } | PersonalShipOffers { .. }
             | RoomTargets { .. } | RoomRefreshPlans { .. } | RoomApplyAccess { .. } | RoomPostTo { .. } | PostCapabilities { .. } | VoiceCapabilities { .. }
             | RoomStopRequest { .. } | RoomTurn { .. } | RoomStop { .. } | RoomClear { .. } | RoomRewind { .. } | RoomRevertPlan { .. } | RoomRevert { .. }
             | RoomPin { .. } | RoomUnpin { .. } | RoomCompact { .. } | RoomCurate { .. } | RoomCurateUndo { .. } | RoomClose { .. } | RoomBotModels { .. }
@@ -969,6 +971,8 @@ impl Host {
             StartupFolders {} => reply(self.startup_folders()),
             AgentsDetect {} => reply(self.agents_detect()),
             ListToolServers { room, agent } => reply(self.list_tool_servers(room, agent).await?),
+            ToolInventory { room, agent } => reply(self.tool_inventory(room, agent).await?),
+            RefreshToolServers { room, agent } => reply(self.refresh_tool_servers(room, agent).await?),
             PtySpawn { id, agent, cwd, name, cols, rows } => reply(self.pty_spawn(id, agent, cwd, name, cols, rows)?),
             PtyList { query } => reply(self.pty_list(query)),
             PtyRename { id, name } => reply(self.pty_rename(id, name)?),

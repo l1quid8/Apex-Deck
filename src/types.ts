@@ -13,6 +13,13 @@ export type ParticipantBackend = Required<Wire.Backend>;
 export type ChatBotRequest = Wire.ChatBotRequest & { id?: string; display_name?: string };
 export type ParticipantConfig = RequiredFields<Wire.ParticipantConfig, "persona" | "access" | "effort"> & { backend: ParticipantBackend };
 
+export type ToolInventorySource = "live" | "cached" | "passive" | "none";
+export interface ToolInventorySnapshot {
+  servers: Wire.ToolServer[];
+  checked_at_ms: number | null;
+  source: ToolInventorySource;
+}
+
 /** A name and persona an AI wrote for a new agent from a short description (persona_draft). Nothing is saved until the person saves the form. */
 export interface PersonaDraftResult {
   name: string;
