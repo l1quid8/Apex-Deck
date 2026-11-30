@@ -90,7 +90,8 @@
     "label": "/diff",
     "detail": "Show what changed in the folder",
     "surfaces": [
-      "app"
+      "app",
+      "cli"
     ],
     "handler": "diff",
     "argumentMode": "none",

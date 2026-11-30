@@ -708,11 +708,17 @@ fn diff_lines(diff: &str) -> (usize, usize, Vec<(Option<usize>, char, String)>) 
     let (mut added, mut removed) = (0, 0);
     let (mut old, mut new) = (1usize, 1usize);
     let mut out = Vec::new();
+    let mut in_hunk = false;
     for raw in diff.lines() {
-        if raw.starts_with("+++") || raw.starts_with("---") || raw.starts_with("diff ") || raw.starts_with("index ") {
+        if raw.starts_with("diff ") {
+            in_hunk = false;
+            continue;
+        }
+        if !in_hunk && (raw.starts_with("+++ ") || raw.starts_with("--- ") || raw.starts_with("index ")) {
             continue;
         }
         if let Some(h) = raw.strip_prefix("@@") {
+            in_hunk = true;
             // @@ -a,b +c,d @@
             let mut parts = h.split_whitespace();
             let num = |p: Option<&str>, sign: char| {
@@ -720,6 +726,10 @@ fn diff_lines(diff: &str) -> (usize, usize, Vec<(Option<usize>, char, String)>) 
             };
             old = num(parts.next(), '-').unwrap_or(1);
             new = num(parts.next(), '+').unwrap_or(1);
+            continue;
+        }
+        if raw.starts_with(r"\ ") {
+            out.push((None, ' ', raw.to_owned()));
             continue;
         }
         let (mark, text) = match raw.chars().next() {
@@ -773,17 +783,48 @@ fn fit(spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
     }
     Line::from(out)
 }
+/// Render a unified diff into line-numbered, colorized, wrapped lines.
+/// Returns `(added, removed, lines)`.
+pub fn render_diff_lines(diff: &str, width: usize) -> (usize, usize, Vec<Line<'static>>) {
+    let clean_diff = clean(diff).replace('\t', "    ");
+    let width = width.max(1);
+    let (added, removed, lines) = diff_lines(&clean_diff);
+    let mut rendered = Vec::new();
+    for (number, mark, text) in lines {
+        let num = number
+            .map(|n| format!("{n:>5}  "))
+            .unwrap_or_else(|| "       ".into());
+        let (sign, color) = match mark {
+            '+' => ("+ ", MINT),
+            '-' => ("− ", RED),
+            _ => ("  ", GRAY),
+        };
+        // Long lines wrap under themselves so expanded/full diff views show all of them.
+        let number_prefix = if num.len() + sign.width() + 2 <= width { num.as_str() } else { "" };
+        let sign = if sign.width() + 2 <= width { sign } else { "" };
+        let prefix_width = number_prefix.len() + sign.width();
+        for (row, chunk) in wrap(&text, width - prefix_width).into_iter().enumerate() {
+            let (number, mark) = if row == 0 {
+                (number_prefix.to_owned(), sign.to_owned())
+            } else {
+                (" ".repeat(number_prefix.len()), " ".repeat(sign.width()))
+            };
+            rendered.push(Line::from(vec![styled(number, DIM), styled(format!("{mark}{chunk}"), color)]));
+        }
+    }
+    (added, removed, rendered)
+}
+
 /// Wrap plain text to `width` columns, keeping every character.
-/// Pushing a trailing space past the edge is harmless: rows are `fit`.
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(8);
+pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
     let mut out = Vec::new();
     for raw in text.lines() {
         let mut line = String::new();
         let mut used = 0;
         for c in raw.chars() {
             let n = c.width().unwrap_or(0);
-            if used + n > width {
+            while !line.is_empty() && used + n > width {
                 // Break after the last space when there is one, so words stay
                 // whole; the space stays at the end of the row.
                 match line.rfind(' ').map(|p| p + 1).filter(|&p| p < line.len()) {
@@ -936,21 +977,9 @@ pub fn view(s: &AppState, width: u16, max_body: usize) -> Option<View> {
             }
         }
         "edit" => {
-            let (added, removed, lines) = diff_lines(&detail);
+            let (added, removed, rendered) = render_diff_lines(&detail, width);
             first.push(styled(format!("   +{added} −{removed} lines"), GRAY));
-            for (number, mark, text) in lines {
-                let num = number.map(|n| format!("{n:>5}  ")).unwrap_or_else(|| "       ".into());
-                let (sign, color) = match mark {
-                    '+' => ("+ ", MINT),
-                    '-' => ("− ", RED),
-                    _ => ("  ", GRAY),
-                };
-                // Long lines wrap under themselves so D shows all of them.
-                for (row, chunk) in wrap(&text, width.saturating_sub(9)).into_iter().enumerate() {
-                    let (num, sign) = if row == 0 { (num.clone(), sign) } else { ("       ".into(), "  ") };
-                    body.push(fit(vec![styled(num, DIM), styled(format!("{sign}{chunk}"), color)], width));
-                }
-            }
+            body.extend(rendered);
         }
         _ => {
             for l in wrap(&detail, width) {
@@ -1093,6 +1122,19 @@ mod tests {
     }
 
     #[test]
+    fn patch_wrapping_preserves_every_cell() {
+        for (width, text) in [(16, "abcdefghij"), (17, " abcdefg界xy"), (10, "界abc"), (16, "\tabcdef")] {
+            let (_, _, lines) = render_diff_lines(&format!("+{text}"), width);
+            let restored: String = lines.iter().enumerate().map(|(row, line)| {
+                assert!(line.width() <= width);
+                let body = &line.spans[1].content;
+                body.strip_prefix(if row == 0 { "+ " } else { "  " }).unwrap()
+            }).collect();
+            assert_eq!(restored, text.replace('\t', "    "));
+        }
+    }
+
+    #[test]
     fn splits_the_screenshot_chain_into_steps() {
         let steps = split_steps("touch test.txt && ls -l test.txt && rm test.txt && ls test.txt 2>&1; git status --short").unwrap();
         assert_eq!(texts(&steps), vec![
@@ -1174,6 +1216,27 @@ mod tests {
         ] {
             assert_eq!(shell_wrapper(odd), None, "{odd}");
         }
+    }
+
+    #[test]
+    fn missing_newline_marker_keeps_line_numbers() {
+        let (_, _, lines) = diff_lines(r"@@ -1 +1 @@
+-old
+\ No newline at end of file
++new");
+        assert_eq!(lines[1].0, None);
+        assert_eq!(lines[2], (Some(1), '+', "new".into()));
+    }
+
+    #[test]
+    fn preserves_header_like_content_in_hunks() {
+        let (added, removed, lines) = diff_lines("--- a/x\n+++ b/x\n@@ -6,2 +6,2 @@\n--- old\n+++ new\n next");
+        assert_eq!((added, removed), (1, 1));
+        assert_eq!(lines, vec![
+            (Some(6), '-', "-- old".into()),
+            (Some(6), '+', "++ new".into()),
+            (Some(7), ' ', "next".into()),
+        ]);
     }
 
     #[test]
