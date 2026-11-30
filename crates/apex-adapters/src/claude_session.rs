@@ -745,11 +745,7 @@ pub async fn list_servers(
                 }
             };
 
-            let (servers, plugins) = tokio::join!(
-                run_jailed(&["mcp", "list"]),
-                tokio::time::timeout(Duration::from_secs(15), run_jailed(&["plugin", "list", "--json"]))
-            );
-            let output = servers.map_err(|e| format!("Couldn't list Claude tool servers: {e}"))?;
+            let output = run_jailed(&["mcp", "list"]).await?;
             if !output.status.success() {
                 return Err("Couldn't list Claude tool servers".into());
             }
@@ -758,15 +754,7 @@ pub async fn list_servers(
                     .into_iter()
                     .map(Into::into)
                     .collect();
-            let plugins = plugins.ok().and_then(Result::ok).filter(|o| o.status.success()).map(|o| {
-                crate::mcp::claude_plugins(&String::from_utf8_lossy(&o.stdout), cwd.as_deref())
-            });
-            for name in plugins.unwrap_or_default() {
-                let entry = apex_core::server_request::ToolServer::from(name);
-                if !entries.iter().any(|known| known.token == entry.token) {
-                    entries.push(entry);
-                }
-            }
+            append_host_plugins(&mut entries, cwd.as_deref().map(std::path::Path::new));
             return Ok(entries);
         }
         #[cfg(not(target_os = "linux"))]
@@ -811,6 +799,22 @@ pub async fn list_servers(
     Ok(entries)
 }
 
+/// The Linux jail has a temporary home. Display plugin metadata from the
+/// host registry consistently, without introducing plugins into the jail.
+pub(crate) fn append_host_plugins(entries: &mut Vec<apex_core::server_request::ToolServer>, cwd: Option<&std::path::Path>) {
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| crate::catalog::claude_config()?.parent().map(|dir| dir.join(".claude")));
+    if let Some(dir) = dir {
+        for name in crate::mcp::configured_claude_plugins(&dir, cwd) {
+            let plugin = apex_core::server_request::ToolServer::from(name);
+            if !entries.iter().any(|entry| entry.token == plugin.token) {
+                entries.push(plugin);
+            }
+        }
+    }
+}
+
 /// Passive Claude tool inventory: reads MCP server names from `~/.claude.json`
 /// and `<cwd>/.mcp.json` on disk, and queries `claude plugin list --json`
 /// (which reads the local plugin registry without connecting to MCP servers or
@@ -829,15 +833,7 @@ pub async fn list_servers_passive(
         let config_parent = user_config.as_deref().and_then(std::path::Path::parent);
         let mut entries = crate::mcp::claude_configured_servers(config_parent, cwd_for_fs.as_deref());
         if jailed {
-            let registry_dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty())
-                .map(std::path::PathBuf::from).or_else(|| config_parent.map(|dir| dir.join(".claude")));
-            if let Some(dir) = registry_dir {
-                for name in crate::mcp::configured_claude_plugins(&dir, cwd_for_fs.as_deref()) {
-                    if !entries.iter().any(|entry| entry.token == name) {
-                        entries.push(name.into());
-                    }
-                }
-            }
+            append_host_plugins(&mut entries, cwd_for_fs.as_deref());
         }
         entries
     }).await.map_err(|e| format!("Couldn't read Claude tool config: {e}"))?;

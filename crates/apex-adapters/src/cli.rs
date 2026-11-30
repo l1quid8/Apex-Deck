@@ -779,6 +779,20 @@ fn random_token() -> String {
         approver: &dyn Approver,
         live: Option<&mut LiveTurn>,
     ) -> Result<Reply, ParticipantError> {
+        #[cfg(target_os = "linux")]
+        let with_host_plugins = |progress: Progress<'_>| {
+            if let Progress::ToolServers(servers) = progress {
+                if !self.mcp_disabled && !self.tools_disabled && crate::linux_jail::should_jail(self.config.access) {
+                    let mut menu = servers.to_vec();
+                    claude_session::append_host_plugins(&mut menu, self.cwd.as_deref());
+                    on_progress(Progress::ToolServers(&menu));
+                    return;
+                }
+            }
+            on_progress(progress);
+        };
+        #[cfg(target_os = "linux")]
+        let on_progress: ProgressSink<'_> = &with_host_plugins;
         let launch_args = args;
         let mut args = args.to_vec();
         if let (Some(launch), Some(helper)) = (&self.code_mode, &self.codex_hook) {
