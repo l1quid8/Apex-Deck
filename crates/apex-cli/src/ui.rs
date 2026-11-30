@@ -775,10 +775,6 @@ fn progress_step_lines(lines: &mut Vec<Line<'static>>, detail: &serde_json::Valu
 
 fn draw_diff(f: &mut Frame, s: &AppState, diff: &crate::state::DiffView, area: Rect) {
     let files = diff.data["files"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let note = diff.data["note"]
-        .as_str()
-        .map(str::trim)
-        .filter(|n| !n.is_empty());
     let total_added: usize = files
         .iter()
         .map(|file| file["added"].as_u64().unwrap_or(0) as usize)
@@ -806,6 +802,28 @@ fn draw_diff(f: &mut Frame, s: &AppState, diff: &crate::state::DiffView, area: R
     );
 
     let width = usize::from(rows[1].width).max(10);
+    let mut cache = diff.layout.borrow_mut();
+    if cache.as_ref().map(|layout| layout.width) != Some(width) {
+        *cache = Some(crate::state::DiffLayout {
+            width,
+            lines: diff_body(s, diff, width),
+        });
+    }
+    let lines = &cache.as_ref().expect("diff layout initialized").lines;
+    let height = usize::from(rows[1].height);
+    let offset = diff.scroll.get().min(lines.len().saturating_sub(height));
+    diff.scroll.set(offset);
+    for (line, row) in lines[offset..].iter().zip(rows[1].rows()) {
+        f.render_widget(line, row);
+    }
+}
+
+fn diff_body(s: &AppState, diff: &crate::state::DiffView, width: usize) -> Vec<Line<'static>> {
+    let files = diff.data["files"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let note = diff.data["note"]
+        .as_str()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
     let mut lines: Vec<Line<'static>> = vec![Line::from("")];
     if let Some(note) = note {
         let clean_note = safe(note);
@@ -871,11 +889,7 @@ fn draw_diff(f: &mut Frame, s: &AppState, diff: &crate::state::DiffView, area: R
             lines.push(Line::from(""));
         }
     }
-    let max_scroll = lines.len().saturating_sub(usize::from(rows[1].height));
-    let offset = diff.scroll.get().min(max_scroll);
-    diff.scroll.set(offset);
-    let visible: Vec<_> = lines.into_iter().skip(offset).take(usize::from(rows[1].height)).collect();
-    f.render_widget(Paragraph::new(visible), rows[1]);
+    lines
 }
 
 pub fn draw(f: &mut Frame, s: &AppState, welcome_index: usize) -> Rect {

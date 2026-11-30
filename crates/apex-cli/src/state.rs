@@ -81,7 +81,13 @@ pub struct Menu {
     pub completion: bool,
 }
 #[derive(Clone, Debug, Default)]
+pub struct DiffLayout {
+    pub width: usize,
+    pub lines: Vec<ratatui::text::Line<'static>>,
+}
+#[derive(Clone, Debug, Default)]
 pub struct DiffView {
+    pub layout: std::cell::RefCell<Option<DiffLayout>>,
     pub data: Value,
     pub scroll: std::cell::Cell<usize>,
 }

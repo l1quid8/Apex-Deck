@@ -247,7 +247,7 @@ fn diff_view_renders_empty_state_with_and_without_note() {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         let mut state = AppState::default();
         state.select("room-1".into());
-        state.diff = Some(apex_cli::state::DiffView { data, scroll: Default::default() });
+        state.diff = Some(apex_cli::state::DiffView { data, ..Default::default() });
         terminal
             .draw(|frame| {
                 apex_cli::ui::draw(frame, &state, 0);
@@ -298,7 +298,7 @@ fn diff_view_renders_patch_scrolls_and_closes_without_leaking_keys() {
             ],
             "note": "Tracked from thread start."
         }),
-        scroll: Default::default(),
+        ..Default::default()
     });
 
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();

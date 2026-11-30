@@ -157,7 +157,7 @@ fn apply_outcome(s: &mut AppState, out: Outcome) -> bool {
     if let Some(diff) = out.diff {
         s.diff = Some(crate::state::DiffView {
             data: diff,
-            scroll: Default::default(),
+            ..Default::default()
         });
         s.menu = None;
         s.settings = None;

@@ -728,6 +728,10 @@ fn diff_lines(diff: &str) -> (usize, usize, Vec<(Option<usize>, char, String)>) 
             new = num(parts.next(), '+').unwrap_or(1);
             continue;
         }
+        if raw.starts_with(r"\ ") {
+            out.push((None, ' ', raw.to_owned()));
+            continue;
+        }
         let (mark, text) = match raw.chars().next() {
             Some('+') => ('+', &raw[1..]),
             Some('-') => ('-', &raw[1..]),
@@ -1200,6 +1204,16 @@ mod tests {
         ] {
             assert_eq!(shell_wrapper(odd), None, "{odd}");
         }
+    }
+
+    #[test]
+    fn missing_newline_marker_keeps_line_numbers() {
+        let (_, _, lines) = diff_lines(r"@@ -1 +1 @@
+-old
+\ No newline at end of file
++new");
+        assert_eq!(lines[1].0, None);
+        assert_eq!(lines[2], (Some(1), '+', "new".into()));
     }
 
     #[test]
