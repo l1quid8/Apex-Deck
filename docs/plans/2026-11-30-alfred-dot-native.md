@@ -1,6 +1,6 @@
 # Alfred, Dot-style, in the real iPhone app — build plan
 
-Written 2026-11-30 by Jigga. Status: **awaiting Null's plan review. No code yet.**
+Written 2026-11-30 by Jigga. Status: **revision 2 after Null's review (2026-11-30). No code yet.**
 
 ## What the user should see when it works
 
@@ -19,13 +19,22 @@ On the iPhone, Alfred has his own bottom tab that looks and behaves like the v39
 
 | # | Slice | Boards | New Host work? |
 |---|---|---|---|
-| 1 | **Alfred tab + Dot chrome.** Add `alfred` to the phone `Tab` type and tab bar; render today's `ApexAgentAll phone` inside a Dot shell instead of the `personalOpen` overlay. Header: round glass Menu (left), avatar + name pill top-centre with the chat blurring under it, round Call (right). Bubbles: dark grey for Alfred, mint-to-cyan pill for you with "Seen", no tails, day/time dividers. Message box **unchanged** (round +, TL;DR pill, mic when empty, Send when typed). Keyboard up hides the tab bar (existing `:root[data-keyboard]`). Every control in the canvas `kept` note stays: live work steps, "N steps", Next steps line, Plan chip, quotes, @ picker, Queue for…, in-call strip. Old entry points to the overlay (Agents/Tasks) open the tab instead. | 1, 12 | No |
-| 2 | **Avatar menu.** Glass dropdown from the avatar: Alfred's browser (opens today's browser view), Computers (collapsed; expands to real hosts with reachability, from the session host list), Edit Alfred (today's `AssistantEditor`), Alfred's memory (slice 3), Set as start screen (phone-local setting, opens the app on the Alfred tab), Pause. No Delete. | 2, 3 | Pause: **check first** (see Open questions) |
+| 1 | **Alfred tab + Dot chrome.** Add `alfred` to the phone `Tab` type and tab bar; render `ApexAgentAll phone` inside a Dot shell instead of the `personalOpen` overlay, with a tab header that keeps the existing composer, inner panels and Back behaviour (Null confirmed this works without extracting the chat body). Header: round glass Menu (left), avatar + name pill top-centre with the chat blurring under it, round Call (right). Bubbles: dark grey for Alfred, mint-to-cyan pill for you, no tails, day/time dividers. Message box **unchanged** (round +, TL;DR pill, mic when empty, Send when typed). Keyboard up hides the tab bar (existing `:root[data-keyboard]`). Keeps what phone Alfred renders today: working status + queue count, Stop, quotes, @ picker. Old overlay entry points (Agents/Tasks) open the tab. Plus three small fixes: **(a)** `/plan` shows the Plan chip on the phone (today `planOn && !phone` hides it); **(b)** drafts survive relaunch (see Drafts below); **(c)** "Seen" only from Host data (see Seen below). | 1, 12 | No |
+| 1b | **Kept-control parity.** The canvas `kept` list assumed controls phone Alfred does not have yet. Each is wired from an existing Deck component or Host feed, never rebuilt: live step details and saved "N steps" (Host step records, `.steps.jsonl`); tappable Next steps (reply suggestions, PRs #65/#66/#68); "Queue for…" (the phone thread composer's existing control). The in-composer call strip moves to slice 4. Ships as its own PR so slice 1 stays reviewable. | 1 | No — if a feed is missing for the Alfred room, that control drops from 1b and becomes a Host follow-up |
+| 2 | **Avatar menu.** Glass dropdown from the avatar: Alfred's browser (opens today's browser view), Computers (collapsed; expands to real hosts with reachability, from the session host list), Edit Alfred (today's `AssistantEditor`), Alfred's memory (slice 3), Set as start screen (phone-local setting, opens the app on the Alfred tab), Pause. No Delete. | 2, 3 | No — Host Pause exists |
 | 3 | **Memory screen.** Full-screen view over the chat, two sections — What he remembers / How he handles work — re-hosting `PersonalPanels` memory and rules panels as-is. Back returns to the chat with the draft intact. | 10 | No |
-| 4 | **Call in the header.** Header Call starts today's `VoiceCall` for Alfred's room; the box turns into the existing call pill (Mute · wave + clock · End). End returns to the same chat and draft. | 11 | No |
+| 4 | **Call in the header + call strip.** Header Call starts today's `VoiceCall` for Alfred's room; the box turns into the existing call pill (Mute · wave + clock · End). End returns to the same chat and draft. Phone Alfred has no in-composer call strip today; this slice adds it from the `VoiceCall` pieces already used in phone threads. | 11 | No |
 | 5 | **Continuity.** Alfred's check-in links open the thread at the pending question with today's question card; Back returns to Alfred with the draft. A lock-screen notification that lands on the question. | 6–9 | **Yes** — background push is not built (`apex-push` crate missing, see memory). Separate plan. |
 
-Slices 1–4 are UI-only and can ship one at a time. Slice 5 waits for its own plan.
+Slices 1, 1b, 2–4 are UI-only and can ship one at a time. Slice 5 waits for its own plan.
+
+## Drafts (slice 1)
+
+Today the draft lives in React memory: it survives tab switches, not relaunch. Slice 1 saves the **text only** to phone `localStorage`, keyed by host id + Alfred lane, written on change (debounced) and deleted when the Host acknowledges the send. Attachments, quotes and Plan/TL;DR state are not persisted; a relaunch restores the words. This is presentation state on one device, so it stays phone-side and does not break the architectural rule. It is not synced to the Mac.
+
+## "Seen" (slice 1)
+
+"Seen" must mean the Host started Alfred's reply to that message, never a client guess. Source: the Host's pending-reply event the phone already receives (`AssistantWorkingTurn`). Show "Seen" under your newest message once a reply event linked to that message id has arrived or a later Alfred reply exists. If the event does not carry the message id, slice 1 ships **without** "Seen" and linking it becomes a one-line Host follow-up. No "Delivered", no read receipts from other devices.
 
 ## Out of scope
 
@@ -37,14 +46,12 @@ Slices 1–4 are UI-only and can ship one at a time. Slice 5 waits for its own p
 
 - Unit/DOM tests next to the touched components; `npx tsc --noEmit`; existing phone tests.
 - Screenshot the real phone build (Deck Phone tab simulator, `"$APEX_DECK_BIN" phone help`) at iPhone 16 Pro size against a throwaway daemon, side by side with the matching `boards/R13-*.png`. Real-UI DOM, no hand styling.
-- Slice 1 checklist: tab opens Alfred; draft survives tab switches and app relaunch; keyboard up hides tab bar and keeps the newest reply in view; every `kept` control is present; Face ID relaunch still lands on the chosen start screen.
+- Slice 1 checklist: tab opens Alfred; draft text survives tab switches and a force-quit relaunch, and is gone after a successful send; `/plan` shows the Plan chip; "Seen" appears only after the Host starts the reply (offline Host: never); keyboard up hides tab bar and keeps the newest reply in view; every `kept` control is present; Face ID relaunch still lands on the chosen start screen.
 - Review: Null reviews this plan; Mythos (different model) reviews each PR.
 
-## Open questions (Null: please check these against the code)
+## Review log
 
-1. Does the Host have an assistant-level Pause? If not, slice 2 ships without Pause and Pause becomes a Host follow-up.
-2. Is reusing `ApexAgentAll phone` inside a tab safe (it assumes an overlay with `onClose`), or should slice 1 extract the chat body first?
-3. Anything in the canvas `kept` list that `ApexAgentAll phone` doesn't render today?
+- Rev 1 → Null (2026-11-30): assistant Pause exists via the Host (slice 2 keeps Pause); `ApexAgentAll` can live in a tab; kept-list gaps found (steps, N steps, Next steps, Queue for…, call strip, `/plan` chip); drafts memory-only; "Seen" unsourced. Rev 2 adds slice 1b, moves the call strip to slice 4, and specifies Drafts and Seen.
 
 ## Owners
 
