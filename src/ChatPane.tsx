@@ -173,6 +173,7 @@ export interface PlanFeed {
 
 import { composeWire } from "./wireText";
 import { Unsent } from "./turnQueue";
+import { ParticipantPause, QueueRowResume } from "./QueueResumeControls";
 import type { PendingFile, QueueRef, ThreadSendApi } from "./threadSendApi";
 
 interface Props {
@@ -1917,17 +1918,23 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const steerQueued = (item: ParticipantMessage) => void turnQueue.steerQueued(item.id);
   /** Steer, asking first unless this thread or Settings says not to. */
   const askToSteer = (item: ParticipantMessage) => {
+    if (!turnQueue.canSteerQueued(item)) return;
     if (steerAsks(confirmSteer, steerChoice)) setSteerAsking(item.id);
     else steerQueued(item);
   };
   const answerSteer = (item: ParticipantMessage, answer: SteerAnswer) => {
-    const result = steerAnswer(answer);
     setSteerAsking(null);
+    if (!turnQueue.canSteerQueued(item)) return;
+    const result = steerAnswer(answer);
     if (result.thread) chooseSteer(result.thread);
     if (result.confirmSteer !== undefined) onConfirmSteer?.(result.confirmSteer);
     if (result.steer) steerQueued(item);
   };
-  useEffect(() => { if (steerAsking !== null && !queued.some((item) => item.id === steerAsking)) setSteerAsking(null); }, [queued, steerAsking]);
+  useEffect(() => {
+    if (steerAsking !== null && !queued.some(item => item.id === steerAsking && turnQueue.canSteerQueued(item))) {
+      setSteerAsking(null);
+    }
+  }, [queued, steerAsking, turnQueue]);
   /** The queued message being edited in the transcript. */
   const [editingQueued, setEditingQueued] = useState<number | null>(null);
   /** When the round button last flipped between Send and Stop; clicks right after are ignored. */
@@ -3252,7 +3259,8 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   };
   const stopBots = (id?: string) => {
     const warning = chargeWarning(id ? [id] : Object.keys(working));
-    void turnQueue.halt(id);
+    if (id && !talkOnly && !profileMode) void turnQueue.haltParticipant(id);
+    else void turnQueue.halt(id);
     if (warning) notify(`Stopped. ${warning}`, "info");
   };
   /** The plan a bot shows: its own model's group when the provider reads one
@@ -3983,7 +3991,9 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         const chipAccess = talkOnly ? "Talk only" : { read: 'Read-only', ask: 'Ask', edits: 'Edit', full: 'Full' }[p.access];
         const hasAccess = p.backend.kind === 'agent' || p.backend.kind === 'open_ai_compatible';
         const accessSummary = hasAccess ? ` · Access: ${chipAccess}${pendingSettings[p.id] ? ' · after this reply' : ''}` : '';
-        const phase: string = working[p.id] ? working[p.id].phase : "idle";
+        const paused = turnQueue.isParticipantHalted(p.id);
+        const turn = working[p.id];
+        const phase = paused ? "paused" : turn ? turn.phase : "idle";
         const stateLabel = `${p.display_name}: ${phase}${isLow(levels.context) ? ", context low" : ""}${isLow(levels.plan) ? ", plan low" : ""}${queueCount ? `, ${queueCount} queued` : ""}${editor === p.id ? ", editing" : ""}${lit.has(p.id) ? ", gets your message" : ""}`;
         return (
         <span
@@ -4002,13 +4012,13 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                   setQuickSettings(quickSettings?.id === p.id ? null : { id: p.id, anchor: event.currentTarget });
                 } else mention(p);
               }} title={`${stateLabel}${accessSummary} · ${chipDescription(p, chipParts)}`}>
-                <Avatar seed={appearance(p.id).seed} color={color(p.id)} size="sm" working={Boolean(working[p.id]) && !asks[p.id]?.length} levels={levels} refills={refillsFor(p.id)} />
-                <span className={`participant-status ${working[p.id]?.phase ?? "idle"}`} aria-label={`${p.display_name}: ${working[p.id]?.phase ?? "idle"}`} />
+                <Avatar seed={appearance(p.id).seed} color={color(p.id)} size="sm" working={!paused && Boolean(working[p.id]) && !asks[p.id]?.length} levels={levels} refills={refillsFor(p.id)} />
+                <span className={`participant-status ${phase}`} aria-hidden="true" />
                 {(chipParts.style === "stack" || chipParts.style === "tiles") && (isLow(levels.context) || isLow(levels.plan)) && <span className="chip-low" title="Usage running low">low</span>}
                 <span className="chip-copy">
                 <span className="chip-label">{p.display_name}</span>
                 <span className="chip-details">
-                {(chipParts.style === "ledger" || chipParts.style === "two-line") && <span className="chip-phase">{phase === "idle" ? "Idle" : "Working"}</span>}
+                {!paused && (chipParts.style === "ledger" || chipParts.style === "two-line") && <span className="chip-phase">{phase === "idle" ? "Idle" : "Working"}</span>}
                 {pendingSettings[p.id] && <span className="settings-pending" role="status" aria-label="Settings pending for next reply" title="Settings apply to the next reply" />}
                 {queueCount > 0 && <span className="chip-meta chip-queued" title="Messages waiting for this agent">{queueCount}<span className="chip-queued-word"> queued</span></span>}
                 {editor === p.id && <span className="editor-badge">editing</span>}
@@ -4027,6 +4037,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                 </span>
                 </span>
               </button>
+              {paused && <ParticipantPause id={p.id} name={p.display_name} queue={turnQueue} disabled={!ready || chatReadOnly} />}
               {!profileMode && <button type="button" className="chip-kick" disabled={!ready} aria-label={`Kick ${p.display_name}`} title={`Kick ${p.display_name}`} onPointerDown={(event) => event.preventDefault()} onClick={() => kick(p)}>×</button>}
             </span>
         {card === p.id && !quickSettings && createPortal(usageCard(p, cardAt), document.body)}
@@ -4308,8 +4319,9 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         {transcriptMounted.current && planChipRun && <PlanChip key={planChipRun.request} run={planChipRun} onOpen={() => onOpenPlan?.(pane.id, planChipRun.request)} />}
         {queued.map((item) => {
           const who = item.to.map((id) => agentName(id)).join(", ");
-          const steerable = !item.failed && item.kind === "message" && item.to.some((id) => working[id]);
+          const steerable = turnQueue.canSteerQueued(item) && item.kind === "message" && item.to.some((id) => working[id]);
           const hold = item.failed ? null : turnQueue.holdOf(item);
+          const sharedHold = item.to.length > 1 && (hold === "stopped" || hold === "failed");
           return <div key={`q${item.id}`} className="queued-inline">
             {editingQueued === item.id
               ? <textarea className="q-edit" aria-label={`Edit queued message ${item.id}`} autoFocus rows={2} defaultValue={item.parts?.typed ?? item.text}
@@ -4334,13 +4346,13 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
             {item.parts && (item.parts.paths.length > 0 || item.parts.tldr) && <span className="q-added">{[item.parts.paths.length ? `+ ${item.parts.paths.length} attachment${item.parts.paths.length === 1 ? "" : "s"}` : "", item.parts.tldr ? "TL;DR" : ""].filter(Boolean).join(" · ")}</span>}
             {(item.unmade || item.refused) && <span className="q-why">{item.refused ?? (turnQueue.status(item.id) === "preparing" ? "Preparing…" : item.failure ?? "Not sent")}</span>}
             <div className="q-meta">
-              <span className="q-for">{item.unmade || item.refused ? "Not sent for" : item.failed ? "Send unconfirmed for" : hold === "connection" ? "Waiting for the connection for" : hold ? "Paused for" : "Queued for"} {item.to.slice(0, 1).map((id) => <Avatar key={id} seed={appearance(id).seed} color={color(id)} size="sm" />)}<span>{who}</span>{hold && hold !== "connection" && <span className="q-why"> · {HOLD_REASON[hold]}</span>}</span>
-              {hold && hold !== "behind" && <><i className="q-sep" /><button type="button" onClick={() => turnQueue.resume()}>Resume</button></>}
+              <span className="q-for">{item.unmade || item.refused ? "Not sent for" : item.failed ? "Send unconfirmed for" : hold === "connection" ? "Waiting for the connection for" : hold && !sharedHold ? "Paused for" : "Queued for"} {item.to.slice(0, 1).map((id) => <Avatar key={id} seed={appearance(id).seed} color={color(id)} size="sm" />)}<span>{who}</span>{hold && hold !== "connection" && !sharedHold && <span className="q-why"> · {HOLD_REASON[hold]}</span>}</span>
+              <QueueRowResume queue={turnQueue} item={item} hold={hold} nameOf={agentName} disabled={!ready || chatReadOnly} />
               {steerable && <><i className="q-sep" /><button type="button" title={`Send to ${who} now, mid-turn (⌘↵)`} onClick={() => askToSteer(item)}>Steer <SteerArrow /></button></>}
               <i className="q-sep" />
               {item.failed && <button type="button" title={item.unmade || item.refused ? "Try sending again" : "The host may already have received this message. Check the chat before retrying."} onClick={() => turnQueue.retry(item.id)}>Retry send</button>}
               <button type="button" className="q-trash" aria-label="Remove queued message" title="Remove" onClick={() => turnQueue.remove(item.id)}><TrashIcon /></button>
-              {steerAsking === item.id && <div className="steer-pop" role="dialog" aria-label="Steer now?"
+              {steerable && steerAsking === item.id && <div className="steer-pop" role="dialog" aria-label="Steer now?"
                 onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); answerSteer(item, "cancel"); } }}>
                 <strong>Steer interrupts {who} mid-turn.</strong>
                 <p>It may leave work half-done. Change this later in Thread details or Settings.</p>

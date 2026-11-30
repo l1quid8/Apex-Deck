@@ -114,6 +114,7 @@ export interface ItemMeta {
 export interface ParticipantMessage extends QueuedMessage {
   to: string[];
   pinned?: boolean;
+  resumedRecipients?: true;
   failed?: boolean;
   oneOff?: true;
   routing?: string;
@@ -171,6 +172,7 @@ export class ParticipantQueues {
   state: Record<string, "idle" | "working"> = {};
   paused = new Set<string>();
   private halted = new Set<string>();
+  private participantHolds = new Set<string>();
   private serial = 0;
   private accepting: Promise<unknown> = Promise.resolve();
   private draining = false;
@@ -335,6 +337,7 @@ export class ParticipantQueues {
       )
         return "behind";
     }
+    if (this.heldTypedMessage(item)) return "stopped";
     const held = item.to.filter((id) => this.paused.has(id));
     return !held.length
       ? null
@@ -621,11 +624,20 @@ export class ParticipantQueues {
     this.publish();
   }
   resume(id?: string) {
+    this.resumeQueue(id, true);
+  }
+  private resumeQueue(id: string | undefined, releaseParticipant: boolean) {
     if (this.closed || !this.available()) return;
     this.connectionPaused = false;
     if (id) {
       this.paused.delete(id);
       this.halted.delete(id);
+      if (releaseParticipant && this.participantHolds.delete(id)) {
+        // Resume commits the displayed recipients even if another post changed the default.
+        for (const item of this.items)
+          if (item.kind === "message" && !item.voice && !item.unmade && item.to.includes(id))
+            item.resumedRecipients = true;
+      }
     } else {
       this.paused.clear();
       this.halted.clear();
@@ -649,6 +661,7 @@ export class ParticipantQueues {
     this.requireAvailable(epoch);
     if (!this.items.includes(item)) return;
     const next = { ...item, text, kind, to };
+    if (!keepTo) delete next.resumedRecipients;
     delete next.refused;
     if (item.refused) next.failed = false;
     delete next.routing;
@@ -693,16 +706,20 @@ export class ParticipantQueues {
     this.publish();
     try {
       if (this.state[id] === "working") await this.stop(id);
-      this.resume(id);
+      this.resumeQueue(id, false);
     } catch (error) {
       this.failed(error);
     }
+  }
+  canSteerQueued(item: ParticipantMessage): boolean {
+    return this.items.includes(item) && !item.unmade && !item.failed &&
+      !item.to.some(id => this.isParticipantHalted(id));
   }
   async steerQueued(id: number) {
     if (this.closed || this.suspended) return;
     this.requireAvailable();
     const item = this.items.find((i) => i.id === id);
-    if (!item || item.unmade) return;
+    if (!item || !this.canSteerQueued(item)) return;
     item.to.forEach((t) => this.paused.add(t));
     this.items = [item, ...this.items.filter((i) => i !== item)];
     this.publish();
@@ -736,6 +753,19 @@ export class ParticipantQueues {
     this.publish();
     void this.drain();
   }
+  isParticipantHalted(id: string): boolean {
+    return this.participantHolds.has(id);
+  }
+  private heldTypedMessage(item: ParticipantMessage, behind?: Set<string>) {
+    return item.kind === "message" && !item.voice &&
+      item.to.some(id => this.participantHolds.has(id) || behind?.has(id));
+  }
+  async haltParticipant(id: string) {
+    if (this.closed) return;
+    this.participantHolds.add(id);
+    this.publish();
+    await this.requestStop(id);
+  }
   async halt(id?: string) {
     if (this.closed) return;
     for (const t of id ? [id] : Object.keys(this.state)) {
@@ -743,6 +773,9 @@ export class ParticipantQueues {
       this.halted.add(t);
     }
     this.publish();
+    await this.requestStop(id);
+  }
+  private async requestStop(id?: string) {
     try {
       await this.stop(id);
     } catch (error) {
@@ -767,6 +800,13 @@ export class ParticipantQueues {
     this.draining = true;
     try {
       const blocked = new Set<string>();
+      // A desktop participant hold preserves typed FIFO, while speech can still run.
+      const heldRecipients = new Set<string>();
+      const waitForResume = (item: ParticipantMessage) => {
+        if (!this.heldTypedMessage(item, heldRecipients)) return false;
+        item.to.forEach(id => heldRecipients.add(id));
+        return true;
+      };
       for (const id of this.items.map((i) => i.id)) {
         const item = this.items.find((i) => i.id === id);
         if (!item) continue;
@@ -800,7 +840,8 @@ export class ParticipantQueues {
           item.to.forEach((t) => blocked.add(t));
           continue;
         }
-        if (!item.pinned && this.ask) {
+        if (waitForResume(item)) continue;
+        if (!item.pinned && !item.resumedRecipients && this.ask) {
           const epoch = this.availabilityEpoch;
           let fresh: string[] | null = null,
             lost: unknown = null;
@@ -818,6 +859,8 @@ export class ParticipantQueues {
           )
             break;
           if (!this.items.includes(item)) continue;
+          // A participant Stop or Resume can arrive while routing is in flight.
+          if (item.resumedRecipients || waitForResume(item)) continue;
           if (!fresh) {
             item.to.forEach((t) => {
               blocked.add(t);
@@ -844,6 +887,10 @@ export class ParticipantQueues {
             )
           ) {
             item.to.forEach((t) => blocked.add(t));
+            continue;
+          }
+          if (waitForResume(item)) {
+            this.publish();
             continue;
           }
         }
