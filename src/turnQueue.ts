@@ -704,11 +704,15 @@ export class ParticipantQueues {
       this.failed(error);
     }
   }
+  canSteerQueued(item: ParticipantMessage): boolean {
+    return this.items.includes(item) && !item.unmade && !item.failed &&
+      !item.to.some(id => this.isParticipantHalted(id));
+  }
   async steerQueued(id: number) {
     if (this.closed || this.suspended) return;
     this.requireAvailable();
     const item = this.items.find((i) => i.id === id);
-    if (!item || item.unmade) return;
+    if (!item || !this.canSteerQueued(item)) return;
     item.to.forEach((t) => this.paused.add(t));
     this.items = [item, ...this.items.filter((i) => i !== item)];
     this.publish();

@@ -1,10 +1,11 @@
 // Run from the task checkout. Set APEX_DAEMON_BIN to an existing test-support Host fixture binary.
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import electron from 'electron';
+import { waitForSocket } from '../desktop/sidecar.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 assert.equal(process.platform, 'darwin', 'This native desktop smoke runs on macOS.');
@@ -42,14 +43,30 @@ try {
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, 'ssh'), '#!/bin/sh\nexec "$APEX_DAEMON_BIN" --stdio --data-dir "$APEX_DECK_DATA_DIR-workspace"\n', {mode: 0o755});
   env.PATH = bin + path.delimiter + env.PATH;
-  const result = spawnSync(electron, [temp], { env, stdio: 'inherit', timeout: 120000, killSignal: 'SIGKILL' });
-  if (result.error) throw result.error;
-  if (result.status !== 0) {
-    const log = path.join(temp, 'host/desktop-daemon.log');
-    if (fs.existsSync(log)) console.error(fs.readFileSync(log, 'utf8'));
+  // Electron normally starts a persistent shared sidecar. Own this fixture
+  // process instead so it exits even if Electron fails or the runner dies.
+  const host = spawn(daemon, ['serve', '--exit-on-stdin-close', '--data-dir', env.APEX_DECK_DATA_DIR], {
+    env, stdio: ['pipe', 'ignore', 'inherit'],
+  });
+  let failure;
+  host.once('error', error => { failure = error; });
+  const closed = new Promise(resolve => host.once('close', resolve));
+  try {
+    const ready = await Promise.race([
+      waitForSocket(path.join(env.APEX_DECK_DATA_DIR, 'daemon.sock')),
+      closed.then(() => false),
+    ]);
+    if (failure) throw failure;
+    assert.ok(ready, 'Fixture Host did not start');
+    const result = spawnSync(electron, [temp], { env, stdio: 'inherit', timeout: 120000, killSignal: 'SIGKILL' });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0);
+    assert.ok(fs.existsSync(path.join(temp, 'passed')), 'Electron exited before smoke completed');
+  } finally {
+    host.stdin.end();
+    const deadline = setTimeout(() => host.kill('SIGKILL'), 5000);
+    try { await closed; } finally { clearTimeout(deadline); }
   }
-  assert.equal(result.status, 0);
-  assert.ok(fs.existsSync(path.join(temp, 'passed')), 'Electron exited before smoke completed');
 } finally {
   fs.rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }

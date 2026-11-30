@@ -103,3 +103,20 @@ test('a composer draft readdressed by final host routing respects the new recipi
   await tick();
   assert.deepEqual(sent, [['draft', 'sam']]);
 });
+
+test('a stale Steer confirmation on a shared message leaves the other recipient working', async () => {
+  const stopped = [];
+  const { q, sent } = fixture(async id => { stopped.push(id); });
+  q.started('sam');
+  q.started('maya');
+  const item = await q.sendTo('compare results', ['sam', 'maya']);
+  await q.haltParticipant('sam');
+  q.idle('sam');
+
+  await q.steerQueued(item);
+
+  assert.deepEqual(stopped, ['sam']);
+  assert.deepEqual(sent, []);
+  assert.equal(q.status(item), 'waiting');
+  assert.equal(q.state.maya, 'working');
+});

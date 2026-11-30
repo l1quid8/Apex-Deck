@@ -1911,18 +1911,23 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const steerQueued = (item: ParticipantMessage) => void turnQueue.steerQueued(item.id);
   /** Steer, asking first unless this thread or Settings says not to. */
   const askToSteer = (item: ParticipantMessage) => {
-    if (item.to.some(id => turnQueue.isParticipantHalted(id))) return;
+    if (!turnQueue.canSteerQueued(item)) return;
     if (steerAsks(confirmSteer, steerChoice)) setSteerAsking(item.id);
     else steerQueued(item);
   };
   const answerSteer = (item: ParticipantMessage, answer: SteerAnswer) => {
-    const result = steerAnswer(answer);
     setSteerAsking(null);
+    if (!turnQueue.canSteerQueued(item)) return;
+    const result = steerAnswer(answer);
     if (result.thread) chooseSteer(result.thread);
     if (result.confirmSteer !== undefined) onConfirmSteer?.(result.confirmSteer);
     if (result.steer) steerQueued(item);
   };
-  useEffect(() => { if (steerAsking !== null && !queued.some((item) => item.id === steerAsking)) setSteerAsking(null); }, [queued, steerAsking]);
+  useEffect(() => {
+    if (steerAsking !== null && !queued.some(item => item.id === steerAsking && turnQueue.canSteerQueued(item))) {
+      setSteerAsking(null);
+    }
+  }, [queued, steerAsking, turnQueue]);
   /** The queued message being edited in the transcript. */
   const [editingQueued, setEditingQueued] = useState<number | null>(null);
   /** When the round button last flipped between Send and Stop; clicks right after are ignored. */
@@ -4259,7 +4264,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         {transcriptMounted.current && planChipRun && <PlanChip key={planChipRun.request} run={planChipRun} onOpen={() => onOpenPlan?.(pane.id, planChipRun.request)} />}
         {queued.map((item) => {
           const who = item.to.map((id) => agentName(id)).join(", ");
-          const steerable = !item.failed && !item.to.some(id => turnQueue.isParticipantHalted(id)) && item.kind === "message" && item.to.some((id) => working[id]);
+          const steerable = turnQueue.canSteerQueued(item) && item.kind === "message" && item.to.some((id) => working[id]);
           const hold = item.failed ? null : turnQueue.holdOf(item);
           const sharedHold = item.to.length > 1 && (hold === "stopped" || hold === "failed");
           return <div key={`q${item.id}`} className="queued-inline">
@@ -4292,7 +4297,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
               <i className="q-sep" />
               {item.failed && <button type="button" title={item.unmade || item.refused ? "Try sending again" : "The host may already have received this message. Check the chat before retrying."} onClick={() => turnQueue.retry(item.id)}>Retry send</button>}
               <button type="button" className="q-trash" aria-label="Remove queued message" title="Remove" onClick={() => turnQueue.remove(item.id)}><TrashIcon /></button>
-              {steerAsking === item.id && <div className="steer-pop" role="dialog" aria-label="Steer now?"
+              {steerable && steerAsking === item.id && <div className="steer-pop" role="dialog" aria-label="Steer now?"
                 onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); answerSteer(item, "cancel"); } }}>
                 <strong>Steer interrupts {who} mid-turn.</strong>
                 <p>It may leave work half-done. Change this later in Thread details or Settings.</p>
