@@ -456,6 +456,21 @@ mod tests {
                     .unwrap();
                 assert_eq!(held["state"], "held");
             }
+            // Inject the save failure before Maya starts. Her final checkpoint
+            // can still write after her reply becomes visible in the transcript.
+            host.store.fail_next_room_save();
+            assert!(host
+                .room_hold_resume(room_id.clone(), sam_id.clone(), pause_id.clone())
+                .await
+                .is_err());
+            {
+                let saved = handle.checkpoint.lock().unwrap();
+                let hold = saved.snapshot.participant_holds.get(&sam_id).unwrap();
+                assert!(!hold.draining);
+                assert_eq!(hold.queue.len(), 2);
+            }
+            assert!(sam.requests().is_empty());
+
             host.room_post_to(
                 room_id.clone(),
                 "@maya Reply RIVER".into(),
@@ -486,19 +501,6 @@ mod tests {
 
             assert!(sam.requests().is_empty());
             assert_eq!(maya.requests().len(), 1);
-            host.store.fail_next_room_save();
-            assert!(host
-                .room_hold_resume(room_id.clone(), sam_id.clone(), pause_id.clone())
-                .await
-                .is_err());
-            {
-                let saved = handle.checkpoint.lock().unwrap();
-                let hold = saved.snapshot.participant_holds.get(&sam_id).unwrap();
-                assert!(!hold.draining);
-                assert_eq!(hold.queue.len(), 2);
-            }
-            assert!(sam.requests().is_empty());
-
             let (left, right) = tokio::join!(
                 host.room_hold_resume(room_id.clone(), sam_id.clone(), pause_id.clone()),
                 host.room_hold_resume(room_id.clone(), sam_id.clone(), pause_id.clone())

@@ -1505,7 +1505,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 263);
+        assert_eq!(names.len(), 268);
         for name in [
             "design_read",
             "design_save",
@@ -1517,6 +1517,11 @@ mod tests {
             "personal_handoff_control",
             "personal_handoff_options",
             "personal_handoff_question",
+            "room_hold_pause",
+            "room_hold_post",
+            "room_hold_resume",
+            "room_hold_edit",
+            "room_hold_remove",
             "room_refresh_plans",
             "room_apply_access",
             "room_curate",
