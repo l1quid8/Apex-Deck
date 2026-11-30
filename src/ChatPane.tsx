@@ -62,7 +62,7 @@ import { botIdentity, mentionable, mentionFor, slug } from "./slug";
 import { copyRenamer, savedToAgents, type CopyOutcome, type CopyRename } from "./agentRenames";
 import { nameForModel, uniqueName } from "./quickAdd";
 import { addInOrder, batchLabel, checkBatch, lineupText, MAX_NEW_BOTS, splitAdded } from "./batchAdd";
-import { type CSSProperties, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, type CSSProperties, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { ComposerMenu, type ComposerMenuHandle } from "./ComposerTools";
 import { appendToolToken, findTrigger, insertAt } from "./composerMenu";
@@ -173,6 +173,9 @@ export interface PlanFeed {
 
 import { composeWire } from "./wireText";
 import { Unsent } from "./turnQueue";
+import { interruptedWorkReplies } from "./workParticipantHolds";
+import { HostHeldRow, InterruptedReply } from "./HostHeldRow";
+import type { ParticipantHold } from "./generated/protocol";
 import { ParticipantPause, QueueRowResume } from "./QueueResumeControls";
 import type { PendingFile, QueueRef, ThreadSendApi } from "./threadSendApi";
 
@@ -804,6 +807,13 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   useEffect(() => { if (talkOnly) chatCallbacks.current.onChatParticipants?.(participants); }, [participants, talkOnly]);
   const [caret, setCaret] = useState(0);
   const composerMenu = useRef<ComposerMenuHandle>(null);
+  const [interruptedReplies, setInterruptedReplies] = useState<ReturnType<typeof interruptedWorkReplies>>({});
+  const [hostHolds, setHostHolds] = useState<Record<string, ParticipantHold>>({});
+  const [holdBackend, setHoldBackend] = useState<typeof backend | null>(null);
+  const hostHoldsEnabled = holdBackend === backend && !talkOnly && !profileMode && !("assistantTaskId" in pane && pane.assistantTaskId);
+  const [canPickAgent, setCanPickAgent] = useState(false);
+  const canHold = useRef(false);
+  canHold.current = hostHoldsEnabled;
   const [queued, setQueued] = useState<ParticipantMessage[]>([]);
   const [editor, setEditor] = useState<string | null>(null);
   const [replies, setReplies] = useState<ReplyQuote[]>([]);
@@ -1178,6 +1188,17 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       },
       fail: error => { if (alive) notify(`Could not refresh chat totals: ${String(error)}`, "error"); },
     });
+    const applyHolds = (snapshot?: import("./types").RoomSnapshot) => {
+      const holds = snapshot?.participantHolds?.participants ?? {};
+      setHostHolds(holds);
+      setInterruptedReplies(snapshot ? interruptedWorkReplies(snapshot) : {});
+      turnQueue.syncHostHolds(Object.keys(holds));
+    };
+    const holdRefresh = createRoomTotalsRefresh({
+      load: async () => (await backend.roomState?.(pane.id))?.snapshot,
+      apply: applyHolds,
+      fail: error => notify(`Could not refresh paused agents: ${String(error)}`, "error"),
+    });
     const onEvent = (event: RoomEvent) => {
       if (!alive) return;
       if (recoveredState && representedRoomEvent(recoveredState, event)) return;
@@ -1204,6 +1225,9 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         return;
       }
       switch (event.type) {
+        case "state_changed":
+          if (canHold.current) void holdRefresh.refresh();
+          break;
         case "participants_changed":
           setParticipants(event.participants);
           break;
@@ -1422,10 +1446,21 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     const attachRetry = createAttachRetry(() => { if (alive) void refresh(); });
     const recovery = createRoomRecovery({
       // Attach mode reads the owner's room without creating it; a missing room waits for the owner.
-      load: () => attach ? loadRoomAttach(backend, pane.id) : loadRoomState(backend, pane.id, pane.sample ? SAMPLE_BOTS : [], defaults.current.newThread, cwd),
+      load: async () => {
+        const [state, caps] = await Promise.all([
+          attach ? loadRoomAttach(backend, pane.id) : loadRoomState(backend, pane.id, pane.sample ? SAMPLE_BOTS : [], defaults.current.newThread, cwd),
+          talkOnly ? undefined : backend.postCapabilities?.().catch(() => undefined),
+        ]);
+        return { ...state, caps };
+      },
       apply: (state) => {
         if (!alive) return;
         const saved = state.snapshot;
+        setCanPickAgent(!!state.caps?.keep_default_v1);
+        const enabled = (backend.supports?.("participant_holds_v1") === true || !!state.caps?.participant_holds_v1) && !talkOnly && saved.kind !== "chat" && !state.assistantTaskId && !("assistantTaskId" in pane && pane.assistantTaskId)
+          && !!(backend.roomHoldPost && backend.roomHoldPause && backend.roomHoldResume && backend.roomHoldEdit && backend.roomHoldRemove);
+        canHold.current = enabled;
+        setHoldBackend(enabled ? backend : null);
         setLegacy(state.legacy);
         setRunner(state.runner ?? null);
         setMountHistory(state.mounts ?? []);
@@ -1455,6 +1490,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         })));
         // A bot that finished while this pane was away sent no event it could hear, so this releases its queue too.
         queueSync(turnQueue, state.active);
+        applyHolds(enabled ? saved : undefined);
         setBusy(state.active.length > 0 || turnQueue.active);
         setDrafts(Object.fromEntries(state.active.map(id => [id, state.streams?.[id] ?? ""])));
         setChanges((saved.changes ?? []).map((c) => ({ seq: c.seq, by: c.by, change: { path: c.path, added: c.added, removed: c.removed, diff: "" } })));
@@ -1496,7 +1532,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         else notify(`Could not load the chat: ${String(error)}`, "error", undefined, "room-load");
       },
       event: onEvent,
-      represented: representedRoomEvent,
+      represented: (state, event: RoomEvent) => representedRoomEvent(state, event),
     });
     const unregister = registerRoom(pane.id, (event: RoomEvent) => { if (!recovery.capture(event)) onEvent(event); }, backend.host?.id,
       event => !recoveredState || !representedRoomEvent(recoveredState, event));
@@ -1521,6 +1557,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       alive = false;
       attachRetry.dispose();
       recovery.dispose(); offRecovery(); offImports();
+      holdRefresh.dispose();
       durableRecovery.dispose();
       offHub();
       unregister();
@@ -1827,8 +1864,8 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     else if (oneOff) {
       const named = namedIn(parts?.typed ?? message, participants);
       const posted = pickLead(to.filter(id => !named.includes(id)), participants) + message;
-      await backend.roomPostTo(pane.id, posted, to, undefined, undefined, true);
-    } else await backend.roomPostTo(pane.id, message, to);
+      await backend.roomPostTo(pane.id, posted, to, undefined, undefined, true, hostHoldsEnabled && to.length > 1);
+    } else await backend.roomPostTo(pane.id, message, to, undefined, undefined, undefined, hostHoldsEnabled && to.length > 1);
   };
   // The queue lives as long as the pane; a thread moved before it started runs somewhere else, so it asks the current backend.
   const current = useRef(backend);
@@ -1854,6 +1891,16 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     // Asked again when a queued message is actually sent, so a rule changed while it waited still applies.
     (message) => current.current.roomTargets(pane.id, message),
     (to, item) => finalCheck.current(to, item),
+    {
+      enabled: () => canHold.current,
+      post: (item, messageId) => {
+        const people = routing.current.people;
+        const named = namedIn(item.parts?.typed ?? item.text, people);
+        const lead = item.oneOff ? pickLead(item.to.filter(id => !named.includes(id)), people) : "";
+        item.hostWireText ??= lead + item.text;
+        return current.current.roomHoldPost!(pane.id, item.to[0], messageId, item.hostWireText, item.hostOptions?.interactiveAnswers, item.oneOff || item.hostOptions?.keepDefault);
+      },
+    },
   ));
   useEffect(() => () => turnQueue.close(), [turnQueue]);
   useEffect(() => {
@@ -2968,13 +3015,6 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       return { text: composeWire(typed, paths, d.tldr), parts: { typed, paths, tldr: d.tldr, imageWarning: d.imageWarning } };
     },
   });
-  const [canPickAgent, setCanPickAgent] = useState(false);
-  useEffect(() => {
-    let live = true;
-    setCanPickAgent(false);
-    backend.postCapabilities?.().then(caps => { if (live) setCanPickAgent(caps.keep_default_v1); }).catch(() => {});
-    return () => { live = false; };
-  }, [backend]);
   const apiState = useRef({ submitDraft, text, tldr, attached, replies, participants, clear: () => {} });
   apiState.current = { submitDraft, text, tldr, attached, replies, participants, clear: () => {
     setText(""); setReplies([]);
@@ -3257,9 +3297,13 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     const who = p?.backend.kind === "open_ai_compatible" && /venice\.ai/i.test(p.backend.base_url) ? "Venice" : "The provider";
     return `${who} may still charge for the ${kinds.has("video") ? "video" : "picture"}, since it had already started making it.`;
   };
+  const resumeHostHold = (id: string, hold: ParticipantHold) => {
+    void backend.roomHoldResume!(pane.id, id, hold.pauseId).catch(error => notify(String(error), "error"));
+  };
   const stopBots = (id?: string) => {
     const warning = chargeWarning(id ? [id] : Object.keys(working));
-    if (id && !talkOnly && !profileMode) void turnQueue.haltParticipant(id);
+    if (id && hostHoldsEnabled) void backend.roomHoldPause!(pane.id, id).catch(error => notify(String(error), "error"));
+    else if (id && !talkOnly && !profileMode) void turnQueue.haltParticipant(id);
     else void turnQueue.halt(id);
     if (warning) notify(`Stopped. ${warning}`, "info");
   };
@@ -3987,11 +4031,12 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       {participants.map((p) => {
         const levels = levelsFor(p.id);
         const shown = levelsShown(levels, chipParts, isLow);
-        const queueCount = queued.filter(item => item.to.includes(p.id)).length;
+        const hold = hostHoldsEnabled ? hostHolds[p.id] : undefined;
+        const queueCount = queued.filter(item => item.to.includes(p.id)).length + (hold?.queue.length ?? 0);
         const chipAccess = talkOnly ? "Talk only" : { read: 'Read-only', ask: 'Ask', edits: 'Edit', full: 'Full' }[p.access];
         const hasAccess = p.backend.kind === 'agent' || p.backend.kind === 'open_ai_compatible';
         const accessSummary = hasAccess ? ` · Access: ${chipAccess}${pendingSettings[p.id] ? ' · after this reply' : ''}` : '';
-        const paused = turnQueue.isParticipantHalted(p.id);
+        const paused = !!hold || turnQueue.isParticipantHalted(p.id);
         const turn = working[p.id];
         const phase = paused ? "paused" : turn ? turn.phase : "idle";
         const stateLabel = `${p.display_name}: ${phase}${isLow(levels.context) ? ", context low" : ""}${isLow(levels.plan) ? ", plan low" : ""}${queueCount ? `, ${queueCount} queued` : ""}${editor === p.id ? ", editing" : ""}${lit.has(p.id) ? ", gets your message" : ""}`;
@@ -4037,7 +4082,9 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                 </span>
                 </span>
               </button>
-              {paused && <ParticipantPause id={p.id} name={p.display_name} queue={turnQueue} disabled={!ready || chatReadOnly} />}
+              {hold ? <span className="chip-pause"><span>{hold.draining ? "Resuming" : "Paused"}</span>
+                <button type="button" aria-label={`Resume ${p.display_name}`} disabled={!ready || chatReadOnly || hold.draining} onClick={() => resumeHostHold(p.id, hold)}>Resume</button>
+              </span> : paused && <ParticipantPause id={p.id} name={p.display_name} queue={turnQueue} disabled={!ready || chatReadOnly} />}
               {!profileMode && <button type="button" className="chip-kick" disabled={!ready} aria-label={`Kick ${p.display_name}`} title={`Kick ${p.display_name}`} onPointerDown={(event) => event.preventDefault()} onClick={() => kick(p)}>×</button>}
             </span>
         {card === p.id && !quickSettings && createPortal(usageCard(p, cardAt), document.body)}
@@ -4191,6 +4238,15 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
               {messageActions(entry.message)}
               <div className="bubble human">
                 <RichText text={splitTldr(entry.message.text).text} onOpen={openTarget} />
+                {interruptedReplies[entry.message.seq] && <InterruptedReply
+                  key={JSON.stringify([pane.id, backend.host?.id, entry.message.seq, entry.message.text])}
+                  name={agentName(interruptedReplies[entry.message.seq].participant)}
+                  disabled={!ready || chatReadOnly || !participants.some(p => p.id === interruptedReplies[entry.message.seq].participant)}
+                  retry={() => {
+                    const receipt = interruptedReplies[entry.message.seq];
+                    return turnQueue.sendTo(entry.message.text, [receipt.participant], undefined, receipt);
+                  }}
+                  onError={error => notify(String(error), "error")} />}
                 <AttachedImages paths={attachedImages(entry.message.text)} read={backend.readAttachment} onOpen={(path) => openTarget(path, true)} onLoad={() => settle.current()} />
                 <AttachedVideos paths={attachedVideos(entry.message.text)} read={backend.readAttachment} onOpen={(path) => openTarget(path, true)} onLoad={() => settle.current()} />
               </div>
@@ -4317,6 +4373,15 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         })}
         {accessNotes.map((note) => <div key={note.key} className="access-note muted" role="status">{note.text}</div>)}
         {transcriptMounted.current && planChipRun && <PlanChip key={planChipRun.request} run={planChipRun} onOpen={() => onOpenPlan?.(pane.id, planChipRun.request)} />}
+        {hostHoldsEnabled && Object.entries(hostHolds).map(([id, hold]) => <Fragment key={id}>
+          {hold.error && <div role="alert" className="access-note">{agentName(id)} · {hold.error}</div>}
+          {hold.queue.map(message => <HostHeldRow key={message.id} message={message} name={agentName(id)}
+            disabled={!ready || chatReadOnly || !!hold.draining} draining={!!hold.draining}
+            onResume={() => resumeHostHold(id, hold)}
+            onEdit={text => backend.roomHoldEdit!(pane.id, id, hold.pauseId, message.id, text)}
+            onRemove={() => backend.roomHoldRemove!(pane.id, id, hold.pauseId, message.id)}
+            onError={error => notify(String(error), "error")} />)}
+        </Fragment>)}
         {queued.map((item) => {
           const who = item.to.map((id) => agentName(id)).join(", ");
           const steerable = turnQueue.canSteerQueued(item) && item.kind === "message" && item.to.some((id) => working[id]);
@@ -4342,7 +4407,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                     else if (!talkOnly && parsed.command.name === "curate_undo") turnQueue.edit(item.id, "/curate undo", "curate_undo");
                     else { turnQueue.remove(item.id); setText(e.target.value); runCommand(parsed.command); }
                   }} />
-              : <button type="button" className="q-text" title="Edit" disabled={!!item.unmade} onClick={() => setEditingQueued(item.id)}>{item.parts?.typed ?? splitTldr(item.text).text}</button>}
+              : <button type="button" className="q-text" title="Edit" disabled={!!item.unmade || !!item.hostMessageId} onClick={() => setEditingQueued(item.id)}>{item.parts?.typed ?? splitTldr(item.text).text}</button>}
             {item.parts && (item.parts.paths.length > 0 || item.parts.tldr) && <span className="q-added">{[item.parts.paths.length ? `+ ${item.parts.paths.length} attachment${item.parts.paths.length === 1 ? "" : "s"}` : "", item.parts.tldr ? "TL;DR" : ""].filter(Boolean).join(" · ")}</span>}
             {(item.unmade || item.refused) && <span className="q-why">{item.refused ?? (turnQueue.status(item.id) === "preparing" ? "Preparing…" : item.failure ?? "Not sent")}</span>}
             <div className="q-meta">

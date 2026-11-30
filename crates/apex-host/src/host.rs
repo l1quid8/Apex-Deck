@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use apex_adapters::BuildContext;
+use apex_core::concurrent::HeldWorkPost;
 use apex_core::{Access, AgentTool, ConcurrentRoom, ModelChoice, ParticipantConfig, ParticipantId, Room, RoomEvent, RoomOptions, RoomSnapshot, TurnBatch};
 
 use crate::documents::{self, Session, Settings};
@@ -161,6 +162,9 @@ pub struct HostPaths {
 
 #[path = "runner/runtime.rs"]
 mod runner_runtime;
+
+#[path = "participant_holds.rs"]
+pub(crate) mod participant_holds;
 
 mod pr_watch_runtime;
 
@@ -1824,6 +1828,24 @@ impl Host {
     pub(crate) async fn prepare_post_keeping_default(&self, id: &str, handle: &RoomHandle, text: &str, targets: Option<Vec<ParticipantId>>, keep_default: bool) -> Result<TurnBatch, String> {
         self.refuse_moved_chat(id)?;
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
+        self.prepare_post_context(id, handle, text, targets.as_deref()).await?;
+        // Publish only after the complete snapshot (including routing) is
+        // committed. A client refreshing on MessageAdded must not see the new
+        // transcript paired with the previous message's responders.
+        let batch = handle.runtime.begin_post_with_commit_keeping_default(
+            apex_core::Speaker::Human, text, targets, keep_default,
+            &|snapshot| self.commit_client_snapshot(id, handle, snapshot),
+            &|event| self.publish_committed_post(id, handle, event),
+        ).await?;
+        // Admission is already durable. Journal refresh must not discard the
+        // accepted batch if its follow-up save fails.
+        if let Err(error) = self.checkpoint_room(handle, id).await {
+            self.room_event_for(id, handle, RoomEvent::JournalWarning { error });
+        }
+        Ok(batch)
+    }
+
+    async fn prepare_post_context(&self, id: &str, handle: &RoomHandle, text: &str, targets: Option<&[ParticipantId]>) -> Result<(), String> {
         {
             let room = handle.room.lock().await;
             if let Some(cwd) = handle.context.cwd.clone() {
@@ -1836,7 +1858,7 @@ impl Host {
         let requested = apex_core::server_request::parse_server_requests(text);
         self.validate_computer_request(&requested)?;
         if !requested.is_empty() {
-            let recipients = match &targets { Some(ids) => ids.clone(), None => handle.runtime.targets(text).await };
+            let recipients = match targets { Some(ids) => ids.to_vec(), None => handle.runtime.targets(text).await };
             let lists: Option<Vec<_>> = recipients.iter().map(|agent| self.tool_inventory.lookup_live_for_room(id, agent.as_str())).collect();
             if let Some(lists) = lists {
                 let known = recipients.iter().zip(lists).flat_map(|(agent, list)| self.computer_tool_menu(id, agent, list)).collect::<Vec<_>>();
@@ -1844,27 +1866,47 @@ impl Host {
                 if !unknown.is_empty() { return Err(format!("No tool server called \"{}\" for the addressed models", unknown[0])); }
             }
         }
-        // Publish only after the complete snapshot (including routing) is
-        // committed. A client refreshing on MessageAdded must not see the new
-        // transcript paired with the previous message's responders.
-        let batch = handle.runtime.begin_post_with_commit_keeping_default(
-            apex_core::Speaker::Human, text, targets, keep_default,
-            &|snapshot| self.commit_client_snapshot(id, handle, snapshot),
-            &|event| {
-                // The human message is already durable. Do not abandon an
-                // accepted batch because of a redundant second save.
-                if let RoomEvent::MessageAdded { message } = &event {
-                    update_chat_message_meta(&self.store, id, handle.checkpoint.lock().unwrap().snapshot.kind.is_chat(), message);
-                }
-                self.room_event(id, event);
-            },
-        ).await?;
-        // Admission is already durable. Journal refresh must not discard the
-        // accepted batch if its follow-up save fails.
-        if let Err(error) = self.checkpoint_room(handle, id).await {
-            self.room_event_for(id, handle, RoomEvent::JournalWarning { error });
+        Ok(())
+    }
+
+    fn publish_committed_post(&self, id: &str, handle: &RoomHandle, event: RoomEvent) {
+        if let RoomEvent::MessageAdded { message } = &event {
+            update_chat_message_meta(&self.store, id, handle.checkpoint.lock().unwrap().snapshot.kind.is_chat(), message);
         }
-        Ok(batch)
+        self.room_event(id, event);
+    }
+
+    async fn prepare_held_work_post(&self, id: &str, handle: &RoomHandle, participant: &ParticipantId, pause_id: &str, held: &apex_core::HeldMessage) -> Result<HeldWorkPost, String> {
+        self.refuse_moved_chat(id)?;
+        if handle.runtime.participant_slot_busy(participant) { return Ok(HeldWorkPost::Busy); }
+        self.prepare_post_context(id, handle, &held.text, Some(std::slice::from_ref(participant))).await?;
+        let outcome = handle.runtime.begin_held_work_post(
+            participant, pause_id, &held.id,
+            &|snapshot| self.commit_client_snapshot(id, handle, snapshot),
+            &|event| self.publish_committed_post(id, handle, event),
+        ).await?;
+        if let HeldWorkPost::Ready(batch) = outcome {
+            handle.observation_revision.fetch_add(1, Ordering::SeqCst);
+            return Ok(HeldWorkPost::Ready(batch.with_answer_guidance(held.interactive_answers, apex_core::GeneratedUiCapability::Unsupported)));
+        }
+        Ok(outcome)
+    }
+
+    async fn prepare_receipted_work_post(&self, id: &str, handle: &RoomHandle, participant: &ParticipantId, held: &apex_core::HeldMessage) -> Result<(Option<TurnBatch>, apex_core::ClientMessageRecord), String> {
+        let known = handle.checkpoint.lock().unwrap().snapshot.client_messages.contains_key(&held.id);
+        if !known {
+            self.refuse_moved_chat(id)?;
+            self.prepare_post_context(id, handle, &held.text, Some(std::slice::from_ref(participant))).await?;
+        }
+        let accepted = handle.runtime.begin_client_post_keeping_default(
+            &held.text, Some(vec![participant.clone()]), held.id.clone(), false, None, held.keep_default,
+            &|snapshot| self.commit_client_snapshot(id, handle, snapshot),
+            &|event| self.publish_committed_post(id, handle, event),
+        ).await?;
+        if accepted.0.is_some() {
+            handle.observation_revision.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(accepted)
     }
 
     pub(crate) async fn run_batch(self: &Arc<Self>, id: &str, handle: &RoomHandle, batch: TurnBatch) -> Result<(), String> {
@@ -1968,14 +2010,22 @@ impl Host {
 
     /// Saves the user message once, then runs targets in the background.
     pub async fn room_post_to(self: &Arc<Self>, id: String, text: String, targets: Vec<ParticipantId>) -> Result<(), String> {
-        self.room_post_to_with_answer_guidance(id, text, targets, None, apex_core::GeneratedUiCapability::Unsupported, false).await
+        self.room_post_to_with_answer_guidance(id, text, targets, None, apex_core::GeneratedUiCapability::Unsupported, false, false).await
     }
 
-    pub(crate) async fn room_post_to_with_answer_guidance(self: &Arc<Self>, id: String, text: String, targets: Vec<ParticipantId>, answers: Option<bool>, capability: apex_core::GeneratedUiCapability, keep_default: bool) -> Result<(), String> {
+    pub(crate) async fn room_post_to_with_answer_guidance(self: &Arc<Self>, id: String, text: String, targets: Vec<ParticipantId>, answers: Option<bool>, capability: apex_core::GeneratedUiCapability, keep_default: bool, respect_participant_holds: bool) -> Result<(), String> {
         if self.assistant_continue_thread_keeping_default(&id, Some(text.clone()), targets.clone(), answers, capability, keep_default).await? { return Ok(()); }
         let gate = self.runner_gate(&id);
         let guard = gate.lock().await;
         let handle = self.handle(&id)?;
+        // Pause and group-send admission share the runner gate. A device may
+        // still be displaying the previous snapshot when the person taps Send.
+        if respect_participant_holds {
+            let room = handle.room.lock().await;
+            if targets.iter().any(|participant| room.participant_holds().get(participant).is_some()) {
+                return Err("A selected agent is paused. Send to each agent separately.".into());
+            }
+        }
         let interrupted = self.runner_service.lock().unwrap().yield_to_human(&id)?;
         if interrupted { handle.runtime.stop(None); handle.approvals.reject_all(); }
         self.runner_changed(&id);
@@ -1988,12 +2038,16 @@ impl Host {
     /// The commit closure runs under the transcript mutex, always before a
     /// human-message event or provider invocation. Claim uses that same mutex.
     fn commit_client_snapshot(&self, id: &str, handle: &RoomHandle, snapshot: &RoomSnapshot) -> Result<(), String> {
+        self.commit_room_snapshot(id, handle, snapshot, Store::save_room)
+    }
+
+    fn commit_room_snapshot(&self, id: &str, handle: &RoomHandle, snapshot: &RoomSnapshot, persist: impl FnOnce(&Store, &str, &SavedRoom) -> Result<(), String>) -> Result<(), String> {
         let _boundary = handle.recovery.lock().unwrap();
         let mut checkpoint = handle.checkpoint.lock().unwrap();
         if handle.deleted.load(Ordering::SeqCst) { return Err("This chat was deleted".into()); }
         let mut saved = checkpoint.clone();
         saved.snapshot = snapshot.clone();
-        self.store.save_room(id, &saved)?;
+        persist(&self.store, id, &saved)?;
         *checkpoint = saved;
         Ok(())
     }
@@ -2877,6 +2931,9 @@ impl Host {
         let mut room = room.lock().await;
         let _authority=check()?;
         self.require_idle(&id)?;
+        if room.participant_holds().get(&participant).is_some_and(|hold| !hold.queue.is_empty()) {
+            return Err("Deliver or remove this participant's held messages before removing them.".into());
+        }
         room.remove_participant(&participant);
         self.tool_inventory.clear_room_agent(&id, participant.as_str());
         self.commit_client_snapshot(&id, &handle, &room.snapshot())?;
@@ -5239,6 +5296,57 @@ mod tests {
         std::fs::remove_dir_all(path).unwrap();
     }
 
+    #[test]
+    fn held_work_post_checkpoints_the_workspace_at_acceptance() {
+        use apex_core::Participant;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let data = std::env::temp_dir().join(format!("apex-held-work-revert-{}", participant_holds::new_pause_id().unwrap()));
+        let host = Host::new(HostPaths { data: data.clone(), downloads: None }, runtime.handle().clone());
+        let workspace = data.with_extension("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let file = workspace.join("work.txt");
+        std::fs::write(&file, "at queue time").unwrap();
+        let bot = apex_core::testing::ScriptedParticipant::new("luna", &[]);
+        let luna = bot.config().id.clone();
+        host.room_create("r".into(), vec![bot.config().clone()], RoomOptions::default(), Some(workspace.to_string_lossy().into_owned())).unwrap();
+        runtime.block_on(async {
+            let handle = host.handle("r").unwrap();
+            let draft = apex_core::HeldMessage {
+                id: "held-work-1".into(), text: "Update work.txt".into(),
+                interactive_answers: None, keep_default: false,
+            };
+            {
+                let mut room = handle.room.lock().await;
+                let commit = |snapshot: &RoomSnapshot| host.commit_client_snapshot("r", &handle, snapshot);
+                room.update_participant_holds(|holds| {
+                    holds.pause(luna.clone(), "pause-1".into());
+                    Ok(())
+                }, &commit).unwrap();
+                room.enqueue_held_message(&luna, "pause-1", draft.clone(), &commit).unwrap();
+                room.update_participant_holds(|holds| {
+                    assert!(holds.resume(&luna, "pause-1"));
+                    Ok(())
+                }, &commit).unwrap();
+            }
+            std::fs::write(&file, "at acceptance").unwrap();
+            let accepted = host.prepare_held_work_post("r", &handle, &luna, "pause-1", &draft).await.unwrap();
+            assert!(matches!(accepted, HeldWorkPost::Ready(_)));
+            drop(accepted);
+            std::fs::write(&file, "changed by turn").unwrap();
+            let plan = host.room_revert_plan("r".into(), 0, None).await.unwrap();
+            assert!(plan.available, "held delivery should have a send checkpoint: {:?}", plan.note);
+            assert!(plan.files.iter().any(|file| file.path == "work.txt"));
+            let skipped = host.room_revert("r".into(), 0, None, false, vec!["work.txt".into()]).await.unwrap();
+            assert!(skipped.is_empty());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "at acceptance");
+        });
+        host.shutdown();
+        drop(host);
+        std::fs::remove_dir_all(data).unwrap();
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
     #[tokio::test]
     async fn runner_host_dispatches_goal_and_completes_from_actual_reply() {
         use crate::runner::{model::*, service::*};
@@ -6378,7 +6486,7 @@ mod host_tests {
             let verified = apex_core::GeneratedUiCapability::Verified;
             let post = crate::Command::RoomPost { id: "r".into(), text: "calculator".into(), interactive_answers: None, client_message_id: None };
             host.call_with_client_capability_assuming_verified_ui_for_test(post, verified).await.unwrap();
-            let post_to = crate::Command::RoomPostTo { decision_key: None, id: "r".into(), text: "chart".into(), targets: vec![ParticipantId::new("bot")], interactive_answers: None, client_turn_id: None, max_bot_hops: None, client_message_id: None, keep_default: false };
+            let post_to = crate::Command::RoomPostTo { respect_participant_holds: false, decision_key: None, id: "r".into(), text: "chart".into(), targets: vec![ParticipantId::new("bot")], interactive_answers: None, client_turn_id: None, max_bot_hops: None, client_message_id: None, keep_default: false };
             host.call_with_client_capability_assuming_verified_ui_for_test(post_to, verified).await.unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 while host.handle("r").unwrap().runtime.busy() { tokio::task::yield_now().await; }

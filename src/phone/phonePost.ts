@@ -5,11 +5,13 @@ export async function postFromPhone(
   text: string,
   to: string[],
   voice?: { requestId: string },
+  respectParticipantHolds = false,
 ): Promise<void> {
   if (voice)
     await backend.roomPostTo(paneId, text, to, false, {
       client_turn_id: voice.requestId,
       max_bot_hops: 0,
     });
+  else if (respectParticipantHolds) await backend.roomPostTo(paneId, text, to, undefined, undefined, false, true);
   else await backend.roomPostTo(paneId, text, to);
 }

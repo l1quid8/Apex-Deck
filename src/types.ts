@@ -152,6 +152,8 @@ export type CurateReply = { by: string; unchecked?: number } & (
 
 export type AppSection = "agents" | "code" | "threads" | "library";
 export interface RoomState {
+  /** Execution rooms belong to an assistant task and use their own admission rules. */
+  assistantTaskId?: string | null;
   /** Host checkpoint of in-flight and interrupted structured turn progress. */
   progress?: Record<string, ReplySteps>;
   streams?: Record<string, string>;

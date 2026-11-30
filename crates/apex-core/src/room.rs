@@ -13,6 +13,7 @@ use crate::curation::{self, Curation, CurateOutcome};
 use crate::approval::{ApprovalDesk, Approver, Decision, FileChange, ProposedAction};
 use crate::mention::{parse_mentions, MentionTarget};
 use crate::participant::{Participant, ParticipantError, Progress, ProgressSink, Reply, TurnRequest};
+use crate::participant_holds::{HeldMessage, ParticipantHolds};
 use crate::types::{AgentTool, Message, ParticipantConfig, ParticipantId, PlanWindow, Speaker, TokenTotals};
 use crate::view::{answers_system_for_capability, GeneratedUiCapability, pinned_section, render_view_hiding, system_prompt, Role, ViewTurn, COMPACT_ASK, COMPACT_SYSTEM, MAX_PIN_CHARS, PASS_TOKEN};
 
@@ -517,6 +518,8 @@ pub struct RoomSnapshot {
     pub next_origin_seq: usize,
     #[serde(default, rename = "clientMessages", alias = "client_messages", skip_serializing_if = "HashMap::is_empty")]
     pub client_messages: HashMap<String, ClientMessageRecord>,
+    #[serde(default, rename = "participantHolds", skip_serializing_if = "ParticipantHolds::is_empty")]
+    pub participant_holds: ParticipantHolds,
     /// Import identity and its original omissions are atomic with the history.
     #[serde(default, rename = "importMoveId", skip_serializing_if = "Option::is_none")]
     pub import_move_id: Option<String>,
@@ -603,6 +606,7 @@ impl RoomSnapshot {
         Self {
             next_origin_seq: self.next_origin_seq,
             client_messages: HashMap::new(),
+            participant_holds: ParticipantHolds::default(),
             import_move_id: None,
             import_skipped: Vec::new(),
             import_profiles: HashMap::new(),
@@ -631,6 +635,7 @@ impl RoomSnapshot {
 pub struct Room {
     next_origin_seq: usize,
     client_messages: HashMap<String, ClientMessageRecord>,
+    participant_holds: ParticipantHolds,
     import_move_id: Option<String>,
     import_skipped: Vec<serde_json::Value>,
     import_profiles: HashMap<String, String>,
@@ -687,6 +692,7 @@ impl Room {
         RoomSnapshot {
             next_origin_seq: self.next_origin_seq,
             client_messages: self.client_messages.clone(),
+            participant_holds: self.participant_holds.clone(),
             import_move_id: self.import_move_id.clone(),
             import_skipped: self.import_skipped.clone(),
             import_profiles: self.import_profiles.clone(),
@@ -720,6 +726,7 @@ impl Room {
         Self {
             next_origin_seq,
             client_messages: snapshot.client_messages,
+            participant_holds: snapshot.participant_holds,
             import_move_id: snapshot.import_move_id,
             import_skipped: snapshot.import_skipped,
             import_profiles: snapshot.import_profiles,
@@ -752,6 +759,7 @@ impl Room {
         Self {
             next_origin_seq: 0,
             client_messages: HashMap::new(),
+            participant_holds: ParticipantHolds::default(),
             import_move_id: None,
             import_skipped: Vec::new(),
             import_profiles: HashMap::new(),
@@ -879,6 +887,7 @@ impl Room {
         let before = self.roster.len();
         self.roster.retain(|p| &p.config().id != id);
         self.import_profiles.remove(id.as_str());
+        self.participant_holds.remove_participant(id);
         self.cursors.remove(id);
         self.checklists.lock().unwrap().remove(id);
         self.last_targets.retain(|t| t != id);
@@ -1259,6 +1268,72 @@ impl Room {
 
     pub(crate) fn client_message(&self, id: &str) -> Option<&ClientMessageRecord> { self.client_messages.get(id) }
 
+    pub fn participant_holds(&self) -> &ParticipantHolds {
+        &self.participant_holds
+    }
+
+    /// Persist a hold change before releasing the room lock back to callers.
+    pub fn update_participant_holds<T>(
+        &mut self,
+        update: impl FnOnce(&mut ParticipantHolds) -> Result<T, String>,
+        commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
+    ) -> Result<T, String> {
+        let previous = self.participant_holds.clone();
+        let result = update(&mut self.participant_holds).and_then(|result| {
+            if self.participant_holds != previous {
+                commit(&self.snapshot())?;
+            }
+            Ok(result)
+        });
+        if result.is_err() {
+            self.participant_holds = previous;
+        }
+        result
+    }
+
+    pub fn enqueue_held_message(
+        &mut self,
+        participant: &ParticipantId,
+        pause_id: &str,
+        message: HeldMessage,
+        commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
+    ) -> Result<bool, String> {
+        if self.participant_holds.replay(participant, &message)? {
+            return Ok(false);
+        }
+        if self.client_messages.contains_key(&message.id) {
+            return Err("client message ID already accepted".into());
+        }
+        self.update_participant_holds(|holds| holds.enqueue(participant, pause_id, message), commit)
+    }
+
+    /// Admission removes the FIFO head and persists its human message and
+    /// running receipt in the same snapshot. A failed commit leaves the head
+    /// available for an explicit retry.
+    pub(crate) fn accept_held_message(
+        &mut self,
+        participant: &ParticipantId,
+        pause_id: &str,
+        id: &str,
+        commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
+    ) -> Result<Option<Message>, String> {
+        let previous = self.participant_holds.clone();
+        let Some(held) = self.participant_holds.accept_head(participant, pause_id, id) else {
+            return Ok(None);
+        };
+        let targets = vec![participant.clone()];
+        let request = ClientMessageRequest::new(&held.text, targets, false);
+        let result = if self.client_messages.contains_key(id) {
+            Err("client message ID already accepted".into())
+        } else {
+            self.accept_new_client_message(id, &held.text, request, held.keep_default, commit)
+        };
+        if result.is_err() {
+            self.participant_holds = previous;
+        }
+        result.map(Some)
+    }
+
     /// Save a legacy post before publishing it, restoring admission state if
     /// storage refuses the complete snapshot.
     pub(crate) fn accept_post(
@@ -1302,17 +1377,27 @@ impl Room {
         commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
     ) -> Result<Option<Message>, String> {
         if id.is_empty() || id.len() > 128 || text.trim().is_empty() { return Err("invalid client message".into()); }
+        if self.participant_holds.reserves_message(id) { return Err("client message ID reserved for a held message".into()); }
         let request = ClientMessageRequest::new(text, targets, voice);
         if let Some(record) = self.client_messages.get(id) {
             if record.state == ClientMessageState::Fenced { return Err("this message moved to another machine".into()); }
             if record.request.as_ref().is_some_and(|prior| prior != &request) { return Err("client message ID reused with different content".into()); }
             return Ok(None);
         }
+        self.accept_new_client_message(id, text, request, keep_default, commit).map(Some)
+    }
+
+    fn accept_new_client_message(
+        &mut self, id: &str, text: &str, request: ClientMessageRequest, keep_default: bool,
+        commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
+    ) -> Result<Message, String> {
         let previous_targets = self.last_targets.clone();
         if !keep_default { self.last_targets = request.targets.clone(); }
         let seq = self.transcript.len();
         let previous_origin = self.next_origin_seq;
-        self.client_messages.insert(id.into(), ClientMessageRecord { state: ClientMessageState::Running, reply_seqs: vec![], human_seq: Some(seq), request: Some(request.clone()) });
+        let reply_record = self.reply_client_message_id.as_ref()
+            .and_then(|id| self.client_messages.get(id).map(|record| (id.clone(), record.clone())));
+        self.client_messages.insert(id.into(), ClientMessageRecord { state: ClientMessageState::Running, reply_seqs: vec![], human_seq: Some(seq), request: Some(request) });
         self.push(Speaker::Human, text.into(), &|_| {});
         self.transcript.last_mut().unwrap().client_message_id = Some(id.into());
         if let Err(error) = commit(&self.snapshot()) {
@@ -1320,14 +1405,16 @@ impl Room {
             self.last_targets = previous_targets;
             self.next_origin_seq = previous_origin;
             self.client_messages.remove(id);
+            if let Some((id, record)) = reply_record { self.client_messages.insert(id, record); }
             return Err(error);
         }
-        Ok(self.transcript.last().cloned())
+        Ok(self.transcript.last().unwrap().clone())
     }
 
     pub fn claim_client_message(&mut self, id: &str, commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync)) -> Result<ClientMessageRecord, String> {
         if id.is_empty() || id.len() > 128 { return Err("invalid client message ID".into()); }
         if let Some(record) = self.client_messages.get(id) { return Ok(record.clone()); }
+        if self.participant_holds.reserves_message(id) { return Err("client message ID reserved for a held message".into()); }
         let record = ClientMessageRecord { state: ClientMessageState::Fenced, reply_seqs: vec![], human_seq: None, request: None };
         self.client_messages.insert(id.into(), record.clone());
         if let Err(error) = commit(&self.snapshot()) { self.client_messages.remove(id); return Err(error); }

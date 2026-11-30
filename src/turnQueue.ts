@@ -115,6 +115,9 @@ export interface ParticipantMessage extends QueuedMessage {
   to: string[];
   pinned?: boolean;
   resumedRecipients?: true;
+  hostMessageId?: string;
+  hostWireText?: string;
+  hostOptions?: { keepDefault?: boolean; interactiveAnswers?: boolean };
   failed?: boolean;
   oneOff?: true;
   routing?: string;
@@ -164,6 +167,12 @@ interface Making {
   running: boolean;
   generation?: number;
 }
+interface HostWorkDelivery {
+  enabled(): boolean;
+  shouldRetain?(error: unknown): boolean;
+  post(item: ParticipantMessage, messageId: string): Promise<{ state: string }>;
+}
+
 /** A recipient FIFO, shared by thread composers, slices, phone and voice. */
 export class ParticipantQueues {
   readonly instance = globalThis.crypto.randomUUID();
@@ -172,6 +181,9 @@ export class ParticipantQueues {
   state: Record<string, "idle" | "working"> = {};
   paused = new Set<string>();
   private halted = new Set<string>();
+  private activityRevision = new Map<string, number>();
+  private hostHolds = new Set<string>();
+  private hostDelivery?: HostWorkDelivery;
   private participantHolds = new Set<string>();
   private serial = 0;
   private accepting: Promise<unknown> = Promise.resolve();
@@ -224,7 +236,9 @@ export class ParticipantQueues {
     ask: ((text: string) => Promise<string[]>) | null = null,
     check:
       ((to: string[], item: ParticipantMessage) => string | null) | null = null,
+    hostDelivery?: HostWorkDelivery,
   ) {
+    this.hostDelivery = hostDelivery;
     this.targets = targets;
     this.post = post;
     this.stop = stop;
@@ -359,8 +373,9 @@ export class ParticipantQueues {
     text: string,
     to: string[],
     voice?: { requestId: string; canceled?: () => boolean },
+    hostOptions?: ParticipantMessage["hostOptions"],
   ): Promise<number> {
-    return this.enqueue(text, "message", to, voice);
+    return this.enqueue(text, "message", to, voice, undefined, hostOptions);
   }
   private enqueue(
     text: string,
@@ -368,6 +383,7 @@ export class ParticipantQueues {
     to?: string[],
     voice?: { requestId: string; canceled?: () => boolean },
     meta?: ItemMeta,
+    hostOptions?: ParticipantMessage["hostOptions"],
   ): Promise<number> {
     const id = ++this.serial;
     const refusedAtCall = this.suspended;
@@ -379,6 +395,8 @@ export class ParticipantQueues {
         const epoch = this.availabilityEpoch;
         const ids = to ?? (await this.targets(meta?.routing ?? text));
         this.requireAvailable(epoch);
+        const refusal = this.multiHoldRefusal(kind, ids);
+        if (refusal) throw new Unsent(refusal);
         if (voice?.canceled?.())
           throw new Error("Voice turn canceled before dispatch");
         for (const target of ids)
@@ -396,6 +414,7 @@ export class ParticipantQueues {
           to: [...ids],
           ...(to ? { pinned: true } : {}),
           ...(voice ? { voice } : {}),
+          ...(hostOptions ? { hostOptions } : {}),
           ...meta,
         });
         this.setState(id, "waiting");
@@ -534,6 +553,9 @@ export class ParticipantQueues {
           live();
           this.requireAvailable(epoch);
           m.item.to = [...to];
+          const refusal = this.multiHoldRefusal(m.a.kind, to);
+          if (refusal) throw new Unsent(refusal);
+          if (to.some(id => this.hostHolds.has(id))) m.item.resumedRecipients = true;
           const result = await m.a.prepare(to);
           live();
           this.requireAvailable(epoch);
@@ -554,12 +576,14 @@ export class ParticipantQueues {
   }
   started(id: string) {
     if (this.closed) return;
+    this.activityRevision.set(id, (this.activityRevision.get(id) ?? 0) + 1);
     this.state[id] = "working";
     if (!this.halted.has(id)) this.paused.delete(id);
     this.publish();
   }
   idle(id: string) {
     if (this.closed) return;
+    this.activityRevision.set(id, (this.activityRevision.get(id) ?? 0) + 1);
     this.state[id] = "idle";
     this.publish();
     void this.drain();
@@ -654,7 +678,7 @@ export class ParticipantQueues {
   ) {
     if (this.closed) return;
     const item = this.items.find((i) => i.id === id);
-    if (!item || item.unmade) return;
+    if (!item || item.unmade || item.hostMessageId) return;
     this.requireAvailable();
     const epoch = this.availabilityEpoch;
     const to = keepTo ? item.to : await this.targets(meta?.routing ?? text);
@@ -756,6 +780,19 @@ export class ParticipantQueues {
   isParticipantHalted(id: string): boolean {
     return this.participantHolds.has(id);
   }
+  syncHostHolds(ids: string[]) {
+    this.hostHolds = new Set(ids);
+    for (const item of this.items) {
+      if (item.kind === "message" && !item.voice && item.to.some(id => this.hostHolds.has(id)))
+        item.resumedRecipients = true;
+    }
+    void this.drain();
+  }
+  private multiHoldRefusal(kind: TurnKind, to: string[]) {
+    if (kind === "message" && this.hostDelivery?.enabled() && to.length > 1 && to.some(id => this.hostHolds.has(id)))
+      return "A selected agent is paused. Send to each agent separately.";
+    return null;
+  }
   private heldTypedMessage(item: ParticipantMessage, behind?: Set<string>) {
     return item.kind === "message" && !item.voice &&
       item.to.some(id => this.participantHolds.has(id) || behind?.has(id));
@@ -826,13 +863,21 @@ export class ParticipantQueues {
           item.to.forEach((t) => blocked.add(t));
           continue;
         }
+        const hostTyped = item.kind === "message" && !item.voice && (item.hostMessageId || this.hostDelivery?.enabled());
+        const transferring = hostTyped && item.to.length === 1 && this.hostHolds.has(item.to[0]);
+        const multiRefusal = this.multiHoldRefusal(item.kind, item.to);
+        if (multiRefusal && !item.failed) {
+          item.refused = multiRefusal;
+          item.failed = true;
+          this.setState(id, "failed", new Unsent(multiRefusal));
+          this.publish();
+        }
         if (
           item.failed ||
           item.to.some(
             (t) =>
               blocked.has(t) ||
-              this.paused.has(t) ||
-              this.state[t] === "working",
+              (!transferring && (this.paused.has(t) || this.state[t] === "working")),
           ) ||
           (wholeRoom(item.kind) && this.active)
         ) {
@@ -841,7 +886,7 @@ export class ParticipantQueues {
           continue;
         }
         if (waitForResume(item)) continue;
-        if (!item.pinned && !item.resumedRecipients && this.ask) {
+        if (!transferring && !item.hostMessageId && !item.pinned && !item.resumedRecipients && this.ask) {
           const epoch = this.availabilityEpoch;
           let fresh: string[] | null = null,
             lost: unknown = null;
@@ -878,6 +923,12 @@ export class ParticipantQueues {
             continue;
           }
           item.to = fresh;
+          if (this.multiHoldRefusal(item.kind, fresh) || (hostTyped && fresh.some(id => this.hostHolds.has(id)))) {
+            item.resumedRecipients = true;
+            this.rerun = true;
+            fresh.forEach(id => blocked.add(id));
+            continue;
+          }
           if (
             item.to.some(
               (t) =>
@@ -907,12 +958,24 @@ export class ParticipantQueues {
           this.publish();
           continue;
         }
-        item.to.forEach((t) => (this.state[t] = "working"));
+        const deliver = hostTyped && item.to.length === 1 ? this.hostDelivery : undefined;
+        const participant = item.to[0];
+        const previousActivity = this.state[participant] ?? "idle";
+        const revision = this.activityRevision.get(participant);
+        if (!transferring) item.to.forEach((t) => (this.state[t] = "working"));
         this.items = this.items.filter((i) => i !== item);
         this.setState(id, "posting");
         this.publish();
         try {
-          await this.post(
+          if (deliver) {
+            item.hostMessageId ??= globalThis.crypto.randomUUID();
+            const receipt = await deliver.post(item, item.hostMessageId);
+            // An idle/start event may already describe a newer turn than this reply.
+            if (revision === this.activityRevision.get(participant)) {
+              this.state[participant] = receipt.state === "running" ? "working" : previousActivity;
+              this.publish();
+            }
+          } else await this.post(
             item.text,
             item.to,
             item.kind,
@@ -928,14 +991,14 @@ export class ParticipantQueues {
           }
         } catch (error) {
           item.to.forEach((t) => {
-            this.state[t] = "idle";
+            if (!transferring) this.state[t] = "idle";
             this.paused.add(t);
           });
           if (this.closed) {
             this.setState(id, "unknown", error);
             continue;
           }
-          if (this.retainFailed && item.kind !== "turn" && !item.voice) {
+          if ((this.retainFailed || deliver?.shouldRetain?.(error)) && item.kind !== "turn" && !item.voice) {
             this.items.unshift({ ...item, failed: true });
             this.setState(id, "failed", error);
           } else this.setState(id, "removed", error);

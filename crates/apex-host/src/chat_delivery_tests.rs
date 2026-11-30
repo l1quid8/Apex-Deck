@@ -95,7 +95,9 @@ fn one_send_picks_keep_the_default_for_legacy_and_client_message_posts() {
 #[test]
 fn post_capabilities_advertises_one_send_default_preservation() {
     let (runtime, host, path) = fixture("post-capabilities");
-    assert_eq!(runtime.block_on(call(&host, json!({"command":"post_capabilities"}))).unwrap(), json!({"keep_default_v1":true}));
+    let capabilities = runtime.block_on(call(&host, json!({"command":"post_capabilities"}))).unwrap();
+    assert_eq!(capabilities["keep_default_v1"], true);
+    assert_eq!(capabilities["participant_holds_v1"], true);
     drop(host);
     drop(runtime);
     std::fs::remove_dir_all(path).unwrap();

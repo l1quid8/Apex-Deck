@@ -80,6 +80,12 @@ test('participant access updates carry the observed level and selected room fold
 // arguments the host expects for it.
 const COMMANDS = [
   ['postCapabilities', [], 'post_capabilities', {}],
+  ['roomHoldPause', ['r','sam'], 'room_hold_pause', {id:'r',participant:'sam'}],
+  ['roomHoldPost', ['r','sam','draft','hello',false,true], 'room_hold_post', {id:'r',participant:'sam',messageId:'draft',text:'hello',interactiveAnswers:false,keepDefault:true}],
+  ['roomHoldResume', ['r','sam','pause'], 'room_hold_resume', {id:'r',participant:'sam',pauseId:'pause'}],
+  ['roomHoldEdit', ['r','sam','pause','draft','update'], 'room_hold_edit', {id:'r',participant:'sam',pauseId:'pause',messageId:'draft',text:'update'}],
+  ['roomHoldRemove', ['r','sam','pause','draft'], 'room_hold_remove', {id:'r',participant:'sam',pauseId:'pause',messageId:'draft'}],
+  ['roomPostTo', ['r','compare',['sam','maya'],undefined,undefined,false,true], 'room_post_to', {id:'r',text:'compare',targets:['sam','maya'],respectParticipantHolds:true}],
   ['roomPostTo', ['r','one send',['p'],undefined,undefined,true], 'room_post_to', {id:'r',text:'one send',targets:['p'],keep_default:true}],
   ['roomPostTo', ['r','regular',['p'],undefined,undefined,false], 'room_post_to', {id:'r',text:'regular',targets:['p']}],
   ['voiceCapabilities', [], 'voice_capabilities', {}],

@@ -16,6 +16,8 @@ import { curateNotice, failedNotice, undoNotice } from "../curationNotes";
 import { exportFileName, exportJson, exportMarkdown, type ThreadExport } from "../exportThread";
 import { shareThreadFile } from "./threadShare";
 import { createPhoneVoice, type PhoneVoice } from './phoneVoice.ts';
+import { PhoneInterruptedWorkReply, PhoneParticipantHold, type PhoneHoldAction } from "./PhoneParticipantHold";
+import { interruptedWorkReplies } from "../workParticipantHolds";
 import { postFromPhone } from './phonePost.ts';
 import { keepAwake } from './callScreen.ts';
 import { VoiceCall, PhoneCallBar, PhoneCallCapsule, PhoneCallStrip, usePhoneCallSlot, type PhoneVoiceWho } from './VoiceCall.tsx';
@@ -143,7 +145,7 @@ import { identityFor, parsePairingLink, scansAtLaunch, startPairing, withPairedM
 import { createPairingGate, openIncomingLinks, reserveLocal, routePairingLink, settlePairing, shouldAutoScan, takeScan, type LinkOutcome, type PairingGate } from "./incomingLinks";
 import { ScanCodeButton } from "./ScanCodeButton";
 import { qrScanner } from "./remotePlugin";
-import { createRoomRecovery, loadRoomState, logMessageCollision, messageCollision, representedRoomEvent, trackShownNumbers } from "../roomRecovery";
+import { createRoomRecovery, createRoomTotalsRefresh, loadRoomState, logMessageCollision, messageCollision, representedRoomEvent, trackShownNumbers } from "../roomRecovery";
 import { phoneTrace, roughKb } from "./phoneTrace";
 import { copyAge, createThreadCopies, loadRetryDelay, RESUME_CHECK_MS, SLOW_LOAD_MS, whenSlow } from "./threadCopies";
 import { ConnectionLog } from "./ConnectionLog";
@@ -203,6 +205,8 @@ type SavedStepsFor = { id: string; hostId: string; index: import("../types").Ste
 type Room = {
   /** Authenticated connection that delivered this snapshot. Never inferred from a cached transcript. */
   cardSession?: string;
+  holds?: RoomSnapshot["participantHolds"];
+  interrupted?: ReturnType<typeof interruptedWorkReplies>;
   /** The room and the machine it came from: two machines can each have a room with the same id. */
   id: string; hostId: string; messages: Message[]; approvals: { id: string; request: string; action: import("../types").ProposedAction }[]; participants: Person[]; asks: ThreadAsks; plan: boolean; policy: TurnPolicy;
   /** Each bot's turn in progress, with its reply so far. */
@@ -746,12 +750,28 @@ export function PhoneApp() {
     let live = true;
     const stops: (() => void)[] = [];
     hosts.forEach((host) => {
+      const offscreenReads = new Map<string, ReturnType<typeof createRoomTotalsRefresh<RoomState>>>();
+      stops.push(() => offscreenReads.forEach(read => read.dispose()));
       host.backend.onRoomEvent((id, event) => {
         if (event.type === "message_added") setSeen((all) => ({ ...all, [id]: Date.now() }));
         const at = queueKey(host.machine.id, id);
         setBusy((all) => { const now = all[at] ?? []; const next = busyAfter(now, event); return next === now ? all : { ...all, [at]: next }; });
         const queue = queues.current.get(at);
         if (queue) queueHears(queue, event);
+        if (event.type === "state_changed" && host.supports("participant_holds_v1") && queue?.items.length && openPaneRef.current !== at) {
+          let read = offscreenReads.get(id);
+          if (!read) {
+            read = createRoomTotalsRefresh({
+              load: () => host.backend.call<RoomState>("room_state", { id }),
+              apply: state => {
+                if (openPaneRef.current !== at) queues.current.get(at)?.syncHostHolds(Object.keys(state.snapshot.participantHolds?.participants ?? {}));
+              },
+              fail: error => setNotice(words(error)),
+            });
+            offscreenReads.set(id, read);
+          }
+          void read.refresh();
+        }
         if (event.type === "approval_requested") setWaiting((all) => ({ ...all, [at]: [...(all[at] ?? []).filter((request) => request !== event.request), event.request] }));
         if (event.type === "approval_resolved") setWaiting((all) => ({ ...all, [at]: (all[at] ?? []).filter((request) => request !== event.request) }));
       }).then((stop) => { if (live) stops.push(stop); else stop(); }).catch(() => {});
@@ -852,14 +872,17 @@ export function PhoneApp() {
       if (!host?.backend.roomState) continue;
       const there = (session?.panes ?? []).filter((pane) => linkOfPane(pane)?.id === hostId && ((busy[queueKey(hostId, pane.id)]?.length ?? 0) > 0 || (queued[queueKey(hostId, pane.id)]?.items.length ?? 0) > 0));
       for (const pane of there) {
-        const settle = (active: readonly string[]) => {
+        const settle = (active: readonly string[], holds?: RoomSnapshot["participantHolds"]) => {
           if (!live) return;
           setBusy((all) => ({ ...all, [queueKey(hostId, pane.id)]: active }));
           const queue = queues.current.get(queueKey(hostId, pane.id));
-          if (queue) queueSync(queue, active);
+          if (queue) {
+            queue.syncHostHolds(Object.keys(holds?.participants ?? {}));
+            queueSync(queue, active);
+          }
         };
         host.backend.roomState(pane.id)
-          .then((state) => settle(state.active))
+          .then((state) => settle(state.active, state.snapshot.participantHolds))
           // A thread the machine no longer has open has nothing running.
           .catch(() => settle([]));
       }
@@ -1451,6 +1474,41 @@ export function PhoneApp() {
       if (sent) { takeBack(hostId, paneId, text); return new Error(`${words(error)}. Your message is back in the box.`); }
       return error;
     };
+    const sharedWork = () => !voiceRoomsRef.current.panes.some(pane => pane.id === paneId && pane.assistantTaskId && pane.hostId === hostId);
+    const sharedDelivery = () => sharedWork() && !!host()?.supports("participant_holds_v1");
+    const postMessage = async (text: string, to: string[], voice?: { requestId: string }, item?: ParticipantMessage) => {
+      const key = `${queueKey(hostId, paneId)}\u0000${text}`;
+      try {
+        const api = backend();
+        if (!item?.hostWireText && attachedImages(text).length) {
+          const state = api.roomState ? await api.roomState(paneId) : await api.call<RoomState>("room_state", { id: paneId });
+          const configs = state.snapshot.participants;
+          const models = new Map<string, ApiModel[]>();
+          await Promise.all(configs.filter(p => to.includes(p.id)).map(async p => {
+            if (p.backend.kind !== "open_ai_compatible") return;
+            const list = await api.roomBotModels?.(paneId, p.id).catch(() => undefined);
+            const account = apiAccountKey(hostId, p.backend);
+            models.set(account, list ?? []);
+            setApiOffered(all => ({ ...all, [account]: { ...all[account], models: list ?? [] } }));
+          }));
+          const check = imageInputNotice(to, configs, b => models.get(apiAccountKey(hostId, b))?.find(m => m.id === b.model));
+          if (check && (check.blocked || check.text !== queuedDrafts.current.get(key)?.imageWarning)) throw new Error(check.text);
+        }
+        if (item?.hostMessageId) {
+          item.hostWireText ??= text;
+          const reply = await api.call<{ state: string }>("room_hold_post", { id: paneId, participant: to[0], messageId: item.hostMessageId, text: item.hostWireText, ...item.hostOptions });
+          queuedDrafts.current.delete(key);
+          return reply;
+        }
+        await postFromPhone(api, paneId, text, to, voice, sharedDelivery() && to.length > 1);
+      } catch (error) {
+        if (item?.hostWireText && error instanceof Error && error.message === LOST) throw error;
+        if (voice) { phoneVoice.failed(hostId,paneId,to[0],voice.requestId,error); throw error; }
+        throw unsentDraft(text, to, error);
+      }
+      queuedDrafts.current.delete(key);
+      return { state: "running" };
+    };
     const queue: ParticipantQueues = new ParticipantQueues(
       async (text) => {
         const shown = roomRef.current;
@@ -1463,30 +1521,7 @@ export function PhoneApp() {
       async (text, to, kind, hops, voice) => {
         // Retry asks the bot again on the chat as it is, posting nothing, as on the desktop.
         if (kind === "turn") { await backend().roomTurn(paneId, to, hops ?? null); return; }
-        const key = `${queueKey(hostId, paneId)}\u0000${text}`;
-        try {
-          const api = backend();
-          if (attachedImages(text).length) {
-            const state = api.roomState ? await api.roomState(paneId) : await api.call<RoomState>("room_state", { id: paneId });
-            const configs = state.snapshot.participants;
-            const models = new Map<string, ApiModel[]>();
-            await Promise.all(configs.filter(p => to.includes(p.id)).map(async p => {
-              if (p.backend.kind !== "open_ai_compatible") return;
-              const list = await api.roomBotModels?.(paneId, p.id).catch(() => undefined);
-              const account = apiAccountKey(hostId, p.backend);
-              models.set(account, list ?? []);
-              setApiOffered(all => ({ ...all, [account]: { ...all[account], models: list ?? [] } }));
-            }));
-            const check = imageInputNotice(to, configs, b => models.get(apiAccountKey(hostId, b))?.find(m => m.id === b.model));
-            if (check && (check.blocked || check.text !== queuedDrafts.current.get(key)?.imageWarning)) throw new Error(check.text);
-          }
-          await postFromPhone(api, paneId, text, to, voice);
-        }
-        catch (error) {
-          if (voice) { phoneVoice.failed(hostId,paneId,to[0],voice.requestId,error); throw error; }
-          throw unsentDraft(text, to, error);
-        }
-        queuedDrafts.current.delete(key);
+        await postMessage(text, to, voice);
       },
       (id) => backend().roomStop(paneId, id),
       (items) => setQueued((all) => ({ ...all, [queueKey(hostId, paneId)]: { items, paused: [...queue.paused], lost: queue.connectionPaused } })),
@@ -1495,9 +1530,17 @@ export function PhoneApp() {
       false, // Phone restores the complete draft itself on dispatch failure.
       // Asked again when a queued message is actually sent, so a rule changed while it waited still applies.
       (text) => backend().roomTargets(paneId, text),
+      null,
+      {
+        enabled: sharedDelivery,
+        post: item => postMessage(item.text, item.to, undefined, item),
+        shouldRetain: error => error instanceof Error && error.message === LOST,
+      },
     );
     for (const id of busyRef.current[queueKey(hostId, paneId)] ?? []) queue.started(id);
     queues.current.set(queueKey(hostId, paneId), queue);
+    const shown = roomRef.current;
+    if (shown?.id === paneId && shown.hostId === hostId) queue.syncHostHolds(Object.keys(shown.holds?.participants ?? {}));
     return queue;
   }
 
@@ -1705,13 +1748,18 @@ export function PhoneApp() {
       setWaiting((all) => ({ ...all, [at]: state.approvals.map((card) => card.request) }));
       setBusy((all) => ({ ...all, [at]: state.active }));
       const queue = queues.current.get(at);
-      if (queue) queueSync(queue, state.active);
+      if (queue) {
+        queue.syncHostHolds(Object.keys(state.snapshot.participantHolds?.participants ?? {}));
+        queueSync(queue, state.active);
+      }
       setCuts((all) => all[key] ? { ...all, [key]: resumeCut(all[key], state.active, state.snapshot.transcript, state.streams, state.progress) } : all);
       const configs = (rosterHeard ?? state.snapshot.participants).map(config => settingsHeard.get(config.id) ?? config);
       setRoom({
         id: openPane.id,
         hostId: openHostId,
         cardSession: state.live ? cardSession : undefined,
+        holds: state.snapshot.participantHolds,
+        interrupted: interruptedWorkReplies(state.snapshot),
         messages: state.snapshot.transcript,
         approvals: state.approvals,
         participants: configs.map(toPerson),
@@ -1733,9 +1781,20 @@ export function PhoneApp() {
       const handed = Date.now();
       requestAnimationFrame(() => requestAnimationFrame(() => phoneTrace().add(`${traceName}: drawn ${Date.now() - handed} ms after loading`)));
     };
+    const holdRefresh = createRoomTotalsRefresh({
+      load: () => host.backend.call<RoomState>("room_state", { id: paneId }),
+      apply: ({ snapshot }) => {
+        const holds = snapshot.participantHolds;
+        queues.current.get(copyKey)?.syncHostHolds(Object.keys(holds?.participants ?? {}));
+        setRoom(current => current?.id === paneId && current.hostId === openHostId
+          ? { ...current, holds, interrupted: interruptedWorkReplies(snapshot) } : current);
+      },
+      fail: error => setNotice(words(error)),
+    });
     const applyEvent = (event: RoomEvent) => {
       if (!live) return;
       const id = openPane.id;
+      if (event.type === "state_changed" && !chatHost && host.supports("participant_holds_v1")) { void holdRefresh.refresh(); return; }
       // The host saves a reply's steps just after it announces the reply, so look again when the bot or the thread goes idle.
       if (event.type === "participant_idle" || event.type === "idle") void stepsLoader.refresh();
       if (event.type === "participants_changed") { rosterHeard = event.participants; settingsHeard.clear(); }
@@ -1832,7 +1891,7 @@ export function PhoneApp() {
       stop = unlisten;
       void recovery.refresh();
     }).catch((error) => { if (live) setNotice(words(error)); });
-    return () => { live = false; if (retryTimer) clearTimeout(retryTimer); recovery.dispose(); stop(); refreshSteps.current = () => {}; retryThreadLoad.current = () => {}; };
+    return () => { live = false; if (retryTimer) clearTimeout(retryTimer); holdRefresh.dispose(); recovery.dispose(); stop(); refreshSteps.current = () => {}; retryThreadLoad.current = () => {}; };
     // Reloading follows the open thread and that machine's connection, not every keystroke.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openPane?.id, openWorkspace?.id, openLink?.status, openHostId, openPath, cardSession]);
@@ -2035,7 +2094,10 @@ export function PhoneApp() {
     if (!host || openLink.status !== "online") { setNotice(downLine(openLink)); return; }
     // A chat has no Work queue: its waiting messages are in the outbox, so only the turn stops.
     if (openChat) { await host.backend.roomStop(openPane.id, id).catch((error) => setNotice(words(error))); return; }
-    await queueFor(openPane.id, openLink.id).halt(id);
+    if (!openPane.assistantTaskId && host.supports("participant_holds_v1")) {
+      try { await host.backend.call("room_hold_pause", { id: openPane.id, participant: id }); }
+      catch (error) { setNotice(words(error)); }
+    } else await queueFor(openPane.id, openLink.id).halt(id);
   }
 
   /** Send a queued message now: its bots stop mid-turn, and it goes as soon as they have. */
@@ -3026,11 +3088,31 @@ export function PhoneApp() {
             }}
             cut={(openKey && cuts[openKey]) || NO_CUTS}
             onStop={(id) => { void stopBot(id); }}
+            holds={openRoom?.holds}
+            interrupted={openRoom?.interrupted}
+            onRetryInterrupted={async message => {
+              const receipt = openRoom?.interrupted?.[message.seq];
+              if (!receipt || !openPane || openRoom?.stale || openLink.status !== "online") throw new Error("Reconnect to retry this reply.");
+              const queue = queueFor(openPane.id, openLink.id);
+              const id = await queue.sendTo(message.text, [receipt.participant], undefined, {
+                keepDefault: receipt.keepDefault, interactiveAnswers: receipt.interactiveAnswers,
+              });
+              if (queue.status(id) === "removed") throw new Error("The message could not be sent. Check the thread notice before retrying.");
+            }}
+            onHoldAction={async (participant, pauseId, action) => {
+              const host = phoneHost(openHostId);
+              if (!openPane || !host || !openRoom || openRoom.stale || openLink.status !== "online") throw new Error("Reconnect to change this pause.");
+              const args = { id: openPane.id, participant, pauseId };
+              if (action.kind === "resume") await host.backend.call("room_hold_resume", args);
+              if (action.kind === "edit") await host.backend.call("room_hold_edit", { ...args, messageId: action.messageId, text: action.text });
+              if (action.kind === "remove") await host.backend.call("room_hold_remove", { ...args, messageId: action.messageId });
+            }}
             queued={queuedRows}
             queueing={queueing}
             steerAsk={steerAsk}
             onSteerAsk={setSteerAsk}
             onSteer={(item) => openPane && steerNow(openPane.id, item)}
+            onRetryQueued={item => openPane && queues.current.get(queueKey(openHostId, openPane.id))?.retry(item)}
             onUnqueue={(item) => openPane && unqueue(openPane.id, item)}
             onRemoveQueued={(item) => openPane && queues.current.get(queueKey(openHostId, openPane.id))?.remove(item)}
             onResume={() => openPane && queues.current.get(queueKey(openHostId, openPane.id))?.resume()}
@@ -4159,11 +4241,15 @@ function ThreadView(props: {
   onStop(id: string): void; onOpenOther(hostId: string): void; onSheet(sheet: SheetKind): void; onOpenComposer(): void; onPasteFiles(files: File[]): void;
   /** Messages waiting on the phone for a bot to finish, oldest first. */
   queued: QueuedView[];
+  holds?: Room["holds"];
+  interrupted?: Room["interrupted"];
+  onRetryInterrupted(message: Message): Promise<void>;
+  onHoldAction(participant: string, pauseId: string, action: PhoneHoldAction): Promise<void>;
   /** Everyone the next message goes to is mid-reply, so Send queues it. */
   queueing: boolean;
   /** The queued message whose Steer now is asking first. */
   steerAsk: number | null; onSteerAsk(id: number | null): void; onSteer(id: number): void;
-  onUnqueue(id: number): void; onRemoveQueued(id: number): void; onResume(): void;
+  onRetryQueued(id: number): void; onUnqueue(id: number): void; onRemoveQueued(id: number): void; onResume(): void;
   /** The question, above the composer. */
   form: ReactNode;
   /** The next steps the newest reply offered, drawn under that reply. */
@@ -4483,6 +4569,9 @@ function ThreadView(props: {
     if (open) requestAnimationFrame(() => props.endRef.current?.scrollIntoView({ block: "end" }));
   };
   const person = (id: string) => props.participants.find((participant) => participant.id === id) ?? { id, display_name: id, look: legacyAppearance(id) };
+  const onlyTarget = props.toIds?.length === 1 ? props.toIds[0] : null;
+  const hold = onlyTarget ? props.holds?.participants?.[onlyTarget] : null;
+  const heldTarget = onlyTarget && hold && !hold.draining ? person(onlyTarget).display_name : null;
   const capsule = props.callSlot.live && props.callSlot.look === "capsule";
   // Where this thread sits among the open ones: one small dot each, the one on screen lit. No numbers
   // to read and nothing to tap — swiping is what moves you, so the dots only say where you are.
@@ -4622,7 +4711,7 @@ function ThreadView(props: {
         {paused && !props.chat && (
           <div className={`ph-banner${props.link.problem ? " bad" : ""}`} role="status">
             <strong>{props.link.problem ? `${props.machine} can't connect` : `${props.machine} ${props.link.status === "offline" ? "can’t be reached" : "is connecting"}`}</strong>
-            <p>{downLine(props.link).replace(/\.$/, "")}. Nothing is queued, and your text stays here.</p>
+            <p>{downLine(props.link).replace(/\.$/, "")}. Your draft stays on this phone until you reconnect.</p>
             <div className="ph-banner-actions">
               {!props.link.problem && <button type="button" onClick={props.onRetry}>Retry now</button>}
               {props.kind === "mac" && props.other && <button type="button" onClick={() => props.onOpenOther(props.other!.id)}>Open {props.other.name} thread</button>}
@@ -4654,6 +4743,9 @@ function ThreadView(props: {
           const renderMessage=(message:Message)=>message.speaker.kind === "human" ? (
           <section key={message.seq} className="ph-said mine" data-seq={message.seq}>
             <div className="ph-msg human"><p>{splitTldr(message.text).text}</p><PhonePictures paths={attachedImages(message.text)} read={readPicture(null)} blocked={props.pictures.blocked} /></div>
+            {props.interrupted?.[message.seq] && <PhoneInterruptedWorkReply key={JSON.stringify([props.link.id, props.paneId, message.seq])}
+              name={person(props.interrupted[message.seq].participant).display_name} disabled={paused || !!props.stale || !!props.load}
+              retry={() => props.onRetryInterrupted(message)} />}
             {actionsFor(message, splitTldr(message.text).text)}
           </section>
         ) : (
@@ -4752,6 +4844,10 @@ function ThreadView(props: {
             <ApprovalCard action={card.action.kind === "tool" ? { ...card.action, title: toolLine(card.action.title) } : card.action} request={card.request} by={card.id} name={person(card.id).display_name} hostName={approvalWhere(props.machine, props.path, props.kind)} disabled={paused} onDecide={(approve, always) => props.onDecide(card.request, approve, always)} />
           </div>
         ))}
+        {Object.entries(props.holds?.participants ?? {}).map(([id, hold]) =>
+          <PhoneParticipantHold key={JSON.stringify([props.link.id, props.paneId, id, hold.pauseId])}
+            name={person(id).display_name} hold={hold} disabled={paused || !!props.stale || !!props.load}
+            tag={() => tag(id)} act={action => props.onHoldAction(id, hold.pauseId, action)} />)}
         {/* Sent while a bot was mid-reply: it waits here, on the phone, and goes when that bot finishes. */}
         {props.queued.map((item) => (
           <section key={`q-${item.id}`} className={`ph-queued${item.held ? " held" : ""}`} aria-label={`${item.line}: ${item.text}`}>
@@ -4768,10 +4864,12 @@ function ThreadView(props: {
               <div className="ph-queued-meta">
                 <span className="ph-queued-line" role="status">{item.line}</span>
                 <span className="ph-queued-actions">
-                  {item.steerable && !paused && <button type="button" onClick={() => props.onSteerAsk(item.id)}>Steer now</button>}
-                  {item.held && !paused && <button type="button" onClick={props.onResume}>Resume</button>}
-                  <button type="button" aria-label={`Edit queued message: ${item.text}`} onClick={() => props.onUnqueue(item.id)}>Edit</button>
-                  <button type="button" className="ph-queued-x" aria-label={`Remove queued message: ${item.text}`} onClick={() => props.onRemoveQueued(item.id)}><X size={15} /></button>
+                  {item.unconfirmed ? <button type="button" disabled={paused} onClick={() => props.onRetryQueued(item.id)}>Check delivery</button> : <>
+                    {item.steerable && !paused && <button type="button" onClick={() => props.onSteerAsk(item.id)}>Steer now</button>}
+                    {item.held && !paused && <button type="button" onClick={props.onResume}>Resume</button>}
+                    <button type="button" aria-label={`Edit queued message: ${item.text}`} onClick={() => props.onUnqueue(item.id)}>Edit</button>
+                    <button type="button" className="ph-queued-x" aria-label={`Remove queued message: ${item.text}`} onClick={() => props.onRemoveQueued(item.id)}><X size={15} /></button>
+                  </>}
                 </span>
               </div>
             )}
@@ -4902,7 +5000,7 @@ function ThreadView(props: {
                 event.preventDefault();
                 props.onPasteFiles(files);
               }}
-              placeholder={props.callSlot.live ? (pillCall ? props.callSlot.hint : "Speak or type…") : props.quotes.length ? "e.g. Check this against the tests and say what breaks" : props.plan ? "Plan with the agents — nothing gets changed…" : props.queueing && props.to ? `Queue for ${props.to}…` : props.tldr ? (props.to ? `TL;DR to ${props.to}…` : "TL;DR: short answers…") : props.to ? `Message ${props.to}…` : "Message the group…"}
+              placeholder={props.callSlot.live ? (pillCall ? props.callSlot.hint : "Speak or type…") : props.quotes.length ? "e.g. Check this against the tests and say what breaks" : props.plan ? "Plan with the agents — nothing gets changed…" : heldTarget ? `Hold for ${heldTarget}…` : props.queueing && props.to ? `Queue for ${props.to}…` : props.tldr ? (props.to ? `TL;DR to ${props.to}…` : "TL;DR: short answers…") : props.to ? `Message ${props.to}…` : "Message the group…"}
               onChange={(event) => { composerHistory.setText(event.target.value); setCaret(event.target.selectionStart); }}
               onKeyDown={(event) => {
                 if (picking && picking.picks.length > 0) return;
@@ -4916,7 +5014,7 @@ function ThreadView(props: {
               onPointerDown={(event) => event.preventDefault()}
               onClick={props.onTldr}><span aria-hidden="true">TL;</span><span aria-hidden="true">DR</span></button>
             {props.call?.(round.mic)}
-            {round.send && <button type="submit" className="ph-send" aria-label={props.sending ? `Sending to ${props.machine}` : props.attaching ? "Attaching a file" : props.queueing && props.to ? `Queue for ${props.to}. It goes when ${props.to} finishes` : `Send to ${props.machine}`} disabled={!props.gate.enabled || props.sending || props.attaching}><ArrowUp size={21} /></button>}
+            {round.send && <button type="submit" className="ph-send" aria-label={props.sending ? `Sending to ${props.machine}` : props.attaching ? "Attaching a file" : heldTarget ? `Hold for ${heldTarget} until resumed` : props.queueing && props.to ? `Queue for ${props.to}. It goes when ${props.to} finishes` : `Send to ${props.machine}`} disabled={!props.gate.enabled || props.sending || props.attaching}><ArrowUp size={21} /></button>}
         </PhoneComposerRow>
         {props.imageNotice && <p role="status" className="ph-caption warn">{props.imageNotice}</p>}
         {paused && <p className="ph-caption warn">{props.gate.reason}</p>}

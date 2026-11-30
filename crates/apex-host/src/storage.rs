@@ -680,18 +680,25 @@ impl Store {
         Ok(ids)
     }
 
-    /// Provider processes never resume. Finish recovery durably before the
-    /// host starts any worker or accepts a command, including unopened rooms.
+    /// Provider processes never resume. Record interrupted deliveries and
+    /// pause any unsent drafts before the host accepts commands, including for
+    /// unopened rooms.
     pub(crate) fn interrupt_client_messages(&self) -> Result<(), String> {
         for id in self.room_ids()? {
             if self.room_deleted(&id)? { continue; }
-            let Some(raw): Option<SavedRoom> = self.read(&self.room_path(&id))? else { continue; };
-            if !raw.snapshot.client_messages.values().any(|record| record.state == apex_core::ClientMessageState::Running) { continue; }
-            let mut saved = self.room(&id)?.ok_or("Saved chat disappeared during recovery")?;
+            let Some(mut saved): Option<SavedRoom> = self.read(&self.room_path(&id))? else { continue; };
+            let mut changed = saved.snapshot.participant_holds
+                .interrupt_drains(crate::host::participant_holds::new_pause_id)?;
             for record in saved.snapshot.client_messages.values_mut() {
-                if record.state == apex_core::ClientMessageState::Running { record.state = apex_core::ClientMessageState::Interrupted; }
+                if record.state == apex_core::ClientMessageState::Running {
+                    record.state = apex_core::ClientMessageState::Interrupted;
+                    changed = true;
+                }
             }
-            self.save_room(&id, &saved)?;
+            if changed {
+                let saved = self.apply_room_authority(&id, saved, &self.room_authorities()?)?;
+                self.save_room_preserving_reply_details(&id, &saved)?;
+            }
         }
         Ok(())
     }
@@ -808,10 +815,21 @@ impl Store {
         self.save_room_with_chat_project(id, room, None)
     }
 
+    /// Save a room-state change without touching reply details when its
+    /// existing transcript was already empty. A shortened transcript still
+    /// prunes reply details beyond its new end.
+    pub(crate) fn save_room_preserving_reply_details(&self, id: &str, room: &SavedRoom) -> Result<(), String> {
+        self.save_room_inner(id, room, None, true)
+    }
+
     /// Create an admin chat's scope in the same protected manifest transaction
     /// as its kind/permissions. Ordinary saves preserve that scope; explicit
     /// imports and forks write a fresh manifest without inheriting it.
     pub(crate) fn save_room_with_chat_project(&self, id: &str, room: &SavedRoom, project: Option<crate::personal_workspace::ProjectRef>) -> Result<(), String> {
+        self.save_room_inner(id, room, project, false)
+    }
+
+    fn save_room_inner(&self, id: &str, room: &SavedRoom, project: Option<crate::personal_workspace::ProjectRef>, preserve_reply_details: bool) -> Result<(), String> {
         if project.is_some() && (!room.snapshot.kind.is_chat() || room.cwd.is_some()) {
             return Err("Only a talk-only chat can have an administrative project.".into());
         }
@@ -859,7 +877,7 @@ impl Store {
             });
         }
         let upto = room.snapshot.transcript.len();
-        if upto < previous || upto == 0 {
+        if upto < previous || (upto == 0 && (!preserve_reply_details || before.is_none())) {
             self.prune_answers_held(id, upto)?;
             // Steps are extra: a damaged steps file never stops the thread saving.
             if let Err(why) = self.copy_steps_held(id, id, upto) { eprintln!("[apex-deck] could not prune saved steps for {id}: {why}"); }
@@ -2047,6 +2065,100 @@ mod tests {
         store.interrupt_client_messages().expect("leftover physical files must not block startup");
         assert!(store.room("deleted").unwrap().is_none());
         assert_eq!(std::fs::read(store.room_path("deleted")).unwrap(),before,"recovery must not rewrite deleted history");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restart_repauses_unsent_participant_messages_without_replay() {
+        use apex_core::concurrent::HeldWorkPost;
+        use apex_core::{ClientMessageState, ConcurrentRoom, HeldMessage, Participant};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let root = temp();
+        let store = Store::new(root.join("saved-chats-v1"));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let sam = Arc::new(apex_core::testing::ScriptedParticipant::new("sam", &["must wait for a new resume"]));
+        let participant = sam.config().id.clone();
+        let roster: Vec<Arc<dyn Participant>> = vec![sam];
+        let mut snapshot = Room::new(roster.clone(), RoomOptions::default()).snapshot();
+        let first = HeldMessage {
+            id: "first".into(), text: "already accepted".into(),
+            interactive_answers: None, keep_default: false,
+        };
+        let second = HeldMessage {
+            id: "second".into(), text: "still waiting".into(),
+            interactive_answers: None, keep_default: false,
+        };
+        snapshot.participant_holds.pause(participant.clone(), "before-restart".into());
+        for message in [first.clone(), second.clone()] {
+            snapshot.participant_holds.enqueue(&participant, "before-restart", message).unwrap();
+        }
+        assert!(snapshot.participant_holds.resume(&participant, "before-restart"));
+
+        store.save_room("before-admission", &SavedRoom {
+            cwd: None, mounts: vec![], snapshot: snapshot.clone(),
+        }).unwrap();
+        // Auxiliary reply details on an empty thread must not block recovery
+        // of a hold. No transcript was removed at this crash boundary.
+        let answers_path = store.answers_path("before-admission");
+        let existing_answers = b"unreadable answers";
+        std::fs::write(&answers_path, existing_answers).unwrap();
+        let room = ConcurrentRoom::new(Room::restore(roster, snapshot));
+        let admission = runtime.block_on(room.begin_held_work_post(
+            &participant, "before-restart", "first",
+            &|snapshot| store.save_room("after-admission", &SavedRoom {
+                cwd: None, mounts: vec![], snapshot: snapshot.clone(),
+            }),
+            &|_| {},
+        )).unwrap();
+        assert!(matches!(admission, HeldWorkPost::Ready(_)));
+        drop(admission);
+        drop(room);
+
+        let restart = || crate::Host::new(
+            crate::HostPaths { data: root.clone(), downloads: None },
+            runtime.handle().clone(),
+        );
+        let host = restart();
+        assert_eq!(std::fs::read(&answers_path).unwrap(), existing_answers);
+        std::fs::remove_file(answers_path).unwrap();
+        for (id, queue) in [("before-admission", vec![first, second.clone()]), ("after-admission", vec![second])] {
+            assert!(host.handle(id).is_err(), "startup must recover unopened rooms");
+            let snapshot = store.room(id).unwrap().unwrap().snapshot;
+            let hold = snapshot.participant_holds.get(&participant).expect("recovery must retain the queue");
+            assert!(!hold.pause_id.is_empty());
+            assert_ne!(hold.pause_id, "before-restart");
+            assert!(!hold.draining);
+            assert_eq!(hold.queue, queue);
+            assert!(!snapshot.client_messages.contains_key("second"));
+            if id == "after-admission" {
+                assert_eq!(snapshot.client_messages["first"].state, ClientMessageState::Interrupted);
+                assert_eq!(snapshot.client_messages["first"].human_seq, Some(0));
+                assert_eq!(snapshot.transcript.len(), 1);
+                assert_eq!(snapshot.transcript[0].text, "already accepted");
+            } else {
+                assert!(snapshot.transcript.is_empty());
+            }
+            host.room_state(id.into()).unwrap();
+            let stale = runtime.block_on(host.call_assuming_verified_ui_for_test(crate::Command::RoomHoldResume {
+                id: id.into(), participant: participant.clone(), pause_id: "before-restart".into(),
+            })).unwrap();
+            assert!(stale["hold"].is_null());
+            assert_eq!(stale["deliveries"], if id == "after-admission" {
+                json!([{"messageId": "first", "state": "interrupted", "replySeqs": []}])
+            } else { json!([]) });
+            let reopened = store.room(id).unwrap().unwrap().snapshot;
+            assert_eq!(reopened.participant_holds.get(&participant), Some(hold));
+            assert_eq!(reopened.transcript, snapshot.transcript);
+            assert_eq!(reopened.client_messages, snapshot.client_messages);
+        }
+        let durable_after_reopen = std::fs::read(store.room_path("after-admission")).unwrap();
+        drop(host);
+        let host = restart();
+        assert_eq!(std::fs::read(store.room_path("after-admission")).unwrap(), durable_after_reopen);
+        drop(host);
+        drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
     }
 
