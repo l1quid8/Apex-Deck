@@ -786,7 +786,7 @@ fn fit(spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
 /// Render a unified diff into line-numbered, colorized, wrapped lines.
 /// Returns `(added, removed, lines)`.
 pub fn render_diff_lines(diff: &str, width: usize) -> (usize, usize, Vec<Line<'static>>) {
-    let clean_diff = clean(diff);
+    let clean_diff = clean(diff).replace('\t', "    ");
     let width = width.max(1);
     let (added, removed, lines) = diff_lines(&clean_diff);
     let mut rendered = Vec::new();
@@ -1123,14 +1123,14 @@ mod tests {
 
     #[test]
     fn patch_wrapping_preserves_every_cell() {
-        for (width, text) in [(16, "abcdefghij"), (17, " abcdefg界xy"), (10, "界abc")] {
+        for (width, text) in [(16, "abcdefghij"), (17, " abcdefg界xy"), (10, "界abc"), (16, "\tabcdef")] {
             let (_, _, lines) = render_diff_lines(&format!("+{text}"), width);
             let restored: String = lines.iter().enumerate().map(|(row, line)| {
                 assert!(line.width() <= width);
                 let body = &line.spans[1].content;
                 body.strip_prefix(if row == 0 { "+ " } else { "  " }).unwrap()
             }).collect();
-            assert_eq!(restored, text);
+            assert_eq!(restored, text.replace('\t', "    "));
         }
     }
 
