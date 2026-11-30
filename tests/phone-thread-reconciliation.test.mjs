@@ -69,14 +69,14 @@ test('actual phone saved Work presentation hides a missing folder and restores i
   assert.equal(p.env.session.panes.length, 1);
 });
 
-test('VPS thread actions survive a catalog reload and an empty Mac layout', async () => {
+function vpsThreadFixture(macPanes = []) {
   const storage = new Map();
   const project = { ...workspaces[0], hostId: 'vps' };
   let row = { id: 'thread', kind: 'work', cwd: '/repo', title: 'First send', metadataRevision: 1 };
   function reload(macOnline = false) {
     const p = phone(storage);
     const env = p.env;
-    env.session = { ...env.session, workspaces: [project], panes: [], macPaneIds: [] };
+    env.session = { ...env.session, workspaces: [project], panes: macPanes, macPaneIds: macPanes.map(p => p.id) };
     env.links = [{id:'vps', status:'online'}];
     async function refreshChats(host) {
       assert.equal(host, 'vps');
@@ -93,7 +93,7 @@ test('VPS thread actions survive a catalog reload and an empty Mac layout', asyn
     }} };
     Object.assign(env, { macOnline, findRoom, catalogRef: {get current() {return env.catalog;}},
       phoneHost: id => id === 'vps' ? host : null, sessionHost: () => 'vps', refreshChats,
-      setWorkFlags() {}, saveSession: () => assert.fail('VPS-only thread contacted the Mac'),
+      setWorkFlags() {}, saveSession: () => assert.fail('Unexpected Mac session write'),
     });
     refreshChats('vps');
     p.render();
@@ -103,6 +103,22 @@ test('VPS thread actions survive a catalog reload and an empty Mac layout', asyn
     const patch = new Function('env', `with(env){${patchCode};return savePanePatch}`)(env);
     return { pane: view.panes[0], sections: view.sections, edit: fields => patch(view.panes[0], fields) };
   }
+  return reload;
+}
+
+test('offline pin and unread survive refresh after the Mac discovers a VPS thread', async () => {
+  // Each action must work before the phone has any local flag for this thread.
+  for (const flag of ['pinned', 'unread']) {
+    const reload = vpsThreadFixture([pane]);
+    await reload().edit({[flag]: true});
+    assert.equal(reload().pane[flag], true);
+    await reload().edit({[flag]: undefined});
+    assert.equal(reload().pane[flag], undefined);
+  }
+});
+
+test('VPS thread actions survive a catalog reload and an empty Mac layout', async () => {
+  const reload = vpsThreadFixture();
   await reload().edit({title:'Renamed'});
   assert.equal(reload().pane.title, 'Renamed');
   await reload(true).edit({pinned:true});

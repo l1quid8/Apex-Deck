@@ -1573,7 +1573,7 @@ export function PhoneApp() {
       const all = readWorkFlags();
       const flags = all[key];
       const macOwnsPane = session?.macPaneIds?.includes(pane.id);
-      if (flags || !macOwnsPane || (!macOnline && patch.archived)) {
+      if (flags || !macOwnsPane || !macOnline) {
         all[key] = {
           ...flags,
           ...("pinned" in patch && { pinned: !!patch.pinned }),
