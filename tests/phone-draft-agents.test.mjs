@@ -29,13 +29,22 @@ test('the first Send creates the room with the chosen agents and an empty select
   assert.ok(start >= 0 && end > start);
   const code = transform(source.slice(start, end) + '\n}', { transforms: ['typescript'] }).code;
   const create = new Function('env', `with(env){return (async()=>{${code}})()}`);
-  for (const [machine, picked] of [['mac', ['jigga']], ['vps', ['jigga','null']], ['mac', []]]) {
-    const profiles = [{id:'null'}, {id:'jigga'}];
+  for (const [machine, picked] of [['mac', ['jigga']], ['vps', ['jigga','null']], ['mac', []], ['old-vps', ['jigga']]]) {
+    const profiles = [{id:'null',backend:{kind:'agent'}}, {id:'jigga',backend:{kind:'open_ai_compatible',api_key_env:null}}];
     const opened = [];
     const env = {
       openWorkspace:{id:"ws"}, canStartOn:()=>({ok:true}), viewingPending:true, pending:{id:'draft',workspaceId:'ws',agents:picked},
       pendingAgents:agentEdit.draftAgents(profiles,picked), pendingRoomIds:{current:{}},
-      pane:null, participants:[], transcriptLength:0, serverCatalog:machine === 'vps', host:{backend:{call:async (method,args)=>{assert.equal(method,'chat_update_meta'); env.registered=args;}},machine:{id:machine}},
+      pane:null, participants:[], transcriptLength:0, serverCatalog:machine === 'vps', needsHostProfiles:machine !== 'mac',
+      host:{supports:cap => machine === 'vps' && cap === 'work_profile_ids_v1', backend:{call:async (method,args)=>{
+        if (method === 'room_create') {
+          assert.deepEqual(args.participants,{profiles:picked});
+          const selected = picked.map(id => profiles.find(profile => profile.id === id));
+          opened.push(selected);
+          return {participants:selected,transcript:[]};
+        }
+        assert.equal(method,'chat_update_meta'); env.registered=args;
+      }},machine:{id:machine}},
       NEW_THREAD:{}, openPath:'/project', pendingDraftPlans:{}, movedRef:{current:{}},
       draft:{text:'hello',files:[]}, saved:{panes:[]}, drafts:{draft:{text:'hello',files:[]}},
       async loadRoomState(_backend,id,agents) { opened.push(agents); return {snapshot:{participants:agents,transcript:[]}}; },
@@ -49,6 +58,12 @@ test('the first Send creates the room with the chosen agents and an empty select
       setOpenHost:id=>{env.openHost=id;}, setOpenId:id=>{env.openId=id;},
       setNotice:text=>{env.notice=text;}, setMenu:value=>{env.menu=value;},
     };
+    if (machine === 'old-vps') {
+      await assert.rejects(create(env), /Update the VPS helper/);
+      assert.deepEqual(opened, []);
+      assert.equal(env.drafts.draft.text, 'hello');
+      continue;
+    }
     await create(env);
     assert.deepEqual(opened.map(agents=>agents.map(agent=>agent.id)), picked.length ? [picked] : []);
     if (picked.length) {

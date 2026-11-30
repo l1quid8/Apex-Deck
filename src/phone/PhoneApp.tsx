@@ -1999,7 +1999,15 @@ export function PhoneApp() {
         const made = previous?.workspaceId === pending.workspaceId ? previous : { id: `pane-${crypto.randomUUID()}`, workspaceId: pending.workspaceId, kind: "chat" as const, title: "New thread" };
         pendingRoomIds.current[pending.id] = made;
         // Open the room before saving or showing it, so a second open keeps the chosen agents.
-        const state = await loadRoomState(host.backend, made.id, pendingAgents, NEW_THREAD, openPath);
+        const useHostProfiles = needsHostProfiles && host.supports("work_profile_ids_v1");
+        if (needsHostProfiles && !useHostProfiles && pendingAgents.some(agent => agent.backend.kind === "open_ai_compatible")) {
+          throw new Error("Update the VPS helper to start a Work thread with a saved API agent. Your draft is still here.");
+        }
+        const snapshot = useHostProfiles
+          ? await host.backend.call<RoomSnapshot>("room_create", {
+              id: made.id, participants: { profiles: pendingAgents.map(agent => agent.id) }, options: NEW_THREAD, cwd: openPath,
+            })
+          : (await loadRoomState(host.backend, made.id, pendingAgents, NEW_THREAD, openPath)).snapshot;
         await setPlanBeforeContinuation(
           made.id,
           pendingDraftPlans[pending.id] ?? false,
@@ -2017,8 +2025,8 @@ export function PhoneApp() {
           },
         );
         pane = made;
-        participants = state.snapshot.participants.map(toPerson);
-        transcriptLength = state.snapshot.transcript.length;
+        participants = snapshot.participants.map(toPerson);
+        transcriptLength = snapshot.transcript.length;
         // The new thread's box names its machine, as every Work thread's does. Files picked while this
         // was still a draft go there, which is where the box now reads them from.
         const madeBox = threadKey(made, host.machine.id);

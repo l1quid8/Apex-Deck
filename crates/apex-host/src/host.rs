@@ -6122,7 +6122,7 @@ mod host_tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         // The daemon runs each request on its own task.
         let (done, answered) = std::sync::mpsc::channel();
-        let open = crate::Command::RoomCreate { id: "b".into(), participants: vec![], options: RoomOptions::default(), cwd: None };
+        let open = crate::Command::RoomCreate { id: "b".into(), participants: crate::command::WorkParticipants::Configs(vec![]), options: RoomOptions::default(), cwd: None };
         { let host = Arc::clone(&host); runtime.spawn(async move { let _ = done.send(host.call_assuming_verified_ui_for_test(open).await.map(|_| ())); }); }
         let answered = answered.recv_timeout(std::time::Duration::from_secs(10));
         let started_early = !bot.requests().is_empty();
