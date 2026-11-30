@@ -212,6 +212,7 @@ that the daemon counts down.
 ```
 person (Deck UI or interactive signed CLI)
    │  "allow agent X in folder F: edit:src/**, run:npm test, 20 runs, 7 days"
+   │  (or "unlimited runs" / "never expires", each chosen separately)
    ▼
 broker ── issues a print_grant_create receipt (Journal::issue, ui = true)
    │
@@ -237,7 +238,8 @@ Details:
   `print_grant_create` and `print_grant_revoke`, are added to `protected()` and
   given a replay key in `stored_command_key()`. Until then they fail closed,
   as every new verb does. The create command binds data dir, folder, agent,
-  the grant list, expiry and maximum run count. Both go through the normal
+  the grant list, expiry and maximum run count (see "Expiry and run limit"
+  below). Both go through the normal
   `issue` → `claim` path, so they get the same uid, data dir, installation
   epoch and issuance-id checks. On Linux they use `issue_at_epoch` /
   `claim_at_epoch` like the other attested verbs. The daemon claims the
@@ -247,17 +249,29 @@ Details:
   it, and it is broker-held, so a user-writable file can't add or extend a
   grant. Each entry records the grant id, the bound fields above, `uses`,
   and `revoked`.
+- **Expiry and run limit are separate, optional choices.** When creating a
+  grant the person picks an expiry date or **Never expires**, and a run
+  count or **Unlimited runs**, independently. In the ledger, `expires_at:
+  null` means no expiry and `max_runs: null` means no run limit. A grant with
+  both set to null works until the person revokes it. The broker's 24-hour
+  limit is unaffected: it applies only to the one-time create receipt, which
+  the daemon claims as soon as the person confirms. Deck's grant list shows
+  such grants as "Until revoked" so open-ended grants stay visible. The
+  daemon still counts `uses` on unlimited grants, so the list can show how
+  often a grant has run; only the limit check is skipped.
 - **Each run is a counted ledger write, not a claim.** The daemon reads the
   ledger, checks the grant, then writes `uses + 1` with
   `write_document(expected = revision it read)`. If another `apex -p` run
   wrote first, the write is rejected ("Protected ledger changed"), the daemon
   re-reads and re-checks, and only then retries. So concurrent runs can't
   race past the limit: a grant for 20 runs stops at 20 even if the grant id
-  leaks. A run is counted when its turn starts, not when it finishes, so a
+  leaks. With unlimited runs there is no limit to race, but the write still
+  goes through compare-and-swap so `uses` stays accurate. A run is counted when its turn starts, not when it finishes, so a
   crashed run still uses one.
 - **The grant id is a handle, not a secret.** It only works for the same
   uid, data dir, folder and agent the ledger entry names. Anything else
-  exits 10.
+  exits 10. This binding, plus revoke, is what bounds a grant that never
+  expires and has unlimited runs.
 - **The grant raises access for one turn.** In `authority::access_effect`
   terms, running with a grant is `Raises`, so it gets the same Linux
   attestation and paired-device checks as any access raise. The raise lives
