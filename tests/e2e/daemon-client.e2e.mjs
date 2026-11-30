@@ -9,7 +9,8 @@ import path from 'node:path';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { DaemonClient } from '../../src/daemon/client.ts';
-import { resolveDraftRoster, draftAgents } from '../../src/phone/agentEdit.ts';
+import { resolveDraftRoster, workDraftRoster, draftAgents } from '../../src/phone/agentEdit.ts';
+import { parseChatProfiles } from '../../src/chatCatalog.ts';
 import { socketLink } from './link.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -121,7 +122,7 @@ test('VPS first send uses its saved credential with the Mac offline and its rost
   const welcome = await phone.start();
   assert.ok(welcome.capabilities.includes('work_profile_ids_v1'));
   const backend = { kind: 'open_ai_compatible', base_url: `http://127.0.0.1:${provider.address().port}/v1`, model: 'fixture', api_key_env: 'DECK_TEST_PROFILE_KEY' };
-  await phone.call('session_save', { session: { version: 1, profiles: [{ id: 'api', display_name: 'API', backend }] } });
+  fs.writeFileSync(path.join(data, 'saved-chats-v1', 'session.json'), JSON.stringify({ version: 1, profiles: [{ id: 'api', display_name: 'API', backend }] }));
   const { profiles } = await phone.call('chat_profiles');
   assert.equal(profiles[0].chatOk, true);
   assert.equal(profiles[0].profile.backend.api_key_env, null);
@@ -141,6 +142,33 @@ test('VPS first send uses its saved credential with the Mac offline and its rost
   const { snapshot } = await phone.call('room_state', { id });
   assert.equal(snapshot.transcript.at(-1).text, 'Authenticated reply');
   assert.equal(authenticatedPosts, 1);
+});
+
+test('a saved custom CLI appears in the VPS Work picker and answers the first message', async t => {
+  const data = fs.mkdtempSync('/tmp/ade-work-cli-');
+  const daemon = await serve(data);
+  const phone = new DaemonClient(() => socketLink(path.join(data, 'daemon.sock')));
+  t.after(async () => {
+    phone.close();
+    await daemon.stop();
+    fs.rmSync(data, { recursive: true, force: true });
+  });
+  await phone.start();
+  const cli = shell('custom', 'echo Custom CLI reply');
+  fs.writeFileSync(path.join(data, 'saved-chats-v1', 'session.json'), JSON.stringify({ version: 1, profiles: [cli] }));
+  const rows = parseChatProfiles(await phone.call('chat_profiles'));
+  assert.equal(rows.find(row => row.profile.id === cli.id)?.ok, false);
+  const roster = workDraftRoster('vps', rows);
+  const selected = draftAgents(resolveDraftRoster('vps', [], roster).profiles);
+  const ids = selected.map(profile => profile.id);
+  assert.deepEqual(ids, [cli.id]);
+  const id = 'cli-first-send';
+  const cwd = fs.mkdtempSync('/tmp/ade-cli-project-');
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  await phone.call('room_create', { id, cwd, options, participants: { profiles: ids } });
+  await phone.call('room_post', { id, text: '@custom hello' });
+  const { snapshot } = await phone.call('room_state', { id });
+  assert.equal(snapshot.transcript.at(-1).text, 'Custom CLI reply');
 });
 
 test('two devices receive model/reasoning edits without overwriting unrelated settings', { timeout: 30_000 }, async (t) => {

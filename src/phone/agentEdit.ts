@@ -20,6 +20,11 @@ import { mediaKind } from "../media.ts";
 /** What the sheet edits. The Mac's form has more; these are the ones that pay for themselves on a phone. */
 export type AgentDraft = { name: string; brief: string; access: Access; model: string; effort: string; speed: string };
 
+/** Work rooms can use every saved profile, including custom CLIs excluded from talk-only chat. */
+export function workDraftRoster(hostId: string, rows: readonly { profile: ParticipantConfig }[]) {
+  return { hostId, profiles: rows.map(row => row.profile) };
+}
+
 /** A VPS draft waits for its own roster, including when a Mac roster is cached. */
 export function resolveDraftRoster(
   hostId: string | null,

@@ -114,7 +114,7 @@ import { PhoneArtifacts } from "./ArtifactSheet";
 import { LockRow } from "./LockRow";
 import { deleteThreadGate, deleteThreadWords, removeThreadFrom } from "./threadDelete";
 import { AgentSheet } from "./AgentSheet";
-import { draftAgents, resolveDraftRoster, removeAgent, saveAgentDraft, type AgentSave } from "./agentEdit";
+import { draftAgents, resolveDraftRoster, workDraftRoster, removeAgent, saveAgentDraft, type AgentSave } from "./agentEdit";
 import { createPhoneChatDelivery } from "./phoneChatDelivery";
 import { carriedEntry } from "../threadState";
 import { leftBehindWords, type ChatDeliveryStatus } from "../chatDelivery";
@@ -1018,7 +1018,7 @@ export function PhoneApp() {
     if (!profileHostId || linkOf(profileHostId)?.status !== "online") return;
     let live = true;
     chatProfilesOn(profileHostId).then(rows => {
-      if (live) setDraftRoster({ hostId: profileHostId, profiles: rows.filter(row => row.ok).map(row => row.profile) });
+      if (live) setDraftRoster(workDraftRoster(profileHostId, rows));
     }).catch(error => { if (live) setNotice(words(error)); });
     return () => { live = false; };
   }, [profileHostId, onlineKey]);
