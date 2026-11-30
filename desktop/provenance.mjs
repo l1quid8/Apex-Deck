@@ -137,6 +137,23 @@ export async function linuxIdentity({uid=process.getuid?.(),publicKey=protectedP
   return value;
 }
 
+// Retry only the read-only scope challenge. The caller submits its command once.
+export async function probeLinuxIdentity(options, {
+  identity = linuxIdentity,
+  attempts = 3,
+  wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
+} = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await identity(options);
+    } catch (error) {
+      const transient = ['Installed daemon readiness probe failed', 'Installed daemon readiness probe timed out'].includes(error.message);
+      if (!transient || attempt >= attempts) throw error;
+      await wait(500);
+    }
+  }
+}
+
 // Close this process to other programs, its own user's included, before it can
 // approve anything. The service refuses a client that isn't closed.
 export function protectWindowsProcess(run=execFileSync){
@@ -158,7 +175,7 @@ export async function attestFrame(frame,{dataDir,uid=process.getuid?.(),publicKe
   let linuxScope;
   if(platform==='linux') {
     rawKey??=protectedPublicKey({platform});
-    linuxScope=await linuxIdentity({uid,publicKey:rawKey,send,dataDir});
+    linuxScope=await probeLinuxIdentity({uid,publicKey:rawKey,send,dataDir});
     if(linuxScope.role!=='app')throw new Error('Protected Linux submissions require the broker-launched installed UI.');
     dataDir=linuxScope.dataDir;
   }
