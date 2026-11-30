@@ -157,7 +157,7 @@ numbers never change meaning.
 | 30   | Time limit reached (`--timeout`, default 30 minutes); turn stopped |
 | 130  | Interrupted (SIGINT or SIGTERM); turn stopped |
 
-Every non-zero exit still writes `run_finished` with the same code first,
+In `json` and `stream-json` output, every non-zero exit still writes `run_finished` with the same code first,
 unless the process could not start at all (code 2 before any output, or 3).
 
 ## 5. How it fits with apex-provenance signed approvals
