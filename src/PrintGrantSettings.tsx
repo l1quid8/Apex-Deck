@@ -44,13 +44,12 @@ function validity(grant: PrintGrant, current: GrantProfile | undefined, unavaila
   if (grant.revoked) return "Revoked";
   if (grant.expiresAt !== null && grant.expiresAt <= Date.now()) return "Expired";
   if (grant.maxRuns !== null && grant.uses >= grant.maxRuns) return "Run limit reached";
-  if (!unavailable) {
-    if (!current || grant.profileStatus === "missing") return "Agent profile unavailable";
-    if (grant.profileStatus === "changed") return "Agent settings changed";
-    if (grant.profileStatus === "unsupported") return "Granted actions unavailable";
-    if (grant.profileStatus === "limited") {
-      return current.access === "read" ? "Blocked by Read access" : "Agent access limits apply";
-    }
+  if (unavailable) return "Unavailable on this computer";
+  if (!current || grant.profileStatus === "missing") return "Agent profile unavailable";
+  if (grant.profileStatus === "changed") return "Agent settings changed";
+  if (grant.profileStatus === "unsupported") return "Granted actions unavailable";
+  if (grant.profileStatus === "limited") {
+    return current.access === "read" ? "Blocked by Read access" : "Agent access limits apply";
   }
   if (grant.expiresAt === null && grant.maxRuns === null) return "Until revoked";
   return "Active";
