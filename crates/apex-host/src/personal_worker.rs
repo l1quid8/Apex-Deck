@@ -867,7 +867,8 @@ impl Host {
         let admission=self.personal_model_event_admission(&snapshot.id,&event.id,&profile)?;
         if !admission {drop(lease);self.computer.revoke(Some(&computer::thread(&snapshot.id)),None);self.personal_stops.lock().unwrap().remove(&key);return Ok(())}
         let voice_reply = reply_details::is_voice_request(&event.request_id);
-        let wants_next_steps = !voice_reply && !computing
+        // Chips are sent as the user's own words, so outside text must not shape them.
+        let wants_next_steps = !voice_reply && !computing && !seen.any()
             && self.reply_suggestions.mode() == crate::reply_suggestions::Mode::NextSteps;
         if wants_next_steps {
             request.system.push_str(reply_details::NEXT_STEPS_PROMPT);
