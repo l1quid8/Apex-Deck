@@ -1,6 +1,19 @@
-import type { GitState } from './gitChanges';
+import type { GitState, ThreadWorkflow } from './gitChanges';
 
 export type ThreadGitAction = 'push' | 'request_merge' | 'cancel_merge' | 'ask_fix';
+
+export function GitMergeControls({ phase, mergeDisabled, cancelDisabled, onMerge, onCancel, label = "Merge to main" }: {
+  phase?: ThreadWorkflow["phase"]; mergeDisabled: boolean; cancelDisabled: boolean; label?: string;
+  onMerge(): void; onCancel(): void;
+}) {
+  const pending = !!phase && ["preparing", "checks", "submitting", "cancelling", "syncing"].includes(phase);
+  const pendingLabel = phase === "cancelling" ? "Confirming cancellation…" : phase === "submitting" ? "Confirming merge…"
+    : phase === "syncing" ? "Syncing main…" : "Waiting for checks…";
+  return <>
+    <button type="button" className="git-primary primary" disabled={pending || mergeDisabled} onClick={onMerge}>{pending ? pendingLabel : label}</button>
+    {pending && <button type="button" aria-label="Cancel merge" disabled={cancelDisabled || phase === "cancelling" || phase === "syncing"} onClick={onCancel}>Cancel</button>}
+  </>;
+}
 
 export function ThreadGitActions({ state, blocked, perform, status, error }: {
   state: GitState | null; blocked: boolean; perform(kind: ThreadGitAction): Promise<void>;
@@ -15,10 +28,8 @@ export function ThreadGitActions({ state, blocked, perform, status, error }: {
   return actionable && <div className="git-thread-actions" aria-label="Thread Git actions">
     {current?.phase !== 'merged' && current?.phase !== 'syncing' && <div className="git-branch-actions">
       <button type="button" title={`Push committed changes to ${state.originRepo ?? "origin"}/${state.branch}`} disabled={blocked || pending || current?.pushed || !state.originRepo} onClick={() => void perform('push')}>{current?.pushed ? 'Pushed' : 'Push'}</button>
-      <button type="button" className="git-primary" disabled={blocked || !built || !['ready','cancelled'].includes(current?.phase ?? '')} onClick={() => void perform('request_merge')}>
-        {pending ? flow?.phase === 'cancelling' ? 'Confirming cancellation…' : flow?.phase === 'submitting' ? 'Confirming merge…' : 'Waiting for checks…' : 'Merge to main'}
-      </button>
-      {pending && <button type="button" disabled={blocked || flow?.phase === 'cancelling'} onClick={() => void perform('cancel_merge')}>Cancel</button>}
+      <GitMergeControls phase={flow?.phase} mergeDisabled={blocked || !!current?.fix_requested || !built || !['ready','cancelled'].includes(current?.phase ?? '')}
+        cancelDisabled={blocked} onMerge={() => void perform('request_merge')} onCancel={() => void perform('cancel_merge')} />
       {current?.phase === 'failed' && <button type="button" disabled={blocked || current.fix_requested} onClick={() => void perform('ask_fix')}>{current.fix_requested ? 'Fix requested' : 'Ask agent to fix · uses one model turn'}</button>}
     </div>}
     <p className="git-menu-status" role="status">{(pending ? flow : current)?.detail.split('\n')[0] ?? state.workflowError ?? 'Waiting for the agent to finish this commit.'}</p>

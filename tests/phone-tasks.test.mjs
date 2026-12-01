@@ -70,7 +70,8 @@ test('phone Tasks uses the shared list, complete detail, and owner-qualified thr
  const app=await readFile(new URL('../src/phone/PhoneApp.tsx',import.meta.url),'utf8');
  assert.match(app,/\[CheckCircle, "Tasks", "tasks"\]/);
  assert.match(app,/item === "tasks" && taskAttention/);
- assert.match(app,/\[Command, "Agents", "agents"\], \[Terminal, "Code", "code"\], \[MessageSquare, "Threads", "threads"\], \[CheckCircle, "Tasks", "tasks"\], \[Folder, "Library", "library"\]/);
+ assert.match(app,/<PhoneMore .*onOpen=\{setTab\}/);
+ assert.match(app,/\[Command, "Agents", "agents"\], \[Terminal, "Code", "code"\], \[MessageSquare, "Threads", "threads"\], \[CheckCircle, "Tasks", "tasks"\], \[More, "More", "more"\]/);
 });
 
 test('phone shares personal todos and scheduled rows with the same owner and revision',()=>{

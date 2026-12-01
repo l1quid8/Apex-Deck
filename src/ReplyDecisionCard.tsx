@@ -49,6 +49,10 @@ export function PullStatus({ status }: { status?: PullStatusLine[] }) {
   </ul>;
 }
 
+export function ReviewActionButton(props: React.ComponentProps<"button">) {
+  return <button type="button" className="primary" {...props} />;
+}
+
 export function ReplyDecisionCard({ offer, backend, room, refresh, focused, report }: {
   offer: ReplyOffer; backend: Backend; room: string; refresh(): void; focused: boolean; report(message: string, error: boolean): void;
 }) {
@@ -93,7 +97,7 @@ export function ReplyDecisionCard({ offer, backend, room, refresh, focused, repo
     <PullStatus status={card.status} />
     {card.detail && <details><summary>Show check output</summary><pre>{card.detail}</pre></details>}
     {label && <div className="actions">
-      <button className="primary" ref={primary} disabled={busy || !!card.blocked} title={card.blocked} onClick={() => void choose(false)}>{label}</button>
+      <ReviewActionButton ref={primary} disabled={busy || !!card.blocked} title={card.blocked} onClick={() => void choose(false)}>{label}</ReviewActionButton>
       {card.dismissible && <button ref={later} disabled={busy} onClick={() => void choose(true)}>Not yet</button>}
       <small>{card.blocked ? card.blocked : card.turns === 0 ? "0 turns · Deck runs it" : "1 model turn"}</small>
     </div>}

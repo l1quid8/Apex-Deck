@@ -234,6 +234,10 @@ pub enum Command {
     ChatProfiles {},
     ChatList {},
     ProjectList {},
+    ProjectTriageFeedback { #[serde(flatten)] feedback: crate::triage::Feedback },
+    ProjectTriageQueue { root: String },
+    ProjectTriageDiff { root: String, repository: String, number: u64, base_head: Option<String>, head: String },
+    ProjectTriageReview { root: String, repository: String, number: u64, base_head: Option<String>, head: String, event: crate::triage::ReviewEvent, body: String },
     ProjectAdd { path: String, #[serde(default)] name: Option<String> },
     ProjectRename { path: String, name: String },
     ProjectRemove { path: String },
@@ -451,7 +455,7 @@ impl Command {
             // same proof as acting for the person. It is not on the terminal
             // surface: a same-user socket peer on Linux (SSH, the terminal
             // app, a Full-access agent) cannot open it; a paired device can.
-            SearchOpen { .. } | RefreshToolServers { .. } => Policy::PROTECTED,
+            ProjectTriageFeedback { .. } | ProjectTriageQueue { .. } | ProjectTriageDiff { .. } | ProjectTriageReview { .. } | SearchOpen { .. } | RefreshToolServers { .. } => Policy::PROTECTED,
             // Open at this gate, and useless without a grant: the search
             // module refuses both before any store is read.
             Search { .. } | SearchCancel { .. } => Policy::OPEN,
@@ -1126,6 +1130,10 @@ impl Host {
             ChatProfiles {} => reply(self.chat_profiles()?),
             ChatList {} => reply(self.chat_list()?),
             ProjectList {} => reply(self.project_list()?),
+            ProjectTriageFeedback { feedback } => reply(self.triage_feedback(feedback).await?),
+            ProjectTriageQueue { root } => reply(self.triage_queue(&root).await?),
+            ProjectTriageDiff { root, repository, number, base_head, head } => reply(self.triage_diff(&root, &repository, number, base_head.as_deref(), &head).await?),
+            ProjectTriageReview { root, repository, number, base_head, head, event, body } => reply(self.triage_review(&root, &repository, number, base_head.as_deref(), &head, event, &body).await?),
             ProjectAdd { path, name } => reply(self.project_change(path, name, "add")?),
             ProjectRename { path, name } => reply(self.project_change(path, Some(name), "rename")?),
             ProjectRemove { path } => reply(self.project_change(path, None, "remove")?),
@@ -1614,8 +1622,12 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 272);
+        assert_eq!(names.len(), 276);
         for name in [
+            "project_triage_feedback",
+            "project_triage_queue",
+            "project_triage_diff",
+            "project_triage_review",
             "print_grant_create",
             "print_grant_revoke",
             "print_grant_list",

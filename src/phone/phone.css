@@ -84,6 +84,13 @@
   overflow-wrap: anywhere;
   scrollbar-width: none;
 }
+.ph-more-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.ph-more-grid button { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 14px; min-height: 84px; background: var(--panel); border: 1px solid var(--line); color: var(--text); text-align: left; }
+.ph-more-grid svg { color: var(--accent); }
+.ph-more-grid small { color: var(--muted); }
+.ph-review { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
+.ph-review > .ph-section { padding-inline: 12px; }
+.ph-review > .ph-srow { flex: none; }
 .ph-content::-webkit-scrollbar { display: none; }
 
 .ph-title-row { display: flex; align-items: center; justify-content: space-between; }

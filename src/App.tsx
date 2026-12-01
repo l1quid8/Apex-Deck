@@ -75,6 +75,8 @@ import { PreviewPane, type ServerChoice } from "./PreviewPane";
 import { isRunning, ptyIdFor, stateWord, terminalStatus, toolInstalled, toolName, type TerminalRun } from "./terminalRun";
 import { nextTitle, programTitle } from "./terminalTitle";
 import { hostLabel } from "./previewAddress";
+import { CodeReview } from "./CodeReview";
+import { getReviewAttention, reviewUnavailable } from "./reviewQueue";
 import { copyMenuItems, paneMenuItems, projectMenuItems, type CopyKind, type PaneMenuAction, type ProjectMenuAction } from "./paneMenu";
 import { ProjectSidebar } from "./Sidebar";
 import { ConnectionDialog, type ConnectionMode } from "./ConnectionDialog";
@@ -221,7 +223,12 @@ const TOAST_MS = 4000;
 
 export function App() {
   const [section, setSection] = useState<AppSection>("threads");
-  const [mainView, setMainView] = useState<MainView>(()=>loadMainView());
+  const [mainView, updateMainView] = useState<MainView>(()=>loadMainView());
+  const [reviewProject, setReviewProject] = useState<Workspace | null>(null);
+  const setMainView = useCallback((view: Parameters<typeof updateMainView>[0]) => {
+    setReviewProject(null);
+    updateMainView(view);
+  }, []);
   useEffect(()=>{saveMainView(mainView);},[mainView]);
   const [assistantProjectAliases,setAssistantProjectAliases]=useState<Record<string,{route:Backend;project:ProjectRef}>>({});
   const [assistantProjectDiscoveryProblems,setAssistantProjectDiscoveryProblems]=useState<Record<string,string>>({});
@@ -1322,6 +1329,7 @@ export function App() {
 
   /** The sidebar's New thread (or terminal) in a project. */
   const newIn = (workspace: Workspace) => {
+    setReviewProject(null);
     if (section === "code") {
       // A terminal needs a tool chosen, so the project's picker opens.
       setActiveWorkspace(workspace.id);
@@ -2821,10 +2829,23 @@ export function App() {
     return own.length || threads ? `${plural(threads, "thread")} and ${plural(own.length, "project")}` : "";
   };
 
+  function reviewBackend(workspace: Workspace): Backend | null {
+    const hostId = workspaceHost(workspace);
+    try {
+      if (hostId !== "local" && backend?.machines?.connection(hostId).get().status.kind !== "connected") return null;
+      const route = hostBackend(hostId);
+      if (route.host && route.host.connection.get().status.kind !== "connected") return null;
+      return route;
+    } catch { return null; }
+  }
+  const reviewedWorkspace = reviewProject && workspaces.find(workspace => !workspace.hidden && workspace.id === reviewProject.id && workspace.path === reviewProject.path && workspaceHost(workspace) === workspaceHost(reviewProject));
+  const reviewRoute = reviewedWorkspace ? reviewBackend(reviewedWorkspace) : null;
+
   /** Run what was chosen in a project's ⋯ menu. */
   const runProjectMenu = (workspace: Workspace, action: ProjectMenuAction) => {
     if (action === "pin") setWorkspaces((list) => toggleProjectPin(list, workspace.id));
     else if (action === "edit") setRenameRequests((all) => ({ ...all, [workspace.id]: (all[workspace.id] ?? 0) + 1 }));
+    else if (action === "code-review") setReviewProject(workspace);
     else if (action === "connection") setConnectionDialog({ kind: "edit", hostId: workspaceHost(workspace) });
     else if (action === "reveal") revealWorkspace(workspace);
     else if (action === "archive") {
@@ -2832,10 +2853,20 @@ export function App() {
       archive(own, `Archived ${own.length} thread${own.length === 1 ? "" : "s"} in ${workspace.name}.`);
     } else if (action === "remove") removeWorkspace(workspace, true);
   };
-  const projectMenuEntries = (workspace: Workspace): MenuEntry[] => projectMenuItems({
-    pinned: workspace.pinned, remote: workspaceHost(workspace) !== "local", path: workspace.path,
-    threads: panes.filter((p) => p.workspaceId === workspace.id && p.kind === "chat" && !p.archived && !deleting.has(p.id)).length,
-  }).map((item) => ({ key: item.action, label: item.label, disabled: item.disabled, reason: item.reason, danger: item.danger, separated: item.separated, onSelect: () => runProjectMenu(workspace, item.action) }));
+  const projectMenuEntries = (workspace: Workspace): MenuEntry[] => {
+    const route = reviewBackend(workspace);
+    const attention = getReviewAttention(route, workspace.path);
+    return projectMenuItems({
+      reviewUnavailable: reviewUnavailable(route, workspace.path),
+      pinned: workspace.pinned, remote: workspaceHost(workspace) !== "local", path: workspace.path,
+      threads: panes.filter((p) => p.workspaceId === workspace.id && p.kind === "chat" && !p.archived && !deleting.has(p.id)).length,
+    }).map((item) => ({
+      ...item, key: item.action,
+      icon: item.action === "code-review" ? <DeckIcon name="pull-request" size={14} /> : undefined,
+      side: item.action === "code-review" && attention ? `${attention} need${attention === 1 ? "s" : ""} you` : undefined,
+      onSelect: () => runProjectMenu(workspace, item.action),
+    }));
+  };
 
   const focusPane = (pane: Pane) => {
     setMainView({kind:"workspace"});
@@ -3238,7 +3269,7 @@ export function App() {
         {backend.demo && <span className="badge" title="Browser preview only. Terminals and model replies are simulated.">Preview mode</span>}
         </div>
         <SectionNavigation section={mainView.kind==='workspace'&&!creatingAssistant?section:null} flags={sectionFlags} onOpen={openAttention} onMarkReadySeen={() => setAttention(clearReady)} onDecide={decideApproval} onChange={(next) => { setOpenChat(null); setMainView({kind:"workspace"}); setCreatingAssistant(false); setSettingsOpen(null); setSection(next); setPicking(false); setMaximized(null); }} />
-        <div className="titlebar-end">
+        <div className="titlebar-end" style={reviewProject ? { visibility: "hidden" } : undefined}>
         <LayoutPicker value={arrangement.mode} disabled={section === "agents" || visiblePanes.length < 2} onSelect={arrange} />
         {section === "agents" && <button className="primary titlebar-new" onClick={() => setNewAgentRequest((n) => n + 1)}>+ New agent</button>}
         {section !== "agents" && creationBackend && <HostAgents backend={creationBackend} agents={agents}>{hostAgents => <NewMenu
@@ -3264,7 +3295,7 @@ export function App() {
       {newChatOpen && <NewChatDialog chats={chats} onClose={() => setNewChatOpen(false)} onStarted={(row) => { setNewChatOpen(false); setMainView({kind:"workspace"}); setCreatingAssistant(false); setOpenChat({ hostId: row.hostId, room: row.id }); }} />}
       {storageError && <div className="storage-error" role="alert">{storageError}</div>}
       {appearanceStudio.pending.length > 0 && settingsOpen !== "appearance" && <AppearanceDraftBar studio={appearanceStudio} settings={settings} systemDark={systemDark} onResume={resumeAppearance} />}
-      <div className={`body${sidePanelFull && !chatShown ? " right-panel-expanded" : ""}${planStacked && !chatShown ? " plan-stacked" : ""}`} ref={bodyRef}>
+      <div className={`body${reviewProject ? " project-review-open" : ""}${sidePanelFull && !chatShown ? " right-panel-expanded" : ""}${planStacked && !chatShown ? " plan-stacked" : ""}`} ref={bodyRef}>
         {railVisible && (
           <ProjectSidebar
             search={backend ? <SearchDeck machines={searchMachines} portOf={searchPort} settings={settingMatches} onOpen={openSearchPlace} focusRequest={searchFocus}
@@ -3285,7 +3316,7 @@ export function App() {
             panes={assistantSidebarPanes(viewPanes,currentAssistantRegistry,keptAssistantThreads)}
             workspaces={workspaces}
             deleting={deleting}
-            activeWorkspace={activeWorkspace}
+            activeWorkspace={reviewProject?.id ?? activeWorkspace}
             focusedPane={focusedPane}
             hosts={hostList}
             attention={attention}
@@ -3297,11 +3328,14 @@ export function App() {
             workspaceRename={renameRequests}
             paneMenu={(pane) => paneMenuEntries(pane, "rail")}
             projectMenu={projectMenuEntries}
+            onReview={setReviewProject}
+            reviewBackend={reviewBackend}
             onOpenPane={pane=>{setOpenChat(null);setMainView({kind:"workspace"});focusPane(pane);}}
             onTogglePin={(pane) => { if (!(pane as Pane & { assistantTaskId?: string }).assistantTaskId) runPaneMenu(pane, "pin", "rail"); }}
             onRenamePane={(id, title) => { if (viewPanes.find((pane) => pane.id === id && (pane as Pane & { assistantTaskId?: string }).assistantTaskId)) setTaskPaneTitle(id, title); else renamePane(id, title); }}
             onRenameWorkspace={(id, name) => void renameProject(id, name)}
             onProjectClick={(workspace) => {
+              if (reviewProject && workspace.path) { setReviewProject(workspace); return; }
               setOpenChat(null);
               setMainView({kind:"workspace"});
               setActiveWorkspace(workspace.id);
@@ -3368,7 +3402,7 @@ export function App() {
               renderPane={(id, rect, onScreen) => {
               const pane = listed.find(pane => pane.id === id);
               if (!pane) return null;
-              const visible = onScreen && shown.some((p) => p.id === pane.id);
+              const visible = !reviewProject && onScreen && shown.some((p) => p.id === pane.id);
               const status = statusOf(pane);
               const workspace = workspaces.find((w) => w.id === pane.workspaceId);
               let paneBackend: Backend | null = null; let destinationError = "";
@@ -3533,6 +3567,17 @@ export function App() {
             : <div className="apex-agent-dock-unavailable"><header><strong>{assistantDisplayName(selectedAssistant?.name)}</strong><button className="icon" onClick={closeApexAgentAndReturnFocus} aria-label={`Close ${assistantDisplayName(selectedAssistant?.name)}`}>×</button></header><p role="alert">The project machine is unavailable.</p><p>Reconnect the machine to use {assistantDisplayName(selectedAssistant?.name)} for {apexWorkspace.name}.</p></div>}
         </aside>}
         </main>
+        {reviewProject && <main className="project-review-canvas" aria-label={`Code Review for ${reviewProject.name}`}>
+          {reviewedWorkspace && reviewRoute
+            ? <CodeReview key={JSON.stringify([reviewProject.id, workspaceHost(reviewProject), reviewProject.path])} backend={reviewRoute} cwd={reviewProject.path} onClose={() => setReviewProject(null)} onOpenRoom={room => {
+                const pane = viewPanes.find(item => item.id === room && item.kind === "chat" && item.workspaceId === reviewedWorkspace.id);
+                if (pane) { setOpenChat(null); focusPane(pane); return; }
+                const row = findRoom(chats.catalog, workspaceHost(reviewedWorkspace), room);
+                if (row?.kind === "work") { openWorkThread(row, room); return; }
+                toast("This conversation is unavailable on the project's machine.");
+              }} />
+            : <div className="picker"><p role="status">Reconnect this project's machine or restore its folder to open Code Review.</p><button onClick={() => setReviewProject(null)}>Close Code Review</button></div>}
+        </main>}
 
 
         {detailsOpen && !chatShown && <>
@@ -3547,7 +3592,7 @@ export function App() {
             style={overlayDetails ? { right: `calc(min(${detailsWidth}px, 100% - 2 * var(--deck-gap, 0px)) + var(--deck-gap, 0px))` } : undefined}
           />}
           <aside id="thread-details" tabIndex={-1} ref={asideRef} role={overlayDetails ? "dialog" : undefined} className={`thread-details ${overlayDetails ? "overlay" : "docked"}${sidePanelFull ? " full" : ""}${planStacked ? " plan-stacked" : ""}`} style={sidePanelFull ? undefined : planStacked ? { width: `calc(${availableWidth}px - 2 * var(--deck-gap, 0px))` } : { width: overlayDetails ? `min(${detailsWidth}px, 100% - 2 * var(--deck-gap, 0px))` : detailsWidth }} aria-label="Side panel">
-            <RightPanel state={panel} onChange={changePanel} onClose={closeDetails} onFull={setSidePanelFull} onOpenTool={(kind) => {
+            <RightPanel state={reviewProject ? { ...panel, open: false } : panel} onChange={changePanel} onClose={closeDetails} onFull={setSidePanelFull} onOpenTool={(kind) => {
               if (kind !== "design") { setPanel((p) => openTab(p, kind, Date.now())); return; }
               // Add tool on a detached design reopens that design, so it keeps the detached
               // tab's own worktree and host instead of pinning to whichever room has focus.

@@ -28,13 +28,14 @@ pub enum ThreadGitAction {
 #[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum Shown {
+    Reviewed { checkout: WorkflowKey, pr: u64 },
     Key(WorkflowKey),
     State(State),
 }
 impl Shown {
     pub fn key(&self) -> Result<WorkflowKey, String> {
         match self {
-            Shown::Key(key) => Ok(key.clone()),
+            Shown::Reviewed { checkout: key, .. } | Shown::Key(key) => Ok(key.clone()),
             Shown::State(state) => state.workflow.as_ref().map(WorkflowKey::of).ok_or_else(|| "Refresh the Git actions.".into()),
         }
     }
@@ -206,6 +207,14 @@ impl Workflow {
             relayed_by: None,
         }
     }
+    pub(crate) fn fix_turn_id(&self) -> String {
+        format!("triage-fix-{}-{}", self.head, self.generation)
+    }
+    fn release_fix_turn(&mut self) {
+        self.fix_requested = false;
+        // Expire old action cards and give subsequent feedback its own durable request ID.
+        self.generation += 1;
+    }
     pub(crate) fn pending(&self) -> bool {
         matches!(
             self.phase,
@@ -226,6 +235,9 @@ impl Workflow {
     fn request(&mut self, retry: bool) -> Result<(), String> {
         if self.pending() || self.phase == Phase::Merged {
             return Ok(());
+        }
+        if self.fix_requested {
+            return Err("The builder is addressing feedback on this commit. Refresh after the update.".into());
         }
         if !(matches!(self.phase, Phase::Ready | Phase::Cancelled) || (retry && (self.phase == Phase::Blocked || (self.phase == Phase::Failed && !self.local_check_failed)))) {
             return Err(self.detail.clone());
@@ -285,6 +297,9 @@ impl ThreadGit {
     }
     pub fn get(&self, room: &str) -> Result<Option<Workflow>, String> {
         self.edit(|r| Ok(r.get(room).cloned()))
+    }
+    pub(crate) fn for_rooms<'a>(&self, ids: impl Iterator<Item=&'a str>) -> Result<Vec<(String, Workflow)>, String> {
+        self.edit(|rooms| Ok(ids.filter_map(|id| rooms.get(id).map(|w| (id.to_owned(), w.clone()))).collect()))
     }
     pub fn pending(&self) -> Result<Vec<(String, Workflow)>, String> {
         self.edit(|r| {
@@ -465,10 +480,10 @@ impl ThreadGit {
     pub fn admit_waiting(&self, room: &str, expected: &WorkflowKey) -> Result<String, String> {
         self.admit_with(room, expected, false, true, None)
     }
-    pub(crate) fn admit_relay(&self, room: &str, expected: &WorkflowKey, ready_only: bool, relay: (u64, &str)) -> Result<String, String> {
-        self.admit_with(room, expected, ready_only, true, Some(relay))
+    pub(crate) fn admit_reviewed(&self, room: &str, expected: &WorkflowKey, ready_only: bool, pr: u64, assistant: Option<&str>) -> Result<String, String> {
+        self.admit_with(room, expected, ready_only, true, Some((pr, assistant)))
     }
-    fn admit_with(&self, room: &str, expected: &WorkflowKey, ready_only: bool, retry: bool, relay: Option<(u64, &str)>) -> Result<String, String> {
+    fn admit_with(&self, room: &str, expected: &WorkflowKey, ready_only: bool, retry: bool, reviewed: Option<(u64, Option<&str>)>) -> Result<String, String> {
         self.edit(|rooms| {
             let w = rooms
                 .get_mut(room)
@@ -480,16 +495,16 @@ impl ThreadGit {
             if w.generation != expected.generation && !w.pending() && w.phase != Phase::Merged {
                 return Err("Refresh the current branch before merging.".into());
             }
-            if let Some((pr, _)) = relay {
+            if let Some((pr, _)) = reviewed {
                 if w.pr.is_some_and(|saved| saved != pr) || (w.pending() && w.pr != Some(pr)) {
                     return Err("The pull request changed. Refresh the card.".into());
                 }
             }
             let before = w.generation;
             w.request(retry)?;
-            if let Some((pr, assistant)) = relay {
+            if let Some((pr, assistant)) = reviewed {
                 w.pr = Some(pr);
-                w.relayed_by = Some(assistant.to_owned());
+                if let Some(assistant) = assistant { w.relayed_by = Some(assistant.to_owned()); }
             }
             if w.generation != before {
                 w.ready_only = ready_only;
@@ -558,6 +573,34 @@ impl ThreadGit {
         self.get(room)?
             .filter(|w| expected.matches(w) && w.phase == Phase::Failed)
             .ok_or_else(|| "The failed check has changed.".into())
+    }
+    /// A watcher can discover the PR or update its detail during delivery.
+    /// Only the exact reviewed checkout, generation and builder receive the receipt.
+    pub(crate) fn mark_review_feedback(&self, room: &str, expected: &WorkflowKey, pr: u64, builder: &str, turn_finished: bool) -> Result<bool,String> {
+        self.edit(|rooms| {
+            let Some(w) = rooms.get_mut(room).filter(|w| expected.matches(w) && w.builder == builder
+                && w.pr.is_none_or(|n| n == pr) && matches!(w.phase, Phase::Ready | Phase::Failed | Phase::Blocked | Phase::Cancelled))
+                else {return Ok(false)};
+            if turn_finished { w.release_fix_turn(); } else { w.fix_requested = true; }
+            Ok(true)
+        })
+    }
+    pub(crate) fn finish_fix_turn(&self, room: &str, request_id: &str) -> Result<(), String> {
+        self.edit(|rooms| {
+            if let Some(w) = rooms.get_mut(room).filter(|w| w.fix_requested && w.fix_turn_id() == request_id) {
+                w.release_fix_turn();
+            }
+            Ok(())
+        })
+    }
+    // Decision turns are never replayed across a host restart.
+    pub(crate) fn recover_fix_turns(&self) -> Result<(), String> {
+        self.edit(|rooms| {
+            for w in rooms.values_mut().filter(|w| w.fix_requested) {
+                w.release_fix_turn();
+            }
+            Ok(())
+        })
     }
     pub fn mark_fix(&self, room: &str, w: &Workflow) -> Result<bool, String> {
         self.update(room, w, |j| j.fix_requested = true)

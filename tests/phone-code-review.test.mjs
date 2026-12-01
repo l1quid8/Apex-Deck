@@ -1,0 +1,95 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import electron from "electron";
+import { createServer } from "vite";
+import { runElectronScenario } from "./helpers/electron-test.mjs";
+
+test("phone More filters tiles and opens an attention PR on the selected machine", { timeout: 120000 }, async () => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "apex-phone-review-"));
+  const fixture = `<html><meta name="viewport" content="width=device-width,initial-scale=1"><div id="root"></div>
+    <script type="module">
+    import React from 'react'; import {createRoot} from 'react-dom/client';
+    import {PhoneMore, PhoneCodeReview} from '/src/phone/PhoneCodeReview.tsx';
+    import '/src/styles.css'; import '/src/phone/phone.css';
+    const projects = ['local', 'server'].map(hostId => ({id:hostId, hostId, name:'Repo', path:'/repo'}));
+    const hosts = ['local', 'server'].map(id => ({machine:{id, name:id}, backend:{call:async cmd => {
+      if(cmd === 'project_triage_diff') return { text:'', truncated:false };
+      if(cmd !== 'project_triage_queue') throw new Error(cmd);
+      return {repository:id+'/repo',items:[1,2].map(number => ({
+        number, title:id+' PR '+number, needsAttention:number===2, head:'abc', branch:'feature', base:'main',
+        checks:'passed',review:'',mergeState:'CLEAN',roomId:null,author:'tester',additions:1,deletions:1
+      }))};
+    }}}));
+    function App(){
+      const [screen, setScreen] = React.useState(location.search ? 'review' : 'more');
+      const [single,setSingle] = React.useState(location.search === "?cold-single"); window.single=()=>{setScreen("more");setSingle(true);};
+      const props = { hosts:single?hosts.slice(0,1):hosts, workspaces:projects, covered:false };
+      const page=screen==='review' ? React.createElement(PhoneCodeReview,{...props,onClose:()=>setScreen('more'),onOpenRoom(){}})
+        : React.createElement(PhoneMore,{...props,onOpen:setScreen});
+      return React.createElement('div',{className:'ph-app'},React.createElement('div',{className:'phone-frame'},page));
+    }
+    createRoot(document.getElementById('root')).render(React.createElement(App));
+    </script></html>`;
+  const server = await createServer({ cacheDir: path.join(temp, "cache"), logLevel: "error", server: { port: 0 }, plugins: [{
+    name: "phone-review-fixture",
+    configureServer(server) {
+      server.middlewares.use("/fixture", async (_, res) => {
+        res.setHeader("Content-Type", "text/html");
+        res.end(await server.transformIndexHtml("/fixture", fixture));
+      });
+    },
+  }] });
+  try {
+    await server.listen();
+    const main = path.join(temp, "main.cjs");
+    await fs.writeFile(main, `
+      const {app,BrowserWindow}=require('electron'); const assert=require('node:assert/strict');
+      app.whenReady().then(async()=>{
+        try {
+          const win=new BrowserWindow({width:393,height:852,show:false,webPreferences:{backgroundThrottling:false}});
+          const run=fn=>win.webContents.executeJavaScript('('+fn.toString()+')()');
+          const wait=async fn=>{for(let i=0;i<400;i++){if(await run(fn))return;await new Promise(r=>setTimeout(r,25));}throw Error(String(fn))};
+          await win.loadURL(${JSON.stringify(server.resolvedUrls.local[0] + "fixture")});
+          await wait(()=>document.body.textContent.includes('2 awaiting review'));
+          assert.equal(await run(()=>document.querySelectorAll('.ph-more-grid button').length),5);
+          await run(()=>document.querySelector('input').focus());
+          await win.webContents.insertText('awaiting');
+          await wait(()=>document.querySelectorAll('.ph-more-grid button').length===1);
+          await run(()=>document.querySelector('.ph-more-grid button').click());
+          await wait(()=>document.querySelector('.cr-content h2')?.textContent==='local PR 2');
+          await run(()=>Array.from(document.querySelectorAll('button')).find(el=>el.textContent==='Switch project').click());
+          await wait(()=>document.querySelectorAll('button.ph-srow').length===2);
+          await run(()=>document.querySelector('section[aria-label="server"] button').click());
+          await wait(()=>document.querySelector('.cr-content h2')?.textContent==='server PR 2');
+          assert.ok(await run(()=>document.documentElement.scrollWidth<=innerWidth));
+          await run(()=>document.querySelector('[aria-label="Choose pull request"]').click());
+          await run(()=>Array.from(document.querySelectorAll('.cr-picker button')).find(el=>el.textContent.includes('server PR 1')).click());
+          await wait(()=>document.querySelector('.cr-content h2')?.textContent==='server PR 1');
+          await run(()=>document.querySelector('[aria-label="Close Code Review"]').click());
+          await wait(()=>document.querySelector('section[aria-label="server"]'));
+          await run(()=>window.single());
+          await wait(()=>document.querySelectorAll('.ph-more-grid button').length===5);
+          assert.equal(await run(()=>document.querySelector('input').value),'');
+          await run(()=>Array.from(document.querySelectorAll('.ph-more-grid button')).find(el=>el.textContent.includes('Code Review')).click());
+          await wait(()=>document.querySelector('.cr-content h2')?.textContent==='local PR 2');
+          await run(()=>document.querySelector('[aria-label="Close Code Review"]').click());
+          await wait(()=>document.querySelectorAll('.ph-more-grid button').length===5);
+          await win.loadURL(${JSON.stringify(server.resolvedUrls.local[0] + "fixture?cold-single")});
+          await wait(()=>document.querySelector('.cr-content h2')?.textContent==='local PR 2');
+          await win.loadURL(${JSON.stringify(server.resolvedUrls.local[0] + "fixture?cold-multi")});
+          await wait(()=>document.querySelectorAll('button.ph-srow').length===2 && document.body.textContent.includes('needs attention'));
+          assert.equal(await run(()=>document.querySelector('.cr-content')),null);
+          win.destroy();app.exit(0);
+        }catch(error){console.error(error);app.exit(1);}
+      });
+    `);
+    const result = await runElectronScenario(electron, main, temp, { attempts: 1 });
+    assert.equal(result.code, 0, result.output);
+  } finally {
+    await server.close();
+    await fs.rm(temp, { recursive: true, force: true });
+  }
+});
