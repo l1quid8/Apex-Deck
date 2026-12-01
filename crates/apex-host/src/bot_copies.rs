@@ -1388,6 +1388,19 @@ impl FoldQueue {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
+
+    async fn wait_checkout_idle(&self, root: &Path) {
+        let key = crate::assistant_git::checkout_root(&self.data, root)
+            .unwrap_or_else(|_| std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+        loop {
+            let working = self.workers.lock().unwrap().contains(&key);
+            let queued = self.queues.lock().unwrap().get(&key).is_some_and(|queue| !queue.is_empty());
+            if !working && !queued {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
 }
 
 pub struct BotCopies {
@@ -1583,6 +1596,7 @@ impl CopyProvider for BotCopies {
         Box::pin(async move {
             let copy = self.active.lock().unwrap().remove(id);
             if let Some(mut copy) = copy {
+                let fold_root = copy.root.clone();
                 if !matches!(copy.state, CopyState::Reconciling { .. }) {
                     copy.state = CopyState::Folding;
                     let _ = save_state(&self.data, &copy);
@@ -1596,6 +1610,9 @@ impl CopyProvider for BotCopies {
                     room: self.room.clone(),
                 };
                 self.queue.enqueue(task);
+                // A subsequent mentioned agent must snapshot the folder after
+                // this checkout's serialized fold has completed.
+                self.queue.wait_checkout_idle(&fold_root).await;
             }
         })
     }
@@ -2592,7 +2609,6 @@ mod tests {
         fs::write(dir.join("lib.rs"), "two\n").unwrap();
         fs::write(copy.work.join("outside.txt"), "root\n").unwrap();
         copies.turn_finished(&id, false).await;
-        fold_queue.wait_idle().await;
         assert_eq!(fs::read_to_string(sub.join("lib.rs")).unwrap(), "two\n");
         assert_eq!(fs::read_to_string(root.join("outside.txt")).unwrap(), "root\n", "outside changes come back too");
         let notes = notes.lock().unwrap();

@@ -753,13 +753,22 @@ impl ConcurrentRoom {
                             request.access != Some(Access::Read)
                                 || (request.plan && batch.access_override != Some(Access::Read) && participant.config().access != Access::Read)
                         }));
+                    // Acquire the checkout once for this batch, then let writers
+                    // work in their isolated copies together. A writer that cannot
+                    // get a copy still uses the room editor reservation/read-only
+                    // fallback inside `run_one`.
                     let write_turns = async {
-                        let mut ids = Vec::new();
+                        let mut admitted = Vec::with_capacity(writers.len());
                         for (index, (ticket, prepared)) in writers {
                             let prepared = self.admit_writer(&ticket, &batch, &mut write_lease, prepared).await;
-                            ids.push((index, self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs).await));
+                            admitted.push((index, ticket, prepared));
                         }
-                        ids
+                        futures::future::join_all(admitted.into_iter().map(|(index, ticket, prepared)| {
+                            let batch = &batch;
+                            async move {
+                                (index, self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs).await)
+                            }
+                        })).await
                     };
                     let read_turns = futures::future::join_all(readers.into_iter().map(|(index, (ticket, prepared))| {
                         let batch = &batch;
@@ -807,7 +816,9 @@ impl ConcurrentRoom {
                 }
             }
             hops += 1;
-            batch.sequential = true;
+            // Keep the caller's scheduling policy for mentioned hops. In
+            // particular, Everyone fan-out stays concurrent while RoundRobin
+            // and explicit sequential batches retain their ordering.
             batch.tickets = unique
                 .into_iter()
                 .filter_map(|id| {
@@ -1248,11 +1259,6 @@ impl ConcurrentRoom {
         }
         let mut room = self.room.lock().await;
         let cancelled = request_stop.load(Ordering::SeqCst);
-        if is_copy_turn {
-            if let Some(copies) = &self.copies {
-                copies.turn_finished(&ticket.id, cancelled).await;
-            }
-        }
         desk.reject_for(&ticket.id);
         room.record_changes(changes.into_inner().unwrap());
         let reply_id = match &ticket.origin {
@@ -1280,6 +1286,14 @@ impl ConcurrentRoom {
         let produced = room.transcript()[before_len..].iter().map(|m| m.seq).collect();
         room.set_reply_client_message(None);
         drop(editor);
+        drop(room);
+        // Mentions are returned only after this turn's copy has finished
+        // folding, so the next worker snapshots the latest main folder.
+        if is_copy_turn {
+            if let Some(copies) = &self.copies {
+                copies.turn_finished(&ticket.id, cancelled).await;
+            }
+        }
         sink(RoomEvent::ParticipantIdle {
             id: ticket.id.clone(),
         });

@@ -298,6 +298,69 @@ fn second_writer_gets_copy_and_keeps_write_access() {
 }
 
 #[test]
+fn mentioned_copy_writers_run_together_behind_the_checkout_gate() {
+    struct Copies {
+        path: PathBuf,
+    }
+    impl apex_core::CopyProvider for Copies {
+        fn copy_for<'a>(&'a self, _: &'a ParticipantId) -> futures::future::BoxFuture<'a, Result<PathBuf, String>> {
+            Box::pin(async move { Ok(self.path.clone()) })
+        }
+        fn turn_finished<'a>(&'a self, _: &'a ParticipantId, _: bool) -> futures::future::BoxFuture<'a, ()> {
+            Box::pin(async move {})
+        }
+    }
+    struct StartBoth {
+        started: AtomicUsize,
+        senders: Mutex<Vec<oneshot::Sender<()>>>,
+        receivers: Mutex<std::collections::HashMap<String, oneshot::Receiver<()>>>,
+    }
+    impl apex_core::TurnStartHook for StartBoth {
+        fn before_turn<'a>(&'a self, id: &'a ParticipantId) -> futures::future::BoxFuture<'a, ()> {
+            Box::pin(async move {
+                if id.as_str() == "B" || id.as_str() == "C" {
+                    if self.started.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                        for sender in self.senders.lock().unwrap().drain(..) { let _ = sender.send(()); }
+                    }
+                    let receiver = self.receivers.lock().unwrap().remove(id.as_str()).unwrap();
+                    let _ = receiver.await;
+                }
+            })
+        }
+    }
+
+    block_on(async {
+        let make_writer = |id: &str, answer: &str| {
+            let mut config = ScriptedParticipant::new(id, &[answer]).config().clone();
+            config.access = apex_core::Access::Full;
+            Arc::new(ScriptedParticipant::from_config(config))
+        };
+        let orchestrator = make_writer("orchestrator", "@B @C split the work");
+        let bot_b = make_writer("B", "B done");
+        let bot_c = make_writer("C", "C done");
+        let room = Room::new(vec![orchestrator, bot_b.clone(), bot_c.clone()], RoomOptions {
+            policy: apex_core::TurnPolicy::Everyone,
+            max_bot_hops: Some(1),
+        });
+        let mut senders = Vec::new();
+        let mut receivers = std::collections::HashMap::new();
+        for id in ["B", "C"] {
+            let (sender, receiver) = oneshot::channel();
+            senders.push(sender);
+            receivers.insert(id.to_string(), receiver);
+        }
+        let runtime = ConcurrentRoom::new(room)
+            .with_copies(Arc::new(Copies { path: PathBuf::from("/tmp/parallel-copy") }))
+            .with_write_gate(apex_core::CheckoutWriteGate::new(), None)
+            .with_turn_start(Arc::new(StartBoth { started: AtomicUsize::new(0), senders: Mutex::new(senders), receivers: Mutex::new(receivers) }));
+        let batch = runtime.begin_post("@orchestrator delegate", None, &|_| {}).await.unwrap();
+        runtime.run(batch, &|_| {}).await;
+        assert_eq!(bot_b.requests().len(), 1);
+        assert_eq!(bot_c.requests().len(), 1);
+    });
+}
+
+#[test]
 fn provider_error_falls_back_to_read_only_with_reason() {
     struct FailProvider;
     impl apex_core::CopyProvider for FailProvider {
