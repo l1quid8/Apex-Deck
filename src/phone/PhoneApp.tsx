@@ -522,7 +522,7 @@ export function PhoneApp() {
       if (startsOnAlfred) localStorage.removeItem(ALFRED_START_SCREEN_KEY);
       else localStorage.setItem(ALFRED_START_SCREEN_KEY, "alfred");
       setStartsOnAlfred(!startsOnAlfred);
-      setNotice(startsOnAlfred ? "Threads is your start screen." : "Alfred is your start screen.");
+      setNotice(startsOnAlfred ? "Threads is your start screen." : `${alfredName} is your start screen.`);
     } catch {
       setNotice("Could not save the start screen on this phone.");
     }
