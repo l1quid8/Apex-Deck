@@ -4,33 +4,14 @@ import { assistantAppearance } from '../assistantIdentity';
 import { elapsed } from '../composerStatus';
 import type { PersonalLane, PersonalAssistantRecord } from '../personalAssistant';
 import { PhoneActivitySteps, PhoneWorkingTurn } from './PhoneWorkingTurn';
-import { MAX_STEPS } from '../phoneWorking';
-import type { Backend } from '../backend';
-
-export function AssistantWorkingTurn({ lane, event, queued, busy, onStop, subscribe }: {
+export function AssistantWorkingTurn({ lane, event, steps, queued, busy, onStop }: {
   lane: PersonalLane; event: NonNullable<PersonalAssistantRecord['events']>[number];
+  steps: readonly string[];
   queued: number; busy: boolean; onStop?: () => void;
-  subscribe?: Backend["onAssistantStream"];
 }) {
   const [open, setOpen] = useState(false);
   const [now, setNow] = useState(Date.now);
   const progressId = useId();
-  const owner = lane.assistant?.id;
-  const [steps, setSteps] = useState<string[]>([]);
-  useEffect(() => {
-    setSteps([]);
-    if (!subscribe || !owner || lane.offline) return;
-    let live = true;
-    const listening = subscribe(update => {
-      const label = update.text;
-      if (!live || update.assistantId !== owner || update.eventId !== event.id || update.kind !== 'work' || !label) return;
-      setSteps(current => current.at(-1) === label ? current : [...current, label].slice(-MAX_STEPS));
-    });
-    return () => {
-      live = false;
-      void listening.then(stop => stop(), () => {});
-    };
-  }, [subscribe, owner, event.id, lane.offline]);
   useEffect(() => {
     if (lane.offline || event.receivedAt === undefined) return;
     const timer = setInterval(() => setNow(Date.now()), 1000);

@@ -126,18 +126,22 @@ fn once_approved(assistant:&PersonalAssistant,event:&crate::personal::PersonalEv
 /// Native per-app grants remain a second independent gate after this approval.
 pub(super) fn hold_for_permission(assistant:&mut PersonalAssistant,event:&crate::personal::PersonalEvent,at:u64)->bool {
     use crate::personal::{TaskStatus,EventState,PersonalTask,TaskKind,DecisionKind};
+    let Some(event) = assistant.events.iter().find(|saved| saved.id == event.id && saved.state == EventState::Processing) else {
+        return false;
+    };
     if crate::personal::permissions::full_access(assistant) {return false}
     let Some(grant)=computer_policy(assistant) else {return false};
     if event.computer_started||!computer_request(event)||once_approved(assistant,event) {return false}
     if !grant.revoked&&grant.mode!=crate::personal::permissions::GrantMode::Ask {return false}
     let operation=permission_operation(assistant,event);
     if assistant.tasks.iter().any(|t|t.operation.as_ref()==Some(&operation)&&t.status==TaskStatus::NeedsYou) {return true}
+    let event_id = event.id.clone();
     let id=assistant.next_task_id();
     let mut decision=super::open_decision(assistant,DecisionKind::Approve,&operation,at);
     decision.prompt="Allow computer tools for this reply only? Native app approvals still apply. Changing permissions invalidates this approval.".into();
-    assistant.tasks.push(PersonalTask{responsibility_id:None,deleted_at:None,id:id.clone(),goal:"Use computer for this reply".into(),completion_criteria:vec![],target_host:assistant.host_id.clone(),status:TaskStatus::NeedsYou,class:ToolClass::Write,operation:Some(operation),decision:Some(decision),receipts:vec![],from_event:event.id.clone(),max_attempts:1,created_at:at,updated_at:at,last_update:Some("Waiting for permission for this reply.".into()),kind:TaskKind::Command,wait:None,runs_done:0,parent:None,schedule_id:None,assignment:None});
-    if let Some(saved)=assistant.events.iter_mut().find(|e|e.id==event.id) {saved.state=EventState::Held;}
-    assistant.post("system","approval","Allow once: computer tools for this reply. Native app approvals still apply.".into(),Some(id),Some(event.id.clone()),at);
+    assistant.tasks.push(PersonalTask{responsibility_id:None,deleted_at:None,id:id.clone(),goal:"Use computer for this reply".into(),completion_criteria:vec![],target_host:assistant.host_id.clone(),status:TaskStatus::NeedsYou,class:ToolClass::Write,operation:Some(operation),decision:Some(decision),receipts:vec![],from_event:event_id.clone(),max_attempts:1,created_at:at,updated_at:at,last_update:Some("Waiting for permission for this reply.".into()),kind:TaskKind::Command,wait:None,runs_done:0,parent:None,schedule_id:None,assignment:None});
+    if let Some(saved)=assistant.events.iter_mut().find(|e|e.id==event_id) {saved.state=EventState::Held;}
+    assistant.post("system","approval","Allow once: computer tools for this reply. Native app approvals still apply.".into(),Some(id),Some(event_id),at);
     true
 }
 pub(super) fn apply_permission_reach(assistant:&PersonalAssistant,event:&crate::personal::PersonalEvent,reports:bool,base:Reach)->Reach {
@@ -264,6 +268,28 @@ mod tests {
         assistant.events[0].computer_started=true;
         let started=assistant.events[0].clone();assert!(!hold_for_permission(&mut assistant,&started,5));
     }
+    #[test]
+    fn computer_permission_check_will_not_reopen_a_stopped_event_from_a_stale_snapshot() {
+        let (mut assistant, _) = assistant();
+        let before_stop: crate::personal::PersonalEvent = serde_json::from_value(serde_json::json!({
+            "id": "pe-1", "requestId": "human-1", "source": {"kind":"human","text":"Open Safari"},
+            "receivedAt": 1, "state": "processing"
+        })).unwrap();
+        let mut saved = before_stop.clone();
+        saved.state = crate::personal::EventState::Failed;
+        assistant.events.push(saved);
+        assistant.permissions.set(
+            crate::personal::permissions::Capability::ComputerUse,
+            crate::personal::permissions::Scope::AllProjects,
+            crate::personal::permissions::GrantMode::Ask,
+            false,
+        ).unwrap();
+        assert!(!hold_for_permission(&mut assistant, &before_stop, 2));
+        assert_eq!(assistant.events[0].state, crate::personal::EventState::Failed);
+        assert!(assistant.tasks.is_empty());
+        assert!(assistant.messages.is_empty());
+    }
+
     #[test]
     fn failed_registration_is_explained_only_in_its_own_reply() {
         let failure = crate::computer::TurnStartFailure::Registration;

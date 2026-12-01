@@ -59,6 +59,24 @@ test('late send, reaction, configure, approval and memory remain on their captur
 test('out of order lists cannot delete or regress a newer snapshot',async()=>{
  const f=fixture();await f.collection.refresh();const slow=defer();let n=0;f.handlers['a:personal_list']=()=>++n===1?slow.promise:[record('alpha','asst-1',8)];const old=f.collection.refresh();await f.collection.refresh();slow.resolve([]);await old;assert.equal(f.collection.lane(ref('alpha')).assistant.revision,8);
 });
+test('saved steps read by event ID on the captured assistant owner', async () => {
+ const f = fixture();
+ const reply = { by: 'asst-1', seq: 0, steps: [], todo: [], dropped: 0 };
+ f.handlers['a:personal_steps'] = () => reply;
+ await f.collection.refresh();
+ const lane = f.collection.lane(ref('alpha'));
+ f.collection.select(ref('beta'));
+ assert.deepEqual(await lane.readSteps('reply-event'), reply);
+ assert.deepEqual(f.calls.at(-1), ['a', 'personal_steps', { assistantId: 'asst-1', eventId: 'reply-event' }]);
+
+ const response = defer();
+ f.handlers['a:personal_steps'] = () => response.promise;
+ const reading = lane.readSteps('reply-event');
+ f.lists.a = [];
+ await f.collection.refresh();
+ response.resolve(reply);
+ await assert.rejects(reading, /removed|available/i);
+});
 test('attachments carry original owner through selection changes and deleted owners reject late attachments',async()=>{
  const f=fixture();await f.collection.refresh();const lane=f.collection.lane(ref('alpha'));const d=defer();f.routes.a.saveAttachment=async(id)=>{f.calls.push(['a','attachment',{id}]);return d.promise;};const save=lane.saveAttachment('x',new Uint8Array([1]));f.collection.select(ref('beta'));d.resolve('/alpha/x');assert.equal(await save,'/alpha/x');assert.equal(lane.draftKey,'["alpha","asst-1"]');assert.equal(lane.attachmentKey,'["alpha","asst-1"]');await lane.pickFolder();assert.ok(f.calls.some(([host,cmd,args])=>host==='a'&&cmd==='copy'&&args.id==='asst-1'));
  f.lists.a=[];await f.collection.refresh();await assert.rejects(lane.send('gone'),/available|removed/i);

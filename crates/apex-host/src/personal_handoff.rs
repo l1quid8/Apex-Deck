@@ -707,8 +707,19 @@ impl crate::Host {
         let worker=self.store().room(task.execution_thread_id.as_ref().unwrap())?.and_then(|r|r.snapshot.participants.into_iter().find(|p|task.workers.iter().any(|w|w==p.id.as_str()))).map(|p|p.display_name).unwrap_or_else(||"the worker".into());
         let label=if action==HandoffControlAction::Stop {format!("Stop {worker}?")}else{format!("Keep {worker} going?")};
         let pending=PendingControlConfirmation{event_id:event_id.into(),action,expected_task_revision:task.revision,binding:ControlConfirmation{assistant_id:assistant.id.clone(),task_id:task.id.clone(),run_id:run.run_id.clone(),question_id:question.as_ref().map(|q|q.question_id.clone()).unwrap_or_default(),question_revision:question.as_ref().map(|q|q.question_revision).unwrap_or(0),control_revision:task.control.control_revision},label:label.clone()};
-        self.change_assistant(assistant_id,|a|{let mut values=a.extra.get("handoffControlConfirmations").and_then(|v|v.as_array()).cloned().unwrap_or_default();values.retain(|v|v["eventId"].as_str()!=Some(event_id));values.push(serde_json::to_value(&pending).map_err(|e|e.to_string())?);a.extra.insert("handoffControlConfirmations".into(),serde_json::json!(values));Ok(())})?;
-        Ok(Some(format!("{label} Confirm below; execution is unchanged.")))
+        let saved = self.change_assistant(assistant_id, |a| {
+            if a.archived_at.is_some() || !a.events.iter().any(|event| {
+                event.id == event_id && event.state == crate::personal::EventState::Processing
+            }) {
+                return Ok(false);
+            }
+            let mut values = a.extra.get("handoffControlConfirmations").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            values.retain(|v| v["eventId"].as_str() != Some(event_id));
+            values.push(serde_json::to_value(&pending).map_err(|e| e.to_string())?);
+            a.extra.insert("handoffControlConfirmations".into(), serde_json::json!(values));
+            Ok(true)
+        })?;
+        Ok(saved.then(|| format!("{label} Confirm below; execution is unchanged.")))
     }
 
     /// Runs only for the saved authenticated Human event, before the reasoner sees its text.
@@ -828,6 +839,11 @@ impl crate::Host {
         let Some(missing)=missing_slot_for(project.as_ref(),destination.as_ref(),workers) else {return Err("A complete destination should use ordinary delegation admission.".into())};
         let draft=PendingHandoff{id:format!("handoff-{event_id}"),revision:1,source_event_id:event_id.into(),original_request:text.clone(),brief:proposed.brief.clone(),mode:crate::assistant_delegation::human_handoff_mode(text,proposed.mode),project,destination,missing,selection_event_ids:vec![],assistant_id:assistant.id.clone(),host_id:assistant.host_id.clone(),created_at_ms:crate::personal::now(),updated_at_ms:crate::personal::now()};
         self.change_assistant(assistant_id,|a|{
+            if a.archived_at.is_some() || !a.events.iter().any(|event| {
+                event.id == event_id && matches!(event.state, crate::personal::EventState::Received | crate::personal::EventState::Processing)
+            }) {
+                return Err("The original reply is no longer active.".into());
+            }
             if let Some(previous)=a.pending_handoffs.iter().find(|d|d.source_event_id==event_id) {
                 if previous.original_request!=draft.original_request {return Err("Handoff source changed.".into())} return Ok(());
             }

@@ -458,6 +458,10 @@ pub struct PersonalMessage {
     /// Reactions from the authenticated human account, shared by its devices.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_steps: Vec<String>,
     /// Set when the words retell outside content, so they stay quoted evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outside: Option<OutsideSource>,
@@ -538,6 +542,10 @@ pub struct FrozenDelegation {
 #[serde(rename_all = "camelCase")]
 pub struct PreparedPersonalReply {
     pub reply: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_steps: Vec<String>,
     pub cost: CostEntry,
     #[serde(default)]
     pub remember: Vec<serde_json::Value>,
@@ -903,7 +911,7 @@ impl PersonalAssistant {
 
     pub(crate) fn post(&mut self, role: &str, kind: &str, text: String, task_id: Option<String>, event_id: Option<String>, at: u64) {
         let id = self.next_message_id();
-        self.messages.push(PersonalMessage { id, role: role.into(), kind: kind.into(), text, at, task_id, event_id, reactions: Vec::new(), outside: None, legacy: None });
+        self.messages.push(PersonalMessage { id, role: role.into(), kind: kind.into(), text, at, task_id, event_id, reactions: Vec::new(), step_count: None, next_steps: Vec::new(), outside: None, legacy: None });
         if self.messages.len() > MAX_MESSAGES {
             let extra = self.messages.len() - MAX_MESSAGES;
             self.messages.drain(..extra);
@@ -1625,7 +1633,7 @@ pub(crate) mod tests {
     fn personal_api_omits_prepared_reply() {
         let cost = CostEntry { at: 0, purpose: "reply".into(), kind: "text".into(), source: CostSource::Reported, micros: Some(100), input_tokens: None, output_tokens: None, bytes_out: 10, endpoint: "test".into() };
         let prepared = PreparedPersonalReply {
-            reply: "Hello".into(), cost, remember: vec![], forget: vec![], helpers: vec![], delegations: vec![], proposed_task: None, proposed_schedule: None, screen: false, outside: false, delegated_request_ids: vec![],
+            reply: "Hello".into(), cost, step_count: None, next_steps: vec![], remember: vec![], forget: vec![], helpers: vec![], delegations: vec![], proposed_task: None, proposed_schedule: None, screen: false, outside: false, delegated_request_ids: vec![],
         };
         let event = PersonalEvent { id: "pe-1".into(), request_id: "req-1".into(), source: EventSource::Human { text: "Hi".into(), view_context: None }, received_at: 0, state: EventState::Done, attempts: 1, error: None, spend_approved: false, computer_started: false, admin_started:false, saved_reply: Some(prepared) };
         let assistant: PersonalAssistant = serde_json::from_value(serde_json::json!({"id":"a","name":"A","style":"","hostId":"h","profile":null,"allowedFolders":[],"paused":false,"revision":1,"createdAt":0,"counters":{"message":0,"event":0,"task":0,"decision":0},"messages":[],"events":[],"tasks":[]})).unwrap();

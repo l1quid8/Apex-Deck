@@ -12,6 +12,7 @@ import type { PersonalAssistantRecord, PersonalLane, PersonalSettings, Connector
 import { unsupported as unsupportedCommand } from "./threadMove.ts";
 import { createProjectMemoryClient, PROJECT_MEMORY_CAPABILITY } from "./projectMemory.ts";
 import { LOCAL_HOST_NAME } from "./hostFacts.ts";
+import { readReplySteps } from "./workSteps.ts";
 
 import type { PersonalViewContext } from "./assistantViewContext.ts";
 type AssistantMutation =
@@ -257,6 +258,11 @@ export class PersonalAssistantsCollection {
       name: row.assistant.name, assistant: row.assistant, hostName: this.hosts.get(row.routeHostId)?.name ?? row.routeHostId, offline: this.offline(row), problem: this.hosts.get(row.routeHostId)?.problem,
       designRoute: route.supports?.("design_context_v1") && route.supports?.("assistant_live_context_v1") ? row.routeHostId : undefined,
       send: async (text, design) => after("personal_send", { requestId: request(), text, ...await sendContext(design) }),
+      readSteps: async eventId => {
+        const reply = await call("personal_steps", { assistantId: need(), eventId });
+        need();
+        return readReplySteps(reply);
+      },
       answerResponsibility: (messageId, text) => after("personal_send", {
         requestId: 'watch-decision:' + messageId, text,
       }),

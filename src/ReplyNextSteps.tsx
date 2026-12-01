@@ -12,7 +12,7 @@ const HOLD_MS = 450;
 interface Preview { text: string; left: number; top: number; bottom: number }
 
 /** Follow-ups belong to the offering agent's latest finished response. */
-export function ReplyNextSteps({ offer, onStep, limit = 3 }: { offer: Offer; limit?: 1 | 3; onStep(step: NextStep, by: string): void }) {
+export function ReplyNextSteps({ offer, onStep, limit = 3, disabled }: { offer: Offer; limit?: 1 | 3; disabled?: boolean; onStep(step: NextStep, by: string): void }) {
   const [preview, setPreview] = useState<Preview | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   // A touch screen has no hover: a hold shows the prompt, and the tap that
@@ -56,7 +56,7 @@ export function ReplyNextSteps({ offer, onStep, limit = 3 }: { offer: Offer; lim
           atomic box, so its label could never continue across a line. */}
       {offer.steps.slice(0, limit).map((step, index) => <Fragment key={index}>
         {index > 0 && <span className="reply-next-separator" aria-hidden="true"> · </span>}
-        <span className="reply-next-step" role="button" tabIndex={0} aria-describedby={`${id}-${index}`}
+        <span className="reply-next-step" role="button" tabIndex={0} aria-disabled={disabled || undefined} aria-describedby={`${id}-${index}`}
           onPointerEnter={event => { if (event.pointerType === 'mouse') show(step, event.currentTarget, PREVIEW_MS); }}
           onPointerDown={event => {
             held.current = false;
@@ -70,12 +70,12 @@ export function ReplyNextSteps({ offer, onStep, limit = 3 }: { offer: Offer; lim
           onContextMenu={event => { if (held.current) event.preventDefault(); }}
           onClick={() => {
             if (held.current) { held.current = false; return; }
-            onStep(step, offer.by);
+            if (!disabled) onStep(step, offer.by);
           }}
           onKeyDown={event => {
             if (event.key !== 'Enter' && event.key !== ' ') return;
             event.preventDefault();
-            onStep(step, offer.by);
+            if (!disabled) onStep(step, offer.by);
           }}
           onFocus={event => show(step, event.currentTarget, 0)}
           onBlur={hide}>{step.label}</span>

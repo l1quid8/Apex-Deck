@@ -9,3 +9,23 @@ test('cancel waits for host cancellation and ignores a late response',async()=>{
 test('approval events bring attention and are never spoken as assistant replies',async()=>{const f=fixture();await f.b.submit(turn);f.set({id:'a',hostId:'host',messages:[{id:'d',eventId:'pe-1',role:'system',kind:'approval',text:'Run dangerous command?'}],events:[{id:'pe-1',state:'held'}]});await f.tick();assert.ok(f.events.some(e=>e.type==='approval'));assert.equal(f.events.filter(e=>e.type==='text').length,0);});
 test('wrong host/assistant records and recipient changes cannot leak into a call',async()=>{const f=fixture();await assert.rejects(f.b.submit({...turn,scope:{...scope,participantId:'b'}}),/recipient/i);await f.b.submit(turn);f.set({id:'b',hostId:'host',messages:[],events:[]});await f.tick();assert.ok(f.events.some(e=>e.type==='failed'&&/identity/i.test(e.text)));});
 test('failed cancellation never permits a replacement generation',async()=>{const b=createPersonalVoiceBridge({scope,send:async()=>({eventId:'pe-1'}),stop:async()=>{throw Error('offline');},read:async()=>({id:'a',hostId:'host',messages:[],events:[]}),schedule:()=>()=>{}});await b.submit(turn);await assert.rejects(b.cancel(turn.requestId),/offline/);});
+
+test('the Host receives a voice request ID while the bridge keeps the call request ID', async () => {
+  const hostRequests = [];
+  const bridge = createPersonalVoiceBridge({
+    scope,
+    send: async (text, requestId) => {
+      hostRequests.push({ text, requestId });
+      return { eventId: 'pe-1' };
+    },
+    stop: async () => {},
+    read: async () => ({ id: 'a', hostId: 'host', messages: [], events: [] }),
+    schedule: () => () => {},
+  });
+  try {
+    assert.deepEqual(await bridge.submit(turn), { requestId: turn.requestId });
+    assert.deepEqual(hostRequests, [{ text: turn.text, requestId: `voice:${turn.requestId}` }]);
+  } finally {
+    bridge.dispose();
+  }
+});

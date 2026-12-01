@@ -1,5 +1,6 @@
 import { AlfredAvatarMenu, AlfredBrowserDialog, type AlfredAvatarActions } from './phone/AlfredAvatarMenu';
 import { AssistantWorkingTurn } from './phone/AssistantWorkingTurn';
+import { MAX_STEPS } from './phoneWorking';
 import { ArrowLeft, ArrowUp, CompactMenu, PhoneHandset } from './phone/icons';
 import './phone/voice-call.css';
 import './phone/alfred-dot.css';
@@ -10,6 +11,9 @@ import { LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
 import { assistantHistoryTexts } from "./composerHistory";
 import { PersonalAlwaysPermission } from './PersonalApprovalActions';
 import { PersonalTaskTiming } from './PersonalTaskTiming';
+import { ReplyNextSteps } from './ReplyNextSteps';
+import { useSuggestionsMode } from './useSuggestionsMode';
+import { SavedSteps } from './WorkSteps.tsx';
 import { assistantConversationMessages, type AssistantConversationMessage } from './assistantConversation';
 import { taskMessageDeleted } from './assistantTaskVisibility';
 import { HandoffPillView, HandoffDraftView, HandoffTaskQuestion, HandoffControlConfirmationView } from './AssistantHandoff';
@@ -62,6 +66,7 @@ export type MonitorMutation = import("./daemon/requests").BoundCommandArgs<Monit
 export type ApexAgentTaskContext = { id: string; project: string; label: string; send: (text: string) => Promise<void> };
 
 const DAY = 24 * 60 * 60 * 1000;
+const MAX_PHONE_WORK_EVENTS = 8;
 /** The personal assistant's lane in the conversation. No workspace uses this id. */
 const PERSONAL_STATUS: Record<string, string> = { needsYou: 'Needs you', queued: 'Approved', running: 'Running', waiting: 'Waiting', blocked: 'Blocked', done: 'Done', failed: 'Failed', cancelled: 'Cancelled' };
 const everyText = (ms: number) => `every ${Math.round(ms / 60000)} min`;
@@ -84,7 +89,7 @@ function evidenceList(items: MonitorEvidence[], open?: (item: MonitorEvidence) =
 }
 
 /** One conversation across every watched project. Replies go to the project they name, or the last one discussed. */
-export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, assistantAvatar, alfredAvatarActions, subscribeToAssistantSteps, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, onOpenProjectTask, onDelegateTask, onAdminTarget, delegatedTasks=[] }: {
+export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, assistantAvatar, alfredAvatarActions, subscribeToAssistantSteps, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, onOpenProjectTask, onDelegateTask, onAdminTarget, delegatedTasks=[] }: {
   /** The personal assistant on its durable host, shown as one more lane in this conversation. */
   delegatedTasks?: AssistantTask[];
   onVoiceFocus?: () => void;
@@ -114,6 +119,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   assistantAvatar?: ReactNode;
   alfredAvatarActions?: AlfredAvatarActions;
   subscribeToAssistantSteps?: Backend["onAssistantStream"];
+  phoneAssistantBackend?: Backend;
   /** Session draft owner: durable host+assistant identity. The caller keys this component by the same value. */
   draftKey?: string;
   onReact?: (workspaceId: string, messageId: string, emoji: MessageReaction, enabled: boolean) => Promise<void>;
@@ -159,20 +165,62 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const names = useMemo(() => Object.fromEntries(workspaces.map((workspace) => [workspace.id, workspace.name])), [workspaces]);
   const watched = (embedded ? [] : workspaces).filter((workspace) => monitors.some((monitor) => monitor.workspaceId === workspace.id));
   const assistant = personal?.assistant ?? null;
-  const [adminWork,setAdminWork]=useState<{owner:string;eventId:string;label:string}|null>(null);
-  useEffect(()=>{
-    let live=true;
-    const owner=assistant?.id;
-    const subscription=voiceBackend?.onAssistantStream?.(event=>{
-      if(!live || event.assistantId!==owner)return;
-      if(event.kind==='work'&&event.text)setAdminWork({owner,eventId:event.eventId,label:event.text});
-      if(event.kind==='receipt')setAdminWork(null);
+  const { mode: suggestionsMode } = useSuggestionsMode(phone && !personal?.offline ? phoneAssistantBackend : undefined);
+  const [desktopWork, setDesktopWork] = useState<{ backend: Backend; owner: string; eventId: string; label: string } | null>(null);
+  useEffect(() => {
+    const owner = assistant?.id;
+    if (phone || !owner || !voiceBackend?.onAssistantStream) return;
+    let live = true;
+    const subscription = voiceBackend.onAssistantStream(event => {
+      if (!live || event.assistantId !== owner) return;
+      if (event.kind === 'work' && event.text) {
+        setDesktopWork({ backend: voiceBackend, owner, eventId: event.eventId, label: event.text });
+      }
+      if (event.kind === 'receipt') setDesktopWork(current => current?.eventId === event.eventId ? null : current);
     });
-    return ()=>{live=false;void subscription?.then(stop=>stop());};
-  },[voiceBackend,assistant?.id]);
+    return () => { live = false; void subscription.then(stop => stop(), () => {}); };
+  }, [phone, voiceBackend, assistant?.id]);
+  const activeDesktopWork = desktopWork && !phone && !personal?.offline &&
+    desktopWork.backend === voiceBackend && desktopWork.owner === assistant?.id &&
+    assistant.events?.some(event => event.id === desktopWork.eventId && event.state === 'processing')
+    ? desktopWork : null;
+
+  const phoneWorkScope = phone && assistant && !personal?.offline
+    ? JSON.stringify([personal?.routeHostId, assistant.hostId, assistant.id]) : null;
+  const [phoneWork, setPhoneWork] = useState<{
+    scope: string;
+    subscribe: NonNullable<Backend["onAssistantStream"]>;
+    steps: Map<string, string[]>;
+  } | null>(null);
+  useEffect(() => {
+    setPhoneWork(null);
+    if (!phoneWorkScope || !subscribeToAssistantSteps) return;
+    let live = true;
+    const owner = assistant?.id;
+    // The Host can stream the first work label before the pending snapshot arrives.
+    const subscription = subscribeToAssistantSteps(event => {
+      const { eventId, text } = event;
+      if (!live || event.assistantId !== owner || event.kind !== 'work' || !text) return;
+      setPhoneWork(current => {
+        const previous = current?.scope === phoneWorkScope && current.subscribe === subscribeToAssistantSteps
+          ? current.steps : undefined;
+        const labels = previous?.get(eventId) ?? [];
+        if (labels.at(-1) === text) return current;
+        const steps = new Map(previous);
+        steps.delete(eventId);
+        steps.set(eventId, [...labels, text].slice(-MAX_STEPS));
+        // Keep recent events bounded even if their snapshots never reach this phone.
+        if (steps.size > MAX_PHONE_WORK_EVENTS) steps.delete(steps.keys().next().value!);
+        return { scope: phoneWorkScope, subscribe: subscribeToAssistantSteps, steps };
+      });
+    });
+    return () => { live = false; void subscription.then(stop => stop(), () => {}); };
+  }, [phoneWorkScope, subscribeToAssistantSteps, assistant?.id]);
 
   const pendingReplies=(assistant?.events??[]).filter(e=>e.source?.kind==='human'&&['received','processing'].includes(e.state));
   const pendingReply=pendingReplies.find(e=>e.state==='processing')??pendingReplies[0];
+  const pendingSteps = pendingReply && phoneWork?.scope === phoneWorkScope && phoneWork.subscribe === subscribeToAssistantSteps
+    ? phoneWork.steps.get(pendingReply.id) : undefined;
   const personalTag = personal ? `${personal.name} · ${personal.hostName}` : '';
   // Projects plus the personal assistant: a reply goes to whichever is named, or the last one discussed.
   const lanes = [...watched.map((workspace) => ({ id: workspace.id, name: workspace.name })), ...(assistant ? [{ id: PERSONAL, name: personal!.name }] : [])];
@@ -184,6 +232,11 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const conversationName = assistantDisplayName(personal?.name);
   const allEntries = useMemo(() => [...(embedded ? [] : mergeProjectConversations(monitors, names)), ...overviewEntries, ...personalEntries].sort((a, b) => a.message.at - b.message.at), [embedded, monitors, names, overviewEntries, personalEntries]);
   const entries = useMemo(() => allEntries.filter((entry) => entry.message.at > Math.max(clearedAt, assistant?.conversationFrom ?? 0) && (!filterWorkspaceId || entry.workspaceId === filterWorkspaceId) && !('personal' in entry && entry.personal.kind === 'notice')), [allEntries, clearedAt, filterWorkspaceId]);
+  // Direct replies retain their original kind and timestamp in the transcript.
+  const newestAssistantReply = suggestionsMode === 'next_steps'
+    ? entries.filter(entry => 'personal' in entry && entry.personal.role === 'assistant' &&
+      (entry.personal.kind === 'chat' || entry.personal.kind === 'delegation_failed')).at(-1)
+    : undefined;
   const newestOutgoing = phoneTab && !personal?.offline
     ? entries.flatMap(entry => 'personal' in entry && entry.personal.role === 'human' ? [entry.personal] : []).at(-1)
     : undefined;
@@ -429,6 +482,14 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const run = async (work: () => Promise<void>) => {
     setBusy(true); setError('');
     try { await work(); } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); } finally { setBusy(false); }
+  };
+  const sendSuggestion = (text: string) => {
+    if (!personal || personal.offline || assistant?.paused || busy || sending.current) return;
+    sending.current = true;
+    void run(async () => {
+      try { await personal.send(text); }
+      finally { sending.current = false; }
+    });
   };
   const exportConversation = (format: 'markdown' | 'json') => {
     const payload = format === 'json'
@@ -941,6 +1002,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           const personalBubble = `${phone ? "ph-msg " : ""}assistant-chat-message ${message.role} apex-agent-personal${item.role === 'system' ? ' apex-agent-app-note' : ''}${kindClass}`;
           const attachedHandoffs = item.role === 'assistant' ? handoffTasks.filter(task => handoffMessageIds.get(task.id) === item.id) : [];
           const plannedJob = item.role === 'assistant' && item.kind === 'update' && item.taskId ? delegatedTasks.find((job) => job.id === item.taskId) : undefined;
+          const eventId = item.eventId;
+          const nextSteps = newestAssistantReply?.message.id === item.id ? item.nextSteps : undefined;
           const watchDecision = item.role === 'assistant' && assistant?.responsibilities?.find(watch =>
             watch.state === 'watching' && watch.decision?.status === 'pending' && watch.decision.messageId === item.id
           )?.decision;
@@ -956,7 +1019,9 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
                   onClick={() => void run(() => personal.answerResponsibility!(watchDecision.messageId, answer))}>{answer}</button>
               )}
             </div>}
-            {item.role==='human' && adminWork?.owner===assistant?.id && adminWork && adminWork.eventId===item.eventId && !assistant?.messages.some(m=>m.role==='assistant'&&m.eventId===item.eventId) && <small role="status">{adminWork.label}</small>}
+            {item.role === 'human' && activeDesktopWork && activeDesktopWork.eventId === item.eventId &&
+              !assistant?.messages.some(m => m.role === 'assistant' && m.eventId === item.eventId) &&
+              <small role="status">{activeDesktopWork.label}</small>}
             {item.role === 'human' && (assistant?.adminReceipts ?? []).filter(r => r.eventId && r.eventId === item.eventId).map(r =>
               <div className="dot-actions" key={r.id}>
                 <span>{r.summary}</span>
@@ -964,6 +1029,11 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
                 {r.ok && r.undo && personal?.undoAdmin && <button disabled={busy || personal.offline || r.undoneAt != null} onClick={() => void run(async () => { await personal.undoAdmin!(r.id); })}>{r.undoneAt != null ? 'Undone' : 'Undo'}</button>}
               </div>)}
             {item.role !== 'human' && shipOffers.offers.filter(offer => offer.messageId === item.id).map(offer => <ShipOfferCard key={offer.pr} offer={offer} lane={personal!} refresh={shipOffers.refresh} />)}
+            {phone && item.role === 'assistant' && eventId && item.stepCount !== undefined && item.stepCount > 0 && personal?.readSteps &&
+              <SavedSteps count={item.stepCount} unavailableText="Steps are no longer available." load={() => personal.readSteps!(eventId)} />}
+            {!!nextSteps?.length && <ReplyNextSteps disabled={busy || assistant?.paused}
+              offer={{ by: personal!.name, pending: false, steps: nextSteps.map(text => ({ label: text, prompt: text })) }}
+              onStep={step => sendSuggestion(step.prompt)} />}
           </>;
           const personalActions = (item.role === 'human' || item.role === 'assistant') ? <ApexAgentMessageActions compact={phone} mine={item.role === 'human'} text={item.text} at={item.at} stateKey={messageStateKey(assistant!.hostId, PERSONAL, item.id)} onRetry={item.role === 'assistant' ? () => personal!.send(retryMessageText(item.text)) : undefined} onRevert={item.role === 'human' ? () => restoreMessage(PERSONAL, item.text) : undefined} reactions={item.reactions} disabled={busy || !!personal?.offline} onReply={!attachmentLane || attachmentLane === PERSONAL ? () => {
             addReplyQuote({ messageId: item.id, author: item.role === 'human' ? 'You' : personal!.name, text: item.text, laneId: PERSONAL });
@@ -1029,7 +1099,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           </div>
         </article>
       )}
-      {phone && pendingReply && personal && <AssistantWorkingTurn key={pendingReply.id} lane={personal} event={pendingReply} subscribe={subscribeToAssistantSteps} queued={pendingReplies.length - 1} busy={busy} onStop={personal.cancelReply ? () => void run(() => personal.cancelReply!(pendingReply.id)) : undefined} />}
+      {phone && pendingReply && personal && <AssistantWorkingTurn key={pendingReply.id} lane={personal} event={pendingReply} steps={pendingSteps ?? []} queued={pendingReplies.length - 1} busy={busy} onStop={personal.cancelReply ? () => void run(() => personal.cancelReply!(pendingReply.id)) : undefined} />}
       {!filterWorkspaceId && personal?.problem && <article className="assistant-chat-message assistant"><small>{personal.name} · {personal.hostName}</small><p>{personal.problem}</p></article>}
       {!filterWorkspaceId && personal?.setUp && !monitors.length && <div className="apex-agent-intro"><strong>Your assistant can live on {personal.hostName}.</strong><p>It keeps one conversation that stays there when {LOCAL_HOST_REFERENCE} is closed. Choose “Set up assistant on {personal.hostName}” from ⋯.</p></div>}
       {!monitors.length && !assistant && !personal?.setUp && <div className="apex-agent-intro"><strong>Hi, I’m {conversationName}.</strong><p>I keep up with all your projects in one conversation. Pick a project to watch from ⋯ and tell me what to keep on track.</p></div>}

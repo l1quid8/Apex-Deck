@@ -26,6 +26,7 @@ struct Fake {
     runs: StdMutex<Vec<OperationSpec>>,
     prompts: StdMutex<Vec<String>>,
     requests: StdMutex<Vec<TurnRequest>>,
+    work: StdMutex<Vec<apex_core::work_steps::WorkStep>>,
     attachment_roots: StdMutex<Vec<Vec<std::path::PathBuf>>>,
 }
 
@@ -41,6 +42,7 @@ impl Fake {
             runs: StdMutex::new(vec![]),
             prompts: StdMutex::new(vec![]),
             requests: StdMutex::new(vec![]),
+            work: StdMutex::new(vec![]),
             attachment_roots: StdMutex::new(vec![]),
         })
     }
@@ -56,6 +58,15 @@ impl Fake {
                 let fake = a.clone();
                 Box::pin(async move {
                     fake.prompts.lock().unwrap().push(request.system.clone());
+                    if let Some(listener) = &request.admin {
+                        let work = fake.work.lock().unwrap();
+                        if !work.is_empty() {
+                            listener.report(apex_core::Progress::Text("raw nextSteps JSON"));
+                        }
+                        for step in work.iter() {
+                            listener.report(apex_core::Progress::Work(step));
+                        }
+                    }
                     fake.requests.lock().unwrap().push(request);
                     fake.attachment_roots.lock().unwrap().push(attachment_roots);
                     fake.reason_calls.fetch_add(1, Ordering::SeqCst);
@@ -1218,6 +1229,8 @@ fn result_message(at: u64) -> PersonalMessage {
         reactions: Vec::new(),
         outside: None,
         legacy: None,
+        step_count: None,
+        next_steps: vec![],
     }
 }
 
@@ -2946,7 +2959,7 @@ async fn task_record_contains_no_saved_reply_payload() {
     }).to_string());
     f.host.commit_reply(
         &Fake::new(true).tools(), &f.id, &accepted.event_id, "Please inspect the project",
-        reply, saved_reply_fixture("unused").cost, context::Seen {screen: false, report: false}, false,
+        reply, saved_reply_fixture("unused").cost, context::Seen {screen: false, report: false}, false, Default::default(),
     ).unwrap();
 
     let assistant = f.get();
@@ -3081,7 +3094,7 @@ async fn failing_private_reply_save_admits_no_children() {
     let blocked=protected.with_extension(format!("authority-{}.pending",std::process::id()));
     std::fs::create_dir(&blocked).unwrap();
     let reply=parse_reply(&serde_json::json!({"reply":"A saved handoff","delegations":[{"project":project,"brief":"Authorized inspect","destination":{"threadId":THREAD,"workers":["jigga"],"newThread":false},"mode":"read_only"}]}).to_string());
-    let result=f.host.commit_reply(&Fake::new(true).tools(),&f.id,&accepted.event_id,"Please inspect the project",reply,saved_reply_fixture("unused").cost,context::Seen {screen:false,report:false},false);
+    let result=f.host.commit_reply(&Fake::new(true).tools(),&f.id,&accepted.event_id,"Please inspect the project",reply,saved_reply_fixture("unused").cost,context::Seen {screen:false,report:false},false,Default::default());
     assert!(result.is_err(),"private save failure is surfaced");
     std::fs::remove_dir(blocked).unwrap();
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty(),"no child may exist until its private source is durable");
@@ -3289,7 +3302,7 @@ async fn model_read_only_handoff_freezes_effective_mode_and_recovers_once() {
     let accepted=f.host.personal_send(&f.id,"model-readonly",text).unwrap();
     f.host.change_assistant(&f.id,|a|{a.events.iter_mut().find(|e|e.id==accepted.event_id).unwrap().state=EventState::Processing;Ok(())}).unwrap();
     let reply=parse_reply(&serde_json::json!({"reply":"Handing over the inspection.","delegations":[{"project":project,"brief":"Read README","destination":{"threadId":THREAD,"workers":["jigga"],"newThread":false},"mode":"isolated"}]}).to_string());
-    f.host.commit_reply(&Fake::new(true).tools(),&f.id,&accepted.event_id,text,reply,saved_reply_fixture("unused").cost,context::Seen {screen:false,report:false},false).unwrap();
+    f.host.commit_reply(&Fake::new(true).tools(),&f.id,&accepted.event_id,text,reply,saved_reply_fixture("unused").cost,context::Seen {screen:false,report:false},false,Default::default()).unwrap();
     assert_eq!(f.get().events.iter().find(|e|e.id==accepted.event_id).unwrap().saved_reply.as_ref().unwrap().delegations[0].mode,TaskMode::ReadOnly);
     let tasks=f.host.assistant_tasks.list(None).unwrap();assert_eq!(tasks.len(),1);assert_eq!(tasks[0].mode,TaskMode::ReadOnly);
     assert!(tasks[0].announcement_gate.as_ref().unwrap().released_at_ms.is_some());
@@ -3498,7 +3511,7 @@ async fn refused_task_never_publishes_a_handoff_claim() {
     let accepted=f.host.personal_send(&f.id,"refused-claim",text).unwrap();
     f.host.change_assistant(&f.id,|a|{a.events.iter_mut().find(|e|e.id==accepted.event_id).unwrap().state=EventState::Processing;Ok(())}).unwrap();
     let reply=parse_reply(&serde_json::json!({"reply":"Handing this to Jigga in apex-deck in a new thread called \"Relaunch QA\".","task":{"goal":"Hand off to Jigga","argv":[]}}).to_string());
-    f.host.commit_reply(&Fake::new(true).tools(),&f.id,&accepted.event_id,text,reply,saved_reply_fixture("unused").cost,context::Seen {screen:false,report:false},false).unwrap();
+    f.host.commit_reply(&Fake::new(true).tools(),&f.id,&accepted.event_id,text,reply,saved_reply_fixture("unused").cost,context::Seen {screen:false,report:false},false,Default::default()).unwrap();
     let a=f.get();
     let said:Vec<_>=a.messages.iter().filter(|m|m.event_id.as_deref()==Some(accepted.event_id.as_str())).map(|m|(m.role.as_str(),m.kind.as_str(),m.text.as_str())).collect();
     assert!(!said.iter().any(|(_,_,t)|t.contains("Handing this")),"a refused task must not publish the model's handoff claim: {said:?}");
@@ -3618,4 +3631,311 @@ async fn frozen_design_reaches_new_and_existing_worker_threads() {
             assert_eq!(std::fs::read_to_string(path).unwrap(), board);
         }
     }
+}
+
+#[tokio::test]
+async fn alfred_next_steps_use_one_reply_and_follow_the_accepted_json() {
+    let fixtures = [
+        (r#"{"reply":"Ready","nextSteps":["Continue","  Continue  ",4,"Show me"]}"#, vec!["Continue", "Show me"]),
+        (r#"{"reply":"Ready","nextSteps":{"bad":true}}"#, vec![]),
+        (r#"{"reply":"Ready","appCall":{"tool":"app.agent.list","args":{}},"nextSteps":["Continue"]}"#, vec![]),
+        ("\x60\x60\x60json\n{\"reply\":\"Ready\",\"appCall\":null,\"nextSteps\":[\"Continue\"]}\n\x60\x60\x60", vec![]),
+        (r#"Here's the answer: {"reply":"Ready","appCall":"malformed","nextSteps":["Continue"]}."#, vec![]),
+        (r#"{"reply":"Ready","appCall":null,"appCall":"invalid","nextSteps":["Continue"]}"#, vec![]),
+        (r#"{"reply":"Ready","nextSteps":null,"nextSteps":["Continue"]}"#, vec!["Continue"]),
+        ("\x60\x60\x60json\n{\"reply\":\"Ready\",\"nextSteps\":[\"Continue\"]}\n\x60\x60\x60", vec!["Continue"]),
+    ];
+    for (raw, expected) in fixtures {
+        let fixture = Fixture::new();
+        fixture.host.change_assistant(&fixture.id, |assistant| {
+            assistant.workspace_config_version = Some(4);
+            Ok(())
+        }).unwrap();
+        fixture.host.settings_reply_suggestions_set(crate::reply_suggestions::Mode::NextSteps).unwrap();
+        let fake = Fake::new(true);
+        fake.say(raw);
+        let sent = fixture.host.personal_send(&fixture.id, "dot-steps", "What should I do?").unwrap();
+        fixture.drain(&fake.tools()).await;
+        let assistant = fixture.get();
+        let message = assistant.messages.iter().find(|m| m.role == "assistant" && m.event_id.as_deref() == Some(&sent.event_id)).unwrap();
+        assert_eq!(message.text, "Ready");
+        assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 1);
+        assert!(assistant.tasks.is_empty());
+        let published = serde_json::to_value(message).unwrap();
+        assert_eq!(published.get("nextSteps").cloned().unwrap_or_else(|| serde_json::json!([])), serde_json::json!(expected), "{raw}");
+    }
+}
+
+fn alfred_work_step(index: usize) -> apex_core::work_steps::WorkStep {
+    use apex_core::work_steps::{StepKind, StepStatus, WorkStep};
+    WorkStep {
+        key: format!("work-{index}"),
+        parent: None,
+        kind: StepKind::Thinking,
+        label: format!("Step {index}"),
+        folder: None,
+        detail: "Preparing a reply".into(),
+        output: None,
+        status: StepStatus::Done,
+        exit_code: None,
+        duration_ms: None,
+        output_cut: false,
+    }
+}
+
+#[tokio::test]
+async fn alfred_work_steps_stream_without_raw_text_and_match_the_record() {
+    use apex_core::work_steps::STEPS_PER_REPLY_MAX;
+    use crate::events::HostEvent;
+
+    for admin in [false, true] {
+        let mut f = Fixture::new();
+        if admin {
+            f.host.change_assistant(&f.id, |a| { a.workspace_config_version = Some(4); Ok(()) }).unwrap();
+        }
+        let fake = Fake::new(true);
+        let count = if admin { 3 } else { STEPS_PER_REPLY_MAX + 3 };
+        *fake.work.lock().unwrap() = (0..count).map(alfred_work_step).collect();
+        let raw_streams = Arc::new(StdMutex::new(Vec::new()));
+        let observed = raw_streams.clone();
+        f.host.events().listen(move |envelope| {
+            if let HostEvent::PersonalStream { assistant_id, event_id, kind, text, .. } = &envelope.event {
+                observed.lock().unwrap().push((assistant_id.clone(), event_id.clone(), kind.clone(), text.clone()));
+            }
+        });
+        let sent = f.host.personal_send(&f.id, "dot-work", "Explain the task").unwrap();
+        f.drain(&fake.tools()).await;
+        let record = f.host.personal_steps(&f.id, &sent.event_id).unwrap();
+        assert_eq!(record.steps.len(), count.min(STEPS_PER_REPLY_MAX));
+        assert_eq!(record.dropped, count - record.steps.len());
+        assert_eq!(record.outcome, None, "a completed reply never has a no-reply outcome");
+        let streams = raw_streams.lock().unwrap();
+        assert_eq!(streams.len(), count);
+        assert!(streams.iter().all(|(owner, event, kind, text)| {
+            owner == &f.id && event == &sent.event_id && kind == "work"
+                && text.as_deref().is_some_and(|text| text.starts_with("Step "))
+        }));
+        drop(streams);
+        f.host.personal_reply_cancel(&f.id, "stop-after-dot-reply", &sent.event_id).unwrap();
+        f.restart();
+        let state = f.get();
+        let assistant = state.messages.iter().find(|m| m.role == "assistant").unwrap();
+        assert_eq!(assistant.step_count, Some(record.steps.len()));
+        assert!(state.messages.iter().filter(|m| m.role == "system").all(|m| m.step_count.is_none()));
+        assert_eq!(f.host.personal_steps(&f.id, &sent.event_id).unwrap(), record);
+    }
+}
+
+#[tokio::test]
+async fn alfred_steps_write_failure_leaves_the_reply_and_provider_failure_leaves_no_record() {
+    for provider_failure in [false, true] {
+        let f = Fixture::new();
+        let fake = Fake::new(true);
+        fake.work.lock().unwrap().push(alfred_work_step(1));
+        let steps_dir = f.host.store().root().join("personal");
+        if provider_failure {
+            fake.replies.lock().unwrap().extend((0..MAX_EVENT_ATTEMPTS).map(|_| Err("provider refused".into())));
+        } else {
+            std::fs::write(&steps_dir, "blocks the sidecar directory").unwrap();
+            fake.say(r#"{"reply":"Still saved"}"#);
+        }
+        let sent = f.host.personal_send(&f.id, "steps-failure", "Please explain").unwrap();
+        f.drain(&fake.tools()).await;
+        let state = f.get();
+        let outcome = state.events.iter().find(|event| event.id == sent.event_id).unwrap();
+        assert_eq!(outcome.state, if provider_failure { EventState::Failed } else { EventState::Done });
+        assert!(state.messages.iter().all(|m| m.step_count.is_none()));
+        assert!(!steps_dir.is_dir());
+        assert!(f.host.personal_steps(&f.id, &sent.event_id).is_err());
+    }
+}
+
+#[tokio::test]
+async fn alfred_recovery_publishes_saved_steps_and_suggestions_without_a_model_call() {
+    use apex_core::work_steps::ReplySteps;
+    let mut f = Fixture::new();
+    let fake = Fake::new(true);
+    let sent = f.host.personal_send(&f.id, "saved-dot-reply", "Summarize this").unwrap();
+    let record = ReplySteps {
+        by: apex_core::ParticipantId::new(&f.id),
+        seq: 0,
+        steps: vec![alfred_work_step(1)],
+        todo: vec![],
+        dropped: 0,
+        timeline: vec![],
+        outcome: None,
+        timeline_cut: false,
+    };
+    f.host.append_personal_steps(&f.id, &sent.event_id, &record).unwrap();
+    f.host.change_assistant(&f.id, |a| {
+        let saved = a.events.iter_mut().find(|event| event.id == sent.event_id).unwrap();
+        let mut reply = saved_reply_fixture("Saved ordinary reply.");
+        reply.helpers.clear();
+        reply.remember.clear();
+        reply.proposed_task = None;
+        reply.proposed_schedule = None;
+        reply.step_count = Some(1);
+        reply.next_steps = vec!["Show me more".into()];
+        saved.state = EventState::Processing;
+        saved.saved_reply = Some(reply);
+        Ok(())
+    }).unwrap();
+    assert!(f.host.personal_steps(&f.id, &sent.event_id).is_err());
+    f.restart();
+    f.drain(&fake.tools()).await;
+    let state = f.get();
+    let message = state.messages.iter().find(|m| m.role == "assistant").unwrap();
+    assert_eq!(message.step_count, Some(1));
+    assert_eq!(message.next_steps, ["Show me more"]);
+    assert_eq!(f.host.personal_steps(&f.id, &sent.event_id).unwrap(), record);
+    assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn alfred_only_prompts_for_next_steps_in_enabled_typed_chat() {
+    use crate::reply_suggestions::Mode;
+    for (mode, request, expected) in [
+        (Mode::Off, "typed", false),
+        (Mode::DecisionCard, "typed", false),
+        (Mode::NextSteps, "voice:request", false),
+        (Mode::NextSteps, "12345678-1234-4234-8234-123456789abc", false),
+        (Mode::NextSteps, "typed", true),
+    ] {
+        let f = Fixture::new();
+        let fake = Fake::new(true);
+        fake.say(r#"{"reply":"Ready","nextSteps":["Tell me more"]}"#);
+        f.host.settings_reply_suggestions_set(mode).unwrap();
+        f.host.personal_send(&f.id, request, "Explain this").unwrap();
+        f.drain(&fake.tools()).await;
+        assert_eq!(fake.prompts.lock().unwrap()[0].contains(reply_details::NEXT_STEPS_PROMPT), expected);
+        let state = f.get();
+        let message = state.messages.iter().find(|m| m.role == "assistant").unwrap();
+        assert_eq!(!message.next_steps.is_empty(), expected);
+        assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+thread_local! {
+    static STOP_REPLY_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn reply_boundary(host: &Host, assistant_id: &str, event_id: &str, boundary: &str) {
+    STOP_REPLY_AT.with(|point| {
+        if point.get() == Some(boundary) {
+            point.set(None);
+            host.personal_reply_cancel(assistant_id, "stop-dot-reply", event_id).unwrap();
+        }
+    });
+}
+
+#[tokio::test]
+async fn alfred_stopped_reply_never_publishes_steps_after_provider_return() {
+    for boundary in ["provider-returned", "before-handoff-draft", "before-save", "after-save", "delegation-admitted", "before-publication"] {
+        let f = Fixture::new();
+        let fake = Fake::new(true);
+        fake.work.lock().unwrap().push(alfred_work_step(1));
+        if boundary == "delegation-admitted" {
+            let project = f.project_chat(crate::personal_workspace::ProjectTools::Ask);
+            fake.say(&serde_json::json!({
+                "reply":"I can delegate this.",
+                "delegations":[{
+                    "project": project,
+                    "brief": "Inspect the requested project",
+                    "destination": {"threadId": THREAD, "workers": ["jigga"], "newThread": false},
+                    "mode": "read_only"
+                }]
+            }).to_string());
+        } else if boundary == "before-handoff-draft" {
+            fake.say(r#"{"reply":"Choose a project.","handoffDraft":{"brief":"Inspect the requested project","mode":"read_only"}}"#);
+        }
+        let sent = f.host.personal_send(&f.id, "dot-with-stop", "Please inspect the project").unwrap();
+        STOP_REPLY_AT.with(|point| point.set(Some(boundary)));
+        let progressed = f.host.personal_step(&fake.tools()).await;
+        let remaining = STOP_REPLY_AT.with(|point| point.take());
+        assert!(progressed.unwrap());
+        assert_eq!(remaining, None, "{boundary} was not reached");
+        let state = f.get();
+        let event = state.events.iter().find(|e| e.id == sent.event_id).unwrap();
+        assert_eq!(event.state, EventState::Failed);
+        let notices: Vec<_> = state.messages.iter().filter(|m| m.role == "system" && m.text.starts_with("Reply stopped by you.")).collect();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].step_count.is_none());
+        assert!(state.messages.iter().all(|m| m.role != "assistant"));
+        assert!(state.pending_handoffs.is_empty());
+        assert!(f.host.personal_steps(&f.id, &sent.event_id).is_err());
+        if boundary == "provider-returned" {
+            assert!(!f.host.store().root().join("personal").exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn alfred_plain_api_reply_reports_real_provider_activity() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let provider = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(stream);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            let model_list = line.starts_with("GET ");
+            let mut length = 0;
+            loop {
+                line.clear();
+                socket.read_line(&mut line).await.unwrap();
+                if line.trim().is_empty() { break; }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut request = vec![0; length];
+            socket.read_exact(&mut request).await.unwrap();
+            let (content_type, body) = if model_list {
+                ("application/json", r#"{"object":"list","data":[]}"#.to_owned())
+            } else {
+                let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+                assert_eq!(request["messages"][1]["content"], "Can you explain?");
+                let reply = r#"{"reply":"Yes.","nextSteps":["Show another example"]}"#;
+                let delta = serde_json::json!({"choices":[{"delta":{"content":reply}}]});
+                ("text/event-stream", format!("data: {delta}\n\ndata: [DONE]\n\n"))
+            };
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            socket.write_all(response.as_bytes()).await.unwrap();
+            if !model_list { break; }
+        }
+    });
+
+    let f = Fixture::new();
+    f.host.change_assistant(&f.id, |a| {
+        a.profile.as_mut().unwrap().backend = apex_core::Backend::OpenAiCompatible {
+            base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key_env: None,
+        };
+        Ok(())
+    }).unwrap();
+    f.host.settings_reply_suggestions_set(crate::reply_suggestions::Mode::NextSteps).unwrap();
+    let mut events = f.host.events().subscribe();
+    let sent = f.host.personal_send(&f.id, "typed-api", "Can you explain?").unwrap();
+    tokio::time::timeout(Duration::from_secs(15), f.drain(&WorkerTools::real(f.host.data_dir()))).await.unwrap();
+    provider.await.unwrap();
+    let mut labels = Vec::new();
+    while let Ok(envelope) = events.try_recv() {
+        if let crate::events::HostEvent::PersonalStream { event_id, kind, text, .. } = envelope.event {
+            assert_eq!(event_id, sent.event_id);
+            assert_eq!(kind, "work");
+            labels.push(text.unwrap());
+        }
+    }
+    assert_eq!(labels, ["Generate reply", "Generate reply"]);
+    let record = f.host.personal_steps(&f.id, &sent.event_id).unwrap();
+    assert_eq!(record.steps.len(), 1);
+    assert_eq!(record.steps[0].status, apex_core::work_steps::StepStatus::Done);
+    assert_eq!(record.outcome, None);
+    let state = f.get();
+    let message = state.messages.iter().find(|m| m.role == "assistant").unwrap();
+    assert_eq!(message.text, "Yes.");
+    assert_eq!(message.step_count, Some(1));
+    assert_eq!(message.next_steps, ["Show another example"]);
 }

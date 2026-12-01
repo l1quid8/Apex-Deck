@@ -1079,8 +1079,8 @@ export function PhoneApp() {
     : undefined;
   const alfredHost = alfredHostRoute ? phoneHost(alfredHostRoute) : null;
   const alfredHostStatus = alfredHost?.connection.get().status;
-  const alfredAvatarBackend = alfredHostStatus?.kind === "connected" && alfredHostStatus.hostId === personalRef?.hostId ? alfredHost?.backend : undefined;
-  const alfredAvatarApi = useMemo(() => alfredAvatarBackend && createAssistantAvatarApi(alfredAvatarBackend), [alfredAvatarBackend]);
+  const alfredBackend = alfredHostStatus?.kind === "connected" && alfredHostStatus.hostId === personalRef?.hostId ? alfredHost?.backend : undefined;
+  const alfredAvatarApi = useMemo(() => alfredBackend && createAssistantAvatarApi(alfredBackend), [alfredBackend]);
   const alfredName = personal?.assistant ? assistantDisplayName(personal.name) : "Alfred";
   const alfredLook = personal?.assistant?.look;
   const alfredFallback = legacyAppearance(personal?.assistant?.id ?? "alfred");
@@ -2888,7 +2888,7 @@ export function PhoneApp() {
     ? { seed: alfredLook?.seed ?? alfredFallback.seed, color: alfredLook?.color ?? alfredFallback.color }
     : undefined;
   const alfredCall = alfredHost && alfredHostRoute && personalRef &&
-    (alfredCallSlot.live || (alfredAvatarBackend && personal?.sendRequest && personal.cancelReply && phoneVoice.canCall(alfredHostRoute)));
+    (alfredCallSlot.live || (alfredBackend && personal?.sendRequest && personal.cancelReply && phoneVoice.canCall(alfredHostRoute)));
   const activeCall = phoneVoice.controller.getState().scope;
   const activeAssistantCall = activeCall?.roomId.startsWith("assistant:") ? activeCall : undefined;
 
@@ -3045,7 +3045,7 @@ export function PhoneApp() {
             {showAlfredConversation ? <ApexAgentAll
               phone phoneTab key={personal?.draftKey ?? 'legacy'} draftKey={personal?.draftKey} assistantAvatar={alfredAvatar}
               alfredAvatarActions={{ computers: links, homeRouteId: alfredHostRoute || undefined, startsOnAlfred, onToggleStartScreen: toggleAlfredStartScreen, onEdit: openAlfredEditor }}
-              subscribeToAssistantSteps={alfredAvatarBackend?.onAssistantStream}
+              subscribeToAssistantSteps={alfredBackend?.onAssistantStream} phoneAssistantBackend={alfredBackend}
               phoneCall={alfredCall && alfredHost && alfredHostRoute ? {
                 ...alfredCallSlot,
                 onVisibility: setAlfredCallVisible,

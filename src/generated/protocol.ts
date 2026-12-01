@@ -1516,6 +1516,12 @@ export type Command = {
   cmd: "personal_get";
 } | {
   args: {
+    assistantId: string;
+    eventId: string;
+  };
+  cmd: "personal_steps";
+} | {
+  args: {
     avatarAssetId?: string | null;
     avatarDraftId?: string | null;
     avatarGenerationId?: string | null;
@@ -4289,6 +4295,10 @@ export interface Commands {
   };
   personal_ship_offers: {
     assistantId: string;
+  };
+  personal_steps: {
+    assistantId: string;
+    eventId: string;
   };
   personal_task_lifecycle: {
     action: string;

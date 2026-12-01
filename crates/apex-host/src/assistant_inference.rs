@@ -1,5 +1,6 @@
 //! Assistant conversation inference. Task execution stays in personal_worker.
-use apex_core::{Backend, ParticipantConfig, Reply, TurnRequest};
+use apex_core::work_steps::{StepKind, StepStatus, WorkStep};
+use apex_core::{Backend, ParticipantConfig, Progress, Reply, TurnRequest};
 
 /// A computer reply can wait on the user's app prompts and on slow apps.
 const COMPUTER_LIMIT_SECONDS: u64 = 15 * 60;
@@ -19,21 +20,45 @@ pub(crate) async fn reply(config: ParticipantConfig, request: TurnRequest, attac
         }
     }
     let computer=request.computer.is_some();
-    let limit=if computer {COMPUTER_LIMIT_SECONDS} else if matches!(config.backend,Backend::OpenAiCompatible{..}) {120} else {300};
+    let api = matches!(config.backend, Backend::OpenAiCompatible { .. });
+    let limit=if computer {COMPUTER_LIMIT_SECONDS} else if api {120} else {300};
     let context=apex_adapters::BuildContext { path:crate::agents::login_path(), attachment_roots, ..Default::default() };
     let participant=if computer {apex_adapters::build_computer_assistant(config,&context)?} else {apex_adapters::build_assistant(config,&context)?};
     use std::sync::atomic::{AtomicBool,Ordering::Relaxed};
     let (used,text_only)=(AtomicBool::new(false),AtomicBool::new(false));
     let admin=request.admin.clone();
+    // The tools-free API adapter has no tool progress. Report the actual
+    // provider request so an ordinary API reply still has live and saved work.
+    let report_api_request = |status| {
+        if let Some(listener) = admin.as_ref().filter(|_| api && !computer) {
+            listener.report(Progress::Work(&WorkStep {
+                key: "assistant-model-request".into(),
+                kind: StepKind::Other,
+                label: "Generate reply".into(),
+                detail: "Request a reply from the selected model.".into(),
+                status,
+                parent: None,
+                folder: None,
+                output: None,
+                exit_code: None,
+                duration_ms: None,
+                output_cut: false,
+            }));
+        }
+    };
+    report_api_request(StepStatus::Running);
     let reply=tokio::time::timeout(std::time::Duration::from_secs(limit),participant.respond_with_progress(request,&|update| {
-        // These are the turn's only tools, so any step but thinking is one of them.
-        if let apex_core::Progress::Work(step)=update {
-            if step.kind!=apex_core::work_steps::StepKind::Thinking {used.store(true,Relaxed);}
-            if step.key==crate::personal_worker::TEXT_ONLY_STEP {text_only.store(true,Relaxed);}
+        // Ordinary progress does not imply the turn was given computer tools.
+        if computer {
+            if let apex_core::Progress::Work(step)=update {
+                if step.kind!=apex_core::work_steps::StepKind::Thinking {used.store(true,Relaxed);}
+                if step.key==crate::personal_worker::TEXT_ONLY_STEP {text_only.store(true,Relaxed);}
+            }
         }
         if let Some(admin)=&admin {admin.report(update);}
     }))
         .await.map_err(|_|"The assistant provider timed out. You can retry or select another provider.".to_string())?
         .map_err(|error|error.to_string())?;
+    report_api_request(StepStatus::Done);
     Ok((reply,ComputerUse{used:used.into_inner(),text_only:text_only.into_inner()}))
 }

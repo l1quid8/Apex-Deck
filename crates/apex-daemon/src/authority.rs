@@ -46,6 +46,7 @@ pub fn command_needs(command: &Command) -> Need {
         ArtifactsLoad { .. } => Need::Paired,
         AnswersLoad { .. } => Need::Paired,
         RoomSteps { .. } => Need::Paired,
+        PersonalSteps { .. } => Need::Paired,
         AgentsDetect {} => Need::Paired,
         AgentModels { .. } => Need::Paired,
         // Public benchmark scores; the only fetches are two fixed addresses.
@@ -299,6 +300,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         ProjectMemoryPromote { .. } => None,
         PersonalList {} => None,
         PersonalGet { .. } => None,
+        PersonalSteps { .. } => None,
         PersonalCreate { .. } => None,
         PersonalSend { .. } => None,
         PersonalReact { .. } => None,
@@ -547,6 +549,7 @@ pub(crate) mod tests {
             ("monitor_message", true, json!({ "workspaceId": "w", "text": "t" })),
             ("monitor_pause", true, json!({ "workspaceId": "w", "paused": true })),
             ("personal_list", true, json!({})),
+            ("personal_steps", true, json!({ "assistantId": "asst-1", "eventId": "pe-1" })),
             ("personal_get", true, json!({ "assistantId": "asst-1" })),
             ("personal_avatar_options", true, json!({"owner":{"kind":"creation","hostId":"h","draftId":"d"}})),
             ("personal_avatar_generate", true, json!({"owner":{"kind":"creation","hostId":"h","draftId":"d"},"generationId":"g","editorToken":"e","providerProfileId":"p","modelId":"m","prompt":"robot"})),

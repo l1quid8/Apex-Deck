@@ -161,6 +161,7 @@ interface SavedProps {
   cached?: ReplySteps | null;
   /** Fetch the reply's saved steps; null or a rejection means they can't be shown. */
   load: () => Promise<ReplySteps | null>;
+  unavailableText?: string;
   renderText?: (text: string) => ReactNode;
   renderFinalText?: (text: string) => ReactNode;
   /** Final message text, shown immediately and deduplicated from a loaded ordered timeline. */
@@ -172,7 +173,7 @@ interface SavedProps {
 type Saved = { open: boolean; status: "idle" | "loading" | "ready" | "failed"; reply: ReplySteps | null };
 
 /** The quiet "83 steps" line under a finished reply; opens that reply's saved steps. */
-export function SavedSteps({ count, cached, load, renderText, renderFinalText, finalText, todoCount, todoCompleted }: SavedProps) {
+export function SavedSteps({ count, cached, load, unavailableText = "Steps aren't available for this reply.", renderText, renderFinalText, finalText, todoCount, todoCompleted }: SavedProps) {
   const [saved, setSaved] = useState<Saved>(() => ({ open: false, status: cached ? "ready" : "idle", reply: cached ?? null }));
   const click = () => {
     if (saved.open) { setSaved((s) => ({ ...s, open: false })); return; }
@@ -215,7 +216,7 @@ export function SavedSteps({ count, cached, load, renderText, renderFinalText, f
       {finalText !== undefined && <div className="work-steps-saved-final">{(renderFinalText ?? renderText)?.(displayFinal ?? finalText) ?? displayFinal}</div>}
       <button type="button" className="work-steps-toggle" aria-expanded={saved.open} onClick={click}>{label}</button>
       {saved.open && saved.status === "loading" && <p className="work-steps-note">Loading steps…</p>}
-      {saved.open && saved.status === "failed" && <p className="work-steps-note">Steps aren't available for this reply.</p>}
+      {saved.open && saved.status === "failed" && <p className="work-steps-note">{unavailableText}</p>}
       {reply && (reply.todo.length > 0 || reply.steps.length > 0 || reply.timeline?.length) && <WorkSteps turn={{ steps: reply.steps, todo: reply.todo, structured: true, ...(timelineForDisplay ? { timeline: timelineForDisplay } : {}), ...(reply.timeline_cut ? { timeline_cut: true } : {}), ...(reply.outcome ? { outcome: reply.outcome } : {}) }} live={false} initiallyOpen maxShown={Infinity} renderText={renderText} />}
       {reply && reply.dropped > 0 && <p className="work-steps-note">{reply.dropped} more steps weren't kept</p>}
     </div>

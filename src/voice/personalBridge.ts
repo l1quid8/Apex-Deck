@@ -59,7 +59,8 @@ export function createPersonalVoiceBridge(deps: {
       if (old) { await old.accepting; return { requestId: turn.requestId }; }
       const r: Request = { accepting: Promise.resolve(), done: false, canceled: false, seen: new Set() };
       requests.set(turn.requestId, r);
-      r.accepting = deps.send(turn.text, turn.requestId).then(result => { if (!result.eventId) throw Error('Host did not correlate the assistant reply'); r.eventId = result.eventId; emit(turn.requestId, 'started'); });
+      // Preserve the voice transport ID and identify the Host event as speech.
+      r.accepting = deps.send(turn.text, `voice:${turn.requestId}`).then(result => { if (!result.eventId) throw Error('Host did not correlate the assistant reply'); r.eventId = result.eventId; emit(turn.requestId, 'started'); });
       try { await r.accepting; watch(); void poll(); }
       catch (error) { r.done = true; throw error; }
       return { requestId: turn.requestId };

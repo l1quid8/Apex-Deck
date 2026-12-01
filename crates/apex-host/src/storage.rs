@@ -310,6 +310,7 @@ pub const MAX_SAVED_CARDS: usize = 500;
 /// Serialize writes, flush the replacement, then atomically replace the old
 /// document. A failed read is reported, never treated as an empty session.
 mod lifecycle;
+mod personal_steps;
 pub use lifecycle::ProjectEntry;
 
 pub struct Store {
@@ -2267,6 +2268,71 @@ mod tests {
         room.clear();
         store.save_room("source", &SavedRoom { mounts: vec![], cwd: None, snapshot: room.snapshot() }).unwrap();
         assert!(store.answers("source").unwrap().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn personal_steps_repair_a_torn_tail_and_preserve_complete_lines() {
+        use std::io::Write;
+
+        let root = temp();
+        let store = Store::new(root.clone());
+        let first = reply_steps("asst-1", 0, &["started"]);
+        let latest = reply_steps("asst-1", 0, &["retried"]);
+        let next = reply_steps("asst-1", 0, &["finished"]);
+        store.append_personal_steps("asst-1", "pe-1", &first).unwrap();
+        store.append_personal_steps("asst-1", "pe-1", &latest).unwrap();
+        let path = root.join("personal/asst-1.steps.jsonl");
+        let complete = std::fs::read(&path).unwrap();
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"\xff\n{\"eventId\":\"pe-2\",\"steps\":").unwrap();
+        drop(file);
+
+        let store = Store::new(root.clone());
+        assert_eq!(store.personal_steps("asst-1", "pe-1").unwrap(), Some(latest.clone()));
+        assert_eq!(store.personal_steps("asst-1", "pe-2").unwrap(), None);
+        store.append_personal_steps("asst-1", "pe-2", &next).unwrap();
+        assert_eq!(store.personal_steps("asst-1", "pe-1").unwrap(), Some(latest));
+        assert_eq!(store.personal_steps("asst-1", "pe-2").unwrap(), Some(next));
+        assert_eq!(store.personal_steps("asst-2", "pe-2").unwrap(), None);
+        let repaired = std::fs::read(&path).unwrap();
+        assert!(repaired.starts_with(&complete));
+        assert_eq!(repaired[complete.len()..].split_inclusive(|&byte| byte == b'\n').count(), 2);
+        assert!(repaired[complete.len()..].starts_with(b"\xff\n"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn personal_steps_command_reads_only_the_matching_published_reply() {
+        let root = temp();
+        let host = crate::Host::new(crate::HostPaths { data: root.clone(), downloads: None }, tokio::runtime::Handle::current());
+        let mut document: crate::personal::PersonalDocument = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "assistants": [{
+                "id": "asst-1", "hostId": "host", "name": "Alfred", "style": "", "profile": null,
+                "allowedFolders": [], "paused": false, "revision": 0, "createdAt": 0,
+                "counters": {"message": 1, "event": 1, "task": 0, "decision": 0},
+                "messages": [{"id": "pm-1", "role": "assistant", "kind": "chat", "text": "Finished", "at": 1, "eventId": "pe-1"}],
+                "events": [], "tasks": []
+            }]
+        })).unwrap();
+        host.store().save_personal(&document).unwrap();
+        let record = reply_steps("asst-1", 0, &["finished"]);
+        assert!(host.append_personal_steps("../elsewhere", "pe-1", &record).is_err());
+        assert!(host.append_personal_steps("asst-1", "../elsewhere", &record).is_err());
+        host.append_personal_steps("asst-1", "pe-1", &record).unwrap();
+        let command = |assistant: &str, event: &str| crate::Command::from_json(serde_json::json!({
+            "cmd": "personal_steps", "args": {"assistantId": assistant, "eventId": event}
+        })).unwrap();
+        let unavailable = "Steps are no longer available.".to_owned();
+        assert_eq!(host.call(command("asst-1", "pe-1")).await, Err(unavailable.clone()));
+
+        document.assistants[0].messages[0].step_count = Some(1);
+        host.store().save_personal(&document).unwrap();
+        assert_eq!(host.call(command("asst-1", "pe-1")).await, Ok(serde_json::to_value(record).unwrap()));
+        assert_eq!(host.call(command("asst-2", "pe-1")).await, Err(unavailable.clone()));
+        assert_eq!(host.call(command("asst-1", "pe-2")).await, Err(unavailable));
+        drop(host);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -200,26 +200,8 @@ impl Host {
         mut request: TurnRequest,
         roots: Vec<std::path::PathBuf>,
         outside: bool,
-    ) -> Result<ReasonOut, String> {
-        let weak = Arc::downgrade(self);
-        let (stream_owner, stream_event) = (owner.to_owned(), event_id.to_owned());
-        request.admin = Some(apex_core::AdminTurn::new(move |progress| {
-            let Some(host) = weak.upgrade() else { return };
-            let (kind, text) = match progress {
-                apex_core::Progress::Text(text) => ("text", text),
-                apex_core::Progress::Work(step) => ("work", step.label.as_str()),
-                _ => return,
-            };
-            if !text.is_empty() {
-                host.emit(crate::events::HostEvent::PersonalStream {
-                    assistant_id: stream_owner.clone(),
-                    event_id: stream_event.clone(),
-                    kind: kind.into(),
-                    text: Some(text.chars().take(4096).collect()),
-                    receipt: None,
-                });
-            }
-        }));
+    ) -> Result<(ReasonOut, bool), String> {
+        let action_reply = |out| Ok((out, true));
         let catalog = crate::personal_admin::admin_tool_schemas();
         let signatures: Vec<_> = catalog
             .iter()
@@ -242,7 +224,7 @@ impl Host {
                     // action in the final response.
                     response.text = json!({"reply":parse_reply(&response.text).reply}).to_string();
                 }
-                return Ok(response);
+                return Ok((response, step > 0));
             };
             let bytes =
                 request.system.len() + request.turns.iter().map(|t| t.content.len()).sum::<usize>();
@@ -269,10 +251,10 @@ impl Host {
             }
             let risk = tool_risk(&call.tool).ok_or("Unknown admin tool")?;
             if let Err(error) = crate::personal_admin::validate_call(&call) {
-                return Ok(ReasonOut::text(format!("Invalid {} request: {error}", call.tool)));
+                return action_reply(ReasonOut::text(format!("Invalid {} request: {error}", call.tool)));
             }
             if !a.admin_trust.allows(risk) {
-                return Ok(ReasonOut::text(
+                return action_reply(ReasonOut::text(
                     "The assistant’s current trust tier does not allow that action.",
                 ));
             }
@@ -309,7 +291,7 @@ impl Host {
                 match result {
                     Ok(value) if value["state"] == "completed" => {
                         if step == 7 || !self.admit_model_call(owner, event_id, &profile, false)? {
-                            return Ok(ReasonOut::text("The Host completed the requested action."));
+                            return action_reply(ReasonOut::text("The Host completed the requested action."));
                         }
                         seen_outside |= call.tool == "app.thread.read";
                         request.turns.push(apex_core::ViewTurn {
@@ -326,7 +308,7 @@ impl Host {
                         continue;
                     }
                     Ok(value) => {
-                        return Ok(ReasonOut::text(
+                        return action_reply(ReasonOut::text(
                             if let Some(task) = value["taskId"].as_str() {
                                 format!(
                                     "Submitted {task} to the Host. Its activity will appear here."
@@ -341,15 +323,15 @@ impl Host {
                     }
                     Err(error) if error == crate::personal_admin::ASSIGN_PROJECT => {
                         self.admin_assignment_offer(owner, event_id, &call.tool)?;
-                        return Ok(ReasonOut::text(error));
+                        return action_reply(ReasonOut::text(error));
                     }
-                    Err(error) => return Ok(ReasonOut::text(error)),
+                    Err(error) => return action_reply(ReasonOut::text(error)),
                 }
             }
             if risk != AdminToolRisk::Read
                 && (seen_outside || !crate::personal::permissions::full_access(&a))
             {
-                return Ok(ReasonOut::text("This action needs a direct request with the assistant’s saved Full runtime access."));
+                return action_reply(ReasonOut::text("This action needs a direct request with the assistant’s saved Full runtime access."));
             }
             // Settings accepted by the app can contain future fields such as
             // provider connections. Expose only native preferences to the model.
@@ -359,7 +341,7 @@ impl Host {
                         .any(|k| !matches!(k.as_str(), "terminal" | "confirmSteer" | "preview"))
                 })
             {
-                return Ok(ReasonOut::text(
+                return action_reply(ReasonOut::text(
                     "Use the native settings control to change that preference.",
                 ));
             }
@@ -367,7 +349,7 @@ impl Host {
                 .personal_admin_execute(owner, Some(event_id.into()), call.clone())
                 .await?;
             if !result.ok {
-                return Ok(ReasonOut::text(result.receipt.summary));
+                return action_reply(ReasonOut::text(result.receipt.summary));
             }
             let evidence = match call.tool.as_str() {
                 "app.agent.list" => {
@@ -386,13 +368,13 @@ impl Host {
             // Notebook text can contain outside instructions and keeps its provenance.
             seen_outside |= call.tool == "app.project.memory_list";
             if step == 7 {
-                return Ok(ReasonOut::text(format!(
+                return action_reply(ReasonOut::text(format!(
                     "Reached the action limit. Last action: {}",
                     result.receipt.summary
                 )));
             }
             if !self.admit_model_call(owner, event_id, &profile, false)? {
-                return Ok(ReasonOut::text(format!(
+                return action_reply(ReasonOut::text(format!(
                     "{}. A further model call needs approval.",
                     result.receipt.summary
                 )));
