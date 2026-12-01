@@ -489,8 +489,12 @@ pub(crate) fn turn_start_with(
     json!({ "method": "turn/start", "id": 2, "params": params })
 }
 
-fn execution_start(turn: &Turn<'_>, thread: &str, prompt: &str, plan_model: Option<&str>) -> Value {
+fn execution_start(turn: &Turn<'_>, thread: &str, prompt: &str, plan_model: Option<&str>, stop_on_approval: bool) -> Value {
     let mut message = turn_start_with(thread, prompt, turn.effort, plan_model);
+    if stop_on_approval && turn.access == Access::Read {
+        // Surface restricted operations to the rejecting print approver.
+        message["params"]["approvalPolicy"] = json!("untrusted");
+    }
     if turn.external_sandbox && matches!(turn.access, Access::Ask | Access::Edits) {
         // Deck already confines this child with namespaces, mounts, seccomp
         // and its network proxy. Codex's nested bwrap cannot create another
@@ -678,6 +682,12 @@ struct TurnApprover<'a> {
 
 #[async_trait::async_trait]
 impl Approver for TurnApprover<'_> {
+    fn stop_on_approval(&self) -> bool { self.inner.stop_on_approval() }
+
+    fn access_denied(&self, action: ProposedAction) {
+        self.inner.access_denied(action);
+    }
+
     async fn decide(&self, action: ProposedAction) -> Decision {
         let decision = self.inner.decide(action).await;
         if decision == Decision::ApproveAlways {
@@ -904,7 +914,8 @@ impl CodexLive {
         } else {
             None
         };
-        let mut message = execution_start(turn, thread, prompt, plan_model);
+        let start = |prompt: &str| execution_start(turn, thread, prompt, plan_model, approver.stop_on_approval());
+        let mut message = start(prompt);
         let mut active_turn_id: Option<String> = None;
         let mut completed_cleanly = false;
         let mut request_id = take_turn_id(&mut self.next_id);
@@ -947,7 +958,7 @@ impl CodexLive {
                         waiting_since = None;
                         follow_ups += 1;
                         let mut nudge =
-                            execution_start(turn, thread, follow_up_prompt(gave_up), plan_model);
+                            start(follow_up_prompt(gave_up));
                         completed_cleanly = false;
                         active_turn_id = None;
                         request_id = take_turn_id(&mut self.next_id);
@@ -2041,6 +2052,20 @@ cat > /dev/null"#;
     }
 
     #[test]
+    fn unattended_read_asks_before_restricted_operations_and_keeps_sandbox() {
+        let turn = Turn {
+            model: None, effort: None, service_tier: None, access: Access::Read,
+            cwd: None, plan: false, mcp_disabled: false, tools_disabled: false,
+            trusted_computer: false, external_sandbox: true,
+        };
+        assert_eq!(thread_start(&turn)["params"]["sandbox"], "read-only");
+        let request = execution_start(&turn, "t", "edit", None, true);
+        assert_eq!(request["params"]["approvalPolicy"], "untrusted");
+        assert!(request["params"].get("sandboxPolicy").is_none());
+        assert!(execution_start(&turn, "t", "read", None, false)["params"].get("approvalPolicy").is_none());
+    }
+
+    #[test]
     fn jailed_ask_turn_uses_external_sandbox_without_disabling_approval() {
         let mut turn = Turn {
             model: None, effort: None, service_tier: None, access: Access::Ask,
@@ -2048,18 +2073,18 @@ cat > /dev/null"#;
             trusted_computer: false, external_sandbox: true,
         };
         assert_eq!(thread_start(&turn)["params"]["approvalPolicy"], "untrusted");
-        assert_eq!(execution_start(&turn, "t", "go", None)["params"]["sandboxPolicy"],
+        assert_eq!(execution_start(&turn, "t", "go", None, false)["params"]["sandboxPolicy"],
             json!({"type":"externalSandbox", "networkAccess":"enabled"}));
         // Host execution and read-only turns retain Codex's own restrictions.
         turn.external_sandbox = false;
-        assert!(execution_start(&turn, "t", "go", None)["params"].get("sandboxPolicy").is_none());
+        assert!(execution_start(&turn, "t", "go", None, false)["params"].get("sandboxPolicy").is_none());
         turn.external_sandbox = true;
         for access in [Access::Read, Access::Full] {
             turn.access = access;
-            assert!(execution_start(&turn, "t", "go", None)["params"].get("sandboxPolicy").is_none());
+            assert!(execution_start(&turn, "t", "go", None, false)["params"].get("sandboxPolicy").is_none());
         }
         turn.access = Access::Edits;
-        assert_eq!(execution_start(&turn, "t", "go", None)["params"]["sandboxPolicy"]["type"], "externalSandbox");
+        assert_eq!(execution_start(&turn, "t", "go", None, false)["params"]["sandboxPolicy"]["type"], "externalSandbox");
     }
 
     #[test]

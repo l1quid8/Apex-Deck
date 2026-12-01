@@ -506,6 +506,7 @@ impl ClaudeProcess {
         send_prompt(&mut self.stdin, &message).await?;
 
         let mut reader = EventReader::new(OutputFormat::ClaudeStream, cwd);
+        reader.observe_read_restrictions = approver.stop_on_approval();
         // Set once the reply is written but helper agents it started are still
         // working. Their results arrive as a follow-up turn, which only happens
         // while the program's input stays open.
@@ -545,6 +546,11 @@ impl ClaudeProcess {
             };
             let Some(line) = next else { break };
             if let Ok(message) = serde_json::from_str::<Value>(&line) {
+                if approver.stop_on_approval() {
+                    if let Some(action) = denied_action(&reader, &message) {
+                        approver.access_denied(action);
+                    }
+                }
                 if self.retained && message["type"] == "result" {
                     self.cache.record(&message["usage"], last_request_start, Instant::now());
                 }
@@ -641,6 +647,7 @@ impl ClaudeProcess {
                 }
             }
             report(reader.push(&format!("{line}\n")), on_progress);
+            if let Some(action) = reader.restricted_action.take() { approver.access_denied(action); }
         }
         report(reader.finish(), on_progress);
         if gave_up {
@@ -856,9 +863,25 @@ pub async fn list_servers_passive(
     Ok(entries)
 }
 
+fn denied_action(reader: &EventReader, message: &Value) -> Option<ProposedAction> {
+    if message["type"] != "result" { return None; }
+    let denial = message["permission_denials"].as_array()?.first()?;
+    Some(reader.claude_action(denial["tool_name"].as_str()?, &denial["tool_input"]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_result_reports_native_denial_to_print_turn() {
+        let reader = EventReader::new(OutputFormat::ClaudeStream, None);
+        let frame = json!({"type":"result","permission_denials":[{"tool_name":"Bash","tool_input":{"command":"npm test"}}]});
+        let action = denied_action(&reader, &frame).unwrap();
+        assert_eq!(action.kind, ActionKind::Command);
+        assert_eq!(action.detail, "npm test");
+        assert!(denied_action(&reader, &json!({"type":"result"})).is_none());
+    }
 
     #[test]
     fn plan_exit_allow_carries_the_note_as_probed() {

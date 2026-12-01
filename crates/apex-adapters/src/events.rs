@@ -76,6 +76,8 @@ const MAX_ACTIVITY: usize = 120;
 
 pub(crate) struct EventReader {
     native_action: bool,
+    pub(crate) observe_read_restrictions: bool,
+    pub(crate) restricted_action: Option<ProposedAction>,
     format: OutputFormat,
     /// The workspace folder, so file paths can be shown relative to it.
     cwd: Option<String>,
@@ -149,6 +151,8 @@ impl EventReader {
     pub(crate) fn new(format: OutputFormat, cwd: Option<String>) -> Self {
         Self {
             native_action: false,
+            observe_read_restrictions: false,
+            restricted_action: None,
             format,
             cwd,
             partial: String::new(),
@@ -423,6 +427,9 @@ impl EventReader {
                     match block["type"].as_str() {
                         Some("tool_use") => {
                             let name = block["name"].as_str().unwrap_or("a tool");
+                            if self.observe_read_restrictions && self.restricted_action.is_none() {
+                                self.restricted_action = self.read_restricted_call(name, &block["input"]);
+                            }
                             let line = self.claude_activity(name, &block["input"]);
                             self.doing(line, steps);
                             // Kept until the tool reports whether the edit
@@ -763,6 +770,18 @@ impl EventReader {
             _ => return Vec::new(),
         };
         vec![FileChange::new(path, diff)]
+    }
+
+    /// Native calls hard-disabled by Read, as reported by Claude and Grok.
+    fn read_restricted_call(&self, name: &str, input: &Value) -> Option<ProposedAction> {
+        let tool = match name {
+            "run_terminal_command" => "Bash",
+            "search_replace" => "Edit",
+            "write" | "write_file" => "Write",
+            "AskUserQuestion" | "ask_user_question" | "Bash" | "Edit" | "Write" | "NotebookEdit" => name,
+            _ => return None,
+        };
+        Some(self.claude_action(tool, input))
     }
 
     /// What a Claude Code permission request is asking for, in a form the
@@ -1939,6 +1958,21 @@ mod tests {
         };
         assert_eq!(change.diff, "-hi\n-there\n+hello\n");
         assert!(reader.turn_over());
+    }
+
+    #[test]
+    fn blocked_shell_call_is_observed_before_provider_result() {
+        for tool in ["run_terminal_command", "Bash"] {
+            let mut reader = EventReader::new(OutputFormat::ClaudeStream, None);
+            reader.observe_read_restrictions = true;
+            let event = serde_json::json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"c","name":tool,"input":{"command":"npm test"}}
+            ]}});
+            let _ = reader.push(&format!("{event}\n"));
+            let action = reader.restricted_action.unwrap();
+            assert_eq!(action.kind, ActionKind::Command);
+            assert_eq!(action.detail, "npm test");
+        }
     }
 
     #[test]

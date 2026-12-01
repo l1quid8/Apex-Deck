@@ -1086,8 +1086,14 @@ impl ConcurrentRoom {
             interacted.store(true, Ordering::Relaxed);
             sink(event);
         };
-        let approver = RoomApprover { desk: &desk, id: &ticket.id, on_event: &approval_events };
-        let mut outcome = Room::interruptible(participant.as_ref(), request, request_stop.clone(), &progress, &approver).await;
+        let interactive = RoomApprover { desk: &desk, id: &ticket.id, on_event: &approval_events };
+        let unattended = crate::approval::PrintApprover { stop: &request_stop, action: Mutex::default() };
+        let approver: &dyn crate::Approver = if matches!(ticket.origin, Some((_, _, false))) {
+            &unattended
+        } else {
+            &interactive
+        };
+        let mut outcome = Room::interruptible(participant.as_ref(), request, request_stop.clone(), &progress, approver).await;
         if let (Some((_, original, source_seq)), Some(mut retry), Ok(first)) = (direct, retry_request, &outcome) {
             let step = crate::continuation::unfinished_step(original, &first.text);
             if let Some(step) = step.filter(|step| {
@@ -1110,7 +1116,7 @@ impl ConcurrentRoom {
                         "[Apex continuation] Carry out only the already requested step ({step}) using the original request's exact arguments and restrictions. Report the result or the blocker. Do not repeat completed work."
                     ) });
                     sink(RoomEvent::Activity { id: ticket.id.clone(), text: format!("Continuing: {step}") });
-                    outcome = Room::interruptible(participant.as_ref(), retry, request_stop.clone(), &progress, &approver).await;
+                    outcome = Room::interruptible(participant.as_ref(), retry, request_stop.clone(), &progress, approver).await;
                     if let Ok(reply) = &mut outcome {
                         if let Some(remaining) = crate::continuation::unfinished_step(original, &reply.text) {
                             reply.text.push_str(&format!("\n\nApex stopped after one continuation. Still outstanding: {remaining}."));
@@ -1145,7 +1151,12 @@ impl ConcurrentRoom {
         };
         room.set_reply_client_message(reply_id);
         let before_len = room.transcript().len();
-        let next = if cancelled {
+        let approval = unattended.action.into_inner().unwrap();
+        let next = if let Some(action) = approval {
+            room.append_deck_note(format!("Stopped: approval needed, no one to ask\n{}\n{}", action.title, action.detail), sink);
+            sink(RoomEvent::PrintApprovalRequired { action });
+            Vec::new()
+        } else if cancelled {
             desk.reject_for(&ticket.id);
             if let Ok(reply) = outcome {
                 if !reply.text.trim().is_empty() && reply.text.trim() != "[Interrupted]" {

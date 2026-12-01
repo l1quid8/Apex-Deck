@@ -484,6 +484,94 @@ mod tests {
         }
     }
 
+    struct AskingBot(ParticipantConfig, apex_core::ProposedAction);
+
+    #[async_trait]
+    impl Participant for AskingBot {
+        fn config(&self) -> &ParticipantConfig { &self.0 }
+        async fn respond(&self, _: TurnRequest, _: apex_core::DeltaSink<'_>) -> Result<Reply, apex_core::ParticipantError> {
+            unreachable!("test requires the approval path")
+        }
+        async fn respond_with_approvals(&self, _: TurnRequest, _: apex_core::ProgressSink<'_>,
+            approver: &dyn apex_core::Approver) -> Result<Reply, apex_core::ParticipantError> {
+            assert!(!approver.decide(self.1.clone()).await.approved());
+            Ok(Reply::text("declined"))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unattended_approval_stops_only_its_request_and_persists_despite_saved_rule() {
+        let data = temp_dir("approval");
+        let workspace = data.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let folder = std::fs::canonicalize(workspace).unwrap().to_string_lossy().into_owned();
+        // Tagged completion includes real Git checkpoints, which can be slow on Windows CI.
+        let watchdog = Duration::from_secs(60);
+        let host = Host::new(HostPaths { data: data.clone(), downloads: None }, tokio::runtime::Handle::current());
+        let config = apex_core::testing::ScriptedParticipant::new("bot", &[]).config().clone();
+        let other = apex_core::testing::ScriptedParticipant::new("other", &[]).config().clone();
+        host.room_create("thread".into(), vec![config.clone(), other.clone()], RoomOptions::default(), Some(folder.clone())).unwrap();
+        let handle = host.handle("thread").unwrap();
+        let action = apex_core::ProposedAction { kind: apex_core::ActionKind::Command,
+            title: "Run a command".into(), detail: "npm test".into(), expires_at: None, risky: false };
+        assert!(handle.test_approvals().allow_always(&config.id, &action));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut room = handle.room.lock().await;
+            assert!(room.replace_participant(Arc::new(AskingBot(config, action.clone()))));
+            assert!(room.replace_participant(Arc::new(BlockingBot { config: other, entered: entered.clone(),
+                release: release.clone(), seen: Default::default() })));
+        }
+        let start = |agent: &str| host.print_turn(Some(folder.clone()), Some("thread".into()), Some(agent.into()),
+            "hello".into(), None, vec![], Some(format!("run-{agent}")));
+        let mut events = host.events().subscribe();
+        start("other").await.unwrap();
+        tokio::time::timeout(watchdog, entered.notified()).await.expect("other bot never entered its turn");
+        start("bot").await.unwrap();
+        let mut saw_request = false;
+        tokio::time::timeout(watchdog, async {
+            loop {
+                let env = events.recv().await.unwrap();
+                if let HostEvent::Room { event: RoomEvent::VoiceEvent { client_turn_id, event, .. }, .. } = env.event {
+                    match *event {
+                        RoomEvent::ApprovalRequested { .. } => panic!("live approval card opened"),
+                        RoomEvent::PrintApprovalRequired { action: actual } => {
+                            assert_eq!(client_turn_id, "run-bot");
+                            assert_eq!(actual, action);
+                            saw_request = true;
+                        }
+                        RoomEvent::Stopped => {
+                            assert_eq!(client_turn_id, "run-bot");
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }).await.expect("approval did not stop the print turn");
+        assert!(saw_request);
+        let snapshot = host.store.room("thread").unwrap().unwrap().snapshot;
+        assert!(snapshot.transcript.iter().any(|m| m.text.contains("Stopped: approval needed, no one to ask") && m.text.contains("npm test")));
+        release.notify_one();
+        tokio::time::timeout(watchdog, async {
+            loop {
+                if let HostEvent::Room { event: RoomEvent::VoiceEvent { client_turn_id, event, .. }, .. } = events.recv().await.unwrap().event {
+                    if client_turn_id == "run-other" {
+                        match *event {
+                            RoomEvent::Idle => break,
+                            RoomEvent::Stopped => panic!("approval stopped the other turn"),
+                            RoomEvent::Failed { error, .. } => panic!("other turn failed: {error}"),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }).await.expect("other turn did not finish after release");
+        drop(host);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "apex-print-mode-{name}-{}-{}",
