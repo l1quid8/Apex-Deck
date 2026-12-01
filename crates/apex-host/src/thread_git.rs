@@ -576,12 +576,12 @@ impl ThreadGit {
     }
     /// A watcher can discover the PR or update its detail during delivery.
     /// Only the exact reviewed checkout, generation and builder receive the receipt.
-    pub(crate) fn mark_review_feedback(&self, room: &str, expected: &WorkflowKey, pr: u64, builder: &str) -> Result<bool,String> {
+    pub(crate) fn mark_review_feedback(&self, room: &str, expected: &WorkflowKey, pr: u64, builder: &str, turn_finished: bool) -> Result<bool,String> {
         self.edit(|rooms| {
             let Some(w) = rooms.get_mut(room).filter(|w| expected.matches(w) && w.builder == builder
                 && w.pr.is_none_or(|n| n == pr) && matches!(w.phase, Phase::Ready | Phase::Failed | Phase::Blocked | Phase::Cancelled))
                 else {return Ok(false)};
-            w.fix_requested = true;
+            if turn_finished { w.release_fix_turn(); } else { w.fix_requested = true; }
             Ok(true)
         })
     }

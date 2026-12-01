@@ -12,6 +12,14 @@ function installFixture(backend) {
   let phase = "blocked";
   window.reviewRequired = false;
   window.diffReads = 0;
+  const idleListeners = new Set();
+  const subscribe = backend.onRoomEvent.bind(backend);
+  backend.onRoomEvent = async cb => {
+    const off = await subscribe(cb);
+    idleListeners.add(cb);
+    return () => { idleListeners.delete(cb); off(); };
+  };
+  window.finishReviewTurn = () => idleListeners.forEach(cb => cb("room", { type: "idle" }));
   window.metadata = "first";
   window.reads = [];
   window.writes = [];
@@ -92,8 +100,7 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     await until("window.approval?.event === 'APPROVE'");
     assert.equal(await run("window.approval.number"), 7);
     await until("document.querySelector('.cr-file') && !document.querySelector('.cr-note').disabled");
-    await run("document.querySelector('.cr-file').open = false; window.before = window.diffReads; window.metadata = 'updated'");
-    await click('[aria-label="Refresh pull requests"]');
+    await run("document.querySelector('.cr-file').open = false; window.before = window.diffReads; window.metadata = 'updated'; window.finishReviewTurn()");
     await until("document.querySelector('.cr-content h2').textContent === 'updated'");
     assert.equal(await run("window.diffReads"), await run("window.before"));
     assert.equal(await run("document.querySelector('.cr-file').open"), false);

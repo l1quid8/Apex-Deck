@@ -1899,11 +1899,12 @@ impl Host {
             if error.lock().unwrap().is_some() { room.interrupt_client_message(request_id); }
             else { room.finish_client_message(request_id); }
         }
-        self.checkpoint_room(handle, id).await?;
+        let saved = self.checkpoint_room(handle, id).await;
         if let Some(key) = client_message_id.filter(|id| id.starts_with("triage-fix-")) {
             let _decision = self.triage.lock_room(id).await;
             self.thread_git.finish_fix_turn(id, &key)?;
         }
+        saved?;
         if let Some(why) = error.into_inner().unwrap() { return Err(why); }
         if !handle.runtime.busy() && !handle.deleted.load(Ordering::SeqCst) {
             if let Some(cwd) = handle.context.cwd.clone() {
@@ -7955,7 +7956,7 @@ done
             drop(competing_feedback);
             // The watcher discovered the PR while delivery was underway.
             t.host.thread_git.set_pr("r",&t.workflow().unwrap(),42).unwrap();
-            assert!(t.host.thread_git.mark_review_feedback("r",&shown,42,"a").unwrap());
+            assert!(t.host.thread_git.mark_review_feedback("r",&shown,42,"a",false).unwrap());
             drop(guard);
             let (review_result, card_result) = futures::join!(merge, card_merge);
             let error = review_result.err().expect("a reviewed merge must wait for the builder");

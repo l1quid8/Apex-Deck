@@ -463,7 +463,7 @@ impl Host {
             "Please address my review feedback on {repository} PR #{number} at {}:\n{body}",
             expected.head
         );
-        self.post_decision_turn(
+        let receipt = self.post_decision_turn(
             &room,
             text,
             apex_core::ParticipantId::new(&w.builder),
@@ -474,7 +474,8 @@ impl Host {
         .await?;
         if !self
             .thread_git
-            .mark_review_feedback(&room, &expected, number, &w.builder)?
+            .mark_review_feedback(&room, &expected, number, &w.builder,
+                matches!(receipt["state"].as_str(), Some("done" | "interrupted")))?
         {
             return Err(
                 "Feedback reached the builder, but the workflow changed. Refresh Triage Deck."

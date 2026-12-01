@@ -344,10 +344,20 @@ fn reviewed_card_cannot_merge_after_feedback_on_the_same_head() {
     f.store.finish_fix_turn("r", &receipt).unwrap();
     let next = f.key();
     assert_ne!(next.generation, key.generation);
-    assert!(f.store.mark_review_feedback("r", &next, 42, &w.builder).unwrap());
+    assert!(f.store.mark_review_feedback("r", &next, 42, &w.builder, false).unwrap());
     f.store.finish_fix_turn("r", &receipt).unwrap();
     assert!(f.store.get("r").unwrap().unwrap().fix_requested);
     f.store.finish_fix_turn("r", &format!("triage-fix-{}-{}", w.head, next.generation)).unwrap();
+    assert!(f.store.admit_ready("r", &f.key()).is_ok());
+}
+
+#[test]
+fn retry_after_completed_feedback_expires_the_receipt_without_blocking_merge() {
+    let f = Fixture::new();
+    let key = f.reviewed_key();
+    let builder = f.store.get("r").unwrap().unwrap().builder;
+    assert!(f.store.mark_review_feedback("r", &key, 42, &builder, true).unwrap());
+    assert_ne!(key.generation, f.key().generation);
     assert!(f.store.admit_ready("r", &f.key()).is_ok());
 }
 

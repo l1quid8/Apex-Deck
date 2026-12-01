@@ -30,6 +30,15 @@ function ProjectReview({ backend, cwd, mobile, onClose, onOpenRoom }: Props) {
   const touch = useRef(0);
   const items = queue?.items ?? [];
   const pr = items.find(row => row.number === selection) ?? items.find(row => row.needsAttention) ?? items[0];
+  useEffect(() => {
+    const room = pr?.roomId;
+    if (!room) return;
+    let active = true;
+    const subscription = backend.onRoomEvent((id, event) => {
+      if (active && id === room && event.type === "idle") void refreshAfterReview(backend, cwd);
+    }).catch(() => undefined);
+    return () => { active = false; void subscription.then(off => off?.()); };
+  }, [backend, cwd, pr?.roomId]);
   const index = pr ? items.indexOf(pr) : -1;
   const filtered = items.filter(item => {
     if (filter === "Agent PRs") return !!item.roomId;
