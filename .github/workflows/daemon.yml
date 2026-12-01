@@ -173,6 +173,10 @@ jobs:
           cache-on-failure: true
       - name: Test apex-core, apex-adapters and apex-host
         if: ${{ !cancelled() }}
+        # The unoptimized Host dispatcher alone can use over 1 MiB per poll.
+        # Leave room for its caller and the Tokio test runtime on Windows.
+        env:
+          RUST_MIN_STACK: "8388608"
         run: cargo test --locked --no-fail-fast -p apex-core -p apex-adapters -p apex-host
       - name: Test provenance platform boundary
         if: ${{ !cancelled() }}

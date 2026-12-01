@@ -74,6 +74,7 @@ struct Ticket {
     previous: Ready,
     release: Option<oneshot::Sender<()>>,
     origin: Option<(String, Arc<AtomicBool>, bool)>,
+    copy_preflight: Option<Result<PathBuf, String>>,
 }
 impl Drop for Ticket {
     fn drop(&mut self) {
@@ -170,7 +171,7 @@ pub struct CopyGrant {
 }
 pub trait CopyProvider: Send + Sync {
     fn copy_for<'a>(&'a self, id: &'a ParticipantId) -> BoxFuture<'a, Result<PathBuf, String>>;
-    fn turn_finished<'a>(&'a self, id: &'a ParticipantId, cancelled: bool) -> BoxFuture<'a, ()>;
+    fn turn_finished<'a>(&'a self, id: &'a ParticipantId, cancelled: bool, stop: Arc<AtomicBool>) -> BoxFuture<'a, ()>;
     fn active_copy<'a>(&'a self, _id: &'a ParticipantId) -> BoxFuture<'a, Option<CopyGrant>> {
         Box::pin(async move { None })
     }
@@ -321,6 +322,7 @@ impl ConcurrentRoom {
             origin: None,
             grant: None,
             print_editor: None,
+            copy_preflight: None,
         }
     }
     pub async fn begin_post(
@@ -753,13 +755,47 @@ impl ConcurrentRoom {
                             request.access != Some(Access::Read)
                                 || (request.plan && batch.access_override != Some(Access::Read) && participant.config().access != Access::Read)
                         }));
+                    // Acquire the checkout once for this batch, then let writers
+                    // work in their isolated copies together. A writer that cannot
+                    // get a copy still uses the room editor reservation/read-only
+                    // fallback inside `run_one`.
                     let write_turns = async {
-                        let mut ids = Vec::new();
-                        for (index, (ticket, prepared)) in writers {
+                        let mut admitted = Vec::with_capacity(writers.len());
+                        for (index, (mut ticket, prepared)) in writers {
                             let prepared = self.admit_writer(&ticket, &batch, &mut write_lease, prepared).await;
-                            ids.push((index, self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs).await));
+                            if ticket.grant.is_none()
+                                && self.room.lock().await.configs().len() > 1
+                                && prepared.as_ref().is_some_and(|(participant, request, _, _)| {
+                                    !request.plan
+                                        && request.access != Some(Access::Read)
+                                        && participant.config().access != Access::Read
+                                })
+                            {
+                                if let Some(provider) = &self.copies {
+                                    if provider.active_copy(&ticket.id).await.is_none() {
+                                        ticket.copy_preflight = Some(provider.copy_for(&ticket.id).await);
+                                    }
+                                }
+                            }
+                            admitted.push((index, ticket, prepared));
                         }
-                        ids
+                        let has_fallback_writer = admitted.iter().any(|(_, ticket, _)| {
+                            ticket.copy_preflight.as_ref().is_some_and(Result::is_err)
+                        });
+                        if has_fallback_writer {
+                            let mut results = Vec::with_capacity(admitted.len());
+                            for (index, ticket, prepared) in admitted {
+                                results.push((index, self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs).await));
+                            }
+                            results
+                        } else {
+                        futures::future::join_all(admitted.into_iter().map(|(index, ticket, prepared)| {
+                            let batch = &batch;
+                            async move {
+                                (index, self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs).await)
+                            }
+                        })).await
+                        }
                     };
                     let read_turns = futures::future::join_all(readers.into_iter().map(|(index, (ticket, prepared))| {
                         let batch = &batch;
@@ -776,16 +812,45 @@ impl ConcurrentRoom {
                         wave_produced.extend(produced);
                     }
                 } else {
+                    let mut scheduled: Vec<_> = tickets.into_iter().zip(prepared).collect();
+                    for (ticket, prepared) in &mut scheduled {
+                        if ticket.grant.is_none()
+                            && self.room.lock().await.configs().len() > 1
+                            && prepared.as_ref().is_some_and(|(participant, request, _, _)| {
+                                !request.plan
+                                    && request.access != Some(Access::Read)
+                                    && participant.config().access != Access::Read
+                            })
+                        {
+                            if let Some(provider) = &self.copies {
+                                if provider.active_copy(&ticket.id).await.is_none() {
+                                    ticket.copy_preflight = Some(provider.copy_for(&ticket.id).await);
+                                }
+                            }
+                        }
+                    }
+                    let has_fallback_writer = scheduled.iter().any(|(ticket, _)| {
+                        ticket.copy_preflight.as_ref().is_some_and(Result::is_err)
+                    });
+                    if has_fallback_writer {
+                        // A failed copy means at least one writer will use the
+                        // shared editor; serialize the whole set to preserve Full access.
+                        for (ticket, prepared) in scheduled {
+                            let (ids, produced) = self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs).await;
+                            next.extend(ids);
+                            wave_produced.extend(produced);
+                        }
+                    } else {
                     for (ids, produced) in futures::future::join_all(
-                        tickets
+                        scheduled
                             .into_iter()
-                            .zip(prepared)
                             .map(|(t, p)| self.run_one(t, p, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs)),
                     )
                     .await
                     {
                         next.extend(ids);
                         wave_produced.extend(produced);
+                    }
                     }
                 }
                 batch.hop_seqs.extend(wave_produced);
@@ -807,7 +872,9 @@ impl ConcurrentRoom {
                 }
             }
             hops += 1;
-            batch.sequential = true;
+            // Keep the caller's scheduling policy for mentioned hops. In
+            // particular, Everyone fan-out stays concurrent while RoundRobin
+            // and explicit sequential batches retain their ordering.
             batch.tickets = unique
                 .into_iter()
                 .filter_map(|id| {
@@ -1004,7 +1071,11 @@ impl ConcurrentRoom {
             Some(grant) => Some(grant),
             None if ticket.grant.is_none() && !request.plan && request.access != Some(Access::Read) => match &self.copies {
                 Some(provider) if self.room.lock().await.configs().len() > 1 => {
-                    match provider.copy_for(&ticket.id).await {
+                    let copy_result = match ticket.copy_preflight.take() {
+                        Some(result) => result,
+                        None => provider.copy_for(&ticket.id).await,
+                    };
+                    match copy_result {
                         Ok(path) => Some(CopyGrant { path, task_branch: None }),
                         Err(reason) => { copy_refused = Some(reason); None }
                     }
@@ -1248,11 +1319,6 @@ impl ConcurrentRoom {
         }
         let mut room = self.room.lock().await;
         let cancelled = request_stop.load(Ordering::SeqCst);
-        if is_copy_turn {
-            if let Some(copies) = &self.copies {
-                copies.turn_finished(&ticket.id, cancelled).await;
-            }
-        }
         desk.reject_for(&ticket.id);
         room.record_changes(changes.into_inner().unwrap());
         let reply_id = match &ticket.origin {
@@ -1280,6 +1346,14 @@ impl ConcurrentRoom {
         let produced = room.transcript()[before_len..].iter().map(|m| m.seq).collect();
         room.set_reply_client_message(None);
         drop(editor);
+        drop(room);
+        // Mentions are returned only after this turn's copy has finished
+        // folding, so the next worker snapshots the latest main folder.
+        if is_copy_turn {
+            if let Some(copies) = &self.copies {
+                copies.turn_finished(&ticket.id, cancelled, request_stop.clone()).await;
+            }
+        }
         sink(RoomEvent::ParticipantIdle {
             id: ticket.id.clone(),
         });
