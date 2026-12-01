@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phoneHandoffTasks } from '../src/phone/taskFeed.ts';
+import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phoneHandoffTasks, handoffQuestionThread } from '../src/phone/taskFeed.ts';
 const owner = {hostId:'local',workspaceId:'p',cwd:'/p',conversationId:'c'};
 const task = {id:'t',owner,workspaceId:'p',status:'ready_for_review',revision:2,originalRequest:'Review result',updatedAtMs:10};
 function fixture() {
@@ -68,9 +68,10 @@ test('phone Tasks uses the shared list, complete detail, and owner-qualified thr
  detail.props.onOpenProject({workspaceId:'p'});
  assert.deepEqual(calls.slice(1),[['create',rows[0],{workspaceId:'p'},{id:'worker'}],['project',rows[0],{workspaceId:'p'}]]);
  const app=await readFile(new URL('../src/phone/PhoneApp.tsx',import.meta.url),'utf8');
- assert.match(app,/\[CheckCircle, "Tasks", "tasks"\]/);
- assert.match(app,/item === "tasks" && taskAttention/);
- assert.match(app,/\[Command, "Agents", "agents"\], \[Terminal, "Code", "code"\], \[MessageSquare, "Threads", "threads"\], \[CheckCircle, "Tasks", "tasks"\], \[Folder, "Library", "library"\]/);
+ assert.match(app,/\[MessageSquare, "Alfred", "alfred"\], \[MessageSquare, "Threads", "threads"\], \[More, "More", "more"\]/);
+ assert.match(app,/const moreAttention = taskAttention \|\| terminalNeedsAnswer/);
+ const more=await readFile(new URL('../src/phone/PhoneMore.tsx',import.meta.url),'utf8');
+ assert.match(more,/item: "tasks", title: "Tasks"/);
 });
 
 test('phone shares personal todos and scheduled rows with the same owner and revision',()=>{
@@ -100,4 +101,11 @@ test('phone conversation projects only its selected assistant tasks and wires sh
  const phoneFrame = app.slice(app.indexOf('<div className="phone-frame">'), app.indexOf('{assistantWorkspace && assistantWorkspaceHost'));
  assert.match(phoneFrame, /<main className="ph-alfred" inert=\{covered\}>[\s\S]*?\{showAlfredConversation && handoffDetail && <Sheet/, 'task sheet and its inert conversation share the phone frame');
  assert.doesNotMatch(phoneFrame, /className="apex-agent-backdrop"/);
+});
+
+test('an Alfred handoff waiting on you opens its thread; other handoffs open details',()=>{
+  assert.equal(handoffQuestionThread({status:'needs_you',executionThreadId:'room-qa'}),'room-qa');
+  assert.equal(handoffQuestionThread({status:'needs_you',executionThreadId:null}),null,'no thread yet: details');
+  for (const status of ['running','proposed','ready_for_review','failed','done']) assert.equal(handoffQuestionThread({status,executionThreadId:'room-qa'}),null,status);
+  assert.equal(handoffQuestionThread(undefined),null);
 });

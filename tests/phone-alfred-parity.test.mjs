@@ -211,19 +211,13 @@ test('phone Alfred shows live and saved steps and sends suggestions in the curre
         await wait(() => document.querySelectorAll('[data-message-id="finished"] .reply-next-step').length === 3);
         assert.equal(await run(() => document.querySelectorAll('[data-message-id="latest"] .reply-next-step').length), 0);
         await run(() => window.fixture.type('Keep my draft'));
+        // v39: a Next step goes into the box after what you typed, to edit before sending.
+        await run(() => document.querySelector('.reply-next-step').click());
+        await wait(() => document.querySelector('textarea').value === 'Keep my draft Run checks');
+        await wait(() => document.activeElement === document.querySelector('textarea'));
+        assert.deepEqual(await run(() => window.fixture.sent), ['Check the tests next'], 'tapping a Next step sends nothing');
         await run(() => {
           const f = window.fixture;
-          f.sendPending = new Promise(resolve => { f.finishSend = resolve; });
-          const chip = document.querySelector('.reply-next-step');
-          chip.click();
-          chip.click();
-        });
-        await wait(() => window.fixture.sent.length === 2);
-        assert.deepEqual(await run(() => window.fixture.sent), ['Check the tests next', 'Run checks']);
-        assert.equal(await run(() => document.querySelector('textarea').value), 'Keep my draft');
-        await run(() => {
-          const f = window.fixture;
-          f.finishSend();
           const oldHostReply = { id: 'old', at: 4, role: 'assistant', kind: 'chat', text: 'No feed on this host' };
           f.render([], false, true, undefined, [...f.messages, oldHostReply]);
         });

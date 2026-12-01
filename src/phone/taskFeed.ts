@@ -78,3 +78,10 @@ export function phoneHandoffTasks(rows: readonly WorkspaceTaskRow[], registry: A
     return entry?.snapshot ? assistantTasksForOwner(entry.snapshot, row.owner).filter(task => task.id === row.taskId) : [];
   });
 }
+
+/** Alfred Dot continuity: a handoff whose worker is waiting on you opens its
+ *  thread, where the question card waits above the composer. Anything else
+ *  keeps opening the task details. */
+export function handoffQuestionThread(task: Pick<AssistantTask, 'status' | 'executionThreadId'> | undefined): string | null {
+  return task?.status === 'needs_you' && task.executionThreadId ? task.executionThreadId : null;
+}

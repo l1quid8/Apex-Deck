@@ -12,6 +12,7 @@ import { assistantHistoryTexts } from "./composerHistory";
 import { PersonalAlwaysPermission } from './PersonalApprovalActions';
 import { PersonalTaskTiming } from './PersonalTaskTiming';
 import { ReplyNextSteps } from './ReplyNextSteps';
+import { stepDraft } from './phone/stepDraft';
 import { useSuggestionsMode } from './useSuggestionsMode';
 import { SavedSteps } from './WorkSteps.tsx';
 import { assistantConversationMessages, type AssistantConversationMessage } from './assistantConversation';
@@ -490,6 +491,13 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       try { await personal.send(text); }
       finally { sending.current = false; }
     });
+  };
+  // On the phone a Next step goes into the box after anything already typed,
+  // so it can be edited before sending (the thread composer does the same).
+  const fillSuggestion = (prompt: string) => {
+    const next = stepDraft(text, prompt);
+    setText(next); setCaret(next.length);
+    requestAnimationFrame(() => { const input = composerInput.current; if (!input) return; input.focus(); input.setSelectionRange(next.length, next.length); });
   };
   const exportConversation = (format: 'markdown' | 'json') => {
     const payload = format === 'json'
@@ -1033,7 +1041,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
               <SavedSteps count={item.stepCount} unavailableText="Steps are no longer available." load={() => personal.readSteps!(eventId)} />}
             {!!nextSteps?.length && <ReplyNextSteps disabled={busy || assistant?.paused}
               offer={{ by: personal!.name, pending: false, steps: nextSteps.map(text => ({ label: text, prompt: text })) }}
-              onStep={step => sendSuggestion(step.prompt)} />}
+              onStep={step => phone ? fillSuggestion(step.prompt) : sendSuggestion(step.prompt)} />}
           </>;
           const personalActions = (item.role === 'human' || item.role === 'assistant') ? <ApexAgentMessageActions compact={phone} mine={item.role === 'human'} text={item.text} at={item.at} stateKey={messageStateKey(assistant!.hostId, PERSONAL, item.id)} onRetry={item.role === 'assistant' ? () => personal!.send(retryMessageText(item.text)) : undefined} onRevert={item.role === 'human' ? () => restoreMessage(PERSONAL, item.text) : undefined} reactions={item.reactions} disabled={busy || !!personal?.offline} onReply={!attachmentLane || attachmentLane === PERSONAL ? () => {
             addReplyQuote({ messageId: item.id, author: item.role === 'human' ? 'You' : personal!.name, text: item.text, laneId: PERSONAL });

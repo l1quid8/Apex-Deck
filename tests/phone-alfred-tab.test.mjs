@@ -79,10 +79,16 @@ async function scenario(url) {
     }
     throw Error('Timed out on ' + fn + '\n' + await run(() => document.body.innerText));
   }
+  async function openFromMore(name) {
+    await run(() => [...document.querySelectorAll('.ph-tabs button')].find(button => button.textContent === 'More').click());
+    await wait(() => document.querySelector('.ph-more-tile'));
+    await win.webContents.executeJavaScript(`[...document.querySelectorAll('.ph-more-tile')].find(tile => tile.querySelector('strong').textContent === ${JSON.stringify(name)}).click()`);
+  }
   try {
     await win.loadURL(url);
     await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.textContent === 'Threads');
     assert.equal(await run(() => [...document.querySelectorAll('.ph-tabs button')].some(button => button.textContent === 'Alfred')), true, 'Alfred is a bottom tab');
+    assert.deepEqual(await run(() => [...document.querySelectorAll('.ph-tabs button')].map(button => button.textContent)), ['Alfred', 'Threads', 'More'], 'three bottom buttons, as in v39');
 
     await run(() => [...document.querySelectorAll('.ph-tabs button')].find(button => button.textContent === 'Alfred').click());
     await wait(() => document.querySelector('.ph-alfred [aria-label="Message Alfred"]'));
@@ -121,25 +127,23 @@ async function scenario(url) {
     await wait(() => !document.querySelector('dialog[open]'));
     assert.equal(await run(() => document.querySelector('[aria-label="Message Alfred"]').value), 'Keep this draft');
 
-    await run(() => {
-      [...document.querySelectorAll('.ph-tabs button')].find(button => button.textContent === 'Agents').click();
-    });
+    await openFromMore('Agents');
     await wait(() => document.querySelector('.ph-assistant-row .ph-srow:not(:disabled)'));
     await run(() => document.querySelector('.ph-assistant-row .ph-srow').click());
     await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.textContent === 'Alfred');
     assert.equal(await run(() => document.querySelector('[aria-label="Message Alfred"]').value), 'Keep this draft');
     await run(() => document.querySelector('[aria-label="Message Alfred"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
-    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.textContent === 'Agents');
+    await wait(() => document.querySelector('.ph-head h1')?.textContent === 'Agents');
+    assert.equal(await run(() => document.querySelector('.ph-tabs button.on')?.textContent), 'More', 'More stays lit on screens it opens');
 
-    await run(() => [...document.querySelectorAll('.ph-tabs button')].find(button => button.textContent === 'Tasks').click());
+    await openFromMore('Tasks');
     await wait(() => document.querySelector('[aria-label="Open Alfred"]'));
     await run(() => document.querySelector('[aria-label="Open Alfred"]').click());
     await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.textContent === 'Alfred');
 
-    await run(() => {
-      [...document.querySelectorAll('.ph-tabs button')].find(button => button.textContent === 'Library').click();
-      window.openAssistantNotification('maya');
-    });
+    await openFromMore('Library');
+    await wait(() => document.querySelector('.ph-head h1')?.textContent === 'Library');
+    await run(() => window.openAssistantNotification('maya'));
     await wait(() => document.querySelector('.ph-alfred [aria-label="Message Maya"]'));
     assert.equal(await run(() => document.querySelector('[aria-label="Message Maya"]').value), '', 'a notification selects the exact assistant with its own draft');
 

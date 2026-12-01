@@ -28,6 +28,15 @@ On the iPhone, Alfred has his own bottom tab that looks and behaves like the v39
 
 Slices 1, 1b, 2–4 are UI-only and can ship one at a time. Slice 5 waits for its own plan.
 
+### Completion pass (2026-11-30, after Asstra's v39 audit)
+
+Three v39 behaviours the slices above missed, built together:
+
+- **Navigation (board 5).** The bottom bar is three buttons, **Alfred · Threads · More**. More is a grid of four tiles (Agents, Code, Tasks, Library) that open the same screens their tabs opened; Code keeps hold-to-switch on its tile. More stays lit on those screens and carries the amber dot when Tasks or a terminal need you. Search is not a tile: the phone has no Search screen yet.
+- **Next steps fill the box (`stepDraft`).** On the phone, tapping one of Alfred's Next steps adds it after anything already typed and puts the cursor in the box; nothing is sent. The desktop keeps sending.
+- **Continuity (boards 6–9).** An Alfred handoff whose task is `needs_you` and has an execution thread opens that thread, where the question card already waits above the composer; Back returns to Alfred with the draft. Other handoffs still open task details. Lock-screen pushes for Alfred already exist (`personal_worker/push.rs`, opens Alfred); lock-screen *action buttons* (answer without opening) need native notification categories and stay a follow-up.
+
+
 ## Available Host feeds (slice 1b)
 
 - `personal_send` saves an incoming event immediately. The personal worker processes one reply per assistant at a time. The Alfred composer uses the shared phone queue copy while the online Host reports a reply in progress.

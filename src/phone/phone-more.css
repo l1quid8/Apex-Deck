@@ -1,0 +1,31 @@
+/* More grid (Alfred Dot v39 board 5): four tiles in two columns. */
+.ph-more-intro { margin: 4px 2px 14px; color: var(--muted); font-size: 13px; }
+.ph-more-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.ph-app .ph-more-tile {
+  position: relative;
+  height: 118px;
+  border-radius: 28px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: flex-start;
+  box-sizing: border-box;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.ph-more-words { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ph-more-words strong { font-size: 17px; font-weight: 500; }
+.ph-more-words small { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.ph-more-words small.ph-more-needs { color: var(--amber); }
+.ph-more-mint svg { color: var(--mint); }
+.ph-more-cyan svg { color: var(--brand-cyan); }
+.ph-more-amber svg { color: var(--amber); }
+.ph-more-plain svg { color: var(--text); }
+.ph-more-tile .ph-more-dot { top: 16px; right: 18px; }

@@ -53,7 +53,7 @@ export function PhoneLibrary({ machines, threads, workspaces, onOpenThread }: Pr
             setNotes((all) => ({ ...all, [machine.id]: phoneLibraryNote(machine.name, new Error("not connected")) }));
             return;
           }
-          setItems((all) => [...all.filter((i) => i.machine !== machine.id), ...list.map((i) => ({ ...i, machine: machine.id }))]);
+          setItems((all) => [...all.filter((i) => i.machine !== machine.id), ...(list ?? []).map((i) => ({ ...i, machine: machine.id }))]);
         }, (error) => {
           if (!live) return;
           setItems((all) => all.filter((i) => i.machine !== machine.id));
