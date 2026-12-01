@@ -62,9 +62,9 @@ test('readReplySteps drops damaged steps and rejects damaged records', () => {
   assert.equal(readReplySteps(null), null);
   assert.equal(readReplySteps('x'), null);
   assert.equal(readReplySteps({ by: 'null', seq: 1, steps: 'no', todo: [], dropped: 0 }), null);
-  const r = readReplySteps({ by: 'null', seq: 4, steps: [step('a'), { key: 'b' }, step('c', { kind: 'weird' })], todo: [{ text: 't', status: 'pending' }, { text: 1 }], dropped: 2 });
+  const r = readReplySteps({ by: 'null', seq: 4, steps: [step('a'), { key: 'b' }, step('c', { kind: 'weird' })], todo: [{ text: 't', status: 'pending' }, { text: 'Retry network', status: 'failed' }, { text: 1 }], dropped: 2 });
   assert.deepEqual(r.steps.map((s) => s.key), ['a']);
-  assert.equal(r.todo.length, 1);
+  assert.deepEqual(r.todo, [{ text: 't', status: 'pending' }, { text: 'Retry network', status: 'failed' }]);
   assert.equal(r.dropped, 2);
 });
 

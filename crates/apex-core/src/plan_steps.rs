@@ -147,7 +147,7 @@ impl PlanRun {
                 continue;
             }
             step.state = match item.status {
-                TodoStatus::Pending => PlanStepState::Open,
+                TodoStatus::Pending | TodoStatus::Failed => PlanStepState::Open,
                 TodoStatus::InProgress => PlanStepState::Active,
                 TodoStatus::Completed => PlanStepState::Done,
                 TodoStatus::Cancelled => PlanStepState::Cancelled,

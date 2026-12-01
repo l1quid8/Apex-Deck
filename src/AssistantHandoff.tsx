@@ -167,7 +167,7 @@ const HandoffPopoverImpl = forwardRef<HTMLDivElement, PopoverProps>(function Han
               key={step.index}
               type="button"
               className={`assistant-handoff-cell ${step.state}${selectedIndex === step.index ? ' is-selected' : ''}`}
-              aria-label={`Step ${step.index}${step.state === 'done' ? ' done' : step.state === 'active' ? ' active' : step.state === 'cancelled' ? ' cancelled' : ''}`}
+              aria-label={`Step ${step.index}${step.state === 'done' ? ' done' : step.state === 'active' ? ' active' : step.state === 'cancelled' ? ' cancelled' : step.state === 'failed' ? ' failed' : ''}`}
               onClick={() => setSelectedIndex(step.index)}
             />
           ))}
@@ -176,7 +176,7 @@ const HandoffPopoverImpl = forwardRef<HTMLDivElement, PopoverProps>(function Han
 
       {selectedStep && (
         <div className="assistant-handoff-step-detail">
-          <div className="assistant-handoff-step-title">Step {selectedStep.index}{selectedStep.state === 'done' ? ' · done' : selectedStep.state === 'active' ? ' · running' : selectedStep.state === 'cancelled' ? ' · cancelled' : ' · queued'}</div>
+          <div className="assistant-handoff-step-title">Step {selectedStep.index}{selectedStep.state === 'done' ? ' · done' : selectedStep.state === 'active' ? ' · running' : selectedStep.state === 'cancelled' ? ' · cancelled' : selectedStep.state === 'failed' ? ' · failed' : ' · queued'}</div>
           {selectedStep.text && <div className="assistant-handoff-step-text">{selectedStep.text}</div>}
           {!selectedStep.text && <div className="assistant-handoff-step-text">No output recorded for this step.</div>}
         </div>
