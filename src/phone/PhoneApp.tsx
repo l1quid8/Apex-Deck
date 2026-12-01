@@ -3342,7 +3342,7 @@ export function PhoneApp() {
   return (
     <div className="ph-app" data-rev={tick} data-chip-style={chipStyle}>
       <div className="phone-frame">
-        {!inChat && !showAlfredConversation && (
+        {!inChat && !showAlfredConversation && tab !== "review" && (
           <header className="ph-head" inert={covered}>
             {tab === "app-permissions"
               ? <BackButton label="Unified Computer Use" onClick={() => setTab("computer")} />
@@ -3356,8 +3356,6 @@ export function PhoneApp() {
               ? <BackButton label={tabName(settingsReturn.current)} onClick={() => setTab(settingsReturn.current)} />
               : tab === "machines"
               ? <BackButton label={tabName(machinesReturn.current)} onClick={() => { setOpenId(null); setSheet(null); setTab(machinesReturn.current); }} />
-              : tab === "review"
-              ? <BackButton label="More" onClick={() => setTab("more")} />
               : tab === "code" && terminalViewing
               ? <BackButton label="Code" onClick={() => setTerminalHomeSignal((n) => n + 1)} />
               : <h1 className="ph-large"><img className="ph-mark" src="/branding/mark.svg" alt="" width="26" height="26" />{tabName(tab)}</h1>}
@@ -3840,7 +3838,7 @@ export function PhoneApp() {
             setTab("threads"); setOpenHost(host); setOpenId(room);
           }} />
         <ReviewAttentionWatch hosts={hosts.filter(host => linkOf(host.machine.id)?.status === "online")} workspaces={workspaces} onAttention={setReviewAttention} />
-        {!inChat && <nav className="ph-tabs" aria-label="Sections" inert={covered}>
+        {!inChat && tab !== "review" && <nav className="ph-tabs" aria-label="Sections" inert={covered}>
           {([["alfred", "Alfred"], ["threads", "Threads"], ["more", "More"]] as const).map(([item, label]) => {
             const selected = item === "more" ? inMore : litTab === item;
             const attention = item === "more" && moreAttention;

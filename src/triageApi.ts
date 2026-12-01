@@ -6,6 +6,9 @@ export type TriageReviewEvent = 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES';
 export interface TriagePull {
   number: number;
   title: string;
+  description?: string;
+  builderName?: string | null;
+  mergeReady?: boolean;
   url: string;
   branch: string;
   base: string;
@@ -15,6 +18,7 @@ export interface TriagePull {
   author: string;
   draft: boolean;
   checks: 'passed' | 'failed' | 'pending' | 'unknown';
+  checkDetails?: { total: number; passed: number; failed: number; firstFailedName: string | null } | null;
   review: string;
   mergeState: string;
   updatedAt: string;

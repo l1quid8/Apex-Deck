@@ -26,10 +26,13 @@ function installFixture(backend) {
   backend.call = async (cmd, args) => {
     if (cmd === "project_triage_queue") {
       window.reads.push(args.root);
+      if (window.readFailure) throw new Error("Host temporarily unavailable");
       if (args.root === projects[2].path) throw new Error("fatal: not a git repository");
       if (args.root === projects[1].path) return { repository: "fixture/empty", items: [], truncated: false };
       const item = { number: 7, updatedAt: window.metadata, title: window.metadata, roomId: "room", head: window.newHead || checkout.head, branch: checkout.branch,
-        base: "main", baseHead: "b".repeat(40), checks: "passed", mergeState: "CLEAN", needsAttention: true,
+        base: "main", baseHead: "b".repeat(40), checks: window.checkState ?? "passed",
+        checkDetails: window.checkDetails ?? { total: 4, passed: 4, failed: 0, firstFailedName: null },
+        mergeState: "CLEAN", needsAttention: true,
         additions: 1, deletions: 0, author: "builder", workflow: { ...checkout, phase, pr: 7, detail: "" } };
       if (window.reviewRequired) {
         item.mergeState = "BLOCKED";
@@ -84,6 +87,7 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     await click(menu);
     const action = ".cr-actions .primary";
     await until("document.querySelector('.cr-actions .primary:not(:disabled)')?.textContent === 'Merge to main'");
+    assert.equal(await run("document.querySelector('.cr-check').textContent"), "Checks 4/4");
     await click(action);
     await until("document.querySelector('.cr-actions .git-primary:disabled')?.textContent === 'Waiting for checks…'");
     await click('[aria-label="Cancel merge"]');
@@ -100,13 +104,24 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     await until("window.approval?.event === 'APPROVE'");
     assert.equal(await run("window.approval.number"), 7);
     await until("document.querySelector('.cr-file') && !document.querySelector('.cr-note').disabled");
-    await run("document.querySelector('.cr-file').open = false; window.before = window.diffReads; window.metadata = 'updated'; window.finishReviewTurn()");
+    await run("document.querySelector('.cr-file').open = false; window.before = window.diffReads; window.metadata = 'updated'");
+    await run("window.checkState = 'failed'; window.checkDetails = {total:4, passed:3, failed:1, firstFailedName:'menu-pos.test'}; window.finishReviewTurn()");
     await until("document.querySelector('.cr-content h2').textContent === 'updated'");
+    assert.equal(await run("document.querySelector('.cr-check').textContent"), "1 check failing · menu-pos.test");
+    await run("window.checkState = 'pending'; window.checkDetails = {total:4, passed:2, failed:0, firstFailedName:null}; window.finishReviewTurn()");
+    await until("document.querySelector('.cr-check').textContent === 'Checks pending'");
     assert.equal(await run("window.diffReads"), await run("window.before"));
     assert.equal(await run("document.querySelector('.cr-file').open"), false);
     await run("[...document.querySelectorAll('.cr-actions button')].find(b => b.textContent==='Comment').click()");
     await run("document.querySelector('.cr-dock textarea').focus()");
     await win.webContents.insertText("Keep this draft");
+    await run("window.readFailure = true");
+    await click('[aria-label="Refresh pull requests"]');
+    await until("document.querySelector('.code-review [role=alert]')?.textContent.includes('Host temporarily unavailable')");
+    assert.equal(await run("document.querySelector('.cr-dock textarea')?.value"), "Keep this draft");
+    assert.equal(await run("document.querySelector('.cr-actions .primary').disabled"), true);
+    assert.equal(await run("document.querySelector('.cr-file').open"), false);
+    await run("window.readFailure = false");
     await run("window.newHead = 'c'.repeat(40)");
     await click('[aria-label="Refresh pull requests"]');
     await until("window.diffReads > window.before && document.querySelector('.cr-dock textarea')?.value === 'Keep this draft'");

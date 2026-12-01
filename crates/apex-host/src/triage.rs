@@ -1,7 +1,8 @@
 //! Project-scoped GitHub reads and commit-bound review submissions.
 use crate::git_changes::git;
-use crate::thread_git::{repository, Phase, Workflow};
+use crate::thread_git::{check_state_passed, repository, Phase, Workflow, FAILED_CHECK_STATES};
 use crate::Host;
+use futures::{stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -57,10 +58,17 @@ const QUERY: &str = r#"query($owner:String!, $name:String!, $requested:String!) 
     pullRequests(states:OPEN,first:100,orderBy:{field:UPDATED_AT,direction:DESC}) {
       pageInfo { hasNextPage }
       nodes {
-        number title url headRefName headRefOid baseRefName baseRefOid isCrossRepository
+        number title bodyText url headRefName headRefOid baseRefName baseRefOid isCrossRepository
         author { login } viewerDidAuthor isDraft reviewDecision mergeStateStatus updatedAt
         comments { totalCount } additions deletions
-        commits(last:1) { nodes { commit { statusCheckRollup { state } } } }
+        commits(last:1) { nodes { commit { statusCheckRollup {
+          id state
+          contexts(first:100) {
+            totalCount checkRunCountsByState { state count } statusContextCountsByState { state count }
+            pageInfo { hasNextPage endCursor }
+            nodes { ... on CheckRun { name conclusion } ... on StatusContext { context state } }
+          }
+        } } } }
       }
     }
   }
@@ -69,11 +77,84 @@ const QUERY: &str = r#"query($owner:String!, $name:String!, $requested:String!) 
   }
 }"#;
 
+const CHECK_PAGE_QUERY: &str = r#"query($id:ID!, $cursor:String!) {
+  node(id:$id) { ... on StatusCheckRollup { contexts(first:100,after:$cursor) {
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on CheckRun { name conclusion } ... on StatusContext { context state } }
+  } } }
+}"#;
+
+// Keep one failure name per page before the CLI's output reaches the host limit.
+const PROJECT_CHECK_PAGE: &str = r#".firstFailedName = (
+    first(.nodes[] | (.conclusion // .state) as $state |
+      select($failed | index($state)) | (.name // .context)) // null
+  ) | del(.nodes)"#;
+
+fn queue_projection() -> String {
+    format!(r#"{failed} as $failed |
+      .data.repository.pullRequests.nodes[] |= (
+        .bodyText |= .[:512] |
+        (.commits.nodes[].commit.statusCheckRollup | select(. != null) | .contexts) |= ({PROJECT_CHECK_PAGE})
+      )"#, failed = json!(FAILED_CHECK_STATES))
+}
+
+fn next_cursor(page: &Value) -> Option<&str> {
+    let info = &page["pageInfo"];
+    if info["hasNextPage"] == true { info["endCursor"].as_str() } else { None }
+}
+
+async fn later_failure_name<F, Fut>(rollup: &Value, mut read_page: F) -> Option<String>
+where
+    F: FnMut(String, String) -> Fut,
+    Fut: std::future::Future<Output = Option<Value>>,
+{
+    let contexts = &rollup["contexts"];
+    let mut cursor = next_cursor(contexts)?.to_owned();
+    if contexts["firstFailedName"].is_string() || check_details(rollup)?["failed"] == 0 {
+        return None;
+    }
+    let id = rollup["id"].as_str()?;
+    // The ID pins every follow-up to the original commit. Limit the scan to
+    // the number of pages in the original reading if runs change meanwhile.
+    for _ in 1..contexts["totalCount"].as_u64()?.div_ceil(100) {
+        let page = read_page(id.to_owned(), cursor).await?;
+        if let Some(name) = page["firstFailedName"].as_str() {
+            return Some(name.to_owned());
+        }
+        cursor = next_cursor(&page)?.to_owned();
+    }
+    None
+}
+
+fn check_details(rollup: &Value) -> Option<Value> {
+    let contexts = &rollup["contexts"];
+    let total = contexts["totalCount"].as_u64()?;
+    // GitHub counts all contexts, including those beyond the sampled names.
+    let check_runs = contexts["checkRunCountsByState"].as_array()?;
+    let statuses = contexts["statusContextCountsByState"].as_array()?;
+    let (mut reported, mut passed, mut failed) = (0, 0, 0);
+    for bucket in check_runs.iter().chain(statuses) {
+        let state = bucket["state"].as_str()?;
+        let count = bucket["count"].as_u64()?;
+        reported += count;
+        if check_state_passed(state) {
+            passed += count;
+        } else if FAILED_CHECK_STATES.contains(&state) {
+            failed += count;
+        }
+    }
+    (reported == total).then(|| json!({
+        "total": total, "passed": passed, "failed": failed,
+        "firstFailedName": contexts["firstFailedName"].as_str(),
+    }))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Pull {
     number: u64,
     title: String,
+    body_text: String,
     url: String,
     head_ref_name: String,
     head_ref_oid: String,
@@ -108,6 +189,7 @@ fn summary(
     default_branch: Option<&str>,
     workflows: &[(String, Workflow)],
     requested: &HashSet<u64>,
+    rooms: &[crate::storage::ChatListEntry],
 ) -> Value {
     let mut candidates = workflows.iter().filter(|(_, w)| {
         !pr.is_cross_repository
@@ -119,11 +201,13 @@ fn summary(
     });
     let first = candidates.next();
     let linked = first.filter(|_| candidates.next().is_none());
-    let checks = match pr
-        .commits
-        .pointer("/nodes/0/commit/statusCheckRollup/state")
-        .and_then(Value::as_str)
-    {
+    let builder_name = linked.and_then(|(room_id, workflow)| {
+        let room = rooms.iter().find(|room| &room.id == room_id)?;
+        room.participants.iter().find(|p| p.id.as_str() == workflow.builder)
+            .map(|p| p.display_name.as_str())
+    });
+    let rollup = &pr.commits["nodes"][0]["commit"]["statusCheckRollup"];
+    let checks = match rollup["state"].as_str() {
         Some("SUCCESS") => "passed",
         Some("FAILURE" | "ERROR") => "failed",
         Some("PENDING" | "EXPECTED") => "pending",
@@ -134,30 +218,36 @@ fn summary(
         checks == "failed" || review == "CHANGES_REQUESTED" || pr.merge_state_status == "DIRTY";
     // A linked workflow already records whether a builder was asked to fix
     // this commit, or a merge is running. GitHub authorship must not reopen it.
-    let merge_ready = !pr.is_draft
+    let github_ready = !pr.is_draft
         && checks == "passed"
         && pr.merge_state_status == "CLEAN"
         && !matches!(review, "REVIEW_REQUIRED" | "CHANGES_REQUESTED");
+    let workflow_available = linked.is_none_or(|(_, w)| {
+        !w.fix_requested && matches!(
+            w.phase,
+            Phase::Ready | Phase::Cancelled | Phase::Failed | Phase::Blocked
+        )
+    });
+    let merge_ready = github_ready && workflow_available
+        && linked.is_none_or(|(_, w)| !w.local_check_failed);
     let requested_here = requested.contains(&pr.number);
     let needs_attention = match linked {
         Some((_, w)) => {
-            !w.fix_requested
+            workflow_available
                 && !pr.is_draft
-                && matches!(
-                    w.phase,
-                    Phase::Ready | Phase::Cancelled | Phase::Failed | Phase::Blocked
-                )
                 && (requested_here
-                    || merge_ready
+                    || github_ready
                     || needs_fix
                     || (w.phase == Phase::Failed && w.local_check_failed))
         }
         None => requested_here || (pr.viewer_did_author && (needs_fix || merge_ready)),
     };
     json!({
+        "builderName": builder_name, "description": pr.body_text.trim(), "mergeReady": merge_ready,
         "number": pr.number, "title": pr.title, "url": pr.url, "branch": pr.head_ref_name,
         "workflow": linked.map(|(_,w)|w), "baseHead": pr.base_ref_oid, "base": pr.base_ref_name, "head": pr.head_ref_oid, "author": pr.author.map(|a|a.login).unwrap_or_else(||"ghost".to_owned()),
-        "draft": pr.is_draft, "checks": checks, "review": review, "mergeState": pr.merge_state_status,
+        "draft": pr.is_draft, "checks": checks, "checkDetails": check_details(rollup),
+        "review": review, "mergeState": pr.merge_state_status,
         "updatedAt": pr.updated_at, "roomId": linked.map(|(id, _)| id), "additions": pr.additions,
         "deletions": pr.deletions, "needsAttention": needs_attention, "viewerIsAuthor": pr.viewer_did_author,
         "commentCount": pr.comments.total_count
@@ -200,6 +290,15 @@ impl Host {
             return Err("GitHub response exceeded the size limit.".into());
         }
         Ok(text)
+    }
+
+    async fn triage_check_page(&self, root: &Path, id: String, cursor: String) -> Option<Value> {
+        let projection = format!("{} as $failed | .data.node.contexts | {PROJECT_CHECK_PAGE}", json!(FAILED_CHECK_STATES));
+        let page = self.github(root, &[
+            "api", "--hostname", "github.com", "graphql", "-f", &format!("query={CHECK_PAGE_QUERY}"),
+            "-f", &format!("id={id}"), "-f", &format!("cursor={cursor}"), "--jq", &projection,
+        ]).await.ok()?;
+        serde_json::from_str(&page).ok()
     }
 
     async fn triage_comments(
@@ -264,6 +363,8 @@ impl Host {
                     "graphql",
                     "-f",
                     &format!("query={QUERY}"),
+                    "--jq",
+                    &queue_projection(),
                     "-f",
                     &format!("owner={owner}"),
                     "-f",
@@ -277,8 +378,18 @@ impl Host {
             .await?;
         let response: Value = serde_json::from_str(&result).map_err(|e| e.to_string())?;
         let connection = &response["data"]["repository"]["pullRequests"];
-        let pulls: Vec<Pull> = serde_json::from_value(connection["nodes"].clone())
+        let mut pulls: Vec<Pull> = serde_json::from_value(connection["nodes"].clone())
             .map_err(|e| format!("Invalid pull request response: {e}"))?;
+        let checkout = root.as_path();
+        let names = stream::iter(&mut pulls).for_each_concurrent(4, |pr| async move {
+            if let Some(rollup) = pr.commits.pointer_mut("/nodes/0/commit/statusCheckRollup") {
+                if let Some(name) = later_failure_name(rollup, |id, cursor| self.triage_check_page(checkout, id, cursor)).await {
+                    rollup["contexts"]["firstFailedName"] = Value::String(name);
+                }
+            }
+        });
+        // Follow-up failures and slow responses must leave the complete counts available.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(8), names).await;
         let requested = response["data"]["search"]["nodes"]
             .as_array()
             .ok_or("Missing review requests")?
@@ -303,7 +414,7 @@ impl Host {
         let workflows = self.thread_git.for_rooms(room_ids)?;
         let items: Vec<_> = pulls
             .into_iter()
-            .map(|p| summary(p, &repo, response["data"]["repository"]["defaultBranchRef"]["name"].as_str(), &workflows, &requested))
+            .map(|p| summary(p, &repo, response["data"]["repository"]["defaultBranchRef"]["name"].as_str(), &workflows, &requested, &rooms))
             .collect();
         Ok(
             json!({"repository":repo,"items":items,"truncated":connection["pageInfo"]["hasNextPage"]}),
@@ -537,7 +648,7 @@ mod tests {
 
     fn pull() -> Pull {
         serde_json::from_value(json!({
-            "number":7,"title":"Review","url":"https://github.com/o/r/pull/7",
+            "number":7,"title":"Review","bodyText":" Updated behavior. ","url":"https://github.com/o/r/pull/7",
             "headRefName":"change","headRefOid":"abcd","baseRefName":"main","baseRefOid":"1234",
             "isCrossRepository":false,"viewerDidAuthor":true,"isDraft":false,
             "mergeStateStatus":"CLEAN","updatedAt":"2026-11-30","comments":{"totalCount":2},
@@ -557,6 +668,96 @@ mod tests {
     }
 
     #[test]
+    fn queue_counts_all_check_runs_and_legacy_statuses() {
+        let mut pr = pull();
+        let rollup = &mut pr.commits["nodes"][0]["commit"]["statusCheckRollup"];
+        *rollup = json!({
+            "state": "FAILURE",
+            "contexts": {
+                "totalCount": 110,
+                "checkRunCountsByState": [
+                    {"state":"SUCCESS","count":98}, {"state":"SKIPPED","count":2},
+                    {"state":"NEUTRAL","count":1}, {"state":"TIMED_OUT","count":1},
+                    {"state":"QUEUED","count":2}
+                ],
+                "statusContextCountsByState": [
+                    {"state":"SUCCESS","count":3}, {"state":"PENDING","count":2},
+                    {"state":"ERROR","count":1}
+                ],
+                "firstFailedName": "menu-pos.test"
+            }
+        });
+        let row = summary(pr, "o/r", Some("main"), &[], &HashSet::new(), &[]);
+        assert_eq!(row["checks"], "failed");
+        assert_eq!(row["checkDetails"], json!({
+            "total":110, "passed":104, "failed":2, "firstFailedName":"menu-pos.test"
+        }));
+    }
+
+    #[test]
+    fn absent_samples_and_incomplete_counts_do_not_invent_results() {
+        let mut rollup = json!({"contexts":{
+            "totalCount":101, "checkRunCountsByState":[{"state":"SUCCESS","count":100}],
+            "statusContextCountsByState":[{"state":"FAILURE","count":1}], "firstFailedName":null
+        }});
+        assert_eq!(check_details(&rollup), Some(json!({
+            "total":101, "passed":100, "failed":1, "firstFailedName":null
+        })));
+        rollup["contexts"]["totalCount"] = json!(102);
+        assert!(check_details(&rollup).is_none());
+        assert!(check_details(&Value::Null).is_none());
+    }
+
+    #[tokio::test]
+    async fn failure_after_first_page_uses_original_rollup_and_stops_at_first_name() {
+        let mut rollup = json!({"id":"original-commit-rollup", "contexts":{
+            "totalCount":225, "checkRunCountsByState":[{"state":"SUCCESS","count":223},{"state":"FAILURE","count":2}],
+            "statusContextCountsByState":[], "firstFailedName":null,
+            "pageInfo":{"hasNextPage":true,"endCursor":"after-first-100"}
+        }});
+        let mut calls = Vec::new();
+        let name = later_failure_name(&rollup, |id, cursor| {
+            calls.push((id, cursor));
+            std::future::ready(Some(json!({
+                "firstFailedName":"menu-pos.test", "pageInfo":{"hasNextPage":true,"endCursor":"after-200"}
+            })))
+        }).await;
+        assert_eq!(name.as_deref(), Some("menu-pos.test"));
+        assert_eq!(calls, [("original-commit-rollup".into(), "after-first-100".into())]);
+
+        let unavailable = later_failure_name(&rollup, |_, _| std::future::ready(None)).await;
+        assert!(unavailable.is_none());
+        assert_eq!(check_details(&rollup).unwrap()["failed"], 2);
+        rollup["contexts"]["firstFailedName"] = json!("already known");
+        assert!(later_failure_name(&rollup, |_, _| -> std::future::Ready<Option<Value>> {
+            panic!("a sampled failure must not request another page")
+        }).await.is_none());
+    }
+
+    #[test]
+    fn linked_builder_name_follows_membership_in_its_own_room() {
+        let room: crate::storage::ChatListEntry = serde_json::from_value(json!({
+            "id": "room", "kind": "work", "title": "Review", "updatedAt": 0, "archived": false,
+            "participants": [
+                {"id": "reviewer", "display_name": "Reviewer", "backend": {"kind": "scripted"}},
+                {"id": "builder", "display_name": "Asstra", "backend": {"kind": "scripted"}}
+            ]
+        })).unwrap();
+        let mut other_room = room.clone();
+        other_room.id = "other".into();
+        other_room.participants[1].display_name = "Other builder".into();
+        let mut rooms = [other_room, room];
+        let queue_row = |rooms: &[crate::storage::ChatListEntry]| {
+            summary(pull(), "o/r", Some("main"), &[linked()], &HashSet::new(), rooms)
+        };
+        assert_eq!(queue_row(&rooms)["builderName"], "Asstra");
+        rooms[1].participants.retain(|p| p.id.as_str() != "builder");
+        let row = queue_row(&rooms);
+        assert_eq!(row["roomId"], "room");
+        assert!(row["builderName"].is_null());
+    }
+
+    #[test]
     fn linked_workflow_owns_attention_even_when_viewer_authored_the_pr() {
         let mut link = linked();
         for (phase, fix, draft, expected) in [
@@ -572,13 +773,15 @@ mod tests {
             pr.is_draft = draft;
             link.1.phase = phase;
             link.1.fix_requested = fix;
-            let row = summary(pr, "o/r", Some("main"), std::slice::from_ref(&link), &HashSet::new());
+            let row = summary(pr, "o/r", Some("main"), std::slice::from_ref(&link), &HashSet::new(), &[]);
             assert_eq!(
                 row["needsAttention"], expected,
                 "{:?} fix={fix} draft={draft}",
                 link.1.phase
             );
             assert_eq!(row["roomId"], "room");
+            assert_eq!(row["description"], "Updated behavior.");
+            assert_eq!(row["mergeReady"], expected);
         }
     }
 
@@ -588,13 +791,13 @@ mod tests {
         pr.merge_state_status = "BLOCKED".into();
         pr.review_decision = Some("REVIEW_REQUIRED".into());
         assert_eq!(
-            summary(pr, "o/r", Some("main"), &[linked()], &HashSet::new())["needsAttention"],
+            summary(pr, "o/r", Some("main"), &[linked()], &HashSet::new(), &[])["needsAttention"],
             false
         );
         let mut pr = pull();
         pr.merge_state_status = "BLOCKED".into();
         assert_eq!(
-            summary(pr, "o/r", Some("main"), &[linked()], &HashSet::from([7]))["needsAttention"],
+            summary(pr, "o/r", Some("main"), &[linked()], &HashSet::from([7]), &[])["needsAttention"],
             true
         );
     }
@@ -608,16 +811,16 @@ mod tests {
         base.base_ref_name = "stable".into();
         let mut default_target = pull();
         default_target.base_ref_name = "stable".into();
-        assert_eq!(summary(default_target, "o/r", Some("stable"), std::slice::from_ref(&link), &HashSet::new())["roomId"], "room");
+        assert_eq!(summary(default_target, "o/r", Some("stable"), std::slice::from_ref(&link), &HashSet::new(), &[])["roomId"], "room");
         let mut moved = pull();
         moved.head_ref_oid = "def0".into();
         for pr in [fork, base, moved] {
             assert!(
-                summary(pr, "o/r", Some("main"), std::slice::from_ref(&link), &HashSet::new())["roomId"]
+                summary(pr, "o/r", Some("main"), std::slice::from_ref(&link), &HashSet::new(), &[])["roomId"]
                     .is_null()
             );
         }
-        assert!(summary(pull(), "o/r", Some("main"), &[link.clone(), link], &HashSet::new())["roomId"].is_null());
+        assert!(summary(pull(), "o/r", Some("main"), &[link.clone(), link], &HashSet::new(), &[])["roomId"].is_null());
     }
 
     #[test]
@@ -625,13 +828,13 @@ mod tests {
         let mut pr = pull();
         pr.viewer_did_author = false;
         assert_eq!(
-            summary(pr, "o/r", Some("main"), &[], &HashSet::from([7]))["needsAttention"],
+            summary(pr, "o/r", Some("main"), &[], &HashSet::from([7]), &[])["needsAttention"],
             true
         );
         let mut reviewed = pull();
         reviewed.viewer_did_author = false;
         assert_eq!(
-            summary(reviewed, "o/r", Some("main"), &[], &HashSet::new())["needsAttention"],
+            summary(reviewed, "o/r", Some("main"), &[], &HashSet::new(), &[])["needsAttention"],
             false
         );
     }
@@ -655,6 +858,15 @@ mod tests {
             .await
             .unwrap();
         let pr = &queue["items"][0];
+        assert!(pr["description"].is_string());
+        assert!(pr["mergeReady"].is_boolean());
+        if let Some(details) = pr["checkDetails"].as_object() {
+            let total = details["total"].as_u64().unwrap();
+            let passed = details["passed"].as_u64().unwrap();
+            let failed = details["failed"].as_u64().unwrap();
+            assert!(passed + failed <= total);
+            assert!(failed > 0 || details["firstFailedName"].is_null());
+        }
         let request = |head: String| Command::ProjectTriageDiff {
             root: root.clone(),
             repository: queue["repository"].as_str().unwrap().into(),

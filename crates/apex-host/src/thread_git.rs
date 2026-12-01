@@ -659,7 +659,7 @@ pub async fn push(data: &Path, state: &State) -> Result<(), String> {
 mod github;
 pub(crate) mod ship;
 pub use github::checks;
-pub(crate) use github::{find_pr, observe_pr};
+pub(crate) use github::{check_state_passed, find_pr, observe_pr, FAILED_CHECK_STATES};
 pub use github::preflight::{Light, Line, Readiness};
 pub use github::readiness;
 #[cfg(test)]

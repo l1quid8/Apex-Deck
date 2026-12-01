@@ -8,7 +8,7 @@ import { triageDiff, triageFeedback, triageReview, type TriageDiff, type TriageP
 import { GitMergeControls } from "./ThreadGitActions";
 import "./codeReview.css";
 
-type Props = { backend: Backend; cwd: string; mobile?: boolean; onClose(): void; onOpenRoom?(room: string): void };
+type Props = { backend: Backend; cwd: string; mobile?: boolean; onSwitchProject?(): void; onClose(): void; onOpenRoom?(room: string): void };
 type ReviewEvent = "COMMENT" | "REQUEST_CHANGES" | "APPROVE";
 const draftStores = new WeakMap<Backend, Map<string, string>>();
 function draftsFor(backend: Backend) {
@@ -20,7 +20,7 @@ function draftsFor(backend: Backend) {
 export function CodeReview(props: Props) {
   return <ProjectReview key={JSON.stringify([props.backend.host?.id, props.cwd])} {...props} />;
 }
-function ProjectReview({ backend, cwd, mobile, onClose, onOpenRoom }: Props) {
+function ProjectReview({ backend, cwd, mobile, onClose, onSwitchProject, onOpenRoom }: Props) {
   const { queue, error } = useReviewQueue(backend, cwd, 15000);
   const [selection, select] = useState<number | null>(null);
   const [picker, setPicker] = useState(false);
@@ -67,46 +67,97 @@ function ProjectReview({ backend, cwd, mobile, onClose, onOpenRoom }: Props) {
     <header className="cr-header" ref={header}
       onTouchStart={e => { touch.current = e.touches[0].clientY; }}
       onTouchEnd={e => { if (mobile && pr && e.changedTouches[0].clientY - touch.current > 40) setPicker(true); }}>
-      <strong>Code Review</strong>
+      {mobile ? <button className="cr-back" aria-label="Close Code Review" onClick={onClose}>‹ More</button> : <strong>Code Review</strong>}
       {pr && <div className="cr-step">
         <button aria-label="Previous pull request" disabled={index === 0} onClick={() => select(items[index - 1].number)}>‹</button>
         <button ref={trigger} aria-label="Choose pull request" aria-expanded={picker} onClick={() => setPicker(!picker)}>{index + 1} of {items.length}{queue?.truncated ? "+" : ""} ▾</button>
         <button aria-label="Next pull request" disabled={index === items.length - 1} onClick={() => select(items[index + 1].number)}>›</button>
       </div>}
-      <button className="cr-refresh" aria-label="Refresh pull requests" onClick={() => void refreshReview(backend, cwd)}>↻</button>
-      <button aria-label="Close Code Review" onClick={onClose}>×</button>
+      {(!mobile || !pr) && <button className="cr-refresh" aria-label="Refresh pull requests" onClick={() => void refreshReview(backend, cwd)}>↻</button>}
+      {!mobile && <button aria-label="Close Code Review" onClick={onClose}>×</button>}
+      {mobile && !pr && onSwitchProject && <button onClick={onSwitchProject}>Switch project</button>}
       {picker && pr && <div className="cr-picker" role="group" aria-label="Pull requests">
+        {mobile && <div className="cr-picker-tools">
+          {onSwitchProject && <button onClick={onSwitchProject}>Switch project</button>}
+          <button onClick={() => void refreshReview(backend, cwd)}>Refresh pull requests</button>
+        </div>}
         <div className="cr-filters" role="group" aria-label="Filter pull requests">
           {["All open", "Agent PRs", "Needs you", "CI failing"].map(label =>
             <button key={label} aria-pressed={filter === label} onClick={() => setFilter(label)}>{label}</button>)}
         </div>
         {!filtered.length && <p>No matching pull requests.</p>}
-        {[true, false].map(needs => {
-          const rows = filtered.filter(item => item.needsAttention === needs);
-          return rows.length > 0 && <section key={String(needs)}><strong>{needs ? "Needs you" : "Other open pull requests"}</strong>
-            {rows.map(item => <button key={item.number} aria-current={item.number === pr.number} onClick={() => pick(item.number)}>
-              <span>#{item.number}</span>{item.title}
+        {[true, false].map(ready => {
+          const rows = filtered.filter(item => (item.mergeReady === true && !!item.roomId && item.base === "main") === ready);
+          return rows.length > 0 && <section key={String(ready)}><strong>{ready ? "Ready to merge" : "Other open PRs"} · {rows.length}</strong>
+            {rows.map(item => <button className="cr-pick-card" key={item.number} aria-current={item.number === pr.number} onClick={() => pick(item.number)}>
+              <i className={`cr-dot cr-check-${item.checks}`} aria-label={`Checks ${item.checks}`} />
+              <span className="cr-pick-body">
+                <span className="cr-pick-head">{queue?.repository} #{item.number}<Stats added={item.additions} deleted={item.deletions} /></span>
+                <span className="cr-pick-title">{item.title}</span>
+                <small>@{item.author} {updateAge(item.updatedAt)} · {item.roomId ? "Agent" : item.viewerIsAuthor ? "Your PR" : "Collaborator"}</small>
+              </span>
             </button>)}</section>;
         })}
         {queue?.truncated && <p>Showing the most recent open pull requests.</p>}
       </div>}
     </header>
-    {error ? <p role="alert" className="cr-empty">{error}</p> : !queue ? <p role="status" className="cr-empty">Loading pull requests…</p>
+    {error && <p role="alert" className="cr-refresh-error">{queue && "Showing the last loaded queue. "}{error}</p>}
+    {!queue ? !error && <p role="status" className="cr-empty">Loading pull requests…</p>
       : !pr ? <p className="cr-empty">No open pull requests in {queue.repository}.</p>
-      : <PullReview mobile={mobile} key={JSON.stringify([queue.repository, pr.number])} backend={backend} cwd={cwd} repo={queue.repository} pr={pr} onOpenRoom={onOpenRoom} />}
+      : <PullReview current={!error} mobile={mobile} key={JSON.stringify([queue.repository, pr.number])} backend={backend} cwd={cwd} repo={queue.repository} pr={pr} onOpenRoom={onOpenRoom} />}
   </section>;
 }
 
-// Mount the line-by-line renderer only for expanded files.
-const FilePatch = memo(function FilePatch({ patch, first }: { patch: string; first: boolean }) {
+function updateAge(date: string) {
+  const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(date)) / 60000));
+  if (!Number.isFinite(minutes)) return "";
+  if (minutes < 1) return "· just now";
+  if (minutes < 60) return `· ${minutes}m ago`;
+  if (minutes < 1440) return `· ${Math.floor(minutes / 60)}h ago`;
+  return `· ${Math.floor(minutes / 1440)}d ago`;
+}
+
+function checkLabel(pr: TriagePull, mobile: boolean) {
+  const details = pr.checkDetails;
+  if (details && pr.checks === "passed" && details.total > 0) {
+    return `Checks ${details.passed}/${details.total}`;
+  }
+  if (details && pr.checks === "failed" && details.failed > 0) {
+    const count = `${details.failed} ${details.failed === 1 ? "check" : "checks"} failing`;
+    return !mobile && details.firstFailedName ? `${count} · ${details.firstFailedName}` : count;
+  }
+  return `Checks ${pr.checks}`;
+}
+
+function Stats({ added, deleted }: { added: number; deleted: number }) {
+  return <span className="cr-stats"><b>+{added}</b> <b>−{deleted}</b></span>;
+}
+
+// Count only lines in the unified hunks. Keep metadata-only changes readable.
+const FilePatch = memo(function FilePatch({ patch, first, partial, mobile }: { patch: string; first: boolean; partial: boolean; mobile?: boolean }) {
   const [open, setOpen] = useState(first);
-  const title = patch.match(/^\+\+\+ b\/(.+)$/m)?.[1] ?? patch.match(/^--- a\/(.+)$/m)?.[1] ?? patch.split("\n", 1)[0];
+  const [expanded, setExpanded] = useState(false);
+  const hunk = patch.search(/^@@ /m);
+  const header = hunk < 0 ? patch : patch.slice(0, hunk);
+  const content = hunk < 0 ? patch.replace(/^diff --git .*\n?|^index .*\n?/gm, "") : patch.slice(hunk);
+  const title = header.match(/^\+\+\+ b\/(.+)$/m)?.[1] ?? header.match(/^--- a\/(.+)$/m)?.[1]
+    ?? header.match(/^rename to (.+)$/m)?.[1] ?? header.match(/^diff --git .* b\/(.+)$/m)?.[1] ?? header.split("\n", 1)[0];
+  const lines = content.trimEnd().split("\n");
+  const previewLength = 10;
+  const preview = mobile && lines.length > previewLength + 2;
+  const previewEnd = lines[previewLength - 1]?.startsWith("@@ ") ? previewLength - 1 : previewLength;
   return <details className="cr-file" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>{title}</summary>{open && <Diff text={patch} />}
+    <summary><span className="cr-file-path">{title}</span>{hunk >= 0 && !partial && <Stats added={content.match(/^\+/gm)?.length ?? 0} deleted={content.match(/^-/gm)?.length ?? 0} />}</summary>
+    {open && <>
+      <Diff text={preview && !expanded ? lines.slice(0, previewEnd).join("\n") : content} />
+      {preview && <button className="cr-expand" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        {expanded ? "Show preview" : partial ? "Show remaining preview lines" : "Show full patch"} <span>· {lines.length} lines</span>
+      </button>}
+    </>}
   </details>;
 });
 
-function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom }: Pick<Props, "backend" | "cwd" | "onOpenRoom" | "mobile"> & { repo: string; pr: TriagePull }) {
+function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pick<Props, "backend" | "cwd" | "onOpenRoom" | "mobile"> & { repo: string; pr: TriagePull; current: boolean }) {
   const [loaded, setLoaded] = useState<{ head: string; base: string; diff: TriageDiff } | null>(null);
   const diff = loaded?.head === pr.head && loaded?.base === pr.baseHead ? loaded.diff : null;
   const [readError, setReadError] = useState("");
@@ -149,20 +200,24 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom }: Pick<Props, 
     }
   }
   const flow = pr.workflow;
+  const builderName = pr.builderName?.trim();
+  const builderLabel = builderName ? `@${builderName.replace(/^@/, "")}` : "agent";
+  const threadLink = pr.roomId && onOpenRoom && <button className="cr-thread-link" onClick={() => onOpenRoom(pr.roomId!)}>Open thread ↗</button>;
   const linked = !!flow && !!pr.roomId && flow.head === pr.head && flow.repo.toLowerCase() === repo.toLowerCase()
     && flow.branch === pr.branch && (!flow.pr || flow.pr === pr.number);
+  const showAuthor = !(mobile && threadLink && pr.viewerIsAuthor);
   const pending = flow && ["preparing", "checks", "submitting", "cancelling", "syncing"].includes(flow.phase);
   const failed = pr.checks === "failed" || (flow?.phase === "failed" && (flow.local_check_failed || pr.checks !== "passed"));
   const fixAction = flow?.phase === "failed" ? "ask_fix" : "fix_checks";
   const gitBlocked = pending ? ["syncing","cancelling"].includes(flow!.phase)
     : failed ? flow?.fix_requested : flow?.fix_requested || pr.draft || pr.checks !== "passed" || !["ready","cancelled","blocked","failed"].includes(flow?.phase ?? "") || pr.mergeState !== "CLEAN" || ["REVIEW_REQUIRED","CHANGES_REQUESTED"].includes(pr.review);
-  const reviewed = !!diff && !readError;
+  const reviewed = current && !!diff && !readError;
   const patches = useMemo(() => diff?.text ? diff.text.split(/\n(?=diff --git )/) : [], [diff?.text]);
   const submit = (event: ReviewEvent | "FEEDBACK") => run(async () => {
     if (event === "FEEDBACK") {
       await triageFeedback(backend, cwd, repo, pr, body.trim());
       drafts.delete(draftKey(event)); edit(null); setBody("");
-      return `Sent to ${flow?.builder} in the linked thread.`;
+      return `Sent to ${builderLabel} in the linked thread.`;
     }
     await triageReview(backend, cwd, repo, pr.number, pr.head, event, event === "APPROVE" ? "" : body.trim(), pr.baseHead);
     drafts.delete(draftKey(event)); edit(null); setBody(""); retry(n => n + 1);
@@ -170,35 +225,42 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom }: Pick<Props, 
   });
   return <>
     <div className="cr-content" role="region" aria-label="Pull request diff">
-      <div className="cr-meta">{repo} · <button title="Open pull request on GitHub" onClick={() => void backend.openTarget(`https://github.com/${repo}/pull/${pr.number}`, null, false).catch(reason => setStatus(String(reason)))}>#{pr.number} ↗</button> · {pr.author}</div>
+      <div className="cr-meta cr-reference"><span className="cr-repo" title={repo}>{repo}</span> · <button title="Open pull request on GitHub" onClick={() => void backend.openTarget(`https://github.com/${repo}/pull/${pr.number}`, null, false).catch(reason => setStatus(String(reason)))}>#{pr.number} ↗</button> {showAuthor && <span className="cr-author" title={pr.author}>· @{pr.author}</span>}{mobile && threadLink}<span className="cr-state">{pr.draft ? "Draft" : pr.workflow?.fix_requested ? "Fix requested" : pr.review === "APPROVED" ? "Approved" : pr.review === "CHANGES_REQUESTED" ? "Changes requested" : pr.review === "REVIEW_REQUIRED" || pr.needsAttention ? "Needs review" : "Open"}</span></div>
       <h2>{pr.title}</h2>
-      <div className="cr-meta"><code>{pr.branch} → {pr.base}</code> <span>Checks {pr.checks}</span> <span className="plus">+{pr.additions}</span> <span className="minus">−{pr.deletions}</span>
-        {pr.roomId && onOpenRoom && <button onClick={() => onOpenRoom(pr.roomId!)}>Open thread ↗</button>}
+      {pr.description && <p className="cr-description">{pr.description}</p>}
+      <div className="cr-meta cr-revision"><span className={`cr-check cr-check-${pr.checks}`}>{checkLabel(pr, !!mobile)}</span> <code title={`${pr.branch} → ${pr.base}`}>{pr.branch} → {pr.base}</code> <Stats added={pr.additions} deleted={pr.deletions} />
+        {!mobile && threadLink}
       </div>
       {readError ? <p role="alert">{readError} <button onClick={() => retry(n => n + 1)}>Retry diff</button></p> :
         !diff ? <p role="status">Reading diff…</p> : <>
-          {patches.length ? patches.map((patch, i) => <FilePatch key={i} patch={patch} first={i === 0} />) : <p>No patch for this revision.</p>}
+          {mobile && patches.length > 0 && <h3 className="cr-files-label">Changed files · {patches.length}{diff.truncated ? "+" : ""}</h3>}
+          {patches.length ? patches.map((patch, i) => <FilePatch key={i} mobile={mobile} patch={patch} first={i === 0} partial={diff.truncated && i === patches.length - 1} />) : <p>No patch for this revision.</p>}
           {diff.truncated && <p>Large diff. The preview shows part of this change.</p>}
-          {!!diff.comments?.length && <details className="cr-feedback"><summary>Recent PR feedback</summary>{diff.comments.map((comment,i) => <p key={i}><strong>{comment.author}</strong> {comment.body}</p>)}</details>}
+          {!!diff.comments?.length && <section className="cr-feedback"><h3>Recent activity</h3>{diff.comments.map((comment,i) => <p key={i}><strong>{comment.author}</strong> {comment.body}</p>)}</section>}
         </>}
     </div>
     <footer className="cr-dock">
-      {mode && <label>{mode === "COMMENT" ? "Comment on" : mode === "FEEDBACK" ? `Feedback for ${flow?.builder ?? "linked agent"} on` : "Request changes on"} {repo} #{pr.number}
+      {mode && <label>{mode === "COMMENT" ? "Comment on" : mode === "FEEDBACK" ? `Feedback for ${builderLabel} on` : "Request changes on"} {repo} #{pr.number}
         <textarea autoFocus maxLength={16000} value={body} disabled={busy} onChange={e => { setBody(e.target.value); drafts.set(draftKey(mode), e.target.value); }} />
       </label>}
       <div className="cr-actions">
-        {!mode && !mobile && <input className="cr-note" aria-label={`Review note for ${repo} #${pr.number}`} placeholder="Write a review note…" maxLength={16000}
-          disabled={busy} value={note} onChange={e => { setNote(e.target.value); drafts.set(noteKey, e.target.value); }} />}
+        {!mode && <div className="cr-note-row"><input className="cr-note" aria-label={`Review note for ${repo} #${pr.number}`} placeholder="Write a review note…" maxLength={16000}
+          disabled={busy} value={note} onChange={e => { setNote(e.target.value); drafts.set(noteKey, e.target.value); }} />
+          {mobile && <button disabled={busy || !reviewed || !note.trim()} onClick={() => void run(async () => {
+            await triageReview(backend, cwd, repo, pr.number, pr.head, "COMMENT", note.trim(), pr.baseHead);
+            drafts.delete(noteKey); setNote(""); retry(n => n + 1); return "Comment posted.";
+          })}>Comment</button>}
+        </div>}
         {mode ? <><button disabled={busy} onClick={() => edit(null)}>Back</button><button className="primary" disabled={busy || !reviewed || !body.trim() || (mode === "FEEDBACK" && (!linked || flow?.fix_requested))} onClick={() => void submit(mode)}>{mode === "COMMENT" ? "Post comment" : mode === "FEEDBACK" ? "Send to agent" : "Request changes"}</button></> : <>
-          <button disabled={busy} onClick={() => compose("COMMENT")}>Comment</button>
+          {!mobile && <button disabled={busy} onClick={() => compose("COMMENT")}>Comment</button>}
           {!pr.viewerIsAuthor && <button disabled={busy} onClick={() => compose("REQUEST_CHANGES")}>Request changes</button>}
-          {linked && !pending && (!failed || pr.base !== "main") && <button disabled={busy || pr.draft || flow!.fix_requested} onClick={() => compose("FEEDBACK")}>{flow!.fix_requested ? "Fix requested" : `Ask ${flow!.builder} to fix`}</button>}
+          {linked && !pending && (!failed || pr.base !== "main") && <button disabled={busy || pr.draft || flow!.fix_requested} onClick={() => compose("FEEDBACK")}>{flow!.fix_requested ? "Fix requested" : `Ask ${builderLabel} to fix`}</button>}
           {linked && pr.base === "main" && failed && !pending && <button disabled={busy || !reviewed || flow!.fix_requested} onClick={() => void run(() => actOnWorkflow(backend, pr.roomId!, fixAction, flow!, pr.number))}>
-            {flow!.fix_requested ? "Fix requested" : "Ask agent to fix"}
+            {flow!.fix_requested ? "Fix requested" : `Ask ${builderLabel} to fix`}
           </button>}
           {(linked || pr.viewerIsAuthor) && <GitMergeControls phase={linked ? flow!.phase : undefined}
             label={pr.base === "main" ? "Merge to main" : "Merge to " + pr.base}
-            mergeDisabled={pr.base !== "main" || !linked || busy || failed || !!gitBlocked || !reviewed} cancelDisabled={busy}
+            mergeDisabled={pr.base !== "main" || !linked || busy || failed || !!gitBlocked || !reviewed} cancelDisabled={busy || !current}
             onMerge={() => void run(() => actOnWorkflow(backend, pr.roomId!, "merge_ready", flow!, pr.number))}
             onCancel={() => void run(() => actOnWorkflow(backend, pr.roomId!, "cancel_merge", flow!, pr.number))} />}
           {!pr.viewerIsAuthor && <ReviewActionButton className={linked && !gitBlocked ? "secondary" : "primary"} disabled={busy || !reviewed} onClick={() => void submit("APPROVE")}>Approve</ReviewActionButton>}

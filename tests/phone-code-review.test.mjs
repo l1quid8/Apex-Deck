@@ -15,13 +15,18 @@ test("phone More filters tiles and opens an attention PR on the selected machine
     import {PhoneMore} from '/src/phone/PhoneMore.tsx';
     import {PhoneCodeReview} from '/src/phone/PhoneCodeReview.tsx';
     import '/src/styles.css'; import '/src/phone/phone.css';
-    const projects = ['local', 'server'].map(hostId => ({id:hostId, hostId, name:'Repo', path:'/repo'}));
-    const hosts = ['local', 'server'].map(id => ({machine:{id, name:id}, backend:{call:async cmd => {
-      if(cmd === 'project_triage_diff') return { text:'', truncated:false };
+    const projects = ['local', 'server', 'empty', 'notes'].map(hostId => ({id:hostId, hostId, name:'Repo', path:'/repo'}));
+    const hosts = ['local', 'server', 'empty', 'notes'].map(id => ({machine:{id, name:id}, backend:{onRoomEvent:async () => () => {},call:async cmd => {
+      if(cmd === 'project_triage_diff') return { text:'diff --git a/a.ts b/a.ts\\nindex 1..2\\n--- a/a.ts\\n+++ b/a.ts\\n@@ -1 +1 @@\\n-before\\n+after'+('\\n unchanged').repeat(6)+'\\n@@ -25 +25 @@'+('\\n unchanged').repeat(5), comments:[{author:'sam',body:'Looks good'}], truncated:false };
       if(cmd !== 'project_triage_queue') throw new Error(cmd);
-      return {repository:id+'/repo',items:[1,2].map(number => ({
-        number, title:id+' PR '+number, needsAttention:number===2, head:'abc', branch:'feature', base:'main',
-        checks:'passed',review:'',mergeState:'CLEAN',roomId:null,author:'tester',additions:1,deletions:1
+      if(id==='notes') throw new Error('fatal: not a git repository');
+      const passing = {checks:'passed', mergeReady:true, checkDetails:{total:4, passed:4, failed:0, firstFailedName:null}};
+      const failing = {checks:'failed', mergeReady:false, checkDetails:{total:4, passed:2, failed:2, firstFailedName:'menu-pos.test'}};
+      return {repository:'owner/repo',items:(id==='empty'?[]:[1,2]).map(number => ({
+        ...(id==='local' && number===2 ? failing : passing),
+        number, title:id+' PR '+number, needsAttention:number===2, head:'abc', branch:'feature/'+'long-branch-name-'.repeat(8), base:'main',
+        description:'Explain the change.',review:'',mergeState:'CLEAN',roomId:number===1?'room':null,
+        workflow:number===1?{head:'abc',branch:'feature/'+'long-branch-name-'.repeat(8),repo:'owner/repo',pr:1,phase:'ready'}:null,builderName:number===1?'Asstra':null,viewerIsAuthor:true,author:'tester',additions:1,deletions:1
       }))};
     }}}));
     function App(){
@@ -54,23 +59,56 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           const run=fn=>win.webContents.executeJavaScript('('+fn.toString()+')()');
           const wait=async fn=>{for(let i=0;i<400;i++){if(await run(fn))return;await new Promise(r=>setTimeout(r,25));}throw Error(String(fn))};
           await win.loadURL(${JSON.stringify(server.resolvedUrls.local[0] + "fixture")});
-          await wait(()=>document.body.textContent.includes('2 awaiting review'));
+          await wait(()=>document.querySelector('[aria-label="Code Review. 1 awaiting review"]'));
           assert.equal(await run(()=>document.querySelectorAll('.ph-more-grid button').length),5);
           await run(()=>document.querySelector('input').focus());
           await win.webContents.insertText('awaiting');
           await wait(()=>document.querySelectorAll('.ph-more-grid button').length===1);
           await run(()=>document.querySelector('.ph-more-grid button').click());
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='local PR 2');
+          assert.equal(await run(()=>document.querySelector('.cr-check').textContent),'2 checks failing');
+          assert.equal(await run(()=>getComputedStyle(document.querySelector('.cr-content h2')).fontSize),'18px');
+          await wait(()=>document.querySelector('.cr-file .diff')?.textContent.startsWith('@@'));
+          assert.equal(await run(()=>document.querySelectorAll('.cr-file .diff-line').length),9);
+          assert.equal(await run(()=>getComputedStyle(document.querySelector('.cr-expand')).borderRadius),'0px');
+          assert.ok(await run(()=>{
+            const branch=document.querySelector('.cr-revision code');
+            return branch.scrollWidth>branch.clientWidth && branch.nextElementSibling.getBoundingClientRect().top<branch.getBoundingClientRect().bottom;
+          }));
+          await run(()=>document.querySelector('.cr-expand').click());
+          await wait(()=>document.querySelectorAll('.cr-file .diff-line').length===15);
+          await run(()=>document.querySelector('.cr-expand').click());
+          await wait(()=>document.querySelectorAll('.cr-file .diff-line').length===9);
+          assert.equal(await run(()=>document.querySelector('.cr-file .cr-stats').textContent),'+1 −1');
+          assert.ok(await run(()=>document.querySelector('.cr-feedback p').getBoundingClientRect().height > 0));
+          assert.ok(await run(()=>document.querySelector('.cr-note-row button').disabled));
+          await run(()=>document.querySelector('[aria-label="Choose pull request"]').click());
+          assert.equal(await run(()=>document.querySelector('.cr-picker section strong').textContent),'Ready to merge · 1');
+          assert.equal(await run(()=>document.querySelectorAll('.cr-picker section strong')[1].textContent),'Other open PRs · 1');
+          assert.ok(await run(()=>document.querySelectorAll('.cr-picker section')[1].textContent.includes('Your PR')));
+          assert.equal(await run(()=>document.querySelector('.cr-description').textContent),'Explain the change.');
+          assert.ok(await run(()=>document.querySelector('.cr-pick-card').textContent.includes('owner/repo #1')));
           await run(()=>Array.from(document.querySelectorAll('button')).find(el=>el.textContent==='Switch project').click());
-          await wait(()=>document.querySelectorAll('button.ph-srow').length===2);
+          await wait(()=>document.querySelectorAll('button.ph-srow').length===4);
+          await wait(()=>document.querySelector('section[aria-label="empty"] button')?.textContent.includes('No open pull requests'));
+          await wait(()=>document.querySelector('section[aria-label="notes"] button')?.disabled);
           await run(()=>document.querySelector('section[aria-label="server"] button').click());
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='server PR 2');
           assert.ok(await run(()=>document.documentElement.scrollWidth<=innerWidth));
           await run(()=>document.querySelector('[aria-label="Choose pull request"]').click());
+          assert.ok(await run(()=>document.querySelectorAll('.cr-picker section')[1].textContent.includes('server PR 2')));
           await run(()=>Array.from(document.querySelectorAll('.cr-picker button')).find(el=>el.textContent.includes('server PR 1')).click());
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='server PR 1');
+          assert.equal(await run(()=>document.querySelector('.cr-check').textContent),'Checks 4/4');
+          assert.equal(await run(()=>!!document.querySelector('.cr-reference .cr-author')), false);
+          assert.ok(await run(()=>document.querySelector('.cr-actions').textContent.includes('Ask @Asstra to fix')));
+          assert.ok(await run(()=>{
+            const link=document.querySelector('.cr-reference .cr-thread-link').getBoundingClientRect();
+            const pr=document.querySelector('.cr-reference button').getBoundingClientRect();
+            return link.top<pr.bottom && pr.top<link.bottom;
+          }));
           await run(()=>document.querySelector('[aria-label="Close Code Review"]').click());
-          await wait(()=>document.querySelector('section[aria-label="server"]'));
+          await wait(()=>document.querySelectorAll('.ph-more-grid button').length===5);
           await run(()=>window.single());
           await wait(()=>document.querySelectorAll('.ph-more-grid button').length===5);
           assert.equal(await run(()=>document.querySelector('input').value),'');
@@ -81,7 +119,7 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           await win.loadURL(${JSON.stringify(server.resolvedUrls.local[0] + "fixture?cold-single")});
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='local PR 2');
           await win.loadURL(${JSON.stringify(server.resolvedUrls.local[0] + "fixture?cold-multi")});
-          await wait(()=>document.querySelectorAll('button.ph-srow').length===2 && document.body.textContent.includes('needs attention'));
+          await wait(()=>document.querySelectorAll('button.ph-srow').length===4 && document.body.textContent.includes('needs attention'));
           assert.equal(await run(()=>document.querySelector('.cr-content')),null);
           win.destroy();app.exit(0);
         }catch(error){console.error(error);app.exit(1);}
