@@ -114,6 +114,9 @@
 .assistant-handoff-cell.stall {
   background: #d6a243;
 }
+.assistant-handoff-cell.failed {
+  background: var(--danger);
+}
 .assistant-handoff-cell.is-selected {
   outline: 2px solid var(--text);
   outline-offset: 1px;

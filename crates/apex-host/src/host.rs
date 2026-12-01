@@ -181,6 +181,7 @@ pub struct Host {
     pub(crate) personal_admin: crate::personal_admin::AdminState,
     pub(crate) thread_git: crate::thread_git::ThreadGit,
     pr_watch: crate::pr_watch::PrWatch,
+    pub(crate) print_grants: crate::print_grants::PrintGrants,
     pub(crate) task_branches: Arc<crate::task_branches::TaskBranches>,
     /// This host, for work that has only `&self` (a turn's events) but must
     /// post a Deck note once the turn lets go of the thread.
@@ -361,6 +362,7 @@ impl Host {
             maintenance,
             thread_git: crate::thread_git::ThreadGit::new(&paths.data),
             pr_watch: crate::pr_watch::PrWatch::load(&paths.data),
+            print_grants: crate::print_grants::PrintGrants::new(&paths.data),
             task_branches: Arc::new(crate::task_branches::TaskBranches::new(&paths.data)),
             me: std::sync::OnceLock::new(),
             reply_suggestions: crate::reply_suggestions::ReplySuggestions::new(&paths.data, crate::reply_suggestions::Mode::from_settings(store.settings().ok().flatten().as_ref())),
@@ -6328,7 +6330,7 @@ mod host_tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         // The daemon runs each request on its own task.
         let (done, answered) = std::sync::mpsc::channel();
-        let open = crate::Command::RoomCreate { id: "b".into(), participants: vec![], options: RoomOptions::default(), cwd: None };
+        let open = crate::Command::RoomCreate { id: "b".into(), participants: crate::command::WorkParticipants::Configs(vec![]), options: RoomOptions::default(), cwd: None };
         { let host = Arc::clone(&host); runtime.spawn(async move { let _ = done.send(host.call_assuming_verified_ui_for_test(open).await.map(|_| ())); }); }
         let answered = answered.recv_timeout(std::time::Duration::from_secs(10));
         let started_early = !bot.requests().is_empty();

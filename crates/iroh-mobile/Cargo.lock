@@ -89,11 +89,14 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "apex-adapters"
-version = "0.9.19"
+version = "0.9.20"
 dependencies = [
  "apex-core",
  "async-trait",
  "base64 0.22.1",
+ "cap-fs-ext",
+ "cap-std",
+ "cap-tempfile",
  "csv",
  "futures",
  "getrandom 0.3.4",
@@ -114,21 +117,23 @@ dependencies = [
 
 [[package]]
 name = "apex-core"
-version = "0.9.19"
+version = "0.9.20"
 dependencies = [
  "async-trait",
  "futures",
  "futures-timer",
+ "globset",
  "schemars",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "shell-words",
  "unicode-general-category",
 ]
 
 [[package]]
 name = "apex-daemon"
-version = "0.9.19"
+version = "0.9.20"
 dependencies = [
  "apex-adapters",
  "apex-core",
@@ -161,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "apex-host"
-version = "0.9.19"
+version = "0.9.20"
 dependencies = [
  "apex-adapters",
  "apex-core",
@@ -205,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "apex-pairing"
-version = "0.9.19"
+version = "0.9.20"
 dependencies = [
  "base64 0.22.1",
  "hmac",
@@ -216,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "apex-provenance"
-version = "0.9.19"
+version = "0.9.20"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -505,6 +510,20 @@ dependencies = [
  "io-extras",
  "io-lifetimes 3.0.1",
  "rustix",
+]
+
+[[package]]
+name = "cap-tempfile"
+version = "4.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "038b3f6a5d4b5641b1bb99d638eb7a22013de84f81c528d8930de06d7383fbd5"
+dependencies = [
+ "cap-std",
+ "rand 0.9.5",
+ "rustix",
+ "rustix-linux-procfs",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4616,6 +4635,7 @@ version = "1.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a0e2d11620c50695fe12bbbfde96b3477fe606e7284c22d505c12ce51214514"
 dependencies = [
+ "getrandom 0.4.3",
  "js-sys",
  "wasm-bindgen",
 ]

@@ -90,6 +90,8 @@ pub enum RoomEvent {
     /// A participant wants to do something and is waiting for a yes or no.
     /// `request` names it when the answer is given.
     ApprovalRequested { id: ParticipantId, request: String, action: ProposedAction },
+    /// An unattended print turn stopped before the proposed action.
+    PrintApprovalRequired { action: ProposedAction },
     /// A proposed action was answered.
     ApprovalResolved { id: ParticipantId, request: String, approved: bool },
     /// A participant asked the person something and is waiting. `request`
@@ -256,6 +258,16 @@ impl TurnApprover<'_> {
 
 #[async_trait]
 impl Approver for TurnApprover<'_> {
+    fn stop_on_approval(&self) -> bool { self.inner.stop_on_approval() }
+    fn print_scope(&self) -> Option<&crate::PrintScope> { self.inner.print_scope() }
+    fn stopped(&self) -> bool { self.stop.load(Ordering::SeqCst) || self.inner.stopped() }
+
+    fn access_denied(&self, action: ProposedAction) {
+        if !self.stop.load(Ordering::SeqCst) {
+            self.inner.access_denied(action);
+        }
+    }
+
     async fn decide(&self, action: ProposedAction) -> Decision {
         self.active().await;
         let answer = self.inner.decide(action).await;
@@ -975,7 +987,9 @@ impl Room {
         let id = summarizer.config().id.clone();
         // Seen from nobody's side, every message is labelled with its speaker.
         let outsider = ParticipantId::new("");
-        let mut turns = render_view_hiding(self.summary(), &self.transcript[self.compacted_upto()..], &self.hidden_ranges(), &outsider, &self.configs());
+        let (start, summary) = self.interactive_history();
+        let history: Vec<_> = self.transcript[start..].iter().filter(|m| !m.from_print_run()).cloned().collect();
+        let mut turns = render_view_hiding(summary, &history, &self.hidden_ranges(), &outsider, &self.configs());
         turns.push(ViewTurn { role: Role::User, content: COMPACT_ASK.to_string() });
         let request = TurnRequest { computer: None, effort_override: None, access: Some(crate::Access::Read), system: COMPACT_SYSTEM.to_string(), turns, unseen: Vec::new(), plan: false, cwd: None, ..Default::default() };
 
@@ -1047,7 +1061,7 @@ impl Room {
         let (digest, offered) = curation::digest(
             &self.transcript,
             &candidates,
-            self.summary(),
+            self.interactive_history().1,
             &self.configs(),
             budget,
         );
@@ -1193,6 +1207,14 @@ impl Room {
         self.compaction.as_ref().map_or(0, |c| c.upto.min(self.transcript.len()))
     }
 
+    /// Summaries saved by earlier builds may include unattended instructions.
+    /// Rebuild the interactive view from original messages when that is possible.
+    fn interactive_history(&self) -> (usize, Option<&str>) {
+        let upto = self.compacted_upto();
+        if self.transcript[..upto].iter().any(Message::from_print_run) { (0, None) }
+        else { (upto, self.summary()) }
+    }
+
     fn summary(&self) -> Option<&str> {
         self.compaction.as_ref().map(|c| c.summary.as_str())
     }
@@ -1258,6 +1280,35 @@ impl Room {
     }
 
     pub(crate) fn client_message(&self, id: &str) -> Option<&ClientMessageRecord> { self.client_messages.get(id) }
+
+    pub(crate) fn accept_granted_print(
+        &mut self, text: &str, id: String,
+        commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
+        consume: &(dyn Fn() -> Result<(), String> + Send + Sync),
+    ) -> Result<Message, String> {
+        // The room and the broker have separate stores. Reserve the request ID
+        // without a prompt before debiting. A lost broker reply leaves the ID
+        // spent in memory and on disk, even after the transcript is cleared.
+        self.client_messages.insert(id.clone(), ClientMessageRecord {
+            state: ClientMessageState::Interrupted, human_seq: None, reply_seqs: vec![], request: None,
+        });
+        if let Err(error) = commit(&self.snapshot()) {
+            self.client_messages.remove(&id);
+            return Err(error);
+        }
+        consume()?;
+        let record = self.client_messages.get_mut(&id).unwrap();
+        let reservation = record.clone();
+        record.state = ClientMessageState::Done;
+        record.human_seq = Some(self.transcript.len());
+        // Publish only after the host checkpoint contains the actual prompt.
+        // A failed save rolls back the message while preserving the spent ID.
+        let result = self.accept_post_with_id(Speaker::Human, text, vec![], true, Some(id.clone()), commit);
+        if result.is_err() {
+            self.client_messages.insert(id, reservation);
+        }
+        result
+    }
 
     /// Save a legacy post before publishing it, restoring admission state if
     /// storage refuses the complete snapshot.
@@ -1446,10 +1497,11 @@ impl Room {
         let configs = self.configs();
         let plan = self.plan.load(Ordering::SeqCst);
         // What the summary covers counts as seen.
-        let start = self.compacted_upto();
+        let print = access_override.is_some();
+        let (start, summary) = if print { (self.compacted_upto(), self.summary()) } else { self.interactive_history() };
         let seen = self.cursors.get(id).copied().unwrap_or(0).max(start).min(self.transcript.len());
         let hidden = self.hidden_ranges();
-        let visible = |m: &Message| match input_cutoff {
+        let visible = |m: &Message| (print || !m.from_print_run()) && match input_cutoff {
             Some(cutoff) => m.seq <= cutoff || hop_seqs.contains(&m.seq) || (matches!(m.speaker, Speaker::Bot(_)) && !m.from_print_run()),
             None => true,
         };
@@ -1471,16 +1523,8 @@ impl Room {
         if let Some(override_access) = access_override {
             system_config.access = override_access;
         }
-        let turns = if input_cutoff.is_some() {
-            let visible_view: Vec<Message> = self.transcript[start..]
-                .iter()
-                .filter(|m| visible(m))
-                .cloned()
-                .collect();
-            render_view_hiding(self.summary(), &visible_view, &hidden, id, &configs)
-        } else {
-            render_view_hiding(self.summary(), &self.transcript[start..], &hidden, id, &configs)
-        };
+        let visible_view: Vec<Message> = self.transcript[start..].iter().filter(|m| visible(m)).cloned().collect();
+        let turns = render_view_hiding(summary, &visible_view, &hidden, id, &configs);
         let request = TurnRequest {
             admin:None,
             computer: None,

@@ -117,6 +117,18 @@ test('a helper renders as a folded box and opens to its own steps', () => {
   assert.equal(rows(tree).length, 3);
 });
 
+test('a helper without streamed child steps shows its task, result and duration when opened', () => {
+  const helper = step(1, { kind: 'helper', label: 'Line Counter', detail: 'Read the file and count the lines.' });
+  const render = mount({ turn: turn([helper]), live: true });
+  const box = button(render(), 'Line Counter');
+  assert.doesNotMatch(text(box), /0 steps/);
+  box.props.onClick();
+  const details = text(render());
+  assert.match(details, /Read the file and count the lines/);
+  assert.match(details, /out 1/);
+  assert.match(details, /0\.4s/);
+});
+
 test('a working helper shows its latest step under the title', () => {
   const steps = [
     step(1, { key: 'h', kind: 'helper', label: 'Check the tests', status: 'running', detail: '', output: null }),
@@ -141,11 +153,12 @@ test('the to-do list sits above the steps with the current item marked', () => {
     { text: 'Read the code', status: 'completed' },
     { text: 'Write the fix', status: 'in_progress' },
     { text: 'Run the tests', status: 'pending' },
+    { text: 'Fetch dependencies', status: 'failed' },
   ];
   const tree = mount({ turn: turn([step(1)], todo), live: true })();
   const items = all(tree, (n) => n.type === 'li' && n.props.className?.includes('work-steps-todo-item'));
-  assert.equal(items.length, 3);
-  assert.deepEqual(items.map(text), ['✔Read the code', '▸Write the fix', '□Run the tests']);
+  assert.equal(items.length, 4);
+  assert.deepEqual(items.map(text), ['✔Read the code', '▸Write the fix', '□Run the tests', '✕Fetch dependencies (failed)']);
   assert.equal(items[1].props['aria-current'], 'step');
   assert.equal(items.filter((i) => i.props['aria-current']).length, 1);
   const flat = text(tree);

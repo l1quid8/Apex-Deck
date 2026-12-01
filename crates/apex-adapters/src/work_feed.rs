@@ -59,6 +59,10 @@ fn running(key: &str, parent: Option<&str>, kind: StepKind, label: &str, detail:
     }
 }
 
+pub(crate) fn helper_step(key: &str, parent: Option<&str>, label: &str, task: &str) -> WorkStep {
+    running(key, parent, StepKind::Helper, label, task)
+}
+
 /// Some(cut output) when there is any output at all.
 fn output(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| cut_output(text))
@@ -81,6 +85,46 @@ fn id_text(value: &Value) -> Option<String> {
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
+}
+
+// -------------------------------------------------------------- Antigravity
+
+pub(crate) fn antigravity_todos(params: &Value) -> Option<Vec<TodoItem>> {
+    params["steps"].as_array()?.iter().map(|item| {
+        let title = item["title"].as_str()?.trim();
+        if title.is_empty() {
+            return None;
+        }
+        let status = match item["status"].as_str()? {
+            "done" => TodoStatus::Completed,
+            "skipped" => TodoStatus::Cancelled,
+            "failed" => TodoStatus::Failed,
+            other => todo_status(other)?,
+        };
+        Some(TodoItem { text: title.to_string(), status })
+    }).collect()
+}
+
+pub(crate) fn antigravity_tool(key: &str, label: &str) -> WorkStep {
+    running(key, None, StepKind::Tool, label, "")
+}
+
+/// The list tool returns a status by child conversation ID, after the header.
+/// Timestamp lines may precede the header in recent versions of agy.
+pub(crate) fn antigravity_helper_statuses(output: &str) -> impl Iterator<Item = (String, StepStatus)> {
+    output.lines().find(|line| line.starts_with("You have ") && line.ends_with(" active subagent(s):"))
+        .and_then(|header| output.split_once(header))
+        .and_then(|(_, data)| serde_json::from_str::<Vec<Value>>(data.trim()).ok())
+        .into_iter().flatten().filter_map(|helper| {
+            let status = match helper["state"].as_str()? {
+                "running" => StepStatus::Running,
+                "idle" | "completed" => StepStatus::Done,
+                "failed" => StepStatus::Failed,
+                "cancelled" | "canceled" | "stopped" => StepStatus::Stopped,
+                _ => return None,
+            };
+            Some((helper["conversationId"].as_str()?.to_string(), status))
+        })
 }
 
 // ----------------------------------------------------------------- Claude
@@ -134,7 +178,7 @@ pub(crate) fn claude_step(
         "Agent" | "Task" => {
             let label = field("description").unwrap_or("Helper");
             let detail = field("prompt").unwrap_or(label);
-            running(id, parent, StepKind::Helper, label, detail)
+            helper_step(id, parent, label, detail)
         }
         _ => {
             let main = ["pattern", "query", "command", "url", "file_path", "path", "description"]
@@ -195,6 +239,101 @@ pub(crate) fn todo_write(input: &Value) -> Vec<TodoItem> {
 }
 
 // ------------------------------------------------------------------- Grok
+
+/// Equivalent Claude tool names for shared labels, activity and file diffs.
+pub(crate) fn grok_claude_tool(name: &str) -> &str {
+    match name {
+        "run_terminal_command" => "Bash",
+        "read_file" => "Read",
+        "search_replace" => "Edit",
+        "write" => "Write",
+        "grep" => "Grep",
+        "web_fetch" => "WebFetch",
+        "web_search" => "WebSearch",
+        other => other,
+    }
+}
+
+pub(crate) fn grok_step(
+    id: &str,
+    parent: Option<&str>,
+    name: &str,
+    input: &Value,
+    cwd: Option<&str>,
+) -> WorkStep {
+    let field = |key: &str| input[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let tool = grok_claude_tool(name);
+    match name {
+        "read_file" if field("target_file").is_some() => {
+            claude_step(id, parent, tool, &serde_json::json!({"file_path": input["target_file"]}), cwd)
+        }
+        "list_dir" => {
+            let path = field("target_directory").unwrap_or("");
+            let label = if path.is_empty() { "List".into() } else { format!("List {}", file_name(path)) };
+            running(id, parent, StepKind::Tool, &label, path)
+        }
+        _ => claude_step(id, parent, tool, input, cwd),
+    }
+}
+
+/// Decode the tool result shapes Grok reports in its Claude-style envelope.
+pub(crate) fn grok_output(raw: &str) -> (String, Option<i32>, bool) {
+    let Ok(result) = serde_json::from_str::<Value>(raw) else {
+        return (raw.to_string(), None, false);
+    };
+    let exit_code = |result: &Value| {
+        result["exit_code"].as_i64().and_then(|code| i32::try_from(code).ok())
+    };
+    let code = exit_code(&result);
+    match result["type"].as_str() {
+        Some("Bash") => {
+            let output = result["output_for_prompt"].as_str().map(|text| {
+                let (header, body) = text.split_once('\n').unwrap_or((text, ""));
+                if header.strip_prefix("exit: ").is_some_and(|code| code.trim_end().parse::<i32>().is_ok()) {
+                    body
+                } else {
+                    text
+                }
+            });
+            let failed = code.is_some_and(|code| code != 0)
+                || result["timed_out"] == true
+                || !result["signal"].is_null();
+            (output.unwrap_or(raw).to_string(), code, failed)
+        }
+        Some("GrepSearch") => {
+            let bytes = result["stdout"].as_array().and_then(|bytes| {
+                bytes.iter().map(|byte| u8::try_from(byte.as_u64()?).ok()).collect::<Option<Vec<_>>>()
+            });
+            let output = bytes.as_deref().map(String::from_utf8_lossy);
+            let output = output.as_deref().unwrap_or(raw);
+            let matches = output.strip_prefix("<workspace_result workspace_path=")
+                .and_then(|wrapped| wrapped.split_once("\">\n"))
+                .and_then(|(_, body)| body.strip_suffix("\n</workspace_result>"))
+                .unwrap_or(output);
+            (matches.to_string(), code, code.is_some_and(|code| code >= 2))
+        }
+        Some("TaskOutput") => {
+            let task = &result["Result"];
+            let code = exit_code(task);
+            let output = task["output"].as_str().unwrap_or(raw);
+            (output.to_string(), code, code.is_some_and(|code| code != 0))
+        }
+        kind => {
+            let output = match kind {
+                Some("ReadFile") => result["FileContent"]["raw_output"].as_str()
+                    .or_else(|| result["FileNotFound"].as_str()),
+                Some("SearchReplace") => result["EditsApplied"]["tool_output_for_prompt_concise"].as_str()
+                    .or_else(|| result["NoMatchesFound"]["message"].as_str()),
+                Some("ListDir" | "WebFetch") => result["Content"]["content"].as_str(),
+                Some("BackgroundTaskStarted") => result["summary"].as_str(),
+                Some("Text") => result["text"].as_str(),
+                _ => None,
+            };
+            let failed = kind == Some("ReadFile") && result["FileNotFound"].is_string();
+            (output.unwrap_or(raw).to_string(), None, failed)
+        }
+    }
+}
 
 /// Grok's to-do tool. It reaches Deck through the Claude Code reader, but
 /// it hands the list back in the result rather than in the call.
@@ -382,7 +521,7 @@ fn codex_status(item: &Value) -> StepStatus {
 /// path (Codex gives no task text).
 pub(crate) fn codex_helper_step(thread: &str, path: Option<&str>) -> WorkStep {
     let label = path.map(file_name).filter(|l| !l.is_empty()).unwrap_or("Helper");
-    running(thread, None, StepKind::Helper, label, path.unwrap_or(""))
+    helper_step(thread, None, label, path.unwrap_or(""))
 }
 
 /// A Codex `turn/plan/updated` plan as a to-do list.
@@ -462,7 +601,7 @@ pub(crate) fn muse_step(item: &Value, cwd: Option<&str>) -> Option<WorkStep> {
         "workflow" => {
             let name = arg("name").unwrap_or("Helper");
             let detail = arg("script").or(arg("prompt")).unwrap_or(name);
-            Some(running(key, None, StepKind::Helper, name, detail))
+            Some(helper_step(key, None, name, detail))
         }
         _ => {
             let main = ["command", "pattern", "query", "url", "path", "description"]

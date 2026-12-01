@@ -1,0 +1,183 @@
+// Exact bounded routing excerpts from 37c401e96c401740ae11501161f73fa6221bd26b. Not a compilable crate.
+
+pub fn local_linux_cli_surface(command: &Command) -> bool {
+    command.policy().linux_cli
+}
+
+/// The room a terminal-surface command targets. Keep in step with
+/// `local_linux_cli_surface`; the test below checks every room command.
+fn local_linux_cli_room(command: &Command) -> Option<&str> {
+    match command {
+        Command::RoomPost { id, .. } | Command::RoomDecide { id, .. } | Command::RoomAnswer { id, .. }
+        | Command::RoomSetPlan { id, .. } | Command::RoomAddParticipant { id, .. } | Command::RoomUpdateParticipant { id, .. }
+        | Command::RoomRemoveParticipant { id, .. } | Command::RoomSetOptions { id, .. } | Command::RoomCreate { id, .. } | Command::RoomSetTrashed { id, .. } | Command::RoomImport { id, .. } => Some(id),
+        Command::RoomRunnerStart { input } => Some(&input.id),
+        Command::RoomRunnerAction { input } => Some(&input.id),
+        Command::SaveAttachment { room, .. } => Some(room),
+        _ => None,
+    }
+}
+
+/// Only the recorded boot verdict counts. `linux_jail::state()` can say Works
+/// just because bubblewrap is installed; that is not proof the jail holds.
+#[cfg(unix)]
+pub fn local_linux_cli_admitted() -> Result<(), String> {
+    use apex_adapters::linux_jail::{recorded_probe_state, JailState};
+    match recorded_probe_state() {
+        Some(JailState::Works) => Ok(()),
+        Some(JailState::Fails(why)) => Err(format!("The terminal app can't act on this Linux machine because the agent jail failed its startup check: {why}")),
+        None => Err("The terminal app can't act on this Linux machine yet: the agent jail hasn't finished its startup check.".into()),
+    }
+}
+
+/// The agent jail is a unix module; a same-user local caller is never admitted
+/// through it elsewhere.
+#[cfg(not(unix))]
+pub fn local_linux_cli_admitted() -> Result<(), String> {
+    Err("The terminal app can't act on this machine through the Linux agent jail: there is none here.".into())
+}
+
+fn reply<T: serde::Serialize>(value: T) -> Result<Value, String> {
+
+    pub async fn call_with_client_capability(self: &Arc<Self>, command: Command, capability: apex_core::GeneratedUiCapability) -> Result<Value, String> {
+        self.call_from(command, Caller::in_process(capability)).await
+    }
+
+    /// Session context is supplied by the authenticated transport, never from
+    /// a command argument or durable room setting. This host does not execute UI.
+    pub async fn call_from(self: &Arc<Self>, command: Command, caller: Caller) -> Result<Value, String> {
+        #[cfg(feature="test-support")]
+        if crate::test_support::isolated(self.data_dir()) {return self.dispatch_command(command,caller).await;}
+        use Command::*;
+        let needs_receipt = |command:&Command| -> Result<bool,String> {
+            if command.requires_provenance() {
+                return Ok(true);
+            }
+            match command {
+                RoomPost{id,..}|RoomPostTo{id,..}|RoomTurn{id,..} => Ok(self.assistant_tasks.execution(id).map_err(|e|e.to_string())?.is_some()),
+                _ => Ok(false),
+            }
+        };
+        let mut source_key=None;
+        let command = match command {
+            ProvenanceExecute { receipt } => {
+                let data_dir = self.data_dir().to_path_buf();
+                let original = blocking(move || apex_provenance::io::consume(&receipt, &data_dir)).await?;
+                source_key=Some(original.key);
+                let command = Command::from_json(original.command)?;
+                if !receipt_admits(&command) { return Err("Attested command is outside the protected submission surface".into()); }
+                command
+            }
+            // A connection that reached this machine without a receipt (SSH,
+            // the WebSocket token, the local socket) is told what would work.
+            SearchOpen {} => return Err(if caller.session.is_some() { crate::search::SEARCH_NEEDS_PAIRING } else { crate::search::SEARCH_REFUSED }.into()),
+            command if needs_receipt(&command)? => return Err("A protected provenance receipt from the installed Apex UI is required; local socket and CLI access do not establish human origin.".into()),
+            command => command,
+        };
+        let result=self.dispatch_command(command,caller).await;
+        if let Some(key)=source_key {
+            let folder=self.data_dir().to_path_buf();
+            let reason=result.as_ref().err().cloned();
+            blocking(move||apex_provenance::io::finish(&folder,&key,reason.as_deref())).await
+                .map_err(|e|format!("The command may have completed, but its protected outcome could not be recorded. Do not retry automatically: {e}"))?;
+        }
+        result
+    }
+
+    /// Called only with the peer ID from the daemon's authenticated iroh
+    /// session. Ordinary local/CLI calls retain the public receipt gate above.
+    pub async fn call_from_device(self: &Arc<Self>, intent: Value, endpoint: String, session: String, request_id: u64, capability: apex_core::GeneratedUiCapability) -> Result<Value, String> {
+        let command = Command::from_json(intent.clone())?;
+        if matches!(command, Command::ProvenanceExecute { .. }) { return Err("A paired phone cannot execute desktop receipts".into()); }
+        // Linux has no signed Mac broker. Preserve its existing public command
+        // gate: ordinary reads/chat work, protected commands still need a receipt.
+        // The session is the daemon's own id for this connection, the same one
+        // the device receipt below is bound to.
+        let caller = Caller { capability, session: Some(Arc::from(session.as_str())) };
+        if cfg!(target_os = "linux") {
+            // The one exception: a chat becoming a Work thread. There is no
+            // receipt to check here, so the machine's own folder list is the
+            // authorization — see `apex-daemon allow-root`.
+            if self.device_folder_command(&command)? {
+                return self.dispatch_command(command, caller).await;
+            }
+            // The daemon already checked this device's full grant, and it's all a receipt would prove here.
+            if matches!(command, Command::PersonalBrowserSession {} | Command::AgentFullAccess { .. }) {
+                return self.dispatch_command(command, caller).await;
+            }
+            return self.call_from(command, caller).await;
+        }
+        #[cfg(feature="test-support")]
+        if crate::test_support::isolated(self.data_dir()) { return self.dispatch_command(command, caller).await; }
+        let assistant_room = match intent["args"]["id"].as_str() {
+            Some(id) => self.assistant_tasks.execution(id).map_err(|e| e.to_string())?.is_some(),
+            None => false,
+        };
+        let protected = command.requires_provenance() || (assistant_room && matches!(command, Command::RoomPost { .. } | Command::RoomPostTo { .. } | Command::RoomTurn { .. }));
+        if !protected { return self.call_from(command, caller).await; }
+        let folder = self.data_dir().to_path_buf();
+        let receipt = blocking(move || apex_provenance::io::consume_device(&folder, &endpoint, &session, request_id, intent, assistant_room)).await?;
+        let result = self.dispatch_command(command, caller).await;
+        let folder = self.data_dir().to_path_buf();
+        let reason = result.as_ref().err().cloned();
+        blocking(move || apex_provenance::io::finish(&folder, &receipt.key, reason.as_deref())).await
+            .map_err(|e| format!("The phone command may have completed, but its protected outcome could not be recorded. Do not retry automatically: {e}"))?;
+        result
+    }
+
+    /// The Linux device route, after transport authentication. `check` is
+    /// supplied by the daemon, never deserialized from the command, and reads
+    /// the current grant, trust epoch and confinement state again at mutation.
+    pub async fn call_from_confined_device(
+        self: &Arc<Self>, intent: Value, caller: Caller,
+        check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+    ) -> Result<Value, String> {
+        let command = Command::from_json(intent)?;
+        if matches!(command, Command::ProvenanceExecute { .. }) {
+            return Err("A paired phone cannot execute desktop receipts".into());
+        }
+        check()?;
+        match command {
+            Command::RoomUpdateParticipant { id, participant, base, old_level, folder } => {
+                reply(self.room_update_participant_from_device(id, participant, base, old_level, folder, check.as_ref()).await?)
+            }
+            Command::RoomAddParticipant { id, participant } => {
+                let authorize = || { check()?; Ok(None) };
+                reply(self.room_add_participant_checked(id, participant, &authorize).await?)
+            }
+            command => {
+                // Folder picks retain the machine's explicit allowed-root
+                // boundary; that allow-list never supplies raise authority.
+                self.device_folder_command(&command)?;
+                self.dispatch_command(command, caller).await
+            }
+        }
+    }
+
+    /// Linux only, called by the daemon for a same-user local socket peer.
+    /// Linux keeps its ledgers as plain files owned by this user, so no socket
+    /// check can prove a human typed the command. The boundary is the agent
+    /// jail: every launch below Full is refused unless the boot probe passed,
+    /// and a jailed process cannot create a Unix socket at all. So once that
+    /// probe has really run and passed, the terminal app's typed surface is
+    /// admitted here. Anything else keeps the ordinary receipt gate.
+    pub async fn call_from_local_linux_cli(self: &Arc<Self>, command: Command, caller: Caller) -> Result<Value, String> {
+        if !cfg!(target_os = "linux") || !local_linux_cli_surface(&command) {
+            return self.call_from(command, caller).await;
+        }
+        local_linux_cli_admitted()?;
+        // Personal-assistant execution rooms keep their own protected route for
+        // every command, not just posts: approvals, answers, participants,
+        // settings and runners there still need the assistant's receipt.
+        if let Some(id) = local_linux_cli_room(&command) {
+            if self.assistant_tasks.execution(id).map_err(|e| e.to_string())?.is_some() {
+                if matches!(&command, Command::SaveAttachment { .. }) {
+                    return Err("Terminal attachment import is unavailable for a protected assistant execution room.".into());
+                }
+                return self.call_from(command, caller).await;
+            }
+        }
+        self.dispatch_command(command, caller).await
+    }
+
+    // Tests of downstream behavior explicitly assume a previously verified UI

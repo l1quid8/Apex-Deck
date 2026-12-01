@@ -204,12 +204,11 @@ export function threadSend(links: LinkView[], hostId: string, draft: string, att
   return { enabled: true, reason: "" };
 }
 
-/** A new thread is saved on the Mac, and opened on the machine it runs on. Both have to be reachable. Nothing is queued. */
-export function newThreadGate(mac: LinkView | undefined, target: LinkView | undefined): { ok: boolean; reason: string } {
-  if (!mac) return { ok: false, reason: "Pair this phone with your Mac before starting a thread." };
-  if (mac.status !== "online") return { ok: false, reason: downLine(mac) };
+/** Admission follows the machine that owns the project's folder. */
+export function newThreadGate(target: LinkView | undefined, legacySaveUnavailable = false): { ok: boolean; reason: string } {
   if (!target) return { ok: false, reason: "This thread's machine isn't paired with this phone." };
   if (target.status !== "online") return { ok: false, reason: downLine(target) };
+  if (legacySaveUnavailable) return { ok: false, reason: `Update Deck on ${target.name} to start threads while your Mac is offline.` };
   return { ok: true, reason: "" };
 }
 

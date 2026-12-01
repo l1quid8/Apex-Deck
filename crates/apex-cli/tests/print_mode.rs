@@ -106,6 +106,21 @@ fn assembles_prompt_with_piped_stdin_and_rejects_empty() {
 }
 
 #[test]
+fn edit_summary_without_one_known_file_omits_path() {
+    for title in ["Edit files", "Edit 2 files"] {
+        let mut out = Vec::new();
+        let mut writer = EventWriter::new(&mut out, OutputFormat::StreamJson, "run".into());
+        writer.approval_required("thread", &apex_core::ProposedAction {
+            kind: apex_core::ActionKind::Edit, title: title.into(), detail: "diff".into(),
+            expires_at: None, risky: false,
+        });
+        let event: Value = serde_json::from_slice(&out).unwrap();
+        assert!(event.get("path").is_none());
+        assert_eq!(event["reason"], title);
+    }
+}
+
+#[test]
 fn event_writer_formats_text_json_and_stream_json() {
     let started = PrintTurnStarted {
         run_id: "run-1".into(),
@@ -646,4 +661,94 @@ fn timeout_fires_while_piped_stdin_is_held_open() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn approval_stop_reports_exit_twenty_in_each_output_format() {
+    use futures::{SinkExt, StreamExt};
+    for format in [OutputFormat::Text, OutputFormat::Json, OutputFormat::StreamJson] {
+        let base = if cfg!(unix) { PathBuf::from("/tmp") } else { std::env::temp_dir() };
+        let data = base.join(format!("apx-as-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir(&data).unwrap();
+        let endpoint = apex_daemon::ipc::endpoint(&data).unwrap();
+        let mut listener = apex_daemon::ipc::listen(&endpoint).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let stream = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (r, w) = apex_daemon::ipc::split(stream);
+                    let (mut input, mut output) = apex_daemon::protocol::lines(r, w);
+                    while let Some(Ok(line)) = input.next().await {
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let run = &req["args"]["clientTurnId"];
+                        let printing = req["cmd"] == "print_turn";
+                        let reply = if printing {
+                            json!({"runId":run,"thread":"t","folder":"/tmp","agent":"bot","agentName":"Bot","access":"read"})
+                        } else {
+                            json!({"protocol":1,"boot_id":"test","host_id":"test","last_seq":0,"resumed":false,"capabilities":[],"max_frame_bytes":apex_daemon::protocol::MAX_FRAME})
+                        };
+                        if output.send(json!({"id":req["id"],"ok":reply}).to_string()).await.is_err() { break; }
+                        if printing {
+                            for (seq, event) in [
+                                json!({"type":"print_approval_required","action":{"kind":"edit","title":"Edit test.rs","detail":"+hello"}}),
+                                json!({"type":"stopped"}),
+                            ].into_iter().enumerate() {
+                                let tagged = json!({"type":"voice_event","id":"bot","client_turn_id":run,"event":event});
+                                output.send(json!({"seq":seq+1,"event":"room-event","payload":{"room":"t","event":tagged}}).to_string()).await.unwrap();
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let mut output = Vec::new();
+        let args = PrintArgs { data: data.clone(), connect_deck: true, prompt: Some("edit".into()), agent: None,
+            folder: Some(data.clone()), thread: None, grant: None, allow: vec![], timeout: Duration::from_secs(3), output_format: format };
+        let exit = run_with_env(args, None, std::iter::empty(), &mut output).await;
+        server.abort();
+        std::fs::remove_dir_all(data).unwrap();
+        assert_eq!(exit, 20);
+        if format == OutputFormat::Text {
+            assert!(output.is_empty());
+        } else {
+            let events: Vec<Value> = std::str::from_utf8(&output).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            let end = events.last().unwrap();
+            assert_eq!(end["type"], "run_finished");
+            assert_eq!(end["exit"], 20);
+            let approval = if format == OutputFormat::Json { &end["approval"] } else {
+                assert_eq!(events.len(), 3);
+                assert_eq!(events[1]["type"], "approval_required");
+                &events[1]
+            };
+            assert_eq!(approval["thread"], "t");
+            assert_eq!(approval["path"], "test.rs");
+        }
+    }
+}
+
+#[test]
+fn grant_administration_is_separate_from_print_mode() {
+    use apex_cli::args::{parse, Launch};
+    use apex_cli::grants::Action;
+    assert!(matches!(parse(["grants", "create"].map(String::from)), Ok(Launch::Grants { action: Action::Create, .. })));
+    assert!(parse(["grants", "create", "-p", "approve"].map(String::from)).is_err());
+    assert!(parse(["grants", "revoke"].map(String::from)).is_err());
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_apex"))
+        .args(["grants", "create"])
+        .stdin(std::process::Stdio::null())
+        .output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("interactive terminal"));
+}
+
+#[test]
+fn scripted_management_requires_explicit_create_limits_and_rejects_use_credentials() {
+    use apex_cli::args::{parse,Launch};
+    let parse_args = |args: &[&str]| parse(args.iter().map(|s| s.to_string()));
+    let create = ["grants","create","--yes","--provisioner","ci","--key","private-key","--folder","/work","--agent","bot","--allow","run:npm test","--expires","never","--max-runs","unlimited"];
+    assert!(matches!(parse_args(&create), Ok(Launch::Grants { options, .. }) if options.yes && options.allow == ["run:npm test"]));
+    assert!(parse_args(&create[..create.len()-2]).is_err());
+    assert!(parse_args(&["grants","revoke","id","--grant","use-only","--yes"]).is_err());
+    assert!(parse_args(&["grants","revoke","id","--yes","--key","private-key","--provisioner","ci"]).is_ok());
+    assert!(parse_args(&["-p","prompt","--yes"]).is_err());
 }

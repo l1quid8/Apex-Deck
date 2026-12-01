@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+globset = "0.4"
+shell-words = "1"
 schemars.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true

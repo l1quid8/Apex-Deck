@@ -1,5 +1,6 @@
 //! Root-owned submission authority. No shell execution and no general file API;
 //! updates are one queued request file that launchd hands to the update job.
+pub mod provisioner;
 #[cfg(target_os="linux")]
 pub mod linux_runtime;
 #[cfg(target_os="linux")]
@@ -180,6 +181,9 @@ pub struct ProtectedDocument {
     pub revision: u64,
     pub value: Value,
 }
+/// Only this refusal proves that the caller's write did not commit and is
+/// safe to retry after reading and revalidating the new revision.
+pub const DOCUMENT_CHANGED: &str = "Protected ledger changed; reload instead of overwriting";
 impl Journal {
     /// Linux dispatcher entry point; installation epochs are independent of
     /// journal compaction generations. Mac/Windows keep the existing methods.
@@ -488,7 +492,7 @@ impl Journal {
     ) -> Result<ProtectedDocument, String> {
         let current = self.read_document(uid, data_dir, name, trusted)?;
         if current.revision != expected {
-            return Err("Protected ledger changed; reload instead of overwriting".into());
+            return Err(DOCUMENT_CHANGED.into());
         }
         if !value.is_object() {
             return Err("Protected ledger must be an object".into());
@@ -741,6 +745,7 @@ fn document_key(uid: u32, data_dir: &str, name: &str) -> Result<String, String> 
                 | "room-runners-v1.json"
                 | "thread-git-v1.json"
                 | "pr-watch-v1.json"
+                | "print-grants-v1.json"
                 | "devices.json"
         )
     {
@@ -757,6 +762,9 @@ pub fn protected(name: &str) -> bool {
             // Shared desktop/terminal intents use the same exact receipt and
             // replay boundary. Peer admission still validates app/CLI identity.
             | "agent_profile_save" | "provider_setup_begin" | "backend_stop"
+            // The delivery id handles retries. The receipt signs the entire
+            // create/revoke command, including both independently chosen limits.
+            | "print_grant_create" | "print_grant_revoke"
             | "assistant_message"
             | "assistant_task_action"
             | "personal_send"
@@ -1832,11 +1840,52 @@ mod tests {
     }
 
     #[test]
+    fn print_grant_receipts_bind_every_limit_and_claim_in_the_issuing_epoch() {
+        let mut journal = Journal::new();
+        let command = json!({"cmd":"print_grant_create", "provenanceRequestId":"grant-1", "args":{
+            "folder":"/work", "agent":"bot", "profileKey":"chosen-profile", "allow":["edit:src/**"],
+            "expiresAt":123456, "maxRuns":5
+        }});
+        let receipt = journal.issue_at_epoch(501, "/data", command, true, 3).unwrap();
+        for (field, value) in [
+            ("folder", json!("/elsewhere")), ("agent", json!("other")),
+            ("profileKey", json!("replacement")), ("allow", json!(["full"])),
+            ("expiresAt", Value::Null), ("maxRuns", Value::Null)
+        ] {
+            let mut changed = receipt.clone();
+            changed.command["args"][field] = value;
+            assert!(journal.claim_at_epoch(501, "/data", &changed, NONCE, 3).is_err(), "{field}");
+        }
+        assert!(journal.claim_at_epoch(501, "/data", &receipt, NONCE, 4).is_err());
+        assert!(journal.claim_at_epoch(502, "/data", &receipt, NONCE, 3).is_err());
+        assert!(journal.claim_at_epoch(501, "/other", &receipt, NONCE, 3).is_err());
+        journal.claim_at_epoch(501, "/data", &receipt, NONCE, 3).unwrap();
+        assert!(journal.claim_at_epoch(501, "/data", &receipt, NONCE, 3).is_err());
+    }
+
+    #[test]
+    fn print_grant_document_requires_the_pinned_daemon_and_scoped_revision() {
+        let name = "print-grants-v1.json";
+        let mut journal = Journal::new();
+        let ledger = json!({"version":1,"grants":{}});
+        assert!(journal.read_document(501, "/data", name, false).is_err());
+        assert!(journal.write_document(501, "/data", name, 0, ledger.clone(), false).is_err());
+        journal.write_document(501, "/data", name, 0, ledger.clone(), true).unwrap();
+        let mut reopened = Journal::open(&serde_json::to_vec(&journal).unwrap(), new_key().unwrap().public_key().as_ref()).unwrap();
+        assert_eq!(reopened.write_document(501, "/data", name, 0, json!({}), true).unwrap_err(), DOCUMENT_CHANGED);
+        assert_eq!(reopened.read_document(501, "/data", name, true).unwrap().value, ledger);
+        assert!(reopened.read_document(502, "/data", name, true).unwrap().value.is_null());
+        assert!(reopened.read_document(501, "/other", name, true).unwrap().value.is_null());
+    }
+
+    #[test]
     fn shared_cli_intents_require_trust_and_bind_exact_content_and_replay() {
         for (name, args) in [
             ("agent_profile_save", json!({"handle":"null","name":"Null","provider":"codex","instructions":"shared agent","access":"ask","expectedRevision":2})),
             ("provider_setup_begin", json!({"provider":"codex","method":"reuse"})),
             ("backend_stop", json!({"bootId":"shared-boot"})),
+            ("print_grant_create", json!({"folder":"/work","agent":"bot","profileKey":"bound","allow":["edit:src/**"],"expiresAt":null,"maxRuns":1})),
+            ("print_grant_revoke", json!({"id":"g_a"})),
         ] {
             let mut journal=Journal::new();
             let command=json!({"cmd":name,"args":args,"provenanceRequestId":"shared-delivery"});

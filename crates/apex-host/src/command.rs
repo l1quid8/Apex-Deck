@@ -16,6 +16,14 @@ use serde_json::Value;
 
 use crate::Host;
 
+/// A Work room can use complete desktop configs or selections from this host's phone roster.
+#[derive(schemars::JsonSchema, Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum WorkParticipants {
+    Configs(Vec<ParticipantConfig>),
+    Saved { profiles: Vec<String> },
+}
+
 #[derive(schemars::JsonSchema, Debug, Clone, Deserialize)]
 #[serde(tag = "cmd", content = "args", rename_all = "snake_case", rename_all_fields = "camelCase")]
 // Commands arrive one at a time from the UI and are matched once, so the
@@ -224,7 +232,7 @@ pub enum Command {
     FolderAccept { path: String, who: Option<String> },
     FolderWithdraw { path: String },
     TrustStatus {},
-    RoomCreate { id: String, participants: Vec<ParticipantConfig>, options: RoomOptions, cwd: Option<String> },
+    RoomCreate { id: String, participants: WorkParticipants, options: RoomOptions, cwd: Option<String> },
     ChatProfiles {},
     ChatList {},
     ProjectList {},
@@ -287,6 +295,9 @@ pub enum Command {
         client_turn_id: Option<String>,
     },
     RoomTargets { id: String, text: String },
+    PrintGrantCreate { #[serde(flatten)] input: crate::print_grants::CreatePrintGrant },
+    PrintGrantRevoke { id: String },
+    PrintGrantList {},
     RoomRefreshPlans { id: String },
     RoomApplyAccess { id: String, participant: ParticipantId },
     RoomPostTo { id: String, text: String, targets: Vec<ParticipantId>, #[serde(default, alias = "keep_default")] keep_default: bool, #[serde(default, alias = "interactive_answers")] interactive_answers: Option<bool>, #[serde(default, alias = "client_turn_id")] client_turn_id: Option<String>, #[serde(default, alias = "max_bot_hops")] max_bot_hops: Option<usize>, #[serde(default, alias = "client_message_id")] client_message_id: Option<String>, #[serde(default)] decision_key: Option<String> },
@@ -397,6 +408,10 @@ impl Command {
     pub fn policy(&self) -> Policy {
         use Command::*;
         match self {
+            // Even on Linux, grant administration requires the exact signed
+            // receipt. The same-user terminal/jail exception is insufficient.
+            PrintGrantCreate { .. } | PrintGrantRevoke { .. } => Policy::PROTECTED,
+            PrintGrantList {} => Policy::OPEN,
             // Protected, and the Linux terminal app may submit them (room-scoped,
             // see `local_linux_cli_room`).
             ProviderSetupBegin { .. } | AgentProfileSave { .. } | RoomImport { .. } | RoomCreate { .. } | RoomSetTrashed { .. } | RoomDecide { .. }
@@ -649,7 +664,10 @@ impl Host {
     /// a command argument or durable room setting. This host does not execute UI.
     pub async fn call_from(self: &Arc<Self>, command: Command, caller: Caller) -> Result<Value, String> {
         #[cfg(feature="test-support")]
-        if crate::test_support::isolated(self.data_dir()) {return self.dispatch_command(command,caller).await;}
+        if crate::test_support::isolated(self.data_dir())
+            && !matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. }) {
+            return self.dispatch_command(command,caller).await;
+        }
         #[cfg(all(debug_assertions, feature = "dev-hmr"))]
         if crate::dev_hmr::is_registered(self.data_dir()) {
             if crate::dev_hmr::admits_command(&command) {
@@ -697,6 +715,9 @@ impl Host {
     /// session. Ordinary local/CLI calls retain the public receipt gate above.
     pub async fn call_from_device(self: &Arc<Self>, intent: Value, endpoint: String, session: String, request_id: u64, capability: apex_core::GeneratedUiCapability) -> Result<Value, String> {
         let command = Command::from_json(intent.clone())?;
+        if matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. } | Command::PrintGrantList {}) {
+            return Err("Print grant management requires the local installed app or signed terminal.".into());
+        }
         if matches!(command, Command::ProvenanceExecute { .. }) { return Err("A paired phone cannot execute desktop receipts".into()); }
         // Linux has no signed Mac broker. Preserve its existing public command
         // gate: ordinary reads/chat work, protected commands still need a receipt.
@@ -744,6 +765,9 @@ impl Host {
         check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     ) -> Result<Value, String> {
         let command = Command::from_json(intent)?;
+        if matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. } | Command::PrintGrantList {}) {
+            return Err("Print grant management requires the local installed app or signed terminal.".into());
+        }
         if matches!(command, Command::ProvenanceExecute { .. }) {
             return Err("A paired phone cannot execute desktop receipts".into());
         }
@@ -1076,7 +1100,18 @@ impl Host {
             LibraryRemove { file } => reply(self.library_remove(file)?),
             LibraryRename { file, name } => reply(self.library_rename(file, name)?),
             RoomMount { id, cwd } => reply(self.room_mount(id, cwd)?),
-            RoomCreate { id, participants, options, cwd } => reply(self.room_create(id, participants, options, cwd)?),
+            RoomCreate { id, participants, options, cwd } => {
+                let configs = match participants {
+                    WorkParticipants::Configs(configs) => configs,
+                    WorkParticipants::Saved { profiles } => {
+                        let saved = self.chat_saved_profiles()?;
+                        profiles.into_iter().map(|profile| crate::chat_bots::resolve(&saved,
+                            crate::chat_bots::ChatBotRequest { profile, ..Default::default() }
+                        )).collect::<Result<Vec<_>, _>>()?
+                    }
+                };
+                reply(self.room_create(id, configs, options, cwd)?)
+            }
             ChatProfiles {} => reply(self.chat_profiles()?),
             ChatList {} => reply(self.chat_list()?),
             ProjectList {} => reply(self.project_list()?),
@@ -1108,6 +1143,18 @@ impl Host {
                 reply(self.print_turn_with_cancel(folder, thread, agent, prompt, grant, allow, client_turn_id, caller.cancel).await?)
             }
             RoomTargets { id, text } => reply(self.room_targets(id, text).await?),
+            PrintGrantCreate { input } => {
+                let host = Arc::clone(self);
+                blocking(move || reply(host.print_grant_create(input)?)).await
+            }
+            PrintGrantRevoke { id } => {
+                let host = Arc::clone(self);
+                blocking(move || reply(host.print_grants.revoke(&id)?)).await
+            }
+            PrintGrantList {} => {
+                let host = Arc::clone(self);
+                blocking(move || host.print_grant_list()).await
+            }
             RoomRefreshPlans { id } => reply(self.room_refresh_plans(id)?),
             RoomApplyAccess { id, participant } => reply(self.room_apply_access(id, participant).await?),
             RoomPostTo { id, text, targets, interactive_answers, client_turn_id, max_bot_hops, client_message_id, keep_default, decision_key } => {
@@ -1544,8 +1591,11 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 265);
+        assert_eq!(names.len(), 268);
         for name in [
+            "print_grant_create",
+            "print_grant_revoke",
+            "print_grant_list",
             "print_turn",
             "design_read",
             "design_save",

@@ -28,6 +28,7 @@ mod codex_hook;
 mod events;
 mod executable;
 mod grok_images;
+mod grok_progress;
 mod grok_usage;
 pub mod keys;
 mod mcp;

@@ -124,6 +124,9 @@ fn supported(name: &str) -> bool {
             | "save_attachment"
             | "room_create"
             | "print_turn"
+            | "print_grant_list"
+            | "print_grant_create"
+            | "print_grant_revoke"
             | "room_stop_request"
     )
 }
@@ -169,10 +172,24 @@ fn validate_receipt(
 /// A failure after sending to the broker is never automatically retried.
 #[cfg(unix)]
 pub async fn authorize(command: Value, data: &Path) -> Result<Value, AuthorityError> {
+    authorize_with_manager(command, data, None).await
+}
+
+#[cfg(unix)]
+pub(crate) async fn authorize_with_manager(command: Value, data: &Path, manager: Option<(String, std::path::PathBuf)>) -> Result<Value, AuthorityError> {
     if !needs_authority(&command)? {
         return Ok(command);
     }
-    assert_trusted_startup()?;
+    let changes_grant = matches!(command["cmd"].as_str(), Some("print_grant_create" | "print_grant_revoke"));
+    if changes_grant != manager.is_some() {
+        return Err("Grant management requires a dedicated provisioning identity.".into());
+    }
+    if manager.is_some() {
+        if !cfg!(target_os = "macos") { return Err("CLI grant management requires the installed macOS broker.".into()); }
+        assert_trusted_environment()?;
+    } else {
+        assert_trusted_startup()?;
+    }
     // Linux has no root broker. The same-user daemon admits this exact typed
     // surface only after its agent-jail boot probe passed; it decides, not us.
     #[cfg(target_os = "linux")]
@@ -187,13 +204,16 @@ pub async fn authorize(command: Value, data: &Path) -> Result<Value, AuthorityEr
         let folder = folder.to_str().ok_or("Apex data directory is not UTF-8")?;
         let mut command = command;
         command["provenanceRequestId"] = json!(uuid::Uuid::new_v4().to_string());
+        let request = match manager {
+            Some((id, path)) => crate::grants::management_request(id, &path, folder, &command)?,
+            None => json!({"op":"issue","dataDir":folder,"command":command}),
+        };
         let key = root_file(&Path::new(ROOT).join("public-key"))
             .map_err(|e| format!("Protected commands require the installed signed Apex CLI and provenance service: {e}"))?;
         let mut stream = UnixStream::connect(SOCKET)
             .map_err(|e| format!("Protected provenance service unavailable; submission was not sent: {e}"))?;
         stream.set_read_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
         stream.set_write_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
-        let request = json!({"op":"issue","dataDir":folder,"command":command});
         let mut bytes = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
         if bytes.len() > LIMIT { return Err("Submission exceeds provenance limit.".into()); }

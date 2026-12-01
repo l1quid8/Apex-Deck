@@ -1,5 +1,5 @@
-//! Unattended print mode (`apex -p`): runs one Read-only turn without
-//! modifying saved thread access or requiring a provenance receipt.
+//! Unattended print mode (`apex -p`): runs one per-request turn without
+//! modifying saved thread access. Elevated turns redeem a protected grant.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -71,6 +71,12 @@ fn random_id(prefix: &str) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+fn grant_thread_id(grant: &str, run_id: &str) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let key = serde_json::to_vec(&(grant, run_id)).map_err(|e| e.to_string())?;
+    Ok(format!("print-{:x}", Sha256::digest(key)))
 }
 
 fn matches_agent(profile: &ParticipantConfig, query: &str) -> bool {
@@ -169,14 +175,7 @@ impl Host {
         if prompt.trim().is_empty() {
             return Err(exit_error(EXIT_USAGE, "Prompt cannot be empty."));
         }
-        // Step 1 (read-only print mode) has no grant ledger yet; fail closed.
-        if grant.is_some() {
-            return Err(exit_error(
-                EXIT_ACCESS_REFUSED,
-                "Print grants are not enabled yet; only Read access is available.",
-            ));
-        }
-        if !allow.is_empty() {
+        if grant.is_none() && !allow.is_empty() {
             return Err(exit_error(
                 EXIT_ACCESS_REFUSED,
                 "--allow requires a matching signed grant; only Read access is available.",
@@ -190,7 +189,48 @@ impl Host {
             .ok_or_else(|| exit_error(EXIT_USAGE, "Folder path is not valid UTF-8."))?
             .to_string();
 
-        let (thread_id, participant_id, agent_name, handle) = if let Some(thread_id) = thread {
+        let run_id = client_turn_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| random_id("run"));
+        if run_id.len() > 128 {
+            return Err(exit_error(EXIT_USAGE, "Print request ID is too long."));
+        }
+        let preflight = |chosen: &ParticipantConfig| -> Result<_, String> {
+            let Some(id) = grant.as_deref() else {
+                check_read_only_enforceable(chosen)?;
+                return Ok(None);
+            };
+            let refused = |reason| exit_error(EXIT_ACCESS_REFUSED, reason);
+            let saved = self.chat_saved_profiles().map_err(refused)?
+                .into_iter().find(|p| p.id == chosen.id)
+                .ok_or_else(|| refused("The granted agent is no longer configured.".into()))?;
+            let mut normalized = chosen.clone();
+            normalized.access = saved.access;
+            if normalized != saved {
+                return Err(refused("The thread agent differs from the granted profile.".into()));
+            }
+            let rules = self.print_grant_scopes(id, &target_dir, &saved, &allow).map_err(refused)?;
+            let scope = apex_core::PrintScope::parse(&rules).map_err(refused)?;
+            if !scope.within_profile(saved.access) || !scope.supports(&saved.backend) {
+                return Err(refused("This agent cannot enforce the requested grant scopes.".into()));
+            }
+            Ok(Some((saved, rules, scope.in_folder(target_dir.clone()))))
+        };
+        // An interrupted first admission can leave a fresh thread with no
+        // debit. On retry, apply all of the ordinary existing-thread checks.
+        let mut thread = thread;
+        let mut new_id = None;
+        if thread.is_none() {
+            if let Some(grant) = grant.as_deref() {
+                let id = grant_thread_id(grant, &run_id)?;
+                if self.store.room(&id)?.is_some() || self.rooms.lock().unwrap().contains_key(&id) {
+                    thread = Some(id);
+                } else {
+                    new_id = Some(id);
+                }
+            }
+        }
+        let (thread_id, participant_id, agent_name, handle, authorization) = if let Some(thread_id) = thread {
             if self
                 .assistant_tasks
                 .execution(&thread_id)
@@ -263,9 +303,9 @@ impl Host {
                     )
                 })?,
             };
-            check_read_only_enforceable(&chosen)?;
+            let authorization = preflight(&chosen)?;
             check_provider_auth(&chosen, self.data_dir())?;
-            (thread_id, chosen.id, chosen.display_name, handle)
+            (thread_id, chosen.id, chosen.display_name, handle, authorization)
         } else {
             let profiles = self.chat_saved_profiles()?;
             let mut chosen = match agent.as_deref() {
@@ -287,29 +327,23 @@ impl Host {
                         )
                     })?,
             };
-            check_read_only_enforceable(&chosen)?;
+            let authorization = preflight(&chosen)?;
             check_provider_auth(&chosen, self.data_dir())?;
             check_cancelled()?;
             // New print-mode threads are always created saved at Read.
             chosen.access = Access::Read;
-            let thread_id = random_id("print");
+            let thread_id = new_id.unwrap_or_else(|| random_id("print"));
             let participant_id = chosen.id.clone();
             let agent_name = chosen.display_name.clone();
-            self.room_open(
-                thread_id.clone(),
-                vec![chosen],
-                RoomOptions::default(),
-                Some(target_dir_str.clone()),
-                false,
+            self.room_open_with_kind(
+                thread_id.clone(), apex_core::RoomKind::Work, vec![chosen], RoomOptions::default(),
+                Some(target_dir_str.clone()), false, true, None,
             )?;
             self.emit(HostEvent::ThreadCatalogChanged {});
             let handle = self.handle(&thread_id)?;
-            (thread_id, participant_id, agent_name, handle)
+            (thread_id, participant_id, agent_name, handle, authorization)
         };
 
-        let run_id = client_turn_id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| random_id("run"));
 
         let _action = if let Some(c) = cancel.as_ref() {
             tokio::select! {
@@ -329,11 +363,29 @@ impl Host {
         };
         let sink = |event: RoomEvent| self.room_event(&thread_id, event);
         let map_begin_err = |e: String| {
-            if e.contains("cannot enforce Read access") {
+            if e.contains("cannot enforce Read access") || e.contains("cannot enforce the print grant") {
                 exit_error(EXIT_ACCESS_REFUSED, e)
             } else {
                 e
             }
+        };
+        let mut access = String::from("read");
+        let begin = async {
+            if let (Some(id), Some((profile, rules, scope))) = (grant.as_deref(), authorization) {
+                access = if scope.is_full() { "full" } else { "scoped" }.into();
+                let consume = || {
+                    check_cancelled()?;
+                    self.consume_print_grant(id, &target_dir, &profile, &allow, &rules)
+                        .map_err(|e| exit_error(EXIT_ACCESS_REFUSED, e))
+                };
+                return handle.runtime.begin_granted_print_post(
+                    &prompt, participant_id.clone(), run_id.clone(), scope, &profile,
+                    &consume, &commit, &sink,
+                ).await;
+            }
+            handle.runtime.begin_print_post(
+                &prompt, participant_id.clone(), run_id.clone(), Access::Read, &commit, &sink,
+            ).await
         };
         let batch = if let Some(c) = cancel.as_ref() {
             tokio::select! {
@@ -341,29 +393,11 @@ impl Host {
                 _ = c.cancelled() => {
                     return Err(exit_error(EXIT_TIMEOUT, "Print turn cancelled before starting."));
                 }
-                res = handle.runtime.begin_print_post(
-                    &prompt,
-                    participant_id.clone(),
-                    run_id.clone(),
-                    Access::Read,
-                    &commit,
-                    &sink,
-                ) => res.map_err(map_begin_err)?,
+                res = begin => res,
             }
         } else {
-            handle
-                .runtime
-                .begin_print_post(
-                    &prompt,
-                    participant_id.clone(),
-                    run_id.clone(),
-                    Access::Read,
-                    &commit,
-                    &sink,
-                )
-                .await
-                .map_err(map_begin_err)?
-        };
+            begin.await
+        }.map_err(map_begin_err)?;
         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             handle.runtime.stop_request(&participant_id, &run_id);
             handle.runtime.finish_print_request(&run_id);
@@ -426,8 +460,8 @@ impl Host {
             folder: target_dir_str,
             agent: participant_id.to_string(),
             agent_name,
-            access: "read".to_string(),
-            grant: None,
+            access,
+            grant,
         })
     }
 }
@@ -487,6 +521,94 @@ mod tests {
             self.seen.lock().unwrap().push(request);
             Ok(Reply::text(self.reply.clone()))
         }
+    }
+
+    struct AskingBot(ParticipantConfig, apex_core::ProposedAction);
+
+    #[async_trait]
+    impl Participant for AskingBot {
+        fn config(&self) -> &ParticipantConfig { &self.0 }
+        async fn respond(&self, _: TurnRequest, _: apex_core::DeltaSink<'_>) -> Result<Reply, apex_core::ParticipantError> {
+            unreachable!("test requires the approval path")
+        }
+        async fn respond_with_approvals(&self, _: TurnRequest, _: apex_core::ProgressSink<'_>,
+            approver: &dyn apex_core::Approver) -> Result<Reply, apex_core::ParticipantError> {
+            assert!(!approver.decide(self.1.clone()).await.approved());
+            Ok(Reply::text("declined"))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unattended_approval_stops_only_its_request_and_persists_despite_saved_rule() {
+        let data = temp_dir("approval");
+        let workspace = data.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let folder = std::fs::canonicalize(workspace).unwrap().to_string_lossy().into_owned();
+        // Tagged completion includes real Git checkpoints, which can be slow on Windows CI.
+        let watchdog = Duration::from_secs(60);
+        let host = Host::new(HostPaths { data: data.clone(), downloads: None }, tokio::runtime::Handle::current());
+        let config = apex_core::testing::ScriptedParticipant::new("bot", &[]).config().clone();
+        let other = apex_core::testing::ScriptedParticipant::new("other", &[]).config().clone();
+        host.room_create("thread".into(), vec![config.clone(), other.clone()], RoomOptions::default(), Some(folder.clone())).unwrap();
+        let handle = host.handle("thread").unwrap();
+        let action = apex_core::ProposedAction { kind: apex_core::ActionKind::Command,
+            title: "Run a command".into(), detail: "npm test".into(), expires_at: None, risky: false };
+        assert!(handle.test_approvals().allow_always(&config.id, &action));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut room = handle.room.lock().await;
+            assert!(room.replace_participant(Arc::new(AskingBot(config, action.clone()))));
+            assert!(room.replace_participant(Arc::new(BlockingBot { config: other, entered: entered.clone(),
+                release: release.clone(), seen: Default::default() })));
+        }
+        let start = |agent: &str| host.print_turn(Some(folder.clone()), Some("thread".into()), Some(agent.into()),
+            "hello".into(), None, vec![], Some(format!("run-{agent}")));
+        let mut events = host.events().subscribe();
+        start("other").await.unwrap();
+        tokio::time::timeout(watchdog, entered.notified()).await.expect("other bot never entered its turn");
+        start("bot").await.unwrap();
+        let mut saw_request = false;
+        tokio::time::timeout(watchdog, async {
+            loop {
+                let env = events.recv().await.unwrap();
+                if let HostEvent::Room { event: RoomEvent::VoiceEvent { client_turn_id, event, .. }, .. } = env.event {
+                    match *event {
+                        RoomEvent::ApprovalRequested { .. } => panic!("live approval card opened"),
+                        RoomEvent::PrintApprovalRequired { action: actual } => {
+                            assert_eq!(client_turn_id, "run-bot");
+                            assert_eq!(actual, action);
+                            saw_request = true;
+                        }
+                        RoomEvent::Stopped => {
+                            assert_eq!(client_turn_id, "run-bot");
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }).await.expect("approval did not stop the print turn");
+        assert!(saw_request);
+        let snapshot = host.store.room("thread").unwrap().unwrap().snapshot;
+        assert!(snapshot.transcript.iter().any(|m| m.text.contains("Stopped: approval needed, no one to ask") && m.text.contains("npm test")));
+        release.notify_one();
+        tokio::time::timeout(watchdog, async {
+            loop {
+                if let HostEvent::Room { event: RoomEvent::VoiceEvent { client_turn_id, event, .. }, .. } = events.recv().await.unwrap().event {
+                    if client_turn_id == "run-other" {
+                        match *event {
+                            RoomEvent::Idle => break,
+                            RoomEvent::Stopped => panic!("approval stopped the other turn"),
+                            RoomEvent::Failed { error, .. } => panic!("other turn failed: {error}"),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }).await.expect("other turn did not finish after release");
+        drop(host);
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -616,6 +738,172 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    async fn print_test_provider(
+        response: impl std::future::Future<Output = serde_json::Value> + Send + 'static,
+    ) -> (String, tokio::task::JoinHandle<serde_json::Value>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let provider = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = tokio::io::BufReader::new(socket);
+                let mut method = String::new();
+                stream.read_line(&mut method).await.unwrap();
+                let mut size = 0;
+                loop {
+                    let mut header = String::new();
+                    stream.read_line(&mut header).await.unwrap();
+                    if header.trim().is_empty() { break; }
+                    if let Some((key, value)) = header.split_once(':') {
+                        if key.eq_ignore_ascii_case("content-length") { size = value.trim().parse::<usize>().unwrap(); }
+                    }
+                }
+                if !method.starts_with("POST ") {
+                    stream.get_mut().write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                    continue;
+                }
+                let mut body = vec![0;size];
+                stream.read_exact(&mut body).await.unwrap();
+                let request = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+                let event = response.await;
+                let answer = format!("data: {event}\n\ndata: [DONE]\n\n");
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", answer.len());
+                stream.get_mut().write_all(head.as_bytes()).await.unwrap();
+                stream.get_mut().write_all(answer.as_bytes()).await.unwrap();
+                return request;
+            }
+        });
+        (base, provider)
+    }
+
+    async fn one_use_print_grant(name: &str, base: String) -> (Arc<Host>, PathBuf, String) {
+        let data = temp_dir(name);
+        let workspace = data.join("workspace");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        let folder = workspace.canonicalize().unwrap();
+        let host = Host::new(HostPaths { data, downloads: None }, tokio::runtime::Handle::current());
+        let mut profile = apex_core::testing::ScriptedParticipant::new("writer", &[]).config().clone();
+        profile.backend = Backend::OpenAiCompatible { base_url: base, model: "fixture".into(), api_key_env: None };
+        profile.access = Access::Full;
+        host.session_save(json!({"version":1, "profiles":[profile]})).unwrap();
+        let profiles = host.print_grant_list().unwrap();
+        let create = Command::from_json(json!({"cmd":"print_grant_create", "args":{
+            "folder":folder, "agent":"writer", "profileKey":profiles["profiles"][0]["profileKey"],
+            "allow":["edit:src/*.rs"], "expiresAt":null, "maxRuns":1
+        }})).unwrap();
+        assert!(host.call(create.clone()).await.is_err());
+        let created = host.call_from_session_assuming_verified_ui_for_test(create, "desktop").await.unwrap();
+        let grant = created["id"].as_str().unwrap().to_owned();
+        (host, folder, grant)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn signed_grant_admits_one_scoped_run_and_preserves_read_thread() {
+        let calls = ["src/allowed.rs", "outside.rs", "src/late.rs"].iter().enumerate().map(|(i,path)| json!({
+            "index":i, "id":format!("write-{i}"), "type":"function",
+            "function":{"name":"write_file","arguments":json!({"path":path,"content":"print grant"}).to_string()}
+        })).collect::<Vec<_>>();
+        let event = json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+        let (base, provider) = print_test_provider(std::future::ready(event)).await;
+        let (host, workspace, grant) = one_use_print_grant("grant-admission", base).await;
+        let folder = workspace.to_str().unwrap().to_owned();
+        // A cancelled submission can have created its thread before any debit.
+        let retry_id = "cancelled-before-admission";
+        let retry_thread = grant_thread_id(&grant, retry_id).unwrap();
+        let mut saved = host.chat_saved_profiles().unwrap().into_iter().next().unwrap();
+        saved.access = Access::Read;
+        host.room_open(retry_thread.clone(), vec![saved], RoomOptions::default(), Some(folder.clone()), false).unwrap();
+        let invoke = |thread: Option<String>, allow: Vec<String>| {
+            host.print_turn(Some(folder.clone()), thread, Some("writer".into()), "Review src".into(),
+                Some(grant.clone()), allow, Some(retry_id.into()))
+        };
+        let denied = invoke(None, vec!["full".into()]).await.unwrap_err();
+        assert_eq!(parse_exit_error(&denied).unwrap().0, EXIT_ACCESS_REFUSED);
+        assert_eq!(host.print_grant_list().unwrap()["grants"][0]["uses"], 0);
+        let mut rx = host.events().subscribe();
+        let started = invoke(None, vec![]).await.unwrap();
+        assert_eq!(started.thread, retry_thread);
+        let action = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let env = rx.recv().await.unwrap();
+                if let HostEvent::Room { room, event: RoomEvent::VoiceEvent { client_turn_id, event, .. }, .. } = env.event {
+                    if room == started.thread && client_turn_id == started.run_id {
+                        match *event {
+                            RoomEvent::PrintApprovalRequired { action } => break action,
+                            RoomEvent::Failed { error, .. } => panic!("provider failed: {error}"),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }).await.expect("Host must emit the correlated approval stop");
+        assert_eq!(action.title, "Edit outside.rs");
+        assert_eq!(std::fs::read_to_string(workspace.join("src/allowed.rs")).unwrap(), "print grant");
+        assert!(!workspace.join("outside.rs").exists());
+        assert!(!workspace.join("src/late.rs").exists());
+        let request = provider.await.unwrap();
+        let tools: Vec<_> = request["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+        assert_eq!(tools, ["read_file", "list_dir", "write_file", "edit_file"]);
+        assert_eq!(started.grant.as_deref(), Some(grant.as_str()));
+        assert_eq!(started.access, "scoped");
+        assert_eq!(host.room_state(started.thread.clone()).unwrap()["snapshot"]["participants"][0]["access"], "read");
+        let exhausted = invoke(Some(started.thread), vec![]).await.unwrap_err();
+        assert_eq!(parse_exit_error(&exhausted).unwrap().0, EXIT_ACCESS_REFUSED);
+        assert_eq!(host.print_grant_list().unwrap()["grants"][0]["uses"], 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn granted_text_reply_reaches_idle_and_persists_both_messages() {
+        let prompt = "Review src";
+        let reply = "Review complete";
+        let (release, wait_for_checkpoint) = tokio::sync::oneshot::channel::<()>();
+        let (base, provider) = print_test_provider(async move {
+            wait_for_checkpoint.await.unwrap();
+            json!({"choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]})
+        }).await;
+        let (host, workspace, grant) = one_use_print_grant("grant-text-reply", base).await;
+        let mut events = host.events().subscribe();
+        let started = host.print_turn(
+            Some(workspace.to_str().unwrap().into()), None, Some("writer".into()),
+            prompt.into(), Some(grant), vec![], None,
+        ).await.unwrap();
+        let admitted = host.store.room(&started.thread).unwrap().unwrap().snapshot;
+        assert_eq!(admitted.transcript.len(), 1);
+        assert_eq!(admitted.transcript[0].speaker, apex_core::Speaker::Human);
+        assert_eq!(admitted.transcript[0].text, prompt);
+        let request_id = format!("apex-print:{}", started.run_id);
+        assert_eq!(admitted.transcript[0].client_message_id.as_ref(), Some(&request_id));
+        assert_eq!(admitted.client_messages[&request_id].human_seq, Some(0));
+        release.send(()).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let HostEvent::Room { room, event, .. } = events.recv().await.unwrap().event else { continue };
+                if room != started.thread { continue; }
+                match event {
+                    RoomEvent::Failed { error, .. } => panic!("Host failed: {error}"),
+                    RoomEvent::VoiceEvent { client_turn_id, event, .. } if client_turn_id == started.run_id => match *event {
+                        RoomEvent::Failed { error, .. } => panic!("Granted turn failed: {error}"),
+                        RoomEvent::Stopped => panic!("Granted turn stopped"),
+                        RoomEvent::Idle => break,
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }).await.expect("Granted turn did not reach Idle");
+        let request = provider.await.unwrap();
+        assert!(request["messages"].as_array().unwrap().iter().any(|m| m["role"] == "user" && m["content"] == prompt));
+        let saved = host.store.room(&started.thread).unwrap().unwrap().snapshot;
+        let transcript: Vec<_> = saved.transcript.iter().map(|m| (&m.speaker, m.text.as_str())).collect();
+        assert_eq!(transcript, [
+            (&apex_core::Speaker::Human, prompt),
+            (&apex_core::Speaker::Bot(ParticipantId::new("writer")), reply),
+        ]);
+        assert_eq!(host.print_grant_list().unwrap()["grants"][0]["uses"], 1);
+    }
+
     #[test]
     fn print_turn_without_thread_creates_read_only_thread() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -740,7 +1028,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(parse_exit_error(&err).map(|(c, _)| c), Some(EXIT_ACCESS_REFUSED));
 
-            // --grant without Step 3 ledger -> exit 10
+            // Unknown grant -> exit 10
             let err = host
                 .print_turn(
                     Some(canon_a.to_string_lossy().into_owned()),

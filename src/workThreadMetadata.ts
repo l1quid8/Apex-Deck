@@ -34,7 +34,7 @@ export function workPresentation<T extends Pane>(workspaces: Workspace[], panes:
 }
 
 /** Discover host-owned projects without undoing an explicit Remove. */
-export function discoverWorkspaces(workspaces: Workspace[], catalog: ChatCatalog, online: (host: string) => boolean, makeId: () => string, nameOf: (path: string) => string): Workspace[] {
+export function discoverWorkspaces(workspaces: Workspace[], catalog: ChatCatalog, online: (host: string) => boolean, makeId: (host: string, path: string) => string, nameOf: (path: string) => string): Workspace[] {
   let next = workspaces;
   for (const [host, list] of Object.entries(catalog.hosts)) {
     if (!online(host) || list.listedAt === undefined) continue;
@@ -46,7 +46,7 @@ export function discoverWorkspaces(workspaces: Workspace[], catalog: ChatCatalog
           next = next.map(w => w !== existing ? w : {...w,path:project.path,name:project.name,hidden:project.removed,hostProjectRevision:project.revision});
         }
       } else if (!project.removed) {
-        next = addFolders(next,[project.path],makeId,()=>project.name,host).list.map(w => workspaceHost(w) === host && w.path === project.path ? {...w,hostProjectRevision:project.revision} : w);
+        next = addFolders(next,[project.path],()=>makeId(host, project.path),()=>project.name,host).list.map(w => workspaceHost(w) === host && w.path === project.path ? {...w,hostProjectRevision:project.revision} : w);
       }
     }
     for (const row of list.rooms) {
@@ -54,7 +54,7 @@ export function discoverWorkspaces(workspaces: Workspace[], catalog: ChatCatalog
       const path = projectPath(list,row.projectCwd ?? row.cwd);
       if (list.projects?.some(project => (project.path === path || project.aliases?.includes(path)) && project.removed)) continue;
       if (next.some(w => workspaceHost(w) === host && w.path === path)) continue;
-      next = addFolders(next, [path], makeId, path => row.folderName ?? nameOf(path), host).list;
+      next = addFolders(next, [path], () => makeId(host, path), path => row.folderName ?? nameOf(path), host).list;
     }
   }
   return next;
@@ -80,8 +80,9 @@ export function reconcileWorkPanes(panes: Pane[], workspaces: readonly Workspace
     const project = row.projectCwd ? workspaces.find(w=>workspaceHost(w)===host&&w.path===projectPath(list,row.projectCwd!)) : undefined;
     const workspaceId=project?.id??pane.workspaceId;
     const mount=project ? row.cwd && row.cwd !== project.path ? row.cwd : undefined : pane.mount;
-    if(title===pane.title&&archived===pane.archived&&closed===pane.closed&&workspaceId===pane.workspaceId&&mount===pane.mount&&pane.hostMetadataRevision===row.metadataRevision)return [pane];
-    changed=true;return [{...pane,title,archived,closed,workspaceId,mount,hostMetadataRevision:row.metadataRevision}];
+    const activeAt = Math.max(pane.activeAt ?? 0, row.updatedAt) || pane.activeAt;
+    if(activeAt===pane.activeAt&&title===pane.title&&archived===pane.archived&&closed===pane.closed&&workspaceId===pane.workspaceId&&mount===pane.mount&&pane.hostMetadataRevision===row.metadataRevision)return [pane];
+    changed=true;return [{...pane,title,archived,closed,workspaceId,mount,activeAt,hostMetadataRevision:row.metadataRevision}];
   });
   for(const [host,list]of Object.entries(catalog.hosts)){
     if(!online(host)||list.listedAt===undefined)continue;
@@ -89,7 +90,7 @@ export function reconcileWorkPanes(panes: Pane[], workspaces: readonly Workspace
       if(row.kind!=='work'||!row.cwd||row.cwdAvailable===false||row.trashedAt||list.deletedThreads?.includes(row.id)||next.some(p=>p.id===row.id))continue;
       const workspace=workspaces.find(w=>workspaceHost(w)===host&&w.path===projectPath(list,row.projectCwd??row.cwd!));
       if(!workspace)continue;
-      next.push({id:row.id,workspaceId:workspace.id,kind:'chat',title:row.title,closed:true,archived:row.archived||undefined,hostMetadataRevision:row.metadataRevision});changed=true;
+      next.push({id:row.id,workspaceId:workspace.id,...(row.cwd !== workspace.path && {mount:row.cwd}),kind:'chat',title:row.title,activeAt:row.updatedAt || undefined,closed:true,archived:row.archived||undefined,hostMetadataRevision:row.metadataRevision});changed=true;
     }
   }
   return changed?next:panes;

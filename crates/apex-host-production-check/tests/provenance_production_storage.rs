@@ -258,3 +258,36 @@ fn linux_ledgers_are_plain_files_that_survive_restart() {
     assert!(path.exists());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn print_grants_ignore_writable_documents_in_a_production_host() {
+    use apex_host::Command;
+    use serde_json::json;
+
+    let root = std::env::temp_dir().join(format!("apex-print-grant-production-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("print-grants-v1.json");
+    let writable = json!({"version":1, "grants":{"g_local":{
+        "id":"g_local", "folder":root, "agent":"bot", "profileKey":"local", "access":"full",
+        "allow":["full"], "expiresAt":null, "maxRuns":null, "uses":0, "revoked":false
+    }}}).to_string();
+    std::fs::write(&path, &writable).unwrap();
+    let host = Host::try_new(HostPaths { data:root.clone(), downloads:None }, tokio::runtime::Handle::current()).unwrap();
+
+    let list = host.call(Command::PrintGrantList {}).await;
+    #[cfg(target_os = "linux")]
+    {
+        let listed = list.as_ref().expect("unenrolled Linux scope should explain why grants are unavailable");
+        assert_eq!(listed["unavailableReason"], apex_host::print_grants::LINUX_UNAVAILABLE);
+        assert_eq!(listed["profiles"], json!([]));
+    }
+    if let Ok(list) = list {
+        assert_eq!(list["grants"], json!([]), "The host accepted a user-writable print grant.");
+    }
+    let revoke = host.call(Command::PrintGrantRevoke { id:"g_local".into() }).await;
+    assert!(revoke.unwrap_err().contains("protected provenance receipt"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), writable);
+    host.shutdown();
+    drop(host);
+    std::fs::remove_dir_all(root).unwrap();
+}

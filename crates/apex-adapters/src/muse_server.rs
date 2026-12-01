@@ -387,7 +387,11 @@ pub(crate) async fn run(
         send(&mut stdin, &json!({ "jsonrpc": "2.0", "method": "initialized" }))
             .await
             .map_err(|e| format!("it went away: {e}"))?;
-        send(&mut stdin, &session_start(&turn)).await.map_err(|e| format!("it went away: {e}"))?;
+        let mut start = session_start(&turn);
+        if turn.access == Access::Read && approver.stop_on_approval() {
+            start["params"]["approvalMode"] = json!("promptUnmatched");
+        }
+        send(&mut stdin, &start).await.map_err(|e| format!("it went away: {e}"))?;
         answer(&mut lines, 2, SETUP_TIMEOUT).await
     }
     .await;
@@ -475,6 +479,10 @@ pub(crate) async fn run(
             // Withheld by `userInputDialogs: false`; answered as unable, so
             // a host that asks anyway is not left waiting.
             "userInput/request" => {
+                if approver.stop_on_approval() {
+                    approver.access_denied(ProposedAction { kind: ActionKind::Other, title: "Answer a Muse question".into(),
+                        detail: params["question"].as_str().unwrap_or("Muse requested user input.").into(), risky: false, expires_at: None });
+                }
                 if let Some(id) = message.get("id") {
                     let _ = send(&mut stdin, &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "Apex Deck cannot show Muse's questions" } })).await;
                 }
@@ -824,6 +832,33 @@ mod tests {
                 ("Start helper subagent to count lines in a.txt", TodoStatus::Cancelled),
             ]
         );
+    }
+
+    #[test]
+    fn current_muse_fixture_reports_checklist_and_failed_workflow_attempt() {
+        let fixture = include_str!("../tests/fixtures/work_steps/muse_workflow_unavailable.jsonl");
+        let mut feed = MuseSteps::new(Some("/work/probe".into()));
+        let mut work = HashMap::new();
+        let mut latest_list = Vec::new();
+        for line in fixture.lines() {
+            let event: Value = serde_json::from_str(line).unwrap();
+            let method = event["method"].as_str().unwrap();
+            let params = &event["params"];
+            if method == "session/todoListChanged" {
+                latest_list = MuseSteps::todos(params).unwrap();
+                continue;
+            }
+            for step in feed.notice(method, params) {
+                work.insert(step.key.clone(), step);
+            }
+        }
+        assert_eq!(latest_list.len(), 6);
+        assert!(latest_list.iter().all(|item| item.status == TodoStatus::Completed));
+        assert_eq!(work.len(), 1, "{work:#?}");
+        let attempt = work.values().next().unwrap();
+        assert_eq!((attempt.kind, attempt.status, attempt.parent.as_deref()), (StepKind::Helper, StepStatus::Failed, None));
+        assert!(attempt.detail.contains("Count lines in a.txt"));
+        assert!(attempt.output.as_deref().unwrap().starts_with("workflow_launch_unavailable"));
     }
 
     #[test]

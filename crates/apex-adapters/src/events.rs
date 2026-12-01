@@ -14,13 +14,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use apex_core::work_steps::{StepStatus, TodoItem, WorkStep, STEPS_PER_REPLY_MAX};
+use apex_core::work_steps::{StepKind, StepStatus, TodoItem, WorkStep, STEPS_PER_REPLY_MAX};
 use apex_core::{
     ActionKind, AgentTool, ContextUse, FileChange, PlanUsage, PlanWindow, ProposedAction, ResetCredit, ResetCredits,
 };
 use serde_json::Value;
 
-use crate::work_feed;
+use crate::{grok_progress::GrokProgress, work_feed};
 
 /// How a tool's standard output should be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +29,8 @@ pub(crate) enum OutputFormat {
     Text,
     /// Claude Code with `--output-format stream-json`.
     ClaudeStream,
+    /// Grok streaming messages use Claude's envelope and Grok's tool payloads.
+    GrokStream,
     /// Codex with `exec --json`. Messages arrive whole, one event each.
     CodexJson,
     /// Codex's app server, which is driven by requests and reports the
@@ -76,6 +78,8 @@ const MAX_ACTIVITY: usize = 120;
 
 pub(crate) struct EventReader {
     native_action: bool,
+    pub(crate) observe_read_restrictions: bool,
+    pub(crate) restricted_action: Option<ProposedAction>,
     format: OutputFormat,
     /// The workspace folder, so file paths can be shown relative to it.
     cwd: Option<String>,
@@ -140,15 +144,20 @@ pub(crate) struct EventReader {
     background_calls: HashSet<String>,
     /// Claude Code: the tool-use id of each background helper, by task id.
     background_tasks: HashMap<String, String>,
+    grok: GrokProgress,
     /// Codex app server: every helper thread this thread started, finished
     /// or not, so the helper's work is kept under it.
     known_helpers: HashSet<String>,
+    /// Antigravity child conversation IDs mapped to the launch rows in this turn.
+    antigravity_helpers: HashMap<String, String>,
 }
 
 impl EventReader {
     pub(crate) fn new(format: OutputFormat, cwd: Option<String>) -> Self {
         Self {
             native_action: false,
+            observe_read_restrictions: false,
+            restricted_action: None,
             format,
             cwd,
             partial: String::new(),
@@ -180,7 +189,9 @@ impl EventReader {
             tasks: Vec::new(),
             background_calls: HashSet::new(),
             background_tasks: HashMap::new(),
+            grok: GrokProgress::default(),
             known_helpers: HashSet::new(),
+            antigravity_helpers: HashMap::new(),
         }
     }
 
@@ -383,7 +394,7 @@ impl EventReader {
             }
         };
         match self.format {
-            OutputFormat::ClaudeStream => self.claude(&event, steps),
+            OutputFormat::ClaudeStream | OutputFormat::GrokStream => self.claude(&event, steps),
             OutputFormat::CodexJson => self.codex(&event, steps),
             OutputFormat::CodexServer => self.codex_server(&event, steps),
             OutputFormat::AntigravityStream => self.antigravity(&event, steps),
@@ -396,7 +407,10 @@ impl EventReader {
     fn claude(&mut self, event: &Value, steps: &mut Vec<Step>) {
         // Work done by a helper agent is reported with the id of the tool
         // call that started it. Its text is not part of this reply.
-        let own = event.get("parent_tool_use_id").is_none_or(Value::is_null);
+        // Snapshot the parent for the whole envelope. Several tool uses may
+        // arrive together in the bot's own assistant message.
+        let parent = event["parent_tool_use_id"].as_str().or_else(|| self.grok.foreground_parent());
+        let own = parent.is_none();
         match event["type"].as_str() {
             Some("stream_event") if own => {
                 let inner = &event["event"];
@@ -413,6 +427,7 @@ impl EventReader {
                 }
             }
             Some("assistant") => {
+                let parent = parent.map(str::to_owned);
                 if own {
                     self.note_claude_request(&event["message"]);
                 }
@@ -423,6 +438,9 @@ impl EventReader {
                     match block["type"].as_str() {
                         Some("tool_use") => {
                             let name = block["name"].as_str().unwrap_or("a tool");
+                            if self.observe_read_restrictions && self.restricted_action.is_none() {
+                                self.restricted_action = self.read_restricted_call(name, &block["input"]);
+                            }
                             let line = self.claude_activity(name, &block["input"]);
                             self.doing(line, steps);
                             // Kept until the tool reports whether the edit
@@ -432,9 +450,23 @@ impl EventReader {
                                 self.edits.insert(id.to_string(), changes);
                             }
                             if let Some(id) = block["id"].as_str() {
-                                let parent = event["parent_tool_use_id"].as_str();
-                                self.claude_tool_use(id, parent, name, &block["input"], steps);
+                                self.claude_tool_use(id, parent.as_deref(), name, &block["input"], steps);
                             }
+                        }
+                        Some("server_tool_use") if self.format == OutputFormat::GrokStream
+                            && block["name"] == "web_search" =>
+                        {
+                            if let Some(id) = block["id"].as_str() {
+                                let input = &block["input"];
+                                self.doing(self.claude_activity("web_search", input), steps);
+                                let step = work_feed::grok_step(
+                                    id, parent.as_deref(), "web_search", input, self.cwd.as_deref(),
+                                );
+                                self.work_step(step, steps);
+                            }
+                        }
+                        Some("web_search_tool_result") if self.format == OutputFormat::GrokStream => {
+                            self.grok_web_search_result(block, steps);
                         }
                         // Without piece-by-piece output the complete message
                         // is the first we see of this text.
@@ -487,6 +519,11 @@ impl EventReader {
                         .or(listed.filter(|l| !l.is_empty()))
                         .or_else(|| Some("the turn ended with an error".to_string()));
                 } else {
+                    if self.format == OutputFormat::GrokStream && event["subtype"] == "success" {
+                        for helper in self.grok.finish_background() {
+                            self.end_step(&helper, StepStatus::Done, steps);
+                        }
+                    }
                     // A follow-up turn after helpers report back adds to
                     // the reply instead of replacing it.
                     self.final_text = match (self.final_text.take(), text) {
@@ -615,10 +652,17 @@ impl EventReader {
         if crate::mcp::computer_tool(name).is_some() {
             self.computer_content=true;self.computer_calls.insert(id.into());
         }
-        if work_feed::grok_todo_tool(name) {
-            // The list arrives in the result; see `claude_tool_result`.
-            self.todo_calls.insert(id.to_string(), (name.to_string(), input.clone()));
-            return;
+        if self.format == OutputFormat::GrokStream {
+            if work_feed::grok_todo_tool(name) {
+                // A helper's list must not replace the bot's own checklist.
+                if parent.is_none() {
+                    self.todo_calls.insert(id.to_string(), (name.to_string(), input.clone()));
+                }
+                return;
+            }
+            if self.grok.tool_use(id, name, input) {
+                return;
+            }
         }
         if work_feed::claude_todo_tool(name) {
             match name {
@@ -634,8 +678,39 @@ impl EventReader {
         if matches!(name, "Agent" | "Task") && input["run_in_background"].as_bool() == Some(true) {
             self.background_calls.insert(id.to_string());
         }
-        let step = work_feed::claude_step(id, parent, name, input, self.cwd.as_deref());
+        let step = if self.format == OutputFormat::GrokStream && name == "spawn_subagent" {
+            let label = input["description"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("Helper");
+            let task = input["prompt"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(label);
+            work_feed::helper_step(id, parent, label, task)
+        } else if self.format == OutputFormat::GrokStream {
+            work_feed::grok_step(id, parent, name, input, self.cwd.as_deref())
+        } else {
+            work_feed::claude_step(id, parent, name, input, self.cwd.as_deref())
+        };
         self.work_step(step, steps);
+    }
+
+    fn grok_web_search_result(&mut self, block: &Value, steps: &mut Vec<Step>) {
+        let Some(step) = block["tool_use_id"].as_str()
+            .and_then(|id| self.work.get(id))
+            .filter(|step| step.kind == StepKind::Web && step.status == StepStatus::Running)
+            .cloned()
+        else {
+            return;
+        };
+        let content = &block["content"];
+        let (output, status) = if let Some(results) = content.as_array() {
+            let urls = results.iter()
+                .filter_map(|result| result["url"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            (urls, StepStatus::Done)
+        } else if let Some(error) = content["error_code"].as_str() {
+            (error.to_string(), StepStatus::Failed)
+        } else {
+            return;
+        };
+        self.work_step(work_feed::with_output(step, &output, status), steps);
     }
 
     /// The result of a Claude Code tool call. `meta` is the event's
@@ -661,10 +736,45 @@ impl EventReader {
             }
             return;
         }
-        let Some(step) = self.work.get(id).cloned() else {
+        let mut grok_parent = None;
+        if self.format == OutputFormat::GrokStream {
+            let result = self.grok.tool_result(id, &text, failed);
+            for update in result.helpers {
+                if let Some(step) = self.work.get(&update.key).filter(|s| s.status == StepStatus::Running) {
+                    let mut step = work_feed::with_output(step.clone(), &update.output, update.status);
+                    step.duration_ms = update.duration_ms;
+                    self.work_step(step, steps);
+                }
+            }
+            for (child, parent) in result.children {
+                if let Some(step) = self.work.get(&child).filter(|s| s.parent.is_none()) {
+                    if self.work.contains_key(&parent) {
+                        let step = WorkStep { parent: Some(parent), ..step.clone() };
+                        self.work_step(step, steps);
+                    }
+                }
+            }
+            if result.handled {
+                return;
+            }
+            grok_parent = result.parent.filter(|key| self.work.contains_key(key));
+        }
+        let Some(mut step) = self.work.get(id).cloned() else {
             return;
         };
-        let status = if failed {
+        if step.parent.is_none() {
+            step.parent = grok_parent;
+        }
+        // Helper attribution needs the original Grok payload, including the
+        // command log path. Decode display output only after that matching.
+        let (text, output_failed) = if self.format == OutputFormat::GrokStream {
+            let (output, exit_code, failed) = work_feed::grok_output(&text);
+            step.exit_code = exit_code;
+            (output, failed)
+        } else {
+            (text, false)
+        };
+        let status = if failed || output_failed {
             self.background_calls.remove(id);
             StepStatus::Failed
         } else if self.background_calls.contains(id) {
@@ -712,18 +822,23 @@ impl EventReader {
     fn claude_activity(&self, tool: &str, input: &Value) -> String {
         if let Some(tool)=crate::mcp::computer_tool(tool) {return crate::mcp::redacted_step(tool,input).label;}
         let field = |key: &str| input[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let grok = self.format == OutputFormat::GrokStream;
+        let read_target = if grok && tool == "read_file" { field("target_file") } else { None };
         let path = || {
-            field("file_path")
+            read_target
+                .or(field("file_path"))
                 .or(field("notebook_path"))
                 .or(field("path"))
                 .map(|p| self.short_path(p))
         };
+        let tool = if grok { work_feed::grok_claude_tool(tool) } else { tool };
         let line = match tool {
             "Read" => path().map(|p| format!("Reading {p}")),
             "Edit" | "MultiEdit" | "NotebookEdit" => path().map(|p| format!("Editing {p}")),
             "Write" => path().map(|p| format!("Writing {p}")),
             "Bash" => field("command").map(|c| format!("Running: {}", one_line(c))),
             "Grep" => field("pattern").map(|p| format!("Searching for {p}")),
+            "list_dir" if grok => field("target_directory").map(|p| format!("Listing {}", self.short_path(p))),
             "Glob" => field("pattern").map(|p| format!("Looking for files matching {p}")),
             "WebFetch" => field("url").map(|u| format!("Fetching {u}")),
             "WebSearch" => field("query").map(|q| format!("Searching the web for {q}")),
@@ -736,6 +851,11 @@ impl EventReader {
     /// The file changes a Claude Code tool call would make. Empty for tools
     /// that do not change files.
     fn claude_changes(&self, tool: &str, input: &Value) -> Vec<FileChange> {
+        let tool = if self.format == OutputFormat::GrokStream {
+            work_feed::grok_claude_tool(tool)
+        } else {
+            tool
+        };
         let text = |value: &Value| value.as_str().unwrap_or("").to_string();
         let Some(path) = input["file_path"]
             .as_str()
@@ -763,6 +883,18 @@ impl EventReader {
             _ => return Vec::new(),
         };
         vec![FileChange::new(path, diff)]
+    }
+
+    /// Native calls hard-disabled by Read, as reported by Claude and Grok.
+    fn read_restricted_call(&self, name: &str, input: &Value) -> Option<ProposedAction> {
+        let tool = match name {
+            "run_terminal_command" => "Bash",
+            "search_replace" => "Edit",
+            "write" | "write_file" => "Write",
+            "AskUserQuestion" | "ask_user_question" | "Bash" | "Edit" | "Write" | "NotebookEdit" => name,
+            _ => return None,
+        };
+        Some(self.claude_action(tool, input))
     }
 
     /// What a Claude Code permission request is asking for, in a form the
@@ -1226,31 +1358,8 @@ impl EventReader {
                     self.say(delta, steps);
                 }
                 match step["step_type"].as_str() {
-                    Some("tool") => {
-                        let tool_name = step["tool_name"]
-                            .as_str()
-                            .or_else(|| step["tool_info"]["name"].as_str())
-                            .unwrap_or("tool");
-                        let params = &step["tool_info"]["parameters"];
-                        let state = step["state"].as_str();
-                        if state == Some("ACTIVE") {
-                            let activity = self.antigravity_activity(tool_name, params);
-                            self.doing(activity, steps);
-                            let changes = self.antigravity_changes(tool_name, params);
-                            if let Some(id) = step["step_index"].as_u64().map(|n| n.to_string()) {
-                                if !changes.is_empty() {
-                                    self.edits.insert(id, changes);
-                                }
-                            }
-                        } else if state == Some("DONE") {
-                            let changes = step["step_index"]
-                                .as_u64()
-                                .map(|n| n.to_string())
-                                .and_then(|id| self.edits.remove(&id))
-                                .unwrap_or_else(|| self.antigravity_changes(tool_name, params));
-                            steps.extend(changes.into_iter().map(Step::Change));
-                        }
-                    }
+                    Some("tool") => self.antigravity_tool(step, steps),
+                    Some("subagent") => self.antigravity_subagents(step, steps),
                     Some("agent_response") => {
                         if let Some(usage) = step.get("usage") {
                             let input = usage["input_tokens"].as_u64().unwrap_or(0);
@@ -1312,6 +1421,101 @@ impl EventReader {
         }
     }
 
+    fn antigravity_tool(&mut self, step: &Value, steps: &mut Vec<Step>) {
+        let info = &step["tool_info"];
+        let name = step["tool_name"].as_str().or_else(|| info["name"].as_str()).unwrap_or("tool");
+        let params = &info["parameters"];
+        let state = step["state"].as_str();
+        let output = info["output"].as_str().unwrap_or_default();
+        if name == "update_steps" {
+            // DONE also carries the tool's validation errors. The last line
+            // of a successful response is OK, with optional timestamps above it.
+            if state == Some("DONE") && output.trim_end().lines().last() == Some("OK") {
+                if let Some(items) = work_feed::antigravity_todos(params) {
+                    steps.push(Step::Todo(items));
+                }
+            }
+            return;
+        }
+        if name == "invoke_subagent" && state == Some("ACTIVE") {
+            self.doing("Starting a helper".into(), steps);
+            self.antigravity_subagents(step, steps);
+            return;
+        }
+        let Some(key) = antigravity_step_key(step) else { return };
+        let label = self.antigravity_activity(name, params);
+        match state {
+            Some("ACTIVE") => {
+                self.doing(label.clone(), steps);
+                self.work_step(work_feed::antigravity_tool(&key, &label), steps);
+                let changes = self.antigravity_changes(name, params);
+                if !changes.is_empty() {
+                    self.edits.insert(key, changes);
+                }
+            }
+            Some("DONE") => {
+                if name == "invoke_subagent" {
+                    self.stop_unlaunched_antigravity_helpers(&key, steps);
+                } else if name == "manage_subagents" && params["Action"].as_str() == Some("list") {
+                    for (id, status) in work_feed::antigravity_helper_statuses(output) {
+                        if let Some(mut helper) = self.antigravity_helpers.get(&id).and_then(|key| self.work.get(key)).cloned() {
+                            helper.status = status;
+                            self.work_step(helper, steps);
+                        }
+                    }
+                }
+                let work = self.work.get(&key).cloned().unwrap_or_else(|| work_feed::antigravity_tool(&key, &label));
+                let duration_ms = step["duration_seconds"].as_f64()
+                    .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+                    .map(|seconds| (seconds * 1000.0).round() as u64);
+                self.work_step(WorkStep { status: StepStatus::Done, duration_ms, ..work }, steps);
+                let changes = self.edits.remove(&key).unwrap_or_else(|| self.antigravity_changes(name, params));
+                steps.extend(changes.into_iter().map(Step::Change));
+            }
+            _ => {}
+        }
+    }
+
+    fn antigravity_subagents(&mut self, step: &Value, steps: &mut Vec<Step>) {
+        let state = step["state"].as_str();
+        if !matches!(state, Some("ACTIVE" | "DONE")) {
+            return;
+        }
+        let Some(launch_key) = antigravity_step_key(step) else { return };
+        let agents = step["subagent_info"]["subagents"].as_array()
+            .or_else(|| step["tool_info"]["parameters"]["Subagents"].as_array());
+        for (index, agent) in agents.into_iter().flatten().take(STEPS_PER_REPLY_MAX).enumerate() {
+            let key = format!("{launch_key}:helper:{index}");
+            let role = ["role", "Role", "type_name", "TypeName"].iter()
+                .filter_map(|field| agent[*field].as_str())
+                .find(|name| !name.trim().is_empty())
+                .unwrap_or("Helper");
+            let prompt = agent["initial_prompt"].as_str().or_else(|| agent["Prompt"].as_str()).unwrap_or_default();
+            if !self.work.contains_key(&key) {
+                self.work_step(work_feed::helper_step(&key, None, role, prompt), steps);
+            }
+            // DONE acknowledges the launch. The child can still be running.
+            if let Some(id) = agent["conversation_id"].as_str().filter(|id| !id.is_empty()) {
+                if self.work.contains_key(&key) {
+                    self.antigravity_helpers.insert(id.to_string(), key);
+                }
+            }
+        }
+        if state == Some("DONE") {
+            self.stop_unlaunched_antigravity_helpers(&launch_key, steps);
+        }
+    }
+
+    fn stop_unlaunched_antigravity_helpers(&mut self, launch_key: &str, steps: &mut Vec<Step>) {
+        let prefix = format!("{launch_key}:helper:");
+        let unlaunched: Vec<_> = self.work.keys().filter(|key| {
+            key.starts_with(&prefix) && !self.antigravity_helpers.values().any(|launched| launched == *key)
+        }).cloned().collect();
+        for key in unlaunched {
+            self.end_step(&key, StepStatus::Stopped, steps);
+        }
+    }
+
     fn antigravity_activity(&self, tool: &str, params: &Value) -> String {
         let field = |key: &str| params[key].as_str().map(str::trim).filter(|s| !s.is_empty());
         let path = || field("AbsolutePath").or_else(|| field("TargetFile")).or_else(|| field("Path")).or_else(|| field("path")).map(|p| self.short_path(p));
@@ -1324,7 +1528,7 @@ impl EventReader {
             "find_by_name" => field("pattern").map(|p| format!("Looking for files matching {p}")),
             "search_web" => field("query").map(|q| format!("Searching the web for {q}")),
             "read_url_content" => field("Url").map(|u| format!("Fetching {u}")),
-            "invoke_subagent" => Some("Starting a helper".to_string()),
+            "define_subagent" => Some("Defining a helper".to_string()),
             _ => None,
         };
         line.unwrap_or_else(|| format!("Using {tool}"))
@@ -1359,6 +1563,12 @@ impl EventReader {
         });
         inside.unwrap_or(path).to_string()
     }
+}
+
+fn antigravity_step_key(step: &Value) -> Option<String> {
+    let index = step["step_index"].as_u64()?;
+    let conversation = step["conversation_id"].as_str().unwrap_or_default();
+    Some(format!("agy:{conversation}:{index}"))
 }
 
 /// Convert a reported USD estimate to integer microdollars without accepting
@@ -1531,7 +1741,7 @@ pub(crate) fn attach_images(text: &mut String, paths: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use apex_core::work_steps::{StepKind, TodoStatus};
+    use apex_core::work_steps::TodoStatus;
     use serde_json::json;
 
     fn read(format: OutputFormat, chunks: &[&str]) -> (Vec<Step>, Outcome) {
@@ -1939,6 +2149,21 @@ mod tests {
         };
         assert_eq!(change.diff, "-hi\n-there\n+hello\n");
         assert!(reader.turn_over());
+    }
+
+    #[test]
+    fn blocked_shell_call_is_observed_before_provider_result() {
+        for tool in ["run_terminal_command", "Bash"] {
+            let mut reader = EventReader::new(OutputFormat::ClaudeStream, None);
+            reader.observe_read_restrictions = true;
+            let event = serde_json::json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"c","name":tool,"input":{"command":"npm test"}}
+            ]}});
+            let _ = reader.push(&format!("{event}\n"));
+            let action = reader.restricted_action.unwrap();
+            assert_eq!(action.kind, ActionKind::Command);
+            assert_eq!(action.detail, "npm test");
+        }
     }
 
     #[test]
@@ -2382,6 +2607,55 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_checklist_uses_only_successful_replacements() {
+        let stream = r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"parameters":{"steps":[{"title":"Inspect","status":"in_progress"}]}}}}
+{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"parameters":{"steps":[{"title":"Inspect","status":"in_progress"},{"title":"Verify","status":"pending"}]},"output":"Created At: 2026-12-01T09:34:04Z\nCompleted At: 2026-12-01T09:34:04Z\nOK"}}}
+{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"parameters":{"steps":[]},"output":"Error: tools denied"}}}
+{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"parameters":{"steps":[{"title":"Unknown","status":"unexpected"}]},"output":"OK"}}}
+{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"parameters":{"steps":[{"title":"Inspect","status":"done"},{"title":"Verify","status":"failed"},{"title":"Retry","status":"skipped"}]},"output":"OK"}}}
+"#;
+        let (steps, _) = read(OutputFormat::AntigravityStream, &[stream]);
+        assert_eq!(todos(&steps), [
+            vec![("Inspect".into(), TodoStatus::InProgress), ("Verify".into(), TodoStatus::Pending)],
+            vec![("Inspect".into(), TodoStatus::Completed), ("Verify".into(), TodoStatus::Failed), ("Retry".into(), TodoStatus::Cancelled)],
+        ]);
+        assert!(work(&steps).is_empty());
+    }
+
+    #[test]
+    fn antigravity_old_stream_keeps_normal_tools_and_launches_a_named_helper() {
+        let stream = include_str!("../tests/fixtures/work_steps/gemini_turn.jsonl");
+        let mut reader = EventReader::new(OutputFormat::AntigravityStream, Some("/tmp/probe-all".into()));
+        let steps = reader.push(stream);
+        let all = work(&steps);
+        assert!(all.iter().any(|work| work.label == "Reading a.txt" && work.status == StepStatus::Done));
+        let helpers: Vec<_> = all.iter().filter(|work| work.kind == StepKind::Helper).collect();
+        assert_eq!(helpers.len(), 1);
+        assert_eq!((helpers[0].label.as_str(), helpers[0].status), ("Line Counter", StepStatus::Running));
+        assert!(helpers[0].detail.contains("report its line count"));
+        assert!(todos(&steps).is_empty());
+    }
+
+    #[test]
+    fn antigravity_parallel_helpers_use_child_statuses_by_id() {
+        let launch = r#"{"event":"step_update","step_update":{"conversation_id":"parent","step_index":3,"state":"ACTIVE","step_type":"subagent","tool_name":"invoke_subagent","subagent_info":{"subagents":[{"role":"Alpha"},{"role":"Bravo"}]}}}
+{"event":"step_update","step_update":{"conversation_id":"parent","step_index":3,"state":"DONE","step_type":"subagent","tool_name":"invoke_subagent","subagent_info":{"subagents":[{"role":"Alpha","conversation_id":"alpha"},{"role":"Bravo","conversation_id":"bravo"}]}}}
+{"event":"step_update","step_update":{"conversation_id":"parent","step_index":4,"state":"DONE","step_type":"system_message"}}
+"#;
+        let list = r#"{"event":"step_update","step_update":{"conversation_id":"parent","step_index":5,"state":"DONE","step_type":"tool","tool_name":"manage_subagents","tool_info":{"parameters":{"Action":"list"},"output":"Created At: 2026-12-01T09:34:41Z\nCompleted At: 2026-12-01T09:34:41Z\nYou have 2 active subagent(s):\n[{\"role\":\"Bravo\",\"conversationId\":\"bravo\",\"state\":\"idle\"},{\"role\":\"Alpha\",\"conversationId\":\"alpha\",\"state\":\"running\"}]"}}}
+"#;
+        let mut reader = EventReader::new(OutputFormat::AntigravityStream, None);
+        let started = work(&reader.push(launch));
+        assert_eq!(started.iter().map(|w| (w.label.as_str(), w.status)).collect::<Vec<_>>(), [
+            ("Alpha", StepStatus::Running), ("Bravo", StepStatus::Running),
+        ]);
+        let updated = work(&reader.push(list));
+        let bravo = step(&updated, &started[1].key);
+        assert_eq!((bravo.kind, bravo.label.as_str(), bravo.status), (StepKind::Helper, "Bravo", StepStatus::Done));
+        assert!(updated.iter().all(|w| w.key != started[0].key));
+    }
+
+    #[test]
     fn an_antigravity_turn_stopped_by_its_access_level_says_so() {
         let silent = r#"{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"write_file","display_name":"WriteFile"}]}}
 "#;
@@ -2682,9 +2956,333 @@ mod tests {
         assert!(!reader.turn_over() && !reader.failed());
     }
 
+    const GROK_TOOL_FAILURES_FIXTURE: &str =
+        include_str!("../tests/fixtures/work_steps/grok_live_tool_failures.jsonl");
+
+    #[test]
+    fn native_progress_fixtures_follow_the_shared_contract() {
+        let cases = [
+            ("Claude", OutputFormat::ClaudeStream, CLAUDE_FIXTURE, 1, true, &["TodoWrite"][..]),
+            ("Codex", OutputFormat::CodexServer, CODEX_FIXTURE, 1, true, &[][..]),
+            ("Antigravity", OutputFormat::AntigravityStream, include_str!("../tests/fixtures/work_steps/gemini_turn.jsonl"), 1, false, &["update_steps"][..]),
+            ("Grok", OutputFormat::GrokStream, GROK_FIXTURE, 2, true, &["todo_write"][..]),
+            ("Grok tool failures", OutputFormat::GrokStream, GROK_TOOL_FAILURES_FIXTURE, 0, false, &["todo_write"][..]),
+        ];
+        for (provider, format, fixture, helper_count, has_checklist, checklist_tools) in cases {
+            let mut reader = EventReader::new(format, None);
+            if format == OutputFormat::CodexServer {
+                reader.own_thread(CODEX_MAIN);
+            }
+            let mut steps = reader.push(fixture);
+            steps.extend(reader.finish());
+            let all = work(&steps);
+            let helpers: Vec<_> = all.iter().filter(|w| w.kind == StepKind::Helper).collect();
+            assert_eq!(helpers.len(), helper_count, "{provider}: {helpers:#?}");
+            assert_eq!(!todos(&steps).is_empty(), has_checklist, "{provider}");
+            for helper in &helpers {
+                assert!(!helper.detail.is_empty() && (1..=120).contains(&helper.label.chars().count()), "{provider}: {helper:?}");
+                // This older Antigravity capture reports a launch, but no
+                // child completion. Its status polling has a separate test.
+                if format != OutputFormat::AntigravityStream {
+                    assert_ne!(helper.status, StepStatus::Running, "{provider}: {helper:?}");
+                }
+            }
+            for w in &all {
+                assert!(checklist_tools.iter().all(|tool| !w.label.contains(tool)), "{provider}: {w:?}");
+                assert!(!w.output.as_deref().is_some_and(|text| text.starts_with(r#"{"type":"#)), "{provider}: {w:?}");
+                if let Some(parent) = &w.parent {
+                    assert!(helpers.iter().any(|h| &h.key == parent), "{provider}: {w:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grok_recording_tracks_foreground_and_background_helpers() {
+        let (steps, outcome) = read(OutputFormat::GrokStream, &[GROK_FIXTURE]);
+        let all = work(&steps);
+        let background = all.iter().find(|w| w.label == "Count lines in a.txt").unwrap();
+        let foreground = all.iter().find(|w| w.label == "Run ls sub").unwrap();
+        for (helper, duration) in [(background, 2643), (foreground, 3078)] {
+            assert_eq!((helper.kind, helper.status, helper.duration_ms), (StepKind::Helper, StepStatus::Done, Some(duration)));
+            assert!(all.iter().any(|w| w.parent.as_ref() == Some(&helper.key)), "{all:#?}");
+        }
+        assert_eq!(background.output.as_deref(), Some("4"));
+        assert!(foreground.output.as_deref().unwrap().contains("completed with exit status 0"));
+        assert!(!all.iter().any(|w| w.label.contains("get_command_or_subagent_output")));
+        let reply_stream = text(&steps);
+        assert!(!reply_stream.contains("exit status 0") && !reply_stream.contains("b.txt"));
+        assert_eq!(outcome.text, "done\n\ndone");
+    }
+
+    #[test]
+    fn grok_live_tools_have_readable_labels_outputs_and_statuses() {
+        let fixture = include_str!("../tests/fixtures/work_steps/grok_live_tools.jsonl");
+        let mut reader = EventReader::new(OutputFormat::GrokStream, Some("/tmp/probe-grok-labels".into()));
+        let steps = reader.push(fixture);
+        let all = work(&steps);
+        let done = StepStatus::Done;
+        let failed = StepStatus::Failed;
+        let expected = [
+            ("List probe-grok-labels", StepKind::Tool, done, None, None, Some("sub/")),
+            ("Grep .", StepKind::Tool, done, None, Some(0), Some("Found 4 matching lines")),
+            ("Grep alpha", StepKind::Tool, done, None, Some(0), Some("1:alpha one")),
+            ("Read a.txt", StepKind::Read, done, None, None, Some("alpha one\nbeta two")),
+            ("Edit a.txt", StepKind::Edit, done, None, None, Some("has been updated.")),
+            ("Edit c.txt", StepKind::Edit, done, None, None, Some("has been created.")),
+            ("ls -la", StepKind::Command, done, Some("sub"), Some(0), Some("b.txt")),
+            ("ls /nonexistent-dir-xyz", StepKind::Command, failed, None, Some(2), Some("No such file or directory")),
+            ("Read missing.txt", StepKind::Read, failed, None, None, Some("does not exist")),
+            ("Search the web for rust serde_json Value", StepKind::Web, done, None, None, Some("https://docs.rs/serde_json/")),
+            ("Fetch https://example.com", StepKind::Web, done, None, None, Some("Example Domain")),
+            ("rm c.txt", StepKind::Command, done, None, Some(0), None),
+        ];
+        assert_eq!(all.len(), expected.len());
+        for (label, kind, status, folder, exit_code, output) in expected {
+            let row = all.iter().find(|work| work.label == label).unwrap_or_else(|| panic!("Missing {label}"));
+            assert_eq!((row.kind, row.status, row.folder.as_deref(), row.exit_code), (kind, status, folder, exit_code), "{label}");
+            match output {
+                Some(needle) => assert!(row.output.as_deref().is_some_and(|text| {
+                    text.contains(needle) && !text.starts_with(r#"{"type":"#)
+                        && !text.starts_with("exit: ") && !text.starts_with("<workspace_result ")
+                }), "{row:?}"),
+                None => assert_eq!(row.output, None, "{label}"),
+            }
+        }
+        assert_eq!(changes(&steps), [("a.txt", 1, 1), ("c.txt", 1, 0)]);
+        assert!(steps.iter().any(|s| matches!(s, Step::Activity(line) if line == "Reading a.txt")));
+        assert!(steps.iter().any(|s| matches!(s, Step::Activity(line) if line == "Running: cd sub && ls -la")));
+        assert_eq!(reader.outcome().text, "done");
+
+        let (claude_steps, _) = read(OutputFormat::ClaudeStream, &[fixture]);
+        assert!(!work(&claude_steps).iter().any(|w| w.kind == StepKind::Web));
+        assert!(changes(&claude_steps).is_empty());
+    }
+
+    #[test]
+    fn grok_live_tool_failures_show_readable_results() {
+        let (steps, _) = read(OutputFormat::GrokStream, &[GROK_TOOL_FAILURES_FIXTURE]);
+        let rows = work(&steps);
+        for (label, status, exit_code, output) in [
+            ("Grep zzzqqqnomatch", StepStatus::Done, Some(1), Some("No matches found")),
+            ("Edit a.txt", StepStatus::Failed, None, Some("The string to replace was not found in the file")),
+            ("grep zzzqqqnomatch a.txt", StepStatus::Failed, Some(1), None),
+            ("sleep 2 && echo bgdone", StepStatus::Done, None, Some("Background task cfcdc486-42ff-46cb-bb8c-b6ded10f7029 started")),
+            ("get_command_or_subagent_output", StepStatus::Done, Some(0), Some("bgdone")),
+        ] {
+            let row = rows.iter().find(|row| row.label == label)
+                .unwrap_or_else(|| panic!("Missing {label}"));
+            assert_eq!((row.status, row.exit_code), (status, exit_code), "{label}");
+            match output {
+                Some(needle) => assert!(row.output.as_deref().is_some_and(|text| text.starts_with(needle)), "{row:?}"),
+                None => assert_eq!(row.output, None, "{label}"),
+            }
+        }
+        assert!(changes(&steps).is_empty());
+    }
+
+    #[test]
+    fn grok_refused_edit_preserves_the_permission_request_without_a_file_change() {
+        let stream = concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"edit","name":"search_replace","input":{"file_path":"/work/project/a.txt","old_string":"before","new_string":"after"}}]}}"#, "\n",
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"edit","is_error":true,"content":"The user rejected this action."}]}}"#, "\n",
+        );
+        let mut reader = EventReader::new(OutputFormat::GrokStream, Some("/work/project".into()));
+        reader.observe_read_restrictions = true;
+        let steps = reader.push(stream);
+        assert!(changes(&steps).is_empty());
+        assert_eq!(step(&work(&steps), "edit").status, StepStatus::Failed);
+        let action = reader.restricted_action.unwrap();
+        assert_eq!(action.kind, ActionKind::Edit);
+        assert_eq!(action.title, "Edit a.txt");
+        assert_eq!(action.detail, "-before\n+after\n");
+    }
+
+    #[test]
+    fn grok_web_search_error_completes_only_its_matching_row() {
+        let stream = concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"server_tool_use","id":"search","name":"web_search","input":{"query":"test"}},{"type":"server_tool_use","id":"other","name":"web_search","input":{"query":"another test"}}]}}"#, "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"web_search_tool_result","tool_use_id":"search","content":{"type":"web_search_tool_result_error","error_code":"unavailable"}}]}}"#, "\n",
+        );
+        let (steps, _) = read(OutputFormat::GrokStream, &[stream]);
+        let rows = work(&steps);
+        let search = step(&rows, "search");
+        assert_eq!((search.status, search.output.as_deref()), (StepStatus::Failed, Some("unavailable")));
+        assert_eq!(step(&rows, "other").status, StepStatus::Running);
+    }
+
+    #[test]
+    fn grok_tool_results_use_exit_timeout_and_signal_status() {
+        for (tool, input, payload, exit_code, output) in [
+            (
+                "run_terminal_command",
+                serde_json::json!({"command":"sleep 3"}),
+                serde_json::json!({"type":"Bash","output_for_prompt":"exit: 0\npartial","exit_code":0,"timed_out":true}),
+                Some(0),
+                "partial",
+            ),
+            (
+                "run_terminal_command",
+                serde_json::json!({"command":"sleep 3"}),
+                serde_json::json!({"type":"Bash","output_for_prompt":"partial","signal":15}),
+                None,
+                "partial",
+            ),
+            (
+                "grep",
+                serde_json::json!({"pattern":"missing"}),
+                serde_json::json!({"type":"GrepSearch","stdout":[255],"exit_code":2}),
+                Some(2),
+                "�",
+            ),
+        ] {
+            let start = serde_json::json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"call","name":tool,"input":input}
+            ]}});
+            let finish = serde_json::json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"call","content":payload.to_string(),"is_error":false}
+            ]}});
+            let stream = format!("{start}\n{finish}\n");
+            let (steps, _) = read(OutputFormat::GrokStream, &[&stream]);
+            let rows = work(&steps);
+            let row = step(&rows, "call");
+            assert_eq!((row.status, row.exit_code, row.output.as_deref()), (StepStatus::Failed, exit_code, Some(output)));
+        }
+    }
+
+    // Scrubbed captures from Grok 1.0.97.
+    #[test]
+    fn grok_live_unpolled_background_helper_closes_on_success() {
+        let fixture = include_str!("../tests/fixtures/work_steps/grok_live_bg_unpolled.jsonl");
+        let (body, result) = fixture.trim_end().rsplit_once('\n').unwrap();
+        let body = format!("{body}\n");
+        let mut reader = EventReader::new(OutputFormat::GrokStream, None);
+        let mut steps = reader.push(&body);
+        let helper = work(&steps).into_iter().find(|w| w.kind == StepKind::Helper).unwrap();
+        assert_eq!(helper.status, StepStatus::Running);
+
+        let failed_result = r#"{"type":"result","subtype":"error","is_error":true}"#;
+        for ending in ["", failed_result] {
+            let (steps, _) = read(OutputFormat::GrokStream, &[&body, ending]);
+            assert_eq!(step(&work(&steps), &helper.key).status, StepStatus::Running);
+        }
+
+        steps.extend(reader.push(&format!("{result}\n")));
+        let all = work(&steps);
+        let done = step(&all, &helper.key);
+        assert_eq!((done.status, done.output.as_deref(), done.duration_ms), (StepStatus::Done, None, None));
+        assert!(all.iter().any(|w| w.parent.as_ref() == Some(&helper.key)));
+        assert_eq!(reader.outcome().text, "The background subagent finished. It reported one file: `b.txt`.");
+    }
+
+    #[test]
+    fn grok_live_parallel_foreground_helpers_reparent_commands_by_session_id() {
+        let fixture = include_str!("../tests/fixtures/work_steps/grok_live_two_fg.jsonl");
+        let (steps, outcome) = read(OutputFormat::GrokStream, &[fixture]);
+        let all = work(&steps);
+        for (helper_label, command) in [
+            ("Count lines in a.txt", "wc -l /tmp/probe-grok/a.txt"),
+            ("List files in sub", "ls sub"),
+        ] {
+            let helper = all.iter().find(|w| w.label == helper_label).unwrap();
+            let child = all.iter().find(|w| w.label == command).unwrap();
+            assert_eq!((helper.kind, helper.status), (StepKind::Helper, StepStatus::Done));
+            assert_eq!(child.parent.as_ref(), Some(&helper.key));
+            assert!(steps.iter().any(|s| matches!(s, Step::Work(w) if w.key == child.key && w.parent.is_none())));
+            assert_eq!(child.status, StepStatus::Done);
+            assert!(child.output.is_some());
+        }
+        let parent_command = all.iter().find(|w| w.label == "cat a.txt").unwrap();
+        assert_eq!(parent_command.parent, None);
+        assert_eq!(outcome.text, "done");
+    }
+
+    #[test]
+    fn grok_live_foreground_and_polled_background_helpers_keep_reported_results() {
+        let fixture = include_str!("../tests/fixtures/work_steps/grok_live_fg_bg.jsonl");
+        let (steps, outcome) = read(OutputFormat::GrokStream, &[fixture]);
+        let all = work(&steps);
+        let helpers: Vec<_> = all.iter().filter(|w| w.kind == StepKind::Helper).collect();
+        assert_eq!(helpers.len(), 2);
+        for helper in helpers {
+            assert_eq!(helper.status, StepStatus::Done);
+            assert!(helper.output.is_some() && helper.duration_ms.is_some());
+            assert!(all.iter().any(|w| w.parent.as_ref() == Some(&helper.key)));
+        }
+        assert_eq!(todos(&steps).last().unwrap().len(), 5);
+        assert_eq!(outcome.text, "done");
+    }
+
+    #[test]
+    fn grok_parallel_foreground_helpers_only_group_explicit_children() {
+        let fixture = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Starting two checks."},{"type":"tool_use","id":"a","name":"spawn_subagent","input":{"description":"Alpha","prompt":"Check A","background":false}},{"type":"tool_use","id":"b","name":"spawn_subagent","input":{"description":"Bravo","prompt":"Check B","background":false}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"ambiguous","name":"read_file","input":{}}]}}
+{"type":"stream_event","parent_tool_use_id":"b","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"helper only"}}}
+{"type":"assistant","parent_tool_use_id":"b","message":{"content":[{"type":"tool_use","id":"child","name":"read_file","input":{}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","is_error":true,"content":"failed to launch"},{"type":"tool_result","tool_use_id":"b","content":"{\"type\":\"SubagentCompleted\",\"output\":\"helper only\",\"duration_ms\":400}"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Parent reply."}]}}
+"#;
+        let (steps, outcome) = read(OutputFormat::GrokStream, &[fixture]);
+        let all = work(&steps);
+        assert_eq!(step(&all, "a").status, StepStatus::Failed);
+        assert_eq!(step(&all, "b").status, StepStatus::Done);
+        assert_eq!(step(&all, "b").parent, None);
+        assert_eq!(step(&all, "ambiguous").parent, None);
+        assert_eq!(step(&all, "child").parent.as_deref(), Some("b"));
+        assert_eq!(outcome.text, "Starting two checks.\n\nParent reply.");
+    }
+
+    #[test]
+    fn grok_foreground_launch_accepts_run_in_background_and_text_result() {
+        let fixture = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"spawn_subagent","input":{"description":"Count lines","prompt":"Count lines in a.txt","run_in_background":false}}]}}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Helper text."}}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"child","name":"read_file","input":{}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","is_error":false,"content":"{\"type\":\"Text\",\"text\":\"The line count is 4\"}"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Parent reply."}]}}
+"#;
+        let (steps, outcome) = read(OutputFormat::GrokStream, &[fixture]);
+        let all = work(&steps);
+        assert_eq!(step(&all, "child").parent.as_deref(), Some("a"));
+        let helper = step(&all, "a");
+        assert_eq!(helper.status, StepStatus::Done);
+        assert_eq!(helper.output.as_deref(), Some("The line count is 4"));
+        assert_eq!(text(&steps), "Parent reply.");
+        assert_eq!(outcome.text, "Parent reply.");
+    }
+
+    #[test]
+    fn grok_overlapping_helpers_leave_unattributed_activity_top_level() {
+        let foreground_pair = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"spawn_subagent","input":{"description":"Alpha","prompt":"Check A","background":false}},{"type":"tool_use","id":"b","name":"spawn_subagent","input":{"description":"Bravo","prompt":"Check B","run_in_background":false}}]}}
+"#;
+        let background_then_foreground = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"spawn_subagent","input":{"description":"Alpha","prompt":"Check A","run_in_background":true}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"{\"type\":\"Text\",\"text\":\"Subagent started in background.\\nsubagent_id: child-a\"}"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b","name":"spawn_subagent","input":{"description":"Bravo","prompt":"Check B","run_in_background":false}}]}}
+"#;
+        let overlap = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Unattributed text."}}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"ambiguous","name":"read_file","input":{}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"ambiguous","content":"File read."},{"type":"tool_result","tool_use_id":"b","is_error":false,"content":"Check B passed."}]}}
+{"type":"result","result":"Parent reply."}
+"#;
+        for (launches, scenario) in [
+            (foreground_pair, "two foreground helpers"),
+            (background_then_foreground, "background and foreground helpers"),
+        ] {
+            let (steps, outcome) = read(OutputFormat::GrokStream, &[launches, overlap]);
+            let all = work(&steps);
+            assert_eq!(step(&all, "a").status, StepStatus::Running, "{scenario}");
+            let helper = step(&all, "b");
+            assert_eq!(helper.parent, None, "{scenario}");
+            assert_eq!(helper.status, StepStatus::Done, "{scenario}");
+            assert_eq!(helper.output.as_deref(), Some("Check B passed."), "{scenario}");
+            assert_eq!(step(&all, "ambiguous").parent, None, "{scenario}");
+            assert_eq!(text(&steps), "Unattributed text.", "{scenario}");
+            assert_eq!(outcome.text, "Parent reply.", "{scenario}");
+        }
+    }
+
     #[test]
     fn grok_todo_write_feeds_the_todo_list() {
-        let steps = claude_steps(GROK_FIXTURE, "/tmp/probe");
+        let (steps, _) = read(OutputFormat::GrokStream, &[GROK_FIXTURE]);
         let lists = todos(&steps);
         assert_eq!(lists.len(), 4, "one list per todo_write result: {lists:?}");
         assert_eq!(
@@ -2714,7 +3312,7 @@ mod tests {
             r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"Updated the todo list"}]}}"#,
             "\n",
         );
-        let steps = claude_steps(stream, "/tmp/probe");
+        let (steps, _) = read(OutputFormat::GrokStream, &[stream]);
         assert!(todos(&steps).is_empty(), "no list to show: {steps:#?}");
         assert_eq!(work(&steps).len(), 1, "the call itself is shown: {steps:#?}");
     }

@@ -27,7 +27,7 @@ export interface TaskConversationProgress {
   observedAtMs?: number;
   workerStarted?: boolean;
   /** Optional reported todo list from worker */
-  todos?: { text: string; status: 'open' | 'running' | 'done' | 'cancelled'; atMs?: number }[];
+  todos?: { text: string; status: 'open' | 'running' | 'done' | 'cancelled' | 'failed'; atMs?: number }[];
   latestActivity?: string; // e.g. "ran tools/step.sh 21"
 }
 
@@ -236,7 +236,7 @@ export function deriveHandoffPill(task: AssistantTask, progress?: TaskConversati
 export interface HandoffPopoverModel {
   taskId: string;
   revision: number;
-  steps: { index: number; state: 'done' | 'active' | 'future' | 'stall' | 'cancelled'; atMs?: number; text?: string }[];
+  steps: { index: number; state: 'done' | 'active' | 'future' | 'stall' | 'cancelled' | 'failed'; atMs?: number; text?: string }[];
   currentIndex: number; // 1-based
   artifactTail?: string[]; // last few lines of progress.txt
   canHandover: boolean; // false in Round 1
@@ -253,7 +253,7 @@ export function deriveHandoffPopover(task: AssistantTask, progress: TaskConversa
   const steps = total
     ? todos.map((t, i) => ({
         index: i + 1,
-        state: (t.status === 'done' ? 'done' : t.status === 'cancelled' ? 'cancelled' : t.status === 'running' ? 'active' : 'future') as HandoffPopoverModel['steps'][number]['state'],
+        state: (t.status === 'done' ? 'done' : t.status === 'cancelled' ? 'cancelled' : t.status === 'failed' ? 'failed' : t.status === 'running' ? 'active' : 'future') as HandoffPopoverModel['steps'][number]['state'],
         text: t.text,
         atMs: t.atMs,
       }))

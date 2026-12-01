@@ -112,6 +112,7 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
   { id: 'steer', section: 'threads', label: 'Confirm before steering', keywords: ['steer','confirm','interrupting'], scope: 'new-thread', scopeLabel: SCOPE_LABEL['new-thread'], anchorId: 'steer' },
 
   // Terminal
+  { id: 'print-grants', section: 'terminal', label: 'Print grants', keywords: ['cli','apex -p','permissions','expiry','unlimited','revoke'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'print-grants' },
   { id: 'terminal-font', section: 'terminal', label: 'Terminal font size', keywords: ['terminal','font','size','text','monospace'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'terminal-font' },
   { id: 'scrollback', section: 'terminal', label: 'Scrollback lines', keywords: ['scrollback','terminal','lines'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'scrollback' },
 
