@@ -87,14 +87,14 @@ function ProjectReview({ backend, cwd, mobile, onClose, onSwitchProject, onOpenR
         </div>
         {!filtered.length && <p>No matching pull requests.</p>}
         {[true, false].map(ready => {
-          const rows = filtered.filter(item => readyForMerge(item) === ready);
-          return rows.length > 0 && <section key={String(ready)}><strong>{ready ? "Ready to merge" : "Needs attention"}</strong>
+          const rows = filtered.filter(item => (item.mergeReady === true) === ready);
+          return rows.length > 0 && <section key={String(ready)}><strong>{ready ? "Ready to merge" : "Other open PRs"} · {rows.length}</strong>
             {rows.map(item => <button className="cr-pick-card" key={item.number} aria-current={item.number === pr.number} onClick={() => pick(item.number)}>
               <i className={`cr-dot cr-check-${item.checks}`} aria-label={`Checks ${item.checks}`} />
               <span className="cr-pick-body">
                 <span className="cr-pick-head">{queue?.repository} #{item.number}<Stats added={item.additions} deleted={item.deletions} /></span>
                 <span className="cr-pick-title">{item.title}</span>
-                <small>@{item.author} {updateAge(item.updatedAt)}</small>
+                <small>@{item.author} {updateAge(item.updatedAt)} · {item.roomId ? "Agent" : "Collaborator"}</small>
               </span>
             </button>)}</section>;
         })}
@@ -106,12 +106,6 @@ function ProjectReview({ backend, cwd, mobile, onClose, onSwitchProject, onOpenR
       : !pr ? <p className="cr-empty">No open pull requests in {queue.repository}.</p>
       : <PullReview current={!error} mobile={mobile} key={JSON.stringify([queue.repository, pr.number])} backend={backend} cwd={cwd} repo={queue.repository} pr={pr} onOpenRoom={onOpenRoom} />}
   </section>;
-}
-
-function readyForMerge(pr: TriagePull) {
-  return !pr.draft && pr.checks === "passed" && pr.mergeState === "CLEAN"
-    && !["REVIEW_REQUIRED", "CHANGES_REQUESTED"].includes(pr.review)
-    && !pr.workflow?.fix_requested && !pr.workflow?.local_check_failed;
 }
 
 function updateAge(date: string) {
@@ -207,7 +201,8 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
     <div className="cr-content" role="region" aria-label="Pull request diff">
       <div className="cr-meta cr-reference">{repo} · <button title="Open pull request on GitHub" onClick={() => void backend.openTarget(`https://github.com/${repo}/pull/${pr.number}`, null, false).catch(reason => setStatus(String(reason)))}>#{pr.number} ↗</button> · @{pr.author}<span className="cr-state">{pr.draft ? "Draft" : pr.workflow?.fix_requested ? "Fix requested" : pr.review === "APPROVED" ? "Approved" : pr.review === "CHANGES_REQUESTED" ? "Changes requested" : pr.review === "REVIEW_REQUIRED" || pr.needsAttention ? "Needs review" : "Open"}</span></div>
       <h2>{pr.title}</h2>
-      <div className="cr-meta"><code>{pr.branch} → {pr.base}</code> <span className={`cr-check cr-check-${pr.checks}`}>Checks {pr.checks}</span> <span className="plus">+{pr.additions}</span> <span className="minus">−{pr.deletions}</span>
+      {pr.description && <p className="cr-description">{pr.description}</p>}
+      <div className="cr-meta"><span className={`cr-check cr-check-${pr.checks}`}>Checks {pr.checks}</span> <code>{pr.branch} → {pr.base}</code> <span className="plus">+{pr.additions}</span> <span className="minus">−{pr.deletions}</span>
         {pr.roomId && onOpenRoom && <button onClick={() => onOpenRoom(pr.roomId!)}>Open thread ↗</button>}
       </div>
       {readError ? <p role="alert">{readError} <button onClick={() => retry(n => n + 1)}>Retry diff</button></p> :

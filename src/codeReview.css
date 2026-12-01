@@ -95,3 +95,5 @@
 .cr-feedback h3 { font-size: 13px; color: var(--muted); }
 .cr-feedback p { padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; }
 .cr-feedback p strong { display: block; margin-bottom: 4px; }
+
+.cr-description { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; margin: 0 0 8px; color: var(--muted); }

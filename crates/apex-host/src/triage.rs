@@ -57,7 +57,7 @@ const QUERY: &str = r#"query($owner:String!, $name:String!, $requested:String!) 
     pullRequests(states:OPEN,first:100,orderBy:{field:UPDATED_AT,direction:DESC}) {
       pageInfo { hasNextPage }
       nodes {
-        number title url headRefName headRefOid baseRefName baseRefOid isCrossRepository
+        number title bodyText url headRefName headRefOid baseRefName baseRefOid isCrossRepository
         author { login } viewerDidAuthor isDraft reviewDecision mergeStateStatus updatedAt
         comments { totalCount } additions deletions
         commits(last:1) { nodes { commit { statusCheckRollup { state } } } }
@@ -74,6 +74,7 @@ const QUERY: &str = r#"query($owner:String!, $name:String!, $requested:String!) 
 struct Pull {
     number: u64,
     title: String,
+    body_text: String,
     url: String,
     head_ref_name: String,
     head_ref_oid: String,
@@ -134,27 +135,32 @@ fn summary(
         checks == "failed" || review == "CHANGES_REQUESTED" || pr.merge_state_status == "DIRTY";
     // A linked workflow already records whether a builder was asked to fix
     // this commit, or a merge is running. GitHub authorship must not reopen it.
-    let merge_ready = !pr.is_draft
+    let github_ready = !pr.is_draft
         && checks == "passed"
         && pr.merge_state_status == "CLEAN"
         && !matches!(review, "REVIEW_REQUIRED" | "CHANGES_REQUESTED");
+    let workflow_available = linked.is_none_or(|(_, w)| {
+        !w.fix_requested && matches!(
+            w.phase,
+            Phase::Ready | Phase::Cancelled | Phase::Failed | Phase::Blocked
+        )
+    });
+    let merge_ready = github_ready && workflow_available
+        && linked.is_none_or(|(_, w)| !w.local_check_failed);
     let requested_here = requested.contains(&pr.number);
     let needs_attention = match linked {
         Some((_, w)) => {
-            !w.fix_requested
+            workflow_available
                 && !pr.is_draft
-                && matches!(
-                    w.phase,
-                    Phase::Ready | Phase::Cancelled | Phase::Failed | Phase::Blocked
-                )
                 && (requested_here
-                    || merge_ready
+                    || github_ready
                     || needs_fix
                     || (w.phase == Phase::Failed && w.local_check_failed))
         }
         None => requested_here || (pr.viewer_did_author && (needs_fix || merge_ready)),
     };
     json!({
+        "description": pr.body_text.trim(), "mergeReady": merge_ready,
         "number": pr.number, "title": pr.title, "url": pr.url, "branch": pr.head_ref_name,
         "workflow": linked.map(|(_,w)|w), "baseHead": pr.base_ref_oid, "base": pr.base_ref_name, "head": pr.head_ref_oid, "author": pr.author.map(|a|a.login).unwrap_or_else(||"ghost".to_owned()),
         "draft": pr.is_draft, "checks": checks, "review": review, "mergeState": pr.merge_state_status,
@@ -264,6 +270,9 @@ impl Host {
                     "graphql",
                     "-f",
                     &format!("query={QUERY}"),
+                    // Bound each preview before the CLI output reaches the host response limit.
+                    "--jq",
+                    ".data.repository.pullRequests.nodes[].bodyText |= .[:512]",
                     "-f",
                     &format!("owner={owner}"),
                     "-f",
@@ -537,7 +546,7 @@ mod tests {
 
     fn pull() -> Pull {
         serde_json::from_value(json!({
-            "number":7,"title":"Review","url":"https://github.com/o/r/pull/7",
+            "number":7,"title":"Review","bodyText":" Updated behavior. ","url":"https://github.com/o/r/pull/7",
             "headRefName":"change","headRefOid":"abcd","baseRefName":"main","baseRefOid":"1234",
             "isCrossRepository":false,"viewerDidAuthor":true,"isDraft":false,
             "mergeStateStatus":"CLEAN","updatedAt":"2026-11-30","comments":{"totalCount":2},
@@ -579,6 +588,8 @@ mod tests {
                 link.1.phase
             );
             assert_eq!(row["roomId"], "room");
+            assert_eq!(row["description"], "Updated behavior.");
+            assert_eq!(row["mergeReady"], expected);
         }
     }
 
@@ -655,6 +666,8 @@ mod tests {
             .await
             .unwrap();
         let pr = &queue["items"][0];
+        assert!(pr["description"].is_string());
+        assert!(pr["mergeReady"].is_boolean());
         let request = |head: String| Command::ProjectTriageDiff {
             root: root.clone(),
             repository: queue["repository"].as_str().unwrap().into(),

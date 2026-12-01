@@ -22,7 +22,7 @@ test("phone More filters tiles and opens an attention PR on the selected machine
       if(id==='notes') throw new Error('fatal: not a git repository');
       return {repository:'owner/repo',items:(id==='empty'?[]:[1,2]).map(number => ({
         number, title:id+' PR '+number, needsAttention:number===2, head:'abc', branch:'feature', base:'main',
-        checks:'passed',review:'',mergeState:'CLEAN',roomId:null,author:'tester',additions:1,deletions:1
+        description:'Explain the change.',mergeReady:number===1,checks:'passed',review:'',mergeState:'CLEAN',roomId:null,author:'tester',additions:1,deletions:1
       }))};
     }}}));
     function App(){
@@ -68,7 +68,9 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           assert.ok(await run(()=>document.querySelector('.cr-feedback p').getBoundingClientRect().height > 0));
           assert.ok(await run(()=>document.querySelector('.cr-note-row button').disabled));
           await run(()=>document.querySelector('[aria-label="Choose pull request"]').click());
-          assert.equal(await run(()=>document.querySelector('.cr-picker section strong').textContent),'Ready to merge');
+          assert.equal(await run(()=>document.querySelector('.cr-picker section strong').textContent),'Ready to merge · 1');
+          assert.equal(await run(()=>document.querySelectorAll('.cr-picker section strong')[1].textContent),'Other open PRs · 1');
+          assert.equal(await run(()=>document.querySelector('.cr-description').textContent),'Explain the change.');
           assert.ok(await run(()=>document.querySelector('.cr-pick-card').textContent.includes('owner/repo #1')));
           await run(()=>Array.from(document.querySelectorAll('button')).find(el=>el.textContent==='Switch project').click());
           await wait(()=>document.querySelectorAll('button.ph-srow').length===4);
