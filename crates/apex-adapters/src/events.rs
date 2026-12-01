@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use apex_core::work_steps::{StepStatus, TodoItem, WorkStep, STEPS_PER_REPLY_MAX};
+use apex_core::work_steps::{StepKind, StepStatus, TodoItem, WorkStep, STEPS_PER_REPLY_MAX};
 use apex_core::{
     ActionKind, AgentTool, ContextUse, FileChange, PlanUsage, PlanWindow, ProposedAction, ResetCredit, ResetCredits,
 };
@@ -453,6 +453,21 @@ impl EventReader {
                                 self.claude_tool_use(id, parent.as_deref(), name, &block["input"], steps);
                             }
                         }
+                        Some("server_tool_use") if self.format == OutputFormat::GrokStream
+                            && block["name"] == "web_search" =>
+                        {
+                            if let Some(id) = block["id"].as_str() {
+                                let input = &block["input"];
+                                self.doing(self.claude_activity("web_search", input), steps);
+                                let step = work_feed::grok_step(
+                                    id, parent.as_deref(), "web_search", input, self.cwd.as_deref(),
+                                );
+                                self.work_step(step, steps);
+                            }
+                        }
+                        Some("web_search_tool_result") if self.format == OutputFormat::GrokStream => {
+                            self.grok_web_search_result(block, steps);
+                        }
                         // Without piece-by-piece output the complete message
                         // is the first we see of this text.
                         Some("text") if own && !self.pieces_seen => {
@@ -667,10 +682,35 @@ impl EventReader {
             let label = input["description"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("Helper");
             let task = input["prompt"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(label);
             work_feed::helper_step(id, parent, label, task)
+        } else if self.format == OutputFormat::GrokStream {
+            work_feed::grok_step(id, parent, name, input, self.cwd.as_deref())
         } else {
             work_feed::claude_step(id, parent, name, input, self.cwd.as_deref())
         };
         self.work_step(step, steps);
+    }
+
+    fn grok_web_search_result(&mut self, block: &Value, steps: &mut Vec<Step>) {
+        let Some(step) = block["tool_use_id"].as_str()
+            .and_then(|id| self.work.get(id))
+            .filter(|step| step.kind == StepKind::Web && step.status == StepStatus::Running)
+            .cloned()
+        else {
+            return;
+        };
+        let content = &block["content"];
+        let (output, status) = if let Some(results) = content.as_array() {
+            let urls = results.iter()
+                .filter_map(|result| result["url"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            (urls, StepStatus::Done)
+        } else if let Some(error) = content["error_code"].as_str() {
+            (error.to_string(), StepStatus::Failed)
+        } else {
+            return;
+        };
+        self.work_step(work_feed::with_output(step, &output, status), steps);
     }
 
     /// The result of a Claude Code tool call. `meta` is the event's
@@ -725,7 +765,16 @@ impl EventReader {
         if step.parent.is_none() {
             step.parent = grok_parent;
         }
-        let status = if failed {
+        // Helper attribution needs the original Grok payload, including the
+        // command log path. Decode display output only after that matching.
+        let (text, output_failed) = if self.format == OutputFormat::GrokStream {
+            let (output, exit_code, failed) = work_feed::grok_output(&text);
+            step.exit_code = exit_code;
+            (output, failed)
+        } else {
+            (text, false)
+        };
+        let status = if failed || output_failed {
             self.background_calls.remove(id);
             StepStatus::Failed
         } else if self.background_calls.contains(id) {
@@ -773,18 +822,23 @@ impl EventReader {
     fn claude_activity(&self, tool: &str, input: &Value) -> String {
         if let Some(tool)=crate::mcp::computer_tool(tool) {return crate::mcp::redacted_step(tool,input).label;}
         let field = |key: &str| input[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let grok = self.format == OutputFormat::GrokStream;
+        let read_target = if grok && tool == "read_file" { field("target_file") } else { None };
         let path = || {
-            field("file_path")
+            read_target
+                .or(field("file_path"))
                 .or(field("notebook_path"))
                 .or(field("path"))
                 .map(|p| self.short_path(p))
         };
+        let tool = if grok { work_feed::grok_claude_tool(tool) } else { tool };
         let line = match tool {
             "Read" => path().map(|p| format!("Reading {p}")),
             "Edit" | "MultiEdit" | "NotebookEdit" => path().map(|p| format!("Editing {p}")),
             "Write" => path().map(|p| format!("Writing {p}")),
             "Bash" => field("command").map(|c| format!("Running: {}", one_line(c))),
             "Grep" => field("pattern").map(|p| format!("Searching for {p}")),
+            "list_dir" if grok => field("target_directory").map(|p| format!("Listing {}", self.short_path(p))),
             "Glob" => field("pattern").map(|p| format!("Looking for files matching {p}")),
             "WebFetch" => field("url").map(|u| format!("Fetching {u}")),
             "WebSearch" => field("query").map(|q| format!("Searching the web for {q}")),
@@ -797,6 +851,11 @@ impl EventReader {
     /// The file changes a Claude Code tool call would make. Empty for tools
     /// that do not change files.
     fn claude_changes(&self, tool: &str, input: &Value) -> Vec<FileChange> {
+        let tool = if self.format == OutputFormat::GrokStream {
+            work_feed::grok_claude_tool(tool)
+        } else {
+            tool
+        };
         let text = |value: &Value| value.as_str().unwrap_or("").to_string();
         let Some(path) = input["file_path"]
             .as_str()
@@ -1682,7 +1741,7 @@ pub(crate) fn attach_images(text: &mut String, paths: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use apex_core::work_steps::{StepKind, TodoStatus};
+    use apex_core::work_steps::TodoStatus;
     use serde_json::json;
 
     fn read(format: OutputFormat, chunks: &[&str]) -> (Vec<Step>, Outcome) {
@@ -2926,6 +2985,7 @@ mod tests {
             }
             for w in &all {
                 assert!(checklist_tools.iter().all(|tool| !w.label.contains(tool)), "{provider}: {w:?}");
+                assert!(!w.output.as_deref().is_some_and(|text| text.starts_with(r#"{"type":"#)), "{provider}: {w:?}");
                 if let Some(parent) = &w.parent {
                     assert!(helpers.iter().any(|h| &h.key == parent), "{provider}: {w:?}");
                 }
@@ -2949,6 +3009,119 @@ mod tests {
         let reply_stream = text(&steps);
         assert!(!reply_stream.contains("exit status 0") && !reply_stream.contains("b.txt"));
         assert_eq!(outcome.text, "done\n\ndone");
+    }
+
+    #[test]
+    fn grok_live_tools_have_readable_labels_outputs_and_statuses() {
+        let fixture = include_str!("../tests/fixtures/work_steps/grok_live_tools.jsonl");
+        let mut reader = EventReader::new(OutputFormat::GrokStream, Some("/tmp/probe-grok-labels".into()));
+        let steps = reader.push(fixture);
+        let all = work(&steps);
+        let done = StepStatus::Done;
+        let failed = StepStatus::Failed;
+        let expected = [
+            ("List probe-grok-labels", StepKind::Tool, done, None, None, Some("sub/")),
+            ("Grep .", StepKind::Tool, done, None, Some(0), Some("Found 4 matching lines")),
+            ("Grep alpha", StepKind::Tool, done, None, Some(0), Some("1:alpha one")),
+            ("Read a.txt", StepKind::Read, done, None, None, Some("alpha one\nbeta two")),
+            ("Edit a.txt", StepKind::Edit, done, None, None, Some("has been updated.")),
+            ("Edit c.txt", StepKind::Edit, done, None, None, Some("has been created.")),
+            ("ls -la", StepKind::Command, done, Some("sub"), Some(0), Some("b.txt")),
+            ("ls /nonexistent-dir-xyz", StepKind::Command, failed, None, Some(2), Some("No such file or directory")),
+            ("Read missing.txt", StepKind::Read, failed, None, None, Some("does not exist")),
+            ("Search the web for rust serde_json Value", StepKind::Web, done, None, None, Some("https://docs.rs/serde_json/")),
+            ("Fetch https://example.com", StepKind::Web, done, None, None, Some("Example Domain")),
+            ("rm c.txt", StepKind::Command, done, None, Some(0), None),
+        ];
+        assert_eq!(all.len(), expected.len());
+        for (label, kind, status, folder, exit_code, output) in expected {
+            let row = all.iter().find(|work| work.label == label).unwrap_or_else(|| panic!("Missing {label}"));
+            assert_eq!((row.kind, row.status, row.folder.as_deref(), row.exit_code), (kind, status, folder, exit_code), "{label}");
+            match output {
+                Some(needle) => assert!(row.output.as_deref().is_some_and(|text| {
+                    text.contains(needle) && !text.starts_with(r#"{"type":"#)
+                        && !text.starts_with("exit: ") && !text.starts_with("<workspace_result ")
+                }), "{row:?}"),
+                None => assert_eq!(row.output, None, "{label}"),
+            }
+        }
+        assert_eq!(changes(&steps), [("a.txt", 1, 1), ("c.txt", 1, 0)]);
+        assert!(steps.iter().any(|s| matches!(s, Step::Activity(line) if line == "Reading a.txt")));
+        assert!(steps.iter().any(|s| matches!(s, Step::Activity(line) if line == "Running: cd sub && ls -la")));
+        assert_eq!(reader.outcome().text, "done");
+
+        let (claude_steps, _) = read(OutputFormat::ClaudeStream, &[fixture]);
+        assert!(!work(&claude_steps).iter().any(|w| w.kind == StepKind::Web));
+        assert!(changes(&claude_steps).is_empty());
+    }
+
+    #[test]
+    fn grok_refused_edit_preserves_the_permission_request_without_a_file_change() {
+        let stream = concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"edit","name":"search_replace","input":{"file_path":"/work/project/a.txt","old_string":"before","new_string":"after"}}]}}"#, "\n",
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"edit","is_error":true,"content":"The user rejected this action."}]}}"#, "\n",
+        );
+        let mut reader = EventReader::new(OutputFormat::GrokStream, Some("/work/project".into()));
+        reader.observe_read_restrictions = true;
+        let steps = reader.push(stream);
+        assert!(changes(&steps).is_empty());
+        assert_eq!(step(&work(&steps), "edit").status, StepStatus::Failed);
+        let action = reader.restricted_action.unwrap();
+        assert_eq!(action.kind, ActionKind::Edit);
+        assert_eq!(action.title, "Edit a.txt");
+        assert_eq!(action.detail, "-before\n+after\n");
+    }
+
+    #[test]
+    fn grok_web_search_error_completes_only_its_matching_row() {
+        let stream = concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"server_tool_use","id":"search","name":"web_search","input":{"query":"test"}},{"type":"server_tool_use","id":"other","name":"web_search","input":{"query":"another test"}}]}}"#, "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"web_search_tool_result","tool_use_id":"search","content":{"type":"web_search_tool_result_error","error_code":"unavailable"}}]}}"#, "\n",
+        );
+        let (steps, _) = read(OutputFormat::GrokStream, &[stream]);
+        let rows = work(&steps);
+        let search = step(&rows, "search");
+        assert_eq!((search.status, search.output.as_deref()), (StepStatus::Failed, Some("unavailable")));
+        assert_eq!(step(&rows, "other").status, StepStatus::Running);
+    }
+
+    #[test]
+    fn grok_tool_results_use_exit_timeout_and_signal_status() {
+        for (tool, input, payload, exit_code, output) in [
+            (
+                "run_terminal_command",
+                serde_json::json!({"command":"sleep 3"}),
+                serde_json::json!({"type":"Bash","output_for_prompt":"exit: 0\npartial","exit_code":0,"timed_out":true}),
+                Some(0),
+                "partial",
+            ),
+            (
+                "run_terminal_command",
+                serde_json::json!({"command":"sleep 3"}),
+                serde_json::json!({"type":"Bash","output_for_prompt":"partial","signal":15}),
+                None,
+                "partial",
+            ),
+            (
+                "grep",
+                serde_json::json!({"pattern":"missing"}),
+                serde_json::json!({"type":"GrepSearch","stdout":[255],"exit_code":1}),
+                Some(1),
+                "�",
+            ),
+        ] {
+            let start = serde_json::json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"call","name":tool,"input":input}
+            ]}});
+            let finish = serde_json::json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"call","content":payload.to_string(),"is_error":false}
+            ]}});
+            let stream = format!("{start}\n{finish}\n");
+            let (steps, _) = read(OutputFormat::GrokStream, &[&stream]);
+            let rows = work(&steps);
+            let row = step(&rows, "call");
+            assert_eq!((row.status, row.exit_code, row.output.as_deref()), (StepStatus::Failed, exit_code, Some(output)));
+        }
     }
 
     // Scrubbed captures from Grok 1.0.97.
@@ -2982,8 +3155,8 @@ mod tests {
         let (steps, outcome) = read(OutputFormat::GrokStream, &[fixture]);
         let all = work(&steps);
         for (helper_label, command) in [
-            ("Count lines in a.txt", "run_terminal_command wc -l /tmp/probe-grok/a.txt"),
-            ("List files in sub", "run_terminal_command ls sub"),
+            ("Count lines in a.txt", "wc -l /tmp/probe-grok/a.txt"),
+            ("List files in sub", "ls sub"),
         ] {
             let helper = all.iter().find(|w| w.label == helper_label).unwrap();
             let child = all.iter().find(|w| w.label == command).unwrap();
@@ -2993,7 +3166,7 @@ mod tests {
             assert_eq!(child.status, StepStatus::Done);
             assert!(child.output.is_some());
         }
-        let parent_command = all.iter().find(|w| w.label == "run_terminal_command cat a.txt").unwrap();
+        let parent_command = all.iter().find(|w| w.label == "cat a.txt").unwrap();
         assert_eq!(parent_command.parent, None);
         assert_eq!(outcome.text, "done");
     }
