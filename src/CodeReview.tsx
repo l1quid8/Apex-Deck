@@ -8,7 +8,7 @@ import { triageDiff, triageFeedback, triageReview, type TriageDiff, type TriageP
 import { GitMergeControls } from "./ThreadGitActions";
 import "./codeReview.css";
 
-type Props = { backend: Backend; cwd: string; mobile?: boolean; onClose(): void; onOpenRoom?(room: string): void };
+type Props = { backend: Backend; cwd: string; mobile?: boolean; onSwitchProject?(): void; onClose(): void; onOpenRoom?(room: string): void };
 type ReviewEvent = "COMMENT" | "REQUEST_CHANGES" | "APPROVE";
 const draftStores = new WeakMap<Backend, Map<string, string>>();
 function draftsFor(backend: Backend) {
@@ -20,7 +20,7 @@ function draftsFor(backend: Backend) {
 export function CodeReview(props: Props) {
   return <ProjectReview key={JSON.stringify([props.backend.host?.id, props.cwd])} {...props} />;
 }
-function ProjectReview({ backend, cwd, mobile, onClose, onOpenRoom }: Props) {
+function ProjectReview({ backend, cwd, mobile, onClose, onSwitchProject, onOpenRoom }: Props) {
   const { queue, error } = useReviewQueue(backend, cwd, 15000);
   const [selection, select] = useState<number | null>(null);
   const [picker, setPicker] = useState(false);
@@ -67,15 +67,20 @@ function ProjectReview({ backend, cwd, mobile, onClose, onOpenRoom }: Props) {
     <header className="cr-header" ref={header}
       onTouchStart={e => { touch.current = e.touches[0].clientY; }}
       onTouchEnd={e => { if (mobile && pr && e.changedTouches[0].clientY - touch.current > 40) setPicker(true); }}>
-      <strong>Code Review</strong>
+      {mobile ? <button className="cr-back" aria-label="Close Code Review" onClick={onClose}>‹ More</button> : <strong>Code Review</strong>}
       {pr && <div className="cr-step">
         <button aria-label="Previous pull request" disabled={index === 0} onClick={() => select(items[index - 1].number)}>‹</button>
         <button ref={trigger} aria-label="Choose pull request" aria-expanded={picker} onClick={() => setPicker(!picker)}>{index + 1} of {items.length}{queue?.truncated ? "+" : ""} ▾</button>
         <button aria-label="Next pull request" disabled={index === items.length - 1} onClick={() => select(items[index + 1].number)}>›</button>
       </div>}
-      <button className="cr-refresh" aria-label="Refresh pull requests" onClick={() => void refreshReview(backend, cwd)}>↻</button>
-      <button aria-label="Close Code Review" onClick={onClose}>×</button>
+      {(!mobile || !pr) && <button className="cr-refresh" aria-label="Refresh pull requests" onClick={() => void refreshReview(backend, cwd)}>↻</button>}
+      {!mobile && <button aria-label="Close Code Review" onClick={onClose}>×</button>}
+      {mobile && !pr && onSwitchProject && <button onClick={onSwitchProject}>Switch project</button>}
       {picker && pr && <div className="cr-picker" role="group" aria-label="Pull requests">
+        {mobile && <div className="cr-picker-tools">
+          {onSwitchProject && <button onClick={onSwitchProject}>Switch project</button>}
+          <button onClick={() => void refreshReview(backend, cwd)}>Refresh pull requests</button>
+        </div>}
         <div className="cr-filters" role="group" aria-label="Filter pull requests">
           {["All open", "Agent PRs", "Needs you", "CI failing"].map(label =>
             <button key={label} aria-pressed={filter === label} onClick={() => setFilter(label)}>{label}</button>)}
@@ -171,13 +176,14 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
   });
   return <>
     <div className="cr-content" role="region" aria-label="Pull request diff">
-      <div className="cr-meta">{repo} · <button title="Open pull request on GitHub" onClick={() => void backend.openTarget(`https://github.com/${repo}/pull/${pr.number}`, null, false).catch(reason => setStatus(String(reason)))}>#{pr.number} ↗</button> · {pr.author}</div>
+      <div className="cr-meta cr-reference">{repo} · <button title="Open pull request on GitHub" onClick={() => void backend.openTarget(`https://github.com/${repo}/pull/${pr.number}`, null, false).catch(reason => setStatus(String(reason)))}>#{pr.number} ↗</button> · {pr.author}</div>
       <h2>{pr.title}</h2>
-      <div className="cr-meta"><code>{pr.branch} → {pr.base}</code> <span>Checks {pr.checks}</span> <span className="plus">+{pr.additions}</span> <span className="minus">−{pr.deletions}</span>
+      <div className="cr-meta"><code>{pr.branch} → {pr.base}</code> <span className={`cr-check cr-check-${pr.checks}`}>Checks {pr.checks}</span> <span className="plus">+{pr.additions}</span> <span className="minus">−{pr.deletions}</span>
         {pr.roomId && onOpenRoom && <button onClick={() => onOpenRoom(pr.roomId!)}>Open thread ↗</button>}
       </div>
       {readError ? <p role="alert">{readError} <button onClick={() => retry(n => n + 1)}>Retry diff</button></p> :
         !diff ? <p role="status">Reading diff…</p> : <>
+          {mobile && patches.length > 0 && <h3 className="cr-files-label">Changed files · {patches.length}{diff.truncated ? "+" : ""}</h3>}
           {patches.length ? patches.map((patch, i) => <FilePatch key={i} patch={patch} first={i === 0} />) : <p>No patch for this revision.</p>}
           {diff.truncated && <p>Large diff. The preview shows part of this change.</p>}
           {!!diff.comments?.length && <details className="cr-feedback"><summary>Recent PR feedback</summary>{diff.comments.map((comment,i) => <p key={i}><strong>{comment.author}</strong> {comment.body}</p>)}</details>}
@@ -188,10 +194,15 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
         <textarea autoFocus maxLength={16000} value={body} disabled={busy} onChange={e => { setBody(e.target.value); drafts.set(draftKey(mode), e.target.value); }} />
       </label>}
       <div className="cr-actions">
-        {!mode && !mobile && <input className="cr-note" aria-label={`Review note for ${repo} #${pr.number}`} placeholder="Write a review note…" maxLength={16000}
-          disabled={busy} value={note} onChange={e => { setNote(e.target.value); drafts.set(noteKey, e.target.value); }} />}
+        {!mode && <div className="cr-note-row"><input className="cr-note" aria-label={`Review note for ${repo} #${pr.number}`} placeholder="Write a review note…" maxLength={16000}
+          disabled={busy} value={note} onChange={e => { setNote(e.target.value); drafts.set(noteKey, e.target.value); }} />
+          {mobile && <button disabled={busy || !reviewed || !note.trim()} onClick={() => void run(async () => {
+            await triageReview(backend, cwd, repo, pr.number, pr.head, "COMMENT", note.trim(), pr.baseHead);
+            drafts.delete(noteKey); setNote(""); retry(n => n + 1); return "Comment posted.";
+          })}>Comment</button>}
+        </div>}
         {mode ? <><button disabled={busy} onClick={() => edit(null)}>Back</button><button className="primary" disabled={busy || !reviewed || !body.trim() || (mode === "FEEDBACK" && (!linked || flow?.fix_requested))} onClick={() => void submit(mode)}>{mode === "COMMENT" ? "Post comment" : mode === "FEEDBACK" ? "Send to agent" : "Request changes"}</button></> : <>
-          <button disabled={busy} onClick={() => compose("COMMENT")}>Comment</button>
+          {!mobile && <button disabled={busy} onClick={() => compose("COMMENT")}>Comment</button>}
           {!pr.viewerIsAuthor && <button disabled={busy} onClick={() => compose("REQUEST_CHANGES")}>Request changes</button>}
           {linked && !pending && (!failed || pr.base !== "main") && <button disabled={busy || pr.draft || flow!.fix_requested} onClick={() => compose("FEEDBACK")}>{flow!.fix_requested ? "Fix requested" : `Ask ${flow!.builder} to fix`}</button>}
           {linked && pr.base === "main" && failed && !pending && <button disabled={busy || !reviewed || flow!.fix_requested} onClick={() => void run(() => actOnWorkflow(backend, pr.roomId!, fixAction, flow!, pr.number))}>

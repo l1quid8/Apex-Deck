@@ -75,15 +75,14 @@ export function PhoneCodeReview({ hosts, workspaces, covered, onClose, onOpenRoo
   }, [selection, selected?.key]);
   if (selected) {
     return <div className="ph-content ph-review" inert={covered}>
-      <div className="ph-section">{selected.host.machine.name} · {selected.workspace.name}</div>
-      {projects.length > 1 && <button type="button" className="ph-srow" onClick={() => setSelection(null)}>Switch project</button>}
       <CodeReview key={selected.key} mobile backend={selected.host.backend} cwd={selected.workspace.path}
-        onClose={projects.length === 1 ? onClose : () => setSelection(null)}
+        onClose={onClose} onSwitchProject={projects.length > 1 ? () => setSelection(null) : undefined}
         onOpenRoom={roomId => onOpenRoom(selected.host.machine.id, roomId)} />
     </div>;
   }
 
-  return <main className="ph-content" inert={covered}>
+  return <main className="ph-content ph-review-projects" inert={covered}>
+    <button type="button" className="ph-back" onClick={onClose}>‹ More</button>
     <h2>Code Review</h2>
     {selection && <p role="status">The selected project is unavailable. Reconnect its machine to resume review.</p>}
     {hosts.length === 0 && <p className="ph-intro">Connect a machine to see its project queues.</p>}

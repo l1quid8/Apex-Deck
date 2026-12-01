@@ -62,6 +62,9 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           await wait(()=>document.querySelectorAll('.ph-more-grid button').length===1);
           await run(()=>document.querySelector('.ph-more-grid button').click());
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='local PR 2');
+          assert.equal(await run(()=>getComputedStyle(document.querySelector('.cr-content h2')).fontSize),'18px');
+          assert.ok(await run(()=>document.querySelector('.cr-note-row button').disabled));
+          await run(()=>document.querySelector('[aria-label="Choose pull request"]').click());
           await run(()=>Array.from(document.querySelectorAll('button')).find(el=>el.textContent==='Switch project').click());
           await wait(()=>document.querySelectorAll('button.ph-srow').length===4);
           await wait(()=>document.querySelector('section[aria-label="empty"] button')?.textContent.includes('No open pull requests'));
@@ -73,7 +76,7 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           await run(()=>Array.from(document.querySelectorAll('.cr-picker button')).find(el=>el.textContent.includes('server PR 1')).click());
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='server PR 1');
           await run(()=>document.querySelector('[aria-label="Close Code Review"]').click());
-          await wait(()=>document.querySelector('section[aria-label="server"]'));
+          await wait(()=>document.querySelectorAll('.ph-more-grid button').length===5);
           await run(()=>window.single());
           await wait(()=>document.querySelectorAll('.ph-more-grid button').length===5);
           assert.equal(await run(()=>document.querySelector('input').value),'');
