@@ -1221,7 +1221,11 @@ impl Participant for CliParticipant {
         }
         let program = program.as_str();
         let loaded = crate::attachments::for_request(&request, &self.attachment_roots)?;
-        let mut prompt = render_prompt(&phone_env::with_hint(&request.system_with_notes(), self.deck.as_ref().filter(|_| !self.tools_disabled), &self.config), &loaded.with_note(&request.turns));
+        let mut system = phone_env::with_hint(&request.system_with_notes(), self.deck.as_ref().filter(|_| !self.tools_disabled), &self.config);
+        if format == OutputFormat::AntigravityStream && !self.tools_disabled {
+            system.push_str("\nFor work with multiple meaningful steps, use the native update_steps checklist if available. Record a short list before starting, keep it current as you work, and mark finished steps done. If you delegate, check the helpers with manage_subagents list after they report back. Follow the user's directions if they specify otherwise.\n");
+        }
+        let mut prompt = render_prompt(&system, &loaded.with_note(&request.turns));
         let skipped_image = !loaded.skipped.is_empty();
         let images = loaded.images;
         let mut staged = None;

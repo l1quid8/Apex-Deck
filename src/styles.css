@@ -1348,6 +1348,7 @@ html[data-platform="windows"] .titlebar {
 .work-steps-todo-mark { display: inline-block; width: 1.4em; text-align: center; color: var(--accent); }
 .work-steps-todo-in_progress { color: var(--text); font-weight: 600; }
 .work-steps-todo-completed { opacity: 0.7; }
+.work-steps-todo-failed .work-steps-todo-mark, .work-steps-todo-failed-label { color: var(--danger); }
 .work-steps-todo-pending .work-steps-todo-mark { color: var(--muted); }
 .work-steps-todo-cancelled { text-decoration: line-through; opacity: 0.6; }
 .work-steps-todo-cancelled .work-steps-todo-mark { color: var(--muted); text-decoration: none; }

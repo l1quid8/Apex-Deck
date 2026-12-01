@@ -83,6 +83,50 @@ fn id_text(value: &Value) -> Option<String> {
     }
 }
 
+// -------------------------------------------------------------- Antigravity
+
+pub(crate) fn antigravity_todos(params: &Value) -> Option<Vec<TodoItem>> {
+    params["steps"].as_array()?.iter().map(|item| {
+        let title = item["title"].as_str()?.trim();
+        if title.is_empty() {
+            return None;
+        }
+        let status = match item["status"].as_str()? {
+            "done" => TodoStatus::Completed,
+            "skipped" => TodoStatus::Cancelled,
+            "failed" => TodoStatus::Failed,
+            other => todo_status(other)?,
+        };
+        Some(TodoItem { text: title.to_string(), status })
+    }).collect()
+}
+
+pub(crate) fn antigravity_tool(key: &str, label: &str) -> WorkStep {
+    running(key, None, StepKind::Tool, label, "")
+}
+
+pub(crate) fn antigravity_helper(key: &str, role: &str, prompt: &str) -> WorkStep {
+    running(key, None, StepKind::Helper, role, prompt)
+}
+
+/// The list tool returns a status by child conversation ID, after the header.
+/// Timestamp lines may precede the header in recent versions of agy.
+pub(crate) fn antigravity_helper_statuses(output: &str) -> impl Iterator<Item = (String, StepStatus)> {
+    output.lines().find(|line| line.starts_with("You have ") && line.ends_with(" active subagent(s):"))
+        .and_then(|header| output.split_once(header))
+        .and_then(|(_, data)| serde_json::from_str::<Vec<Value>>(data.trim()).ok())
+        .into_iter().flatten().filter_map(|helper| {
+            let status = match helper["state"].as_str()? {
+                "running" => StepStatus::Running,
+                "idle" | "completed" => StepStatus::Done,
+                "failed" => StepStatus::Failed,
+                "cancelled" | "canceled" | "stopped" => StepStatus::Stopped,
+                _ => return None,
+            };
+            Some((helper["conversationId"].as_str()?.to_string(), status))
+        })
+}
+
 // ----------------------------------------------------------------- Claude
 
 /// Claude Code tools that keep the to-do list. Their calls are not work.

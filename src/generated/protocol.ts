@@ -1072,7 +1072,7 @@ export type TodoItem = {
   text: string;
 };
 
-export type TodoStatus = "pending" | "in_progress" | "completed" | "cancelled";
+export type TodoStatus = "pending" | "in_progress" | "completed" | "failed" | "cancelled";
 
 /**
  * Tokens a participant has used in one thread, over the turns that

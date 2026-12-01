@@ -11,7 +11,7 @@ export const MAX_STEPS_SHOWN = 4;
 const CUT_NOTE = / lines cut …/;
 
 const STATUS_WORDS: Record<StepStatus, string> = { running: "Working", done: "Done", failed: "Failed", stopped: "Stopped" };
-const TODO_MARKS: Record<TodoItem["status"], string> = { completed: "✔", in_progress: "▸", pending: "□", cancelled: "⊘" };
+const TODO_MARKS: Record<TodoItem["status"], string> = { completed: "✔", in_progress: "▸", pending: "□", cancelled: "⊘", failed: "✕" };
 
 /** "0.4s", "12s", "1m 05s". */
 export function formatDuration(ms: number): string {
@@ -82,10 +82,11 @@ export function WorkSteps({ turn, live, initiallyOpen, maxShown = MAX_STEPS_SHOW
           <span className="work-steps-helper-title">{step.label}</span>
           <span className="work-steps-helper-state">
             {step.status === "running" && <span className="work-steps-spinner" aria-hidden="true" />}
-            {STATUS_WORDS[step.status]} · {stepsCountLabel(children.length)}
+            {STATUS_WORDS[step.status]}{children.length > 0 && ` · ${stepsCountLabel(children.length)}`}
           </span>
           {latest && <span className="work-steps-helper-latest">{latest}</span>}
         </button>
+        {isOpen && children.length === 0 && step.detail && <div className="work-steps-detail"><pre className="work-steps-command">{step.detail}</pre></div>}
         {isOpen && children.length > 0 && <ul className="work-steps-list">{children.map(renderNode)}</ul>}
       </li>
     );
@@ -136,7 +137,7 @@ export function WorkSteps({ turn, live, initiallyOpen, maxShown = MAX_STEPS_SHOW
           {turn.todo.map((item, i) => (
             <li key={i} className={`work-steps-todo-item work-steps-todo-${item.status}`} aria-current={item.status === "in_progress" ? "step" : undefined}>
               <span className="work-steps-todo-mark" aria-hidden="true">{TODO_MARKS[item.status]}</span>
-              {item.text}
+              {item.text}{item.status === "failed" && <span className="work-steps-todo-failed-label"> (failed)</span>}
             </li>
           ))}
         </ul>
