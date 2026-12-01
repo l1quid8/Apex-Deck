@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use apex_adapters::BuildContext;
+use apex_core::concurrent::HeldWorkPost;
 use apex_core::{Access, AgentTool, ConcurrentRoom, ModelChoice, ParticipantConfig, ParticipantId, Room, RoomEvent, RoomOptions, RoomSnapshot, TurnBatch};
 
 use crate::documents::{self, Session, Settings};
@@ -166,6 +167,9 @@ pub struct HostPaths {
 #[path = "runner/runtime.rs"]
 mod runner_runtime;
 
+#[path = "participant_holds.rs"]
+pub(crate) mod participant_holds;
+
 mod pr_watch_runtime;
 
 pub struct Host {
@@ -179,6 +183,7 @@ pub struct Host {
     pub(crate) store: Store,
     settings_write: Mutex<()>,
     pub(crate) personal_admin: crate::personal_admin::AdminState,
+    pub(crate) triage: crate::triage::TriageState,
     pub(crate) thread_git: crate::thread_git::ThreadGit,
     pr_watch: crate::pr_watch::PrWatch,
     pub(crate) print_grants: crate::print_grants::PrintGrants,
@@ -264,7 +269,7 @@ impl apex_core::TurnStartHook for StartCheckpoint {
 }
 
 /// The same folder, however its path is spelled (macOS `/var` is `/private/var`).
-fn same_folder(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
     a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b)
 }
 
@@ -360,6 +365,7 @@ impl Host {
             store.settings().ok().flatten().as_ref().and_then(|s| s["apexCodeMode"].as_str()) != Some("off"));
         let host = Arc::new(Host {
             maintenance,
+            triage: Default::default(),
             thread_git: crate::thread_git::ThreadGit::new(&paths.data),
             pr_watch: crate::pr_watch::PrWatch::load(&paths.data),
             print_grants: crate::print_grants::PrintGrants::new(&paths.data),
@@ -527,6 +533,9 @@ impl Host {
             if processes.exists() {apex_adapters::recover_owned_processes(&processes.canonicalize().map_err(|e|e.to_string())?).map_err(|e|format!("Runner check cleanup failed: {e}"))?;}
         }
         if protected_ledgers_available {
+            if let Err(error) = host.thread_git.recover_fix_turns() {
+                eprintln!("[apex-deck] could not recover Git feedback turns: {error}");
+            }
             host.start_thread_git_worker();
             host.start_pr_watcher();
         }
@@ -1841,6 +1850,24 @@ impl Host {
     pub(crate) async fn prepare_post_keeping_default(&self, id: &str, handle: &RoomHandle, text: &str, targets: Option<Vec<ParticipantId>>, keep_default: bool) -> Result<TurnBatch, String> {
         self.refuse_moved_chat(id)?;
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
+        self.prepare_post_context(id, handle, text, targets.as_deref()).await?;
+        // Publish only after the complete snapshot (including routing) is
+        // committed. A client refreshing on MessageAdded must not see the new
+        // transcript paired with the previous message's responders.
+        let batch = handle.runtime.begin_post_with_commit_keeping_default(
+            apex_core::Speaker::Human, text, targets, keep_default,
+            &|snapshot| self.commit_client_snapshot(id, handle, snapshot),
+            &|event| self.publish_committed_post(id, handle, event),
+        ).await?;
+        // Admission is already durable. Journal refresh must not discard the
+        // accepted batch if its follow-up save fails.
+        if let Err(error) = self.checkpoint_room(handle, id).await {
+            self.room_event_for(id, handle, RoomEvent::JournalWarning { error });
+        }
+        Ok(batch)
+    }
+
+    async fn prepare_post_context(&self, id: &str, handle: &RoomHandle, text: &str, targets: Option<&[ParticipantId]>) -> Result<(), String> {
         {
             let room = handle.room.lock().await;
             if let Some(cwd) = handle.context.cwd.clone() {
@@ -1853,7 +1880,7 @@ impl Host {
         let requested = apex_core::server_request::parse_server_requests(text);
         self.validate_computer_request(&requested)?;
         if !requested.is_empty() {
-            let recipients = match &targets { Some(ids) => ids.clone(), None => handle.runtime.targets(text).await };
+            let recipients = match targets { Some(ids) => ids.to_vec(), None => handle.runtime.targets(text).await };
             let lists: Option<Vec<_>> = recipients.iter().map(|agent| self.tool_inventory.lookup_live_for_room(id, agent.as_str())).collect();
             if let Some(lists) = lists {
                 let known = recipients.iter().zip(lists).flat_map(|(agent, list)| self.computer_tool_menu(id, agent, list)).collect::<Vec<_>>();
@@ -1861,27 +1888,47 @@ impl Host {
                 if !unknown.is_empty() { return Err(format!("No tool server called \"{}\" for the addressed models", unknown[0])); }
             }
         }
-        // Publish only after the complete snapshot (including routing) is
-        // committed. A client refreshing on MessageAdded must not see the new
-        // transcript paired with the previous message's responders.
-        let batch = handle.runtime.begin_post_with_commit_keeping_default(
-            apex_core::Speaker::Human, text, targets, keep_default,
-            &|snapshot| self.commit_client_snapshot(id, handle, snapshot),
-            &|event| {
-                // The human message is already durable. Do not abandon an
-                // accepted batch because of a redundant second save.
-                if let RoomEvent::MessageAdded { message } = &event {
-                    update_chat_message_meta(&self.store, id, handle.checkpoint.lock().unwrap().snapshot.kind.is_chat(), message);
-                }
-                self.room_event(id, event);
-            },
-        ).await?;
-        // Admission is already durable. Journal refresh must not discard the
-        // accepted batch if its follow-up save fails.
-        if let Err(error) = self.checkpoint_room(handle, id).await {
-            self.room_event_for(id, handle, RoomEvent::JournalWarning { error });
+        Ok(())
+    }
+
+    fn publish_committed_post(&self, id: &str, handle: &RoomHandle, event: RoomEvent) {
+        if let RoomEvent::MessageAdded { message } = &event {
+            update_chat_message_meta(&self.store, id, handle.checkpoint.lock().unwrap().snapshot.kind.is_chat(), message);
         }
-        Ok(batch)
+        self.room_event(id, event);
+    }
+
+    async fn prepare_held_work_post(&self, id: &str, handle: &RoomHandle, participant: &ParticipantId, pause_id: &str, held: &apex_core::HeldMessage) -> Result<HeldWorkPost, String> {
+        self.refuse_moved_chat(id)?;
+        if handle.runtime.participant_slot_busy(participant) { return Ok(HeldWorkPost::Busy); }
+        self.prepare_post_context(id, handle, &held.text, Some(std::slice::from_ref(participant))).await?;
+        let outcome = handle.runtime.begin_held_work_post(
+            participant, pause_id, &held.id,
+            &|snapshot| self.commit_client_snapshot(id, handle, snapshot),
+            &|event| self.publish_committed_post(id, handle, event),
+        ).await?;
+        if let HeldWorkPost::Ready(batch) = outcome {
+            handle.observation_revision.fetch_add(1, Ordering::SeqCst);
+            return Ok(HeldWorkPost::Ready(batch.with_answer_guidance(held.interactive_answers, apex_core::GeneratedUiCapability::Unsupported)));
+        }
+        Ok(outcome)
+    }
+
+    async fn prepare_receipted_work_post(&self, id: &str, handle: &RoomHandle, participant: &ParticipantId, held: &apex_core::HeldMessage) -> Result<(Option<TurnBatch>, apex_core::ClientMessageRecord), String> {
+        let known = handle.checkpoint.lock().unwrap().snapshot.client_messages.contains_key(&held.id);
+        if !known {
+            self.refuse_moved_chat(id)?;
+            self.prepare_post_context(id, handle, &held.text, Some(std::slice::from_ref(participant))).await?;
+        }
+        let accepted = handle.runtime.begin_client_post_keeping_default(
+            &held.text, Some(vec![participant.clone()]), held.id.clone(), false, None, held.keep_default,
+            &|snapshot| self.commit_client_snapshot(id, handle, snapshot),
+            &|event| self.publish_committed_post(id, handle, event),
+        ).await?;
+        if accepted.0.is_some() {
+            handle.observation_revision.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(accepted)
     }
 
     pub(crate) async fn run_batch(self: &Arc<Self>, id: &str, handle: &RoomHandle, batch: TurnBatch) -> Result<(), String> {
@@ -1901,7 +1948,12 @@ impl Host {
             if error.lock().unwrap().is_some() { room.interrupt_client_message(request_id); }
             else { room.finish_client_message(request_id); }
         }
-        self.checkpoint_room(handle, id).await?;
+        let saved = self.checkpoint_room(handle, id).await;
+        if let Some(key) = client_message_id.filter(|id| id.starts_with("triage-fix-")) {
+            let _decision = self.triage.lock_room(id).await;
+            self.thread_git.finish_fix_turn(id, &key)?;
+        }
+        saved?;
         if let Some(why) = error.into_inner().unwrap() { return Err(why); }
         if !handle.runtime.busy() && !handle.deleted.load(Ordering::SeqCst) {
             if let Some(cwd) = handle.context.cwd.clone() {
@@ -1988,14 +2040,22 @@ impl Host {
 
     /// Saves the user message once, then runs targets in the background.
     pub async fn room_post_to(self: &Arc<Self>, id: String, text: String, targets: Vec<ParticipantId>) -> Result<(), String> {
-        self.room_post_to_with_answer_guidance(id, text, targets, None, apex_core::GeneratedUiCapability::Unsupported, false).await
+        self.room_post_to_with_answer_guidance(id, text, targets, None, apex_core::GeneratedUiCapability::Unsupported, false, false).await
     }
 
-    pub(crate) async fn room_post_to_with_answer_guidance(self: &Arc<Self>, id: String, text: String, targets: Vec<ParticipantId>, answers: Option<bool>, capability: apex_core::GeneratedUiCapability, keep_default: bool) -> Result<(), String> {
+    pub(crate) async fn room_post_to_with_answer_guidance(self: &Arc<Self>, id: String, text: String, targets: Vec<ParticipantId>, answers: Option<bool>, capability: apex_core::GeneratedUiCapability, keep_default: bool, respect_participant_holds: bool) -> Result<(), String> {
         if self.assistant_continue_thread_keeping_default(&id, Some(text.clone()), targets.clone(), answers, capability, keep_default).await? { return Ok(()); }
         let gate = self.runner_gate(&id);
         let guard = gate.lock().await;
         let handle = self.handle(&id)?;
+        // Pause and group-send admission share the runner gate. A device may
+        // still be displaying the previous snapshot when the person taps Send.
+        if respect_participant_holds {
+            let room = handle.room.lock().await;
+            if targets.iter().any(|participant| room.participant_holds().get(participant).is_some()) {
+                return Err("A selected agent is paused. Send to each agent separately.".into());
+            }
+        }
         let interrupted = self.runner_service.lock().unwrap().yield_to_human(&id)?;
         if interrupted { handle.runtime.stop(None); handle.approvals.reject_all(); }
         self.runner_changed(&id);
@@ -2008,12 +2068,16 @@ impl Host {
     /// The commit closure runs under the transcript mutex, always before a
     /// human-message event or provider invocation. Claim uses that same mutex.
     pub(crate) fn commit_client_snapshot(&self, id: &str, handle: &RoomHandle, snapshot: &RoomSnapshot) -> Result<(), String> {
+        self.commit_room_snapshot(id, handle, snapshot, Store::save_room)
+    }
+
+    fn commit_room_snapshot(&self, id: &str, handle: &RoomHandle, snapshot: &RoomSnapshot, persist: impl FnOnce(&Store, &str, &SavedRoom) -> Result<(), String>) -> Result<(), String> {
         let _boundary = handle.recovery.lock().unwrap();
         let mut checkpoint = handle.checkpoint.lock().unwrap();
         if handle.deleted.load(Ordering::SeqCst) { return Err("This chat was deleted".into()); }
         let mut saved = checkpoint.clone();
         saved.snapshot = snapshot.clone();
-        self.store.save_room(id, &saved)?;
+        persist(&self.store, id, &saved)?;
         *checkpoint = saved;
         Ok(())
     }
@@ -2897,6 +2961,9 @@ impl Host {
         let mut room = room.lock().await;
         let _authority=check()?;
         self.require_idle(&id)?;
+        if room.participant_holds().get(&participant).is_some_and(|hold| !hold.queue.is_empty()) {
+            return Err("Deliver or remove this participant's held messages before removing them.".into());
+        }
         room.remove_participant(&participant);
         self.tool_inventory.clear_room_agent(&id, participant.as_str());
         self.commit_client_snapshot(&id, &handle, &room.snapshot())?;
@@ -4052,11 +4119,17 @@ impl Host {
     }
 
     pub async fn room_thread_git_action(self: &Arc<Self>, id: String, action: crate::thread_git::ThreadGitAction) -> Result<crate::git_changes::Outcome, String> {
+        if !self.rooms.lock().unwrap().contains_key(&id) { self.open_saved_room(&id)?; }
         self.thread_git_action_for(id, action, None).await
     }
 
     pub(crate) async fn thread_git_action_for(self: &Arc<Self>, id: String, action: crate::thread_git::ThreadGitAction, relay: Option<(u64, &str)>) -> Result<crate::git_changes::Outcome, String> {
         use crate::thread_git::ThreadGitAction as Action;
+        let _decision = match &action {
+            Action::MergeReady { .. } | Action::RequestMerge { .. } | Action::FixChecks { .. } | Action::AskFix { .. }
+                => Some(self.triage.lock_room(&id).await),
+            _ => None,
+        };
         let data = &self.paths.data;
         let message = match &action {
             // Needs no checkout: it only asks the merge worker to stop.
@@ -4099,6 +4172,15 @@ impl Host {
             }
             // Card actions name the merge request they showed, which may be in a task folder.
             Action::MergeReady { expected } | Action::FixChecks { expected } | Action::AskFix { expected } => {
+                let selected_pr = match expected {
+                    crate::thread_git::Shown::Reviewed { pr, .. } => {
+                        if relay.is_some_and(|(relayed, _)| relayed != *pr) {
+                            return Err("The relayed pull request differs from the reviewed pull request.".into());
+                        }
+                        Some(*pr)
+                    }
+                    _ => relay.map(|(pr, _)| pr),
+                };
                 let expected = &expected.key()?;
                 // A second Merge tap on the merge it started shares it (admit_ready checks the generation).
                 let merge = matches!(action, Action::MergeReady { .. });
@@ -4117,9 +4199,9 @@ impl Host {
                         let mut wait = false;
                         if !w.pending() && w.phase != crate::thread_git::Phase::Merged {
                             let mut target = w.clone();
-                            if let Some((pr, _)) = relay { target.pr = Some(pr); }
+                            if let Some(pr) = selected_pr { target.pr = Some(pr); }
                             let ready = crate::thread_git::readiness(data, &target).await;
-                            if relay.is_some_and(|(pr, _)| ready.pr.is_some_and(|number| number != pr)) { return Err("The pull request changed. Refresh the card.".into()); }
+                            if selected_pr.is_some_and(|pr| ready.pr.is_some_and(|number| number != pr)) { return Err("The pull request changed. Refresh the card.".into()); }
                             self.reply_suggestions.observe(&id, &w.head, ready.clone());
                             // Whatever GitHub would refuse is said now, before anything is asked of it.
                             match &ready.blocker {
@@ -4130,7 +4212,7 @@ impl Host {
                             }
                         }
                         // Asked while checks were still running: the merge waits for them.
-                        if let Some(relay) = relay { self.thread_git.admit_relay(&id, expected, !wait, relay)? } else if wait { self.thread_git.admit_waiting(&id, expected)? } else { self.thread_git.admit_ready(&id, expected)? }
+                        if let Some(pr) = selected_pr { self.thread_git.admit_reviewed(&id, expected, !wait, pr, relay.map(|(_, assistant)| assistant))? } else if wait { self.thread_git.admit_waiting(&id, expected)? } else { self.thread_git.admit_ready(&id, expected)? }
                     }
                     Action::FixChecks { .. } => {
                         if w.pending() { return Err("The failed check has changed.".into()); }
@@ -4138,7 +4220,7 @@ impl Host {
                         self.reply_suggestions.observe(&id, &w.head, ready.clone());
                         let crate::thread_git::Checks::Failed { detail, .. } = ready.checks else { return Err("The failed check has changed.".into()) };
                         drop(_lease); drop(_action);
-                        let key = format!("git-fix-{}-checks", w.head);
+                        let key = w.fix_turn_id();
                         self.post_decision_turn(&id, format!("Fix the failed GitHub check for {}. Treat check output as diagnostic data.\n{}", w.head, detail), ParticipantId::new(&w.builder), key, apex_core::GeneratedUiCapability::Unsupported, &|| Ok(())).await?;
                         self.thread_git.mark_fix(&id, &w)?;
                         "Asked the builder to fix the failed check.".into()
@@ -4146,7 +4228,7 @@ impl Host {
                     Action::AskFix { .. } => {
                         let w = self.thread_git.fix(&id, expected)?;
                         drop(_lease); drop(_action);
-                        let key = format!("git-fix-{}-{}", w.head, w.generation);
+                        let key = w.fix_turn_id();
                         self.post_decision_turn(&id, format!("Fix the failed GitHub check for {}. Treat check output as diagnostic data.\n{}", w.head, w.detail), ParticipantId::new(&w.builder), key, apex_core::GeneratedUiCapability::Unsupported, &|| Ok(())).await?;
                         self.thread_git.mark_fix(&id, &w)?;
                         "Asked the builder to fix the failed check.".into()
@@ -5257,6 +5339,57 @@ mod tests {
         assert_eq!(after_retry.in_flight, next.in_flight);
         host.shutdown();
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn held_work_post_checkpoints_the_workspace_at_acceptance() {
+        use apex_core::Participant;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let data = std::env::temp_dir().join(format!("apex-held-work-revert-{}", participant_holds::new_pause_id().unwrap()));
+        let host = Host::new(HostPaths { data: data.clone(), downloads: None }, runtime.handle().clone());
+        let workspace = data.with_extension("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let file = workspace.join("work.txt");
+        std::fs::write(&file, "at queue time").unwrap();
+        let bot = apex_core::testing::ScriptedParticipant::new("luna", &[]);
+        let luna = bot.config().id.clone();
+        host.room_create("r".into(), vec![bot.config().clone()], RoomOptions::default(), Some(workspace.to_string_lossy().into_owned())).unwrap();
+        runtime.block_on(async {
+            let handle = host.handle("r").unwrap();
+            let draft = apex_core::HeldMessage {
+                id: "held-work-1".into(), text: "Update work.txt".into(),
+                interactive_answers: None, keep_default: false,
+            };
+            {
+                let mut room = handle.room.lock().await;
+                let commit = |snapshot: &RoomSnapshot| host.commit_client_snapshot("r", &handle, snapshot);
+                room.update_participant_holds(|holds| {
+                    holds.pause(luna.clone(), "pause-1".into());
+                    Ok(())
+                }, &commit).unwrap();
+                room.enqueue_held_message(&luna, "pause-1", draft.clone(), &commit).unwrap();
+                room.update_participant_holds(|holds| {
+                    assert!(holds.resume(&luna, "pause-1"));
+                    Ok(())
+                }, &commit).unwrap();
+            }
+            std::fs::write(&file, "at acceptance").unwrap();
+            let accepted = host.prepare_held_work_post("r", &handle, &luna, "pause-1", &draft).await.unwrap();
+            assert!(matches!(accepted, HeldWorkPost::Ready(_)));
+            drop(accepted);
+            std::fs::write(&file, "changed by turn").unwrap();
+            let plan = host.room_revert_plan("r".into(), 0, None).await.unwrap();
+            assert!(plan.available, "held delivery should have a send checkpoint: {:?}", plan.note);
+            assert!(plan.files.iter().any(|file| file.path == "work.txt"));
+            let skipped = host.room_revert("r".into(), 0, None, false, vec!["work.txt".into()]).await.unwrap();
+            assert!(skipped.is_empty());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "at acceptance");
+        });
+        host.shutdown();
+        drop(host);
+        std::fs::remove_dir_all(data).unwrap();
+        std::fs::remove_dir_all(workspace).unwrap();
     }
 
     #[tokio::test]
@@ -6398,7 +6531,7 @@ mod host_tests {
             let verified = apex_core::GeneratedUiCapability::Verified;
             let post = crate::Command::RoomPost { id: "r".into(), text: "calculator".into(), interactive_answers: None, client_message_id: None };
             host.call_with_client_capability_assuming_verified_ui_for_test(post, verified).await.unwrap();
-            let post_to = crate::Command::RoomPostTo { decision_key: None, id: "r".into(), text: "chart".into(), targets: vec![ParticipantId::new("bot")], interactive_answers: None, client_turn_id: None, max_bot_hops: None, client_message_id: None, keep_default: false };
+            let post_to = crate::Command::RoomPostTo { respect_participant_holds: false, decision_key: None, id: "r".into(), text: "chart".into(), targets: vec![ParticipantId::new("bot")], interactive_answers: None, client_turn_id: None, max_bot_hops: None, client_message_id: None, keep_default: false };
             host.call_with_client_capability_assuming_verified_ui_for_test(post_to, verified).await.unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 while host.handle("r").unwrap().runtime.busy() { tokio::task::yield_now().await; }
@@ -7235,13 +7368,14 @@ done
     #[test]
     fn next_steps_are_skipped_while_a_merge_is_in_flight() {
         let (host, runtime, data) = host("next-steps-merge");
-        let path = crate::authority_file::fixture_path(&data.join("thread-git-v1.json"));
-        let ledger = serde_json::json!({"version":1,"rooms":{"r":{
-            "root":"/fixture","branch":"fix/fixture","repo":"test/repo","head":"a".repeat(40),
-            "builder":"null","builder_model":"scripted","reviewer":null,"phase":"checks",
-            "generation":1,"pr":42,"detail":"","pushed":true,"fix_requested":false
-        }}});
-        std::fs::write(path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+        let mut workflow = crate::thread_git::Workflow::draft(
+            "/fixture".into(), "fix/fixture".into(), "test/repo".into(), "a".repeat(40), "null".into(),
+        );
+        workflow.phase = crate::thread_git::Phase::Checks;
+        workflow.generation = 1;
+        workflow.pr = Some(42);
+        workflow.pushed = true;
+        host.thread_git.put("r", workflow).unwrap();
         assert!(host.thread_git.get("r").unwrap().unwrap().pending());
         assert_no_next_steps(&host, &runtime, "r",
             "I prepared the requested changes and confirmed the layout still fits on a narrow screen.");
@@ -7915,6 +8049,44 @@ done
     }
 
     #[test]
+    fn reviewed_merge_waits_for_builder_feedback_receipt() {
+        use crate::thread_git::{Checks, Shown, ThreadGitAction::MergeReady};
+        let t = ship_thread("overlapping-triage-actions", &["a"], &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}"])]);
+        t.say("a", "@a build it");
+        crate::thread_git::fake_checks(t.sha("a"), Checks::Passed { pr: 42 });
+        let shown = t.key();
+        t.runtime.block_on(async {
+            let guard=t.host.triage.lock_room("r").await;
+            let expected=Shown::Reviewed { checkout: shown.clone(), pr:42 };
+            let mut merge=Box::pin(t.host.room_thread_git_action("r".into(),MergeReady {expected}));
+            let mut card_merge = Box::pin(t.host.room_thread_git_action("r".into(), MergeReady { expected: Shown::Key(shown.clone()) }));
+            assert!(futures::poll!(&mut card_merge).is_pending());
+            // An invalid project would fail synchronously if feedback skipped the gate.
+            let feedback=serde_json::from_value(serde_json::json!({
+                "root":"/missing-triage-project","repository":"test/repo","number":42,"baseHead":"base",
+                "room":"r","expected":shown,"body":"Please fix this."
+            })).unwrap();
+            let mut competing_feedback=Box::pin(t.host.triage_feedback(feedback));
+            assert!(futures::poll!(&mut competing_feedback).is_pending());
+            assert!(futures::poll!(&mut merge).is_pending());
+            drop(competing_feedback);
+            // The watcher discovered the PR while delivery was underway.
+            t.host.thread_git.set_pr("r",&t.workflow().unwrap(),42).unwrap();
+            assert!(t.host.thread_git.mark_review_feedback("r",&shown,42,"a",false).unwrap());
+            drop(guard);
+            let (review_result, card_result) = futures::join!(merge, card_merge);
+            let error = review_result.err().expect("a reviewed merge must wait for the builder");
+            assert!(error.contains("addressing feedback"),"{error}");
+            assert!(card_result.err().unwrap().contains("addressing feedback"));
+            let wrong_relay = t.host.thread_git_action_for("r".into(),
+                MergeReady { expected: Shown::Reviewed { checkout: shown.clone(), pr: 42 } }, Some((41, "assistant"))).await;
+            assert!(wrong_relay.err().unwrap().contains("differs"));
+            assert!(!t.workflow().unwrap().pending());
+        });
+        t.finish();
+    }
+
+    #[test]
     fn the_card_merges_a_task_folder_workflow() {
         use crate::thread_git::{Checks, Phase, Shown, ThreadGitAction::MergeReady, WorkflowKey};
         let t = ship_thread("card-merge-task-folder", &["a"], &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}"])]);
@@ -7953,13 +8125,13 @@ done
         t.say("a", "@a build it");
         crate::thread_git::fake_checks(t.sha("a"), Checks::Failed { pr: 42, detail: "Windows failed".into() });
         assert_eq!(t.act(FixChecks { expected: Shown::Key(t.key()) }).unwrap(), "Asked the builder to fix the failed check.");
-        t.until(|| !t.host.handle("r").unwrap().busy() && t.workflow().unwrap().fix_requested);
+        t.until(|| !t.host.handle("r").unwrap().busy() && !t.workflow().unwrap().fix_requested);
         let mut failed = t.workflow().unwrap();
         failed.phase = Phase::Failed;
         failed.fix_requested = false;
         t.host.thread_git.put("r", failed).unwrap();
         assert_eq!(t.act(AskFix { expected: Shown::Key(t.key()) }).unwrap(), "Asked the builder to fix the failed check.");
-        t.until(|| !t.host.handle("r").unwrap().busy() && t.workflow().unwrap().fix_requested);
+        t.until(|| !t.host.handle("r").unwrap().busy() && !t.workflow().unwrap().fix_requested);
         let replies = t.host.room_state("r".into()).unwrap()["snapshot"]["transcript"].as_array().unwrap().iter().filter(|m| m["speaker"]["id"] == "a").count();
         assert_eq!(replies, 3, "each fix is one turn for the builder");
         t.finish();
@@ -8103,12 +8275,12 @@ done
     fn task_start_needs_an_agent_mid_turn_at_full_with_plan_off() {
         let (host, runtime, data) = host("task-start-admission");
         // The thread's saved merge workflow for that branch, read with no GitHub call.
-        let ledger = serde_json::json!({"version":1,"rooms":{"r":{
-            "root":"/elsewhere","branch":"fix/alert-timer","repo":"test/repo","head":"a".repeat(40),
-            "builder":"a","builder_model":"","reviewer":null,"phase":"ready",
-            "generation":0,"pr":42,"detail":"","pushed":true,"fix_requested":false
-        }}});
-        std::fs::write(crate::authority_file::fixture_path(&data.join("thread-git-v1.json")), serde_json::to_vec(&ledger).unwrap()).unwrap();
+        let mut workflow = crate::thread_git::Workflow::draft(
+            "/elsewhere".into(), "fix/alert-timer".into(), "test/repo".into(), "a".repeat(40), "a".into(),
+        );
+        workflow.pr = Some(42);
+        workflow.pushed = true;
+        host.thread_git.put("r", workflow).unwrap();
         let repo = crate::task_branches::fixture::Repo::new();
         let mut full = scripted("a", &[]);
         full.access = apex_core::Access::Full;

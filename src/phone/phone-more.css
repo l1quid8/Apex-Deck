@@ -29,6 +29,7 @@
 .ph-more-cyan svg { color: var(--brand-cyan); }
 .ph-more-amber svg { color: var(--amber); }
 .ph-more-plain svg { color: var(--text); }
+.ph-more-review svg { color: var(--brand-cyan); }
 .ph-more-tile .ph-more-dot { top: 16px; right: 18px; }
 .ph-more-search { display: flex; align-items: center; gap: 4px; flex: none; margin: 4px 4px 12px; padding: 3px 4px 3px 15px; min-height: 52px; border: 1px solid var(--line); border-radius: 26px; background: var(--panel); }
 .ph-more-search:focus-within { border-color: var(--mint); }

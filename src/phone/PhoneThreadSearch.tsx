@@ -13,9 +13,10 @@ interface Props {
   covered: boolean;
   voiceBusy?: boolean;
   onOpen: (hit: MergedHit) => void;
+  renderSections?: (query: string) => { count: number; content: ReactNode };
 }
 
-export function PhoneThreadSearch({ hosts, children, covered, voiceBusy, onOpen }: Props) {
+export function PhoneThreadSearch({ hosts, children, covered, voiceBusy, onOpen, renderSections }: Props) {
   const [text, setText] = useState("");
   const [view, setView] = useState(emptyView);
   const [expanded, setExpanded] = useState<ReadonlySet<GroupKind>>(new Set());
@@ -23,19 +24,19 @@ export function PhoneThreadSearch({ hosts, children, covered, voiceBusy, onOpen 
   sources.current = hosts;
   const [control] = useState(() => createSearch({
     machines: () => sources.current.map(({ machine, connection }) => ({
-      id: machine.id, name: machine.name, offline: connection.get().status.kind !== "connected",
+      id: machine.id, name: machine.name, offline: connection?.get().status.kind !== "connected",
     })),
     portOf(id) {
       const host = sources.current.find(({ machine }) => machine.id === id);
       return host ? {
-        supports: capability => host.supports(capability),
+        supports: capability => Boolean(host.supports?.(capability)),
         call: (cmd, args) => host.backend.call(...[cmd, args] as HostCommandArgs<"search" | "search_open" | "search_cancel">),
       } : null;
     },
     settings: () => [],
     onView: setView,
   }));
-  const connectionKey = JSON.stringify(hosts.map(({ machine, connection }) => [machine.id, connection.get().status.kind]));
+  const connectionKey = JSON.stringify(hosts.map(({ machine, connection }) => [machine.id, connection?.get().status.kind ?? "connected"]));
   useEffect(() => {
     setExpanded(new Set());
     control.setQuery(text, { kinds: ["thread", "message"], settings: false });
@@ -73,6 +74,8 @@ export function PhoneThreadSearch({ hosts, children, covered, voiceBusy, onOpen 
   }
 
   const query = text.trim();
+  const sections = query && renderSections ? renderSections(query) : null;
+  const hasSectionMatches = (sections?.count ?? 0) > 0;
   const valid = parseQuery(query) !== null;
   const current = valid && view.query === query;
   const searching = valid && (!current || view.machines.some(machine => machine.state === "searching"));
@@ -95,8 +98,9 @@ export function PhoneThreadSearch({ hosts, children, covered, voiceBusy, onOpen 
     {speechError && <p className="ph-more-status ph-more-speech-error" role="alert">{speechError}</p>}
     <div className="ph-more-body">
       {!query ? children : <>
-        <p className="ph-more-status" role="status">{!valid ? "Enter at least two characters to search." : !hosts.length
-          ? "Pair a machine to search its threads and messages." : searching ? "Searching…" : noHits ? `No matches for “${query}”.` : ""}</p>
+        {hasSectionMatches && sections?.content}
+        {(!hasSectionMatches || valid) && <p className="ph-more-status" role="status">{!valid ? "Enter at least two characters to search." : !hosts.length
+          ? (hasSectionMatches ? "" : "Pair a machine to search its threads and messages.") : searching ? "Searching…" : noHits && !hasSectionMatches ? `No matches for “${query}”.` : ""}</p>}
         {current && <>
           {view.groups.map(group => {
             const shown = shownRows(group, expanded);

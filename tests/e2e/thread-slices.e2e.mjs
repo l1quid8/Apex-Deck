@@ -12,7 +12,7 @@ test('a one-send pick posts its mention and keeps the real daemon thread default
   await client.call('room_create', {id:'r',participants,options:{policy:'mention',max_bot_hops:0},cwd:null});
   await client.call('room_post', {id:'r',text:'@muck initial'});
   assert.deepEqual(await client.call('room_targets', {id:'r',text:''}), ['muck']);
-  assert.deepEqual(await client.call('post_capabilities', {}), {keep_default_v1:true});
+  assert.equal((await client.call('post_capabilities', {})).keep_default_v1, true);
   const queue = new ParticipantQueues(
     text => client.call('room_targets',{id:'r',text}),
     async (text,to,_kind,_hops,_voice,oneOff) => {

@@ -5,6 +5,15 @@ import ApexRemote
 /// Registers the app's own native plugins, which the Capacitor CLI doesn't
 /// discover because they aren't npm packages.
 class AppBridgeViewController: MainViewController {
+    var onFirstAppearance: (() -> Void)?
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // Capacitor has just delivered cold-launch URLs to its plugins.
+        onFirstAppearance?()
+        onFirstAppearance = nil
+    }
+
     override func capacitorDidLoad() {
         super.capacitorDidLoad()
         bridge?.registerPluginInstance(ApexRemotePlugin())
@@ -78,16 +87,22 @@ public class ApexAppearancePlugin: CAPPlugin, CAPBridgedPlugin {
 
 class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
+    private var bridgeAppeared = false
+    private var pendingLinks: [() -> Void] = []
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         guard let windowScene = scene as? UIWindowScene else { return }
 
         window = UIWindow(windowScene: windowScene)
-        window?.rootViewController = AppBridgeViewController()
+        let launchScreen = UIViewController()
+        launchScreen.view.backgroundColor = UIColor(red: 0.035, green: 0.051, blue: 0.071, alpha: 1)
+        window?.rootViewController = launchScreen
         window?.makeKeyAndVisible()
 
         // The lock draws its cover in this window, so it needs the window before the first frame.
         AppLock.shared.window = window
+        NotificationCenter.default.addObserver(self, selector: #selector(appUnlocked),
+                                               name: Notification.Name("ApexGeneratedCardsUnlocked"), object: nil)
         AppLock.shared.started()
 
         if let response = connectionOptions.notificationResponse,
@@ -97,12 +112,37 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         SceneDelegateProxy.shared.scene(scene, willConnectTo: session, options: connectionOptions)
     }
 
+    // Capacitor's first navigation performs synchronous WebKit bridge setup.
+    // Start it in the active scene after the native unlock sheet has finished.
+    @objc private func appUnlocked() {
+        DispatchQueue.main.async { [weak self] in self?.startBridgeIfReady() }
+    }
+
+    private func startBridgeIfReady() {
+        guard let window, AppLock.shared.window === window, !AppLock.shared.locked,
+              window.windowScene?.activationState == .foregroundActive,
+              !(window.rootViewController is AppBridgeViewController) else { return }
+        let bridge = AppBridgeViewController()
+        bridge.onFirstAppearance = { [weak self] in
+            guard let self else { return }
+            self.bridgeAppeared = true
+            let links = self.pendingLinks
+            self.pendingLinks.removeAll()
+            links.forEach { $0() }
+        }
+        window.rootViewController = bridge
+    }
+
     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
-        SceneDelegateProxy.shared.scene(scene, openURLContexts: URLContexts)
+        deliverWhenReady { SceneDelegateProxy.shared.scene(scene, openURLContexts: URLContexts) }
     }
 
     func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
-        SceneDelegateProxy.shared.scene(scene, continue: userActivity)
+        deliverWhenReady { SceneDelegateProxy.shared.scene(scene, continue: userActivity) }
+    }
+
+    private func deliverWhenReady(_ deliver: @escaping () -> Void) {
+        if bridgeAppeared { deliver() } else { pendingLinks.append(deliver) }
     }
 
     // MARK: - The app lock. These fire before the app-switcher snapshot and before any prompt could
@@ -122,10 +162,14 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func sceneDidBecomeActive(_ scene: UIScene) {
         AppLock.shared.didBecomeActive()
+        startBridgeIfReady()
         AlfredQuestionNotifications.shared.deliverWhenUnlocked()
     }
 
     func sceneDidDisconnect(_ scene: UIScene) {
+        bridgeAppeared = false
+        pendingLinks.removeAll()
+        NotificationCenter.default.removeObserver(self, name: Notification.Name("ApexGeneratedCardsUnlocked"), object: nil)
         if AppLock.shared.window === window { AppLock.shared.window = nil }
     }
 }

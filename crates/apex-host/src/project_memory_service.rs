@@ -541,8 +541,9 @@ mod tests {
         }
     }
     async fn call(host: &Arc<Host>, cmd: &str, args: Value) -> Result<Value, String> {
-        host.call_assuming_verified_ui_for_test(Command::from_json(json!({"cmd":cmd,"args":args}))?)
-            .await
+        let command = Command::from_json(json!({"cmd":cmd,"args":args}))?;
+        // Keep the full Host dispatcher out of the calling test's stack frame.
+        Box::pin(host.call_assuming_verified_ui_for_test(command)).await
     }
 
     #[tokio::test]

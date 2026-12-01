@@ -68,9 +68,10 @@ test('phone Tasks uses the shared list, complete detail, and owner-qualified thr
  detail.props.onOpenProject({workspaceId:'p'});
  assert.deepEqual(calls.slice(1),[['create',rows[0],{workspaceId:'p'},{id:'worker'}],['project',rows[0],{workspaceId:'p'}]]);
  const app=await readFile(new URL('../src/phone/PhoneApp.tsx',import.meta.url),'utf8');
- assert.match(app,/const moreAttention = taskAttention \|\| terminalNeedsAnswer/);
+ assert.match(app,/const moreAttention = taskAttention \|\| terminalNeedsAnswer \|\| reviewAttention/);
  const more=await readFile(new URL('../src/phone/PhoneMore.tsx',import.meta.url),'utf8');
  assert.match(more,/item: "tasks", title: "Tasks"/);
+ assert.match(more,/item: "review", title: "Code Review"/);
 });
 
 test('phone shares personal todos and scheduled rows with the same owner and revision',()=>{

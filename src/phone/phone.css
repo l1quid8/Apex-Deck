@@ -84,6 +84,9 @@
   overflow-wrap: anywhere;
   scrollbar-width: none;
 }
+.ph-review { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
+.ph-review > .ph-section { padding-inline: 12px; }
+.ph-review > .ph-srow { flex: none; }
 .ph-content::-webkit-scrollbar { display: none; }
 
 .ph-title-row { display: flex; align-items: center; justify-content: space-between; }
@@ -1610,3 +1613,6 @@
 .ph-app dialog.assistant-creation .assistant-editor textarea {
   font-size: 16px;
 }
+
+.ph-held-row { max-width: 100%; width: fit-content; }
+.ph-held-row textarea { width: min(76vw, 36rem); min-height: 4.5rem; font-family: inherit; color: var(--text); background: var(--panel-2); border: 1px solid var(--muted); border-radius: 8px; padding: 8px; }

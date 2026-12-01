@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { interruptedWorkReplies } from '../src/workParticipantHolds.ts';
 import { createRequire } from 'node:module';
 
 // A big thread on a slow link must still arrive, however long it takes. These run PhoneApp's own load
@@ -15,20 +16,21 @@ const thread = (count) => ({ snapshot: { transcript: Array.from({ length: count 
 /** Opens thread "big" on a stand-in Mac. `answer(n)` is what the Mac's nth thread request returns. */
 async function openBigThread(t, answer) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const { createRoomRecovery, representedRoomEvent } = await import(new URL('../src/roomRecovery.ts', import.meta.url).href);
+  const { createRoomRecovery, createRoomTotalsRefresh, representedRoomEvent } = await import(new URL('../src/roomRecovery.ts', import.meta.url).href);
   const { createStepsIndexLoader } = await import(new URL('../src/workSteps.ts', import.meta.url).href);
   const helpers = await import(new URL('../src/phone/threadCopies.ts', import.meta.url).href);
   const progress = await import(new URL('../src/turnProgress.ts', import.meta.url).href);
   const seen = { requests: 0, checks: [], loads: [] };
   const host = {
     machine: { id: 'mac', name: 'Mac' },
+    supports: () => false,
     connection: { get: () => ({ status: { kind: 'connected' } }) },
     // "Are you there?": the Mac is busy sending the thread, so it can't answer in time.
     check: async (ms) => { seen.checks.push(ms); return 'replaced'; },
     backend: { roomSteps: async () => null, onRoomEvent: async () => () => {} },
   };
   const env = {
-    ...helpers, ...progress, cardSession: 'mac-session',
+    ...helpers, ...progress, interruptedWorkReplies, cardSession: 'mac-session',
     openPane: { id: 'big', workspaceId: 'ws', title: 'Big thread' }, openWorkspace: { id: 'ws' }, openHostId: 'mac', openLink: { id: 'mac', status: 'online' }, openPath: '/p', viewingPending: false,
     room: null, roomRef: { current: null }, questionLink: null,
     setRoom: (next) => { env.room = typeof next === 'function' ? next(env.room) : next; env.roomRef.current = env.room; },
@@ -37,7 +39,7 @@ async function openBigThread(t, answer) {
     threadCopies: { current: { get: () => undefined } },
     setThreadLoad: (next) => seen.loads.push(next), retryThreadLoad: { current: () => {} },
     loadRoomState: () => answer(++seen.requests), NEW_THREAD: {}, LOST: 'lost',
-    createRoomRecovery, representedRoomEvent, createStepsIndexLoader,
+    createRoomRecovery, createRoomTotalsRefresh, representedRoomEvent, createStepsIndexLoader,
     loadedSteps: { current: new Map() }, refreshSteps: { current: () => {} }, setSavedSteps: () => {},
     setWaiting: () => {}, setBusy: () => {}, setCuts: () => {}, queues: { current: new Map() },
     restoreQuestions: () => ({}), NO_ASKS: {}, workingFrom: () => ({}), toPerson: (config) => config,

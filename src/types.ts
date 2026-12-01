@@ -152,6 +152,8 @@ export type CurateReply = { by: string; unchecked?: number } & (
 
 export type AppSection = "agents" | "code" | "threads" | "library";
 export interface RoomState {
+  /** Execution rooms belong to an assistant task and use their own admission rules. */
+  assistantTaskId?: string | null;
   /** Host checkpoint of in-flight and interrupted structured turn progress. */
   progress?: Record<string, ReplySteps>;
   streams?: Record<string, string>;
@@ -160,7 +162,6 @@ export interface RoomState {
   untagged_responders?: string[];
   roomRevision?: number;
   runId?: string;
-  assistantTaskId?: string | null;
   assistantOwner?: import("./assistantIdentity").AssistantRef | null;
   hostNow?: number;
   /** From the protected room manifest; editable transcript files cannot set this. */

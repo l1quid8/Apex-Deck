@@ -3,6 +3,7 @@ export interface GitFile { path: string; added: number; removed: number; patch: 
 export interface ThreadWorkflow {
   head: string; branch: string; root: string; repo: string; builder: string; builder_model: string;
   reviewer: string | null; result_oid?: string | null; phase: 'syncing' | 'ready' | 'preparing' | 'checks' | 'submitting' | 'cancelling' | 'cancelled' | 'failed' | 'blocked' | 'merged';
+  local_check_failed?: boolean;
   generation: number; pr: number | null; detail: string; pushed: boolean; fix_requested: boolean;
 }
 export interface GitState {

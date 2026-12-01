@@ -327,20 +327,68 @@ fn listed(required: &[&str]) -> Github {
     }
 }
 
-#[tokio::test]
-async fn relayed_approval_cannot_follow_a_replacement_pull_after_restart() {
+#[test]
+fn reviewed_card_cannot_merge_after_feedback_on_the_same_head() {
     let f = Fixture::new();
     let key = f.reviewed_key();
-    f.store.admit_relay("r", &key, true, (41, "alfred")).unwrap();
-    let restarted = ThreadGit::new(f.data.path());
-    let remote = listed(&["Windows"]); // This branch and head now identify PR 42.
-    f.tick(&restarted, &remote).await;
-    f.tick(&restarted, &remote).await;
-    let workflow = restarted.get("r").unwrap().unwrap();
-    assert_eq!(workflow.pr, Some(41));
-    assert!(!workflow.pending());
-    assert_eq!(remote.creates.load(Ordering::SeqCst), 0);
-    assert_eq!(remote.puts.load(Ordering::SeqCst), 0);
+    let w = f.store.get("r").unwrap().unwrap();
+    assert!(f.store.mark_fix("r", &w).unwrap());
+    assert!(f.store.admit_reviewed("r", &key, true, 42, None).is_err());
+    assert!(f.store.admit("r", &key).is_err());
+    assert!(f.store.admit_ready("r", &key).is_err());
+    assert!(f.store.admit_waiting("r", &key).is_err());
+    assert!(f.store.admit_reviewed("r", &key, true, 42, Some("assistant")).is_err());
+    let receipt = format!("triage-fix-{}-{}", w.head, w.generation);
+    f.store.finish_fix_turn("r", "unrelated").unwrap();
+    assert!(f.store.get("r").unwrap().unwrap().fix_requested);
+    f.store.finish_fix_turn("r", &receipt).unwrap();
+    let next = f.key();
+    assert_ne!(next.generation, key.generation);
+    assert!(f.store.mark_review_feedback("r", &next, 42, &w.builder, false).unwrap());
+    f.store.finish_fix_turn("r", &receipt).unwrap();
+    assert!(f.store.get("r").unwrap().unwrap().fix_requested);
+    f.store.finish_fix_turn("r", &format!("triage-fix-{}-{}", w.head, next.generation)).unwrap();
+    assert!(f.store.admit_ready("r", &f.key()).is_ok());
+}
+
+#[test]
+fn retry_after_completed_feedback_expires_the_receipt_without_blocking_merge() {
+    let f = Fixture::new();
+    let key = f.reviewed_key();
+    let builder = f.store.get("r").unwrap().unwrap().builder;
+    assert!(f.store.mark_review_feedback("r", &key, 42, &builder, true).unwrap());
+    assert_ne!(key.generation, f.key().generation);
+    assert!(f.store.admit_ready("r", &f.key()).is_ok());
+}
+
+#[test]
+fn restarting_releases_feedback_and_expires_the_old_decision() {
+    let f = Fixture::new();
+    let before = f.reviewed_key();
+    let w = f.store.get("r").unwrap().unwrap();
+    assert!(f.store.mark_fix("r", &w).unwrap());
+    f.store.recover_fix_turns().unwrap();
+    assert!(f.store.admit_ready("r", &before).is_err());
+    assert!(f.store.admit_ready("r", &f.key()).is_ok());
+}
+
+#[tokio::test]
+async fn approved_pr_number_cannot_follow_a_replacement_pull_after_restart() {
+    for assistant in [None, Some("alfred")] {
+        let f = Fixture::new();
+        let key = f.reviewed_key();
+        f.store.admit_reviewed("r", &key, true, 41, assistant).unwrap();
+        let restarted = ThreadGit::new(f.data.path());
+        let remote = listed(&["Windows"]); // This branch and head now identify PR 42.
+        f.tick(&restarted, &remote).await;
+        f.tick(&restarted, &remote).await;
+        let workflow = restarted.get("r").unwrap().unwrap();
+        assert_eq!(workflow.relayed_by.as_deref(), assistant);
+        assert_eq!(workflow.pr, Some(41));
+        assert!(!workflow.pending());
+        assert_eq!(remote.creates.load(Ordering::SeqCst), 0);
+        assert_eq!(remote.puts.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test]

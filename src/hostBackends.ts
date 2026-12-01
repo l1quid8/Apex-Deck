@@ -18,6 +18,7 @@ const appMethods = new Set([
   "exportThread", "exportPdf", "artifactSave", "artifactOpenExternal", "onMenu", "startupFolders",
 ]);
 const writes = new Set([
+  "roomHoldPause", "roomHoldPost", "roomHoldResume", "roomHoldEdit", "roomHoldRemove",
   "refreshToolServers", "roomPost", "roomPostTo", "roomTurn", "roomDecide", "roomAnswer", "roomSetPlan", "roomSetOptions", "roomForgetAllowed", "roomAddParticipant",
   "roomUpdateParticipant", "roomRemoveParticipant", "roomClear", "roomRewind", "roomRevert", "roomPin", "roomUnpin",
   "roomFork", "roomImport", "roomCompact", "roomCurate", "roomCurateUndo", "roomDelete", "ptySpawn", "ptyWrite", "ptyResize", "saveAttachment", "copyAttachment",
@@ -26,7 +27,7 @@ const writes = new Set([
   "botCopiesSetCheck", "worktreeAdd", "worktreeRemove", "worktreeForget", "worktreePrune",
 ]);
 const rawWrites = new Set([...writes].map(key => key.replace(/[A-Z]/g, letter => "_" + letter.toLowerCase())));
-for (const command of ["settings_code_mode_set", "settings_reply_suggestions_set", "room_reply_decision_dismiss", "room_thread_git_action", "print_grant_create", "print_grant_revoke"]) rawWrites.add(command);
+for (const command of ["settings_code_mode_set", "settings_reply_suggestions_set", "room_reply_decision_dismiss", "room_thread_git_action", "project_triage_review", "project_triage_feedback", "print_grant_create", "print_grant_revoke"]) rawWrites.add(command);
 for (const command of ["monitor_assign", "monitor_connect", "monitor_watch_save", "monitor_watch_stop", "monitor_message", "monitor_react", "monitor_pause", "monitor_check_now", "monitor_resolve",
   "chat_create", "chat_update_meta", "chat_add_participant", "chat_update_participant", "chat_remove_participant",
   "chat_import", "chat_message_claim", "chat_merge_history", "chat_promote", "chat_promote_abandon",
@@ -112,13 +113,14 @@ export function createHostBackends({ local, hosts, make }: { local: Backend; hos
               if (key === "supports" && !known.has(hostId)) return false;
               if (!known.has(hostId)) return Promise.reject(new Error("This host was removed."));
               if (key === "call" && ["session_save", "settings_save"].includes(String(args[0]))) return Promise.reject(new Error(`App preferences are owned by ${LOCAL_HOST_NAME}.`));
-              if (["roomPost", "roomPostTo", "roomTurn"].includes(key)) {
+              if (["roomPost", "roomPostTo", "roomTurn", "roomHoldPost"].includes(key)) {
                 if (r.connection.get().status.kind !== "connected") return Promise.reject(new Error("Not connected to the host; nothing was queued."));
                 if (!known.has(hostId)) return Promise.reject(new Error("This host was removed."));
                 // Card guidance is always on: every turn carries it. Remote
                 // settings stay owned by the remote machine and other clients.
                 const next = [...args];
-                next[key === "roomPost" ? 2 : 3] = true;
+                const answersIndex = key === "roomHoldPost" ? 4 : key === "roomPost" ? 2 : 3;
+                next[answersIndex] = true;
                 return (value as (...args: unknown[]) => unknown).apply(source, next);
               }
               return (value as (...args: unknown[]) => unknown).apply(source, args);

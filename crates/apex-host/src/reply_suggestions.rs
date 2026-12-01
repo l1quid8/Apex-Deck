@@ -189,6 +189,9 @@ pub fn ship_card(room: &str, seq: usize, w: &Workflow, ready: &Readiness) -> Opt
     };
     card.pr = Some(pr);
     card.blocked = ready.blocker.clone().filter(|_| !ready.waiting);
+    if w.fix_requested && card.blocked.is_none() {
+        card.blocked = Some("The builder is addressing feedback on this commit.".into());
+    }
     card.status = ready.lines.clone();
     Some(card)
 }

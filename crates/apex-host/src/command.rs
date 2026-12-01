@@ -236,6 +236,10 @@ pub enum Command {
     ChatProfiles {},
     ChatList {},
     ProjectList {},
+    ProjectTriageFeedback { #[serde(flatten)] feedback: crate::triage::Feedback },
+    ProjectTriageQueue { root: String },
+    ProjectTriageDiff { root: String, repository: String, number: u64, base_head: Option<String>, head: String },
+    ProjectTriageReview { root: String, repository: String, number: u64, base_head: Option<String>, head: String, event: crate::triage::ReviewEvent, body: String },
     ProjectAdd { path: String, #[serde(default)] name: Option<String> },
     ProjectRename { path: String, name: String },
     ProjectRemove { path: String },
@@ -300,7 +304,23 @@ pub enum Command {
     PrintGrantList {},
     RoomRefreshPlans { id: String },
     RoomApplyAccess { id: String, participant: ParticipantId },
-    RoomPostTo { id: String, text: String, targets: Vec<ParticipantId>, #[serde(default, alias = "keep_default")] keep_default: bool, #[serde(default, alias = "interactive_answers")] interactive_answers: Option<bool>, #[serde(default, alias = "client_turn_id")] client_turn_id: Option<String>, #[serde(default, alias = "max_bot_hops")] max_bot_hops: Option<usize>, #[serde(default, alias = "client_message_id")] client_message_id: Option<String>, #[serde(default)] decision_key: Option<String> },
+    RoomPostTo { id: String, text: String, targets: Vec<ParticipantId>, #[serde(default)] respect_participant_holds: bool, #[serde(default, alias = "keep_default")] keep_default: bool, #[serde(default, alias = "interactive_answers")] interactive_answers: Option<bool>, #[serde(default, alias = "client_turn_id")] client_turn_id: Option<String>, #[serde(default, alias = "max_bot_hops")] max_bot_hops: Option<usize>, #[serde(default, alias = "client_message_id")] client_message_id: Option<String>, #[serde(default)] decision_key: Option<String> },
+    /// Work-thread participant Stop, with a hold shared by modern clients.
+    RoomHoldPause { id: String, participant: ParticipantId },
+    /// Fixed-recipient typed Work send. The host decides whether to hold it.
+    RoomHoldPost {
+        id: String,
+        participant: ParticipantId,
+        message_id: String,
+        text: String,
+        #[serde(default)]
+        interactive_answers: Option<bool>,
+        #[serde(default)]
+        keep_default: bool,
+    },
+    RoomHoldResume { id: String, participant: ParticipantId, pause_id: String },
+    RoomHoldEdit { id: String, participant: ParticipantId, pause_id: String, message_id: String, text: String },
+    RoomHoldRemove { id: String, participant: ParticipantId, pause_id: String, message_id: String },
     PostCapabilities {},
     VoiceCapabilities {},
     RoomStopRequest { id: String, participant: ParticipantId, #[serde(alias = "client_turn_id")] client_turn_id: String },
@@ -437,7 +457,7 @@ impl Command {
             // same proof as acting for the person. It is not on the terminal
             // surface: a same-user socket peer on Linux (SSH, the terminal
             // app, a Full-access agent) cannot open it; a paired device can.
-            SearchOpen { .. } | RefreshToolServers { .. } => Policy::PROTECTED,
+            ProjectTriageFeedback { .. } | ProjectTriageQueue { .. } | ProjectTriageDiff { .. } | ProjectTriageReview { .. } | SearchOpen { .. } | RefreshToolServers { .. } => Policy::PROTECTED,
             // Open at this gate, and useless without a grant: the search
             // module refuses both before any store is read.
             Search { .. } | SearchCancel { .. } => Policy::OPEN,
@@ -454,6 +474,7 @@ impl Command {
             // Room
             RoomSteps { .. } | RoomDelete { .. } | ListToolServers { .. } | ToolInventory { .. } | RoomDiff { .. } | RoomGitStatus { .. } | RoomGitAction { .. } | RoomState { .. } | RoomReplyDecision { .. } | RoomReplyDecisionDismiss { .. } | PersonalShipOffers { .. }
             | RoomTargets { .. } | RoomRefreshPlans { .. } | RoomApplyAccess { .. } | RoomPostTo { .. } | PostCapabilities { .. } | VoiceCapabilities { .. }
+            | RoomHoldPause { .. } | RoomHoldPost { .. } | RoomHoldResume { .. } | RoomHoldEdit { .. } | RoomHoldRemove { .. }
             | RoomStopRequest { .. } | RoomTurn { .. } | RoomStop { .. } | RoomClear { .. } | RoomRewind { .. } | RoomRevertPlan { .. } | RoomRevert { .. }
             | RoomPin { .. } | RoomUnpin { .. } | RoomCompact { .. } | RoomCurate { .. } | RoomCurateUndo { .. } | RoomClose { .. } | RoomBotModels { .. }
             | RoomBotBalance { .. } | RoomPlanReset { .. } | RoomRunnerState { .. } => Policy::OPEN,
@@ -1115,6 +1136,10 @@ impl Host {
             ChatProfiles {} => reply(self.chat_profiles()?),
             ChatList {} => reply(self.chat_list()?),
             ProjectList {} => reply(self.project_list()?),
+            ProjectTriageFeedback { feedback } => reply(self.triage_feedback(feedback).await?),
+            ProjectTriageQueue { root } => reply(self.triage_queue(&root).await?),
+            ProjectTriageDiff { root, repository, number, base_head, head } => reply(self.triage_diff(&root, &repository, number, base_head.as_deref(), &head).await?),
+            ProjectTriageReview { root, repository, number, base_head, head, event, body } => reply(self.triage_review(&root, &repository, number, base_head.as_deref(), &head, event, &body).await?),
             ProjectAdd { path, name } => reply(self.project_change(path, name, "add")?),
             ProjectRename { path, name } => reply(self.project_change(path, Some(name), "rename")?),
             ProjectRemove { path } => reply(self.project_change(path, None, "remove")?),
@@ -1157,7 +1182,7 @@ impl Host {
             }
             RoomRefreshPlans { id } => reply(self.room_refresh_plans(id)?),
             RoomApplyAccess { id, participant } => reply(self.room_apply_access(id, participant).await?),
-            RoomPostTo { id, text, targets, interactive_answers, client_turn_id, max_bot_hops, client_message_id, keep_default, decision_key } => {
+            RoomPostTo { id, text, targets, interactive_answers, client_turn_id, max_bot_hops, client_message_id, keep_default, decision_key, respect_participant_holds } => {
                 if let Some(key) = decision_key {
                     return reply(self.answer_reply_question(id, key, text, targets, capability).await?);
                 }
@@ -1168,11 +1193,23 @@ impl Host {
                 } else {
                     match client_message_id {
                         Some(request_id) if self.store().room(&id)?.ok_or("This room has no saved data")?.snapshot.kind.is_chat() => reply(self.room_client_post_keeping_default(id, text, Some(targets), request_id, false, true, max_bot_hops, interactive_answers, capability, keep_default, false, &|| Ok(())).await?),
-                        _ => reply(self.room_post_to_with_answer_guidance(id, text, targets, interactive_answers, capability, keep_default).await?),
+                        _ => reply(self.room_post_to_with_answer_guidance(id, text, targets, interactive_answers, capability, keep_default, respect_participant_holds).await?),
                     }
                 }
             },
-            PostCapabilities {} => reply(serde_json::json!({"keep_default_v1": true})),
+            RoomHoldPause { id, participant } => self.room_hold_pause(id, participant).await,
+            RoomHoldPost { id, participant, message_id, text, interactive_answers, keep_default } => {
+                let held = apex_core::HeldMessage { id: message_id, text, interactive_answers, keep_default };
+                self.room_hold_post(id, participant, held, capability).await
+            }
+            RoomHoldResume { id, participant, pause_id } => self.room_hold_resume(id, participant, pause_id).await,
+            RoomHoldEdit { id, participant, pause_id, message_id, text } => {
+                self.room_hold_edit(id, participant, pause_id, message_id, Some(text)).await
+            }
+            RoomHoldRemove { id, participant, pause_id, message_id } => {
+                self.room_hold_edit(id, participant, pause_id, message_id, None).await
+            }
+            PostCapabilities {} => reply(serde_json::json!({"keep_default_v1": true, "participant_holds_v1": true})),
             VoiceCapabilities {} => reply(serde_json::json!({"voice_turn_correlation_v1": true})),
             RoomStopRequest { id, participant, client_turn_id } => reply(self.room_voice_stop(id, participant, client_turn_id)?),
             RoomTurn { id, participants, hops, interactive_answers } => reply(self.room_turn_with_answer_guidance(id, participants, hops, interactive_answers, capability).await?),
@@ -1591,8 +1628,12 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 268);
+        assert_eq!(names.len(), 277);
         for name in [
+            "project_triage_feedback",
+            "project_triage_queue",
+            "project_triage_diff",
+            "project_triage_review",
             "print_grant_create",
             "print_grant_revoke",
             "print_grant_list",
@@ -1607,6 +1648,11 @@ mod tests {
             "personal_handoff_control",
             "personal_handoff_options",
             "personal_handoff_question",
+            "room_hold_pause",
+            "room_hold_post",
+            "room_hold_resume",
+            "room_hold_edit",
+            "room_hold_remove",
             "room_refresh_plans",
             "room_apply_access",
             "room_curate",
