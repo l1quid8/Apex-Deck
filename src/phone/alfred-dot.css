@@ -1,0 +1,142 @@
+.ph-app .apex-agent-dot {
+  --alfred-dot-safe-top: max(8px, env(safe-area-inset-top));
+  --alfred-dot-header-height: calc(var(--alfred-dot-safe-top) + 78px);
+  border: 0;
+  background: var(--bg);
+}
+
+.ph-app .apex-agent-dot .alfred-dot-header {
+  position: relative;
+  z-index: 4;
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 44px;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+  box-sizing: border-box;
+  min-height: var(--alfred-dot-header-height);
+  padding: var(--alfred-dot-safe-top) 16px 10px;
+  background: color-mix(in srgb, var(--bg) 85%, transparent);
+  backdrop-filter: blur(16px);
+}
+
+.ph-app .apex-agent-dot .alfred-dot-control,
+.ph-app .apex-agent-dot .alfred-dot-header .apex-agent-more > summary {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--text) 7%, var(--bg));
+  color: var(--text);
+  cursor: pointer;
+}
+
+.ph-app .apex-agent-dot .alfred-dot-call { grid-column: 3; }
+.ph-app .apex-agent-dot .alfred-dot-call:disabled { opacity: .45; cursor: default; }
+.ph-app .apex-agent-dot .alfred-dot-header .apex-agent-more > div {
+  left: 0;
+  right: auto;
+  top: 50px;
+}
+
+.ph-app .apex-agent-dot .alfred-dot-identity {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+}
+
+.ph-app .apex-agent-dot .alfred-dot-avatar {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+}
+
+.ph-app .apex-agent-dot .alfred-dot-avatar > * {
+  width: 100%;
+  height: 100%;
+  border-radius: 12px;
+  object-fit: cover;
+}
+
+.ph-app .apex-agent-dot .alfred-dot-identity h1 {
+  position: relative;
+  max-width: 100%;
+  margin: -4px 0 0;
+  padding: 4px 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 7%, var(--bg));
+  color: var(--text);
+  font-size: 16px;
+  line-height: 20px;
+}
+
+.ph-app .apex-agent-dot[data-alfred-view="chat"] .alfred-dot-header + .apex-agent-tabpanel {
+  margin-top: calc(-1 * var(--alfred-dot-header-height));
+  overflow-anchor: none;
+}
+
+.ph-app .apex-agent-dot .assistant-chat-transcript[data-view="chat"] {
+  flex: 1 0 auto;
+  box-sizing: border-box;
+  gap: 6px;
+  padding: 10px 16px 6px;
+  overflow: visible;
+}
+
+.ph-app .apex-agent-dot .alfred-dot-header + .apex-agent-tabpanel .assistant-chat-transcript[data-view="chat"] {
+  padding-top: calc(var(--alfred-dot-header-height) + 10px);
+}
+
+.ph-app .apex-agent-dot .assistant-chat-transcript[data-view="chat"]::before {
+  content: "";
+  flex: 1 0 0;
+}
+
+.ph-app .apex-agent-dot .assistant-entry-group { display: contents; }
+
+.ph-app .apex-agent-dot .alfred-dot-day {
+  align-self: center;
+  margin: 8px 0 4px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.ph-app .apex-agent-dot .alfred-dot-seen {
+  align-self: flex-end;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.ph-app .apex-agent-all.apex-agent-dot .alfred-dot-redundant-author { display: none; }
+
+.ph-app .apex-agent-all.apex-agent-dot .ph-msg.assistant,
+.ph-app .apex-agent-all.apex-agent-dot .ph-msg.human {
+  width: fit-content;
+  max-width: 88%;
+  padding: 10px 15px;
+  border: 0;
+  border-radius: 22px;
+  background: color-mix(in srgb, var(--text) 9%, var(--bg));
+  box-shadow: none;
+  overflow-wrap: anywhere;
+}
+
+.ph-app .apex-agent-all.apex-agent-dot .ph-msg.human {
+  align-self: flex-end;
+  max-width: 100%;
+  background: linear-gradient(135deg, #57efab, #37d7ef);
+  color: #082621;
+}
+
+.ph-app .apex-agent-all.apex-agent-dot .human .ph-msg .apex-agent-project-tag { color: inherit; }
+.ph-app .apex-agent-dot .ph-msg > p,
+.ph-app .apex-agent-dot .ph-msg .apex-agent-message-body > .md { margin: 0; }

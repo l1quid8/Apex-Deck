@@ -97,5 +97,7 @@ test('phone conversation projects only its selected assistant tasks and wires sh
  assert.match(app,/delegatedTasks=\{handoffTasks\}/);
  assert.match(app,/onOpenProjectTask=\{openHandoffTask\}/);
  assert.match(app,/WorkspaceTaskDetails row=\{handoffDetail\}/);
- assert.match(app, /<\/Sheet>\}\s*<\/div>\}\s*\{assistantWorkspace/, "task sheet must share the conversation stacking context");
+ const phoneFrame = app.slice(app.indexOf('<div className="phone-frame">'), app.indexOf('{assistantWorkspace && assistantWorkspaceHost'));
+ assert.match(phoneFrame, /<main className="ph-alfred" inert=\{covered\}>[\s\S]*?\{showAlfredConversation && handoffDetail && <Sheet/, 'task sheet and its inert conversation share the phone frame');
+ assert.doesNotMatch(phoneFrame, /className="apex-agent-backdrop"/);
 });

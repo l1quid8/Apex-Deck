@@ -474,13 +474,14 @@
 .ph-tabs {
   flex: none;
   display: flex;
-  padding: 4px 12px env(safe-area-inset-bottom);
+  padding: 4px 8px env(safe-area-inset-bottom);
   border-top: 1px solid var(--line);
   background: var(--panel);
 }
 .ph-tabs button {
   position: relative;
   flex: 1;
+  min-width: 0;
   background: transparent;
   border: 0;
   display: flex;
@@ -1086,6 +1087,11 @@
 .ph-tl-section .ph-host-icon { padding: 0; flex: none; }
 .ph-tl-section[aria-expanded="true"] .ph-tl-chev { transform: rotate(90deg); }
 .ph-tl-heading .ph-tl-retry { margin: 0; }
+
+/* Alfred fills the space above the section tabs like any phone section. */
+.ph-alfred { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.ph-app .ph-task-alfred { gap: 6px; max-width: 40cqw; color: var(--mint); font-size: 14px; }
+.ph-tabs .identicon { width: 21px; height: 21px; }
 
 /* ApexAgent is a full-screen project view on the phone. */
 .ph-project-assistant { text-align: left; }
