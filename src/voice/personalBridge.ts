@@ -5,6 +5,8 @@ import type { BridgeEvent, CallScope, ThreadVoiceBridge, VoiceTurn } from './typ
  * later. Correlate by that durable event, never by "the next message". */
 export function createPersonalVoiceBridge(deps: {
   scope: CallScope;
+  /** The authenticated assistant host when the call scope uses a transport route ID. */
+  recordHostId?: string;
   send(text: string, requestId: string): Promise<{ eventId: string }>;
   stop(eventId: string): Promise<void>;
   read(): Promise<PersonalAssistantRecord>;
@@ -19,7 +21,7 @@ export function createPersonalVoiceBridge(deps: {
   };
   const idle = () => { if ([...requests.values()].every(r => r.done)) { unschedule?.(); unschedule = undefined; } };
   const update = (record: PersonalAssistantRecord) => {
-    if (record.id !== deps.scope.participantId || record.hostId !== deps.scope.hostId) throw Error('Assistant voice identity changed');
+    if (record.id !== deps.scope.participantId || record.hostId !== (deps.recordHostId ?? deps.scope.hostId)) throw Error('Assistant voice identity changed');
     for (const [id, r] of requests) {
       if (r.done || r.canceled || !r.eventId) continue;
       for (const m of record.messages) {
@@ -46,7 +48,7 @@ export function createPersonalVoiceBridge(deps: {
     finally { reading = false; }
   };
   const watch = () => {
-    if (unschedule) return;
+    if (disposed || unschedule) return;
     unschedule = deps.schedule ? deps.schedule(poll) : (() => { const timer = setInterval(() => void poll(), 500); return () => clearInterval(timer); })();
   };
   return {

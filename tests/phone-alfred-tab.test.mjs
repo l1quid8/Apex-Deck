@@ -21,6 +21,8 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
       { id: 'first', role: 'assistant', kind: 'message', at: 1, text: 'Good morning.' },
     ],
   };
+  assistant.facts = [{ id: 'note', text: 'Review the release notes first.', kind: 'preference', explicit: true, confidence: 100, source: { messageId: 'first' }, createdAt: 1 }];
+  assistant.rules = [{ id: 'rule', text: 'Ask before sharing files.', class: 'send', mode: 'ask', createdAt: 1 }];
   const teammate = { ...assistant, id: 'maya', name: 'Maya', messages: [] };
   const pushListeners = new Map();
   window.Capacitor.Plugins.PushNotifications = {
@@ -35,21 +37,32 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
   });
   const session = { version: 1, workspaces: [], panes: [], profiles: [], section: 'threads' };
   const machine = { id: 'local', name: 'Test Mac', kind: 'mac', url: 'ws://fixture', token: 'fixture' };
+  const backup = { ...machine, id: 'backup', kind: 'server', name: 'Backup Server', url: 'ws://unreachable' };
   const replies = {
-    hello: { protocol: 1, host_id: 'fixture-host', boot_id: 'boot', last_seq: 0, resumed: false },
-    session_load: session, personal_list: [assistant, teammate], agents_detect: [], chat_list: [], personal_configure: { assistant },
+    hello: { protocol: 1, host_id: 'fixture-host', boot_id: 'boot', last_seq: 0, resumed: false, capabilities: ['assistant_permissions_v1'] },
+    session_load: session, personal_list: [assistant, teammate], agents_detect: [], chat_list: [], personal_configure: { assistant }, monitor_list: [],
+    personal_browser_session: { session: 'fixture-browser' },
+    personal_browser_view: { title: 'Live browser fixture', url: 'https://example.test', width: 100, height: 100 },
   };
   window.WebSocket = class extends EventTarget {
-    constructor() { super(); queueMicrotask(() => this.dispatchEvent(new Event('open'))); }
+    constructor(url) {
+      super();
+      queueMicrotask(() => this.dispatchEvent(new Event(url.includes('unreachable') ? 'close' : 'open')));
+    }
     close() { this.dispatchEvent(new Event('close')); }
     send(line) {
-      const { id, cmd } = JSON.parse(line);
+      const { id, cmd, args } = JSON.parse(line);
+      if (cmd === 'personal_pause') {
+        assistant.paused = args.paused;
+        assistant.revision++;
+        window.pauseRequest = args;
+      }
       queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {
-        data: JSON.stringify({ id, ok: replies[cmd] ?? null }),
+        data: JSON.stringify({ id, ok: cmd === 'personal_pause' ? { assistant } : replies[cmd] ?? null }),
       })));
     }
   };
-  localStorage.setItem(machinesKey(), new URLSearchParams(location.search).has('unpaired') ? '[]' : JSON.stringify([machine]));
+  localStorage.setItem(machinesKey(), new URLSearchParams(location.search).has('unpaired') ? '[]' : JSON.stringify([machine, backup]));
   createRoot(document.querySelector('#root')).render(React.createElement(PhoneApp));
 </script>`;
 
@@ -90,6 +103,25 @@ async function scenario(url) {
     await run(() => {
       document.documentElement.removeAttribute('data-keyboard');
       document.documentElement.style.removeProperty('--ph-height');
+    });
+    await run(() => {
+      const menu = document.querySelector('.alfred-dot-header .apex-agent-more');
+      menu.open = true;
+      [...menu.querySelectorAll('button')].find(button => button.textContent === 'Memory').click();
+    });
+    await wait(() => document.querySelector('dialog[open] [aria-label="Search notes"]'));
+    assert.equal(await run(() => document.querySelector('dialog .assistant-memory-text').textContent), 'Review the release notes first.');
+    assert.equal(await run(() => document.querySelector('dialog [aria-selected="true"]').textContent), 'What he remembers');
+    await run(() => [...document.querySelectorAll('dialog [role="tab"]')].find(button => button.textContent === 'How he handles work').click());
+    await wait(() => document.querySelector('dialog [role=tabpanel]').textContent.includes('Ask before sharing files.'));
+    assert.equal(await run(() => document.querySelector('.alfred-memory-permissions').open), false);
+    await run(() => document.querySelector('.alfred-memory-permissions > summary').click());
+    await wait(() => Boolean(document.querySelector('.alfred-memory-permissions[open] [aria-label="Read conversations permission"]')));
+    await run(() => document.querySelector('dialog [aria-label="Back to Alfred"]').click());
+    await wait(() => !document.querySelector('dialog[open]'));
+    assert.equal(await run(() => document.querySelector('[aria-label="Message Alfred"]').value), 'Keep this draft');
+
+    await run(() => {
       [...document.querySelectorAll('.ph-tabs button')].find(button => button.textContent === 'Agents').click();
     });
     await wait(() => document.querySelector('.ph-assistant-row .ph-srow:not(:disabled)'));
@@ -110,6 +142,59 @@ async function scenario(url) {
     });
     await wait(() => document.querySelector('.ph-alfred [aria-label="Message Maya"]'));
     assert.equal(await run(() => document.querySelector('[aria-label="Message Maya"]').value), '', 'a notification selects the exact assistant with its own draft');
+
+    await run(() => window.openAssistantNotification('alfred'));
+    await wait(() => document.querySelector('[aria-label="Alfred options"]'));
+    const openAvatar = () => run(() => document.querySelector('[aria-label="Alfred options"]').click());
+    const selectOption = label => win.webContents.executeJavaScript(`[...document.querySelectorAll('.alfred-avatar-menu button')].find(button => button.textContent.trim() === ${JSON.stringify(label)}).click()`);
+    await openAvatar();
+    assert.equal(await run(() => document.querySelector('.alfred-avatar-menu').innerText.includes('Backup Server')), false);
+    assert.ok(await run(() => {
+      const bounds = document.querySelector('.alfred-avatar-menu').getBoundingClientRect();
+      return bounds.width >= 230 && bounds.left >= 0 && bounds.right <= innerWidth;
+    }), 'the glass dropdown fits a narrow phone');
+    await selectOption('Computers');
+    assert.match(await run(() => document.querySelector('.alfred-avatar-menu').textContent), /Alfred runs on\s*Test Mac\s*Online/);
+    assert.match(await run(() => document.querySelector('.alfred-avatar-menu').textContent), /Backup Server\s*(?:Offline|Connecting)/);
+    assert.equal(await run(() => document.querySelector('.alfred-avatar-menu').textContent.includes('Delete')), false);
+    await run(() => document.querySelector('[aria-label="Alfred options"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    assert.equal(await run(() => document.querySelector('.alfred-avatar-menu').hidden === false), false);
+
+    await openAvatar();
+    await run(() => document.querySelector('.apex-agent-tabpanel').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })));
+    assert.equal(await run(() => document.querySelector('.alfred-avatar-menu').hidden), true);
+
+    await openAvatar();
+    await selectOption("Alfred's memory");
+    await wait(() => document.querySelector('dialog[open][aria-label="Alfred’s memory"]'));
+    assert.equal(await run(() => document.querySelector('.alfred-avatar-menu').hidden), true);
+    await run(() => document.querySelector('dialog [aria-label="Back to Alfred"]').click());
+
+    await openAvatar();
+    await selectOption("Alfred's browser");
+    await wait(() => document.querySelector('.personal-browser')?.textContent.includes('Live browser fixture'));
+    assert.match(await run(() => document.querySelector('.personal-browser-page').textContent), /No page preview is available/);
+    await run(() => document.querySelector('.personal-browser-close').click());
+    await openAvatar();
+    await selectOption('Edit Alfred');
+    await wait(() => document.querySelector('dialog.assistant-creation[open] [aria-label="Assistant name"]'));
+    await run(() => document.querySelector('[aria-label="Close assistant settings"]').click());
+    await openAvatar();
+    await selectOption('Pause');
+    await wait(() => window.pauseRequest?.paused === true && window.pauseRequest?.assistantId === 'alfred');
+    await openAvatar();
+    await wait(() => document.querySelector('.alfred-avatar-menu')?.textContent.includes('Resume'));
+    await selectOption('Resume');
+    await wait(() => window.pauseRequest?.paused === false);
+    await openAvatar();
+    await selectOption('Set as start screen');
+    await win.reload();
+    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.textContent === 'Alfred');
+    await wait(() => document.querySelector('[aria-label="Alfred options"]'));
+    await openAvatar();
+    await selectOption('Remove as start screen');
+    await win.reload();
+    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.textContent === 'Threads');
 
     await win.loadURL(url + '?unpaired');
     await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.textContent === 'Threads');

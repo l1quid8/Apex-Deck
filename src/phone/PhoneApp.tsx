@@ -1,4 +1,4 @@
-import { PhoneWorkingTurn } from './PhoneWorkingTurn';
+import { MAX_STEPS_SHOWN, PhoneActivitySteps, PhoneWorkingTurn } from './PhoneWorkingTurn';
 import { PhoneComposerRow } from '../ThreadComposer';
 import { WorkspaceTaskDetails } from '../WorkspaceTaskDetails';
 import { projectTaskKey } from '../apexAgentTaskView.ts';
@@ -36,11 +36,12 @@ import type { ChipStyle } from "../botChip";
 import { ApprovalCard } from "../ApprovalCard";
 import { Avatar } from "../Avatar";
 import { createAssistantAvatarApi } from "../assistantAvatar";
+import { assistantIdentityKey } from "../assistantIdentity";
 import { assistantDisplayName } from "../assistantName";
 import { ApexAgentSources } from "../ApexAgentSources";
 import { ApexAgentAll } from "../ApexAgentAll";
 import "../apex-agent-dock.css";
-import { PhoneAssistantRoster } from "./PhoneAssistantRoster";
+import { PhoneAssistantEditor, PhoneAssistantRoster, type EditorTarget } from "./PhoneAssistantRoster";
 import { usePersonalAssistants } from "../usePersonalAssistants.ts";
 import { PhoneTasks } from "./PhoneTasks";
 import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phonePersonalTaskSources, phoneHandoffTasks } from "./taskFeed.ts";
@@ -49,7 +50,7 @@ import { ReasoningSlider } from "../ReasoningSlider";
 import { SPEED_OPTIONS, speedHint } from "../speed";
 import { accessOptions, applyNowFirst, saveQueue } from "../accessChange";
 import { latestSaveQueue } from "../settingsSave";
-import { elapsed } from "../composerStatus";
+import { elapsed, phoneQueueCopy } from "../composerStatus";
 import { legacyAppearance } from "../identicon";
 import { Markdown } from "../Markdown";
 import { SavedSteps, WorkSteps, InterruptedSteps } from "../WorkSteps.tsx";
@@ -196,8 +197,6 @@ type SheetKind = "project" | "where" | "tools";
 /** A bot in the open thread, with the pattern and colour it has on the desktop. */
 type Person = { id: string; display_name: string; look: { seed: string; color: string } };
 const NO_CUTS: PhoneCuts = {};
-/** An open working line shows a bot's latest steps; older ones fold into a count. */
-const MAX_STEPS_SHOWN = 6;
 /** How long a message's Copy reads "Copied", as on the desktop. */
 const COPIED_MS = 1500;
 /** The thread a button was drawn for: a room id and the machine it came from. */
@@ -261,6 +260,8 @@ type Browse = {
 };
 
 const emptyDraft = (): Draft => ({ text: "", files: [] });
+const ALFRED_START_SCREEN_KEY = "apex-deck.phone.alfred-start-screen";
+
 const words = (error: unknown) => String(error).replace(/^Error: /, "");
 const tabName = (tab: Tab) => tab[0].toUpperCase() + tab.slice(1);
 /** ageWords says "now" for under a minute, which takes no "ago". */
@@ -511,10 +512,28 @@ export function PhoneApp() {
   const phoneSaveSeq = useRef(0);
   /** An empty list at launch opens the camera once, from Add a machine. On a phone, that waits until a launch link has been ruled out. */
   const [scanAtLaunch, setScanAtLaunch] = useState(() => !Capacitor.isNativePlatform() && scansAtLaunch(machines.length, Boolean(plugin && scanner)));
-  const [tab, setTab] = useState<Tab>(() => (scanAtLaunch ? "machines" : "threads"));
+  const [startsOnAlfred, setStartsOnAlfred] = useState(() => {
+    try { return localStorage.getItem(ALFRED_START_SCREEN_KEY) === "alfred"; }
+    catch { return false; }
+  });
+  const [tab, setTab] = useState<Tab>(() => scanAtLaunch ? "machines" : startsOnAlfred && machines.length > 0 ? "alfred" : "threads");
+  const toggleAlfredStartScreen = () => {
+    try {
+      if (startsOnAlfred) localStorage.removeItem(ALFRED_START_SCREEN_KEY);
+      else localStorage.setItem(ALFRED_START_SCREEN_KEY, "alfred");
+      setStartsOnAlfred(!startsOnAlfred);
+      setNotice(startsOnAlfred ? "Threads is your start screen." : "Alfred is your start screen.");
+    } catch {
+      setNotice("Could not save the start screen on this phone.");
+    }
+  };
+  const [alfredEditor, setAlfredEditor] = useState<EditorTarget | null>(null);
+  const [alfredCallVisible, setAlfredCallVisible] = useState(false);
+  const [alfredCallReturn, setAlfredCallReturn] = useState<string | null>(null);
   const alfredReturn = useRef<Tab>("threads");
   const [handoffDetailKey, setHandoffDetailKey] = useState<string | null>(null);
   const openAlfred = () => {
+    setAlfredEditor(null);
     if (tab !== "alfred") alfredReturn.current = tab;
     setHandoffDetailKey(null);
     setTab("alfred");
@@ -1053,7 +1072,11 @@ export function PhoneApp() {
   });
   const personal = personalCollection.pendingLane() ?? (personalCollection.selected ? personalCollection.lane(personalCollection.selected) : personalCollection.emptyLane());
   const personalRef = personal?.ref;
-  const alfredHostRoute = personalRef && personalCollection.hosts.find(home => home.hostId === personalRef.hostId)?.routeHostId;
+  const alfredHostRoute = personal?.routeHostId;
+  const alfredRoomId = personalRef ? `assistant:${personalRef.assistantId}` : "";
+  const openAlfredEditor = personalRef && alfredHostRoute && !personal.offline
+    ? () => setAlfredEditor({ routeId: alfredHostRoute, hostId: personalRef.hostId, assistant: personalRef })
+    : undefined;
   const alfredHost = alfredHostRoute ? phoneHost(alfredHostRoute) : null;
   const alfredHostStatus = alfredHost?.connection.get().status;
   const alfredAvatarBackend = alfredHostStatus?.kind === "connected" && alfredHostStatus.hostId === personalRef?.hostId ? alfredHost?.backend : undefined;
@@ -1397,9 +1420,21 @@ export function PhoneApp() {
   }
   const voiceRoomsRef = useRef({ panes, workspaces });
   voiceRoomsRef.current = { panes, workspaces };
+  const resolvePersonalVoiceRoute = (hostId: string, roomId: string) => {
+    const owner = personalCollection.hosts.find(home => home.routeHostId === hostId)?.hostId;
+    const connection = phoneHost(hostId)?.connection.get().status;
+    if (!owner || !connection || (connection.kind === "connected" && connection.hostId !== owner)) return null;
+    const assistantId = roomId.slice("assistant:".length);
+    const lane = assistantId ? personalCollection.lane({ hostId: owner, assistantId }) : null;
+    return lane?.routeHostId === hostId ? lane : null;
+  };
+  const personalVoiceRoute = useRef(resolvePersonalVoiceRoute);
+  personalVoiceRoute.current = resolvePersonalVoiceRoute;
   const participantsRef = useRef(new Map<string, {id:string;display_name:string;media?:unknown}[]>());
   const screenRef = useRef({hostId:openHostId,roomId:openPane?.id ?? '',shown:tab==='threads' && openId!==null});
-  screenRef.current={hostId:openHostId,roomId:openPane?.id ?? '',shown:tab==='threads' && openId!==null};
+  screenRef.current = tab === "alfred"
+    ? { hostId: alfredHostRoute ?? "", roomId: alfredRoomId, shown: alfredCallVisible }
+    : { hostId: openHostId, roomId: openPane?.id ?? "", shown: tab === "threads" && openId !== null };
   if (room && openHostId) participantsRef.current.set(JSON.stringify([openHostId,room.id]),room.configs.map(p=>({id:p.id,display_name:p.display_name,media:p.media})));
   // Each thread's own bots and turn rule, as last seen on screen: a queue for a thread that is offscreen still routes
   // an untagged follow-up behind its own pending @tag, which its machine hasn't been sent yet and can't know about.
@@ -1409,6 +1444,7 @@ export function PhoneApp() {
   if (!phoneVoiceRef.current) phoneVoiceRef.current=createPhoneVoice({
     host:id=> {const h=hostsRef.current.find(h=>h.machine.id===id); if(!h)return null;return {name:h.machine.name,backend:h.backend,voice:h.voice,canCall:()=>h.supports('voice_server_v1'),whenConnected:ms=>new Promise<void>((resolve,reject)=>{if(h.connection.get().status.kind==='connected'){resolve();return;}const timer=setTimeout(()=>{off();reject(Error(`Can't reach ${h.machine.name} right now.`));},ms);const off=h.connection.subscribe(()=>{if(h.connection.get().status.kind==='connected'){clearTimeout(timer);off();resolve();}});})};},
     queue:(host,room)=>queueFor(room,host),participants:(host,room)=>participantsRef.current.get(JSON.stringify([host,room]))??[],onScreen:(host,room)=>screenRef.current.shown&&screenRef.current.hostId===host&&screenRef.current.roomId===room,storage:localStorage,keepAwake,
+    personalAssistant: (host, room) => personalVoiceRoute.current(host, room),
     roomTitle:(host,room)=>{
       const current=voiceRoomsRef.current;
       const pane=current.panes.find(p=>p.id===room);
@@ -1417,6 +1453,11 @@ export function PhoneApp() {
     },
   });
   const phoneVoice=phoneVoiceRef.current;
+  useEffect(() => phoneVoice.checkPersonalScope());
+  useEffect(() => {
+    if (tab === "alfred" && alfredCallVisible && alfredHostRoute && alfredRoomId && phoneVoice.canCall(alfredHostRoute))
+      phoneVoice.threadOpened(alfredHostRoute, alfredRoomId);
+  }, [tab, alfredCallVisible, alfredHostRoute, alfredRoomId, phoneVoice]);
   useEffect(()=>{const left=()=>{if(document.hidden)phoneVoice.leftScreen();};document.addEventListener('visibilitychange',left);return()=>{document.removeEventListener('visibilitychange',left);phoneVoice.leftScreen();};},[phoneVoice]);
   useEffect(()=>{if(openPane&&openHostId)phoneVoice.threadOpened(openHostId,openPane.id);},[openPane?.id,openHostId]);
   // Connection log: when the app leaves sight and comes back.
@@ -2842,6 +2883,14 @@ export function PhoneApp() {
 
   const callSlot = usePhoneCallSlot({ voice: phoneVoice, hostId: openHostId, roomId: openPane?.id ?? "" });
   const callWho: PhoneVoiceWho = (id) => (openRoom ? openRoom.participants : []).find((p) => p.id === id)?.look;
+  const alfredCallSlot = usePhoneCallSlot({ voice: phoneVoice, hostId: alfredHostRoute ?? "", roomId: alfredRoomId });
+  const alfredCallWho: PhoneVoiceWho = (id) => id === personalRef?.assistantId
+    ? { seed: alfredLook?.seed ?? alfredFallback.seed, color: alfredLook?.color ?? alfredFallback.color }
+    : undefined;
+  const alfredCall = alfredHost && alfredHostRoute && personalRef &&
+    (alfredCallSlot.live || (alfredAvatarBackend && personal?.sendRequest && personal.cancelReply && phoneVoice.canCall(alfredHostRoute)));
+  const activeCall = phoneVoice.controller.getState().scope;
+  const activeAssistantCall = activeCall?.roomId.startsWith("assistant:") ? activeCall : undefined;
 
   // ---- What the chat screens show ----------------------------------------------------------------
   const chatState = delivery.snapshot();
@@ -2995,6 +3044,15 @@ export function PhoneApp() {
           <main className="ph-alfred" inert={covered}>
             {showAlfredConversation ? <ApexAgentAll
               phone phoneTab key={personal?.draftKey ?? 'legacy'} draftKey={personal?.draftKey} assistantAvatar={alfredAvatar}
+              alfredAvatarActions={{ computers: links, homeRouteId: alfredHostRoute || undefined, startsOnAlfred, onToggleStartScreen: toggleAlfredStartScreen, onEdit: openAlfredEditor }}
+              subscribeToAssistantSteps={alfredAvatarBackend?.onAssistantStream}
+              phoneCall={alfredCall && alfredHost && alfredHostRoute ? {
+                ...alfredCallSlot,
+                onVisibility: setAlfredCallVisible,
+                onReturn: alfredCallReturn && alfredCallReturn === personal?.draftKey ? () => setAlfredCallReturn(null) : undefined,
+                render: (button, disabled, header) => <VoiceCall voice={phoneVoice} hostId={alfredHostRoute} roomId={alfredRoomId} who={alfredCallWho}
+                  machine={alfredHost.machine.name} link={alfredHost.voice} canSetUp disabled={disabled} Sheet={Sheet} button={button} header={header} inComposer/>,
+              } : undefined}
               workspaces={workspaces} delegatedTasks={handoffTasks} onOpenProjectTask={openHandoffTask}
               offlineWorkspaceIds={assistantProjects.filter(project => project.link?.status !== 'online' || !project.allowed || !!assistantRegistryErrors[project.workspace.id]).map(project => project.workspace.id)}
               monitors={[]} personal={personal}
@@ -3363,7 +3421,28 @@ export function PhoneApp() {
             host.backend.detectAgents().then((found) => setAgents(found.filter((agent) => agent.found).map((agent) => agent.label))).catch(() => setAgents([]));
           }} />
         )}
-        <PhoneCallBar who={callWho} last={inChat} hidden={inChat && phoneVoice.controller.getState().scope?.roomId===openPane?.id} voice={phoneVoice} onOpen={(host,room)=>{setTab("threads");setOpenHost(host);setOpenId(room);}} />
+        {tab === "alfred" && alfredEditor && <PhoneAssistantEditor target={alfredEditor} collection={personalCollection} hosts={hosts}
+          onOpen={ref => { personalCollection.select(ref); openAlfred(); }} onClose={() => setAlfredEditor(null)} />}
+        <PhoneCallBar who={activeAssistantCall ? (id) => {
+          const record = personalVoiceRoute.current(activeAssistantCall.hostId, activeAssistantCall.roomId)?.assistant;
+          if (record?.id !== id) return undefined;
+          const fallback = legacyAppearance(id);
+          return { seed: record.look?.seed ?? fallback.seed, color: record.look?.color ?? fallback.color };
+        } : callWho} last={inChat}
+          hidden={activeAssistantCall
+            ? tab === "alfred" && alfredCallVisible && alfredCallSlot.live
+            : inChat && activeCall?.hostId === openHostId && activeCall.roomId === openPane?.id}
+          voice={phoneVoice} onOpen={(host, room) => {
+            if (room.startsWith("assistant:")) {
+              const ref = personalVoiceRoute.current(host, room)?.ref;
+              if (!ref) return;
+              personalCollection.select(ref);
+              setAlfredCallReturn(assistantIdentityKey(ref));
+              openAlfred();
+              return;
+            }
+            setTab("threads"); setOpenHost(host); setOpenId(room);
+          }} />
         {!inChat && <nav className="ph-tabs" aria-label="Sections" inert={covered}>
           {([[MessageSquare, "Alfred", "alfred"], [Command, "Agents", "agents"], [Terminal, "Code", "code"], [MessageSquare, "Threads", "threads"], [CheckCircle, "Tasks", "tasks"], [Folder, "Library", "library"]] as const).map(([Icon, label, item]) => (
             <button key={item} type="button" className={litTab === item ? "on" : ""} aria-current={tab === item ? "page" : undefined} aria-label={item === "code" ? "Code. Hold to switch terminals." : undefined} onPointerDown={item === "code" ? () => { codeHeld.current = false; if (codeHoldTimer.current) clearTimeout(codeHoldTimer.current); codeHoldTimer.current = setTimeout(() => { codeHeld.current = true; setTab("code"); setOpenId(null); setTerminalSwitcherOpen(true); }, 500); } : undefined} onPointerUp={item === "code" ? () => { if (codeHoldTimer.current) clearTimeout(codeHoldTimer.current); codeHoldTimer.current = null; } : undefined} onPointerLeave={item === "code" ? () => { if (codeHoldTimer.current) clearTimeout(codeHoldTimer.current); codeHoldTimer.current = null; } : undefined} onClick={() => { if (item === "code") { if (codeHeld.current) { codeHeld.current = false; return; } if (tab === "code") setTerminalResumeSignal((n) => n + 1); } if (item === "alfred") { openAlfred(); return; } setTab(item); if (item === "threads") { setOpenId(null); } }}>
@@ -4550,6 +4629,7 @@ function ThreadView(props: {
   );
   const among = place ? `, ${place.at + 1} of ${place.of} open` : "";
 
+  const queueCopy = props.queueing && props.to ? phoneQueueCopy(props.to) : null;
   // One round button: the mic while the box is empty, Send once it has something.
   const round = composerButton({ hasContent: props.draft.text.trim() !== "" || props.draft.files.length > 0, canCall: !!props.call, live: props.callSlot.live, look: props.callSlot.look });
   const pillCall = props.callSlot.live && props.callSlot.look === "pill";
@@ -4773,8 +4853,6 @@ function ThreadView(props: {
           const words = toolLine(turnWords(turn, asking(id), props.plan));
           // "Null is writing…", but a named step reads as itself: "Running: npm test".
           const doing = /^(Thinking|Writing|Working|Planning|Waiting for you)$/.test(words) ? `${name} is ${words.toLowerCase()}…` : words;
-          const shown = turn.steps.slice(-MAX_STEPS_SHOWN);
-          const earlier = turn.steps.length - shown.length;
           const stepCount = turn.work.structured ? turn.work.steps.length : turn.steps.length;
           return (
             <PhoneWorkingTurn key={`w-${id}`} name={name} doing={doing} header={by(id, true)} open={open}
@@ -4785,14 +4863,7 @@ function ThreadView(props: {
               {open && (
                 <div id={`ph-progress-${id}`} className="ph-progress">
 
-                  {!turn.work.structured && turn.steps.length > 0 && (
-                    <ol className="ph-steps" aria-label={`${name}'s steps so far`}>
-                      {earlier > 0 && <li className="ph-step done">{earlier === 1 ? "1 earlier step" : `${earlier} earlier steps`}</li>}
-                      {shown.map((step, i) => (
-                        <li key={turn.steps.length - shown.length + i} className={`ph-step${i === shown.length - 1 && turn.phase === "tool" ? " now" : " done"}`}>{toolLine(step)}</li>
-                      ))}
-                    </ol>
-                  )}
+                  {!turn.work.structured && turn.steps.length > 0 && <PhoneActivitySteps name={name} steps={turn.steps} active={turn.phase === "tool"} />}
                   {turn.text && !(structured && turn.work.timeline?.length)
                     ? <div className="ph-md ph-draft"><Markdown text={turn.text} onOpen={(target) => { if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener"); }} fence={(code) => (code.language === CARD_LANGUAGE ? <PreparingCard author={name} /> : undefined)} /></div>
                     : turn.steps.length === 0 && !turn.work.structured && <p className="ph-progress-none">Nothing to show yet. Steps and the reply appear here as {name} works.</p>}
@@ -4958,7 +5029,7 @@ function ThreadView(props: {
                 event.preventDefault();
                 props.onPasteFiles(files);
               }}
-              placeholder={props.callSlot.live ? (pillCall ? props.callSlot.hint : "Speak or type…") : props.quotes.length ? "e.g. Check this against the tests and say what breaks" : props.plan ? "Plan with the agents — nothing gets changed…" : props.queueing && props.to ? `Queue for ${props.to}…` : props.tldr ? (props.to ? `TL;DR to ${props.to}…` : "TL;DR: short answers…") : props.to ? `Message ${props.to}…` : "Message the group…"}
+              placeholder={props.callSlot.live ? (pillCall ? props.callSlot.hint : "Speak or type…") : props.quotes.length ? "e.g. Check this against the tests and say what breaks" : props.plan ? "Plan with the agents — nothing gets changed…" : queueCopy ? queueCopy.placeholder : props.tldr ? (props.to ? `TL;DR to ${props.to}…` : "TL;DR: short answers…") : props.to ? `Message ${props.to}…` : "Message the group…"}
               onChange={(event) => { composerHistory.setText(event.target.value); setCaret(event.target.selectionStart); }}
               onKeyDown={(event) => {
                 if (picking && picking.picks.length > 0) return;
@@ -4972,7 +5043,7 @@ function ThreadView(props: {
               onPointerDown={(event) => event.preventDefault()}
               onClick={props.onTldr}><span aria-hidden="true">TL;</span><span aria-hidden="true">DR</span></button>
             {props.call?.(round.mic)}
-            {round.send && <button type="submit" className="ph-send" aria-label={props.sending ? `Sending to ${props.machine}` : props.attaching ? "Attaching a file" : props.queueing && props.to ? `Queue for ${props.to}. It goes when ${props.to} finishes` : `Send to ${props.machine}`} disabled={!props.gate.enabled || props.sending || props.attaching}><ArrowUp size={21} /></button>}
+            {round.send && <button type="submit" className="ph-send" aria-label={props.sending ? `Sending to ${props.machine}` : props.attaching ? "Attaching a file" : queueCopy?.sendLabel ?? `Send to ${props.machine}`} disabled={!props.gate.enabled || props.sending || props.attaching}><ArrowUp size={21} /></button>}
         </PhoneComposerRow>
         {props.imageNotice && <p role="status" className="ph-caption warn">{props.imageNotice}</p>}
         {paused && <p className="ph-caption warn">{props.gate.reason}</p>}

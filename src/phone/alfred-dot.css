@@ -35,6 +35,7 @@
 }
 
 .ph-app .apex-agent-dot .alfred-dot-call { grid-column: 3; }
+.ph-app .apex-agent-dot .alfred-dot-call-slot { display: contents; }
 .ph-app .apex-agent-dot .alfred-dot-call:disabled { opacity: .45; cursor: default; }
 .ph-app .apex-agent-dot .alfred-dot-header .apex-agent-more > div {
   left: 0;

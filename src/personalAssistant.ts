@@ -117,6 +117,8 @@ export type PersonalWorkspaceConfigure = {
 export type PersonalLane = {
   /** Host-qualified keys for composer drafts and attachment ownership. */
   ref?: import("./assistantIdentity.ts").AssistantRef;
+  /** Phone/desktop transport route for the authenticated host in ref. */
+  routeHostId?: string;
   draftKey?: string;
   attachmentKey?: string;
   currentThread?: { id: string; title: string; project?: {hostId:string;cwd:string} };

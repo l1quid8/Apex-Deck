@@ -67,7 +67,7 @@ function mount(props) {
   };
   const useEffect = (effect) => { cursor++; effect(); };
   const useRef = initial => { const i = cursor++; return states[i] ??= { current: initial }; };
-  const component = new Function('React', 'useState', 'useEffect', 'useRef', 'PersonalBrowser', 'ProjectMemoryPanel', 'AssistantPermissions', 'TASK_STATUS', 'CLASS_LABEL', 'MODE_LABEL', 'LOCAL_HOST_NAME', 'LOCAL_HOST_REFERENCE', `${compiled}\nreturn PersonalPanels;`)(React, useState, useEffect, useRef, () => null, () => null, () => null, TASK_STATUS, CLASS_LABEL, MODE_LABEL, LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE);
+  const component = new Function('React', 'useState', 'useEffect', 'useRef', 'useId', 'PersonalBrowser', 'ProjectMemoryPanel', 'AssistantPermissions', 'TASK_STATUS', 'CLASS_LABEL', 'MODE_LABEL', 'LOCAL_HOST_NAME', 'LOCAL_HOST_REFERENCE', `${compiled}\nreturn PersonalPanels;`)(React, useState, useEffect, useRef, () => 'panel', () => null, () => null, () => null, TASK_STATUS, CLASS_LABEL, MODE_LABEL, LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE);
   return { render() { cursor = 0; return component({ onClose() {}, ...props }); } };
 }
 

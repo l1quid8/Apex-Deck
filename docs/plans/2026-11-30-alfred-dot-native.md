@@ -28,6 +28,12 @@ On the iPhone, Alfred has his own bottom tab that looks and behaves like the v39
 
 Slices 1, 1b, 2–4 are UI-only and can ship one at a time. Slice 5 waits for its own plan.
 
+## Available Host feeds (slice 1b)
+
+- `personal_send` saves an incoming event immediately. The personal worker processes one reply per assistant at a time. The Alfred composer uses the shared phone queue copy while the online Host reports a reply in progress.
+- The Host's `personal-stream` emits work labels for live admin turns. Alfred's working disclosure renders the matching labels it receives while the tab is open. Other personal replies retain the existing working status.
+- General live progress, saved step counts and suggested next steps need Host follow-ups keyed by assistant and personal event or message ID. The existing room step index and reply decision API use room transcript sequence numbers.
+
 ## Drafts (slice 1)
 
 Today the draft lives in React memory: it survives tab switches, not relaunch. Slice 1 saves the **text only** to phone `localStorage`, keyed by host id + Alfred lane, written on change (debounced) and deleted when the Host acknowledges the send. Attachments, quotes and Plan/TL;DR state are not persisted; a relaunch restores the words. This is presentation state on one device, so it stays phone-side and does not break the architectural rule. It is not synced to the Mac.

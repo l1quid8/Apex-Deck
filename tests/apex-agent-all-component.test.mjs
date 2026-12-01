@@ -71,6 +71,7 @@ function harness(props, { effects = false, voice = {} } = {}) {
     return { settings, candidates: [], slot: { live: false, look: settings.look }, hint: undefined, who: () => undefined, ...voice };
   };
   const bindings = { observeDesignContext, captureDesignContext, HandoffPillView: HandoffPillStub, HandoffDraftView: HandoffDraftStub, HandoffTaskQuestion: HandoffQuestionStub, HandoffControlConfirmationView: () => null, useShipOffers: () => ({ offers: [], refresh() {} }), ShipOfferCard: () => null, projectTaskKey, useComposerHistory: historyHookFor(hooks), assistantHistoryTexts, PersonalTaskTiming: () => null, assistantConversationMessages, PersonalAlwaysPermission: () => null, taskMessageDeleted, assistantComposerDraftFor, useAssistantComposerDraftState: draftHookFor(hooks), React, Markdown: MarkdownStub, LegacyBadge: LegacyBadgeStub, ...hooks, mergeProjectConversations, replyTarget, laneMentions, mentionedLane, mentionsAll, withoutLaneMentions, PersonalPanels: PersonalPanelsStub, PersonalCall: PersonalCallStub, TaskViewContext, personalTaskGroup, personalTaskKey, ApexAgentMessageActions: ApexAgentMessageActionsStub, ApexAgentReplyQuote: ApexAgentReplyQuoteStub, ApexAgentComposerTools: ApexAgentComposerToolsStub, findTrigger, mentionFor, parseComposer, assistantDisplayName, formatApexAgentQuote, messageStateKey, retryMessageText, LandingTexture: LandingTextureStub, useAssistantVoice, composerButton, withTldr, ThreadComposerBox, ComposerModeControls, VoiceCallBar: VoiceCallBarStub, VoiceCallControls: VoiceCallControlsStub, VoiceCallCapsule: VoiceCallCapsuleStub, VoiceSessionStrip: VoiceSessionStripStub, createPortal: children => children };
+  Object.assign(bindings, { PhoneComposerRow: 'phone-composer-row', PhoneHandset: 'phone-handset', CompactMenu: 'compact-menu', ArrowUp: 'arrow-up' });
   const component = new Function(...Object.keys(bindings), `${compiled}\nreturn ApexAgentAll;`)(...Object.values(bindings));
   const replies = [], mutations = [];
   const callbacks = { onReply: async (...args) => { replies.push(args); }, onMutate: async (...args) => { mutations.push(args); }, onSetUp() {}, onClose() {} };
@@ -1092,6 +1093,46 @@ test('embedded shared composer forwards one voice candidate and switches empty m
   const control=find(box,n=>n.type===VoiceCallControlsStub);assert.deepEqual(control.props.candidates,[candidate]);assert.equal(control.props.disabled,false);assert.equal(find(box,n=>n.type==='button'&&n.props['aria-label']==='Send'),null);
   find(box,n=>n.type==='textarea').props.onChange({target:{value:'Keep my draft'}});tree=h.render();assert.equal(find(tree,n=>n.type===VoiceCallControlsStub),null);assert.ok(find(tree,n=>n.type==='button'&&n.props['aria-label']==='Send'));assert.equal(find(tree,n=>n.type==='textarea').props.value,'Keep my draft');
  } finally {window.apexDeck=previous;}
+});
+
+test('the Alfred handset shares the composer call, and End preserves a draft typed during the call', () => {
+  const { lane } = personalLane();
+  const starts = [];
+  let entry;
+  const phoneCall = {
+    live: false, hint: 'Listening… or type here',
+    onVisibility() {},
+    render(button, disabled, header) {
+      entry = header;
+      return React.createElement('phone-call', { button, disabled });
+    },
+  };
+  const h = harness({ phone: true, phoneTab: true, personal: lane, workspaces: [], monitors: [], phoneCall });
+  const row = () => {
+    const tree = h.render();
+    return find(tree, node => node.type === ApexAgentComposerToolsStub).props.render(null, null);
+  };
+  const headerSlot = find(h.render(), node => node.props?.className === 'alfred-dot-call-slot');
+  headerSlot.props.ref({});
+  let composer = row();
+  assert.equal(find(composer, node => node.type === 'phone-call').props.button, true);
+  assert.match(entry.render(() => starts.push('header'), false).props['aria-label'], /^Call /);
+  entry.render(() => starts.push('header'), false).props.onClick();
+  assert.deepEqual(starts, ['header']);
+  phoneCall.live = true;
+  composer = row();
+  assert.equal(find(composer, node => node.type === 'phone-composer-row').props.inputClassName, 'ph-in-call');
+  const input = find(composer, node => node.type === 'textarea');
+  assert.equal(input.props.placeholder, phoneCall.hint);
+  input.props.onChange({ target: { value: 'Keep my draft' } });
+  composer = row();
+  assert.equal(find(composer, node => node.type === 'phone-call').props.button, true);
+  assert.ok(find(composer, node => node.props?.['aria-label'] === 'Send'));
+  phoneCall.live = false;
+  composer = row();
+  assert.equal(find(composer, node => node.type === 'phone-call').props.button, false);
+  assert.equal(find(composer, node => node.type === 'textarea').props.value, 'Keep my draft');
+  assert.ok(find(composer, node => node.props?.['aria-label'] === 'Send'));
 });
 
 test('the real shared TLDR control decorates the exact personal reply without altering its destination',async()=>{

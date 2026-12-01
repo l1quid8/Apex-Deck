@@ -1,0 +1,153 @@
+.ph-app .alfred-avatar-identity {
+  position: relative;
+}
+
+.ph-app .alfred-avatar-trigger {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.ph-app .alfred-avatar-trigger .alfred-dot-name {
+  position: relative;
+  box-sizing: border-box;
+  max-width: 100%;
+  margin-top: -4px;
+  padding: 4px 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 7%, var(--bg));
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.ph-app .alfred-avatar-menu {
+  position: absolute;
+  z-index: 2;
+  top: 44px;
+  left: 50%;
+  transform: translateX(-50%);
+  box-sizing: border-box;
+  width: min(248px, calc(100vw - 32px));
+  max-height: max(132px, calc(var(--ph-height, 100dvh) - var(--alfred-dot-header-height) - 52px));
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 6px 0;
+  border: 1px solid var(--line);
+  border-radius: 26px;
+  background: color-mix(in srgb, var(--panel, var(--bg)) 97%, transparent);
+  -webkit-backdrop-filter: blur(30px) saturate(1.6);
+  backdrop-filter: blur(30px) saturate(1.6);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, .55);
+}
+
+:root[data-phone-solid] .ph-app .alfred-avatar-menu {
+  background: var(--panel, var(--bg));
+}
+
+.ph-app .alfred-avatar-menu button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 44px;
+  padding: 4px 16px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ph-app .alfred-avatar-menu button:focus-visible {
+  outline-offset: -4px;
+}
+
+.ph-app .alfred-avatar-menu button:disabled {
+  opacity: .5;
+  cursor: default;
+}
+
+.ph-app .alfred-avatar-menu button span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ph-app .alfred-avatar-menu button svg {
+  flex: none;
+}
+
+.ph-app .alfred-avatar-menu button[aria-expanded="true"] svg:last-child {
+  transform: rotate(90deg);
+}
+
+.ph-app .alfred-avatar-menu hr {
+  margin: 4px 16px;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.ph-app .alfred-avatar-computers {
+  padding: 0 16px 8px 50px;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+
+.ph-app .alfred-avatar-computers ul {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ph-app .alfred-avatar-computers small {
+  display: block;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.ph-app .alfred-avatar-computers small[data-reachability="online"] {
+  color: var(--accent);
+}
+
+.ph-app .alfred-browser-dialog {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  max-width: none;
+  height: var(--ph-height, 100dvh);
+  max-height: none;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: var(--panel, var(--bg));
+  color: var(--text);
+}
+
+.ph-app .alfred-browser-dialog .personal-browser {
+  padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom));
+}
+
+.ph-app .alfred-browser-dialog .personal-browser :is(button, input) {
+  box-sizing: border-box;
+  min-height: 44px;
+}

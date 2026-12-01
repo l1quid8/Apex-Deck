@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { ArrowLeft } from './phone/icons';
 import type { AssistantTask } from './assistantTaskModel.ts';
 import type { ProjectRef } from './assistantIdentity.ts';
 import { AssistantPermissions } from './AssistantPermissions.tsx';
@@ -14,6 +15,10 @@ const TABS: { id: PanelName; label: string }[] = [
   { id: 'activity', label: 'Activity' }, { id: 'scheduled', label: 'Scheduled' }, { id: 'memory', label: 'Memory' },
   { id: 'rules', label: 'Rules' }, { id: 'settings', label: 'Settings' }, { id: 'costs', label: 'Costs' }, { id: 'notices', label: 'Notices' }, { id: 'connections', label: 'Connections' },
 ];
+const MEMORY_TABS = [
+  { id: 'memory', label: 'What he remembers' },
+  { id: 'rules', label: 'How he handles work' },
+] as const;
 const CLASSES: ToolClass[] = ['read', 'write', 'send', 'spend'];
 const MODES: ActionMode[] = ['auto', 'onRequest', 'ask', 'handOff'];
 const DEFAULT_MODES: Record<ToolClass, ActionMode> = { read: 'auto', write: 'ask', send: 'ask', spend: 'ask' };
@@ -102,17 +107,19 @@ function settingsPatch(a: PersonalAssistantRecord, d: Draft): Partial<PersonalSe
 }
 
 /** One panel for the personal assistant: tabs on top, one scrollable view below. */
-export type PersonalPanelsProps = { lane: PersonalLane; initial?: PanelName; initialProject?: ProjectRef; delegatedTasks?: AssistantTask[]; onClose: () => void; embedded?: boolean; onOpenBrowser?: () => void; pickLocalFolder?: () => Promise<string | null> };
+export type PersonalPanelsProps = { lane: PersonalLane; initial?: PanelName; initialProject?: ProjectRef; delegatedTasks?: AssistantTask[]; onClose: () => void; embedded?: boolean; phoneMemory?: boolean; onOpenBrowser?: () => void; pickLocalFolder?: () => Promise<string | null> };
 
-export function PersonalPanels({ lane, initial = 'activity', initialProject, delegatedTasks = [], onClose, embedded = false, onOpenBrowser, pickLocalFolder }: PersonalPanelsProps) {
+export function PersonalPanels({ lane, initial = 'activity', initialProject, delegatedTasks = [], onClose, embedded = false, phoneMemory = false, onOpenBrowser, pickLocalFolder }: PersonalPanelsProps) {
   const ownerKey = JSON.stringify([lane.ref?.hostId ?? lane.assistant?.hostId, lane.ref?.assistantId ?? lane.assistant?.id]);
   const [panel, setPanel] = useState<PanelName>(initial);
+  const memoryId = useId();
+  const detailedMemory = embedded || phoneMemory;
   const [notebooks, setNotebooks] = useState<Record<string, string>>(initialProject ? { [ownerKey]: JSON.stringify([initialProject.hostId, initialProject.workspaceId, initialProject.cwd]) } : {});
   const [memorySearches, setMemorySearches] = useState<Record<string, string>>({});
   const [addingMemory, setAddingMemory] = useState<Record<string, boolean>>({});
   const notebook = notebooks[ownerKey] ?? 'personal';
   const memoryQuery = memorySearches[ownerKey] ?? '';
-  const showMemoryForm = !embedded || !!addingMemory[ownerKey];
+  const showMemoryForm = !detailedMemory || !!addingMemory[ownerKey];
   const [pending, setPending] = useState<Record<string, number | undefined>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   const operation = useRef(0);
@@ -250,10 +257,10 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
   };
 
   const memoryView = (rec: PersonalAssistantRecord) => {
-    const FactRecord = embedded ? 'details' : 'div';
+    const FactRecord = detailedMemory ? 'details' : 'div';
     const facts = rec.facts ?? [];
     const live = facts.filter((fact) => !fact.deletedAt && !fact.supersededBy && !(fact.expiresAt && fact.expiresAt <= now));
-    const visible = live.filter(fact => !embedded || `${fact.text} ${fact.kind}`.toLowerCase().includes(memoryQuery.trim().toLowerCase()));
+    const visible = live.filter(fact => !detailedMemory || `${fact.text} ${fact.kind}`.toLowerCase().includes(memoryQuery.trim().toLowerCase()));
     const projects = rec.projects ?? [];
     const bindingKey = (project: { hostId: string; workspaceId: string; cwd: string }) => JSON.stringify([project.hostId, project.workspaceId, project.cwd]);
     const selectedProject = projects.find(binding => bindingKey(binding.project) === notebook);
@@ -262,16 +269,16 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
       setMemorySearches(before => ({ ...before, [ownerKey]: '' }));
       setAddingMemory(before => ({ ...before, [ownerKey]: false }));
     }}><option value="personal">{rec.name}’s personal notes</option>{projects.map(binding => <option key={bindingKey(binding.project)} value={bindingKey(binding.project)}>Project · {pathBase(binding.project.cwd)} · {binding.project.hostId}</option>)}</select>;
-    if (embedded && selectedProject) return <section className="assistant-panel-page">
+    if (detailedMemory && selectedProject) return <section className="assistant-panel-page">
       <div className="assistant-panel-heading"><h2>{pathBase(selectedProject.project.cwd)} notebook</h2><span className="assistant-panel-tag">Shared project</span></div>
       <p className="assistant-panel-subtitle">Personal notes stay with the assistant. Project notebooks are shared only within that project.</p>
       <ProjectMemoryPanel key={JSON.stringify([rec.hostId, rec.id])} lane={lane} embedded initialProject={selectedProject.project} selectedProject={selectedProject.project} notebookControl={notebookControl} />
     </section>;
     const older = facts.filter((fact) => !fact.deletedAt && fact.supersededBy);
     return (
-      <section className={embedded ? "assistant-panel-page" : undefined}>
-        {embedded ? <>
-          <div className="assistant-panel-heading"><h2>{rec.name}’s memory</h2><span className="assistant-panel-tag">Personal notes</span></div>
+      <section className={detailedMemory ? "assistant-panel-page" : undefined}>
+        {detailedMemory ? <>
+          {!phoneMemory && <div className="assistant-panel-heading"><h2>{rec.name}’s memory</h2><span className="assistant-panel-tag">Personal notes</span></div>}
           <p className="assistant-panel-subtitle">Personal notes stay with the assistant. Project notebooks are shared only within that project.</p>
           <div className="assistant-memory-controls">{notebookControl}{lane.remember && <button type="button" disabled={locked} onClick={() => setAddingMemory(before => ({ ...before, [ownerKey]: !showMemoryForm }))}>＋ Add note</button>}</div>
           <p className="assistant-memory-scope-info">Private to {rec.name} on {lane.hostName}. Other assistants have separate personal notes.</p>
@@ -294,7 +301,7 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
         )}
         {!visible.length && <p className="personal-panels-muted assistant-panel-empty">{live.length ? 'No notes match your search.' : 'Nothing remembered yet. Add a note to get started.'}</p>}
         {visible.map((fact) => (
-          <div className={embedded ? "personal-panels-row assistant-memory-note" : "personal-panels-row"} key={fact.id}>
+          <div className={detailedMemory ? "personal-panels-row assistant-memory-note" : "personal-panels-row"} key={fact.id}>
             {editing?.id === fact.id ? (
               <div className="personal-panels-inline">
                 <input aria-label="Corrected fact" value={editing.text} onChange={(event) => setEditing({ ...editing, text: event.target.value })} />
@@ -308,11 +315,11 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
                 <button type="button" onClick={() => setEditing(null)}>Cancel</button>
               </div>
             ) : (
-              <div className="personal-panels-rowmain assistant-memory-title">{embedded && <span aria-hidden="true">▤</span>}<span className="personal-panels-goal">{embedded ? fact.kind[0].toUpperCase() + fact.kind.slice(1) : fact.text}</span>{embedded && lane.correctFact && <button type="button" disabled={locked} onClick={() => { const correct = lane.correctFact!; setEditing({ id: fact.id, text: fact.text, save: text => correct(fact.id, text) }); }}>Edit</button>}</div>
+              <div className="personal-panels-rowmain assistant-memory-title">{detailedMemory && <span aria-hidden="true">▤</span>}<span className="personal-panels-goal">{detailedMemory ? fact.kind[0].toUpperCase() + fact.kind.slice(1) : fact.text}</span>{detailedMemory && lane.correctFact && <button type="button" disabled={locked} onClick={() => { const correct = lane.correctFact!; setEditing({ id: fact.id, text: fact.text, save: text => correct(fact.id, text) }); }}>Edit</button>}</div>
             )}
-            {embedded && <p className="assistant-memory-text">{fact.text}</p>}
-            {embedded && <div className="assistant-memory-meta"><span>Personal · {rec.name}</span><span>Revision {rec.revision} · {dayOf(fact.createdAt)}</span></div>}
-            <FactRecord className={embedded ? "assistant-memory-record" : "personal-memory-record"}>{embedded && <summary>Record and source</summary>}<div className="personal-panels-muted">
+            {detailedMemory && <p className="assistant-memory-text">{fact.text}</p>}
+            {detailedMemory && <div className="assistant-memory-meta"><span>Personal · {rec.name}</span><span>Revision {rec.revision} · {dayOf(fact.createdAt)}</span></div>}
+            <FactRecord className={detailedMemory ? "assistant-memory-record" : "personal-memory-record"}>{detailedMemory && <summary>Record and source</summary>}<div className="personal-panels-muted">
               {fact.kind} · {fact.explicit ? 'You said' : 'Inferred'}{!fact.explicit && ` · ${fact.confidence}%`} · {dayOf(fact.createdAt)}
               <br />{fact.id} · revision {rec.revision} · created {when(fact.createdAt)}
               {fact.source.messageId && <> · message {fact.source.messageId}</>}{fact.source.taskId && <> · task {fact.source.taskId}</>}
@@ -321,7 +328,7 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
             </FactRecord>
             {editing?.id !== fact.id && (
               <div className="personal-panels-actions">
-                {!embedded && lane.correctFact && <button type="button" disabled={locked} onClick={() => {
+                {!detailedMemory && lane.correctFact && <button type="button" disabled={locked} onClick={() => {
                   const correct = lane.correctFact!;
                   setEditing({ id: fact.id, text: fact.text, save: text => correct(fact.id, text) });
                 }}>Correct</button>}
@@ -339,7 +346,7 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
             <ul>{older.map((fact) => <li key={fact.id} className="personal-panels-muted personal-panels-struck">{fact.text}</li>)}</ul>
           </details>
         )}
-        {!embedded && <ProjectMemoryPanel key={JSON.stringify([rec.hostId, rec.id])} lane={lane} initialProject={initialProject} />}
+        {!detailedMemory && <ProjectMemoryPanel key={JSON.stringify([rec.hostId, rec.id])} lane={lane} initialProject={initialProject} />}
       </section>
     );
   };
@@ -368,7 +375,12 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
             </div>
           </div>
         ))}
-        <AssistantPermissions lane={lane} />
+        {phoneMemory && lane.setPermission ? (
+          <details className="alfred-memory-permissions">
+            <summary>Capability permissions for Ask first</summary>
+            <AssistantPermissions lane={lane} />
+          </details>
+        ) : <AssistantPermissions lane={lane} />}
         <h4>Standing rules</h4>
         {!rules.length && <p className="personal-panels-muted">No standing rules yet.</p>}
         {rules.map((item) => (
@@ -591,19 +603,34 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
 
   return (
     <div className={`personal-panels${embedded ? " personal-panels-embedded" : ""}`} data-panel={panel}>
-      {!embedded && <div className="personal-panels-head">
+      {phoneMemory && <>
+        <header className="alfred-memory-header">
+          <button type="button" className="alfred-memory-back" aria-label={`Back to ${lane.name}`} onClick={onClose}><ArrowLeft size={20} /></button>
+          <h1>{lane.name}’s memory</h1>
+        </header>
+        <div className="alfred-memory-tabs" role="tablist" aria-label="Memory" onKeyDown={event => {
+          if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+          const next = event.key === 'Home' ? 'memory' : event.key === 'End' ? 'rules' : panel === 'memory' ? 'rules' : 'memory';
+          event.preventDefault();
+          setPanel(next);
+          event.currentTarget.querySelector<HTMLButtonElement>(`[data-memory-tab="${next}"]`)?.focus();
+        }}>
+          {MEMORY_TABS.map(({ id, label }) => <button key={id} id={`${memoryId}-${id}`} type="button" role="tab" data-memory-tab={id} aria-selected={panel === id} aria-controls={`${memoryId}-body`} tabIndex={panel === id ? 0 : -1} onClick={() => setPanel(id)}>{label}</button>)}
+        </div>
+      </>}
+      {!embedded && !phoneMemory && <div className="personal-panels-head">
         <strong>{lane.name}</strong>
         <span className="personal-panels-muted">{lane.hostName}</span>
         <button type="button" className="personal-panels-close" onClick={onClose}>Close</button>
       </div>}
-      {!embedded && <div className="personal-panels-tabs" role="tablist" aria-label="Assistant panels">
+      {!embedded && !phoneMemory && <div className="personal-panels-tabs" role="tablist" aria-label="Assistant panels">
         {TABS.map((tab) => (
           <button key={tab.id} type="button" role="tab" aria-selected={panel === tab.id} onClick={() => setPanel(tab.id)}>{tab.label}</button>
         ))}
       </div>}
       {lane.offline && <p className="personal-panels-muted">Offline. Changes are paused until it reconnects.</p>}
       {error && <p role="alert" className="personal-panels-alert">{error}</p>}
-      <div className="personal-panels-body">{content()}</div>
+      <div className="personal-panels-body" id={phoneMemory ? `${memoryId}-body` : undefined} role={phoneMemory ? "tabpanel" : undefined} aria-labelledby={phoneMemory ? `${memoryId}-${panel}` : undefined} tabIndex={phoneMemory ? 0 : undefined}>{content()}</div>
       {browserOpen && lane.browserView && <PersonalBrowser lane={lane} onClose={() => setBrowserOpen(false)} />}
     </div>
   );

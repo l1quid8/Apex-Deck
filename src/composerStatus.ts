@@ -28,6 +28,14 @@ export function composerCopy(busy: boolean, empty: boolean, extra: { quoting?: b
   return { placeholder };
 }
 
+/** The phone's copy for a send that waits behind a Host turn. */
+export function phoneQueueCopy(recipient: string): { placeholder: string; sendLabel: string } {
+  return {
+    placeholder: `Queue for ${recipient}…`,
+    sendLabel: `Queue for ${recipient}. It goes when ${recipient} finishes`,
+  };
+}
+
 /**
  * What a thread tells App: the pane head's words, and who is replying or
  * stopped on a card. `working` holds every bot with a turn running, `asking`

@@ -124,7 +124,7 @@ export function PersonalBrowser({ lane, onClose, presentation = 'expanded', onEx
       {view && !lane.offline ? (
         <div className="personal-browser-page">
           {view.image ? <img className={takenOver ? 'is-taken' : ''} src={`data:image/jpeg;base64,${view.image}`} alt={view.title || 'Page in the assistant browser'} draggable={false} onClick={click}
-            onWheel={(event) => { if (takenOver && !locked) void send({ kind: 'scroll', deltaY: Math.round(event.deltaY) }); }} /> : <p>A page dialog is waiting for you.</p>}
+            onWheel={(event) => { if (takenOver && !locked) void send({ kind: 'scroll', deltaY: Math.round(event.deltaY) }); }} /> : !view.dialogOpen && <p>No page preview is available.</p>}
         </div>
       ) : !error && !lane.offline && lane.browserView ? <p className="personal-browser-hint">Loading the page…</p> : null}
       {takenOver && (
