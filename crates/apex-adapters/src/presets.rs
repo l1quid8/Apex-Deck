@@ -28,7 +28,7 @@ pub(crate) fn output_format(tool: AgentTool, program: &str) -> OutputFormat {
                 OutputFormat::AntigravityStream
             }
         }
-        AgentTool::Grok => OutputFormat::ClaudeStream,
+        AgentTool::Grok => OutputFormat::GrokStream,
         // Muse runs only through its session host (`muse_server.rs`).
         AgentTool::Muse => OutputFormat::Text,
     }

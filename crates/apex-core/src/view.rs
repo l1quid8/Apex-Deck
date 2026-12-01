@@ -76,6 +76,15 @@ pub fn user_identity() -> String {
     USER_LINE.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| user_line("", ""))
 }
 
+/// The Gemini backend can also run the legacy text-only CLI. Only the
+/// Antigravity adapter can tell whether this native checklist is available.
+pub const ANTIGRAVITY_PROGRESS_INSTRUCTIONS: &str = concat!(
+    "\nFor work with multiple meaningful steps, make a short checklist before starting and keep it current with the native update_steps tool if available. ",
+    "Mark the current item in progress and each finished item done as you go. ",
+    "If you delegate, check the helpers with manage_subagents list after they report back. ",
+    "Simple answers and one-step tasks do not need a checklist. The user's directions take precedence over this checklist guidance.\n"
+);
+
 /// Checklist tools confirmed by the native adapter event readers. Adapters
 /// without one get no tool names in their prompt.
 fn native_checklist_instructions(me: &ParticipantConfig) -> Option<&'static str> {

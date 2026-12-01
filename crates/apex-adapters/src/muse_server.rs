@@ -835,6 +835,33 @@ mod tests {
     }
 
     #[test]
+    fn current_muse_fixture_reports_checklist_and_failed_workflow_attempt() {
+        let fixture = include_str!("../tests/fixtures/work_steps/muse_workflow_unavailable.jsonl");
+        let mut feed = MuseSteps::new(Some("/work/probe".into()));
+        let mut work = HashMap::new();
+        let mut latest_list = Vec::new();
+        for line in fixture.lines() {
+            let event: Value = serde_json::from_str(line).unwrap();
+            let method = event["method"].as_str().unwrap();
+            let params = &event["params"];
+            if method == "session/todoListChanged" {
+                latest_list = MuseSteps::todos(params).unwrap();
+                continue;
+            }
+            for step in feed.notice(method, params) {
+                work.insert(step.key.clone(), step);
+            }
+        }
+        assert_eq!(latest_list.len(), 6);
+        assert!(latest_list.iter().all(|item| item.status == TodoStatus::Completed));
+        assert_eq!(work.len(), 1, "{work:#?}");
+        let attempt = work.values().next().unwrap();
+        assert_eq!((attempt.kind, attempt.status, attempt.parent.as_deref()), (StepKind::Helper, StepStatus::Failed, None));
+        assert!(attempt.detail.contains("Count lines in a.txt"));
+        assert!(attempt.output.as_deref().unwrap().starts_with("workflow_launch_unavailable"));
+    }
+
+    #[test]
     fn muse_partial_updates_change_nothing_visible() {
         let mut feed = MuseSteps::new(None);
         for line in MUSE_FIXTURE.lines() {
