@@ -8,7 +8,9 @@ function installFixture(backend) {
   localStorage.setItem("apex-deck.workspaces.v1", JSON.stringify(projects));
   const checkout = { repo: "fixture/deck", root: projects[0].path, branch: "feature", head: "a".repeat(40), generation: 9 };
   const original = backend.call.bind(backend);
-  let phase = "ready";
+  // GitHub has cleared a previously blocked workflow.
+  let phase = "blocked";
+  window.reviewRequired = false;
   window.reads = [];
   window.writes = [];
   backend.call = async (cmd, args) => {
@@ -19,9 +21,18 @@ function installFixture(backend) {
       const item = { number: 7, title: "Fixture PR", roomId: "room", head: checkout.head, branch: checkout.branch,
         base: "main", baseHead: "b".repeat(40), checks: "passed", mergeState: "CLEAN", needsAttention: true,
         additions: 1, deletions: 0, author: "builder", workflow: { ...checkout, phase, pr: 7, detail: "" } };
+      if (window.reviewRequired) {
+        item.mergeState = "BLOCKED";
+        item.review = "REVIEW_REQUIRED";
+        item.viewerIsAuthor = false;
+      }
       return { repository: checkout.repo, items: [item], truncated: false };
     }
     if (cmd === "project_triage_diff") return { text: "+line", truncated: false };
+    if (cmd === "project_triage_review") {
+      window.approval = args;
+      return;
+    }
     if (cmd === "room_thread_git_action") {
       window.writes.push(args);
       phase = args.action.kind === "merge_ready" ? "checks" : "cancelled";
@@ -69,6 +80,12 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
       {id:'room', action:{kind:'merge_ready', expected:{checkout, pr:7}}},
       {id:'room', action:{kind:'cancel_merge', expected:checkout}},
     ]);
+    await run("window.reviewRequired = true");
+    await click('[aria-label="Refresh pull requests"]');
+    await until("[...document.querySelectorAll('.cr-actions button')].some(b => b.textContent==='Merge to main' && b.disabled)");
+    await run("[...document.querySelectorAll('.cr-actions button')].find(b => b.textContent==='Approve').click()");
+    await until("window.approval?.event === 'APPROVE'");
+    assert.equal(await run("window.approval.number"), 7);
     await run("[...document.querySelectorAll('.ws-name')].find(e=>e.textContent.trim()==='Empty').click()");
     await until("document.querySelector('.cr-empty')?.textContent.includes('fixture/empty')");
     assert.ok(await run("document.querySelector('.rail').getBoundingClientRect().width > 0"));

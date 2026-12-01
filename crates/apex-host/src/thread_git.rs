@@ -484,7 +484,10 @@ impl ThreadGit {
             if w.generation != expected.generation && !w.pending() && w.phase != Phase::Merged {
                 return Err("Refresh the current branch before merging.".into());
             }
-            if let Some((pr, _)) = reviewed {
+            if let Some((pr, assistant)) = reviewed {
+                if assistant.is_none() && w.fix_requested {
+                    return Err("The builder is addressing feedback on this commit. Refresh after the update.".into());
+                }
                 if w.pr.is_some_and(|saved| saved != pr) || (w.pending() && w.pr != Some(pr)) {
                     return Err("The pull request changed. Refresh the card.".into());
                 }

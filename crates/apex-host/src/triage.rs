@@ -108,23 +108,25 @@ fn summary(
         checks == "failed" || review == "CHANGES_REQUESTED" || pr.merge_state_status == "DIRTY";
     // A linked workflow already records whether a builder was asked to fix
     // this commit, or a merge is running. GitHub authorship must not reopen it.
+    let merge_ready = !pr.is_draft
+        && checks == "passed"
+        && pr.merge_state_status == "CLEAN"
+        && !matches!(review, "REVIEW_REQUIRED" | "CHANGES_REQUESTED");
+    let requested_here = requested.contains(&pr.number);
     let needs_attention = match linked {
         Some((_, w)) => {
             !w.fix_requested
                 && !pr.is_draft
-                && match w.phase {
-                    Phase::Failed | Phase::Blocked => true,
-                    Phase::Ready | Phase::Cancelled => {
-                        checks == "passed" || needs_fix || requested.contains(&pr.number)
-                    }
-                    _ => false,
-                }
+                && matches!(
+                    w.phase,
+                    Phase::Ready | Phase::Cancelled | Phase::Failed | Phase::Blocked
+                )
+                && (requested_here
+                    || merge_ready
+                    || needs_fix
+                    || (w.phase == Phase::Failed && w.local_check_failed))
         }
-        None => {
-            requested.contains(&pr.number)
-                || (pr.viewer_did_author
-                    && (needs_fix || (!pr.is_draft && pr.merge_state_status == "CLEAN")))
-        }
+        None => requested_here || (pr.viewer_did_author && (needs_fix || merge_ready)),
     };
     json!({
         "number": pr.number, "title": pr.title, "url": pr.url, "branch": pr.head_ref_name,
@@ -542,6 +544,23 @@ mod tests {
             );
             assert_eq!(row["roomId"], "room");
         }
+    }
+
+    #[test]
+    fn passing_checks_awaiting_someone_elses_review_do_not_request_attention() {
+        let mut pr = pull();
+        pr.merge_state_status = "BLOCKED".into();
+        pr.review_decision = Some("REVIEW_REQUIRED".into());
+        assert_eq!(
+            summary(pr, "o/r", &[linked()], &HashSet::new())["needsAttention"],
+            false
+        );
+        let mut pr = pull();
+        pr.merge_state_status = "BLOCKED".into();
+        assert_eq!(
+            summary(pr, "o/r", &[linked()], &HashSet::from([7]))["needsAttention"],
+            true
+        );
     }
 
     #[test]

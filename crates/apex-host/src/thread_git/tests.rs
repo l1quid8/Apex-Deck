@@ -327,6 +327,16 @@ fn listed(required: &[&str]) -> Github {
     }
 }
 
+#[test]
+fn reviewed_card_cannot_merge_after_feedback_on_the_same_head() {
+    let f = Fixture::new();
+    let key = f.reviewed_key();
+    let w = f.store.get("r").unwrap().unwrap();
+    assert!(f.store.mark_fix("r", &w).unwrap());
+    assert!(f.store.admit_reviewed("r", &key, true, 42, None).is_err());
+    assert!(!f.store.get("r").unwrap().unwrap().pending());
+}
+
 #[tokio::test]
 async fn approved_pr_number_cannot_follow_a_replacement_pull_after_restart() {
     for assistant in [None, Some("alfred")] {

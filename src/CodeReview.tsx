@@ -133,10 +133,10 @@ function PullReview({ backend, cwd, repo, pr, onOpenRoom }: Pick<Props, "backend
   const linked = !!flow && !!pr.roomId && flow.head === pr.head && flow.repo.toLowerCase() === repo.toLowerCase()
     && flow.branch === pr.branch && (!flow.pr || flow.pr === pr.number) && pr.base === "main";
   const pending = flow && ["preparing", "checks", "submitting", "cancelling", "syncing"].includes(flow.phase);
-  const failed = flow?.phase === "failed" || pr.checks === "failed";
+  const failed = pr.checks === "failed" || (flow?.phase === "failed" && (flow.local_check_failed || pr.checks !== "passed"));
   const kind = pending ? "cancel_merge" : failed ? (flow?.phase === "failed" ? "ask_fix" : "fix_checks") : "merge_ready";
   const gitBlocked = pending ? ["syncing","cancelling"].includes(flow!.phase)
-    : failed ? flow?.fix_requested : flow?.fix_requested || pr.draft || pr.checks !== "passed" || !["ready","cancelled"].includes(flow?.phase ?? "") || ["BLOCKED","DIRTY","BEHIND"].includes(pr.mergeState);
+    : failed ? flow?.fix_requested : flow?.fix_requested || pr.draft || pr.checks !== "passed" || !["ready","cancelled","blocked","failed"].includes(flow?.phase ?? "") || pr.mergeState !== "CLEAN" || ["REVIEW_REQUIRED","CHANGES_REQUESTED"].includes(pr.review);
   const reviewed = !!diff && !readError;
   const patches = useMemo(() => diff?.text ? diff.text.split(/\n(?=diff --git )/) : [], [diff?.text]);
   const submit = (event: ReviewEvent | "FEEDBACK") => run(async () => {
@@ -171,10 +171,11 @@ function PullReview({ backend, cwd, repo, pr, onOpenRoom }: Pick<Props, "backend
         {mode ? <><button disabled={busy} onClick={() => edit(null)}>Back</button><button className="primary" disabled={busy || !reviewed || !body.trim()} onClick={() => void submit(mode)}>{mode === "COMMENT" ? "Post comment" : mode === "FEEDBACK" ? "Send to agent" : "Request changes"}</button></> : <>
           <button disabled={busy} onClick={() => compose("COMMENT")}>Comment</button>
           {!pr.viewerIsAuthor && <button disabled={busy} onClick={() => compose("REQUEST_CHANGES")}>Request changes</button>}
-          {linked && !pending && !failed && <button disabled={busy || flow!.fix_requested} onClick={() => compose("FEEDBACK")}>{flow!.fix_requested ? "Fix requested" : `Ask ${flow!.builder} to fix`}</button>}
-          {linked ? <ReviewActionButton disabled={busy || !!gitBlocked || (!pending && !reviewed)} onClick={() => void run(() => actOnWorkflow(backend, pr.roomId!, kind, flow!, pr.number))}>
+          {linked && !pending && !failed && <button disabled={busy || pr.draft || flow!.fix_requested} onClick={() => compose("FEEDBACK")}>{flow!.fix_requested ? "Fix requested" : `Ask ${flow!.builder} to fix`}</button>}
+          {linked && <ReviewActionButton disabled={busy || !!gitBlocked || (!pending && !reviewed)} onClick={() => void run(() => actOnWorkflow(backend, pr.roomId!, kind, flow!, pr.number))}>
             {pending ? "Cancel merge" : failed ? flow?.fix_requested ? "Fix requested" : "Ask agent to fix" : "Merge to main"}
-          </ReviewActionButton> : !pr.viewerIsAuthor && <ReviewActionButton disabled={busy || !reviewed} onClick={() => void submit("APPROVE")}>Approve</ReviewActionButton>}
+          </ReviewActionButton>}
+          {!pr.viewerIsAuthor && (!linked || pr.review !== "APPROVED") && <ReviewActionButton className={linked && !gitBlocked ? "secondary" : "primary"} disabled={busy || !reviewed} onClick={() => void submit("APPROVE")}>Approve</ReviewActionButton>}
         </>}
       </div>
       {pending && <small>{flow?.detail.split("\n")[0]}</small>}
