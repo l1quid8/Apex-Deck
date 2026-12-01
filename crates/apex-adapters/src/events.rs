@@ -504,6 +504,11 @@ impl EventReader {
                         .or(listed.filter(|l| !l.is_empty()))
                         .or_else(|| Some("the turn ended with an error".to_string()));
                 } else {
+                    if self.format == OutputFormat::GrokStream && event["subtype"] == "success" {
+                        for helper in self.grok.finish_background() {
+                            self.end_step(&helper, StepStatus::Done, steps);
+                        }
+                    }
                     // A follow-up turn after helpers report back adds to
                     // the reply instead of replacing it.
                     self.final_text = match (self.final_text.take(), text) {
@@ -699,6 +704,14 @@ impl EventReader {
                     let mut step = work_feed::with_output(step.clone(), &update.output, update.status);
                     step.duration_ms = update.duration_ms;
                     self.work_step(step, steps);
+                }
+            }
+            for (child, parent) in result.children {
+                if let Some(step) = self.work.get(&child).filter(|s| s.parent.is_none()) {
+                    if self.work.contains_key(&parent) {
+                        let step = WorkStep { parent: Some(parent), ..step.clone() };
+                        self.work_step(step, steps);
+                    }
                 }
             }
             if result.handled {
@@ -2936,6 +2949,69 @@ mod tests {
         let reply_stream = text(&steps);
         assert!(!reply_stream.contains("exit status 0") && !reply_stream.contains("b.txt"));
         assert_eq!(outcome.text, "done\n\ndone");
+    }
+
+    // Scrubbed captures from Grok 1.0.97.
+    #[test]
+    fn grok_live_unpolled_background_helper_closes_on_success() {
+        let fixture = include_str!("../tests/fixtures/work_steps/grok_live_bg_unpolled.jsonl");
+        let (body, result) = fixture.trim_end().rsplit_once('\n').unwrap();
+        let body = format!("{body}\n");
+        let mut reader = EventReader::new(OutputFormat::GrokStream, None);
+        let mut steps = reader.push(&body);
+        let helper = work(&steps).into_iter().find(|w| w.kind == StepKind::Helper).unwrap();
+        assert_eq!(helper.status, StepStatus::Running);
+
+        let failed_result = r#"{"type":"result","subtype":"error","is_error":true}"#;
+        for ending in ["", failed_result] {
+            let (steps, _) = read(OutputFormat::GrokStream, &[&body, ending]);
+            assert_eq!(step(&work(&steps), &helper.key).status, StepStatus::Running);
+        }
+
+        steps.extend(reader.push(&format!("{result}\n")));
+        let all = work(&steps);
+        let done = step(&all, &helper.key);
+        assert_eq!((done.status, done.output.as_deref(), done.duration_ms), (StepStatus::Done, None, None));
+        assert!(all.iter().any(|w| w.parent.as_ref() == Some(&helper.key)));
+        assert_eq!(reader.outcome().text, "The background subagent finished. It reported one file: `b.txt`.");
+    }
+
+    #[test]
+    fn grok_live_parallel_foreground_helpers_reparent_commands_by_session_id() {
+        let fixture = include_str!("../tests/fixtures/work_steps/grok_live_two_fg.jsonl");
+        let (steps, outcome) = read(OutputFormat::GrokStream, &[fixture]);
+        let all = work(&steps);
+        for (helper_label, command) in [
+            ("Count lines in a.txt", "run_terminal_command wc -l /tmp/probe-grok/a.txt"),
+            ("List files in sub", "run_terminal_command ls sub"),
+        ] {
+            let helper = all.iter().find(|w| w.label == helper_label).unwrap();
+            let child = all.iter().find(|w| w.label == command).unwrap();
+            assert_eq!((helper.kind, helper.status), (StepKind::Helper, StepStatus::Done));
+            assert_eq!(child.parent.as_ref(), Some(&helper.key));
+            assert!(steps.iter().any(|s| matches!(s, Step::Work(w) if w.key == child.key && w.parent.is_none())));
+            assert_eq!(child.status, StepStatus::Done);
+            assert!(child.output.is_some());
+        }
+        let parent_command = all.iter().find(|w| w.label == "run_terminal_command cat a.txt").unwrap();
+        assert_eq!(parent_command.parent, None);
+        assert_eq!(outcome.text, "done");
+    }
+
+    #[test]
+    fn grok_live_foreground_and_polled_background_helpers_keep_reported_results() {
+        let fixture = include_str!("../tests/fixtures/work_steps/grok_live_fg_bg.jsonl");
+        let (steps, outcome) = read(OutputFormat::GrokStream, &[fixture]);
+        let all = work(&steps);
+        let helpers: Vec<_> = all.iter().filter(|w| w.kind == StepKind::Helper).collect();
+        assert_eq!(helpers.len(), 2);
+        for helper in helpers {
+            assert_eq!(helper.status, StepStatus::Done);
+            assert!(helper.output.is_some() && helper.duration_ms.is_some());
+            assert!(all.iter().any(|w| w.parent.as_ref() == Some(&helper.key)));
+        }
+        assert_eq!(todos(&steps).last().unwrap().len(), 5);
+        assert_eq!(outcome.text, "done");
     }
 
     #[test]

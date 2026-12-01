@@ -1,10 +1,10 @@
-//! Grok's subagent tools share the Claude stream envelope. Grok 1.0.46
+//! Grok's subagent tools share the Claude stream envelope. Grok through 1.0.97
 //! omitted parents on child events, so only a blocking, unambiguous launch
 //! or a provider-reported ID can establish ownership.
 
 use std::collections::HashMap;
 
-use apex_core::work_steps::StepStatus;
+use apex_core::work_steps::{StepStatus, STEPS_PER_REPLY_MAX};
 use serde_json::Value;
 
 #[derive(Default)]
@@ -12,6 +12,8 @@ pub(crate) struct GrokProgress {
     // Active call keys and whether the caller explicitly requested a blocking launch.
     launches: HashMap<String, bool>,
     background: HashMap<String, String>,
+    terminal_calls: HashMap<String, Vec<String>>,
+    pending_terminal_calls: usize,
     controls: HashMap<String, (Control, bool)>,
 }
 
@@ -26,6 +28,7 @@ pub(crate) struct ToolResult {
     pub handled: bool,
     pub helpers: Vec<HelperUpdate>,
     pub parent: Option<String>,
+    pub children: Vec<(String, String)>,
 }
 
 pub(crate) struct HelperUpdate {
@@ -42,6 +45,18 @@ impl GrokProgress {
         }
         let (key, foreground) = self.launches.iter().next()?;
         foreground.then_some(key)
+    }
+
+    // A successful Grok turn closes acknowledged background launches without
+    // a poll result. Only an explicit result can supply output or duration.
+    pub(crate) fn finish_background(&mut self) -> Vec<String> {
+        self.terminal_calls.clear();
+        self.pending_terminal_calls = 0;
+        self.background
+            .values()
+            .filter(|key| self.launches.remove(*key).is_some())
+            .cloned()
+            .collect()
     }
 
     /// Return true if a helper control should stay inside the helper row.
@@ -83,7 +98,7 @@ impl GrokProgress {
         // Most ordinary results need no decoding unless there is a known
         // subagent that could own them.
         let launch = self.launches.contains_key(key);
-        if !launch && self.background.is_empty() {
+        if self.launches.is_empty() && self.background.is_empty() {
             return result;
         }
         let payload = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
@@ -101,11 +116,17 @@ impl GrokProgress {
                 if let Some(child) = child.filter(|id| !id.is_empty()) {
                     self.background.insert(child.to_string(), key.to_string());
                     self.launches.insert(key.to_string(), false);
+                    self.attach_terminal_calls(child, key, &mut result);
                     return result;
                 }
             }
 
             self.launches.remove(key);
+            if !failed && payload["type"] == "SubagentCompleted" {
+                if let Some(child) = payload["subagent_id"].as_str() {
+                    self.attach_terminal_calls(child, key, &mut result);
+                }
+            }
             result.helpers.push(HelperUpdate {
                 key: key.to_string(),
                 status: if failed {
@@ -155,18 +176,39 @@ impl GrokProgress {
                 }
             }
             (Some("Bash"), _) => {
-                if let Some(path) = payload["output_file"].as_str() {
-                    let mut matches = path
-                        .split(['/', '\\'])
-                        .filter_map(|part| self.background.get(part));
-                    if let Some(parent) = matches.next().filter(|_| matches.next().is_none()) {
+                // Grok writes command logs under <session id>/terminal/<call>.log.
+                let mut path = payload["output_file"]
+                    .as_str()
+                    .unwrap_or("")
+                    .rsplit(['/', '\\']);
+                if let (Some(_), Some("terminal"), Some(session)) =
+                    (path.next(), path.next(), path.next())
+                {
+                    if let Some(parent) = self.background.get(session) {
                         result.parent = Some(parent.clone());
+                    } else if !self.launches.is_empty()
+                        && self.pending_terminal_calls < STEPS_PER_REPLY_MAX
+                    {
+                        self.terminal_calls
+                            .entry(session.to_string())
+                            .or_default()
+                            .push(key.to_string());
+                        self.pending_terminal_calls += 1;
                     }
                 }
             }
             _ => {}
         }
         result
+    }
+
+    fn attach_terminal_calls(&mut self, session: &str, parent: &str, result: &mut ToolResult) {
+        if let Some(calls) = self.terminal_calls.remove(session) {
+            self.pending_terminal_calls -= calls.len();
+            result
+                .children
+                .extend(calls.into_iter().map(|key| (key, parent.to_string())));
+        }
     }
 
     fn task_output(&mut self, task: &Value, result: &mut ToolResult) {
