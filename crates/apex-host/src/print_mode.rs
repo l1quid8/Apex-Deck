@@ -73,6 +73,12 @@ fn random_id(prefix: &str) -> String {
     out
 }
 
+fn grant_thread_id(grant: &str, run_id: &str) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let key = serde_json::to_vec(&(grant, run_id)).map_err(|e| e.to_string())?;
+    Ok(format!("print-{:x}", Sha256::digest(key)))
+}
+
 fn matches_agent(profile: &ParticipantConfig, query: &str) -> bool {
     if profile.id.as_str().eq_ignore_ascii_case(query)
         || profile.display_name.eq_ignore_ascii_case(query)
@@ -210,6 +216,20 @@ impl Host {
             }
             Ok(Some((saved, rules, scope.in_folder(target_dir.clone()))))
         };
+        // An interrupted first admission can leave a fresh thread with no
+        // debit. On retry, apply all of the ordinary existing-thread checks.
+        let mut thread = thread;
+        let mut new_id = None;
+        if thread.is_none() {
+            if let Some(grant) = grant.as_deref() {
+                let id = grant_thread_id(grant, &run_id)?;
+                if self.store.room(&id)?.is_some() || self.rooms.lock().unwrap().contains_key(&id) {
+                    thread = Some(id);
+                } else {
+                    new_id = Some(id);
+                }
+            }
+        }
         let (thread_id, participant_id, agent_name, handle, authorization) = if let Some(thread_id) = thread {
             if self
                 .assistant_tasks
@@ -312,15 +332,7 @@ impl Host {
             check_cancelled()?;
             // New print-mode threads are always created saved at Read.
             chosen.access = Access::Read;
-            // A retried granted submission must find its original durable request ID.
-            // Hash opaque client input before it is used as a storage path.
-            let thread_id = if let Some(id) = &grant {
-                use sha2::{Digest, Sha256};
-                let key = serde_json::to_vec(&(id, &run_id)).map_err(|e| e.to_string())?;
-                format!("print-{:x}", Sha256::digest(key))
-            } else {
-                random_id("print")
-            };
+            let thread_id = new_id.unwrap_or_else(|| random_id("print"));
             let participant_id = chosen.id.clone();
             let agent_name = chosen.display_name.clone();
             self.room_open_with_kind(
@@ -721,13 +733,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn signed_grant_admits_one_scoped_run_and_preserves_read_thread() {
+    async fn print_test_provider(event: serde_json::Value) -> (String, tokio::task::JoinHandle<serde_json::Value>) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-        let data = temp_dir("grant-admission");
-        let workspace = data.join("workspace");
-        std::fs::create_dir_all(workspace.join("src")).unwrap();
-        let folder = workspace.canonicalize().unwrap().to_str().unwrap().to_owned();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let provider = tokio::spawn(async move {
@@ -752,11 +759,6 @@ mod tests {
                 let mut body = vec![0;size];
                 stream.read_exact(&mut body).await.unwrap();
                 let request = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
-                let calls = ["src/allowed.rs", "outside.rs", "src/late.rs"].iter().enumerate().map(|(i,path)| json!({
-                    "index":i, "id":format!("write-{i}"), "type":"function",
-                    "function":{"name":"write_file","arguments":json!({"path":path,"content":"print grant"}).to_string()}
-                })).collect::<Vec<_>>();
-                let event = json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
                 let answer = format!("data: {event}\n\ndata: [DONE]\n\n");
                 let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", answer.len());
                 stream.get_mut().write_all(head.as_bytes()).await.unwrap();
@@ -764,6 +766,14 @@ mod tests {
                 return request;
             }
         });
+        (base, provider)
+    }
+
+    async fn one_use_print_grant(name: &str, base: String) -> (Arc<Host>, PathBuf, String) {
+        let data = temp_dir(name);
+        let workspace = data.join("workspace");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        let folder = workspace.canonicalize().unwrap();
         let host = Host::new(HostPaths { data, downloads: None }, tokio::runtime::Handle::current());
         let mut profile = apex_core::testing::ScriptedParticipant::new("writer", &[]).config().clone();
         profile.backend = Backend::OpenAiCompatible { base_url: base, model: "fixture".into(), api_key_env: None };
@@ -777,15 +787,34 @@ mod tests {
         assert!(host.call(create.clone()).await.is_err());
         let created = host.call_from_session_assuming_verified_ui_for_test(create, "desktop").await.unwrap();
         let grant = created["id"].as_str().unwrap().to_owned();
+        (host, folder, grant)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn signed_grant_admits_one_scoped_run_and_preserves_read_thread() {
+        let calls = ["src/allowed.rs", "outside.rs", "src/late.rs"].iter().enumerate().map(|(i,path)| json!({
+            "index":i, "id":format!("write-{i}"), "type":"function",
+            "function":{"name":"write_file","arguments":json!({"path":path,"content":"print grant"}).to_string()}
+        })).collect::<Vec<_>>();
+        let (base, provider) = print_test_provider(json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]})).await;
+        let (host, workspace, grant) = one_use_print_grant("grant-admission", base).await;
+        let folder = workspace.to_str().unwrap().to_owned();
+        // A cancelled submission can have created its thread before any debit.
+        let retry_id = "cancelled-before-admission";
+        let retry_thread = grant_thread_id(&grant, retry_id).unwrap();
+        let mut saved = host.chat_saved_profiles().unwrap().into_iter().next().unwrap();
+        saved.access = Access::Read;
+        host.room_open(retry_thread.clone(), vec![saved], RoomOptions::default(), Some(folder.clone()), false).unwrap();
         let invoke = |thread: Option<String>, allow: Vec<String>| {
             host.print_turn(Some(folder.clone()), thread, Some("writer".into()), "Review src".into(),
-                Some(grant.clone()), allow, None)
+                Some(grant.clone()), allow, Some(retry_id.into()))
         };
         let denied = invoke(None, vec!["full".into()]).await.unwrap_err();
         assert_eq!(parse_exit_error(&denied).unwrap().0, EXIT_ACCESS_REFUSED);
         assert_eq!(host.print_grant_list().unwrap()["grants"][0]["uses"], 0);
         let mut rx = host.events().subscribe();
         let started = invoke(None, vec![]).await.unwrap();
+        assert_eq!(started.thread, retry_thread);
         let action = tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 let env = rx.recv().await.unwrap();
@@ -812,6 +841,47 @@ mod tests {
         assert_eq!(host.room_state(started.thread.clone()).unwrap()["snapshot"]["participants"][0]["access"], "read");
         let exhausted = invoke(Some(started.thread), vec![]).await.unwrap_err();
         assert_eq!(parse_exit_error(&exhausted).unwrap().0, EXIT_ACCESS_REFUSED);
+        assert_eq!(host.print_grant_list().unwrap()["grants"][0]["uses"], 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn granted_text_reply_reaches_idle_and_persists_both_messages() {
+        let prompt = "Review src";
+        let reply = "Review complete";
+        let (base, provider) = print_test_provider(json!({
+            "choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]
+        })).await;
+        let (host, workspace, grant) = one_use_print_grant("grant-text-reply", base).await;
+        let mut events = host.events().subscribe();
+        let started = host.print_turn(
+            Some(workspace.to_str().unwrap().into()), None, Some("writer".into()),
+            prompt.into(), Some(grant), vec![], None,
+        ).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let HostEvent::Room { room, event, .. } = events.recv().await.unwrap().event else { continue };
+                if room != started.thread { continue; }
+                match event {
+                    RoomEvent::Failed { error, .. } => panic!("Host failed: {error}"),
+                    RoomEvent::VoiceEvent { client_turn_id, event, .. } if client_turn_id == started.run_id => match *event {
+                        RoomEvent::Failed { error, .. } => panic!("Granted turn failed: {error}"),
+                        RoomEvent::Stopped => panic!("Granted turn stopped"),
+                        RoomEvent::Idle => break,
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }).await.expect("Granted turn did not reach Idle");
+        let request = provider.await.unwrap();
+        assert!(request["messages"].as_array().unwrap().iter().any(|m| m["role"] == "user" && m["content"] == prompt));
+        let saved = host.store.room(&started.thread).unwrap().unwrap().snapshot;
+        let transcript: Vec<_> = saved.transcript.iter().map(|m| (&m.speaker, m.text.as_str())).collect();
+        assert_eq!(transcript, [
+            (&apex_core::Speaker::Human, prompt),
+            (&apex_core::Speaker::Bot(ParticipantId::new("writer")), reply),
+        ]);
         assert_eq!(host.print_grant_list().unwrap()["grants"][0]["uses"], 1);
     }
 

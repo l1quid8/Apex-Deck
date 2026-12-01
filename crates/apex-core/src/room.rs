@@ -1297,13 +1297,17 @@ impl Room {
             return Err(error);
         }
         consume()?;
-        self.push(Speaker::Human, text.into(), &|_| {});
-        let message = self.transcript.last_mut().unwrap();
         let record = self.client_messages.get_mut(&id).unwrap();
+        let reservation = record.clone();
         record.state = ClientMessageState::Done;
-        record.human_seq = Some(message.seq);
-        message.client_message_id = Some(id);
-        Ok(message.clone())
+        record.human_seq = Some(self.transcript.len());
+        // Publish only after the host checkpoint contains the actual prompt.
+        // A failed save rolls back the message while preserving the spent ID.
+        let result = self.accept_post_with_id(Speaker::Human, text, vec![], true, Some(id.clone()), commit);
+        if result.is_err() {
+            self.client_messages.insert(id, reservation);
+        }
+        result
     }
 
     /// Save a legacy post before publishing it, restoring admission state if

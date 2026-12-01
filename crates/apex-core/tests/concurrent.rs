@@ -1786,3 +1786,43 @@ fn signed_print_with_a_lost_debit_reply_cannot_spend_again_after_restart() {
         assert!(writer.requests().is_empty());
     });
 }
+
+#[test]
+fn signed_print_with_a_failed_prompt_save_keeps_only_the_spent_reservation() {
+    block_on(async {
+        let writer = Arc::new(ScriptedParticipant::new("writer", &["unused"]));
+        let mut profile = writer.config().clone();
+        profile.access = apex_core::Access::Edits;
+        let scope = apex_core::PrintScope::parse(&["edit:src/*.rs".into()]).unwrap()
+            .in_folder(std::env::temp_dir().canonicalize().unwrap());
+        let room = ConcurrentRoom::new(Room::new(vec![writer.clone()], RoomOptions::default()));
+        let debits = AtomicUsize::new(0);
+        let consume = || { debits.fetch_add(1, Ordering::SeqCst); Ok(()) };
+        let persisted = Mutex::new(None);
+        let commit = |snapshot: &apex_core::RoomSnapshot| {
+            if !snapshot.transcript.is_empty() { return Err("Cannot save prompt".into()); }
+            *persisted.lock().unwrap() = Some(snapshot.clone());
+            Ok(())
+        };
+        let submit = async |runtime: &ConcurrentRoom| {
+            runtime.begin_granted_print_post(
+                "never dispatched", profile.id.clone(), "failed-save".into(), scope.clone(),
+                &profile, &consume, &commit, &|_| panic!("unsaved prompt was emitted"),
+            ).await.err().unwrap()
+        };
+        assert_eq!(submit(&room).await, "Cannot save prompt");
+        let saved = persisted.lock().unwrap().clone().unwrap();
+        let live = room.room().lock().await.snapshot();
+        assert!(live.transcript.is_empty());
+        assert_eq!(live.next_origin_seq, saved.next_origin_seq);
+        assert_eq!(live.client_messages, saved.client_messages);
+        let record = &saved.client_messages["apex-print:failed-save"];
+        assert_eq!(record.human_seq, None);
+        assert_eq!(record.state, apex_core::ClientMessageState::Interrupted);
+        assert!(submit(&room).await.contains("reused"));
+        let restored = ConcurrentRoom::new(Room::restore(vec![writer.clone()], saved));
+        assert!(submit(&restored).await.contains("reused"));
+        assert_eq!(debits.load(Ordering::SeqCst), 1);
+        assert!(writer.requests().is_empty());
+    });
+}
