@@ -1,3 +1,5 @@
+import { assistantComposerDraftFor, setAssistantComposerField } from '../assistantComposerDrafts.ts';
+
 const STORAGE_PREFIX = 'apex-deck.phone.alfred-text.v1:';
 const SAVE_DELAY_MS = 250;
 
@@ -9,6 +11,8 @@ class AlfredTextDraft {
   text = '';
   private revision = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  // A composer still on screen for an unpaired machine must not write its text back.
+  private discarded = false;
 
   constructor(private readonly key: string) {
     try { this.text = localStorage.getItem(key) ?? ''; } catch { /* Storage can be unavailable. */ }
@@ -25,11 +29,21 @@ class AlfredTextDraft {
     if (this.timer === undefined) return;
     clearTimeout(this.timer);
     this.timer = undefined;
+    if (this.discarded) return;
     try {
       if (this.text) localStorage.setItem(this.key, this.text);
       else localStorage.removeItem(this.key);
     } catch { /* The in-memory composer still works with storage disabled. */ }
   };
+
+  discard(): void {
+    this.discarded = true;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.text = '';
+    this.revision += 1;
+    try { localStorage.removeItem(this.key); } catch { /* Nothing to clean up without storage. */ }
+  }
 
   beginSend(text: string) {
     if (text !== this.text) this.change(text);
@@ -43,6 +57,14 @@ class AlfredTextDraft {
         this.change('');
         this.flush();
       },
+      /** A failed send goes back into the box if the box is unchanged or was emptied again. */
+      restore: (): boolean => {
+        if (isCurrent()) return true;
+        if (this.text.trim()) return false;
+        this.change(text);
+        this.flush();
+        return true;
+      },
     };
   }
 }
@@ -54,4 +76,31 @@ export function alfredTextDraftFor(draftKey: string): AlfredTextDraft {
     drafts.set(draftKey, draft);
   }
   return draft;
+}
+
+/** Unpairing a machine removes every saved Alfred draft for it: on disk, in
+ * memory, and in a composer that is still on screen. */
+export function discardAlfredTextDraftsForHosts(hostIds: readonly string[]): void {
+  const gone = new Set(hostIds.filter(Boolean));
+  if (!gone.size) return;
+  const forHost = (draftKey: string) => {
+    try {
+      const parsed: unknown = JSON.parse(draftKey);
+      return Array.isArray(parsed) && typeof parsed[0] === 'string' && gone.has(parsed[0]);
+    } catch { return false; }
+  };
+  const keys = new Set([...drafts.keys()].filter(forHost));
+  try {
+    for (let at = 0; at < localStorage.length; at += 1) {
+      const key = localStorage.key(at);
+      if (key?.startsWith(STORAGE_PREFIX) && forHost(key.slice(STORAGE_PREFIX.length))) keys.add(key.slice(STORAGE_PREFIX.length));
+    }
+  } catch { /* Storage unavailable: nothing was saved there. */ }
+  for (const draftKey of keys) {
+    drafts.get(draftKey)?.discard();
+    drafts.delete(draftKey);
+    try { localStorage.removeItem(STORAGE_PREFIX + draftKey); } catch { /* As above. */ }
+    // Otherwise a composer re-render would save its on-screen words again.
+    if (assistantComposerDraftFor(draftKey)?.fields.has('text')) setAssistantComposerField(draftKey, 'text', '');
+  }
 }

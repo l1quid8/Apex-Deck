@@ -15,6 +15,7 @@ import { CLEAR_BUSY, CLEARED, chatCommandRefusal, commandRefusal, imageLabel, im
 import { curateNotice, failedNotice, undoNotice } from "../curationNotes";
 import { exportFileName, exportJson, exportMarkdown, type ThreadExport } from "../exportThread";
 import { shareThreadFile } from "./threadShare";
+import { discardAlfredTextDraftsForHosts } from "./alfredTextDraft";
 import { createPhoneVoice, type PhoneVoice } from './phoneVoice.ts';
 import { postFromPhone } from './phonePost.ts';
 import { keepAwake } from './callScreen.ts';
@@ -3236,6 +3237,8 @@ export function PhoneApp() {
             }}
             onUnpair={(id) => {
               const gone = machines.find((machine) => machine.id === id);
+              const reachedAs = phoneHost(id)?.connection.get().status;
+              discardAlfredTextDraftsForHosts([id, reachedAs?.kind === "connected" ? reachedAs.hostId ?? "" : ""]);
               if (gone && isPaired(gone) && gone.setup) {
                 if (gone.setup.kept) void ssh?.forget(signInId(gone.setup)).catch(() => {});
                 try {

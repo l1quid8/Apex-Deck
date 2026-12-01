@@ -477,7 +477,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
         if (capturedQuotes.length) setReplyQuotes((current) => current === capturedQuotes ? [] : current);
       } catch (cause) {
         if (sentDraft) {
-          if (sentDraft.isCurrent()) {
+          if (sentDraft.restore()) {
             setDraftTaskContext(capturedTask);
             writeDraftText(text);
           }

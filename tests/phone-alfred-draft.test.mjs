@@ -16,6 +16,7 @@ test('phone Alfred restores text by Host and lane and clears only the acknowledg
     import { ApexAgentAll } from '/src/ApexAgentAll.tsx';
     import { assistantIdentityKey } from '/src/assistantIdentity.ts';
     import { prefillAssistantComposer } from '/src/assistantComposerDrafts.ts';
+    import { discardAlfredTextDraftsForHosts } from '/src/phone/alfredTextDraft.ts';
     import '/src/phone/phone.css';
     const root = createRoot(document.getElementById('root'));
     const params = new URLSearchParams(location.search);
@@ -40,6 +41,7 @@ test('phone Alfred restores text by Host and lane and clears only the acknowledg
       onReply: async () => {}, onMutate: async () => {}, onSetUp() {}, onClose() {},
       saveAttachment: async (_lane, name) => '/attachments/' + name,
     }));
+    fixture.unpair = hostIds => discardAlfredTextDraftsForHosts(hostIds);
     fixture.type = text => {
       const input = document.querySelector('textarea');
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, text);
@@ -144,6 +146,33 @@ test('phone Alfred restores text by Host and lane and clears only the acknowledg
           await wait(() => !!document.querySelector('.ph-call-mic') && !document.querySelector('.ph-call-mic').disabled);
           await open();
           assert.equal(await value(), '', 'Host acknowledgement clears the sent draft on relaunch');
+
+          await type(draft);
+          await send();
+          await wait(() => window.fixture.sent.length === 1);
+          await type('x');
+          await type('');
+          await run(() => window.fixture.reject());
+          await wait(() => document.body.textContent.includes('Host rejected the message'));
+          assert.equal(await value(), draft, 'a box emptied again during a failed send gets the message back');
+          await open();
+          assert.equal(await value(), draft, 'the restored message survives relaunch');
+          await send();
+          await wait(() => window.fixture.sent.length === 1);
+          await type('newer words');
+          await run(() => window.fixture.reject());
+          await wait(() => document.body.textContent.includes('Host rejected the message'));
+          assert.equal(await value(), 'newer words', 'a failed send never overwrites newer text');
+          await open('?host=other');
+          await type('other machine draft');
+          await stored('other machine draft');
+          await open();
+          await run(() => window.fixture.unpair(['mac']));
+          await open();
+          assert.equal(await value(), '', 'unpairing removes the saved draft for that machine');
+          assert.equal(await run(() => Object.keys(localStorage).filter(key => key.includes('"mac"')).length), 0);
+          await open('?host=other');
+          assert.equal(await value(), 'other machine draft', 'unpairing one machine keeps the draft for another machine');
 
           await open('?lane=created&brief');
           assert.equal(await value(), 'Prepare the first brief');
