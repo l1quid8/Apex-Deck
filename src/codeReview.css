@@ -101,14 +101,17 @@
 .code-review.mobile .cr-description { font-size: 13.5px; line-height: 1.42; color: #aaa; }
 .code-review.mobile .cr-reference { column-gap: 4px; }
 .code-review.mobile .cr-meta code { min-width: 0; max-width: 100%; color: #cbd5e1; font-size: 11px; }
+.code-review.mobile .cr-revision { display: grid; grid-template-columns: auto minmax(0, max-content) auto; justify-content: start; }
+.code-review.mobile .cr-revision code { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.code-review.mobile .cr-revision button { grid-column: 1 / -1; justify-self: start; }
 .code-review.mobile .cr-check { background: color-mix(in srgb, currentColor 10%, transparent); border-color: color-mix(in srgb, currentColor 34%, transparent); }
 .code-review.mobile .cr-file summary { display: flex; align-items: center; gap: 8px; min-height: 44px; box-sizing: border-box; }
 .code-review.mobile .cr-file summary::-webkit-details-marker { display: none; }
 .code-review.mobile .cr-file summary::before { content: ""; width: 6px; height: 6px; flex: none; border: solid #aaa; border-width: 1.5px 1.5px 0 0; transform: rotate(45deg); }
 .code-review.mobile .cr-file[open] summary::before { transform: rotate(135deg); }
 .code-review.mobile .cr-file-path { flex: 1; min-width: 0; }
-.code-review.mobile .cr-file .diff { padding: 7px 0; background: #111; }
+.code-review.mobile .cr-file .diff { padding: 7px 0; background: #111; border: 0; border-radius: 0; }
 .code-review.mobile .cr-file .diff-line { min-width: 100%; width: max-content; box-sizing: border-box; padding: 1px 12px; }
 .code-review.mobile .cr-file .diff-line.same { color: #aaa; }
-.code-review.mobile .cr-expand { width: 100%; min-height: 44px; padding: 8px 13px; text-align: left; border: 0; border-top: 1px solid #292929; background: #171717; color: #ddd; font-size: 13px; }
+.code-review.mobile .cr-expand { display: block; margin: 0; border-radius: 0; width: 100%; min-height: 44px; padding: 8px 13px; text-align: left; border: 0; border-top: 1px solid #292929; background: #171717; color: #ddd; font-size: 13px; }
 .code-review.mobile .cr-expand span { color: #aaa; }

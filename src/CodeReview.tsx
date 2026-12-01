@@ -133,10 +133,11 @@ const FilePatch = memo(function FilePatch({ patch, first, partial, mobile }: { p
   const lines = content.trimEnd().split("\n");
   const previewLength = 10;
   const preview = mobile && lines.length > previewLength + 2;
+  const previewEnd = lines[previewLength - 1]?.startsWith("@@ ") ? previewLength - 1 : previewLength;
   return <details className="cr-file" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary><span className="cr-file-path">{title}</span>{hunk >= 0 && !partial && <Stats added={content.match(/^\+/gm)?.length ?? 0} deleted={content.match(/^-/gm)?.length ?? 0} />}</summary>
     {open && <>
-      <Diff text={preview && !expanded ? lines.slice(0, previewLength).join("\n") : content} />
+      <Diff text={preview && !expanded ? lines.slice(0, previewEnd).join("\n") : content} />
       {preview && <button className="cr-expand" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
         {expanded ? "Show preview" : partial ? "Show remaining preview lines" : "Show full patch"} <span>· {lines.length} lines</span>
       </button>}
@@ -187,6 +188,7 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
     }
   }
   const flow = pr.workflow;
+  const builderLabel = flow?.builder && !/^agent-[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(flow.builder) ? flow.builder : "agent";
   const linked = !!flow && !!pr.roomId && flow.head === pr.head && flow.repo.toLowerCase() === repo.toLowerCase()
     && flow.branch === pr.branch && (!flow.pr || flow.pr === pr.number);
   const pending = flow && ["preparing", "checks", "submitting", "cancelling", "syncing"].includes(flow.phase);
@@ -211,7 +213,7 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
       <div className="cr-meta cr-reference">{repo} · <button title="Open pull request on GitHub" onClick={() => void backend.openTarget(`https://github.com/${repo}/pull/${pr.number}`, null, false).catch(reason => setStatus(String(reason)))}>#{pr.number} ↗</button> · @{pr.author}<span className="cr-state">{pr.draft ? "Draft" : pr.workflow?.fix_requested ? "Fix requested" : pr.review === "APPROVED" ? "Approved" : pr.review === "CHANGES_REQUESTED" ? "Changes requested" : pr.review === "REVIEW_REQUIRED" || pr.needsAttention ? "Needs review" : "Open"}</span></div>
       <h2>{pr.title}</h2>
       {pr.description && <p className="cr-description">{pr.description}</p>}
-      <div className="cr-meta"><span className={`cr-check cr-check-${pr.checks}`}>Checks {pr.checks}</span> <code>{pr.branch} → {pr.base}</code> <Stats added={pr.additions} deleted={pr.deletions} />
+      <div className="cr-meta cr-revision"><span className={`cr-check cr-check-${pr.checks}`}>Checks {pr.checks}</span> <code title={`${pr.branch} → ${pr.base}`}>{pr.branch} → {pr.base}</code> <Stats added={pr.additions} deleted={pr.deletions} />
         {pr.roomId && onOpenRoom && <button onClick={() => onOpenRoom(pr.roomId!)}>Open thread ↗</button>}
       </div>
       {readError ? <p role="alert">{readError} <button onClick={() => retry(n => n + 1)}>Retry diff</button></p> :
@@ -223,7 +225,7 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
         </>}
     </div>
     <footer className="cr-dock">
-      {mode && <label>{mode === "COMMENT" ? "Comment on" : mode === "FEEDBACK" ? `Feedback for ${flow?.builder ?? "linked agent"} on` : "Request changes on"} {repo} #{pr.number}
+      {mode && <label>{mode === "COMMENT" ? "Comment on" : mode === "FEEDBACK" ? `Feedback for ${builderLabel} on` : "Request changes on"} {repo} #{pr.number}
         <textarea autoFocus maxLength={16000} value={body} disabled={busy} onChange={e => { setBody(e.target.value); drafts.set(draftKey(mode), e.target.value); }} />
       </label>}
       <div className="cr-actions">
@@ -237,7 +239,7 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
         {mode ? <><button disabled={busy} onClick={() => edit(null)}>Back</button><button className="primary" disabled={busy || !reviewed || !body.trim() || (mode === "FEEDBACK" && (!linked || flow?.fix_requested))} onClick={() => void submit(mode)}>{mode === "COMMENT" ? "Post comment" : mode === "FEEDBACK" ? "Send to agent" : "Request changes"}</button></> : <>
           {!mobile && <button disabled={busy} onClick={() => compose("COMMENT")}>Comment</button>}
           {!pr.viewerIsAuthor && <button disabled={busy} onClick={() => compose("REQUEST_CHANGES")}>Request changes</button>}
-          {linked && !pending && (!failed || pr.base !== "main") && <button disabled={busy || pr.draft || flow!.fix_requested} onClick={() => compose("FEEDBACK")}>{flow!.fix_requested ? "Fix requested" : `Ask ${flow!.builder} to fix`}</button>}
+          {linked && !pending && (!failed || pr.base !== "main") && <button disabled={busy || pr.draft || flow!.fix_requested} onClick={() => compose("FEEDBACK")}>{flow!.fix_requested ? "Fix requested" : `Ask ${builderLabel} to fix`}</button>}
           {linked && pr.base === "main" && failed && !pending && <button disabled={busy || !reviewed || flow!.fix_requested} onClick={() => void run(() => actOnWorkflow(backend, pr.roomId!, fixAction, flow!, pr.number))}>
             {flow!.fix_requested ? "Fix requested" : "Ask agent to fix"}
           </button>}

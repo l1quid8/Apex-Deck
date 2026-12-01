@@ -17,11 +17,11 @@ test("phone More filters tiles and opens an attention PR on the selected machine
     import '/src/styles.css'; import '/src/phone/phone.css';
     const projects = ['local', 'server', 'empty', 'notes'].map(hostId => ({id:hostId, hostId, name:'Repo', path:'/repo'}));
     const hosts = ['local', 'server', 'empty', 'notes'].map(id => ({machine:{id, name:id}, backend:{onRoomEvent:async () => () => {},call:async cmd => {
-      if(cmd === 'project_triage_diff') return { text:'diff --git a/a.ts b/a.ts\\nindex 1..2\\n--- a/a.ts\\n+++ b/a.ts\\n@@ -1 +1 @@\\n-before\\n+after'+('\\n unchanged').repeat(12), comments:[{author:'sam',body:'Looks good'}], truncated:false };
+      if(cmd === 'project_triage_diff') return { text:'diff --git a/a.ts b/a.ts\\nindex 1..2\\n--- a/a.ts\\n+++ b/a.ts\\n@@ -1 +1 @@\\n-before\\n+after'+('\\n unchanged').repeat(6)+'\\n@@ -25 +25 @@'+('\\n unchanged').repeat(5), comments:[{author:'sam',body:'Looks good'}], truncated:false };
       if(cmd !== 'project_triage_queue') throw new Error(cmd);
       if(id==='notes') throw new Error('fatal: not a git repository');
       return {repository:'owner/repo',items:(id==='empty'?[]:[1,2]).map(number => ({
-        number, title:id+' PR '+number, needsAttention:number===2, head:'abc', branch:'feature', base:'main',
+        number, title:id+' PR '+number, needsAttention:number===2, head:'abc', branch:'feature/'+'long-branch-name-'.repeat(8), base:'main',
         description:'Explain the change.',mergeReady:true,checks:'passed',review:'',mergeState:'CLEAN',roomId:number===1?'room':null,viewerIsAuthor:true,author:'tester',additions:1,deletions:1
       }))};
     }}}));
@@ -64,11 +64,16 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='local PR 2');
           assert.equal(await run(()=>getComputedStyle(document.querySelector('.cr-content h2')).fontSize),'18px');
           await wait(()=>document.querySelector('.cr-file .diff')?.textContent.startsWith('@@'));
-          assert.equal(await run(()=>document.querySelectorAll('.cr-file .diff-line').length),10);
+          assert.equal(await run(()=>document.querySelectorAll('.cr-file .diff-line').length),9);
+          assert.equal(await run(()=>getComputedStyle(document.querySelector('.cr-expand')).borderRadius),'0px');
+          assert.ok(await run(()=>{
+            const branch=document.querySelector('.cr-revision code');
+            return branch.scrollWidth>branch.clientWidth && branch.nextElementSibling.getBoundingClientRect().top<branch.getBoundingClientRect().bottom;
+          }));
           await run(()=>document.querySelector('.cr-expand').click());
           await wait(()=>document.querySelectorAll('.cr-file .diff-line').length===15);
           await run(()=>document.querySelector('.cr-expand').click());
-          await wait(()=>document.querySelectorAll('.cr-file .diff-line').length===10);
+          await wait(()=>document.querySelectorAll('.cr-file .diff-line').length===9);
           assert.equal(await run(()=>document.querySelector('.cr-file .cr-stats').textContent),'+1 −1');
           assert.ok(await run(()=>document.querySelector('.cr-feedback p').getBoundingClientRect().height > 0));
           assert.ok(await run(()=>document.querySelector('.cr-note-row button').disabled));
