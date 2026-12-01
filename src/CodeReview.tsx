@@ -87,14 +87,14 @@ function ProjectReview({ backend, cwd, mobile, onClose, onSwitchProject, onOpenR
         </div>
         {!filtered.length && <p>No matching pull requests.</p>}
         {[true, false].map(ready => {
-          const rows = filtered.filter(item => (item.mergeReady === true) === ready);
+          const rows = filtered.filter(item => (item.mergeReady === true && !!item.roomId && item.base === "main") === ready);
           return rows.length > 0 && <section key={String(ready)}><strong>{ready ? "Ready to merge" : "Other open PRs"} · {rows.length}</strong>
             {rows.map(item => <button className="cr-pick-card" key={item.number} aria-current={item.number === pr.number} onClick={() => pick(item.number)}>
               <i className={`cr-dot cr-check-${item.checks}`} aria-label={`Checks ${item.checks}`} />
               <span className="cr-pick-body">
                 <span className="cr-pick-head">{queue?.repository} #{item.number}<Stats added={item.additions} deleted={item.deletions} /></span>
                 <span className="cr-pick-title">{item.title}</span>
-                <small>@{item.author} {updateAge(item.updatedAt)} · {item.roomId ? "Agent" : "Collaborator"}</small>
+                <small>@{item.author} {updateAge(item.updatedAt)} · {item.roomId ? "Agent" : item.viewerIsAuthor ? "Your PR" : "Collaborator"}</small>
               </span>
             </button>)}</section>;
         })}

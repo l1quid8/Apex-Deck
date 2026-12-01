@@ -16,13 +16,13 @@ test("phone More filters tiles and opens an attention PR on the selected machine
     import {PhoneCodeReview} from '/src/phone/PhoneCodeReview.tsx';
     import '/src/styles.css'; import '/src/phone/phone.css';
     const projects = ['local', 'server', 'empty', 'notes'].map(hostId => ({id:hostId, hostId, name:'Repo', path:'/repo'}));
-    const hosts = ['local', 'server', 'empty', 'notes'].map(id => ({machine:{id, name:id}, backend:{call:async cmd => {
+    const hosts = ['local', 'server', 'empty', 'notes'].map(id => ({machine:{id, name:id}, backend:{onRoomEvent:async () => () => {},call:async cmd => {
       if(cmd === 'project_triage_diff') return { text:'diff --git a/a.ts b/a.ts\\nindex 1..2\\n--- a/a.ts\\n+++ b/a.ts\\n@@ -1 +1 @@\\n-before\\n+after', comments:[{author:'sam',body:'Looks good'}], truncated:false };
       if(cmd !== 'project_triage_queue') throw new Error(cmd);
       if(id==='notes') throw new Error('fatal: not a git repository');
       return {repository:'owner/repo',items:(id==='empty'?[]:[1,2]).map(number => ({
         number, title:id+' PR '+number, needsAttention:number===2, head:'abc', branch:'feature', base:'main',
-        description:'Explain the change.',mergeReady:number===1,checks:'passed',review:'',mergeState:'CLEAN',roomId:null,author:'tester',additions:1,deletions:1
+        description:'Explain the change.',mergeReady:true,checks:'passed',review:'',mergeState:'CLEAN',roomId:number===1?'room':null,viewerIsAuthor:true,author:'tester',additions:1,deletions:1
       }))};
     }}}));
     function App(){
@@ -70,6 +70,7 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           await run(()=>document.querySelector('[aria-label="Choose pull request"]').click());
           assert.equal(await run(()=>document.querySelector('.cr-picker section strong').textContent),'Ready to merge · 1');
           assert.equal(await run(()=>document.querySelectorAll('.cr-picker section strong')[1].textContent),'Other open PRs · 1');
+          assert.ok(await run(()=>document.querySelectorAll('.cr-picker section')[1].textContent.includes('Your PR')));
           assert.equal(await run(()=>document.querySelector('.cr-description').textContent),'Explain the change.');
           assert.ok(await run(()=>document.querySelector('.cr-pick-card').textContent.includes('owner/repo #1')));
           await run(()=>Array.from(document.querySelectorAll('button')).find(el=>el.textContent==='Switch project').click());
