@@ -25,7 +25,7 @@ test("phone More filters tiles and opens an attention PR on the selected machine
     }}}));
     function App(){
       const [screen, setScreen] = React.useState(location.search ? 'review' : 'more');
-      const [single,setSingle] = React.useState(!!location.search); window.single=()=>{setScreen("more");setSingle(true);};
+      const [single,setSingle] = React.useState(location.search === "?cold-single"); window.single=()=>{setScreen("more");setSingle(true);};
       const props = { hosts:single?hosts.slice(0,1):hosts, workspaces:projects, covered:false };
       const page=screen==='review' ? React.createElement(PhoneCodeReview,{...props,onClose:()=>setScreen('more'),onOpenRoom(){}})
         : React.createElement(PhoneMore,{...props,onOpen:setScreen});
@@ -79,6 +79,9 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           await wait(()=>document.querySelectorAll('.ph-more-grid button').length===5);
           await win.loadURL(${JSON.stringify(server.resolvedUrls.local[0] + "fixture?cold-single")});
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='local PR 2');
+          await win.loadURL(${JSON.stringify(server.resolvedUrls.local[0] + "fixture?cold-multi")});
+          await wait(()=>document.querySelectorAll('button.ph-srow').length===2 && document.body.textContent.includes('needs attention'));
+          assert.equal(await run(()=>document.querySelector('.cr-content')),null);
           win.destroy();app.exit(0);
         }catch(error){console.error(error);app.exit(1);}
       });

@@ -53,6 +53,7 @@ pub struct Feedback {
 
 const QUERY: &str = r#"query($owner:String!, $name:String!, $requested:String!) {
   repository(owner:$owner,name:$name) {
+    defaultBranchRef { name }
     pullRequests(states:OPEN,first:100,orderBy:{field:UPDATED_AT,direction:DESC}) {
       pageInfo { hasNextPage }
       nodes {
@@ -104,12 +105,13 @@ struct Count {
 fn summary(
     pr: Pull,
     repo: &str,
+    default_branch: Option<&str>,
     workflows: &[(String, Workflow)],
     requested: &HashSet<u64>,
 ) -> Value {
     let mut candidates = workflows.iter().filter(|(_, w)| {
         !pr.is_cross_repository
-            && pr.base_ref_name == "main"
+            && Some(pr.base_ref_name.as_str()) == default_branch
             && w.repo.eq_ignore_ascii_case(repo)
             && w.branch == pr.head_ref_name
             && w.head == pr.head_ref_oid
@@ -231,7 +233,7 @@ impl Host {
             .store
             .project_list_with_rooms(&rooms)?
             .iter()
-            .any(|p| !p.removed && Path::new(&p.path) == root)
+            .any(|p| !p.removed && crate::host::same_folder(Path::new(&p.path), &root))
         {
             return Err("Open this project on its host first.".into());
         }
@@ -301,7 +303,7 @@ impl Host {
         let workflows = self.thread_git.for_rooms(room_ids)?;
         let items: Vec<_> = pulls
             .into_iter()
-            .map(|p| summary(p, &repo, &workflows, &requested))
+            .map(|p| summary(p, &repo, response["data"]["repository"]["defaultBranchRef"]["name"].as_str(), &workflows, &requested))
             .collect();
         Ok(
             json!({"repository":repo,"items":items,"truncated":connection["pageInfo"]["hasNextPage"]}),
@@ -456,7 +458,7 @@ impl Host {
         }
         // One durable client-message receipt per commit and generation. A retry
         // after acceptance can finish marking this workflow without a second turn.
-        let key = format!("triage-fix-{}-{}", expected.head, expected.generation);
+        let key = w.fix_turn_id();
         let text = format!(
             "Please address my review feedback on {repository} PR #{number} at {}:\n{body}",
             expected.head
@@ -569,7 +571,7 @@ mod tests {
             pr.is_draft = draft;
             link.1.phase = phase;
             link.1.fix_requested = fix;
-            let row = summary(pr, "o/r", std::slice::from_ref(&link), &HashSet::new());
+            let row = summary(pr, "o/r", Some("main"), std::slice::from_ref(&link), &HashSet::new());
             assert_eq!(
                 row["needsAttention"], expected,
                 "{:?} fix={fix} draft={draft}",
@@ -585,13 +587,13 @@ mod tests {
         pr.merge_state_status = "BLOCKED".into();
         pr.review_decision = Some("REVIEW_REQUIRED".into());
         assert_eq!(
-            summary(pr, "o/r", &[linked()], &HashSet::new())["needsAttention"],
+            summary(pr, "o/r", Some("main"), &[linked()], &HashSet::new())["needsAttention"],
             false
         );
         let mut pr = pull();
         pr.merge_state_status = "BLOCKED".into();
         assert_eq!(
-            summary(pr, "o/r", &[linked()], &HashSet::from([7]))["needsAttention"],
+            summary(pr, "o/r", Some("main"), &[linked()], &HashSet::from([7]))["needsAttention"],
             true
         );
     }
@@ -603,15 +605,18 @@ mod tests {
         fork.is_cross_repository = true;
         let mut base = pull();
         base.base_ref_name = "stable".into();
+        let mut default_target = pull();
+        default_target.base_ref_name = "stable".into();
+        assert_eq!(summary(default_target, "o/r", Some("stable"), std::slice::from_ref(&link), &HashSet::new())["roomId"], "room");
         let mut moved = pull();
         moved.head_ref_oid = "def0".into();
         for pr in [fork, base, moved] {
             assert!(
-                summary(pr, "o/r", std::slice::from_ref(&link), &HashSet::new())["roomId"]
+                summary(pr, "o/r", Some("main"), std::slice::from_ref(&link), &HashSet::new())["roomId"]
                     .is_null()
             );
         }
-        assert!(summary(pull(), "o/r", &[link.clone(), link], &HashSet::new())["roomId"].is_null());
+        assert!(summary(pull(), "o/r", Some("main"), &[link.clone(), link], &HashSet::new())["roomId"].is_null());
     }
 
     #[test]
@@ -619,13 +624,13 @@ mod tests {
         let mut pr = pull();
         pr.viewer_did_author = false;
         assert_eq!(
-            summary(pr, "o/r", &[], &HashSet::from([7]))["needsAttention"],
+            summary(pr, "o/r", Some("main"), &[], &HashSet::from([7]))["needsAttention"],
             true
         );
         let mut reviewed = pull();
         reviewed.viewer_did_author = false;
         assert_eq!(
-            summary(reviewed, "o/r", &[], &HashSet::new())["needsAttention"],
+            summary(reviewed, "o/r", Some("main"), &[], &HashSet::new())["needsAttention"],
             false
         );
     }

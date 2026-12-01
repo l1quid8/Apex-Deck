@@ -207,6 +207,14 @@ impl Workflow {
             relayed_by: None,
         }
     }
+    pub(crate) fn fix_turn_id(&self) -> String {
+        format!("triage-fix-{}-{}", self.head, self.generation)
+    }
+    fn release_fix_turn(&mut self) {
+        self.fix_requested = false;
+        // Expire old action cards and give subsequent feedback its own durable request ID.
+        self.generation += 1;
+    }
     pub(crate) fn pending(&self) -> bool {
         matches!(
             self.phase,
@@ -227,6 +235,9 @@ impl Workflow {
     fn request(&mut self, retry: bool) -> Result<(), String> {
         if self.pending() || self.phase == Phase::Merged {
             return Ok(());
+        }
+        if self.fix_requested {
+            return Err("The builder is addressing feedback on this commit. Refresh after the update.".into());
         }
         if !(matches!(self.phase, Phase::Ready | Phase::Cancelled) || (retry && (self.phase == Phase::Blocked || (self.phase == Phase::Failed && !self.local_check_failed)))) {
             return Err(self.detail.clone());
@@ -484,10 +495,7 @@ impl ThreadGit {
             if w.generation != expected.generation && !w.pending() && w.phase != Phase::Merged {
                 return Err("Refresh the current branch before merging.".into());
             }
-            if let Some((pr, assistant)) = reviewed {
-                if assistant.is_none() && w.fix_requested {
-                    return Err("The builder is addressing feedback on this commit. Refresh after the update.".into());
-                }
+            if let Some((pr, _)) = reviewed {
                 if w.pr.is_some_and(|saved| saved != pr) || (w.pending() && w.pr != Some(pr)) {
                     return Err("The pull request changed. Refresh the card.".into());
                 }
@@ -575,6 +583,23 @@ impl ThreadGit {
                 else {return Ok(false)};
             w.fix_requested = true;
             Ok(true)
+        })
+    }
+    pub(crate) fn finish_fix_turn(&self, room: &str, request_id: &str) -> Result<(), String> {
+        self.edit(|rooms| {
+            if let Some(w) = rooms.get_mut(room).filter(|w| w.fix_requested && w.fix_turn_id() == request_id) {
+                w.release_fix_turn();
+            }
+            Ok(())
+        })
+    }
+    // Decision turns are never replayed across a host restart.
+    pub(crate) fn recover_fix_turns(&self) -> Result<(), String> {
+        self.edit(|rooms| {
+            for w in rooms.values_mut().filter(|w| w.fix_requested) {
+                w.release_fix_turn();
+            }
+            Ok(())
         })
     }
     pub fn mark_fix(&self, room: &str, w: &Workflow) -> Result<bool, String> {

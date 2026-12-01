@@ -28,7 +28,7 @@ export function ThreadGitActions({ state, blocked, perform, status, error }: {
   return actionable && <div className="git-thread-actions" aria-label="Thread Git actions">
     {current?.phase !== 'merged' && current?.phase !== 'syncing' && <div className="git-branch-actions">
       <button type="button" title={`Push committed changes to ${state.originRepo ?? "origin"}/${state.branch}`} disabled={blocked || pending || current?.pushed || !state.originRepo} onClick={() => void perform('push')}>{current?.pushed ? 'Pushed' : 'Push'}</button>
-      <GitMergeControls phase={flow?.phase} mergeDisabled={blocked || !built || !['ready','cancelled'].includes(current?.phase ?? '')}
+      <GitMergeControls phase={flow?.phase} mergeDisabled={blocked || !!current?.fix_requested || !built || !['ready','cancelled'].includes(current?.phase ?? '')}
         cancelDisabled={blocked} onMerge={() => void perform('request_merge')} onCancel={() => void perform('cancel_merge')} />
       {current?.phase === 'failed' && <button type="button" disabled={blocked || current.fix_requested} onClick={() => void perform('ask_fix')}>{current.fix_requested ? 'Fix requested' : 'Ask agent to fix · uses one model turn'}</button>}
     </div>}

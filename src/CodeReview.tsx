@@ -84,7 +84,7 @@ function ProjectReview({ backend, cwd, mobile, onClose, onOpenRoom }: Props) {
     </header>
     {error ? <p role="alert" className="cr-empty">{error}</p> : !queue ? <p role="status" className="cr-empty">Loading pull requests…</p>
       : !pr ? <p className="cr-empty">No open pull requests in {queue.repository}.</p>
-      : <PullReview mobile={mobile} key={JSON.stringify([queue.repository, pr.number, pr.head, pr.baseHead])} backend={backend} cwd={cwd} repo={queue.repository} pr={pr} onOpenRoom={onOpenRoom} />}
+      : <PullReview mobile={mobile} key={JSON.stringify([queue.repository, pr.number])} backend={backend} cwd={cwd} repo={queue.repository} pr={pr} onOpenRoom={onOpenRoom} />}
   </section>;
 }
 
@@ -98,7 +98,8 @@ const FilePatch = memo(function FilePatch({ patch, first }: { patch: string; fir
 });
 
 function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom }: Pick<Props, "backend" | "cwd" | "onOpenRoom" | "mobile"> & { repo: string; pr: TriagePull }) {
-  const [diff, setDiff] = useState<TriageDiff | null>(null);
+  const [loaded, setLoaded] = useState<{ head: string; base: string; diff: TriageDiff } | null>(null);
+  const diff = loaded?.head === pr.head && loaded?.base === pr.baseHead ? loaded.diff : null;
   const [readError, setReadError] = useState("");
   const [revision, retry] = useState(0);
   const [mode, edit] = useState<ReviewEvent | "FEEDBACK" | null>(null);
@@ -107,16 +108,16 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom }: Pick<Props, 
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
   const drafts = draftsFor(backend);
-  const draftKey = (event: ReviewEvent | "FEEDBACK") => JSON.stringify([cwd, repo, pr.number, pr.head, pr.baseHead, event]);
-  const noteKey = JSON.stringify([cwd, repo, pr.number, pr.head, pr.baseHead, "note"]);
+  const draftKey = (event: ReviewEvent | "FEEDBACK") => JSON.stringify([cwd, repo, pr.number, event]);
+  const noteKey = JSON.stringify([cwd, repo, pr.number, "note"]);
   const [note, setNote] = useState(() => drafts.get(noteKey) ?? "");
   useEffect(() => {
     let live = true;
-    setDiff(null); setReadError("");
-    triageDiff(backend, cwd, repo, pr.number, pr.head, pr.baseHead).then(value => { if (live) setDiff(value); })
+    setReadError("");
+    triageDiff(backend, cwd, repo, pr.number, pr.head, pr.baseHead).then(value => { if (live) setLoaded({ head: pr.head, base: pr.baseHead, diff: value }); })
       .catch(reason => { if (live) setReadError(String(reason)); });
     return () => { live = false; };
-  }, [backend, cwd, repo, pr.number, pr.head, pr.baseHead, pr.base, pr.updatedAt, revision]);
+  }, [backend, cwd, repo, pr.number, pr.head, pr.baseHead, revision]);
   function compose(event: ReviewEvent | "FEEDBACK") {
     edit(event);
     const saved = drafts.get(draftKey(event));
@@ -140,7 +141,7 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom }: Pick<Props, 
   }
   const flow = pr.workflow;
   const linked = !!flow && !!pr.roomId && flow.head === pr.head && flow.repo.toLowerCase() === repo.toLowerCase()
-    && flow.branch === pr.branch && (!flow.pr || flow.pr === pr.number) && pr.base === "main";
+    && flow.branch === pr.branch && (!flow.pr || flow.pr === pr.number);
   const pending = flow && ["preparing", "checks", "submitting", "cancelling", "syncing"].includes(flow.phase);
   const failed = pr.checks === "failed" || (flow?.phase === "failed" && (flow.local_check_failed || pr.checks !== "passed"));
   const fixAction = flow?.phase === "failed" ? "ask_fix" : "fix_checks";
@@ -173,27 +174,28 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom }: Pick<Props, 
         </>}
     </div>
     <footer className="cr-dock">
-      {mode && <label>{mode === "COMMENT" ? "Comment on" : mode === "FEEDBACK" ? `Feedback for ${flow?.builder} on` : "Request changes on"} {repo} #{pr.number}
+      {mode && <label>{mode === "COMMENT" ? "Comment on" : mode === "FEEDBACK" ? `Feedback for ${flow?.builder ?? "linked agent"} on` : "Request changes on"} {repo} #{pr.number}
         <textarea autoFocus maxLength={16000} value={body} disabled={busy} onChange={e => { setBody(e.target.value); drafts.set(draftKey(mode), e.target.value); }} />
       </label>}
       <div className="cr-actions">
         {!mode && !mobile && <input className="cr-note" aria-label={`Review note for ${repo} #${pr.number}`} placeholder="Write a review note…" maxLength={16000}
           disabled={busy} value={note} onChange={e => { setNote(e.target.value); drafts.set(noteKey, e.target.value); }} />}
-        {mode ? <><button disabled={busy} onClick={() => edit(null)}>Back</button><button className="primary" disabled={busy || !reviewed || !body.trim()} onClick={() => void submit(mode)}>{mode === "COMMENT" ? "Post comment" : mode === "FEEDBACK" ? "Send to agent" : "Request changes"}</button></> : <>
+        {mode ? <><button disabled={busy} onClick={() => edit(null)}>Back</button><button className="primary" disabled={busy || !reviewed || !body.trim() || (mode === "FEEDBACK" && (!linked || flow?.fix_requested))} onClick={() => void submit(mode)}>{mode === "COMMENT" ? "Post comment" : mode === "FEEDBACK" ? "Send to agent" : "Request changes"}</button></> : <>
           <button disabled={busy} onClick={() => compose("COMMENT")}>Comment</button>
           {!pr.viewerIsAuthor && <button disabled={busy} onClick={() => compose("REQUEST_CHANGES")}>Request changes</button>}
-          {linked && !pending && !failed && <button disabled={busy || pr.draft || flow!.fix_requested} onClick={() => compose("FEEDBACK")}>{flow!.fix_requested ? "Fix requested" : `Ask ${flow!.builder} to fix`}</button>}
-          {linked && failed && !pending && <button disabled={busy || !reviewed || flow!.fix_requested} onClick={() => void run(() => actOnWorkflow(backend, pr.roomId!, fixAction, flow!, pr.number))}>
+          {linked && !pending && (!failed || pr.base !== "main") && <button disabled={busy || pr.draft || flow!.fix_requested} onClick={() => compose("FEEDBACK")}>{flow!.fix_requested ? "Fix requested" : `Ask ${flow!.builder} to fix`}</button>}
+          {linked && pr.base === "main" && failed && !pending && <button disabled={busy || !reviewed || flow!.fix_requested} onClick={() => void run(() => actOnWorkflow(backend, pr.roomId!, fixAction, flow!, pr.number))}>
             {flow!.fix_requested ? "Fix requested" : "Ask agent to fix"}
           </button>}
           {(linked || pr.viewerIsAuthor) && <GitMergeControls phase={linked ? flow!.phase : undefined}
             label={pr.base === "main" ? "Merge to main" : "Merge to " + pr.base}
-            mergeDisabled={!linked || busy || failed || !!gitBlocked || !reviewed} cancelDisabled={busy}
+            mergeDisabled={pr.base !== "main" || !linked || busy || failed || !!gitBlocked || !reviewed} cancelDisabled={busy}
             onMerge={() => void run(() => actOnWorkflow(backend, pr.roomId!, "merge_ready", flow!, pr.number))}
             onCancel={() => void run(() => actOnWorkflow(backend, pr.roomId!, "cancel_merge", flow!, pr.number))} />}
           {!pr.viewerIsAuthor && <ReviewActionButton className={linked && !gitBlocked ? "secondary" : "primary"} disabled={busy || !reviewed} onClick={() => void submit("APPROVE")}>Approve</ReviewActionButton>}
         </>}
       </div>
+      {linked && pr.base !== "main" && <small>Deck’s merge workflow targets main. Open this PR on GitHub to merge into {pr.base}.</small>}
       {!linked && pr.viewerIsAuthor && <small>In-app merge requires a Deck thread linked to this PR revision.</small>}
       {linked && !pending && pr.checks !== "passed" && <small>Merge requires passing checks. Current checks: {pr.checks}.</small>}
       {linked && failed && flow!.detail && <details><summary>Show workflow details</summary><pre>{flow!.detail}</pre></details>}

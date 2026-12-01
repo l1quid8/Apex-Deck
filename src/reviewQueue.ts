@@ -29,10 +29,8 @@ async function read(backend: Backend, cwd: string, item: Entry) {
     if (!item.listeners.size) return;
     const queue = await triageQueue(backend, cwd);
     item.snapshot = { queue };
-    item.lastRead = Date.now();
   } catch (error) {
     item.snapshot = { error: String(error) };
-    item.lastRead = Date.now();
   } finally {
     const next = waiting.shift();
     if (next) next(); else active--;
@@ -41,7 +39,9 @@ async function read(backend: Backend, cwd: string, item: Entry) {
 }
 export function refreshReview(backend: Backend, cwd: string) {
   const item = entry(backend, cwd);
-  item.pending ??= read(backend, cwd, item).finally(() => { item.pending = undefined; });
+  if (item.pending) return item.pending;
+  item.lastRead = Date.now();
+  item.pending = read(backend, cwd, item).finally(() => { item.pending = undefined; });
   return item.pending;
 }
 /** A read already in flight may have sampled GitHub before the action completed. */

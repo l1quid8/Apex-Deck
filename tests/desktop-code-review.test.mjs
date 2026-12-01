@@ -11,6 +11,8 @@ function installFixture(backend) {
   // GitHub has cleared a previously blocked workflow.
   let phase = "blocked";
   window.reviewRequired = false;
+  window.diffReads = 0;
+  window.metadata = "first";
   window.reads = [];
   window.writes = [];
   backend.call = async (cmd, args) => {
@@ -18,7 +20,7 @@ function installFixture(backend) {
       window.reads.push(args.root);
       if (args.root === projects[2].path) throw new Error("fatal: not a git repository");
       if (args.root === projects[1].path) return { repository: "fixture/empty", items: [], truncated: false };
-      const item = { number: 7, title: "Fixture PR", roomId: "room", head: checkout.head, branch: checkout.branch,
+      const item = { number: 7, updatedAt: window.metadata, title: window.metadata, roomId: "room", head: window.newHead || checkout.head, branch: checkout.branch,
         base: "main", baseHead: "b".repeat(40), checks: "passed", mergeState: "CLEAN", needsAttention: true,
         additions: 1, deletions: 0, author: "builder", workflow: { ...checkout, phase, pr: 7, detail: "" } };
       if (window.reviewRequired) {
@@ -28,7 +30,10 @@ function installFixture(backend) {
       }
       return { repository: checkout.repo, items: [item], truncated: false };
     }
-    if (cmd === "project_triage_diff") return { text: "+line", truncated: false };
+    if (cmd === "project_triage_diff") {
+      window.diffReads++;
+      return { text: "+line", truncated: false };
+    }
     if (cmd === "project_triage_review") {
       window.approval = args;
       return;
@@ -86,6 +91,18 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     await run("[...document.querySelectorAll('.cr-actions button')].find(b => b.textContent==='Approve').click()");
     await until("window.approval?.event === 'APPROVE'");
     assert.equal(await run("window.approval.number"), 7);
+    await until("document.querySelector('.cr-file') && !document.querySelector('.cr-note').disabled");
+    await run("document.querySelector('.cr-file').open = false; window.before = window.diffReads; window.metadata = 'updated'");
+    await click('[aria-label="Refresh pull requests"]');
+    await until("document.querySelector('.cr-content h2').textContent === 'updated'");
+    assert.equal(await run("window.diffReads"), await run("window.before"));
+    assert.equal(await run("document.querySelector('.cr-file').open"), false);
+    await run("[...document.querySelectorAll('.cr-actions button')].find(b => b.textContent==='Comment').click()");
+    await run("document.querySelector('.cr-dock textarea').focus()");
+    await win.webContents.insertText("Keep this draft");
+    await run("window.newHead = 'c'.repeat(40)");
+    await click('[aria-label="Refresh pull requests"]');
+    await until("window.diffReads > window.before && document.querySelector('.cr-dock textarea')?.value === 'Keep this draft'");
     await run("[...document.querySelectorAll('.ws-name')].find(e=>e.textContent.trim()==='Empty').click()");
     await until("document.querySelector('.cr-empty')?.textContent.includes('fixture/empty')");
     assert.ok(await run("document.querySelector('.rail').getBoundingClientRect().width > 0"));
