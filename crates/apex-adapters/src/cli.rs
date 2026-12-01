@@ -661,6 +661,7 @@ fn random_token() -> String {
         format: OutputFormat,
         prompt: String,
         on_progress: ProgressSink<'_>,
+        approver: &dyn Approver,
     ) -> Result<Reply, ParticipantError> {
         let mut child = self.start(program, args)?;
         let mut stdin = child.stdin.take().expect("stdin was piped");
@@ -681,6 +682,7 @@ fn random_token() -> String {
 
         let cwd = self.cwd.as_ref().map(|dir| dir.to_string_lossy().into_owned());
         let mut reader = EventReader::new(format, cwd);
+        reader.observe_read_restrictions = self.config.access == Access::Read && approver.stop_on_approval();
         let mut decoder = Utf8Chunks::default();
         let mut cleaner = AnsiStripper::default();
         let mut buffer = [0u8; 4096];
@@ -697,6 +699,7 @@ fn random_token() -> String {
             }
             let text = clean(decoder.push(&buffer[..read]));
             let steps=reader.push(&text);
+            if let Some(action) = reader.restricted_action.take() { approver.access_denied(action); }
             if self.tools_disabled && reader.has_native_action() {
                 child.terminate_tree().await.map_err(ParticipantError::CleanupIncomplete)?;
                 return Err(ParticipantError::Failed("Model-only provider attempted a native action; turn refused".into()));
@@ -706,6 +709,7 @@ fn random_token() -> String {
         let tail = clean(decoder.finish());
         let mut steps=reader.push(&tail);
         steps.extend(reader.finish());
+        if let Some(action) = reader.restricted_action.take() { approver.access_denied(action); }
         if self.tools_disabled && reader.has_native_action() {
             child.terminate_tree().await.map_err(ParticipantError::CleanupIncomplete)?;
             return Err(ParticipantError::Failed("Model-only provider attempted a native action; turn refused".into()));
@@ -1305,7 +1309,7 @@ impl Participant for CliParticipant {
             if matches!(&self.config.backend, Backend::Agent { tool: AgentTool::Grok, .. }) {
                 let root = self.cwd.as_deref().and_then(grok_images::session_root);
                 let before = root.as_deref().map(grok_images::pictures_in).unwrap_or_default();
-                let mut reply = self.run(program, &args, format, prompt, on_progress).await?;
+                let mut reply = self.run(program, &args, format, prompt, on_progress, &approver).await?;
                 if let Some(root) = &root {
                     let pictures = grok_images::new_pictures(&before, &grok_images::pictures_in(root));
                     events::attach_images(&mut reply.text, &pictures);
@@ -1313,9 +1317,9 @@ impl Participant for CliParticipant {
                 return Ok(reply);
             }
             if matches!(&self.config.backend, Backend::Agent { tool: AgentTool::Gemini, .. }) && program != "gemini" {
-                return self.run(program, &args, format, crate::presets::agy_stdin_line(&prompt), on_progress).await;
+                return self.run(program, &args, format, crate::presets::agy_stdin_line(&prompt), on_progress, &approver).await;
             }
-            self.run(program, &args, format, prompt, on_progress).await
+            self.run(program, &args, format, prompt, on_progress, &approver).await
         };
         let turn = async {
             if let Some(bridge) = &bridge {

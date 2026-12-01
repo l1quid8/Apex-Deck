@@ -506,6 +506,7 @@ impl ClaudeProcess {
         send_prompt(&mut self.stdin, &message).await?;
 
         let mut reader = EventReader::new(OutputFormat::ClaudeStream, cwd);
+        reader.observe_read_restrictions = approver.stop_on_approval();
         // Set once the reply is written but helper agents it started are still
         // working. Their results arrive as a follow-up turn, which only happens
         // while the program's input stays open.
@@ -646,6 +647,7 @@ impl ClaudeProcess {
                 }
             }
             report(reader.push(&format!("{line}\n")), on_progress);
+            if let Some(action) = reader.restricted_action.take() { approver.access_denied(action); }
         }
         report(reader.finish(), on_progress);
         if gave_up {
