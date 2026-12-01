@@ -7361,13 +7361,14 @@ done
     #[test]
     fn next_steps_are_skipped_while_a_merge_is_in_flight() {
         let (host, runtime, data) = host("next-steps-merge");
-        let path = crate::authority_file::fixture_path(&data.join("thread-git-v1.json"));
-        let ledger = serde_json::json!({"version":1,"rooms":{"r":{
-            "root":"/fixture","branch":"fix/fixture","repo":"test/repo","head":"a".repeat(40),
-            "builder":"null","builder_model":"scripted","reviewer":null,"phase":"checks",
-            "generation":1,"pr":42,"detail":"","pushed":true,"fix_requested":false
-        }}});
-        std::fs::write(path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+        let mut workflow = crate::thread_git::Workflow::draft(
+            "/fixture".into(), "fix/fixture".into(), "test/repo".into(), "a".repeat(40), "null".into(),
+        );
+        workflow.phase = crate::thread_git::Phase::Checks;
+        workflow.generation = 1;
+        workflow.pr = Some(42);
+        workflow.pushed = true;
+        host.thread_git.put("r", workflow).unwrap();
         assert!(host.thread_git.get("r").unwrap().unwrap().pending());
         assert_no_next_steps(&host, &runtime, "r",
             "I prepared the requested changes and confirmed the layout still fits on a narrow screen.");
@@ -8267,12 +8268,12 @@ done
     fn task_start_needs_an_agent_mid_turn_at_full_with_plan_off() {
         let (host, runtime, data) = host("task-start-admission");
         // The thread's saved merge workflow for that branch, read with no GitHub call.
-        let ledger = serde_json::json!({"version":1,"rooms":{"r":{
-            "root":"/elsewhere","branch":"fix/alert-timer","repo":"test/repo","head":"a".repeat(40),
-            "builder":"a","builder_model":"","reviewer":null,"phase":"ready",
-            "generation":0,"pr":42,"detail":"","pushed":true,"fix_requested":false
-        }}});
-        std::fs::write(crate::authority_file::fixture_path(&data.join("thread-git-v1.json")), serde_json::to_vec(&ledger).unwrap()).unwrap();
+        let mut workflow = crate::thread_git::Workflow::draft(
+            "/elsewhere".into(), "fix/alert-timer".into(), "test/repo".into(), "a".repeat(40), "a".into(),
+        );
+        workflow.pr = Some(42);
+        workflow.pushed = true;
+        host.thread_git.put("r", workflow).unwrap();
         let repo = crate::task_branches::fixture::Repo::new();
         let mut full = scripted("a", &[]);
         full.access = apex_core::Access::Full;
