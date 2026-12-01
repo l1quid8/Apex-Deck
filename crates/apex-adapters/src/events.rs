@@ -2956,6 +2956,9 @@ mod tests {
         assert!(!reader.turn_over() && !reader.failed());
     }
 
+    const GROK_TOOL_FAILURES_FIXTURE: &str =
+        include_str!("../tests/fixtures/work_steps/grok_live_tool_failures.jsonl");
+
     #[test]
     fn native_progress_fixtures_follow_the_shared_contract() {
         let cases = [
@@ -2963,6 +2966,7 @@ mod tests {
             ("Codex", OutputFormat::CodexServer, CODEX_FIXTURE, 1, true, &[][..]),
             ("Antigravity", OutputFormat::AntigravityStream, include_str!("../tests/fixtures/work_steps/gemini_turn.jsonl"), 1, false, &["update_steps"][..]),
             ("Grok", OutputFormat::GrokStream, GROK_FIXTURE, 2, true, &["todo_write"][..]),
+            ("Grok tool failures", OutputFormat::GrokStream, GROK_TOOL_FAILURES_FIXTURE, 0, false, &["todo_write"][..]),
         ];
         for (provider, format, fixture, helper_count, has_checklist, checklist_tools) in cases {
             let mut reader = EventReader::new(format, None);
@@ -3056,6 +3060,28 @@ mod tests {
     }
 
     #[test]
+    fn grok_live_tool_failures_show_readable_results() {
+        let (steps, _) = read(OutputFormat::GrokStream, &[GROK_TOOL_FAILURES_FIXTURE]);
+        let rows = work(&steps);
+        for (label, status, exit_code, output) in [
+            ("Grep zzzqqqnomatch", StepStatus::Done, Some(1), Some("No matches found")),
+            ("Edit a.txt", StepStatus::Failed, None, Some("The string to replace was not found in the file")),
+            ("grep zzzqqqnomatch a.txt", StepStatus::Failed, Some(1), None),
+            ("sleep 2 && echo bgdone", StepStatus::Done, None, Some("Background task cfcdc486-42ff-46cb-bb8c-b6ded10f7029 started")),
+            ("get_command_or_subagent_output", StepStatus::Done, Some(0), Some("bgdone")),
+        ] {
+            let row = rows.iter().find(|row| row.label == label)
+                .unwrap_or_else(|| panic!("Missing {label}"));
+            assert_eq!((row.status, row.exit_code), (status, exit_code), "{label}");
+            match output {
+                Some(needle) => assert!(row.output.as_deref().is_some_and(|text| text.starts_with(needle)), "{row:?}"),
+                None => assert_eq!(row.output, None, "{label}"),
+            }
+        }
+        assert!(changes(&steps).is_empty());
+    }
+
+    #[test]
     fn grok_refused_edit_preserves_the_permission_request_without_a_file_change() {
         let stream = concat!(
             r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"edit","name":"search_replace","input":{"file_path":"/work/project/a.txt","old_string":"before","new_string":"after"}}]}}"#, "\n",
@@ -3105,8 +3131,8 @@ mod tests {
             (
                 "grep",
                 serde_json::json!({"pattern":"missing"}),
-                serde_json::json!({"type":"GrepSearch","stdout":[255],"exit_code":1}),
-                Some(1),
+                serde_json::json!({"type":"GrepSearch","stdout":[255],"exit_code":2}),
+                Some(2),
                 "�",
             ),
         ] {

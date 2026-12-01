@@ -281,7 +281,10 @@ pub(crate) fn grok_output(raw: &str) -> (String, Option<i32>, bool) {
     let Ok(result) = serde_json::from_str::<Value>(raw) else {
         return (raw.to_string(), None, false);
     };
-    let code = result["exit_code"].as_i64().and_then(|code| i32::try_from(code).ok());
+    let exit_code = |result: &Value| {
+        result["exit_code"].as_i64().and_then(|code| i32::try_from(code).ok())
+    };
+    let code = exit_code(&result);
     match result["type"].as_str() {
         Some("Bash") => {
             let output = result["output_for_prompt"].as_str().map(|text| {
@@ -307,14 +310,22 @@ pub(crate) fn grok_output(raw: &str) -> (String, Option<i32>, bool) {
                 .and_then(|wrapped| wrapped.split_once("\">\n"))
                 .and_then(|(_, body)| body.strip_suffix("\n</workspace_result>"))
                 .unwrap_or(output);
-            (matches.to_string(), code, code.is_some_and(|code| code != 0))
+            (matches.to_string(), code, code.is_some_and(|code| code >= 2))
+        }
+        Some("TaskOutput") => {
+            let task = &result["Result"];
+            let code = exit_code(task);
+            let output = task["output"].as_str().unwrap_or(raw);
+            (output.to_string(), code, code.is_some_and(|code| code != 0))
         }
         kind => {
             let output = match kind {
                 Some("ReadFile") => result["FileContent"]["raw_output"].as_str()
                     .or_else(|| result["FileNotFound"].as_str()),
-                Some("SearchReplace") => result["EditsApplied"]["tool_output_for_prompt_concise"].as_str(),
+                Some("SearchReplace") => result["EditsApplied"]["tool_output_for_prompt_concise"].as_str()
+                    .or_else(|| result["NoMatchesFound"]["message"].as_str()),
                 Some("ListDir" | "WebFetch") => result["Content"]["content"].as_str(),
+                Some("BackgroundTaskStarted") => result["summary"].as_str(),
                 Some("Text") => result["text"].as_str(),
                 _ => None,
             };
