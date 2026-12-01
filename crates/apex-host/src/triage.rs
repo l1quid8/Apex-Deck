@@ -2,6 +2,7 @@
 use crate::git_changes::git;
 use crate::thread_git::{check_state_passed, repository, Phase, Workflow, FAILED_CHECK_STATES};
 use crate::Host;
+use futures::{stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -61,9 +62,10 @@ const QUERY: &str = r#"query($owner:String!, $name:String!, $requested:String!) 
         author { login } viewerDidAuthor isDraft reviewDecision mergeStateStatus updatedAt
         comments { totalCount } additions deletions
         commits(last:1) { nodes { commit { statusCheckRollup {
-          state
+          id state
           contexts(first:100) {
             totalCount checkRunCountsByState { state count } statusContextCountsByState { state count }
+            pageInfo { hasNextPage endCursor }
             nodes { ... on CheckRun { name conclusion } ... on StatusContext { context state } }
           }
         } } } }
@@ -75,17 +77,53 @@ const QUERY: &str = r#"query($owner:String!, $name:String!, $requested:String!) 
   }
 }"#;
 
-/// Keep one sampled failure name per PR before the CLI's output reaches the host limit.
+const CHECK_PAGE_QUERY: &str = r#"query($id:ID!, $cursor:String!) {
+  node(id:$id) { ... on StatusCheckRollup { contexts(first:100,after:$cursor) {
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on CheckRun { name conclusion } ... on StatusContext { context state } }
+  } } }
+}"#;
+
+// Keep one failure name per page before the CLI's output reaches the host limit.
+const PROJECT_CHECK_PAGE: &str = r#".firstFailedName = (
+    first(.nodes[] | (.conclusion // .state) as $state |
+      select($failed | index($state)) | (.name // .context)) // null
+  ) | del(.nodes)"#;
+
 fn queue_projection() -> String {
     format!(r#"{failed} as $failed |
       .data.repository.pullRequests.nodes[] |= (
         .bodyText |= .[:512] |
-        (.commits.nodes[].commit.statusCheckRollup | select(. != null) | .contexts) |= (
-          .firstFailedName = (first(.nodes[] | (.conclusion // .state) as $state |
-            select($failed | index($state)) | (.name // .context)) // null) |
-          del(.nodes)
-        )
+        (.commits.nodes[].commit.statusCheckRollup | select(. != null) | .contexts) |= ({PROJECT_CHECK_PAGE})
       )"#, failed = json!(FAILED_CHECK_STATES))
+}
+
+fn next_cursor(page: &Value) -> Option<&str> {
+    let info = &page["pageInfo"];
+    if info["hasNextPage"] == true { info["endCursor"].as_str() } else { None }
+}
+
+async fn later_failure_name<F, Fut>(rollup: &Value, mut read_page: F) -> Option<String>
+where
+    F: FnMut(String, String) -> Fut,
+    Fut: std::future::Future<Output = Option<Value>>,
+{
+    let contexts = &rollup["contexts"];
+    let mut cursor = next_cursor(contexts)?.to_owned();
+    if contexts["firstFailedName"].is_string() || check_details(rollup)?["failed"] == 0 {
+        return None;
+    }
+    let id = rollup["id"].as_str()?;
+    // The ID pins every follow-up to the original commit. Limit the scan to
+    // the number of pages in the original reading if runs change meanwhile.
+    for _ in 1..contexts["totalCount"].as_u64()?.div_ceil(100) {
+        let page = read_page(id.to_owned(), cursor).await?;
+        if let Some(name) = page["firstFailedName"].as_str() {
+            return Some(name.to_owned());
+        }
+        cursor = next_cursor(&page)?.to_owned();
+    }
+    None
 }
 
 fn check_details(rollup: &Value) -> Option<Value> {
@@ -254,6 +292,15 @@ impl Host {
         Ok(text)
     }
 
+    async fn triage_check_page(&self, root: &Path, id: String, cursor: String) -> Option<Value> {
+        let projection = format!("{} as $failed | .data.node.contexts | {PROJECT_CHECK_PAGE}", json!(FAILED_CHECK_STATES));
+        let page = self.github(root, &[
+            "api", "--hostname", "github.com", "graphql", "-f", &format!("query={CHECK_PAGE_QUERY}"),
+            "-f", &format!("id={id}"), "-f", &format!("cursor={cursor}"), "--jq", &projection,
+        ]).await.ok()?;
+        serde_json::from_str(&page).ok()
+    }
+
     async fn triage_comments(
         &self,
         root: &Path,
@@ -331,8 +378,18 @@ impl Host {
             .await?;
         let response: Value = serde_json::from_str(&result).map_err(|e| e.to_string())?;
         let connection = &response["data"]["repository"]["pullRequests"];
-        let pulls: Vec<Pull> = serde_json::from_value(connection["nodes"].clone())
+        let mut pulls: Vec<Pull> = serde_json::from_value(connection["nodes"].clone())
             .map_err(|e| format!("Invalid pull request response: {e}"))?;
+        let checkout = root.as_path();
+        let names = stream::iter(&mut pulls).for_each_concurrent(4, |pr| async move {
+            if let Some(rollup) = pr.commits.pointer_mut("/nodes/0/commit/statusCheckRollup") {
+                if let Some(name) = later_failure_name(rollup, |id, cursor| self.triage_check_page(checkout, id, cursor)).await {
+                    rollup["contexts"]["firstFailedName"] = Value::String(name);
+                }
+            }
+        });
+        // Follow-up failures and slow responses must leave the complete counts available.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(8), names).await;
         let requested = response["data"]["search"]["nodes"]
             .as_array()
             .ok_or("Missing review requests")?
@@ -649,6 +706,32 @@ mod tests {
         rollup["contexts"]["totalCount"] = json!(102);
         assert!(check_details(&rollup).is_none());
         assert!(check_details(&Value::Null).is_none());
+    }
+
+    #[tokio::test]
+    async fn failure_after_first_page_uses_original_rollup_and_stops_at_first_name() {
+        let mut rollup = json!({"id":"original-commit-rollup", "contexts":{
+            "totalCount":225, "checkRunCountsByState":[{"state":"SUCCESS","count":223},{"state":"FAILURE","count":2}],
+            "statusContextCountsByState":[], "firstFailedName":null,
+            "pageInfo":{"hasNextPage":true,"endCursor":"after-first-100"}
+        }});
+        let mut calls = Vec::new();
+        let name = later_failure_name(&rollup, |id, cursor| {
+            calls.push((id, cursor));
+            std::future::ready(Some(json!({
+                "firstFailedName":"menu-pos.test", "pageInfo":{"hasNextPage":true,"endCursor":"after-200"}
+            })))
+        }).await;
+        assert_eq!(name.as_deref(), Some("menu-pos.test"));
+        assert_eq!(calls, [("original-commit-rollup".into(), "after-first-100".into())]);
+
+        let unavailable = later_failure_name(&rollup, |_, _| std::future::ready(None)).await;
+        assert!(unavailable.is_none());
+        assert_eq!(check_details(&rollup).unwrap()["failed"], 2);
+        rollup["contexts"]["firstFailedName"] = json!("already known");
+        assert!(later_failure_name(&rollup, |_, _| -> std::future::Ready<Option<Value>> {
+            panic!("a sampled failure must not request another page")
+        }).await.is_none());
     }
 
     #[test]
