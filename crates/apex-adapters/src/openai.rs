@@ -467,11 +467,12 @@ impl Participant for OpenAiCompatParticipant {
                 // and say so, so it doesn't pretend. Only a reply that names
                 // tools as unsupported lands here; any other 400 fails the
                 // turn with its own message below.
-                if turn.is_some() && round == 0 && matches!(status.as_u16(), 400 | 404 | 422 | 501) && refuses_tools(&lower) {
+                if turn.is_some() && (signed || round == 0) && matches!(status.as_u16(), 400 | 404 | 422 | 501) && refuses_tools(&lower) {
                     let now = Instant::now();
                     let off = cooldown_after_error(*self.tools_off_until.lock().unwrap(), status.as_u16(), &lower, now);
                     *self.tools_off_until.lock().unwrap() = off;
                     if signed {
+                        if let Some(turn) = turn.as_mut() { turn.finish().await; }
                         return Err(ParticipantError::NotConfigured(format!(
                             "Signed print grants require tool calling, which {model} rejected."
                         )));
@@ -1554,7 +1555,11 @@ done
                 apex_core::Decision::Reject
             }
         }
-        let grant = Granted(apex_core::PrintScope::parse(&["edit:*.txt".into()]).unwrap());
+        let temp = crate::attachments::Staged::new().unwrap();
+        let grant = Granted(
+            apex_core::PrintScope::parse(&["edit:*.txt".into()])
+                .unwrap().in_folder(temp.dir.canonicalize().unwrap()),
+        );
         let refusal = (400, "tool calling is not supported for this model".to_string());
         let (requests, result) = scripted_turn_with_tools(
             "grant-tool-rejection", false, vec![refusal.clone()], Some((&grant, None)),
@@ -1562,6 +1567,16 @@ done
         assert!(result.unwrap_err().to_string().contains("require tool calling"));
         assert_eq!(requests.len(), 1);
         assert!(requests[0]["tools"].is_array());
+
+        let list_call = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"list","type":"function",
+            "function":{"name":"list_dir","arguments":"{}"}}]}}]});
+        let (requests, result) = scripted_turn_with_tools(
+            "grant-later-tool-rejection", false,
+            vec![(200, format!("data: {list_call}\n\ndata: [DONE]\n\n")), refusal.clone()],
+            Some((&grant, None)),
+        ).await;
+        assert!(result.unwrap_err().to_string().contains("require tool calling"));
+        assert_eq!(requests.len(), 2);
 
         let cooldown = Some(Instant::now() + TOOLS_RETRY_AFTER);
         let (requests, result) = scripted_turn_with_tools(
