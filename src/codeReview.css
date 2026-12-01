@@ -68,3 +68,30 @@
 .code-review.mobile .cr-picker { left: 0; width: 100%; box-sizing: border-box; max-height: 60dvh; background: #181818; border-radius: 0 0 20px 20px; padding: 12px 16px; }
 .cr-picker-tools { display: flex; justify-content: space-between; }
 .cr-picker-tools button { width: auto; }
+
+.cr-stats { white-space: nowrap; font: 12px ui-monospace, monospace; }
+.cr-stats b { font-weight: 500; color: #86efac; }
+.cr-stats b + b { color: #fca5a5; }
+.cr-file summary .cr-stats { float: right; margin-left: 8px; }
+.cr-file summary { display: flow-root list-item; }
+.cr-file .diff-line.meta { color: #7dd3fc; background: #38bdf814; }
+.cr-state { margin-left: auto; border-radius: 999px; padding: 3px 8px; background: #26222e; color: #ded2f9; font: 11px system-ui; }
+.cr-check-pending { color: #f7b74f; }
+.cr-check-unknown { color: #b2b2b2; }
+.cr-dot, .cr-check::before { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.cr-dot { margin-top: 4px; flex: none; }
+.cr-check::before { content: ""; margin-right: 5px; }
+.cr-picker .cr-pick-card { display: flex; gap: 10px; border: 1px solid var(--line); border-radius: 16px; padding: 11px 13px; margin-bottom: 6px; }
+.cr-picker .cr-pick-card[aria-current=true] { border-color: #715799; background: #211b2c; color: white; }
+.cr-picker .cr-pick-card span { margin: 0; color: inherit; }
+.cr-pick-body { display: grid; gap: 4px; min-width: 0; flex: 1; }
+.cr-picker .cr-pick-head { display: flex; gap: 6px; justify-content: space-between; color: #c4b5fd; font: 12px ui-monospace, monospace; }
+.cr-pick-body small { color: var(--muted); }
+.cr-picker .cr-filters button, .cr-picker-tools button { border: 1px solid var(--line); border-radius: 999px; padding-inline: 10px; font-size: 12px; }
+.cr-filters button[aria-pressed=true] { border-color: #715799; color: #ede9fe; background: #241f35; }
+.cr-picker-tools { margin-bottom: 8px; }
+.code-review.mobile .cr-picker { background: #111; }
+.code-review.mobile .cr-pick-card:not([aria-current=true]) { background: #181818; }
+.cr-feedback h3 { font-size: 13px; color: var(--muted); }
+.cr-feedback p { padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; }
+.cr-feedback p strong { display: block; margin-bottom: 4px; }

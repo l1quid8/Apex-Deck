@@ -86,11 +86,16 @@ function ProjectReview({ backend, cwd, mobile, onClose, onSwitchProject, onOpenR
             <button key={label} aria-pressed={filter === label} onClick={() => setFilter(label)}>{label}</button>)}
         </div>
         {!filtered.length && <p>No matching pull requests.</p>}
-        {[true, false].map(needs => {
-          const rows = filtered.filter(item => item.needsAttention === needs);
-          return rows.length > 0 && <section key={String(needs)}><strong>{needs ? "Needs you" : "Other open pull requests"}</strong>
-            {rows.map(item => <button key={item.number} aria-current={item.number === pr.number} onClick={() => pick(item.number)}>
-              <span>#{item.number}</span>{item.title}
+        {[true, false].map(ready => {
+          const rows = filtered.filter(item => readyForMerge(item) === ready);
+          return rows.length > 0 && <section key={String(ready)}><strong>{ready ? "Ready to merge" : "Needs attention"}</strong>
+            {rows.map(item => <button className="cr-pick-card" key={item.number} aria-current={item.number === pr.number} onClick={() => pick(item.number)}>
+              <i className={`cr-dot cr-check-${item.checks}`} aria-label={`Checks ${item.checks}`} />
+              <span className="cr-pick-body">
+                <span className="cr-pick-head">{queue?.repository} #{item.number}<Stats added={item.additions} deleted={item.deletions} /></span>
+                <span className="cr-pick-title">{item.title}</span>
+                <small>@{item.author} {updateAge(item.updatedAt)}</small>
+              </span>
             </button>)}</section>;
         })}
         {queue?.truncated && <p>Showing the most recent open pull requests.</p>}
@@ -103,12 +108,36 @@ function ProjectReview({ backend, cwd, mobile, onClose, onSwitchProject, onOpenR
   </section>;
 }
 
-// Mount the line-by-line renderer only for expanded files.
-const FilePatch = memo(function FilePatch({ patch, first }: { patch: string; first: boolean }) {
+function readyForMerge(pr: TriagePull) {
+  return !pr.draft && pr.checks === "passed" && pr.mergeState === "CLEAN"
+    && !["REVIEW_REQUIRED", "CHANGES_REQUESTED"].includes(pr.review)
+    && !pr.workflow?.fix_requested && !pr.workflow?.local_check_failed;
+}
+
+function updateAge(date: string) {
+  const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(date)) / 60000));
+  if (!Number.isFinite(minutes)) return "";
+  if (minutes < 1) return "· just now";
+  if (minutes < 60) return `· ${minutes}m ago`;
+  if (minutes < 1440) return `· ${Math.floor(minutes / 60)}h ago`;
+  return `· ${Math.floor(minutes / 1440)}d ago`;
+}
+
+function Stats({ added, deleted }: { added: number; deleted: number }) {
+  return <span className="cr-stats"><b>+{added}</b> <b>−{deleted}</b></span>;
+}
+
+// Count only lines in the unified hunks. Keep metadata-only changes readable.
+const FilePatch = memo(function FilePatch({ patch, first, partial }: { patch: string; first: boolean; partial: boolean }) {
   const [open, setOpen] = useState(first);
-  const title = patch.match(/^\+\+\+ b\/(.+)$/m)?.[1] ?? patch.match(/^--- a\/(.+)$/m)?.[1] ?? patch.split("\n", 1)[0];
+  const hunk = patch.search(/^@@ /m);
+  const header = hunk < 0 ? patch : patch.slice(0, hunk);
+  const content = hunk < 0 ? patch.replace(/^diff --git .*\n?|^index .*\n?/gm, "") : patch.slice(hunk);
+  const title = header.match(/^\+\+\+ b\/(.+)$/m)?.[1] ?? header.match(/^--- a\/(.+)$/m)?.[1]
+    ?? header.match(/^rename to (.+)$/m)?.[1] ?? header.match(/^diff --git .* b\/(.+)$/m)?.[1] ?? header.split("\n", 1)[0];
   return <details className="cr-file" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>{title}</summary>{open && <Diff text={patch} />}
+    <summary>{title}{hunk >= 0 && !partial && <Stats added={content.match(/^\+/gm)?.length ?? 0} deleted={content.match(/^-/gm)?.length ?? 0} />}</summary>
+    {open && <Diff text={content} />}
   </details>;
 });
 
@@ -176,7 +205,7 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
   });
   return <>
     <div className="cr-content" role="region" aria-label="Pull request diff">
-      <div className="cr-meta cr-reference">{repo} · <button title="Open pull request on GitHub" onClick={() => void backend.openTarget(`https://github.com/${repo}/pull/${pr.number}`, null, false).catch(reason => setStatus(String(reason)))}>#{pr.number} ↗</button> · {pr.author}</div>
+      <div className="cr-meta cr-reference">{repo} · <button title="Open pull request on GitHub" onClick={() => void backend.openTarget(`https://github.com/${repo}/pull/${pr.number}`, null, false).catch(reason => setStatus(String(reason)))}>#{pr.number} ↗</button> · @{pr.author}<span className="cr-state">{pr.draft ? "Draft" : pr.workflow?.fix_requested ? "Fix requested" : pr.review === "APPROVED" ? "Approved" : pr.review === "CHANGES_REQUESTED" ? "Changes requested" : pr.review === "REVIEW_REQUIRED" || pr.needsAttention ? "Needs review" : "Open"}</span></div>
       <h2>{pr.title}</h2>
       <div className="cr-meta"><code>{pr.branch} → {pr.base}</code> <span className={`cr-check cr-check-${pr.checks}`}>Checks {pr.checks}</span> <span className="plus">+{pr.additions}</span> <span className="minus">−{pr.deletions}</span>
         {pr.roomId && onOpenRoom && <button onClick={() => onOpenRoom(pr.roomId!)}>Open thread ↗</button>}
@@ -184,9 +213,9 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
       {readError ? <p role="alert">{readError} <button onClick={() => retry(n => n + 1)}>Retry diff</button></p> :
         !diff ? <p role="status">Reading diff…</p> : <>
           {mobile && patches.length > 0 && <h3 className="cr-files-label">Changed files · {patches.length}{diff.truncated ? "+" : ""}</h3>}
-          {patches.length ? patches.map((patch, i) => <FilePatch key={i} patch={patch} first={i === 0} />) : <p>No patch for this revision.</p>}
+          {patches.length ? patches.map((patch, i) => <FilePatch key={i} patch={patch} first={i === 0} partial={diff.truncated && i === patches.length - 1} />) : <p>No patch for this revision.</p>}
           {diff.truncated && <p>Large diff. The preview shows part of this change.</p>}
-          {!!diff.comments?.length && <details className="cr-feedback"><summary>Recent PR feedback</summary>{diff.comments.map((comment,i) => <p key={i}><strong>{comment.author}</strong> {comment.body}</p>)}</details>}
+          {!!diff.comments?.length && <section className="cr-feedback"><h3>Recent activity</h3>{diff.comments.map((comment,i) => <p key={i}><strong>{comment.author}</strong> {comment.body}</p>)}</section>}
         </>}
     </div>
     <footer className="cr-dock">
