@@ -24,6 +24,11 @@ export interface PairingPreview {
   os: string;
 }
 
+// The dev scheme selects the iOS app. Native pairing reads the original invitation format.
+function invitationLink(text: string): string {
+  return text.trim().replace(/^apexdeck-dev:\/\/pair\?p=/, PREFIXES[0]);
+}
+
 function base64url(text: string): string {
   const padded = text.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(text.length / 4) * 4, "=");
   const binary = atob(padded);
@@ -35,7 +40,7 @@ function base64url(text: string): string {
  * a sentence for the person when it isn't one of ours or has expired.
  */
 export function parsePairingLink(text: string, nowS = Date.now() / 1000): PairingPreview {
-  const trimmed = text.trim();
+  const trimmed = invitationLink(text);
   const prefix = PREFIXES.find((candidate) => trimmed.startsWith(candidate));
   if (!prefix) throw new Error(NOT_OURS);
   let wire: Record<string, unknown>;
@@ -99,7 +104,7 @@ export function startPairing(plugin: RemotePlugin, link: string, label: string, 
     onState(state);
   };
   onState({ kind: "dialing" });
-  plugin.pair(link, label).then((h) => {
+  plugin.pair(invitationLink(link), label).then((h) => {
     handle = h;
     if (cancelled) {
       void plugin.pairCancel(h).catch(() => {});

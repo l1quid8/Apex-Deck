@@ -52,12 +52,13 @@ test('an unreachable Mac does not pause a server thread, and a refused send keep
   assert.equal(threadSend(links, 'hetzner', '', 1).enabled, true);
 });
 
-test('a new thread needs both the Mac and the machine it runs on', () => {
+test('a new thread needs only the machine it runs on', () => {
   const asleep = { id: 'local', name: "Tyler's MacBook", kind: 'mac', status: 'offline' };
   const up = { id: 'hetzner', name: 'Hetzner-EU', kind: 'server', status: 'online' };
-  assert.match(newThreadGate(asleep, up).reason, /reconnects/);
-  assert.equal(newThreadGate({ ...asleep, status: 'online' }, up).ok, true);
-  assert.equal(newThreadGate(undefined, up).ok, false);
+  assert.match(newThreadGate(asleep).reason, /reconnects/);
+  assert.equal(newThreadGate(up).ok, true);
+  assert.match(newThreadGate(up, true).reason, /Update Deck on Hetzner-EU/);
+  assert.equal(newThreadGate(undefined).ok, false);
 });
 
 test('titles drop tool names, approvals name a server copy only on a server, and an empty draft is reused', () => {
@@ -158,7 +159,7 @@ test('a machine that refuses the token says so instead of looking offline', () =
   const refused = { id: 'local', name: "Tyler's MacBook", kind: 'mac', status: 'offline', problem: words };
   assert.equal(downLine(refused), words);
   assert.equal(threadSend([refused], 'local', 'hi').reason, words);
-  assert.equal(newThreadGate(refused, refused).reason, words);
+  assert.equal(newThreadGate(refused).reason, words);
   assert.equal(downLine({ ...refused, problem: undefined }), "Paused while Tyler's MacBook reconnects");
   assert.equal(refusalLine('Apex-Terminal', 'this daemon speaks protocol 3, not 2.'), 'Apex-Terminal turned this phone away: this daemon speaks protocol 3, not 2.');
 });

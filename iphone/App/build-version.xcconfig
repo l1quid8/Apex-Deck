@@ -1,0 +1,2 @@
+// Shared by local dev builds and the regular TestFlight archive.
+CURRENT_PROJECT_VERSION = 61

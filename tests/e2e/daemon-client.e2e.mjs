@@ -6,8 +6,11 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { DaemonClient } from '../../src/daemon/client.ts';
+import { resolveDraftRoster, workDraftRoster, draftAgents } from '../../src/phone/agentEdit.ts';
+import { parseChatProfiles } from '../../src/chatCatalog.ts';
 import { socketLink } from './link.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -25,9 +28,9 @@ async function until(what, test, ms = 20_000) {
 }
 
 /** `serve --exit-on-stdin-close` on `data`; ready once daemon.json exists. */
-async function serve(data) {
+async function serve(data, env = process.env) {
   fs.rmSync(path.join(data, 'daemon.json'), { force: true });
-  const child = spawn(BIN, ['serve', '--exit-on-stdin-close', '--data-dir', data], { stdio: ['pipe', 'ignore', 'pipe'] });
+  const child = spawn(BIN, ['serve', '--exit-on-stdin-close', '--data-dir', data], { stdio: ['pipe', 'ignore', 'pipe'], env });
   let stderr = '';
   child.stderr.on('data', (d) => { stderr += d; });
   let exited = null;
@@ -89,6 +92,83 @@ test('a client chats, resumes after a drop mid-turn, and is told to resync after
   await daemon.stop();
   daemon = await serve(data);
   await until('the resync', () => statuses.at(-1) === 'resync');
+});
+
+test('VPS first send uses its saved credential with the Mac offline and its roster cached', { timeout: 30000 }, async t => {
+  const data = fs.mkdtempSync('/tmp/ade-vps-');
+  const daemon = await serve(data, { ...process.env, DECK_TEST_PROFILE_KEY: 'fixture-token' });
+  const phone = new DaemonClient(() => socketLink(path.join(data, 'daemon.sock')));
+  let authenticatedPosts = 0;
+  const provider = http.createServer((req, res) => {
+    req.resume();
+    if (req.headers.authorization !== 'Bearer fixture-token') {
+      res.writeHead(401).end();
+    } else if (req.method === 'POST') {
+      authenticatedPosts++;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end('data: {"choices":[{"delta":{"content":"Authenticated reply"}}]}\n\ndata: [DONE]\n\n');
+    } else {
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ data: [{ id: 'fixture' }] }));
+    }
+  });
+  t.after(async () => {
+    phone.close();
+    provider.closeAllConnections();
+    await new Promise(resolve => provider.close(resolve));
+    await daemon.stop();
+    fs.rmSync(data, { recursive: true, force: true });
+  });
+  await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve));
+  const welcome = await phone.start();
+  assert.ok(welcome.capabilities.includes('work_profile_ids_v1'));
+  const backend = { kind: 'open_ai_compatible', base_url: `http://127.0.0.1:${provider.address().port}/v1`, model: 'fixture', api_key_env: 'DECK_TEST_PROFILE_KEY' };
+  fs.writeFileSync(path.join(data, 'saved-chats-v1', 'session.json'), JSON.stringify({ version: 1, profiles: [{ id: 'api', display_name: 'API', backend }] }));
+  const { profiles } = await phone.call('chat_profiles');
+  assert.equal(profiles[0].chatOk, true);
+  assert.equal(profiles[0].profile.backend.api_key_env, null);
+  const cachedMac = [{ id: 'api', display_name: 'Mac API', backend: { ...backend, api_key_env: 'MAC_ONLY_KEY' } }];
+  const redacted = profiles.map(row => row.profile);
+  assert.deepEqual(resolveDraftRoster('vps', cachedMac, null), { profileHostId: 'vps', profiles: [] });
+  assert.deepEqual(resolveDraftRoster('vps', cachedMac, { hostId: 'another-vps', profiles: redacted }).profiles, []);
+  const selected = draftAgents(resolveDraftRoster('vps', cachedMac, { hostId: 'vps', profiles: redacted }).profiles);
+  assert.deepEqual(selected, redacted);
+  const cwd = path.join(data, '..', path.basename(data) + '-project');
+  fs.mkdirSync(cwd);
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const id = 'first-send';
+  await assert.rejects(phone.call('room_create', { id, cwd, options, participants: { profiles: ['deleted'] } }), /no saved agent/);
+  await phone.call('room_create', { id, cwd, options, participants: { profiles: selected.map(profile => profile.id) } });
+  await phone.call('room_post', { id, text: '@api hello' });
+  const { snapshot } = await phone.call('room_state', { id });
+  assert.equal(snapshot.transcript.at(-1).text, 'Authenticated reply');
+  assert.equal(authenticatedPosts, 1);
+});
+
+test('a saved custom CLI appears in the VPS Work picker and answers the first message', async t => {
+  const data = fs.mkdtempSync('/tmp/ade-work-cli-');
+  const daemon = await serve(data);
+  const phone = new DaemonClient(() => socketLink(path.join(data, 'daemon.sock')));
+  t.after(async () => {
+    phone.close();
+    await daemon.stop();
+    fs.rmSync(data, { recursive: true, force: true });
+  });
+  await phone.start();
+  const cli = shell('custom', 'echo Custom CLI reply');
+  fs.writeFileSync(path.join(data, 'saved-chats-v1', 'session.json'), JSON.stringify({ version: 1, profiles: [cli] }));
+  const rows = parseChatProfiles(await phone.call('chat_profiles'));
+  assert.equal(rows.find(row => row.profile.id === cli.id)?.ok, false);
+  const roster = workDraftRoster('vps', rows);
+  const selected = draftAgents(resolveDraftRoster('vps', [], roster).profiles);
+  const ids = selected.map(profile => profile.id);
+  assert.deepEqual(ids, [cli.id]);
+  const id = 'cli-first-send';
+  const cwd = fs.mkdtempSync('/tmp/ade-cli-project-');
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  await phone.call('room_create', { id, cwd, options, participants: { profiles: ids } });
+  await phone.call('room_post', { id, text: '@custom hello' });
+  const { snapshot } = await phone.call('room_state', { id });
+  assert.equal(snapshot.transcript.at(-1).text, 'Custom CLI reply');
 });
 
 test('two devices receive model/reasoning edits without overwriting unrelated settings', { timeout: 30_000 }, async (t) => {
