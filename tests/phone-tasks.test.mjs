@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phoneHandoffTasks, handoffQuestionThread } from '../src/phone/taskFeed.ts';
+import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phoneHandoffTasks, handoffQuestionThread, onAlfredThreadRoute, backReturnsToAlfred } from '../src/phone/taskFeed.ts';
 const owner = {hostId:'local',workspaceId:'p',cwd:'/p',conversationId:'c'};
 const task = {id:'t',owner,workspaceId:'p',status:'ready_for_review',revision:2,originalRequest:'Review result',updatedAtMs:10};
 function fixture() {
@@ -108,4 +108,11 @@ test('an Alfred handoff waiting on you opens its thread; other handoffs open det
   assert.equal(handoffQuestionThread({status:'needs_you',executionThreadId:null}),null,'no thread yet: details');
   for (const status of ['running','proposed','ready_for_review','failed','done']) assert.equal(handoffQuestionThread({status,executionThreadId:'room-qa'}),null,status);
   assert.equal(handoffQuestionThread(undefined),null);
+  const route = {hostId:'mac',id:'room-qa'};
+  assert.equal(backReturnsToAlfred(route,'room-qa','mac','room-qa'),true,'the question thread opened: Back goes to Alfred');
+  assert.equal(backReturnsToAlfred(route,'room-qa','mac',undefined),false,'thread not loaded yet: no Alfred route');
+  assert.equal(onAlfredThreadRoute(route,'room-other','mac'),false,'another thread opened from the list ends the route');
+  assert.equal(backReturnsToAlfred(route,'room-other','mac','room-other'),false,'Back from that other thread stays in Threads');
+  assert.equal(onAlfredThreadRoute(route,'room-qa','vps'),false,'same id on another machine is a different thread');
+  assert.equal(backReturnsToAlfred(null,'room-qa','mac','room-qa'),false);
 });

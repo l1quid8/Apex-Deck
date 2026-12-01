@@ -44,7 +44,7 @@ import "../apex-agent-dock.css";
 import { PhoneAssistantEditor, PhoneAssistantRoster, type EditorTarget } from "./PhoneAssistantRoster";
 import { usePersonalAssistants } from "../usePersonalAssistants.ts";
 import { PhoneTasks } from "./PhoneTasks";
-import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phonePersonalTaskSources, phoneHandoffTasks, handoffQuestionThread } from "./taskFeed.ts";
+import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phonePersonalTaskSources, phoneHandoffTasks, handoffQuestionThread, onAlfredThreadRoute, backReturnsToAlfred, type AlfredThreadRoute } from "./taskFeed.ts";
 import { currentAssistantRegistry, emptyAssistantRegistry, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState, type AssistantVisiblePane } from "../assistantRegistry";
 import { ReasoningSlider } from "../ReasoningSlider";
 import { SPEED_OPTIONS, speedHint } from "../speed";
@@ -534,7 +534,8 @@ export function PhoneApp() {
   const alfredReturn = useRef<Tab>("threads");
   const [handoffDetailKey, setHandoffDetailKey] = useState<string | null>(null);
   // A thread opened from one of Alfred's handoffs goes Back to Alfred, not to the thread list.
-  const threadFromAlfred = useRef(false);
+  // Holds that exact thread, so a different thread opened afterwards never inherits the route.
+  const threadFromAlfred = useRef<AlfredThreadRoute | null>(null);
   const openAlfred = () => {
     setAlfredEditor(null);
     if (tab !== "alfred") alfredReturn.current = tab;
@@ -1101,14 +1102,16 @@ export function PhoneApp() {
     const thread = handoffQuestionThread(handoffTasks.find(task => task.id === row.taskId));
     if (thread && !row.offline) {
       // Land on the waiting question; Back from that thread returns to Alfred.
-      threadFromAlfred.current = true;
+      threadFromAlfred.current = { hostId: row.routeHostId, id: thread };
       setHandoffDetailKey(null); setOpenHost(row.routeHostId); setOpenId(thread); setTab("threads");
       return true;
     }
     setHandoffDetailKey(row.key); return true;
   };
   // Leaving that thread any other way ends the Back-to-Alfred route.
-  useEffect(() => { if (!openId) threadFromAlfred.current = false; }, [openId]);
+  useEffect(() => {
+    if (!onAlfredThreadRoute(threadFromAlfred.current, openId, openHost)) threadFromAlfred.current = null;
+  }, [openId, openHost]);
   const taskHosts = useCallback(() => hostsRef.current, []);
   const taskBackend = (row: import('../workspaceTasks.ts').WorkspaceTaskRow) => phoneTaskBackend(row, taskHosts);
   const assistantWorkspaceHost = assistantWorkspace ? phoneHost(workspaceHost(assistantWorkspace)) : null;
@@ -3179,7 +3182,7 @@ export function PhoneApp() {
             onResized={(chat) => { if (stuckRef.current) chat.scrollTop = chat.scrollHeight; }}
             covered={covered}
             worktrees={worktreesShown ? { needsYou: copyNeedsYou(worktreeState.listing), open: worktreesOpen, onOpen: () => setWorktreesOpen(true) } : undefined}
-            onBack={() => { setOpenId(null); setSheet(null); if (threadFromAlfred.current) { threadFromAlfred.current = false; setTab("alfred"); } }}
+            onBack={() => { setOpenId(null); setSheet(null); const toAlfred = backReturnsToAlfred(threadFromAlfred.current, openId, openHost, openPane?.id); threadFromAlfred.current = null; if (toAlfred) setTab("alfred"); }}
             onMenu={() => { if (openChat) setChatSheet({ kind: "menu" }); else if (openWork) setChatSheet({ kind: "work-menu", hostId: openWork.hostId, id: openWork.id }); else if (openPane && !openPane.assistantTaskId) setMenu({ kind: "thread", id: openPane.id }); }}
             pins={openRoom ? openRoom.pins : []}
             pinning={pinning}

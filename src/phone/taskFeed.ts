@@ -85,3 +85,16 @@ export function phoneHandoffTasks(rows: readonly WorkspaceTaskRow[], registry: A
 export function handoffQuestionThread(task: Pick<AssistantTask, 'status' | 'executionThreadId'> | undefined): string | null {
   return task?.status === 'needs_you' && task.executionThreadId ? task.executionThreadId : null;
 }
+
+/** The thread a handoff question opened; Back returns to Alfred only from that exact thread. */
+export type AlfredThreadRoute = { hostId: string; id: string };
+
+/** True while the open thread is still the one the handoff question opened. */
+export function onAlfredThreadRoute(route: AlfredThreadRoute | null, openId: string | null, openHost: string | null): boolean {
+  return Boolean(route && openId === route.id && openHost === route.hostId);
+}
+
+/** Back goes to Alfred only once that exact thread has actually opened. */
+export function backReturnsToAlfred(route: AlfredThreadRoute | null, openId: string | null, openHost: string | null, shownPaneId: string | null | undefined): boolean {
+  return onAlfredThreadRoute(route, openId, openHost) && shownPaneId === route!.id;
+}
