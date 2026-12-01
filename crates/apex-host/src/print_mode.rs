@@ -502,7 +502,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn unattended_approval_stops_only_its_request_and_persists_despite_saved_rule() {
         let data = temp_dir("approval");
-        let folder = std::fs::canonicalize(&data).unwrap().to_string_lossy().into_owned();
+        let workspace = data.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let folder = std::fs::canonicalize(workspace).unwrap().to_string_lossy().into_owned();
+        // Tagged completion includes real Git checkpoints, which can be slow on Windows CI.
+        let watchdog = Duration::from_secs(60);
         let host = Host::new(HostPaths { data: data.clone(), downloads: None }, tokio::runtime::Handle::current());
         let config = apex_core::testing::ScriptedParticipant::new("bot", &[]).config().clone();
         let other = apex_core::testing::ScriptedParticipant::new("other", &[]).config().clone();
@@ -523,10 +527,10 @@ mod tests {
             "hello".into(), None, vec![], Some(format!("run-{agent}")));
         let mut events = host.events().subscribe();
         start("other").await.unwrap();
-        tokio::time::timeout(Duration::from_secs(3), entered.notified()).await.unwrap();
+        tokio::time::timeout(watchdog, entered.notified()).await.expect("other bot never entered its turn");
         start("bot").await.unwrap();
         let mut saw_request = false;
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(watchdog, async {
             loop {
                 let env = events.recv().await.unwrap();
                 if let HostEvent::Room { event: RoomEvent::VoiceEvent { client_turn_id, event, .. }, .. } = env.event {
@@ -545,18 +549,25 @@ mod tests {
                     }
                 }
             }
-        }).await.unwrap();
+        }).await.expect("approval did not stop the print turn");
         assert!(saw_request);
         let snapshot = host.store.room("thread").unwrap().unwrap().snapshot;
         assert!(snapshot.transcript.iter().any(|m| m.text.contains("Stopped: approval needed, no one to ask") && m.text.contains("npm test")));
         release.notify_one();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(watchdog, async {
             loop {
                 if let HostEvent::Room { event: RoomEvent::VoiceEvent { client_turn_id, event, .. }, .. } = events.recv().await.unwrap().event {
-                    if client_turn_id == "run-other" && matches!(*event, RoomEvent::Idle) { break; }
+                    if client_turn_id == "run-other" {
+                        match *event {
+                            RoomEvent::Idle => break,
+                            RoomEvent::Stopped => panic!("approval stopped the other turn"),
+                            RoomEvent::Failed { error, .. } => panic!("other turn failed: {error}"),
+                            _ => {}
+                        }
+                    }
                 }
             }
-        }).await.unwrap();
+        }).await.expect("other turn did not finish after release");
         drop(host);
         std::fs::remove_dir_all(data).unwrap();
     }
