@@ -20,8 +20,8 @@ async fn main() {
             let code = print_mode::run(args).await;
             std::process::exit(code);
         }
-        Launch::Grants { args, action } => {
-            if let Err(error) = apex_cli::grants::run(args, action).await {
+        Launch::Grants { args, action, options } => {
+            if let Err(error) = apex_cli::grants::run(args, action, options).await {
                 eprintln!("apex: {}", apex_cli::input::clean(&error));
                 std::process::exit(1);
             }

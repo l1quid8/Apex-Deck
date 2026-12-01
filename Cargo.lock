@@ -181,8 +181,6 @@ dependencies = [
  "apex-host",
  "apex-provenance",
  "base64 0.22.1",
- "core-foundation 0.10.1",
- "core-foundation-sys",
  "crossterm",
  "futures",
  "libc",
