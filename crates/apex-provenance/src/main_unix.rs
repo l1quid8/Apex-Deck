@@ -58,7 +58,8 @@ fn cli_submission(command: &serde_json::Value) -> bool {
         | "room_set_plan" | "room_runner_start" | "room_runner_action"
         | "room_add_participant" | "room_update_participant" | "room_remove_participant"
         | "room_set_options" | "room_create" | "room_set_trashed"
-        | "agent_profile_save" | "provider_setup_begin" | "backend_stop"))
+        | "agent_profile_save" | "provider_setup_begin" | "backend_stop"
+        | "print_grant_create" | "print_grant_revoke"))
 }
 fn peer(stream: &UnixStream, hash: Option<&str>, role: Peer) -> (u32, bool) {
     let uid = u32::MAX;
@@ -798,7 +799,7 @@ mod cli_admission_tests {
     }
     #[test]
     fn cli_can_only_issue_first_build_submissions() {
-        for cmd in ["room_post","room_decide","room_answer","room_set_plan","room_runner_start","room_runner_action","room_add_participant","room_update_participant","room_remove_participant","room_set_options","room_create","agent_profile_save","provider_setup_begin"] {
+        for cmd in ["room_post","room_decide","room_answer","room_set_plan","room_runner_start","room_runner_action","room_add_participant","room_update_participant","room_remove_participant","room_set_options","room_create","agent_profile_save","provider_setup_begin","print_grant_create","print_grant_revoke"] {
             assert!(may_issue(Peer::Cli, &json!({"cmd":cmd})), "{cmd}");
         }
         for cmd in ["devices_add","pair_approve","provenance_execute","personal_permission_set","room_mount","room_fork","assistant_message","unknown"] {

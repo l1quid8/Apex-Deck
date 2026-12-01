@@ -3336,6 +3336,13 @@ div.ws-name:focus-visible { outline: 2px solid var(--accent); outline-offset: 1p
 .settings-head h2 { margin: 4px 0 0; font-size: 24px; font-weight: 650; letter-spacing: -0.04em; }
 .settings-head p { margin: 6px 0 0; color: var(--muted); }
 .settings-card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+.print-grants fieldset { border: 0; border-block: 1px solid var(--line); margin: 0; min-width: 0; padding: 0; }
+.print-grants .print-limit { display: grid; gap: 6px; }
+.print-grants .print-limit label { display: flex; align-items: center; gap: 6px; }
+.print-grants :is(select, input, textarea) { max-width: 100%; }
+.print-grants textarea, .print-grants .mono { white-space: pre-wrap; }
+.print-grants .mono { user-select: text; }
+.print-grants p.settings-row { margin: 0; }
 .settings-row { display: flex; align-items: center; gap: 16px; padding: 12px 16px; border-top: 1px solid var(--line); }
 .settings-row:first-child { border-top: 0; }
 .settings-row.compact { padding: 9px 16px; justify-content: space-between; }

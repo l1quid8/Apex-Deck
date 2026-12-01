@@ -20,6 +20,12 @@ async fn main() {
             let code = print_mode::run(args).await;
             std::process::exit(code);
         }
+        Launch::Grants { args, action } => {
+            if let Err(error) = apex_cli::grants::run(args, action).await {
+                eprintln!("apex: {}", apex_cli::input::clean(&error));
+                std::process::exit(1);
+            }
+        }
         Launch::Backend { args, stop } => {
             if let Err(error) = apex_cli::backend::lifecycle(&args, stop).await {
                 eprintln!("apex: {}", apex_cli::input::clean(&error));

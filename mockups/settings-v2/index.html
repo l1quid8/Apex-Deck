@@ -51,7 +51,47 @@ function threads(){return card(row('answers','Who answers','Used when creating a
 function general(){return card(row('artifacts','New artifacts','When an agent writes a file.',select('artifacts',['Open the pane','Just notify'],'Open the pane'))+row('run-buttons','Code-block Run buttons','Run a shell block in the thread’s folder and host.',toggle('run',true,'Show code-block Run buttons')))+`<div class="section-title">Looking for something else?</div>`+card(row('general-calls','Voice & call settings','All voice choices live in one place.',`<button class="link-btn" data-page="calls">Open Calls</button>`)+row('general-storage','Saved work & storage','Locations, older records and maintenance.',`<button class="link-btn" data-page="data">Open Data & storage</button>`));}
 function computers(){return card(row('connections','This Mac','Apex Deck backend is connected.',status('Connected'))+row('remote-computer','Studio Mac','SSH key authentication needs attention.',`<button data-demo="Check SSH key">Check SSH key</button>`))+`<p class="note">The remote Mac could not verify your SSH key. Check the key and username, then retry.</p><button data-demo="Add a computer" class="primary">Add computer</button>`+advanced('Connection details',row('ssh-detail','Studio Mac diagnostic','Permission denied (publickey).',`<button data-demo="Retry connection">Retry</button>`));}
 function phones(){return card(row('paired','Tyler’s iPhone','Seen 10 hours ago. Access to all threads.',`<div class="actions"><span class="pill">Full access</span><button data-demo="Rename phone">Rename</button></div>`)+row('old-phone','Travel iPhone','Seen 3 days ago. Chats only.',`<div class="actions"><span class="pill">Chat access</span><button data-demo="Rename phone">Rename</button></div>`))+`<button class="primary" data-demo="Pair a phone">Pair phone</button>`+advanced('Connectivity & device details',row('phone-reach','Remote connections','Paired phones can reach this Mac while it is online.',toggle('phone-remote',true,'Allow paired phone connections'))+row('phone-network','Network configuration','Optional addresses for a direct connection.',`<button data-demo="Phone network details">View details</button>`));}
-function terminal(){return card(row('terminal-font','Font size','Updates every open terminal.',select('terminal-font',Array.from({length:11},(_,i)=>(10+i)+' px'),'13 px'))+row('scrollback','Scrollback','Lines kept above the visible terminal.',select('scrollback',['1,000 lines','5,000 lines','10,000 lines','50,000 lines'],'5,000 lines')))+`<div class="card" style="padding:24px;background:#17242a;color:#e6f0ee"><div class="mono" style="color:#93aaa9">~/apex-deck</div><p class="mono"><span style="color:#80ceca">❯</span> Ready when you are.</p></div>`;}
+function terminal(){return card(row('terminal-font','Font size','Updates every open terminal.',select('terminal-font',Array.from({length:11},(_,i)=>(10+i)+' px'),'13 px'))+row('scrollback','Scrollback','Lines kept above the visible terminal.',select('scrollback',['1,000 lines','5,000 lines','10,000 lines','50,000 lines'],'5,000 lines')))+`<div class="card" style="padding:24px;background:#17242a;color:#e6f0ee"><div class="mono" style="color:#93aaa9">~/apex-deck</div><p class="mono"><span style="color:#80ceca">❯</span> Ready when you are.</p></div>`+printGrantsPreview();}
+function printGrantsPreview() {
+  return `<section id="print-grants">
+    <div class="section-title">Print grants</div>
+    <p class="note">Allow an agent to use specific tools in one folder when you run <code>apex -p</code>.</p>
+    <form id="preview-print-form" class="card">
+      ${row('print-folder','Folder','', '<input name="folder" value="/work/docs" required aria-label="Folder">')}
+      ${row('print-agent','Agent','', '<select name="agent" aria-label="Agent"><option>Docs editor</option></select>')}
+      ${row('print-scope','Allowed actions','One scope per line.', '<textarea name="scope" aria-label="Allowed actions" required>edit:docs/**</textarea>')}
+      ${row('print-expiry','Expiry','', '<div><input type="datetime-local" name="expires" required aria-label="Expiry"><label><input type="checkbox" name="never"> Never expires</label></div>')}
+      ${row('print-runs','Run limit','', '<div><input type="number" name="limit" min="1" value="1" required aria-label="Run limit"><label><input type="checkbox" name="unlimited"> Unlimited runs</label></div>')}
+      <div class="section-controls"><button type="submit" class="primary">Create grant</button></div>
+    </form>
+    <div id="preview-print-list" class="card"></div>
+  </section>`;
+}
+document.addEventListener('change', event => {
+  const field = event.target;
+  if (field.form?.id !== 'preview-print-form') return;
+  if (field.name === 'never') field.form.elements.expires.disabled = field.checked;
+  if (field.name === 'unlimited') field.form.elements.limit.disabled = field.checked;
+});
+document.addEventListener('submit', event => {
+  const form = event.target;
+  if (form.id !== 'preview-print-form') return;
+  event.preventDefault();
+  const fields = form.elements;
+  const limits = fields.never.checked && fields.unlimited.checked ? 'Until revoked'
+    : [fields.never.checked ? 'Never expires' : new Date(fields.expires.value).toLocaleString(),
+       fields.unlimited.checked ? 'Unlimited runs' : '0 of ' + fields.limit.value + ' runs'].join(' · ');
+  const grant = document.createElement('div');
+  grant.className = 'row';
+  const details = document.createElement('div');
+  details.textContent = [fields.agent.value, fields.folder.value, fields.scope.value, limits, '0 runs used'].join(' · ');
+  const revoke = document.createElement('button');
+  revoke.type = 'button';
+  revoke.textContent = 'Revoke';
+  revoke.onclick = () => { revoke.disabled = true; revoke.textContent = 'Revoked'; };
+  grant.append(details, revoke);
+  document.querySelector('#preview-print-list').prepend(grant);
+});
 function shortcuts(){return ['Navigation','Threads & panes','Composer'].map((group,i)=>`<div class="section-title">${group}</div>`+card((i===0?[['Agents','⌘1'],['Code','⌘2'],['Threads','⌘3'],['Open Assistant','⌘K']]:i===1?[['New thread','⌘N'],['Next thing that needs you','⌘J'],['Previous / next pane','⌘[ / ⌘]'],['Maximize pane','⇧⌘↩']]:[['Steer an active reply','⌘↩'],['Settings','⌘,']]).map(([t,k],n)=>row(i===0&&n===0?'shortcut-list':'shortcut-'+i+'-'+n,t,'',`<span class="keyboard">${k}</span>`)).join(''))).join('')+`<p class="note">Keyboard shortcuts are fixed in this version.</p>`;}
 function gateway(){return card(row('endpoint','Gateway endpoint','Available on this Mac only.',status('Enabled'))+row('gateway-url','Endpoint address','Use this URL in another app on this Mac.',`<span class="mono">http://127.0.0.1:8787/v1</span>`))+`<div class="section-title">Access you’ve issued</div><div class="card"><div class="empty">◇<strong>No access keys yet</strong>Create a key for an app you want to connect.<p><button data-demo="Create gateway key">Create access key</button></p></div></div>`+advanced('Network configuration',row('network','Listen address','Only change this when you need another device to connect.',`<input aria-label="Listen address" class="small-input" value="127.0.0.1" data-input>`)+row('gateway-port','Port','Disable the endpoint before changing it.',`<input aria-label="Gateway port" class="small-input" value="8787" data-input>`))+`<p class="note">Client access keys are different from the provider API keys in Models & providers.</p>`;}
 function extensions(){return card(row('extension-list','Workspace notes','Adds a notes panel to your Work threads.',toggle('notes-extension',true,'Enable Workspace notes'))+row('extension-capabilities','Declared capabilities','Read and write files inside the granted workspace.',`<span class="pill">Files</span>`))+`<button data-demo="Add extension">Add extension folder</button>`+advanced('Extension details',row('extension-options','Workspace notes options','Change where notes are saved.',`<button data-demo="Extension options">Open options</button>`));}

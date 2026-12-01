@@ -317,11 +317,15 @@ impl Participant for OpenAiCompatParticipant {
         let Backend::OpenAiCompatible { base_url, model, api_key_env } = &self.config.backend else {
             return Err(ParticipantError::NotConfigured("backend is not an HTTP API".into()));
         };
+        let signed = approver.print_scope().is_some();
 
         // An image or video model makes a file instead of chatting. Only
         // Venice lists those, so other providers skip the lookup.
         if crate::api_info::is_venice(base_url) {
             if let Some(info) = crate::api_info::model(base_url, api_key_env.as_deref(), model).await.filter(|m| m.kind != crate::ModelKind::Text) {
+                if signed {
+                    return Err(ParticipantError::NotConfigured("Signed print grants require a text model.".into()));
+                }
                 let dir = self.media_dir.as_deref().ok_or_else(|| ParticipantError::NotConfigured("this thread has no folder to save pictures and videos in".into()))?;
                 let key = match api_key_env.as_deref().filter(|n| !n.is_empty()) {
                     Some(name) => Some(crate::keys::lookup(name).ok_or_else(|| ParticipantError::NotConfigured(no_key(name)))?),
@@ -343,14 +347,15 @@ impl Participant for OpenAiCompatParticipant {
         } else {
             request.unseen.iter().rev().find(|m| m.speaker == apex_core::Speaker::Human).map(|m| m.text.as_str())
         }.is_some_and(|text| !crate::attachments::paths(text).is_empty());
-        let mut base = request_body(model, effort, &request, &self.attachment_roots)?;
+        let roots = if signed { &[][..] } else { &self.attachment_roots };
+        let mut base = request_body(model, effort, &request, roots)?;
         apply_speed(&mut base, base_url, self.config.speed);
         let mut messages: Vec<Value> = base["messages"].as_array().cloned().unwrap_or_default();
         let system = request.system_with_notes().into_owned();
 
         // Tools in a chat turn, unless the model can't take them or this is
         // only the question about what the person will ask next.
-        let next_steps = request.turns.last().is_some_and(|t| t.role == Role::User && apex_core::next_steps::is_ask(&t.content));
+        let next_steps = !signed && request.turns.last().is_some_and(|t| t.role == Role::User && apex_core::next_steps::is_ask(&t.content));
         let mut turn = match &self.tools {
             Some(tools) if !next_steps && tools_allowed(self.tools_off_until.lock().unwrap().to_owned(), Instant::now()) && crate::api_info::cached_tools(base_url, api_key_env.as_deref(), model) != Some(false) => {
                 let access = request.access.unwrap_or(self.config.access);
@@ -360,13 +365,16 @@ impl Participant for OpenAiCompatParticipant {
                     .await.is_some_and(|m| m.image_input == Some(true));
                 Some(turn.with_can_read_images(supports_images))
             }
+            _ if signed => return Err(ParticipantError::NotConfigured(format!(
+                "Signed print grants require tool calling, which is unavailable for {model}."
+            ))),
             _ => None,
         };
         let deepseek = is_deepseek(base_url);
         match &turn {
             Some(turn) => {
                 messages[0]["content"] = json!(format!("{system}{}", turn.instructions()));
-                if deepseek {
+                if deepseek && !approver.stop_on_approval() {
                     self.restore_reasoning(&mut messages);
                 }
             }
@@ -461,9 +469,14 @@ impl Participant for OpenAiCompatParticipant {
                 // turn with its own message below.
                 if turn.is_some() && round == 0 && matches!(status.as_u16(), 400 | 404 | 422 | 501) && refuses_tools(&lower) {
                     let now = Instant::now();
-                    eprintln!("{}", tools_refused_diagnostic(model, &text, computer_content));
                     let off = cooldown_after_error(*self.tools_off_until.lock().unwrap(), status.as_u16(), &lower, now);
                     *self.tools_off_until.lock().unwrap() = off;
+                    if signed {
+                        return Err(ParticipantError::NotConfigured(format!(
+                            "Signed print grants require tool calling, which {model} rejected."
+                        )));
+                    }
+                    eprintln!("{}", tools_refused_diagnostic(model, &text, computer_content));
                     turn = None;
                     strip_reasoning(&mut messages);
                     messages[0]["content"] = json!(format!("{system}{}", api_tools::NO_TOOLS));
@@ -544,6 +557,7 @@ impl Participant for OpenAiCompatParticipant {
             let image_message = messages.len() + streamed.calls.len();
             for call in &streamed.calls {
                 let result = turn.run(call).await;
+                if approver.stopped() { break 'rounds; }
                 messages.push(json!({"role": "tool", "tool_call_id": call.id, "content": result.text}));
                 if !result.images.is_empty() {
                     let snapshot = serde_json::from_str::<Value>(&call.arguments).ok()
@@ -581,7 +595,7 @@ impl Participant for OpenAiCompatParticipant {
             on_progress(Progress::Text(&note));
             reply.text.push_str(&note);
         }
-        if deepseek && !thinking.is_empty() && !thinking_off {
+        if deepseek && !approver.stop_on_approval() && !thinking.is_empty() && !thinking_off {
             self.remember_reasoning(&reply.text, thinking);
         }
 
@@ -1449,6 +1463,15 @@ done
     /// the next scripted status and body. Returns what the server was sent and
     /// what the turn came to.
     async fn scripted_turn(tag: &str, with_image: bool, script: Vec<(u16, String)>) -> (Vec<Value>, Result<Reply, ParticipantError>) {
+        scripted_turn_with_tools(tag, with_image, script, None).await
+    }
+
+    async fn scripted_turn_with_tools(
+        tag: &str,
+        with_image: bool,
+        script: Vec<(u16, String)>,
+        tools: Option<(&dyn Approver, Option<Instant>)>,
+    ) -> (Vec<Value>, Result<Reply, ParticipantError>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1493,7 +1516,13 @@ done
         }})).unwrap();
         let path = std::env::temp_dir().join(format!("apex-no-vision-{}-{tag}.png", std::process::id()));
         std::fs::write(&path, b"\x89PNG\r\n\x1a\nfixture").unwrap();
-        let bot = OpenAiCompatParticipant::new(config).with_attachment_roots(vec![path.parent().unwrap().canonicalize().unwrap()]);
+        let mut bot = OpenAiCompatParticipant::new(config).with_attachment_roots(vec![path.parent().unwrap().canonicalize().unwrap()]);
+        let mut approver: &dyn Approver = &NoApprover;
+        if let Some((provided, cooldown)) = tools {
+            bot = bot.with_tools(&crate::BuildContext::default());
+            *bot.tools_off_until.lock().unwrap() = cooldown;
+            approver = provided;
+        }
         let content = if with_image { format!("What is in this picture?\nAttached image: {}", path.display()) } else { "What is in this picture?".into() };
         let request = TurnRequest { system: "test".into(), turns: vec![apex_core::ViewTurn { role: Role::User, content }], ..Default::default() };
         let mut request = request;
@@ -1504,7 +1533,7 @@ done
                 late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None,
             }).collect();
         }
-        let result = bot.respond_with_progress(request, &|_| {}).await;
+        let result = bot.respond_with_approvals(request, &|_| {}, approver).await;
         http.abort();
         let _ = std::fs::remove_file(path);
         let bodies = bodies.lock().unwrap().clone();
@@ -1513,6 +1542,40 @@ done
 
     fn answer(text: &str) -> (u16, String) {
         (200, format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta":{"content":text}}]})))
+    }
+
+    #[tokio::test]
+    async fn signed_print_reports_unavailable_tools_and_regular_chat_can_retry_without_them() {
+        struct Granted(apex_core::PrintScope);
+        #[async_trait]
+        impl Approver for Granted {
+            fn print_scope(&self) -> Option<&apex_core::PrintScope> { Some(&self.0) }
+            async fn decide(&self, _: apex_core::ProposedAction) -> apex_core::Decision {
+                apex_core::Decision::Reject
+            }
+        }
+        let grant = Granted(apex_core::PrintScope::parse(&["edit:*.txt".into()]).unwrap());
+        let refusal = (400, "tool calling is not supported for this model".to_string());
+        let (requests, result) = scripted_turn_with_tools(
+            "grant-tool-rejection", false, vec![refusal.clone()], Some((&grant, None)),
+        ).await;
+        assert!(result.unwrap_err().to_string().contains("require tool calling"));
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0]["tools"].is_array());
+
+        let cooldown = Some(Instant::now() + TOOLS_RETRY_AFTER);
+        let (requests, result) = scripted_turn_with_tools(
+            "grant-tool-cooldown", false, vec![], Some((&grant, cooldown)),
+        ).await;
+        assert!(result.unwrap_err().to_string().contains("require tool calling"));
+        assert!(requests.is_empty());
+
+        let (requests, result) = scripted_turn_with_tools(
+            "regular-tool-rejection", false, vec![refusal, answer("text only")], Some((&NoApprover, None)),
+        ).await;
+        assert_eq!(result.unwrap().text, "text only");
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].get("tools").is_none());
     }
 
     fn image_parts(body: &Value) -> usize {

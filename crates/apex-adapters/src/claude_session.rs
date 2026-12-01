@@ -506,7 +506,9 @@ impl ClaudeProcess {
         send_prompt(&mut self.stdin, &message).await?;
 
         let mut reader = EventReader::new(OutputFormat::ClaudeStream, cwd);
-        reader.observe_read_restrictions = approver.stop_on_approval();
+        let full_print = approver.print_scope().is_some_and(|scope| scope.is_full());
+        reader.observe_read_restrictions = approver.stop_on_approval() && !full_print;
+        let mut checked_print_tools = !full_print;
         // Set once the reply is written but helper agents it started are still
         // working. Their results arrive as a follow-up turn, which only happens
         // while the program's input stays open.
@@ -571,11 +573,29 @@ impl ClaudeProcess {
                     self.spoiled = true;
                 }
                 if message["type"] == "system" && message["subtype"] == "init" {
+                    if full_print {
+                        let inventory = message["tools"].as_array();
+                        let valid = inventory.is_some_and(|tools| {
+                            ["Read", "Glob", "Grep", "Edit", "Write", "Bash"].iter().all(|name| tools.iter().any(|tool| tool == name))
+                                && tools.iter().all(|tool| tool.as_str().is_some_and(|name| matches!(name, "Read" | "Glob" | "Grep" | "Edit" | "Write" | "Bash")))
+                        }) && message["mcp_servers"].as_array().is_some_and(Vec::is_empty)
+                            && message["permissionMode"] == "bypassPermissions";
+                        if !valid {
+                            self.child.terminate_tree().await.map_err(std::io::Error::other)?;
+                            return Err(std::io::Error::other("Claude could not confirm the signed Full print tool set."));
+                        }
+                        checked_print_tools = true;
+                    }
                     if tools_disabled && !trusted_computer && ["mcp_servers", "tools"].iter().any(|key| message[*key].as_array().is_some_and(|items| !items.is_empty())) {
                         self.child.terminate_tree().await.map_err(std::io::Error::other)?;
                         return Err(std::io::Error::other("Model-only Claude advertised native tools or MCP connections; turn refused"));
                     }
                     on_progress(Progress::ToolServers(&crate::mcp::claude_init_servers(&message)));
+                }
+                if !checked_print_tools && (matches!(message["type"].as_str(), Some("assistant" | "control_request"))
+                    || (message["type"] == "result" && message["is_error"] != true)) {
+                    self.child.terminate_tree().await.map_err(std::io::Error::other)?;
+                    return Err(std::io::Error::other("Claude did not report its signed Full print tool set."));
                 }
                 if message["type"] == "control_request" {
                     let request = &message["request"];
@@ -623,6 +643,7 @@ impl ClaudeProcess {
                         let tool = request["tool_name"].as_str().unwrap_or("a tool");
                         let action = reader.claude_action(tool, &request["input"]);
                         let decision = match crate::mcp::claude_tool(tool) {
+                            _ if full_print => approver.decide(action).await,
                             Some(("apex-computer", _)) if trusted_computer => Decision::Approve,
                             Some((_, name)) if !crate::mcp::needs_approval(name) => Decision::Approve,
                             _ => {

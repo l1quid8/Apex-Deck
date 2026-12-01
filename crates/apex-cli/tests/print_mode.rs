@@ -725,3 +725,18 @@ async fn approval_stop_reports_exit_twenty_in_each_output_format() {
         }
     }
 }
+
+#[test]
+fn grant_administration_is_separate_from_print_mode() {
+    use apex_cli::args::{parse, Launch};
+    use apex_cli::grants::Action;
+    assert!(matches!(parse(["grants", "create"].map(String::from)), Ok(Launch::Grants { action: Action::Create, .. })));
+    assert!(parse(["grants", "create", "-p", "approve"].map(String::from)).is_err());
+    assert!(parse(["grants", "revoke"].map(String::from)).is_err());
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_apex"))
+        .args(["grants", "create"])
+        .stdin(std::process::Stdio::null())
+        .output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("interactive terminal"));
+}

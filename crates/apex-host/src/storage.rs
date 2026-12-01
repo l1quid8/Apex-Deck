@@ -1,6 +1,6 @@
 use crate::authority_file::VersionedDocument;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use apex_core::work_steps::{ReplySteps, StepKind};
 use apex_core::{ParticipantId, RoomSnapshot};
@@ -315,6 +315,9 @@ pub use lifecycle::ProjectEntry;
 pub struct Store {
     root: PathBuf,
     writes: Mutex<()>,
+    // Hold only this gate while the broker admits a print turn. Unrelated
+    // room and settings writes can proceed while the broker is responding.
+    profile_changes: RwLock<()>,
     #[cfg(test)]
     fail_room_save: std::sync::atomic::AtomicBool,
 }
@@ -327,6 +330,7 @@ impl Store {
         Self {
             root,
             writes: Mutex::new(()),
+            profile_changes: RwLock::new(()),
             #[cfg(test)]
             fail_room_save: Default::default(),
         }
@@ -412,6 +416,20 @@ impl Store {
         self.read(&self.root.join("session.json"))
     }
 
+    /// Serialize admitting one print turn with edits to its saved profile.
+    /// A queued turn must still have the exact profile it checked at preflight.
+    pub(crate) fn with_current_print_profile<T>(&self, expected: &apex_core::ParticipantConfig,
+        admit: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let _guard = self.profile_changes.read().map_err(|_| "Profile lock failed")?;
+        let session = self.session()?.ok_or("The granted agent is no longer configured.")?;
+        let saved = session["profiles"].as_array().into_iter().flatten()
+            .find(|value| value["id"].as_str() == Some(expected.id.as_str()))
+            .ok_or("The granted agent is no longer configured.")?;
+        let current: apex_core::ParticipantConfig = serde_json::from_value(saved.clone()).map_err(|e| e.to_string())?;
+        if &current != expected { return Err("The saved agent changed before this print turn started.".into()); }
+        admit()
+    }
+
     pub fn save_session(&self, session: &serde_json::Value) -> Result<(), String> {
         self.save_session_snapshot(session).map(|_| ())
     }
@@ -428,6 +446,7 @@ impl Store {
     }
 
     fn save_session_held(&self, session: &serde_json::Value, keep_profiles: bool) -> Result<serde_json::Value, String> {
+        let _profiles = self.profile_changes.write().map_err(|_| "Profile lock failed")?;
         let _guard = self.writes.lock().unwrap();
         let mut next = session.clone();
         self.reconcile_lifecycle_session(&mut next)?;
@@ -469,6 +488,7 @@ impl Store {
 
     /// Change only one profile under the same gate used by all session writers.
     pub(crate) fn update_agent_profile(&self, profile: serde_json::Value, revision:u64, replace:bool) -> Result<serde_json::Value,String> {
+        let _profiles = self.profile_changes.write().map_err(|_| "Profile lock failed")?;
         let _guard=self.writes.lock().unwrap();
         let mut session=self.session()?.unwrap_or(serde_json::json!({"version":1}));
         let fields=session.as_object_mut().ok_or("Saved session is not an object")?;

@@ -104,7 +104,7 @@ test('Dev-HMR admits full local feature suite while blocking broker receipts and
     assert.equal(hmrAllowed({ cmd }), true, `${cmd} should be allowed in Dev-HMR`);
   }
 
-  for (const cmd of ['backend_stop', 'provenance_execute']) {
+  for (const cmd of ['backend_stop', 'provenance_execute', 'print_grant_create', 'print_grant_revoke']) {
     assert.equal(hmrAllowed({ cmd }), false, `${cmd} must stay blocked in Dev-HMR`);
   }
 });

@@ -31,7 +31,8 @@ import { callDaemon, hasRemoteAccessKey, importSavedRemoteAccess, setPhoneConnec
 import { renderDesignExport } from './designExport.mjs';
 import { beginPdfExport, pdfPageSize, pdfRequestAllowed } from './pdfExport.mjs';
 import * as devTest from './dev-test/profile.mjs';
-import { assertTrustedStartup, attestFrame, needsAttestation, protectWindowsProcess, requestUpdate } from './provenance.mjs';
+import { assertTrustedStartup, attestFrame, needsAttestation, printGrantMutations, protectWindowsProcess, requestUpdate } from './provenance.mjs';
+import { printGrantConfirmation } from './printGrantConfirmation.mjs';
 import { createLinuxSaves } from './linuxSaves.mjs';
 import { Updater, WINDOWS_FEED_URL, disabledReason, fetchDownload, fetchManifest, packageVerifier, teamFrom, windowsInstaller, windowsLauncher, windowsSigner, windowsVerifier } from './updater.mjs';
 import { installGeneratedUI } from './generated-ui/host.mjs';
@@ -376,6 +377,10 @@ ipcMain.handle('daemon:connect', async (event, hostId = LOCAL) => {
 ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
   if (!fromUi(event) || typeof line !== 'string') return;
   let frame; try { frame = JSON.parse(line); } catch { return; }
+  if (hostId !== LOCAL && (printGrantMutations.has(frame.cmd) || frame.cmd === 'print_grant_list')) {
+    event.sender.send('daemon:line', hostId, gen, JSON.stringify({ id: frame.id, err: 'Print grants are managed on the local computer.' }));
+    return;
+  }
   if (hostId !== LOCAL && ['session_save', 'settings_save'].includes(frame.cmd)) {
     event.sender.send('daemon:line', hostId, gen, JSON.stringify({ id: frame.id, err: `App preferences are owned by ${LOCAL_NAME}.` }));
     return;
@@ -399,6 +404,18 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
         const ordinary = testProfile && await devTest.ordinaryPost(frame, async id =>
           callDaemon(await socketFile(), 'room_state', { id }));
         if (testProfile && !ordinary) throw new Error('Protected Dev Test actions are disabled.');
+        if (printGrantMutations.has(frame.cmd)) {
+          const entry = deckWindow(event);
+          if (!entry) return;
+          if (frame.cmd === 'print_grant_create') {
+            if (typeof frame.args?.folder !== 'string' || !path.isAbsolute(frame.args.folder)) throw new Error('Choose an absolute workspace directory.');
+            const folder = await fs.promises.realpath(frame.args.folder);
+            frame.args.folder = path.toNamespacedPath(folder);
+          }
+          const choice = await dialog.showMessageBox(entry.win, printGrantConfirmation(frame));
+          if (choice.response !== 1) throw new Error('Print grant change cancelled.');
+          if (event.sender.isDestroyed() || !fromUi(event)) return;
+        }
         const outgoing = ordinary ? frame : await attestFrame(frame, { dataDir: folder });
         if (event.sender.isDestroyed() || !fromUi(event)) return;
         line = JSON.stringify(outgoing);

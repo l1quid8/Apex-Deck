@@ -18,6 +18,7 @@
 //! page, ask below Full access.
 
 pub(crate) mod files;
+pub(crate) mod print;
 mod code_mode;
 pub mod mcp_client;
 pub(crate) mod shell;
@@ -77,6 +78,7 @@ impl ToolBox {
                 temp: context.temp.clone(),
                 cargo_target_dir: context.cargo_target_dir.clone(),
                 access: None,
+                granted: false,
                 data_dir: context.data_dir.clone(),
                 observed_addrs: context.observed_addrs.clone(),
             },
@@ -185,7 +187,7 @@ enum Need {
 impl<'a> Turn<'a> {
     pub fn new(tools: &'a ToolBox, access: Access, plan: bool, own: Access, approver: &'a dyn Approver, progress: ProgressSink<'a>) -> Self {
         // Leave the MCP client's long-lived servers on the room folder across turns.
-        let servers = if tools.computer_only { vec![] } else { tools.mcp.servers(tools.env.cwd.as_deref(), Some(own)) };
+        let servers = if tools.computer_only || approver.print_scope().is_some() { vec![] } else { tools.mcp.servers(tools.env.cwd.as_deref(), Some(own)) };
         if !servers.is_empty() {
             let menu: Vec<apex_core::server_request::ToolServer> = servers.iter().map(|s| s.name.clone().into()).collect();
             progress(Progress::ToolServers(&menu));
@@ -195,6 +197,7 @@ impl<'a> Turn<'a> {
     }
 
     pub fn with_computer(mut self, computer: Option<&apex_core::ComputerTurn>) -> Self {
+        if self.approver.print_scope().is_some() { return self; }
         if let Some(computer) = computer {
             self.servers.retain(|s| s.name != crate::computer::SERVER);
             self.servers.push(mcp_client::ServerSpec { name: crate::computer::SERVER.into(), transport: mcp_client::Transport::Stdio {
@@ -232,6 +235,9 @@ impl<'a> Turn<'a> {
 
     /// What to add to the bot's instructions, so it knows what it has.
     pub fn instructions(&self) -> String {
+        if let Some(scope) = self.approver.print_scope().filter(|s| !s.is_full()) {
+            return format!("\nUse only the tools and signed rules provided for this turn: {:?}. Use relative paths and pass the exact command as an argv array. Each call outside this grant stops the run.\n", scope.rules());
+        }
         if self.tools.computer_only {
             return "\nYour only tools are mcp_list_tools and mcp_call on the apex-computer server. Never say you did or saw something unless a tool result in this reply shows it.\n".into();
         }
@@ -270,6 +276,10 @@ impl<'a> Turn<'a> {
     /// The tools offered now, as the API's `tools` list.
     pub fn definitions(&self) -> Vec<Value> {
         let mut definitions = self.all_definitions();
+        if let Some(scope) = self.approver.print_scope() {
+            if !scope.is_full() { return print::definitions(scope, definitions); }
+            definitions.retain(|t| t["function"]["name"] != "deck_code_mode");
+        }
         if !self.tools.code_mode_policy.enabled() {
             definitions.retain(|t| t["function"]["name"] != "deck_code_mode");
         }
@@ -513,6 +523,15 @@ impl<'a> Turn<'a> {
     }
 
     async fn dispatch(&mut self, call: &ToolCall, args: &Value) -> (WorkStep, Result<Done, String>) {
+        if self.approver.stopped() {
+            return (self.step(call, StepKind::Tool, "Stopped", ""), Err("Print turn stopped.".into()));
+        }
+        if let Some(scope) = self.approver.print_scope() {
+            if !scope.is_full() { return self.print_tool(scope, call, args).await; }
+            if matches!(call.name.as_str(), "deck_code_mode" | "mcp_list_tools" | "mcp_call" | "exit_plan_mode") {
+                return self.print_refusal(call, ActionKind::Tool, &call.name, "");
+            }
+        }
         if self.tools.computer_only && !matches!(call.name.as_str(), "mcp_list_tools" | "mcp_call") {
             return (self.step(call, StepKind::Tool, "Refused tool", ""), Err("Only the computer tools are available in this conversation.".into()));
         }
@@ -771,16 +790,10 @@ impl<'a> Turn<'a> {
         if let Err(why) = self.allowed(self.command_need(&command)).await {
             return (step, Err(why));
         }
-        let env = if let Some(cwd) = &self.cwd {
-            let mut e = self.tools.env.clone();
-            e.cwd = Some(cwd.clone());
-            e.access = Some(self.own);
-            e
-        } else {
-            let mut e = self.tools.env.clone();
-            e.access = Some(self.own);
-            e
-        };
+        let mut env = self.tools.env.clone();
+        if let Some(cwd) = &self.cwd { env.cwd = Some(cwd.clone()); }
+        env.granted = self.approver.print_scope().is_some();
+        env.access = Some(self.approver.print_scope().map_or(self.own, |scope| scope.access()));
         if args["background"] == true {
             let result = self
                 .jobs

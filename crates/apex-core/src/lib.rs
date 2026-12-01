@@ -10,6 +10,8 @@
 //! live in `apex-adapters`.
 
 mod approval;
+mod print_scope;
+pub use print_scope::PrintScope;
 pub mod concurrent;
 mod continuation;
 pub mod curation;

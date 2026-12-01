@@ -124,6 +124,9 @@ fn supported(name: &str) -> bool {
             | "save_attachment"
             | "room_create"
             | "print_turn"
+            | "print_grant_list"
+            | "print_grant_create"
+            | "print_grant_revoke"
             | "room_stop_request"
     )
 }
@@ -185,6 +188,8 @@ pub async fn authorize(command: Value, data: &Path) -> Result<Value, AuthorityEr
     tokio::task::spawn_blocking(move || {
         let folder = data.canonicalize().map_err(|e| format!("Cannot resolve Apex data directory: {e}"))?;
         let folder = folder.to_str().ok_or("Apex data directory is not UTF-8")?;
+        #[cfg(target_os = "macos")]
+        crate::grants::confirm_signed_change(&command, folder)?;
         let mut command = command;
         command["provenanceRequestId"] = json!(uuid::Uuid::new_v4().to_string());
         let key = root_file(&Path::new(ROOT).join("public-key"))
