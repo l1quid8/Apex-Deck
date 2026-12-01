@@ -59,6 +59,10 @@ fn running(key: &str, parent: Option<&str>, kind: StepKind, label: &str, detail:
     }
 }
 
+pub(crate) fn helper_step(key: &str, parent: Option<&str>, label: &str, task: &str) -> WorkStep {
+    running(key, parent, StepKind::Helper, label, task)
+}
+
 /// Some(cut output) when there is any output at all.
 fn output(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| cut_output(text))
@@ -103,10 +107,6 @@ pub(crate) fn antigravity_todos(params: &Value) -> Option<Vec<TodoItem>> {
 
 pub(crate) fn antigravity_tool(key: &str, label: &str) -> WorkStep {
     running(key, None, StepKind::Tool, label, "")
-}
-
-pub(crate) fn antigravity_helper(key: &str, role: &str, prompt: &str) -> WorkStep {
-    running(key, None, StepKind::Helper, role, prompt)
 }
 
 /// The list tool returns a status by child conversation ID, after the header.
@@ -178,7 +178,7 @@ pub(crate) fn claude_step(
         "Agent" | "Task" => {
             let label = field("description").unwrap_or("Helper");
             let detail = field("prompt").unwrap_or(label);
-            running(id, parent, StepKind::Helper, label, detail)
+            helper_step(id, parent, label, detail)
         }
         _ => {
             let main = ["pattern", "query", "command", "url", "file_path", "path", "description"]
@@ -426,7 +426,7 @@ fn codex_status(item: &Value) -> StepStatus {
 /// path (Codex gives no task text).
 pub(crate) fn codex_helper_step(thread: &str, path: Option<&str>) -> WorkStep {
     let label = path.map(file_name).filter(|l| !l.is_empty()).unwrap_or("Helper");
-    running(thread, None, StepKind::Helper, label, path.unwrap_or(""))
+    helper_step(thread, None, label, path.unwrap_or(""))
 }
 
 /// A Codex `turn/plan/updated` plan as a to-do list.
@@ -506,7 +506,7 @@ pub(crate) fn muse_step(item: &Value, cwd: Option<&str>) -> Option<WorkStep> {
         "workflow" => {
             let name = arg("name").unwrap_or("Helper");
             let detail = arg("script").or(arg("prompt")).unwrap_or(name);
-            Some(running(key, None, StepKind::Helper, name, detail))
+            Some(helper_step(key, None, name, detail))
         }
         _ => {
             let main = ["command", "pattern", "query", "url", "path", "description"]

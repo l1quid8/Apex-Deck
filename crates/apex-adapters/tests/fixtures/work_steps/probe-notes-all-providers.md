@@ -156,3 +156,22 @@ First API-provider capture in this folder. Taken through Deck's own adapter (`Op
 ### Caveat
 
 `is_deepseek()` keys off the host name, so a capture taken through a `127.0.0.1` proxy never exercises the `reasoning_content` echo path. It made no difference here (round one carried no reasoning and the follow-up was accepted), but a real DeepSeek turn with thinking on and tool calls may still behave differently. Not captured.
+
+## Progress coverage (2026-12-01)
+
+| Provider | Checklist source | Subagent progress |
+|---|---|---|
+| Claude Code | Native | Rows and child steps |
+| Codex | Native | Rows and child steps |
+| Gemini via Antigravity | Native | Rows and reported status |
+| Gemini legacy CLI | None | None |
+| Grok | Native | Rows and attributable child steps |
+| Muse | Native | Failed workflow attempts are shown. No launched child was observed. |
+| OpenAI-compatible work rooms | Deck tool when supported | None |
+| Custom CLI | None | None |
+
+Muse Code 1.4.14 reproduced `workflow_launch_unavailable` with Deck's
+session handshake. `muse_workflow_unavailable.jsonl` retains the checklist
+and workflow events, with the workspace path normalized and session
+metadata removed. The installed Grok 1.0.77 required sign-in, so the Grok
+checks use the recorded 1.0.46 streams and synthetic edge cases.

@@ -43,13 +43,24 @@ export function WorkSteps({ turn, live, initiallyOpen, maxShown = MAX_STEPS_SHOW
   const referenced = new Set(turn.timeline?.flatMap((entry) => entry.kind === "activity" ? entry.keys : []) ?? []);
   const unreferenced = nodes.filter((node) => !referenced.has(node.step.key));
 
-  const renderStep = (step: WorkStep) => {
-    const isOpen = open[step.key] === true;
+  const renderDetails = (step: WorkStep) => {
     const cut = step.output_cut === true || (step.output !== null && CUT_NOTE.test(step.output));
     const meta = [
       step.exit_code !== null ? `Exit code ${step.exit_code}` : null,
       step.duration_ms !== null ? formatDuration(step.duration_ms) : null,
     ].filter(Boolean).join(" · ");
+    return (
+      <div className="work-steps-detail">
+        {step.detail && <pre className="work-steps-command">{step.detail}</pre>}
+        {step.output && <pre className="work-steps-output" tabIndex={0}>{step.output}</pre>}
+        {meta && <div className="work-steps-meta">{meta}</div>}
+        {cut && <div className="work-steps-meta">Output was cut to fit</div>}
+      </div>
+    );
+  };
+
+  const renderStep = (step: WorkStep) => {
+    const isOpen = open[step.key] === true;
     return (
       <li key={step.key} className="work-steps-item">
         <button type="button" className={`work-steps-step work-steps-${step.status}`} data-kind={step.kind} aria-expanded={isOpen} onClick={() => toggle(step.key)}>
@@ -59,14 +70,7 @@ export function WorkSteps({ turn, live, initiallyOpen, maxShown = MAX_STEPS_SHOW
           {step.status === "failed" && <span className="work-steps-fail-mark">✕{step.exit_code !== null ? ` ${step.exit_code}` : ""}</span>}
           {step.status === "stopped" && <span className="work-steps-stop-mark">Stopped</span>}
         </button>
-        {isOpen && (
-          <div className="work-steps-detail">
-            {step.detail && <pre className="work-steps-command">{step.detail}</pre>}
-            {step.output && <pre className="work-steps-output" tabIndex={0}>{step.output}</pre>}
-            {meta && <div className="work-steps-meta">{meta}</div>}
-            {cut && <div className="work-steps-meta">Output was cut to fit</div>}
-          </div>
-        )}
+        {isOpen && renderDetails(step)}
       </li>
     );
   };
@@ -86,7 +90,7 @@ export function WorkSteps({ turn, live, initiallyOpen, maxShown = MAX_STEPS_SHOW
           </span>
           {latest && <span className="work-steps-helper-latest">{latest}</span>}
         </button>
-        {isOpen && children.length === 0 && step.detail && <div className="work-steps-detail"><pre className="work-steps-command">{step.detail}</pre></div>}
+        {isOpen && (step.detail || step.output || step.exit_code !== null || step.duration_ms !== null) && renderDetails(step)}
         {isOpen && children.length > 0 && <ul className="work-steps-list">{children.map(renderNode)}</ul>}
       </li>
     );

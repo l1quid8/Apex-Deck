@@ -20,7 +20,7 @@ use apex_core::{
 };
 use serde_json::Value;
 
-use crate::work_feed;
+use crate::{grok_progress::GrokProgress, work_feed};
 
 /// How a tool's standard output should be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +29,8 @@ pub(crate) enum OutputFormat {
     Text,
     /// Claude Code with `--output-format stream-json`.
     ClaudeStream,
+    /// Grok streaming messages use Claude's envelope and Grok's tool payloads.
+    GrokStream,
     /// Codex with `exec --json`. Messages arrive whole, one event each.
     CodexJson,
     /// Codex's app server, which is driven by requests and reports the
@@ -142,6 +144,7 @@ pub(crate) struct EventReader {
     background_calls: HashSet<String>,
     /// Claude Code: the tool-use id of each background helper, by task id.
     background_tasks: HashMap<String, String>,
+    grok: GrokProgress,
     /// Codex app server: every helper thread this thread started, finished
     /// or not, so the helper's work is kept under it.
     known_helpers: HashSet<String>,
@@ -186,6 +189,7 @@ impl EventReader {
             tasks: Vec::new(),
             background_calls: HashSet::new(),
             background_tasks: HashMap::new(),
+            grok: GrokProgress::default(),
             known_helpers: HashSet::new(),
             antigravity_helpers: HashMap::new(),
         }
@@ -390,7 +394,7 @@ impl EventReader {
             }
         };
         match self.format {
-            OutputFormat::ClaudeStream => self.claude(&event, steps),
+            OutputFormat::ClaudeStream | OutputFormat::GrokStream => self.claude(&event, steps),
             OutputFormat::CodexJson => self.codex(&event, steps),
             OutputFormat::CodexServer => self.codex_server(&event, steps),
             OutputFormat::AntigravityStream => self.antigravity(&event, steps),
@@ -403,7 +407,10 @@ impl EventReader {
     fn claude(&mut self, event: &Value, steps: &mut Vec<Step>) {
         // Work done by a helper agent is reported with the id of the tool
         // call that started it. Its text is not part of this reply.
-        let own = event.get("parent_tool_use_id").is_none_or(Value::is_null);
+        // Snapshot the parent for the whole envelope. Several tool uses may
+        // arrive together in the bot's own assistant message.
+        let parent = event["parent_tool_use_id"].as_str().or_else(|| self.grok.foreground_parent());
+        let own = parent.is_none();
         match event["type"].as_str() {
             Some("stream_event") if own => {
                 let inner = &event["event"];
@@ -420,6 +427,7 @@ impl EventReader {
                 }
             }
             Some("assistant") => {
+                let parent = parent.map(str::to_owned);
                 if own {
                     self.note_claude_request(&event["message"]);
                 }
@@ -442,8 +450,7 @@ impl EventReader {
                                 self.edits.insert(id.to_string(), changes);
                             }
                             if let Some(id) = block["id"].as_str() {
-                                let parent = event["parent_tool_use_id"].as_str();
-                                self.claude_tool_use(id, parent, name, &block["input"], steps);
+                                self.claude_tool_use(id, parent.as_deref(), name, &block["input"], steps);
                             }
                         }
                         // Without piece-by-piece output the complete message
@@ -497,6 +504,11 @@ impl EventReader {
                         .or(listed.filter(|l| !l.is_empty()))
                         .or_else(|| Some("the turn ended with an error".to_string()));
                 } else {
+                    if self.format == OutputFormat::GrokStream && event["subtype"] == "success" {
+                        for helper in self.grok.finish_background() {
+                            self.end_step(&helper, StepStatus::Done, steps);
+                        }
+                    }
                     // A follow-up turn after helpers report back adds to
                     // the reply instead of replacing it.
                     self.final_text = match (self.final_text.take(), text) {
@@ -625,10 +637,17 @@ impl EventReader {
         if crate::mcp::computer_tool(name).is_some() {
             self.computer_content=true;self.computer_calls.insert(id.into());
         }
-        if work_feed::grok_todo_tool(name) {
-            // The list arrives in the result; see `claude_tool_result`.
-            self.todo_calls.insert(id.to_string(), (name.to_string(), input.clone()));
-            return;
+        if self.format == OutputFormat::GrokStream {
+            if work_feed::grok_todo_tool(name) {
+                // A helper's list must not replace the bot's own checklist.
+                if parent.is_none() {
+                    self.todo_calls.insert(id.to_string(), (name.to_string(), input.clone()));
+                }
+                return;
+            }
+            if self.grok.tool_use(id, name, input) {
+                return;
+            }
         }
         if work_feed::claude_todo_tool(name) {
             match name {
@@ -644,7 +663,13 @@ impl EventReader {
         if matches!(name, "Agent" | "Task") && input["run_in_background"].as_bool() == Some(true) {
             self.background_calls.insert(id.to_string());
         }
-        let step = work_feed::claude_step(id, parent, name, input, self.cwd.as_deref());
+        let step = if self.format == OutputFormat::GrokStream && name == "spawn_subagent" {
+            let label = input["description"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("Helper");
+            let task = input["prompt"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(label);
+            work_feed::helper_step(id, parent, label, task)
+        } else {
+            work_feed::claude_step(id, parent, name, input, self.cwd.as_deref())
+        };
         self.work_step(step, steps);
     }
 
@@ -671,9 +696,35 @@ impl EventReader {
             }
             return;
         }
-        let Some(step) = self.work.get(id).cloned() else {
+        let mut grok_parent = None;
+        if self.format == OutputFormat::GrokStream {
+            let result = self.grok.tool_result(id, &text, failed);
+            for update in result.helpers {
+                if let Some(step) = self.work.get(&update.key).filter(|s| s.status == StepStatus::Running) {
+                    let mut step = work_feed::with_output(step.clone(), &update.output, update.status);
+                    step.duration_ms = update.duration_ms;
+                    self.work_step(step, steps);
+                }
+            }
+            for (child, parent) in result.children {
+                if let Some(step) = self.work.get(&child).filter(|s| s.parent.is_none()) {
+                    if self.work.contains_key(&parent) {
+                        let step = WorkStep { parent: Some(parent), ..step.clone() };
+                        self.work_step(step, steps);
+                    }
+                }
+            }
+            if result.handled {
+                return;
+            }
+            grok_parent = result.parent.filter(|key| self.work.contains_key(key));
+        }
+        let Some(mut step) = self.work.get(id).cloned() else {
             return;
         };
+        if step.parent.is_none() {
+            step.parent = grok_parent;
+        }
         let status = if failed {
             self.background_calls.remove(id);
             StepStatus::Failed
@@ -1382,7 +1433,7 @@ impl EventReader {
                 .unwrap_or("Helper");
             let prompt = agent["initial_prompt"].as_str().or_else(|| agent["Prompt"].as_str()).unwrap_or_default();
             if !self.work.contains_key(&key) {
-                self.work_step(work_feed::antigravity_helper(&key, role, prompt), steps);
+                self.work_step(work_feed::helper_step(&key, None, role, prompt), steps);
             }
             // DONE acknowledges the launch. The child can still be running.
             if let Some(id) = agent["conversation_id"].as_str().filter(|id| !id.is_empty()) {
@@ -2847,8 +2898,192 @@ mod tests {
     }
 
     #[test]
+    fn native_progress_fixtures_follow_the_shared_contract() {
+        let cases = [
+            ("Claude", OutputFormat::ClaudeStream, CLAUDE_FIXTURE, 1, true, &["TodoWrite"][..]),
+            ("Codex", OutputFormat::CodexServer, CODEX_FIXTURE, 1, true, &[][..]),
+            ("Antigravity", OutputFormat::AntigravityStream, include_str!("../tests/fixtures/work_steps/gemini_turn.jsonl"), 1, false, &["update_steps"][..]),
+            ("Grok", OutputFormat::GrokStream, GROK_FIXTURE, 2, true, &["todo_write"][..]),
+        ];
+        for (provider, format, fixture, helper_count, has_checklist, checklist_tools) in cases {
+            let mut reader = EventReader::new(format, None);
+            if format == OutputFormat::CodexServer {
+                reader.own_thread(CODEX_MAIN);
+            }
+            let mut steps = reader.push(fixture);
+            steps.extend(reader.finish());
+            let all = work(&steps);
+            let helpers: Vec<_> = all.iter().filter(|w| w.kind == StepKind::Helper).collect();
+            assert_eq!(helpers.len(), helper_count, "{provider}: {helpers:#?}");
+            assert_eq!(!todos(&steps).is_empty(), has_checklist, "{provider}");
+            for helper in &helpers {
+                assert!(!helper.detail.is_empty() && (1..=120).contains(&helper.label.chars().count()), "{provider}: {helper:?}");
+                // This older Antigravity capture reports a launch, but no
+                // child completion. Its status polling has a separate test.
+                if format != OutputFormat::AntigravityStream {
+                    assert_ne!(helper.status, StepStatus::Running, "{provider}: {helper:?}");
+                }
+            }
+            for w in &all {
+                assert!(checklist_tools.iter().all(|tool| !w.label.contains(tool)), "{provider}: {w:?}");
+                if let Some(parent) = &w.parent {
+                    assert!(helpers.iter().any(|h| &h.key == parent), "{provider}: {w:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grok_recording_tracks_foreground_and_background_helpers() {
+        let (steps, outcome) = read(OutputFormat::GrokStream, &[GROK_FIXTURE]);
+        let all = work(&steps);
+        let background = all.iter().find(|w| w.label == "Count lines in a.txt").unwrap();
+        let foreground = all.iter().find(|w| w.label == "Run ls sub").unwrap();
+        for (helper, duration) in [(background, 2643), (foreground, 3078)] {
+            assert_eq!((helper.kind, helper.status, helper.duration_ms), (StepKind::Helper, StepStatus::Done, Some(duration)));
+            assert!(all.iter().any(|w| w.parent.as_ref() == Some(&helper.key)), "{all:#?}");
+        }
+        assert_eq!(background.output.as_deref(), Some("4"));
+        assert!(foreground.output.as_deref().unwrap().contains("completed with exit status 0"));
+        assert!(!all.iter().any(|w| w.label.contains("get_command_or_subagent_output")));
+        let reply_stream = text(&steps);
+        assert!(!reply_stream.contains("exit status 0") && !reply_stream.contains("b.txt"));
+        assert_eq!(outcome.text, "done\n\ndone");
+    }
+
+    // Scrubbed captures from Grok 1.0.97.
+    #[test]
+    fn grok_live_unpolled_background_helper_closes_on_success() {
+        let fixture = include_str!("../tests/fixtures/work_steps/grok_live_bg_unpolled.jsonl");
+        let (body, result) = fixture.trim_end().rsplit_once('\n').unwrap();
+        let body = format!("{body}\n");
+        let mut reader = EventReader::new(OutputFormat::GrokStream, None);
+        let mut steps = reader.push(&body);
+        let helper = work(&steps).into_iter().find(|w| w.kind == StepKind::Helper).unwrap();
+        assert_eq!(helper.status, StepStatus::Running);
+
+        let failed_result = r#"{"type":"result","subtype":"error","is_error":true}"#;
+        for ending in ["", failed_result] {
+            let (steps, _) = read(OutputFormat::GrokStream, &[&body, ending]);
+            assert_eq!(step(&work(&steps), &helper.key).status, StepStatus::Running);
+        }
+
+        steps.extend(reader.push(&format!("{result}\n")));
+        let all = work(&steps);
+        let done = step(&all, &helper.key);
+        assert_eq!((done.status, done.output.as_deref(), done.duration_ms), (StepStatus::Done, None, None));
+        assert!(all.iter().any(|w| w.parent.as_ref() == Some(&helper.key)));
+        assert_eq!(reader.outcome().text, "The background subagent finished. It reported one file: `b.txt`.");
+    }
+
+    #[test]
+    fn grok_live_parallel_foreground_helpers_reparent_commands_by_session_id() {
+        let fixture = include_str!("../tests/fixtures/work_steps/grok_live_two_fg.jsonl");
+        let (steps, outcome) = read(OutputFormat::GrokStream, &[fixture]);
+        let all = work(&steps);
+        for (helper_label, command) in [
+            ("Count lines in a.txt", "run_terminal_command wc -l /tmp/probe-grok/a.txt"),
+            ("List files in sub", "run_terminal_command ls sub"),
+        ] {
+            let helper = all.iter().find(|w| w.label == helper_label).unwrap();
+            let child = all.iter().find(|w| w.label == command).unwrap();
+            assert_eq!((helper.kind, helper.status), (StepKind::Helper, StepStatus::Done));
+            assert_eq!(child.parent.as_ref(), Some(&helper.key));
+            assert!(steps.iter().any(|s| matches!(s, Step::Work(w) if w.key == child.key && w.parent.is_none())));
+            assert_eq!(child.status, StepStatus::Done);
+            assert!(child.output.is_some());
+        }
+        let parent_command = all.iter().find(|w| w.label == "run_terminal_command cat a.txt").unwrap();
+        assert_eq!(parent_command.parent, None);
+        assert_eq!(outcome.text, "done");
+    }
+
+    #[test]
+    fn grok_live_foreground_and_polled_background_helpers_keep_reported_results() {
+        let fixture = include_str!("../tests/fixtures/work_steps/grok_live_fg_bg.jsonl");
+        let (steps, outcome) = read(OutputFormat::GrokStream, &[fixture]);
+        let all = work(&steps);
+        let helpers: Vec<_> = all.iter().filter(|w| w.kind == StepKind::Helper).collect();
+        assert_eq!(helpers.len(), 2);
+        for helper in helpers {
+            assert_eq!(helper.status, StepStatus::Done);
+            assert!(helper.output.is_some() && helper.duration_ms.is_some());
+            assert!(all.iter().any(|w| w.parent.as_ref() == Some(&helper.key)));
+        }
+        assert_eq!(todos(&steps).last().unwrap().len(), 5);
+        assert_eq!(outcome.text, "done");
+    }
+
+    #[test]
+    fn grok_parallel_foreground_helpers_only_group_explicit_children() {
+        let fixture = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Starting two checks."},{"type":"tool_use","id":"a","name":"spawn_subagent","input":{"description":"Alpha","prompt":"Check A","background":false}},{"type":"tool_use","id":"b","name":"spawn_subagent","input":{"description":"Bravo","prompt":"Check B","background":false}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"ambiguous","name":"read_file","input":{}}]}}
+{"type":"stream_event","parent_tool_use_id":"b","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"helper only"}}}
+{"type":"assistant","parent_tool_use_id":"b","message":{"content":[{"type":"tool_use","id":"child","name":"read_file","input":{}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","is_error":true,"content":"failed to launch"},{"type":"tool_result","tool_use_id":"b","content":"{\"type\":\"SubagentCompleted\",\"output\":\"helper only\",\"duration_ms\":400}"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Parent reply."}]}}
+"#;
+        let (steps, outcome) = read(OutputFormat::GrokStream, &[fixture]);
+        let all = work(&steps);
+        assert_eq!(step(&all, "a").status, StepStatus::Failed);
+        assert_eq!(step(&all, "b").status, StepStatus::Done);
+        assert_eq!(step(&all, "b").parent, None);
+        assert_eq!(step(&all, "ambiguous").parent, None);
+        assert_eq!(step(&all, "child").parent.as_deref(), Some("b"));
+        assert_eq!(outcome.text, "Starting two checks.\n\nParent reply.");
+    }
+
+    #[test]
+    fn grok_foreground_launch_accepts_run_in_background_and_text_result() {
+        let fixture = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"spawn_subagent","input":{"description":"Count lines","prompt":"Count lines in a.txt","run_in_background":false}}]}}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Helper text."}}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"child","name":"read_file","input":{}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","is_error":false,"content":"{\"type\":\"Text\",\"text\":\"The line count is 4\"}"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Parent reply."}]}}
+"#;
+        let (steps, outcome) = read(OutputFormat::GrokStream, &[fixture]);
+        let all = work(&steps);
+        assert_eq!(step(&all, "child").parent.as_deref(), Some("a"));
+        let helper = step(&all, "a");
+        assert_eq!(helper.status, StepStatus::Done);
+        assert_eq!(helper.output.as_deref(), Some("The line count is 4"));
+        assert_eq!(text(&steps), "Parent reply.");
+        assert_eq!(outcome.text, "Parent reply.");
+    }
+
+    #[test]
+    fn grok_overlapping_helpers_leave_unattributed_activity_top_level() {
+        let foreground_pair = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"spawn_subagent","input":{"description":"Alpha","prompt":"Check A","background":false}},{"type":"tool_use","id":"b","name":"spawn_subagent","input":{"description":"Bravo","prompt":"Check B","run_in_background":false}}]}}
+"#;
+        let background_then_foreground = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"spawn_subagent","input":{"description":"Alpha","prompt":"Check A","run_in_background":true}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"{\"type\":\"Text\",\"text\":\"Subagent started in background.\\nsubagent_id: child-a\"}"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b","name":"spawn_subagent","input":{"description":"Bravo","prompt":"Check B","run_in_background":false}}]}}
+"#;
+        let overlap = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Unattributed text."}}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"ambiguous","name":"read_file","input":{}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"ambiguous","content":"File read."},{"type":"tool_result","tool_use_id":"b","is_error":false,"content":"Check B passed."}]}}
+{"type":"result","result":"Parent reply."}
+"#;
+        for (launches, scenario) in [
+            (foreground_pair, "two foreground helpers"),
+            (background_then_foreground, "background and foreground helpers"),
+        ] {
+            let (steps, outcome) = read(OutputFormat::GrokStream, &[launches, overlap]);
+            let all = work(&steps);
+            assert_eq!(step(&all, "a").status, StepStatus::Running, "{scenario}");
+            let helper = step(&all, "b");
+            assert_eq!(helper.parent, None, "{scenario}");
+            assert_eq!(helper.status, StepStatus::Done, "{scenario}");
+            assert_eq!(helper.output.as_deref(), Some("Check B passed."), "{scenario}");
+            assert_eq!(step(&all, "ambiguous").parent, None, "{scenario}");
+            assert_eq!(text(&steps), "Unattributed text.", "{scenario}");
+            assert_eq!(outcome.text, "Parent reply.", "{scenario}");
+        }
+    }
+
+    #[test]
     fn grok_todo_write_feeds_the_todo_list() {
-        let steps = claude_steps(GROK_FIXTURE, "/tmp/probe");
+        let (steps, _) = read(OutputFormat::GrokStream, &[GROK_FIXTURE]);
         let lists = todos(&steps);
         assert_eq!(lists.len(), 4, "one list per todo_write result: {lists:?}");
         assert_eq!(
@@ -2878,7 +3113,7 @@ mod tests {
             r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"Updated the todo list"}]}}"#,
             "\n",
         );
-        let steps = claude_steps(stream, "/tmp/probe");
+        let (steps, _) = read(OutputFormat::GrokStream, &[stream]);
         assert!(todos(&steps).is_empty(), "no list to show: {steps:#?}");
         assert_eq!(work(&steps).len(), 1, "the call itself is shown: {steps:#?}");
     }

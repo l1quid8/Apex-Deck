@@ -117,13 +117,16 @@ test('a helper renders as a folded box and opens to its own steps', () => {
   assert.equal(rows(tree).length, 3);
 });
 
-test('a helper without streamed child steps shows its assigned task when opened', () => {
+test('a helper without streamed child steps shows its task, result and duration when opened', () => {
   const helper = step(1, { kind: 'helper', label: 'Line Counter', detail: 'Read the file and count the lines.' });
   const render = mount({ turn: turn([helper]), live: true });
   const box = button(render(), 'Line Counter');
   assert.doesNotMatch(text(box), /0 steps/);
   box.props.onClick();
-  assert.match(text(render()), /Read the file and count the lines/);
+  const details = text(render());
+  assert.match(details, /Read the file and count the lines/);
+  assert.match(details, /out 1/);
+  assert.match(details, /0\.4s/);
 });
 
 test('a working helper shows its latest step under the title', () => {
