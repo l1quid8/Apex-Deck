@@ -3201,7 +3201,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
         assert!(args.lines().any(|line| line == required), "missing {required}");
     }
     assert!(!args.contains("--resume") && !args.contains("--mcp-config"));
-    assert!(!std::fs::read_to_string(cwd.join("launch-env")).unwrap().contains("APEX_DECK_"));
+    let launch_env = std::fs::read_to_string(cwd.join("launch-env")).unwrap();
+    assert!(!launch_env.contains("APEX_DECK_"));
+    #[cfg(target_os = "macos")]
+    assert_eq!(launch_env.lines().find_map(|line| line.strip_prefix("USER=")),
+        std::env::var("USER").ok().as_deref());
     assert!(std::fs::read_to_string(cwd.join("input")).unwrap().contains("this turn only"));
     std::fs::remove_dir_all(provider).unwrap();
 }
