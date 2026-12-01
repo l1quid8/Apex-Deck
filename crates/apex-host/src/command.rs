@@ -1593,8 +1593,12 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 267);
+        assert_eq!(names.len(), 271);
         for name in [
+            "project_triage_feedback",
+            "project_triage_queue",
+            "project_triage_diff",
+            "project_triage_review",
             "print_grant_create",
             "print_grant_revoke",
             "print_grant_list",
