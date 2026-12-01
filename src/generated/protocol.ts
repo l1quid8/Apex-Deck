@@ -759,6 +759,8 @@ export type ResetCredits = {
   credits: Array<ResetCredit>;
 };
 
+export type ReviewEvent = "COMMENT" | "APPROVE" | "REQUEST_CHANGES";
+
 /** Whether a room is a folder-backed Work thread or a folderless, talk-only chat. */
 export type RoomKind = "work" | "chat";
 
@@ -974,7 +976,10 @@ export type Settings = {
  * What a card action names: the merge request it showed, or (from an
  * iPhone a build behind) the Git state that carried it.
  */
-export type Shown = WorkflowKey | State;
+export type Shown = {
+  checkout: WorkflowKey;
+  pr: number;
+} | WorkflowKey | State;
 
 export type Signed = {
   payload: string;
@@ -2456,6 +2461,42 @@ export type Command = {
 } | {
   args: Record<string, never>;
   cmd: "project_list";
+} | {
+  args: {
+    baseHead: string;
+    body: string;
+    expected: WorkflowKey;
+    number: number;
+    repository: string;
+    room: string;
+    root: string;
+  };
+  cmd: "project_triage_feedback";
+} | {
+  args: {
+    root: string;
+  };
+  cmd: "project_triage_queue";
+} | {
+  args: {
+    baseHead?: string | null;
+    head: string;
+    number: number;
+    repository: string;
+    root: string;
+  };
+  cmd: "project_triage_diff";
+} | {
+  args: {
+    baseHead?: string | null;
+    body: string;
+    event: ReviewEvent;
+    head: string;
+    number: number;
+    repository: string;
+    root: string;
+  };
+  cmd: "project_triage_review";
 } | {
   args: {
     name?: string | null;
@@ -4449,6 +4490,34 @@ export interface Commands {
     owner: TaskOwner;
     revision: number;
     taskId: string;
+  };
+  project_triage_diff: {
+    baseHead?: string | null;
+    head: string;
+    number: number;
+    repository: string;
+    root: string;
+  };
+  project_triage_feedback: {
+    baseHead: string;
+    body: string;
+    expected: WorkflowKey;
+    number: number;
+    repository: string;
+    room: string;
+    root: string;
+  };
+  project_triage_queue: {
+    root: string;
+  };
+  project_triage_review: {
+    baseHead?: string | null;
+    body: string;
+    event: ReviewEvent;
+    head: string;
+    number: number;
+    repository: string;
+    root: string;
   };
   provenance_execute: {
     receipt: Signed;

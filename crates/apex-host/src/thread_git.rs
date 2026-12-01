@@ -28,13 +28,14 @@ pub enum ThreadGitAction {
 #[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum Shown {
+    Reviewed { checkout: WorkflowKey, pr: u64 },
     Key(WorkflowKey),
     State(State),
 }
 impl Shown {
     pub fn key(&self) -> Result<WorkflowKey, String> {
         match self {
-            Shown::Key(key) => Ok(key.clone()),
+            Shown::Reviewed { checkout: key, .. } | Shown::Key(key) => Ok(key.clone()),
             Shown::State(state) => state.workflow.as_ref().map(WorkflowKey::of).ok_or_else(|| "Refresh the Git actions.".into()),
         }
     }
@@ -286,6 +287,9 @@ impl ThreadGit {
     pub fn get(&self, room: &str) -> Result<Option<Workflow>, String> {
         self.edit(|r| Ok(r.get(room).cloned()))
     }
+    pub(crate) fn for_rooms<'a>(&self, ids: impl Iterator<Item=&'a str>) -> Result<Vec<(String, Workflow)>, String> {
+        self.edit(|rooms| Ok(ids.filter_map(|id| rooms.get(id).map(|w| (id.to_owned(), w.clone()))).collect()))
+    }
     pub fn pending(&self) -> Result<Vec<(String, Workflow)>, String> {
         self.edit(|r| {
             Ok(r.iter()
@@ -465,10 +469,10 @@ impl ThreadGit {
     pub fn admit_waiting(&self, room: &str, expected: &WorkflowKey) -> Result<String, String> {
         self.admit_with(room, expected, false, true, None)
     }
-    pub(crate) fn admit_relay(&self, room: &str, expected: &WorkflowKey, ready_only: bool, relay: (u64, &str)) -> Result<String, String> {
-        self.admit_with(room, expected, ready_only, true, Some(relay))
+    pub(crate) fn admit_reviewed(&self, room: &str, expected: &WorkflowKey, ready_only: bool, pr: u64, assistant: Option<&str>) -> Result<String, String> {
+        self.admit_with(room, expected, ready_only, true, Some((pr, assistant)))
     }
-    fn admit_with(&self, room: &str, expected: &WorkflowKey, ready_only: bool, retry: bool, relay: Option<(u64, &str)>) -> Result<String, String> {
+    fn admit_with(&self, room: &str, expected: &WorkflowKey, ready_only: bool, retry: bool, reviewed: Option<(u64, Option<&str>)>) -> Result<String, String> {
         self.edit(|rooms| {
             let w = rooms
                 .get_mut(room)
@@ -480,16 +484,16 @@ impl ThreadGit {
             if w.generation != expected.generation && !w.pending() && w.phase != Phase::Merged {
                 return Err("Refresh the current branch before merging.".into());
             }
-            if let Some((pr, _)) = relay {
+            if let Some((pr, _)) = reviewed {
                 if w.pr.is_some_and(|saved| saved != pr) || (w.pending() && w.pr != Some(pr)) {
                     return Err("The pull request changed. Refresh the card.".into());
                 }
             }
             let before = w.generation;
             w.request(retry)?;
-            if let Some((pr, assistant)) = relay {
+            if let Some((pr, assistant)) = reviewed {
                 w.pr = Some(pr);
-                w.relayed_by = Some(assistant.to_owned());
+                if let Some(assistant) = assistant { w.relayed_by = Some(assistant.to_owned()); }
             }
             if w.generation != before {
                 w.ready_only = ready_only;

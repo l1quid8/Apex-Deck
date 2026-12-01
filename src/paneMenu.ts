@@ -99,7 +99,7 @@ export function copyMenuItems({ hasReply, path, id }: { hasReply: boolean; path:
   ];
 }
 
-export type ProjectMenuAction = "pin" | "edit" | "connection" | "reveal" | "archive" | "remove";
+export type ProjectMenuAction = "code-review" | "pin" | "edit" | "connection" | "reveal" | "archive" | "remove";
 
 export interface ProjectMenuItem {
   action: ProjectMenuAction;
@@ -111,15 +111,17 @@ export interface ProjectMenuItem {
 }
 
 /** A project's ⋯ menu. A server's connection is fixed from its project, not from Settings. */
-export function projectMenuItems(project: { pinned?: boolean; remote: boolean; path: string; threads: number; windows?: boolean }): ProjectMenuItem[] {
+export function projectMenuItems(project: { pinned?: boolean; remote: boolean; path: string; threads: number; reviewUnavailable?: string; windows?: boolean }): ProjectMenuItem[] {
   const row = (action: ProjectMenuAction, label: string, extra: Partial<ProjectMenuItem> = {}): ProjectMenuItem =>
     ({ action, label, disabled: false, reason: "", danger: false, separated: false, ...extra });
   return [
     row("pin", project.pinned ? "Unpin" : "Pin"),
     row("edit", "Edit…"),
+    row("code-review", "Code Review", { separated: true, disabled: !project.path || !!project.reviewUnavailable,
+      reason: !project.path ? "This project has no folder." : project.reviewUnavailable ?? "" }),
     project.remote
-      ? row("connection", "Edit connection…", { separated: true })
-      : row("reveal", revealInFileManagerLabel(project.windows), { separated: true, disabled: !project.path, reason: project.path ? "" : "This project has no folder." }),
+      ? row("connection", "Edit connection…")
+      : row("reveal", revealInFileManagerLabel(project.windows), { disabled: !project.path, reason: project.path ? "" : "This project has no folder." }),
     row("archive", "Archive threads", { separated: true, disabled: project.threads === 0, reason: project.threads ? "" : "No threads to archive." }),
     row("remove", "Remove project…", { separated: true, danger: true }),
   ];

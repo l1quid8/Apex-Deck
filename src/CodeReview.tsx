@@ -1,0 +1,184 @@
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import type { Backend } from "./backend";
+import { Diff } from "./ApprovalCard";
+import { actOnWorkflow } from "./replyDecision";
+import { ReviewActionButton } from "./ReplyDecisionCard";
+import { refreshAfterReview, refreshReview, useReviewQueue } from "./reviewQueue";
+import { triageDiff, triageFeedback, triageReview, type TriageDiff, type TriagePull } from "./triageApi";
+import "./codeReview.css";
+
+type Props = { backend: Backend; cwd: string; mobile?: boolean; onClose(): void; onOpenRoom?(room: string): void };
+type ReviewEvent = "COMMENT" | "REQUEST_CHANGES" | "APPROVE";
+const draftStores = new WeakMap<Backend, Map<string, string>>();
+function draftsFor(backend: Backend) {
+  let drafts = draftStores.get(backend);
+  if (!drafts) draftStores.set(backend, drafts = new Map());
+  return drafts;
+}
+
+export function CodeReview(props: Props) {
+  return <ProjectReview key={JSON.stringify([props.backend.host?.id, props.cwd])} {...props} />;
+}
+function ProjectReview({ backend, cwd, mobile, onClose, onOpenRoom }: Props) {
+  const { queue, error } = useReviewQueue(backend, cwd, 15000);
+  const [selection, select] = useState<number | null>(null);
+  const [picker, setPicker] = useState(false);
+  const [filter, setFilter] = useState("All open");
+  const trigger = useRef<HTMLButtonElement>(null);
+  const header = useRef<HTMLElement>(null);
+  const touch = useRef(0);
+  const items = queue?.items ?? [];
+  const pr = items.find(row => row.number === selection) ?? items.find(row => row.needsAttention) ?? items[0];
+  const index = pr ? items.indexOf(pr) : -1;
+  const filtered = items.filter(item => {
+    if (filter === "Agent PRs") return !!item.roomId;
+    if (filter === "Needs you") return item.needsAttention;
+    if (filter === "CI failing") return item.checks === "failed";
+    return true;
+  });
+  useEffect(() => {
+    if (pr) select(pr.number);
+  }, [pr?.number]);
+  useEffect(() => {
+    if (!picker) return;
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setPicker(false); trigger.current?.focus(); }
+    };
+    const away = (e: PointerEvent) => {
+      if (e.target instanceof Node && !header.current?.contains(e.target)) setPicker(false);
+    };
+    header.current?.querySelector<HTMLButtonElement>('[aria-current="true"]')?.focus();
+    window.addEventListener("keydown", key, true);
+    document.addEventListener("pointerdown", away);
+    return () => { window.removeEventListener("keydown", key, true); document.removeEventListener("pointerdown", away); };
+  }, [picker]);
+  const pick = (number: number) => { select(number); setPicker(false); trigger.current?.focus(); };
+  return <section className={'code-review' + (mobile ? ' mobile' : '')} aria-label="Code Review">
+    <header className="cr-header" ref={header}
+      onTouchStart={e => { touch.current = e.touches[0].clientY; }}
+      onTouchEnd={e => { if (mobile && pr && e.changedTouches[0].clientY - touch.current > 40) setPicker(true); }}>
+      <strong>Code Review</strong>
+      {pr && <div className="cr-step">
+        <button aria-label="Previous pull request" disabled={index === 0} onClick={() => select(items[index - 1].number)}>‹</button>
+        <button ref={trigger} aria-label="Choose pull request" aria-expanded={picker} onClick={() => setPicker(!picker)}>{index + 1} of {items.length}{queue?.truncated ? "+" : ""} ▾</button>
+        <button aria-label="Next pull request" disabled={index === items.length - 1} onClick={() => select(items[index + 1].number)}>›</button>
+      </div>}
+      <button className="cr-refresh" aria-label="Refresh pull requests" onClick={() => void refreshReview(backend, cwd)}>↻</button>
+      <button aria-label="Close Code Review" onClick={onClose}>×</button>
+      {picker && pr && <div className="cr-picker" role="group" aria-label="Pull requests">
+        <div className="cr-filters" role="group" aria-label="Filter pull requests">
+          {["All open", "Agent PRs", "Needs you", "CI failing"].map(label =>
+            <button key={label} aria-pressed={filter === label} onClick={() => setFilter(label)}>{label}</button>)}
+        </div>
+        {!filtered.length && <p>No matching pull requests.</p>}
+        {[true, false].map(needs => {
+          const rows = filtered.filter(item => item.needsAttention === needs);
+          return rows.length > 0 && <section key={String(needs)}><strong>{needs ? "Needs you" : "Other open pull requests"}</strong>
+            {rows.map(item => <button key={item.number} aria-current={item.number === pr.number} onClick={() => pick(item.number)}>
+              <span>#{item.number}</span>{item.title}
+            </button>)}</section>;
+        })}
+        {queue?.truncated && <p>Showing the most recent open pull requests.</p>}
+      </div>}
+    </header>
+    {error ? <p role="alert" className="cr-empty">{error}</p> : !queue ? <p role="status" className="cr-empty">Loading pull requests…</p>
+      : !pr ? <p className="cr-empty">No open pull requests in {queue.repository}.</p>
+      : <PullReview key={JSON.stringify([queue.repository, pr.number, pr.head, pr.baseHead])} backend={backend} cwd={cwd} repo={queue.repository} pr={pr} onOpenRoom={onOpenRoom} />}
+  </section>;
+}
+
+// Mount the line-by-line renderer only for expanded files.
+const FilePatch = memo(function FilePatch({ patch, first }: { patch: string; first: boolean }) {
+  const [open, setOpen] = useState(first);
+  const title = patch.match(/^\+\+\+ b\/(.+)$/m)?.[1] ?? patch.match(/^--- a\/(.+)$/m)?.[1] ?? patch.split("\n", 1)[0];
+  return <details className="cr-file" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{title}</summary>{open && <Diff text={patch} />}
+  </details>;
+});
+
+function PullReview({ backend, cwd, repo, pr, onOpenRoom }: Pick<Props, "backend" | "cwd" | "onOpenRoom"> & { repo: string; pr: TriagePull }) {
+  const [diff, setDiff] = useState<TriageDiff | null>(null);
+  const [readError, setReadError] = useState("");
+  const [revision, retry] = useState(0);
+  const [mode, edit] = useState<ReviewEvent | "FEEDBACK" | null>(null);
+  const [body, setBody] = useState("");
+  const [status, setStatus] = useState("");
+  const [busy, setBusy] = useState(false);
+  const lock = useRef(false);
+  const drafts = draftsFor(backend);
+  const draftKey = (event: ReviewEvent | "FEEDBACK") => JSON.stringify([cwd, repo, pr.number, pr.head, pr.baseHead, event]);
+  useEffect(() => {
+    let live = true;
+    setDiff(null); setReadError("");
+    triageDiff(backend, cwd, repo, pr.number, pr.head, pr.baseHead).then(value => { if (live) setDiff(value); })
+      .catch(reason => { if (live) setReadError(String(reason)); });
+    return () => { live = false; };
+  }, [backend, cwd, repo, pr.number, pr.head, pr.baseHead, pr.base, pr.updatedAt, revision]);
+  function compose(event: ReviewEvent | "FEEDBACK") {
+    edit(event);
+    setBody(drafts.get(draftKey(event)) ?? "");
+    setStatus("");
+  }
+  async function run(action: () => Promise<string>) {
+    if (lock.current) return;
+    lock.current = true; setBusy(true); setStatus("");
+    try { setStatus(await action()); }
+    catch (error) { setStatus(String(error)); }
+    finally {
+      await refreshAfterReview(backend, cwd);
+      lock.current = false; setBusy(false);
+    }
+  }
+  const flow = pr.workflow;
+  const linked = !!flow && !!pr.roomId && flow.head === pr.head && flow.repo.toLowerCase() === repo.toLowerCase()
+    && flow.branch === pr.branch && (!flow.pr || flow.pr === pr.number) && pr.base === "main";
+  const pending = flow && ["preparing", "checks", "submitting", "cancelling", "syncing"].includes(flow.phase);
+  const failed = flow?.phase === "failed" || pr.checks === "failed";
+  const kind = pending ? "cancel_merge" : failed ? (flow?.phase === "failed" ? "ask_fix" : "fix_checks") : "merge_ready";
+  const gitBlocked = pending ? ["syncing","cancelling"].includes(flow!.phase)
+    : failed ? flow?.fix_requested : flow?.fix_requested || pr.draft || pr.checks !== "passed" || !["ready","cancelled"].includes(flow?.phase ?? "") || ["BLOCKED","DIRTY","BEHIND"].includes(pr.mergeState);
+  const reviewed = !!diff && !readError;
+  const patches = useMemo(() => diff?.text ? diff.text.split(/\n(?=diff --git )/) : [], [diff?.text]);
+  const submit = (event: ReviewEvent | "FEEDBACK") => run(async () => {
+    if (event === "FEEDBACK") {
+      await triageFeedback(backend, cwd, repo, pr, body.trim());
+      drafts.delete(draftKey(event)); edit(null); setBody("");
+      return `Sent to ${flow?.builder} in the linked thread.`;
+    }
+    await triageReview(backend, cwd, repo, pr.number, pr.head, event, event === "APPROVE" ? "" : body.trim(), pr.baseHead);
+    drafts.delete(draftKey(event)); edit(null); setBody(""); retry(n => n + 1);
+    return event === "COMMENT" ? "Comment posted." : event === "APPROVE" ? "Review approved." : "Changes requested.";
+  });
+  return <>
+    <div className="cr-content" role="region" aria-label="Pull request diff">
+      <div className="cr-meta">{repo} · <button title="Open pull request on GitHub" onClick={() => void backend.openTarget(`https://github.com/${repo}/pull/${pr.number}`, null, false).catch(reason => setStatus(String(reason)))}>#{pr.number} ↗</button> · {pr.author}</div>
+      <h2>{pr.title}</h2>
+      <div className="cr-meta"><code>{pr.branch} → {pr.base}</code> <span>Checks {pr.checks}</span> <span className="plus">+{pr.additions}</span> <span className="minus">−{pr.deletions}</span>
+        {pr.roomId && onOpenRoom && <button onClick={() => onOpenRoom(pr.roomId!)}>Open thread ↗</button>}
+      </div>
+      {readError ? <p role="alert">{readError} <button onClick={() => retry(n => n + 1)}>Retry diff</button></p> :
+        !diff ? <p role="status">Reading diff…</p> : <>
+          {patches.length ? patches.map((patch, i) => <FilePatch key={i} patch={patch} first={i === 0} />) : <p>No patch for this revision.</p>}
+          {diff.truncated && <p>Large diff. The preview shows part of this change.</p>}
+          {!!diff.comments?.length && <details className="cr-feedback"><summary>Recent PR feedback</summary>{diff.comments.map((comment,i) => <p key={i}><strong>{comment.author}</strong> {comment.body}</p>)}</details>}
+        </>}
+    </div>
+    <footer className="cr-dock">
+      {mode && <label>{mode === "COMMENT" ? "Comment on" : mode === "FEEDBACK" ? `Feedback for ${flow?.builder} on` : "Request changes on"} {repo} #{pr.number}
+        <textarea autoFocus maxLength={16000} value={body} disabled={busy} onChange={e => { setBody(e.target.value); drafts.set(draftKey(mode), e.target.value); }} />
+      </label>}
+      <div className="cr-actions">
+        {mode ? <><button disabled={busy} onClick={() => edit(null)}>Back</button><button className="primary" disabled={busy || !reviewed || !body.trim()} onClick={() => void submit(mode)}>{mode === "COMMENT" ? "Post comment" : mode === "FEEDBACK" ? "Send to agent" : "Request changes"}</button></> : <>
+          <button disabled={busy} onClick={() => compose("COMMENT")}>Comment</button>
+          {!pr.viewerIsAuthor && <button disabled={busy} onClick={() => compose("REQUEST_CHANGES")}>Request changes</button>}
+          {linked && !pending && !failed && <button disabled={busy || flow!.fix_requested} onClick={() => compose("FEEDBACK")}>{flow!.fix_requested ? "Fix requested" : `Ask ${flow!.builder} to fix`}</button>}
+          {linked ? <ReviewActionButton disabled={busy || !!gitBlocked || (!pending && !reviewed)} onClick={() => void run(() => actOnWorkflow(backend, pr.roomId!, kind, flow!, pr.number))}>
+            {pending ? "Cancel merge" : failed ? flow?.fix_requested ? "Fix requested" : "Ask agent to fix" : "Merge to main"}
+          </ReviewActionButton> : !pr.viewerIsAuthor && <ReviewActionButton disabled={busy || !reviewed} onClick={() => void submit("APPROVE")}>Approve</ReviewActionButton>}
+        </>}
+      </div>
+      {pending && <small>{flow?.detail.split("\n")[0]}</small>}
+      <div role="status">{status}</div>
+    </footer>
+  </>;
+}

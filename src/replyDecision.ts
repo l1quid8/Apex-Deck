@@ -77,7 +77,15 @@ export async function actOnDecision(backend: Backend, id: string, shown: ReplyOf
   // folder; the Mac checks that folder's HEAD itself.
   const checkout = shown.checkout;
   if (!checkout || !card.head) throw new Error("The checkout or merge request changed. Refresh the decision.");
-  const expected = { root: checkout.root, branch: checkout.branch, repo: checkout.repo, generation: checkout.generation, head: card.head };
+  return actOnWorkflow(backend, id, kind, { ...checkout, head: card.head });
+}
+
+export async function actOnWorkflow(backend: Backend, id: string,
+  kind: "merge_ready" | "fix_checks" | "ask_fix" | "cancel_merge",
+  shown: Pick<ThreadWorkflow, "root" | "branch" | "repo" | "generation" | "head">, reviewedPr?: number) {
+  const { root, branch, repo, generation, head } = shown;
+  const checkout = { root, branch, repo, generation, head };
+  const expected = kind === "merge_ready" && reviewedPr !== undefined ? { checkout, pr: reviewedPr } : checkout;
   const result = await backend.call<GitOutcome>("room_thread_git_action", { id, action: { kind, expected } });
   return result.message;
 }

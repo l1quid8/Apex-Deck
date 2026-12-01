@@ -4045,6 +4045,7 @@ impl Host {
     }
 
     pub async fn room_thread_git_action(self: &Arc<Self>, id: String, action: crate::thread_git::ThreadGitAction) -> Result<crate::git_changes::Outcome, String> {
+        if !self.rooms.lock().unwrap().contains_key(&id) { self.open_saved_room(&id)?; }
         self.thread_git_action_for(id, action, None).await
     }
 
@@ -4092,6 +4093,10 @@ impl Host {
             }
             // Card actions name the merge request they showed, which may be in a task folder.
             Action::MergeReady { expected } | Action::FixChecks { expected } | Action::AskFix { expected } => {
+                let selected_pr = match expected {
+                    crate::thread_git::Shown::Reviewed { pr, .. } => Some(*pr),
+                    _ => relay.map(|(pr, _)| pr),
+                };
                 let expected = &expected.key()?;
                 // A second Merge tap on the merge it started shares it (admit_ready checks the generation).
                 let merge = matches!(action, Action::MergeReady { .. });
@@ -4110,9 +4115,9 @@ impl Host {
                         let mut wait = false;
                         if !w.pending() && w.phase != crate::thread_git::Phase::Merged {
                             let mut target = w.clone();
-                            if let Some((pr, _)) = relay { target.pr = Some(pr); }
+                            if let Some(pr) = selected_pr { target.pr = Some(pr); }
                             let ready = crate::thread_git::readiness(data, &target).await;
-                            if relay.is_some_and(|(pr, _)| ready.pr.is_some_and(|number| number != pr)) { return Err("The pull request changed. Refresh the card.".into()); }
+                            if selected_pr.is_some_and(|pr| ready.pr.is_some_and(|number| number != pr)) { return Err("The pull request changed. Refresh the card.".into()); }
                             self.reply_suggestions.observe(&id, &w.head, ready.clone());
                             // Whatever GitHub would refuse is said now, before anything is asked of it.
                             match &ready.blocker {
@@ -4123,7 +4128,7 @@ impl Host {
                             }
                         }
                         // Asked while checks were still running: the merge waits for them.
-                        if let Some(relay) = relay { self.thread_git.admit_relay(&id, expected, !wait, relay)? } else if wait { self.thread_git.admit_waiting(&id, expected)? } else { self.thread_git.admit_ready(&id, expected)? }
+                        if let Some(pr) = selected_pr { self.thread_git.admit_reviewed(&id, expected, !wait, pr, relay.map(|(_, assistant)| assistant))? } else if wait { self.thread_git.admit_waiting(&id, expected)? } else { self.thread_git.admit_ready(&id, expected)? }
                     }
                     Action::FixChecks { .. } => {
                         if w.pending() { return Err("The failed check has changed.".into()); }

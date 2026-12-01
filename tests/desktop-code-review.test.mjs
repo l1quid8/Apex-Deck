@@ -1,0 +1,78 @@
+import test from "node:test";
+import { withAppearanceApp } from "./helpers/appearance-app.mjs";
+
+function installFixture(backend) {
+  const names = ["Deck", "Empty", "Notes"];
+  const projects = names.map(name => ({ id: name, name, path: "/fixture/" + name }));
+  projects.push({ id: "Remote", name: "Remote", hostId: "offline", path: "/fixture/Deck" });
+  localStorage.setItem("apex-deck.workspaces.v1", JSON.stringify(projects));
+  const checkout = { repo: "fixture/deck", root: projects[0].path, branch: "feature", head: "a".repeat(40), generation: 9 };
+  const original = backend.call.bind(backend);
+  let phase = "ready";
+  window.reads = [];
+  window.writes = [];
+  backend.call = async (cmd, args) => {
+    if (cmd === "project_triage_queue") {
+      window.reads.push(args.root);
+      if (args.root === projects[2].path) throw new Error("fatal: not a git repository");
+      if (args.root === projects[1].path) return { repository: "fixture/empty", items: [], truncated: false };
+      const item = { number: 7, title: "Fixture PR", roomId: "room", head: checkout.head, branch: checkout.branch,
+        base: "main", baseHead: "b".repeat(40), checks: "passed", mergeState: "CLEAN", needsAttention: true,
+        additions: 1, deletions: 0, author: "builder", workflow: { ...checkout, phase, pr: 7, detail: "" } };
+      return { repository: checkout.repo, items: [item], truncated: false };
+    }
+    if (cmd === "project_triage_diff") return { text: "+line", truncated: false };
+    if (cmd === "room_thread_git_action") {
+      window.writes.push(args);
+      phase = args.action.kind === "merge_ready" ? "checks" : "cancelled";
+      return { message: "Recorded." };
+    }
+    return original(cmd, args);
+  };
+}
+
+test("desktop project menu uses cached eligibility and sends linked merge and cancel for the displayed checkout", async () => {
+  const fixture = {
+    name: "desktop-review-fixture", enforce: "pre",
+    transform(code, id) {
+      if (id.endsWith("/src/main.tsx")) return `import { getBackend } from "./backend";
+        (${installFixture.toString()})(await getBackend());
+        ${code}`;
+    },
+  };
+  await withAppearanceApp("desktop-code-review", String.raw`
+    const click = selector => run('document.querySelector('+JSON.stringify(selector)+').click()');
+    const menu = '[role="menuitem"][data-key="code-review"]';
+    await until("window.reads.length === 3 && document.querySelector('.project-review-count')");
+    assert.equal(await run("document.querySelectorAll('.project-review-count').length"), 1);
+    const dismissMenu = () => run("window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))");
+    await click('[aria-label="More for Remote"]');
+    assert.equal(await run("document.querySelector('[data-key=code-review]').disabled"), true);
+    assert.match(await run("document.querySelector('[data-key=code-review]').title"), /Reconnect/);
+    await dismissMenu();
+    await click('[aria-label="More for Notes"]');
+    assert.equal(await run("document.querySelector('[data-key=code-review]').disabled"), true);
+    assert.match(await run("document.querySelector('[data-key=code-review]').title"), /GitHub repository/);
+    await dismissMenu();
+    await click('[aria-label="More for Deck"]');
+    assert.match(await run("document.querySelector('[data-key=code-review]').textContent"), /1 needs you/);
+    assert.equal(await run("window.reads.length"), 3);
+    await click(menu);
+    const action = ".cr-actions .primary";
+    await until("document.querySelector('.cr-actions .primary:not(:disabled)')?.textContent === 'Merge to main'");
+    await click(action);
+    await until("document.querySelector('.cr-actions .primary:not(:disabled)')?.textContent === 'Cancel merge'");
+    await click(action);
+    await until("window.writes.length === 2");
+    const checkout = {root:'/fixture/Deck',branch:'feature',repo:'fixture/deck',head:'a'.repeat(40),generation:9};
+    assert.deepEqual(await run("window.writes"), [
+      {id:'room', action:{kind:'merge_ready', expected:{checkout, pr:7}}},
+      {id:'room', action:{kind:'cancel_merge', expected:checkout}},
+    ]);
+    await run("[...document.querySelectorAll('.ws-name')].find(e=>e.textContent.trim()==='Empty').click()");
+    await until("document.querySelector('.cr-empty')?.textContent.includes('fixture/empty')");
+    assert.ok(await run("document.querySelector('.rail').getBoundingClientRect().width > 0"));
+    await click('[aria-label="Close Code Review"]');
+    await until("!document.querySelector('.code-review') && document.querySelector('main.canvas').getBoundingClientRect().width > 0");
+  `, { plugins: [fixture] });
+});
