@@ -175,7 +175,7 @@ function PullReview({ backend, cwd, repo, pr, onOpenRoom }: Pick<Props, "backend
           {linked && <ReviewActionButton disabled={busy || !!gitBlocked || (!pending && !reviewed)} onClick={() => void run(() => actOnWorkflow(backend, pr.roomId!, kind, flow!, pr.number))}>
             {pending ? "Cancel merge" : failed ? flow?.fix_requested ? "Fix requested" : "Ask agent to fix" : "Merge to main"}
           </ReviewActionButton>}
-          {!pr.viewerIsAuthor && (!linked || pr.review !== "APPROVED") && <ReviewActionButton className={linked && !gitBlocked ? "secondary" : "primary"} disabled={busy || !reviewed} onClick={() => void submit("APPROVE")}>Approve</ReviewActionButton>}
+          {!pr.viewerIsAuthor && <ReviewActionButton className={linked && !gitBlocked ? "secondary" : "primary"} disabled={busy || !reviewed} onClick={() => void submit("APPROVE")}>Approve</ReviewActionButton>}
         </>}
       </div>
       {pending && <small>{flow?.detail.split("\n")[0]}</small>}

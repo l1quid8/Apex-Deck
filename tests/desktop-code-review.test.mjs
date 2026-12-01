@@ -23,7 +23,7 @@ function installFixture(backend) {
         additions: 1, deletions: 0, author: "builder", workflow: { ...checkout, phase, pr: 7, detail: "" } };
       if (window.reviewRequired) {
         item.mergeState = "BLOCKED";
-        item.review = "REVIEW_REQUIRED";
+        item.review = "APPROVED"; // Another reviewer has approved; the viewer may still submit a review.
         item.viewerIsAuthor = false;
       }
       return { repository: checkout.repo, items: [item], truncated: false };

@@ -566,6 +566,17 @@ impl ThreadGit {
             .filter(|w| expected.matches(w) && w.phase == Phase::Failed)
             .ok_or_else(|| "The failed check has changed.".into())
     }
+    /// A watcher can discover the PR or update its detail during delivery.
+    /// Only the exact reviewed checkout, generation and builder receive the receipt.
+    pub(crate) fn mark_review_feedback(&self, room: &str, expected: &WorkflowKey, pr: u64, builder: &str) -> Result<bool,String> {
+        self.edit(|rooms| {
+            let Some(w) = rooms.get_mut(room).filter(|w| expected.matches(w) && w.builder == builder
+                && w.pr.is_none_or(|n| n == pr) && matches!(w.phase, Phase::Ready | Phase::Failed | Phase::Blocked | Phase::Cancelled))
+                else {return Ok(false)};
+            w.fix_requested = true;
+            Ok(true)
+        })
+    }
     pub fn mark_fix(&self, room: &str, w: &Workflow) -> Result<bool, String> {
         self.update(room, w, |j| j.fix_requested = true)
     }

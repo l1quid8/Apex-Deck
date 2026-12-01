@@ -4,8 +4,32 @@ use crate::thread_git::{repository, Phase, Workflow};
 use crate::Host;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
+/// Serialize project review decisions before acquiring either checkout or room locks.
+#[derive(Default)]
+pub(crate) struct TriageState {
+    rooms: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+}
+impl TriageState {
+    pub(crate) async fn lock_room(&self, room: &str) -> OwnedMutexGuard<()> {
+        let gate = {
+            let mut rooms = self.rooms.lock().unwrap();
+            rooms.retain(|_, gate| gate.strong_count() > 0);
+            if let Some(gate) = rooms.get(room).and_then(Weak::upgrade) {
+                gate
+            } else {
+                let gate = Arc::new(AsyncMutex::new(()));
+                rooms.insert(room.to_owned(), Arc::downgrade(&gate));
+                gate
+            }
+        };
+        gate.lock_owned().await
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -383,6 +407,7 @@ impl Host {
             return Err("Enter feedback of up to 64 KiB.".into());
         }
         let changed = "The pull request or builder changed. Refresh Triage Deck.";
+        let _decision = self.triage.lock_room(&room).await;
         let queue = self.triage_queue(&root).await?;
         let row = queue["items"]
             .as_array()
@@ -445,7 +470,15 @@ impl Host {
             &check,
         )
         .await?;
-        self.thread_git.mark_fix(&room, &w)?;
+        if !self
+            .thread_git
+            .mark_review_feedback(&room, &expected, number, &w.builder)?
+        {
+            return Err(
+                "Feedback reached the builder, but the workflow changed. Refresh Triage Deck."
+                    .into(),
+            );
+        }
         Ok(())
     }
 

@@ -179,6 +179,7 @@ pub struct Host {
     pub(crate) store: Store,
     settings_write: Mutex<()>,
     pub(crate) personal_admin: crate::personal_admin::AdminState,
+    pub(crate) triage: crate::triage::TriageState,
     pub(crate) thread_git: crate::thread_git::ThreadGit,
     pr_watch: crate::pr_watch::PrWatch,
     pub(crate) print_grants: crate::print_grants::PrintGrants,
@@ -360,6 +361,7 @@ impl Host {
             store.settings().ok().flatten().as_ref().and_then(|s| s["apexCodeMode"].as_str()) != Some("off"));
         let host = Arc::new(Host {
             maintenance,
+            triage: Default::default(),
             thread_git: crate::thread_git::ThreadGit::new(&paths.data),
             pr_watch: crate::pr_watch::PrWatch::load(&paths.data),
             print_grants: crate::print_grants::PrintGrants::new(&paths.data),
@@ -4045,6 +4047,11 @@ impl Host {
     }
 
     pub async fn room_thread_git_action(self: &Arc<Self>, id: String, action: crate::thread_git::ThreadGitAction) -> Result<crate::git_changes::Outcome, String> {
+        let _decision = match &action {
+            crate::thread_git::ThreadGitAction::MergeReady { expected: crate::thread_git::Shown::Reviewed { .. } }
+                => Some(self.triage.lock_room(&id).await),
+            _ => None,
+        };
         if !self.rooms.lock().unwrap().contains_key(&id) { self.open_saved_room(&id)?; }
         self.thread_git_action_for(id, action, None).await
     }
@@ -7909,6 +7916,37 @@ done
         assert!(matches!(t.workflow().unwrap().phase, crate::thread_git::Phase::Cancelling | crate::thread_git::Phase::Cancelled));
         t.act(CancelMerge { expected: Shown::Key(key) }).unwrap();
         assert_eq!(t.notes().len(), 1, "a second tap posts nothing");
+        t.finish();
+    }
+
+    #[test]
+    fn reviewed_merge_waits_for_builder_feedback_receipt() {
+        use crate::thread_git::{Checks, Shown, ThreadGitAction::MergeReady};
+        let t = ship_thread("overlapping-triage-actions", &["a"], &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}"])]);
+        t.say("a", "@a build it");
+        crate::thread_git::fake_checks(t.sha("a"), Checks::Passed { pr: 42 });
+        let shown = t.key();
+        t.runtime.block_on(async {
+            let guard=t.host.triage.lock_room("r").await;
+            let expected=Shown::Reviewed { checkout: shown.clone(), pr:42 };
+            let mut merge=Box::pin(t.host.room_thread_git_action("r".into(),MergeReady {expected}));
+            // An invalid project would fail synchronously if feedback skipped the gate.
+            let feedback=serde_json::from_value(serde_json::json!({
+                "root":"/missing-triage-project","repository":"test/repo","number":42,"baseHead":"base",
+                "room":"r","expected":shown,"body":"Please fix this."
+            })).unwrap();
+            let mut competing_feedback=Box::pin(t.host.triage_feedback(feedback));
+            assert!(futures::poll!(&mut competing_feedback).is_pending());
+            assert!(futures::poll!(&mut merge).is_pending());
+            drop(competing_feedback);
+            // The watcher discovered the PR while delivery was underway.
+            t.host.thread_git.set_pr("r",&t.workflow().unwrap(),42).unwrap();
+            assert!(t.host.thread_git.mark_review_feedback("r",&shown,42,"a").unwrap());
+            drop(guard);
+            let error = merge.await.err().expect("a reviewed merge must wait for the builder");
+            assert!(error.contains("addressing feedback"),"{error}");
+            assert!(!t.workflow().unwrap().pending());
+        });
         t.finish();
     }
 
