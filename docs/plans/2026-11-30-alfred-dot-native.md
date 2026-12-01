@@ -34,20 +34,34 @@ Slices 1, 1b, 2–4 are UI-only and can ship one at a time. Slice 5 waits for it
 - The Host's `personal-stream` emits work labels for live admin turns. Alfred's working disclosure renders the matching labels it receives while the tab is open. Other personal replies retain the existing working status.
 - General live progress, saved step counts and suggested next steps need Host follow-ups keyed by assistant and personal event or message ID. The existing room step index and reply decision API use room transcript sequence numbers.
 
-## Slice 1c: Host feeds for Alfred's steps (rev 3)
+## Slice 1c: Host feeds for Alfred's steps (rev 4)
 
 What you should see: every Alfred reply shows its live work steps while he works, a tappable "N steps" under the finished reply that opens the list, and up to three tappable Next steps under his latest reply. Today only admin turns stream steps, and nothing is saved.
 
-Host work, owned by the personal worker (`personal_worker/`), keyed by assistant id + personal event id. No room sequence numbers, no new phone-side state.
+Host work, owned by the personal worker (`personal_worker/`), keyed by assistant id + personal event id. No room sequence numbers, no new phone-side state, no new cancellation map.
 
-1. **Live steps for every reply.** `run` already threads a progress listener into `assistant_inference::reason` through `request.admin`; only `admin_conversation` sets it. Set the same `personal-stream` listener on the plain `tools.reason` path. One shared helper, so both paths emit identical `work`/`text` events. Rename `AdminTurn` is out of scope.
-2. **Saved steps.** The listener also collects `Progress::Work` steps into a capped `ReplySteps`-shaped record (reuse `apex_core::work_steps`, `STEPS_PER_REPLY_MAX`, `dropped`). On settle, append one line to `personal/<assistant>.steps.jsonl` keyed by event id, in the same write path that saves the reply (failure to save steps never fails the reply; it just drops the count). The saved assistant `PersonalMessage` gets `stepCount` (u32, skip if 0). New read `personal_steps { assistantId, eventId }` returns the record. Stopped or failed replies save what ran, with the outcome.
-3. **Next steps.** After a settled chat reply, when Reply suggestions is not Off, run `next_steps::ASK_THREE` read-only against the same profile, 20 s timeout, cancelled by any newer human message or Stop for that assistant. Result saved as `nextSteps: [String]` on that `PersonalMessage` (max `MAX_STEPS`), emitted via `personal-changed`. Tapping one on the phone sends it as a normal `personal_send`. Skipped for task/approval/admin-receipt replies and when the assistant is paused.
-4. **Phone.** `ApexAgentAll` renders `stepCount` with the existing steps disclosure (fetches `personal_steps` on tap) and `nextSteps` with the existing suggestion chips. Old Hosts lack the fields, so both stay hidden.
+1. **Live steps for every reply.** `run` already threads a progress listener into `assistant_inference::reason` through `request.admin`; only `admin_conversation` sets it. Set the same `personal-stream` listener on the plain `tools.reason` path through one shared helper, so both paths emit identical `work`/`text` events. (Null confirmed this is safe at rev 3.)
 
-Not in 1c: steps for delegated room work (already in that room), syncing to other devices beyond the existing `personal-changed` reload, cost display.
+2. **Saved steps, restart-safe.** The listener also collects `Progress::Work` steps into a capped `ReplySteps` record (reuse `apex_core::work_steps`, `STEPS_PER_REPLY_MAX`, `dropped`). Order of writes, so "N steps" never points at nothing:
+   - a. When the provider call ends (success, error, or Stop observed by the worker), append the record to `personal/<assistant>.steps.jsonl` keyed by event id, with the outcome (`done`/`failed`/`stopped`), and `sync_all` it. Same append-and-sync pattern as `storage.rs::append_steps_line_held`.
+   - b. Only if (a) succeeded, carry `step_count` into the durable state: on success inside `PreparedPersonalReply` (already saved as `event.saved_reply` before publication, so `recover_saved_reply` re-publishes it after a restart); on failure or Stop, on the failure/stop notice linked to that event id, in the same `change_assistant` that marks the event.
+   - c. If (a) fails, nothing gets a count. The reply still saves; steps are never a reason to fail a reply.
+   - d. A crash *during* the provider call loses the in-memory steps; the event recovers as today with no "N steps". We never promise a record we did not write.
+   - e. A crash between (a) and (b) leaves an orphan line, which is harmless; an event id is appended at most once per attempt and reads take the last line for that id.
+   - Read: `personal_steps { assistantId, eventId }` returns the record or "Steps are no longer available." The phone shows that text instead of an empty sheet.
 
-Tests: Host unit tests for (a) plain reply emits `personal-stream` work events with its event id, (b) steps saved and `stepCount` set, steps-file failure still saves the reply, (c) next steps saved once, skipped on Off/paused/new message/Stop; phone tests for both renders and old-Host hiding. Live: fake provider that emits 3 steps, phone shows live steps, "3 steps", and 3 chips; tapping one sends once.
+3. **Next steps, off the reply path.** After a chat reply is **published** (not before), the worker spawns a detached task and moves on to the next event immediately; it never awaits it. So the next reply is never delayed.
+   - **When it runs:** Reply suggestions is set to Next steps (same setting and meaning as threads; Decision card and Off skip it), the reply is an ordinary chat reply (not task, approval, admin receipt, handoff, or voice), the assistant is not paused or archived, and this event is still the newest human event.
+   - **Privacy:** `endpoint_refusal(assistant, profile)` must pass, same as the reply. Input is only your message and Alfred's reply text, no memory, room context, connectors or tools, so it never sends more than the reply already did.
+   - **Spending:** it never asks you. It runs only if the reply needed no spend approval (`reply_spend_hold` is None), the daily limit is not reached (`effective_personal_spent_today < limit`), and the model reports cost or unknown cost is allowed. Otherwise it is silently skipped. Its cost is recorded as a `cost_entry("next-steps", …)` in the same ledger, so it counts toward the daily limit.
+   - **Cancellation, reusing what exists:** a 20 s timeout bounds the call. There is no early abort; instead the save rechecks the saved state inside one `change_assistant` and drops the result if any of these is true: a newer human event exists, `reply_stopped` is true for this event, a `reply-stop` exists for any later event, the assistant is now paused or archived, or the setting is no longer Next steps. The phone's Stop button has already gone when the reply settles, so the user "cancels" suggestions by sending a new message or pausing, both of which the save sees.
+   - **Saved:** `nextSteps: [String]` (max 3, each capped) on that reply's `PersonalMessage`, emitted via `personal-changed`. Saved once: the save is skipped if `nextSteps` is already set. Not retried after a restart. Tapping one sends it as a normal `personal_send`.
+
+4. **Phone.** `ApexAgentAll` renders `stepCount` with the existing steps disclosure (fetches `personal_steps` on tap) and `nextSteps` with the existing suggestion chips, only under the newest Alfred reply. Old Hosts lack the fields, so both stay hidden.
+
+Not in 1c: steps for delegated room work (already in that room), syncing beyond the existing `personal-changed` reload, cost display, an explicit Stop for suggestions.
+
+Tests: Host unit tests for (a) plain reply emits `personal-stream` work events with its event id; (b) steps synced before `step_count` is set; a failed steps write still saves the reply without a count; restart after `saved_reply` re-publishes with the count; stop and failure save a record and the count on the notice; (c) next steps: saved once; skipped on Off/Decision card, paused, privacy refusal, spend approval needed, limit reached; result dropped when a newer message or Stop lands during the call; the next reply starts while a slow suggestions call is still running; cost is recorded. Phone tests for both renders, the "no longer available" read, and old-Host hiding. Live: fake provider that emits 3 steps, phone shows live steps, "3 steps", and 3 chips; tapping one sends once.
 
 ## Drafts (slice 1)
 
@@ -74,6 +88,7 @@ Today the draft lives in React memory: it survives tab switches, not relaunch. S
 
 - Rev 1 → Null (2026-11-30): assistant Pause exists via the Host (slice 2 keeps Pause); `ApexAgentAll` can live in a tab; kept-list gaps found (steps, N steps, Next steps, Queue for…, call strip, `/plan` chip); drafts memory-only; "Seen" unsourced. Rev 2 adds slice 1b, moves the call strip to slice 4, and specifies Drafts and Seen.
 - Rev 3 (2026-11-30): slices 1–4 built (PR #121, `17807c2c`). Adds slice 1c, the Host feeds that 1b could not wire: live steps for every reply, saved "N steps", Next steps. To Null.
+- Rev 3 → Null (2026-11-30): listener reuse safe; asked for suggestions cancellation without delaying the next reply, privacy and spend checks for the extra call, and restart-safe steps. Rev 4 runs suggestions detached after publish, rechecks saved events at save time, gates on `endpoint_refusal` + no spend prompt + daily limit, records cost, and orders the steps write (sync, then count) so "N steps" always opens a record.
 
 ## Owners
 
