@@ -26,6 +26,7 @@ function installFixture(backend) {
   backend.call = async (cmd, args) => {
     if (cmd === "project_triage_queue") {
       window.reads.push(args.root);
+      if (window.readFailure) throw new Error("Host temporarily unavailable");
       if (args.root === projects[2].path) throw new Error("fatal: not a git repository");
       if (args.root === projects[1].path) return { repository: "fixture/empty", items: [], truncated: false };
       const item = { number: 7, updatedAt: window.metadata, title: window.metadata, roomId: "room", head: window.newHead || checkout.head, branch: checkout.branch,
@@ -107,6 +108,13 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     await run("[...document.querySelectorAll('.cr-actions button')].find(b => b.textContent==='Comment').click()");
     await run("document.querySelector('.cr-dock textarea').focus()");
     await win.webContents.insertText("Keep this draft");
+    await run("window.readFailure = true");
+    await click('[aria-label="Refresh pull requests"]');
+    await until("document.querySelector('.code-review [role=alert]')?.textContent.includes('Host temporarily unavailable')");
+    assert.equal(await run("document.querySelector('.cr-dock textarea')?.value"), "Keep this draft");
+    assert.equal(await run("document.querySelector('.cr-actions .primary').disabled"), true);
+    assert.equal(await run("document.querySelector('.cr-file').open"), false);
+    await run("window.readFailure = false");
     await run("window.newHead = 'c'.repeat(40)");
     await click('[aria-label="Refresh pull requests"]');
     await until("window.diffReads > window.before && document.querySelector('.cr-dock textarea')?.value === 'Keep this draft'");

@@ -1,7 +1,7 @@
 import { useEffect, useReducer, useRef, useState } from "react";
 import type { MergedHit } from "../globalSearch";
 import type { PhoneHost } from "../phoneBackend";
-import { getReviewAttention } from "../reviewQueue";
+import { getCachedReviewQueue, reviewUnavailable } from "../reviewQueue";
 import type { Workspace } from "../types";
 import { CheckCircle, Command, Folder, GitBranch, Terminal } from "./icons";
 import { ReviewAttentionSubscription, reviewProjects } from "./PhoneCodeReview";
@@ -55,9 +55,18 @@ export function PhoneMore({ covered, taskAttention = false, terminalNeedsAnswer 
   const codeDetail = terminalNeedsAnswer ? "A terminal needs you" : count === undefined ? "Tap to open · hold to switch"
     : `${count} open ${count === 1 ? "terminal" : "terminals"}`;
   const projects = reviewProjects(onlineHosts, workspaces);
-  const reviewCounts = projects.map(({ host, workspace }) => getReviewAttention(host.backend, workspace.path));
-  const reviewTotal = reviewCounts.reduce<number>((sum, n) => sum + (n ?? 0), 0);
-  const reviewPartial = reviewCounts.includes(undefined);
+  const awaiting = new Set<string>();
+  let reviewPartial = false;
+  for (const { host, workspace } of projects) {
+    if (reviewUnavailable(host.backend, workspace.path)) continue;
+    const queue = getCachedReviewQueue(host.backend, workspace.path);
+    if (!queue || queue.truncated) reviewPartial = true;
+    if (!queue) continue;
+    for (const pr of queue.items) {
+      if (pr.needsAttention) awaiting.add(`${queue.repository.toLowerCase()}#${pr.number}`);
+    }
+  }
+  const reviewTotal = awaiting.size;
   const reviewAttention = reviewTotal > 0;
   const reviewDetail = reviewAttention ? `${reviewPartial ? "At least " : ""}${reviewTotal} awaiting review` : "Project pull requests";
   const tiles = [

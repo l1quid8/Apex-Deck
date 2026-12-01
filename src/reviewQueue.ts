@@ -30,7 +30,7 @@ async function read(backend: Backend, cwd: string, item: Entry) {
     const queue = await triageQueue(backend, cwd);
     item.snapshot = { queue };
   } catch (error) {
-    item.snapshot = { error: String(error) };
+    item.snapshot = { queue: item.snapshot.queue, error: String(error) };
   } finally {
     const next = waiting.shift();
     if (next) next(); else active--;
@@ -71,13 +71,15 @@ function count(queue?: TriageQueue) {
   return queue && !queue.truncated ? queue.items.filter(pr => pr.needsAttention).length : undefined;
 }
 export function useReviewAttention(backend: Backend | null, cwd: string) {
-  return count(useReviewQueue(backend, cwd).queue);
+  const snapshot = useReviewQueue(backend, cwd);
+  return snapshot.error ? undefined : count(snapshot.queue);
 }
 export function getCachedReviewQueue(backend: Backend, cwd: string) {
-  return hosts.get(backend)?.get(cwd)?.snapshot.queue;
+  const snapshot = hosts.get(backend)?.get(cwd)?.snapshot;
+  return snapshot?.error ? undefined : snapshot?.queue;
 }
 export function getReviewAttention(backend: Backend | null, cwd: string) {
-  return count(backend ? hosts.get(backend)?.get(cwd)?.snapshot.queue : undefined);
+  return count(backend ? getCachedReviewQueue(backend, cwd) : undefined);
 }
 
 /** Only a confirmed repository mismatch disables entry. Transient GitHub errors can be retried in the pane. */

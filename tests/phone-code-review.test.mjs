@@ -15,11 +15,12 @@ test("phone More filters tiles and opens an attention PR on the selected machine
     import {PhoneMore} from '/src/phone/PhoneMore.tsx';
     import {PhoneCodeReview} from '/src/phone/PhoneCodeReview.tsx';
     import '/src/styles.css'; import '/src/phone/phone.css';
-    const projects = ['local', 'server'].map(hostId => ({id:hostId, hostId, name:'Repo', path:'/repo'}));
-    const hosts = ['local', 'server'].map(id => ({machine:{id, name:id}, backend:{call:async cmd => {
+    const projects = ['local', 'server', 'empty', 'notes'].map(hostId => ({id:hostId, hostId, name:'Repo', path:'/repo'}));
+    const hosts = ['local', 'server', 'empty', 'notes'].map(id => ({machine:{id, name:id}, backend:{call:async cmd => {
       if(cmd === 'project_triage_diff') return { text:'', truncated:false };
       if(cmd !== 'project_triage_queue') throw new Error(cmd);
-      return {repository:id+'/repo',items:[1,2].map(number => ({
+      if(id==='notes') throw new Error('fatal: not a git repository');
+      return {repository:'owner/repo',items:(id==='empty'?[]:[1,2]).map(number => ({
         number, title:id+' PR '+number, needsAttention:number===2, head:'abc', branch:'feature', base:'main',
         checks:'passed',review:'',mergeState:'CLEAN',roomId:null,author:'tester',additions:1,deletions:1
       }))};
@@ -54,7 +55,7 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           const run=fn=>win.webContents.executeJavaScript('('+fn.toString()+')()');
           const wait=async fn=>{for(let i=0;i<400;i++){if(await run(fn))return;await new Promise(r=>setTimeout(r,25));}throw Error(String(fn))};
           await win.loadURL(${JSON.stringify(server.resolvedUrls.local[0] + "fixture")});
-          await wait(()=>document.body.textContent.includes('2 awaiting review'));
+          await wait(()=>document.querySelector('[aria-label="Code Review. 1 awaiting review"]'));
           assert.equal(await run(()=>document.querySelectorAll('.ph-more-grid button').length),5);
           await run(()=>document.querySelector('input').focus());
           await win.webContents.insertText('awaiting');
@@ -62,7 +63,9 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           await run(()=>document.querySelector('.ph-more-grid button').click());
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='local PR 2');
           await run(()=>Array.from(document.querySelectorAll('button')).find(el=>el.textContent==='Switch project').click());
-          await wait(()=>document.querySelectorAll('button.ph-srow').length===2);
+          await wait(()=>document.querySelectorAll('button.ph-srow').length===4);
+          await wait(()=>document.querySelector('section[aria-label="empty"] button')?.textContent.includes('No open pull requests'));
+          await wait(()=>document.querySelector('section[aria-label="notes"] button')?.disabled);
           await run(()=>document.querySelector('section[aria-label="server"] button').click());
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='server PR 2');
           assert.ok(await run(()=>document.documentElement.scrollWidth<=innerWidth));
@@ -81,7 +84,7 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           await win.loadURL(${JSON.stringify(server.resolvedUrls.local[0] + "fixture?cold-single")});
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='local PR 2');
           await win.loadURL(${JSON.stringify(server.resolvedUrls.local[0] + "fixture?cold-multi")});
-          await wait(()=>document.querySelectorAll('button.ph-srow').length===2 && document.body.textContent.includes('needs attention'));
+          await wait(()=>document.querySelectorAll('button.ph-srow').length===4 && document.body.textContent.includes('needs attention'));
           assert.equal(await run(()=>document.querySelector('.cr-content')),null);
           win.destroy();app.exit(0);
         }catch(error){console.error(error);app.exit(1);}

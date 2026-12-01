@@ -33,3 +33,4 @@
 .cr-filters button[aria-pressed=true] { background:var(--line); }
 .cr-note { flex:1 1 160px; min-width:0; padding:6px 10px; color:var(--text); background:var(--bg); border:1px solid var(--line); border-radius:7px; }
 .cr-dock details pre { max-height:18vh; overflow:auto; white-space:pre-wrap; }
+.cr-refresh-error { margin:0; padding:6px 12px; color:var(--amber); overflow-wrap:anywhere; font-size:12px; }

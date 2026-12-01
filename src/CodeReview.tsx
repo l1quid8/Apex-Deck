@@ -91,9 +91,10 @@ function ProjectReview({ backend, cwd, mobile, onClose, onOpenRoom }: Props) {
         {queue?.truncated && <p>Showing the most recent open pull requests.</p>}
       </div>}
     </header>
-    {error ? <p role="alert" className="cr-empty">{error}</p> : !queue ? <p role="status" className="cr-empty">Loading pull requests…</p>
+    {error && <p role="alert" className="cr-refresh-error">{queue && "Showing the last loaded queue. "}{error}</p>}
+    {!queue ? !error && <p role="status" className="cr-empty">Loading pull requests…</p>
       : !pr ? <p className="cr-empty">No open pull requests in {queue.repository}.</p>
-      : <PullReview mobile={mobile} key={JSON.stringify([queue.repository, pr.number])} backend={backend} cwd={cwd} repo={queue.repository} pr={pr} onOpenRoom={onOpenRoom} />}
+      : <PullReview current={!error} mobile={mobile} key={JSON.stringify([queue.repository, pr.number])} backend={backend} cwd={cwd} repo={queue.repository} pr={pr} onOpenRoom={onOpenRoom} />}
   </section>;
 }
 
@@ -106,7 +107,7 @@ const FilePatch = memo(function FilePatch({ patch, first }: { patch: string; fir
   </details>;
 });
 
-function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom }: Pick<Props, "backend" | "cwd" | "onOpenRoom" | "mobile"> & { repo: string; pr: TriagePull }) {
+function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pick<Props, "backend" | "cwd" | "onOpenRoom" | "mobile"> & { repo: string; pr: TriagePull; current: boolean }) {
   const [loaded, setLoaded] = useState<{ head: string; base: string; diff: TriageDiff } | null>(null);
   const diff = loaded?.head === pr.head && loaded?.base === pr.baseHead ? loaded.diff : null;
   const [readError, setReadError] = useState("");
@@ -156,7 +157,7 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom }: Pick<Props, 
   const fixAction = flow?.phase === "failed" ? "ask_fix" : "fix_checks";
   const gitBlocked = pending ? ["syncing","cancelling"].includes(flow!.phase)
     : failed ? flow?.fix_requested : flow?.fix_requested || pr.draft || pr.checks !== "passed" || !["ready","cancelled","blocked","failed"].includes(flow?.phase ?? "") || pr.mergeState !== "CLEAN" || ["REVIEW_REQUIRED","CHANGES_REQUESTED"].includes(pr.review);
-  const reviewed = !!diff && !readError;
+  const reviewed = current && !!diff && !readError;
   const patches = useMemo(() => diff?.text ? diff.text.split(/\n(?=diff --git )/) : [], [diff?.text]);
   const submit = (event: ReviewEvent | "FEEDBACK") => run(async () => {
     if (event === "FEEDBACK") {
@@ -198,7 +199,7 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom }: Pick<Props, 
           </button>}
           {(linked || pr.viewerIsAuthor) && <GitMergeControls phase={linked ? flow!.phase : undefined}
             label={pr.base === "main" ? "Merge to main" : "Merge to " + pr.base}
-            mergeDisabled={pr.base !== "main" || !linked || busy || failed || !!gitBlocked || !reviewed} cancelDisabled={busy}
+            mergeDisabled={pr.base !== "main" || !linked || busy || failed || !!gitBlocked || !reviewed} cancelDisabled={busy || !current}
             onMerge={() => void run(() => actOnWorkflow(backend, pr.roomId!, "merge_ready", flow!, pr.number))}
             onCancel={() => void run(() => actOnWorkflow(backend, pr.roomId!, "cancel_merge", flow!, pr.number))} />}
           {!pr.viewerIsAuthor && <ReviewActionButton className={linked && !gitBlocked ? "secondary" : "primary"} disabled={busy || !reviewed} onClick={() => void submit("APPROVE")}>Approve</ReviewActionButton>}
