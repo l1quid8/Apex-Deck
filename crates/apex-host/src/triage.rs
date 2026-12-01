@@ -572,6 +572,29 @@ mod tests {
     }
 
     #[test]
+    fn linked_builder_name_follows_membership_in_its_own_room() {
+        let room: crate::storage::ChatListEntry = serde_json::from_value(json!({
+            "id": "room", "kind": "work", "title": "Review", "updatedAt": 0, "archived": false,
+            "participants": [
+                {"id": "reviewer", "display_name": "Reviewer", "backend": {"kind": "scripted"}},
+                {"id": "builder", "display_name": "Asstra", "backend": {"kind": "scripted"}}
+            ]
+        })).unwrap();
+        let mut other_room = room.clone();
+        other_room.id = "other".into();
+        other_room.participants[1].display_name = "Other builder".into();
+        let mut rooms = [other_room, room];
+        let queue_row = |rooms: &[crate::storage::ChatListEntry]| {
+            summary(pull(), "o/r", Some("main"), &[linked()], &HashSet::new(), rooms)
+        };
+        assert_eq!(queue_row(&rooms)["builderName"], "Asstra");
+        rooms[1].participants.retain(|p| p.id.as_str() != "builder");
+        let row = queue_row(&rooms);
+        assert_eq!(row["roomId"], "room");
+        assert!(row["builderName"].is_null());
+    }
+
+    #[test]
     fn linked_workflow_owns_attention_even_when_viewer_authored_the_pr() {
         let mut link = linked();
         for (phase, fix, draft, expected) in [

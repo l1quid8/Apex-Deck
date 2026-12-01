@@ -193,6 +193,7 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
   const threadLink = pr.roomId && onOpenRoom && <button className="cr-thread-link" onClick={() => onOpenRoom(pr.roomId!)}>Open thread ↗</button>;
   const linked = !!flow && !!pr.roomId && flow.head === pr.head && flow.repo.toLowerCase() === repo.toLowerCase()
     && flow.branch === pr.branch && (!flow.pr || flow.pr === pr.number);
+  const showAuthor = !(mobile && threadLink && pr.viewerIsAuthor);
   const pending = flow && ["preparing", "checks", "submitting", "cancelling", "syncing"].includes(flow.phase);
   const failed = pr.checks === "failed" || (flow?.phase === "failed" && (flow.local_check_failed || pr.checks !== "passed"));
   const fixAction = flow?.phase === "failed" ? "ask_fix" : "fix_checks";
@@ -212,7 +213,7 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
   });
   return <>
     <div className="cr-content" role="region" aria-label="Pull request diff">
-      <div className="cr-meta cr-reference"><span className="cr-repo" title={repo}>{repo}</span> · <button title="Open pull request on GitHub" onClick={() => void backend.openTarget(`https://github.com/${repo}/pull/${pr.number}`, null, false).catch(reason => setStatus(String(reason)))}>#{pr.number} ↗</button> <span className="cr-author" title={pr.author}>· @{pr.author}</span>{mobile && threadLink}<span className="cr-state">{pr.draft ? "Draft" : pr.workflow?.fix_requested ? "Fix requested" : pr.review === "APPROVED" ? "Approved" : pr.review === "CHANGES_REQUESTED" ? "Changes requested" : pr.review === "REVIEW_REQUIRED" || pr.needsAttention ? "Needs review" : "Open"}</span></div>
+      <div className="cr-meta cr-reference"><span className="cr-repo" title={repo}>{repo}</span> · <button title="Open pull request on GitHub" onClick={() => void backend.openTarget(`https://github.com/${repo}/pull/${pr.number}`, null, false).catch(reason => setStatus(String(reason)))}>#{pr.number} ↗</button> {showAuthor && <span className="cr-author" title={pr.author}>· @{pr.author}</span>}{mobile && threadLink}<span className="cr-state">{pr.draft ? "Draft" : pr.workflow?.fix_requested ? "Fix requested" : pr.review === "APPROVED" ? "Approved" : pr.review === "CHANGES_REQUESTED" ? "Changes requested" : pr.review === "REVIEW_REQUIRED" || pr.needsAttention ? "Needs review" : "Open"}</span></div>
       <h2>{pr.title}</h2>
       {pr.description && <p className="cr-description">{pr.description}</p>}
       <div className="cr-meta cr-revision"><span className={`cr-check cr-check-${pr.checks}`}>Checks {pr.checks}</span> <code title={`${pr.branch} → ${pr.base}`}>{pr.branch} → {pr.base}</code> <Stats added={pr.additions} deleted={pr.deletions} />

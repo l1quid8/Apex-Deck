@@ -94,6 +94,7 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           await run(()=>document.querySelector('[aria-label="Choose pull request"]').click());
           await run(()=>Array.from(document.querySelectorAll('.cr-picker button')).find(el=>el.textContent.includes('server PR 1')).click());
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='server PR 1');
+          assert.equal(await run(()=>!!document.querySelector('.cr-reference .cr-author')), false);
           assert.ok(await run(()=>document.querySelector('.cr-actions').textContent.includes('Ask @Asstra to fix')));
           assert.ok(await run(()=>{
             const link=document.querySelector('.cr-reference .cr-thread-link').getBoundingClientRect();
