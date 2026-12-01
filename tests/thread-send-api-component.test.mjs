@@ -13,8 +13,8 @@ test('real ChatPane admits slices, preserves routing and quote leads, retries af
  import React from 'react';import {createRoot} from 'react-dom/client';import {ChatPane} from '/src/ChatPane.tsx';import {getBackend} from '/src/backend.ts';import {modHost} from '/src/mods/host.ts';import {mentionTarget} from '/src/recipients.ts';import '/src/styles.css';
  const root=createRoot(document.getElementById('test-root'));const names=['null','allison','muck'];
  const bots=names.map(id=>({id,display_name:id[0].toUpperCase()+id.slice(1),persona:'',access:'read',effort:null,backend:{kind:'agent',tool:'codex',model:'gpt-6.2-astra'}}));
- const f=window.f={api:null,posts:[],saves:[],listeners:[],default:'null',mod:undefined,active:[],holdSave:false,host:'local',waiting:false,blocked:false,picked:[],opened:0,refs:[],savedResolve:null,
-  state(){return {recovery_seq:1,snapshot:{participants:bots,options:{policy:'mention',max_bot_hops:3},transcript:[{seq:1,speaker:{kind:'bot',id:'allison'},text:'the first cut',at:1}]},active:this.active,approvals:[]};},
+ const f=window.f={holdsEnabled:false,holds:{},holdPosts:[],resumes:[],interrupted:false,api:null,posts:[],saves:[],listeners:[],default:'null',mod:undefined,active:[],holdSave:false,host:'local',waiting:false,blocked:false,picked:[],opened:0,refs:[],savedResolve:null,
+  state(){return {recovery_seq:1,snapshot:{participantHolds:{participants:this.holds,receipts:this.interrupted?{old:["original-id"]}:{},requests:this.interrupted?{"original-id":{participant:"null",keepDefault:true,interactiveAnswers:false}}:{}},clientMessages:this.interrupted?{"original-id":{state:"interrupted",humanSeq:2}}:{},participants:bots,options:{policy:'mention',max_bot_hops:3},transcript:[{seq:1,speaker:{kind:'bot',id:'allison'},text:'the first cut',at:1},...(this.interrupted?[{seq:2,speaker:{kind:'human'},text:'recover this',at:2}]:[])]},active:this.active,approvals:[]};},
   mount(){const backend=makeBackend(this.host);root.render(React.createElement(ChatPane,{pane:{id:'r1',workspaceId:'w1',kind:'chat',title:'Thread'},cwd:'/tmp/project',agents:[],backend,focused:true,onActivity(){},profiles:[],onProfilesChange(){},disabledProviders:[],onSendApi:register,tagThreads:[{paneId:'linux',hostId:'B',title:'Linux Desktop App',project:'Linux Project'},{paneId:'external',hostId:'C',title:'External App',project:'Other Project',outside:true}],multiWaiting:f.waiting,multiBlocked:f.blocked,onOpenMulti(){f.opened++;},onTagThread(...args){f.picked.push(args);f.api.clearDraft();}}));},
   unmount(){root.render(null);},emit(event){this.listeners.forEach(fn=>fn('r1',event));},idle(){names.forEach(id=>this.emit({type:'participant_idle',id}));},
   text(value){const el=document.querySelector('.composer textarea');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(el,value);el.dispatchEvent(new Event('input',{bubbles:true}));},
@@ -27,6 +27,12 @@ test('real ChatPane admits slices, preserves routing and quote leads, retries af
  const connectionState={status:{kind:'connected',hostId:'B'},revision:1,hostId:'B',name:'B',agents:[],discovery:'done'};
  const makeBackend=host=>({...base,host:host==='local'?undefined:{id:host,name:host,connection:{get:()=>connectionState,subscribe:()=>()=>{}}},
  roomCreate:async()=>f.state().snapshot,roomState:async()=>f.state(),roomClose:async()=>{},roomSteps:async()=>null,roomRefreshPlans:async()=>{},listToolServers:async()=>[],
+ supports:cap=>cap==="participant_holds_v1" && f.holdsEnabled,
+ roomHoldPause:async(_room,id)=>{f.holds[id]={pauseId:"generation-1",queue:[]};f.emit({type:"state_changed"});f.emit({type:"participant_idle",id});},
+ roomHoldPost:async(_room,id,messageId,text,interactiveAnswers,keepDefault)=>{f.holdPosts.push({id,messageId,text,interactiveAnswers,keepDefault});if(f.holds[id]){f.holds[id].queue.push({id:messageId,text});f.emit({type:"state_changed"});return {state:"held"};}f.default=id;return {state:"done"};},
+ roomHoldEdit:async(_room,id,generation,messageId,text)=>{if(f.holds[id]?.pauseId!==generation)throw Error("stale");f.holds[id].queue.find(m=>m.id===messageId).text=text;f.emit({type:"state_changed"});},
+ roomHoldRemove:async(_room,id,generation,messageId)=>{if(f.holds[id]?.pauseId!==generation)throw Error("stale");f.holds[id].queue=f.holds[id].queue.filter(m=>m.id!==messageId);f.emit({type:"state_changed"});},
+ roomHoldResume:async(_room,id,generation)=>{f.resumes.push({id,generation});delete f.holds[id];f.emit({type:"state_changed"});},
  roomTargets:async(_room,text)=>{const target=mentionTarget(text,bots);return target==='everyone'?names:target.length?target:[f.default];},
  roomPostTo:async(room,text,to,_a,_v,keepDefault)=>{f.posts.push({room,text,to,keepDefault,host});if(!keepDefault&&to.length)f.default=to[0];setTimeout(()=>f.idle(),0);},
  saveAttachment:async(room,name,bytes)=>{f.saves.push({room,name,bytes:[...bytes],host});if(f.holdSave)await new Promise(r=>f.savedResolve=r);return '/tmp/@muck/'+name;},
@@ -53,6 +59,45 @@ test('real ChatPane admits slices, preserves routing and quote leads, retries af
  await run(()=>{f.idle();f.posts=[];f.holdSave=true;f.oldApi=f.api;f.ref=f.submit({text:'held',files:[{id:'f',label:'Image',name:'x.png',bytes:new Uint8Array([3]),previewUrl:null}]});});await wait(()=>!!f.savedResolve,'save held');await run(()=>f.unmount());await wait(()=>f.api===null,'unregistered');assert.equal(await run(()=>f.oldApi.status(f.ref)),'closed');await run(()=>{f.holdSave=false;f.savedResolve();f.mount();});await wait(()=>!!f.api,'reopened');await new Promise(r=>setTimeout(r,80));assert.equal(await run(()=>f.posts.length),0);assert.equal(await run(()=>f.api.status(f.ref)),'unknown');assert.equal(await run(()=>f.api.retry(f.ref)),'gone');
  // A suspended slice retries using the backend of the moved thread.
  await run(()=>{f.release=f.api.suspend('Moving');f.moveRef=f.submit({text:'moved',files:[{id:'f2',label:'Image',name:'move.png',bytes:new Uint8Array([4]),previewUrl:null}]});});await wait(()=>f.api.status(f.moveRef)==='failed','move refusal');await run(()=>{f.host='B';f.mount();});await wait(()=>f.api?.hostId==='B','new host');await run(()=>{f.release();f.api.retry(f.moveRef);});await wait(()=>f.posts.length===1,'retry on new host');assert.equal(await run(()=>f.posts[0].host),'B');assert.equal(await run(()=>f.saves.at(-1).host),'B');
+ // A Work chip and a recovered row operate on the Host's original pause generation.
+ await run(()=>{f.unmount();});
+ await wait(()=>f.api===null,'unregistered before shared holds');
+ await run(()=>{f.holdsEnabled=true;f.default='null';f.mount();});
+ await wait(()=>f.api?.canPickAgent && f.api.agents().length===3,'capable room loaded');
+ await run(()=>f.emit({type:'turn_started',id:'null'}));
+ await wait(()=>document.querySelector('[aria-label="Stop Null"]'),'participant stop');
+ await run(()=>document.querySelector('[aria-label="Stop Null"]').click());
+ await wait(()=>document.querySelector('.chip-pause [aria-label="Resume Null"]'),'shared pause');
+ await run(()=>f.submit({text:'held draft'}));
+ await wait(()=>document.querySelector('[title="Edit held message"]')?.textContent==='held draft','held row');
+ await run(()=>f.submit({text:'@allison separate'}));
+ await wait(()=>f.holdPosts.some(p=>p.id==='allison'),'other agent posted');
+ await run(()=>document.querySelector('[title="Edit held message"]').click());
+ await wait(()=>document.querySelector('[aria-label="Edit held message for Null"]'),'editing held message');
+ await run(()=>{const el=document.querySelector('[aria-label="Edit held message for Null"]');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(el,'revised');el.dispatchEvent(new Event('input',{bubbles:true}));});
+ await run(()=>Array.from(document.querySelectorAll('.q-meta button')).find(b=>b.textContent==='Save').click());
+ await wait(()=>f.holds.null.queue[0].text==='revised','persisted edit');
+ await run(()=>f.submit({text:'remove me',to:['null']}));
+ await wait(()=>document.querySelectorAll('[aria-label="Remove held message for Null"]').length===2,'second held row');
+ await run(()=>document.querySelectorAll('[aria-label="Remove held message for Null"]')[1].click());
+ await wait(()=>f.holds.null.queue.length===1,'persisted remove');
+ await run(()=>f.unmount());
+ await wait(()=>f.api===null,'close held room');
+ await run(()=>{f.interrupted=true;f.mount();});
+ await wait(()=>document.querySelector('[title="Edit held message"]')?.textContent==='revised','reopened held row');
+ await run(()=>document.querySelector('.q-meta [aria-label="Resume Null"]').click());
+ await wait(()=>!document.querySelector('.chip-pause'),'host completed resume');
+ assert.deepEqual(await run(()=>f.resumes),[{id:'null',generation:'generation-1'}]);
+ assert.equal(await run(()=>f.holdPosts.filter(p=>p.text==='held draft').length),1);
+ await wait(()=>document.body.innerText.includes('Null’s reply was interrupted'),'original accepted delivery marked interrupted');
+ assert.equal(await run(()=>f.holdPosts.some(p=>p.text==='recover this')),false);
+ await run(()=>Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='Retry reply').click());
+ await wait(()=>f.holdPosts.some(p=>p.text==='recover this'),'explicit interrupted retry');
+ const retry=await run(()=>f.holdPosts.find(p=>p.text==='recover this'));
+ assert.notEqual(retry.messageId,'original-id');
+ assert.equal(retry.id,'null');
+ assert.equal(retry.keepDefault,true);
+ assert.equal(retry.interactiveAnswers,false);
  console.log('THREAD_SEND_COMPONENT_OK');win.destroy();app.exit(0);
  }catch(error){console.error(error.stack);app.exit(1);}});
  `);

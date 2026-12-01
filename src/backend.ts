@@ -1,4 +1,5 @@
 import type { HostCommandArgs } from "./daemon/requests.ts";
+import type { ClientMessageState, ParticipantHold } from "./generated/protocol";
 import type { AnswerSaveResult, AnswersFile, InputValues } from "./interactiveAnswers/contract.ts";
 import type { ToolInventorySnapshot, ToolServer } from "./types";
 // Everything the UI needs from the desktop shell goes through this
@@ -15,6 +16,16 @@ import { electronBackend } from "./electronShell.ts";
 import type { AgentInfo, AgentTool, AllowedRule, ApiModel, AppSession, Curation, CurationUndo, CurateReply, FileChange, FilePreview, FileSearchResult, FolderListing, ModelChoice, ParticipantConfig, PersonaDraftResult, PhoneInput, PhoneStatus, PhoneView, PreviewProbe, ProposedAction, ResetCredits, RoomEvent, RoomOptions, RevertPlan, RoomSnapshot, ThreadDiff, TokenTotals, WorktreeAdd, WorktreeList } from "./types";
 
 export type Unlisten = () => void;
+export interface WorkPostReceipt {
+  messageId: string;
+  state: ClientMessageState | "held" | "removed";
+  pauseId?: string;
+}
+export interface WorkResumeReceipt {
+  pauseId: string;
+  hold: ParticipantHold | null;
+  deliveries: Array<{messageId: string; state: ClientMessageState; replySeqs: number[]}>;
+}
 export type DropSnapshot = { kind: "file"; name: string; bytes: Uint8Array } | { kind: "folder"; name: string } | { kind: "too-big"; name: string };
 
 export type PtySummary = { id: string; name: string; project: string | null; cwd: string | null; tail: string; matched?: string; state: "running" | "exited"; exitCode: number | null; lastActivity: number; cursor: number };
@@ -151,7 +162,7 @@ export interface Backend {
   roomRefreshPlans(id: string): Promise<void>;
   /** Stop a working bot and run it again under the access just saved. */
   roomApplyAccess(id: string, participant: string): Promise<void>;
-  roomPostTo(id: string, text: string, targets: string[], interactiveAnswers?: boolean, voice?: { client_turn_id: string; max_bot_hops: 0 }, keepDefault?: boolean): Promise<void>;
+  roomPostTo(id: string, text: string, targets: string[], interactiveAnswers?: boolean, voice?: { client_turn_id: string; max_bot_hops: 0 }, keepDefault?: boolean, respectParticipantHolds?: boolean): Promise<void>;
   /** Run participants on the transcript as it is, one after another, without
    *  posting anything. `hops` caps the rounds of bots answering bots that may
    *  follow: null keeps the room's limit (which itself may be unlimited),
@@ -159,7 +170,12 @@ export interface Backend {
   roomTurn(id: string, participants: string[], hops: number | null, interactiveAnswers?: boolean): Promise<void>;
   roomStop(id: string, participant?: string): Promise<void>;
   voiceCapabilities?(): Promise<{voice_turn_correlation_v1:boolean}>;
-  postCapabilities?(): Promise<{keep_default_v1:boolean}>;
+  postCapabilities?(): Promise<{keep_default_v1:boolean; participant_holds_v1?: boolean}>;
+  roomHoldPause?(id: string, participant: string): Promise<{pauseId: string}>;
+  roomHoldPost?(id: string, participant: string, messageId: string, text: string, interactiveAnswers?: boolean, keepDefault?: boolean): Promise<WorkPostReceipt>;
+  roomHoldResume?(id: string, participant: string, pauseId: string): Promise<WorkResumeReceipt>;
+  roomHoldEdit?(id: string, participant: string, pauseId: string, messageId: string, text: string): Promise<{messageId: string}>;
+  roomHoldRemove?(id: string, participant: string, pauseId: string, messageId: string): Promise<{messageId: string}>;
   roomStopRequest?(id:string,participant:string,requestId:string):Promise<string>;
   /** Answer an action a bot proposed, named by the `request` from its event.
    *  `always` saves a rule with the thread, so the same thing isn't asked again

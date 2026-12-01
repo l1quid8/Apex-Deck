@@ -1083,11 +1083,28 @@ pub struct FoldTask {
 }
 
 pub struct FoldQueue {
-    queues: Mutex<HashMap<PathBuf, VecDeque<FoldTask>>>,
+    queues: Mutex<HashMap<PathBuf, VecDeque<(FoldTask, tokio::sync::oneshot::Sender<()>)>>>,
     workers: Mutex<HashSet<PathBuf>>,
     data: PathBuf,
     quiet_duration: std::time::Duration,
     reconcile: Mutex<Option<ReconcileStarter>>,
+}
+
+async fn wait_for_own_fold(
+    completed: &mut tokio::sync::oneshot::Receiver<()>,
+    stop: &std::sync::atomic::AtomicBool,
+    timeout: std::time::Duration,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if stop.load(Ordering::SeqCst) || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::select! {
+            _ = &mut *completed => break,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {},
+        }
+    }
 }
 
 impl Default for FoldQueue {
@@ -1126,15 +1143,17 @@ impl FoldQueue {
         self
     }
 
-    pub fn enqueue(self: &Arc<Self>, task: FoldTask) {
+    pub fn enqueue(self: &Arc<Self>, task: FoldTask) -> tokio::sync::oneshot::Receiver<()> {
+        let (done, completed) = tokio::sync::oneshot::channel();
         let root = task.copy.root.clone();
         let key = crate::assistant_git::checkout_root(&self.data, &root)
             .unwrap_or_else(|_| std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone()));
         {
             let mut queues = self.queues.lock().unwrap();
-            queues.entry(key.clone()).or_default().push_back(task);
+            queues.entry(key.clone()).or_default().push_back((task, done));
         }
         self.spawn_worker_if_needed(key);
+        completed
     }
 
     fn spawn_worker_if_needed(self: &Arc<Self>, key: PathBuf) {
@@ -1151,7 +1170,7 @@ impl FoldQueue {
 
     async fn run_worker(&self, key: PathBuf) {
         loop {
-            let task = {
+            let (task, done) = {
                 let mut queues = self.queues.lock().unwrap();
                 let q = queues.get_mut(&key);
                 match q.and_then(|q| q.pop_front()) {
@@ -1163,6 +1182,7 @@ impl FoldQueue {
                 }
             };
             self.process_task(task).await;
+            let _ = done.send(());
         }
     }
 
@@ -1388,6 +1408,7 @@ impl FoldQueue {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
+
 }
 
 pub struct BotCopies {
@@ -1579,7 +1600,7 @@ impl CopyProvider for BotCopies {
         })
     }
 
-    fn turn_finished<'a>(&'a self, id: &'a ParticipantId, _cancelled: bool) -> BoxFuture<'a, ()> {
+    fn turn_finished<'a>(&'a self, id: &'a ParticipantId, _cancelled: bool, stop: Arc<std::sync::atomic::AtomicBool>) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let copy = self.active.lock().unwrap().remove(id);
             if let Some(mut copy) = copy {
@@ -1595,7 +1616,10 @@ impl CopyProvider for BotCopies {
                     reconcile: None,
                     room: self.room.clone(),
                 };
-                self.queue.enqueue(task);
+                let mut completed = self.queue.enqueue(task);
+                // Wait only for this turn's fold. A long project check or a
+                // stopped turn must not hold the participant slot forever.
+                wait_for_own_fold(&mut completed, &stop, std::time::Duration::from_secs(300)).await;
             }
         })
     }
@@ -1604,6 +1628,25 @@ impl CopyProvider for BotCopies {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stopped_turn_stops_waiting_for_its_queued_fold() {
+        let (done, mut completed) = tokio::sync::oneshot::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_waiter = Arc::clone(&stop);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            stop_waiter.store(true, Ordering::SeqCst);
+            let _done = done;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            wait_for_own_fold(&mut completed, &stop, std::time::Duration::from_secs(30)),
+        )
+        .await
+        .expect("Stop should release the participant without waiting for the fold");
+    }
     use std::process::Command;
     use std::fs;
 
@@ -2591,8 +2634,7 @@ mod tests {
         assert_eq!(copies.active_copy(&id).await, Some(apex_core::CopyGrant { path: dir.clone(), task_branch: None }));
         fs::write(dir.join("lib.rs"), "two\n").unwrap();
         fs::write(copy.work.join("outside.txt"), "root\n").unwrap();
-        copies.turn_finished(&id, false).await;
-        fold_queue.wait_idle().await;
+        copies.turn_finished(&id, false, Arc::new(std::sync::atomic::AtomicBool::new(false))).await;
         assert_eq!(fs::read_to_string(sub.join("lib.rs")).unwrap(), "two\n");
         assert_eq!(fs::read_to_string(root.join("outside.txt")).unwrap(), "root\n", "outside changes come back too");
         let notes = notes.lock().unwrap();

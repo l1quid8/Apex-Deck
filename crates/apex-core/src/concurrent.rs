@@ -74,6 +74,7 @@ struct Ticket {
     previous: Ready,
     release: Option<oneshot::Sender<()>>,
     origin: Option<(String, Arc<AtomicBool>, bool)>,
+    copy_preflight: Option<Result<PathBuf, String>>,
 }
 impl Drop for Ticket {
     fn drop(&mut self) {
@@ -149,6 +150,13 @@ impl Drop for TurnBatch {
         self.pending.fetch_sub(1, Ordering::SeqCst);
     }
 }
+
+pub enum HeldWorkPost {
+    Ready(TurnBatch),
+    Busy,
+    Stale,
+}
+
 /// Host work that must finish before a participant starts, such as the file
 /// checkpoint its Retry goes back to. The turn awaits it: work that blocks
 /// belongs on another thread, so the one polling the turn stays free.
@@ -170,7 +178,7 @@ pub struct CopyGrant {
 }
 pub trait CopyProvider: Send + Sync {
     fn copy_for<'a>(&'a self, id: &'a ParticipantId) -> BoxFuture<'a, Result<PathBuf, String>>;
-    fn turn_finished<'a>(&'a self, id: &'a ParticipantId, cancelled: bool) -> BoxFuture<'a, ()>;
+    fn turn_finished<'a>(&'a self, id: &'a ParticipantId, cancelled: bool, stop: Arc<AtomicBool>) -> BoxFuture<'a, ()>;
     fn active_copy<'a>(&'a self, _id: &'a ParticipantId) -> BoxFuture<'a, Option<CopyGrant>> {
         Box::pin(async move { None })
     }
@@ -291,6 +299,17 @@ impl ConcurrentRoom {
             .or_default()
             .clone()
     }
+    pub fn participant_slot_busy(&self, id: &ParticipantId) -> bool {
+        let slot = self.slot(id);
+        let tail = slot.tail.lock().unwrap().clone();
+        tail.now_or_never().is_none()
+    }
+    /// Wait outside the room mutex. Admission rechecks the pause and the slot
+    /// after the currently reserved turns finish.
+    pub async fn wait_for_participant_slot(&self, id: &ParticipantId) {
+        let tail = self.slot(id).tail.lock().unwrap().clone();
+        tail.await;
+    }
     fn ticket(&self, id: ParticipantId) -> Ticket {
         let slot = self.slot(&id);
         let generation = slot.generation.load(Ordering::SeqCst);
@@ -321,6 +340,7 @@ impl ConcurrentRoom {
             origin: None,
             grant: None,
             print_editor: None,
+            copy_preflight: None,
         }
     }
     pub async fn begin_post(
@@ -365,12 +385,7 @@ impl ConcurrentRoom {
         if voice && unique.len() != 1 { return Err("voice requires one recipient".into()); }
         let message = room.accept_client_message(&request_id, text, unique.clone(), voice, keep_default, commit)?.expect("new request accepted");
         let record = room.client_message(&request_id).unwrap().clone();
-        let mut batch = self.batch(unique.clone(), !voice && room.options().policy == TurnPolicy::RoundRobin, if voice { Some(0) } else { hops.or(room.options().max_bot_hops) }, room.configs().into_iter().map(|c| c.id).collect(), !voice && room.answers_handle().load(Ordering::SeqCst));
-        batch.client_message_id = Some(request_id.clone());
-        batch.input_cutoff = Some(message.seq);
-        if room.kind().is_work() && !voice && unique.len() == 1 {
-            batch.direct_request = Some((unique[0].clone(), text.to_string(), message.seq));
-        }
+        let mut batch = self.client_post_batch(&room, &message, unique.clone(), request_id.clone(), voice, hops);
         if voice {
             let stop = Arc::new(AtomicBool::new(false));
             self.voice_requests.lock().unwrap().insert(request_id.clone(), RequestEntry {
@@ -385,6 +400,55 @@ impl ConcurrentRoom {
         sink(RoomEvent::MessageAdded { message });
         Ok((Some(batch), record))
     }
+
+    /// Commit the held head and its running receipt together under the room lock.
+    /// A previous ticket can still be settling after Stop; leave the draft on
+    /// disk until this participant can accept it.
+    pub async fn begin_held_work_post(
+        &self,
+        participant: &ParticipantId,
+        pause_id: &str,
+        held_id: &str,
+        commit: &(dyn Fn(&crate::RoomSnapshot) -> Result<(), String> + Send + Sync),
+        sink: Sink<'_>,
+    ) -> Result<HeldWorkPost, String> {
+        let mut room = self.room.lock().await;
+        self.check_open()?;
+        let is_head = room.participant_holds().get(participant)
+            .is_some_and(|hold| hold.pause_id == pause_id && hold.draining
+                && hold.queue.first().is_some_and(|item| item.id == held_id));
+        if !is_head { return Ok(HeldWorkPost::Stale); }
+        if !room.kind().is_work() || !room.has(participant) {
+            return Err("The held message's recipient is no longer in this Work thread".into());
+        }
+        if self.participant_slot_busy(participant) { return Ok(HeldWorkPost::Busy); }
+        if self.cleanup_holds.lock().unwrap().contains_key(participant) {
+            return Err("The recipient's previous turn still needs cleanup".into());
+        }
+        let Some(message) = room.accept_held_message(participant, pause_id, held_id, commit)? else {
+            return Ok(HeldWorkPost::Stale);
+        };
+        let batch = self.client_post_batch(&room, &message, vec![participant.clone()], held_id.to_owned(), false, None);
+        sink(RoomEvent::MessageAdded { message });
+        Ok(HeldWorkPost::Ready(batch))
+    }
+
+    fn client_post_batch(&self, room: &Room, message: &crate::Message, targets: Vec<ParticipantId>, request_id: String, voice: bool, hops: Option<usize>) -> TurnBatch {
+        let mut batch = self.batch(
+            targets,
+            !voice && room.options().policy == TurnPolicy::RoundRobin,
+            if voice { Some(0) } else { hops.or(room.options().max_bot_hops) },
+            room.configs().into_iter().map(|c| c.id).collect(),
+            !voice && room.answers_handle().load(Ordering::SeqCst),
+        );
+        batch.client_message_id = Some(request_id);
+        batch.input_cutoff = Some(message.seq);
+        if room.kind().is_work() && !voice && batch.tickets.len() == 1 {
+            batch.direct_request = Some((batch.tickets[0].id.clone(), message.text.clone(), message.seq));
+        }
+        batch
+    }
+
     pub async fn begin_post_with_speaker(
         &self,
         speaker: Speaker,
@@ -753,13 +817,47 @@ impl ConcurrentRoom {
                             request.access != Some(Access::Read)
                                 || (request.plan && batch.access_override != Some(Access::Read) && participant.config().access != Access::Read)
                         }));
+                    // Acquire the checkout once for this batch, then let writers
+                    // work in their isolated copies together. A writer that cannot
+                    // get a copy still uses the room editor reservation/read-only
+                    // fallback inside `run_one`.
                     let write_turns = async {
-                        let mut ids = Vec::new();
-                        for (index, (ticket, prepared)) in writers {
+                        let mut admitted = Vec::with_capacity(writers.len());
+                        for (index, (mut ticket, prepared)) in writers {
                             let prepared = self.admit_writer(&ticket, &batch, &mut write_lease, prepared).await;
-                            ids.push((index, self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs).await));
+                            if ticket.grant.is_none()
+                                && self.room.lock().await.configs().len() > 1
+                                && prepared.as_ref().is_some_and(|(participant, request, _, _)| {
+                                    !request.plan
+                                        && request.access != Some(Access::Read)
+                                        && participant.config().access != Access::Read
+                                })
+                            {
+                                if let Some(provider) = &self.copies {
+                                    if provider.active_copy(&ticket.id).await.is_none() {
+                                        ticket.copy_preflight = Some(provider.copy_for(&ticket.id).await);
+                                    }
+                                }
+                            }
+                            admitted.push((index, ticket, prepared));
                         }
-                        ids
+                        let has_fallback_writer = admitted.iter().any(|(_, ticket, _)| {
+                            ticket.copy_preflight.as_ref().is_some_and(Result::is_err)
+                        });
+                        if has_fallback_writer {
+                            let mut results = Vec::with_capacity(admitted.len());
+                            for (index, ticket, prepared) in admitted {
+                                results.push((index, self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs).await));
+                            }
+                            results
+                        } else {
+                        futures::future::join_all(admitted.into_iter().map(|(index, ticket, prepared)| {
+                            let batch = &batch;
+                            async move {
+                                (index, self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs).await)
+                            }
+                        })).await
+                        }
                     };
                     let read_turns = futures::future::join_all(readers.into_iter().map(|(index, (ticket, prepared))| {
                         let batch = &batch;
@@ -776,16 +874,45 @@ impl ConcurrentRoom {
                         wave_produced.extend(produced);
                     }
                 } else {
+                    let mut scheduled: Vec<_> = tickets.into_iter().zip(prepared).collect();
+                    for (ticket, prepared) in &mut scheduled {
+                        if ticket.grant.is_none()
+                            && self.room.lock().await.configs().len() > 1
+                            && prepared.as_ref().is_some_and(|(participant, request, _, _)| {
+                                !request.plan
+                                    && request.access != Some(Access::Read)
+                                    && participant.config().access != Access::Read
+                            })
+                        {
+                            if let Some(provider) = &self.copies {
+                                if provider.active_copy(&ticket.id).await.is_none() {
+                                    ticket.copy_preflight = Some(provider.copy_for(&ticket.id).await);
+                                }
+                            }
+                        }
+                    }
+                    let has_fallback_writer = scheduled.iter().any(|(ticket, _)| {
+                        ticket.copy_preflight.as_ref().is_some_and(Result::is_err)
+                    });
+                    if has_fallback_writer {
+                        // A failed copy means at least one writer will use the
+                        // shared editor; serialize the whole set to preserve Full access.
+                        for (ticket, prepared) in scheduled {
+                            let (ids, produced) = self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs).await;
+                            next.extend(ids);
+                            wave_produced.extend(produced);
+                        }
+                    } else {
                     for (ids, produced) in futures::future::join_all(
-                        tickets
+                        scheduled
                             .into_iter()
-                            .zip(prepared)
                             .map(|(t, p)| self.run_one(t, p, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs)),
                     )
                     .await
                     {
                         next.extend(ids);
                         wave_produced.extend(produced);
+                    }
                     }
                 }
                 batch.hop_seqs.extend(wave_produced);
@@ -807,7 +934,9 @@ impl ConcurrentRoom {
                 }
             }
             hops += 1;
-            batch.sequential = true;
+            // Keep the caller's scheduling policy for mentioned hops. In
+            // particular, Everyone fan-out stays concurrent while RoundRobin
+            // and explicit sequential batches retain their ordering.
             batch.tickets = unique
                 .into_iter()
                 .filter_map(|id| {
@@ -1004,7 +1133,11 @@ impl ConcurrentRoom {
             Some(grant) => Some(grant),
             None if ticket.grant.is_none() && !request.plan && request.access != Some(Access::Read) => match &self.copies {
                 Some(provider) if self.room.lock().await.configs().len() > 1 => {
-                    match provider.copy_for(&ticket.id).await {
+                    let copy_result = match ticket.copy_preflight.take() {
+                        Some(result) => result,
+                        None => provider.copy_for(&ticket.id).await,
+                    };
+                    match copy_result {
                         Ok(path) => Some(CopyGrant { path, task_branch: None }),
                         Err(reason) => { copy_refused = Some(reason); None }
                     }
@@ -1248,11 +1381,6 @@ impl ConcurrentRoom {
         }
         let mut room = self.room.lock().await;
         let cancelled = request_stop.load(Ordering::SeqCst);
-        if is_copy_turn {
-            if let Some(copies) = &self.copies {
-                copies.turn_finished(&ticket.id, cancelled).await;
-            }
-        }
         desk.reject_for(&ticket.id);
         room.record_changes(changes.into_inner().unwrap());
         let reply_id = match &ticket.origin {
@@ -1280,6 +1408,14 @@ impl ConcurrentRoom {
         let produced = room.transcript()[before_len..].iter().map(|m| m.seq).collect();
         room.set_reply_client_message(None);
         drop(editor);
+        drop(room);
+        // Mentions are returned only after this turn's copy has finished
+        // folding, so the next worker snapshots the latest main folder.
+        if is_copy_turn {
+            if let Some(copies) = &self.copies {
+                copies.turn_finished(&ticket.id, cancelled, request_stop.clone()).await;
+            }
+        }
         sink(RoomEvent::ParticipantIdle {
             id: ticket.id.clone(),
         });
@@ -1333,5 +1469,56 @@ impl Drop for EditorGuard<'_> {
         let mut editor = self.editor.lock().unwrap();
         *editor = None;
         (self.sink)(RoomEvent::EditorChanged { id: None });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RoomOptions;
+
+    #[test]
+    fn held_post_waits_for_previous_ticket_and_commits_before_notifying() {
+        futures::executor::block_on(async {
+            let agent = ParticipantId::new("luna");
+            let bot = Arc::new(crate::testing::ScriptedParticipant::new("luna", &["Done"]));
+            let runtime = ConcurrentRoom::new(Room::new(vec![bot], RoomOptions::default()));
+            let prior = runtime.begin_turn(vec![agent.clone()], Some(0)).await.unwrap();
+            {
+                let mut room = runtime.room.lock().await;
+                room.update_participant_holds(|holds| {
+                    holds.pause(agent.clone(), "pause-1".into());
+                    Ok(())
+                }, &|_| Ok(())).unwrap();
+                room.enqueue_held_message(&agent, "pause-1", crate::HeldMessage {
+                    id: "message-1".into(), text: "Please follow up".into(),
+                    interactive_answers: None, keep_default: false,
+                }, &|_| Ok(())).unwrap();
+                room.update_participant_holds(|holds| {
+                    assert!(holds.resume(&agent, "pause-1"));
+                    Ok(())
+                }, &|_| Ok(())).unwrap();
+            }
+            assert!(matches!(runtime.begin_held_work_post(&agent, "pause-1", "message-1",
+                &|_| panic!("saved while the previous ticket still owned the slot"), &|_| panic!("published before saving"),
+            ).await.unwrap(), HeldWorkPost::Busy));
+            drop(prior);
+
+            let saved = AtomicBool::new(false);
+            let result = runtime.begin_held_work_post(&agent, "pause-1", "message-1", &|snapshot| {
+                assert!(snapshot.participant_holds.get(&agent).unwrap().queue.is_empty());
+                assert_eq!(snapshot.client_messages["message-1"].state, crate::ClientMessageState::Running);
+                assert_eq!(snapshot.transcript[0].text, "Please follow up");
+                saved.store(true, Ordering::SeqCst);
+                Ok(())
+            }, &|event| {
+                assert!(saved.load(Ordering::SeqCst));
+                assert!(matches!(event, RoomEvent::MessageAdded { .. }));
+            }).await.unwrap();
+            let HeldWorkPost::Ready(batch) = result else { panic!("the free slot should accept the held head"); };
+            assert_eq!(batch.client_message_id(), Some("message-1"));
+            runtime.run(batch, &|_| {}).await;
+            assert_eq!(runtime.room.lock().await.transcript()[1].text, "Done");
+        });
     }
 }

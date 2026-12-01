@@ -38,6 +38,7 @@ export interface QueuedView {
   steerable: boolean;
   /** Held back by a Stop, a failed reply, or a dropped machine, so it needs Resume. */
   held: boolean;
+  unconfirmed?: boolean;
 }
 
 const list = (names: string[]) => names.length <= 1 ? names[0] ?? "" : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
@@ -50,11 +51,13 @@ export function queuedViews(
   return items.filter((item) => item.kind === "message").map((item) => {
     const who = list(item.to.map(name));
     const held = lost || item.to.some((id) => paused.includes(id));
+    const unconfirmed = !!(item.failed && item.hostMessageId);
     return {
       id: item.id,
+      unconfirmed,
       text: splitTldr(item.text).text,
       who,
-      line: lost ? `Waiting for ${machine}` : held ? `Paused for ${who}` : `Queued for ${who}`,
+      line: unconfirmed ? `Delivery to ${who} unconfirmed` : item.refused ?? (lost ? `Waiting for ${machine}` : held ? `Paused for ${who}` : `Queued for ${who}`),
       steerable: !lost && item.to.some((id) => working.includes(id)),
       held,
     };
