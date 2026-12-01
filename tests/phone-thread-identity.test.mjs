@@ -11,7 +11,7 @@ const { transform } = createRequire(import.meta.url)('sucrase');
 test('a Next button drawn for one machine\'s chat sends nothing once another machine\'s chat is open', async () => {
   const {createPhoneChatDelivery}=await import(new URL('../src/phone/phoneChatDelivery.ts', import.meta.url).href);
   const {chatRoute,threadKey}=await import(new URL('../src/phone/chatRoutes.ts', import.meta.url).href);
-  const {createRoomRecovery,representedRoomEvent}=await import(new URL('../src/roomRecovery.ts', import.meta.url).href);
+  const {createRoomRecovery,createRoomTotalsRefresh,representedRoomEvent}=await import(new URL('../src/roomRecovery.ts', import.meta.url).href);
   const {createStepsIndexLoader}=await import(new URL('../src/workSteps.ts', import.meta.url).href);
   const {formView}=await import(new URL('../src/questions.ts', import.meta.url).href);
   const {promoteHolds,readPromoteTickets}=await import(new URL('../src/chatPromote.ts', import.meta.url).href);
@@ -34,7 +34,7 @@ test('a Next button drawn for one machine\'s chat sends nothing once another mac
   const step={label:'Continue private A plan',prompt:'Analyze A private report: SECRET-A'};
   const oldRoom={id:'a',hostId:'A',asks:{questions:[],offer:{by:'bot',steps:[step],pending:false}},participants:[{id:'bot',display_name:'Bot'}]};
   const env={room:oldRoom,roomRef:{current:oldRoom},openPane:{id:'b',hostId:'B',workspaceId:'chats:B'},openWorkspace:{id:'chats:B'},openHostId:'B',openLink:{id:'B',status:'online'},openPath:'',openChat:{id:'b',hostId:'B',bots:[{id:'bot',name:'Bot'}]},viewingPending:false,
-  cardSession:'machine-b-session',phoneHost:()=>host,toLink:s=>s.kind==='connected'?'online':'offline',isChatSpace:s=>s.startsWith('chats:'),threadKey,createRoomRecovery,representedRoomEvent,createStepsIndexLoader,
+  cardSession:'machine-b-session',phoneHost:()=>host,toLink:s=>s.kind==='connected'?'online':'offline',isChatSpace:s=>s.startsWith('chats:'),threadKey,createRoomRecovery,createRoomTotalsRefresh,representedRoomEvent,createStepsIndexLoader,
   loadedSteps:{current:new Map()},refreshSteps:{current:()=>{}},catalogRef:{current:{hosts:{}}},delivery,
   setRoom:next=>{env.room=typeof next==='function'?next(env.room):next;env.roomRef.current=env.room},
   setNotice:n=>notices.push(n),words:String,useEffect:cb=>cb(),chatGate:null,
@@ -79,9 +79,9 @@ test('a Work thread\'s queued rows and Edit stay on their own machine when anoth
   const slice=(s,e)=>{const at=source.indexOf(s),end=source.indexOf(e,at);assert.ok(at>=0&&end>at);return source.slice(at,end)};
   const code=transform([slice('  const queueKey =','\n  const [queued'),slice('  function takeBack(','\n  const sessionEdits'),slice('  function unqueue(','\n  /** Ask the thread')].join('\n'),{transforms:['typescript']}).code;
   let queued={},drafts={},quotes={};const notices=[],posts=[];
-  const hosts=['A','B'].map(id=>({machine:{id},connection:{get:()=>({status:'online'})},backend:{roomTargets:async()=>['bot'],roomPostTo:async(room,text,to)=>{posts.push({id,room,text,to})},roomStop:async()=>{}}}));
+  const hosts=['A','B'].map(id=>({machine:{id},supports:()=>false,connection:{get:()=>({status:'online'})},backend:{roomTargets:async()=>['bot'],roomPostTo:async(room,text,to)=>{posts.push({id,room,text,to})},roomStop:async()=>{}}}));
   const env={machineThreadKey,threadKey,ParticipantQueues,queuedSticky,attachedImages,postFromPhone,splitTldr,quotesBack,giveBack,emptyDraft:()=>({text:'',files:[]}),
-  queues:{current:new Map()},hostsRef:{current:hosts},roomRef:{current:{id:'shared',hostId:'A',participants:[{id:'bot',display_name:'Bot'}],policy:'everyone'}},busyRef:{current:{}},queuedDrafts:{current:new Map()},rostersRef:{current:new Map()},
+  queues:{current:new Map()},hostsRef:{current:hosts},voiceRoomsRef:{current:{panes:[]}},roomRef:{current:{id:'shared',hostId:'A',participants:[{id:'bot',display_name:'Bot'}],policy:'everyone'}},busyRef:{current:{}},queuedDrafts:{current:new Map()},rostersRef:{current:new Map()},
   openHostId:'A',setQueued:fn=>queued=fn(queued),setDrafts:fn=>drafts=fn(drafts),setQuotes:fn=>quotes=fn(quotes),setNotice:n=>notices.push(n),words:String,toLink:x=>x};
   const h=new Function('env',`with(env){${code};return {queueFor,unqueue}}`)(env);
   const a=h.queueFor('shared','A');a.started('bot');await a.send('A private queued text');
@@ -146,9 +146,9 @@ test('a queued Work message picks its bots with its own machine\'s rules, not th
   const slice=(s,e)=>{const at=source.indexOf(s),end=source.indexOf(e,at);assert.ok(at>=0&&end>at,s);return source.slice(at,end)};
   const code=transform([slice('  const queueKey =','\n  const [queued'),slice('  const rostersRef =','\n  const phoneVoiceRef'),slice('  function takeBack(','\n  const sessionEdits')].join('\n'),{transforms:['typescript']}).code;
   let queued={},drafts={},quotes={};const targetCalls=[];
-  const hosts=['A','B'].map(id=>({machine:{id},connection:{get:()=>({status:'online'})},backend:{roomTargets:async(room,text)=>{targetCalls.push({id,room,text});return text.includes('@One')?['one']:['one','two']},roomPostTo:async()=>{},roomStop:async()=>{}}}));
+  const hosts=['A','B'].map(id=>({machine:{id},supports:()=>false,connection:{get:()=>({status:'online'})},backend:{roomTargets:async(room,text)=>{targetCalls.push({id,room,text});return text.includes('@One')?['one']:['one','two']},roomPostTo:async()=>{},roomStop:async()=>{}}}));
   const people=[{id:'one',display_name:'One'},{id:'two',display_name:'Two'}];
-  const env={machineThreadKey,ParticipantQueues,queuedSticky,attachedImages,postFromPhone,splitTldr,quotesBack,giveBack,emptyDraft:()=>({text:'',files:[]}),queues:{current:new Map()},hostsRef:{current:hosts},
+  const env={machineThreadKey,ParticipantQueues,queuedSticky,attachedImages,postFromPhone,splitTldr,quotesBack,giveBack,emptyDraft:()=>({text:'',files:[]}),queues:{current:new Map()},hostsRef:{current:hosts},voiceRoomsRef:{current:{panes:[]}},
     roomRef:{current:{id:'shared',hostId:'A',participants:people,policy:'everyone'}},busyRef:{current:{}},queuedDrafts:{current:new Map()},useRef:current=>({current}),
     setQueued:fn=>{queued=fn(queued)},setDrafts:fn=>{drafts=fn(drafts)},setQuotes:fn=>{quotes=fn(quotes)},setNotice:()=>{},words:String,toLink:x=>x};
   env.room=env.roomRef.current;
@@ -178,8 +178,8 @@ test('an offscreen Work queue keeps an untagged follow-up behind its own pending
     // Each machine last posted to Two, so until the queued @One lands it would answer an untagged message
     // with Two. A post records who it went to, as the machine does, so once @One is sent the next tagless
     // message follows it there.
-    const hosts=['A','B'].map(id=>({machine:{id},connection:{get:()=>({status:'online'})},backend:{roomTargets:async(room,text)=>{targetCalls.push({id,room,text});return text.includes('@One')?['one']:remembered.get(id)??['two']},roomPostTo:async(room,text,to)=>{posts.push({id,room,text,to});remembered.set(id,to)},roomStop:async()=>{}}}));
-    const env={machineThreadKey,ParticipantQueues,queuedSticky,attachedImages,postFromPhone,splitTldr,quotesBack,giveBack,emptyDraft:()=>({text:'',files:[]}),queues:{current:new Map()},hostsRef:{current:hosts},
+    const hosts=['A','B'].map(id=>({machine:{id},supports:()=>false,connection:{get:()=>({status:'online'})},backend:{roomTargets:async(room,text)=>{targetCalls.push({id,room,text});return text.includes('@One')?['one']:remembered.get(id)??['two']},roomPostTo:async(room,text,to)=>{posts.push({id,room,text,to});remembered.set(id,to)},roomStop:async()=>{}}}));
+    const env={machineThreadKey,ParticipantQueues,queuedSticky,attachedImages,postFromPhone,splitTldr,quotesBack,giveBack,emptyDraft:()=>({text:'',files:[]}),queues:{current:new Map()},hostsRef:{current:hosts},voiceRoomsRef:{current:{panes:[]}},
       roomRef:{current:{id:'shared',hostId:'A',participants:people,policy:'mention'}},busyRef:{current:{}},queuedDrafts:{current:new Map()},useRef:current=>({current}),
       setQueued:()=>{},setDrafts:()=>{},setQuotes:()=>{},setNotice:()=>{},words:String,toLink:x=>x};
     env.room=env.roomRef.current;

@@ -147,10 +147,18 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     roomTargets: (id, text) => call<string[]>("room_targets", { id, text }),
     roomRefreshPlans: (id) => call<void>("room_refresh_plans", { id }),
     roomApplyAccess: (id, participant) => call<void>("room_apply_access", { id, participant }),
-    roomPostTo: (id, text, targets, interactiveAnswers, voice, keepDefault) => call("room_post_to", { id, text, targets, ...voice, ...(interactiveAnswers === undefined ? {} : { interactive_answers: interactiveAnswers }), ...(keepDefault ? {keep_default: true} : {}) }),
+    roomPostTo: (id, text, targets, interactiveAnswers, voice, keepDefault, respectParticipantHolds) => call("room_post_to", { id, text, targets, ...voice, ...(respectParticipantHolds ? { respectParticipantHolds } : {}), ...(interactiveAnswers === undefined ? {} : { interactive_answers: interactiveAnswers }), ...(keepDefault ? {keep_default: true} : {}) }),
     roomTurn: (id, participants, hops, interactiveAnswers) => call("room_turn", { id, participants, hops, ...(interactiveAnswers === undefined ? {} : { interactive_answers: interactiveAnswers }) }),
     voiceCapabilities: () => call("voice_capabilities", {}),
     postCapabilities: () => call("post_capabilities", {}),
+    roomHoldPause: (id, participant) => call("room_hold_pause", { id, participant }),
+    roomHoldPost: (id, participant, messageId, text, interactiveAnswers, keepDefault) =>
+      call("room_hold_post", { id, participant, messageId, text, interactiveAnswers, keepDefault }),
+    roomHoldResume: (id, participant, pauseId) => call("room_hold_resume", { id, participant, pauseId }),
+    roomHoldEdit: (id, participant, pauseId, messageId, text) =>
+      call("room_hold_edit", { id, participant, pauseId, messageId, text }),
+    roomHoldRemove: (id, participant, pauseId, messageId) =>
+      call("room_hold_remove", { id, participant, pauseId, messageId }),
     roomStopRequest: (id, participant, client_turn_id) => call("room_stop_request", { id, participant, clientTurnId: client_turn_id }),
     roomStop: (id, participant) => call("room_stop", { id, participant: participant ?? null }),
     roomDecide: (id, request, approve, always = false, skip) => call("room_decide", { id, request, approve, always, ...(skip ? { skip } : {}) }),

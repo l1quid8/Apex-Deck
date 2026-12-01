@@ -120,3 +120,75 @@ test('a stale Steer confirmation on a shared message leaves the other recipient 
   assert.equal(q.status(item), 'waiting');
   assert.equal(q.state.maya, 'working');
 });
+
+test('remote Pause transfers the busy recipient’s prepared FIFO and pins each draft while Maya runs', async () => {
+  let defaultRecipient = 'sam';
+  const transfers = [];
+  const ordinary = [];
+  const route = async text => text.startsWith('@maya') ? ['maya'] : [defaultRecipient];
+  const q = new ParticipantQueues(route, async text => ordinary.push(text), async () => {}, () => {},
+    undefined, undefined, true, route, null, {
+      enabled: () => true,
+      post: async (item, messageId) => {
+        transfers.push([item.text, ...item.to, messageId]);
+        return { state: item.to[0] === 'sam' ? 'held' : 'running' };
+      },
+    });
+  q.started('sam');
+  await q.send('first');
+  await q.send('second');
+  defaultRecipient = 'maya';
+  q.syncHostHolds(['sam']);
+  await tick();
+  await q.send('@maya installer logs');
+  assert.deepEqual(transfers.map(row => row.slice(0, 2)), [
+    ['first', 'sam'], ['second', 'sam'], ['@maya installer logs', 'maya'],
+  ]);
+  assert.equal(new Set(transfers.map(row => row[2])).size, 3);
+  assert.equal(q.items.length, 0);
+  assert.deepEqual(ordinary, []);
+  await assert.rejects(q.sendTo('both', ['sam', 'maya']), /separately/);
+  q.idle('sam');
+  await q.sendTo('speech', ['sam'], { requestId: 'v' });
+  assert.deepEqual(ordinary, ['speech']);
+});
+
+test('a lost Host receipt retries the original ID and target after the default changes', async () => {
+  let recipient = 'sam';
+  const attempts = [];
+  const route = async () => [recipient];
+  const q = new ParticipantQueues(route, async () => assert.fail('ordinary post'), async () => {}, () => {},
+    () => {}, undefined, false, route, null, {
+      enabled: () => true,
+      shouldRetain: () => true,
+      post: async (item, id) => {
+        attempts.push([id, ...item.to, item.text]);
+        if (attempts.length === 1) throw Error('lost receipt');
+        return { state: 'held' };
+      },
+    });
+  const row = await q.send('same');
+  recipient = 'maya';
+  assert.equal(q.status(row), 'failed');
+  q.retry(row);
+  await tick();
+  assert.equal(q.status(row), 'posted');
+  assert.deepEqual(attempts[0], attempts[1]);
+  assert.deepEqual(attempts[0].slice(1), ['sam', 'same']);
+  assert.equal(q.active, false);
+});
+
+test('a held receipt cannot release a newer active turn that began while admission was pending', async () => {
+  let answer;
+  const queue = new ParticipantQueues(async () => ['sam'], async () => {}, async () => {}, () => {},
+    undefined, undefined, true, null, null, {
+      enabled: () => true,
+      post: async () => new Promise(resolve => { answer = resolve; }),
+    });
+  const sent = queue.send('hold this');
+  await tick();
+  queue.started('sam');
+  answer({ state: 'held' });
+  await sent;
+  assert.equal(queue.state.sam, 'working');
+});
