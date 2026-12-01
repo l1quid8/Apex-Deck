@@ -733,7 +733,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    async fn print_test_provider(event: serde_json::Value) -> (String, tokio::task::JoinHandle<serde_json::Value>) {
+    async fn print_test_provider(
+        response: impl std::future::Future<Output = serde_json::Value> + Send + 'static,
+    ) -> (String, tokio::task::JoinHandle<serde_json::Value>) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -759,6 +761,7 @@ mod tests {
                 let mut body = vec![0;size];
                 stream.read_exact(&mut body).await.unwrap();
                 let request = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+                let event = response.await;
                 let answer = format!("data: {event}\n\ndata: [DONE]\n\n");
                 let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", answer.len());
                 stream.get_mut().write_all(head.as_bytes()).await.unwrap();
@@ -796,7 +799,8 @@ mod tests {
             "index":i, "id":format!("write-{i}"), "type":"function",
             "function":{"name":"write_file","arguments":json!({"path":path,"content":"print grant"}).to_string()}
         })).collect::<Vec<_>>();
-        let (base, provider) = print_test_provider(json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]})).await;
+        let event = json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+        let (base, provider) = print_test_provider(std::future::ready(event)).await;
         let (host, workspace, grant) = one_use_print_grant("grant-admission", base).await;
         let folder = workspace.to_str().unwrap().to_owned();
         // A cancelled submission can have created its thread before any debit.
@@ -848,15 +852,25 @@ mod tests {
     async fn granted_text_reply_reaches_idle_and_persists_both_messages() {
         let prompt = "Review src";
         let reply = "Review complete";
-        let (base, provider) = print_test_provider(json!({
-            "choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]
-        })).await;
+        let (release, wait_for_checkpoint) = tokio::sync::oneshot::channel::<()>();
+        let (base, provider) = print_test_provider(async move {
+            wait_for_checkpoint.await.unwrap();
+            json!({"choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]})
+        }).await;
         let (host, workspace, grant) = one_use_print_grant("grant-text-reply", base).await;
         let mut events = host.events().subscribe();
         let started = host.print_turn(
             Some(workspace.to_str().unwrap().into()), None, Some("writer".into()),
             prompt.into(), Some(grant), vec![], None,
         ).await.unwrap();
+        let admitted = host.store.room(&started.thread).unwrap().unwrap().snapshot;
+        assert_eq!(admitted.transcript.len(), 1);
+        assert_eq!(admitted.transcript[0].speaker, apex_core::Speaker::Human);
+        assert_eq!(admitted.transcript[0].text, prompt);
+        let request_id = format!("apex-print:{}", started.run_id);
+        assert_eq!(admitted.transcript[0].client_message_id.as_ref(), Some(&request_id));
+        assert_eq!(admitted.client_messages[&request_id].human_seq, Some(0));
+        release.send(()).unwrap();
 
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
