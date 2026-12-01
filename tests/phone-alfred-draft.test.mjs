@@ -16,7 +16,7 @@ test('phone Alfred restores text by Host and lane and clears only the acknowledg
     import { ApexAgentAll } from '/src/ApexAgentAll.tsx';
     import { assistantIdentityKey } from '/src/assistantIdentity.ts';
     import { prefillAssistantComposer } from '/src/assistantComposerDrafts.ts';
-    import { discardAlfredTextDraftsForHosts } from '/src/phone/alfredTextDraft.ts';
+    import { discardAlfredTextDraftsForMachine, moveAlfredDraftMachine, rememberAlfredDraftHost } from '/src/phone/alfredTextDraft.ts';
     import '/src/phone/phone.css';
     const root = createRoot(document.getElementById('root'));
     const params = new URLSearchParams(location.search);
@@ -41,7 +41,9 @@ test('phone Alfred restores text by Host and lane and clears only the acknowledg
       onReply: async () => {}, onMutate: async () => {}, onSetUp() {}, onClose() {},
       saveAttachment: async (_lane, name) => '/attachments/' + name,
     }));
-    fixture.unpair = hostIds => discardAlfredTextDraftsForHosts(hostIds);
+    fixture.unpair = (machineId, liveHostId) => discardAlfredTextDraftsForMachine(machineId, liveHostId);
+    fixture.connected = (machineId, hostId) => rememberAlfredDraftHost(machineId, hostId);
+    fixture.renamed = (from, to) => moveAlfredDraftMachine(from, to);
     fixture.type = text => {
       const input = document.querySelector('textarea');
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, text);
@@ -167,12 +169,28 @@ test('phone Alfred restores text by Host and lane and clears only the acknowledg
           await type('other machine draft');
           await stored('other machine draft');
           await open();
-          await run(() => window.fixture.unpair(['mac']));
+          await run(() => window.fixture.unpair('mac', 'mac'));
           await open();
-          assert.equal(await value(), '', 'unpairing removes the saved draft for that machine');
+          assert.equal(await value(), '', 'unpairing a connected machine removes its saved draft');
           assert.equal(await run(() => Object.keys(localStorage).filter(key => key.includes('"mac"')).length), 0);
           await open('?host=other');
           assert.equal(await value(), 'other machine draft', 'unpairing one machine keeps the draft for another machine');
+
+          // The phone's machine id differs from the Host id the drafts are filed under,
+          // and the machine is offline when it is unpaired.
+          await open('?host=host-abc');
+          await type('offline machine draft');
+          await stored('offline machine draft');
+          await run(() => window.fixture.connected('phone-qr-1', 'host-abc'));
+          await run(() => window.fixture.renamed('phone-qr-1', 'studio'));
+          await open('?host=other');
+          await run(() => window.fixture.unpair('studio'));
+          assert.equal(await run(() => Object.keys(localStorage).filter(key => key.includes('host-abc')).length), 0, 'offline unpair removes drafts under the remembered Host id');
+          assert.equal(await run(() => localStorage.getItem('apex-deck.phone.alfred-text-hosts.v1')), null, 'unpair forgets the remembered Host ids');
+          await open('?host=host-abc');
+          assert.equal(await value(), '', 'the offline machine draft does not come back');
+          await open('?host=other');
+          assert.equal(await value(), 'other machine draft', 'offline unpair keeps the draft for another machine');
 
           await open('?lane=created&brief');
           assert.equal(await value(), 'Prepare the first brief');

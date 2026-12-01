@@ -15,7 +15,7 @@ import { CLEAR_BUSY, CLEARED, chatCommandRefusal, commandRefusal, imageLabel, im
 import { curateNotice, failedNotice, undoNotice } from "../curationNotes";
 import { exportFileName, exportJson, exportMarkdown, type ThreadExport } from "../exportThread";
 import { shareThreadFile } from "./threadShare";
-import { discardAlfredTextDraftsForHosts } from "./alfredTextDraft";
+import { discardAlfredTextDraftsForMachine, moveAlfredDraftMachine, rememberAlfredDraftHost } from "./alfredTextDraft";
 import { createPhoneVoice, type PhoneVoice } from './phoneVoice.ts';
 import { postFromPhone } from './phonePost.ts';
 import { keepAwake } from './callScreen.ts';
@@ -950,6 +950,13 @@ export function PhoneApp() {
   // file its projects under a different id. Once the server answers, take the
   // Mac's id for the same daemon, so its projects show under it and no
   // leftover "Not paired" heading stays. The same change as editing the id.
+  // Alfred drafts are filed under the Host's verified id; note it while it is known.
+  useEffect(() => {
+    for (const host of hosts) {
+      const status = host.connection.get().status;
+      if (status.kind === "connected" && status.hostId) rememberAlfredDraftHost(host.machine.id, status.hostId);
+    }
+  }, [hosts, tick]);
   const macHostIdsKey = JSON.stringify(readHostIds(session?.hostIds));
   useEffect(() => {
     const macIds = JSON.parse(macHostIdsKey) as Record<string, string>;
@@ -961,6 +968,7 @@ export function PhoneApp() {
     }
     const next = withMacHostIds(machines, macIds, reached);
     if (next === machines) return;
+    next.forEach((machine, at) => moveAlfredDraftMachine(machines[at].id, machine.id));
     const renamed = next.filter((machine, at) => machine.id !== machines[at].id).map((machine) => machine.name);
     setMachines(next);
     phoneTrace().add(`Matched ${renamed.join(", ")} to the Mac's saved server`);
@@ -3232,13 +3240,14 @@ export function PhoneApp() {
             onOpenComputerUse={() => setTab("computer")}
             onEdit={(id, next) => {
               setMachines(editMachine(machines, id, next));
+              moveAlfredDraftMachine(id, next.id);
               if (selectedMachineId === id) setSelectedMachineId(next.id);
               setNotice(`Saved ${next.name.trim()}. Reconnecting…`);
             }}
             onUnpair={(id) => {
               const gone = machines.find((machine) => machine.id === id);
               const reachedAs = phoneHost(id)?.connection.get().status;
-              discardAlfredTextDraftsForHosts([id, reachedAs?.kind === "connected" ? reachedAs.hostId ?? "" : ""]);
+              discardAlfredTextDraftsForMachine(id, reachedAs?.kind === "connected" ? reachedAs.hostId : undefined);
               if (gone && isPaired(gone) && gone.setup) {
                 if (gone.setup.kept) void ssh?.forget(signInId(gone.setup)).catch(() => {});
                 try {

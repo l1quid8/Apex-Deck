@@ -1,6 +1,10 @@
 import { assistantComposerDraftFor, setAssistantComposerField } from '../assistantComposerDrafts.ts';
 
 const STORAGE_PREFIX = 'apex-deck.phone.alfred-text.v1:';
+// Drafts are filed under the Host's verified id, which the phone only learns
+// while connected. This remembers, by the phone's machine id, every Host id a
+// machine answered as, so unpairing it while offline still finds its drafts.
+const HOSTS_KEY = 'apex-deck.phone.alfred-text-hosts.v1';
 const SAVE_DELAY_MS = 250;
 
 // A send may finish after the tab unmounts. Keep revisions shared by the
@@ -76,6 +80,53 @@ export function alfredTextDraftFor(draftKey: string): AlfredTextDraft {
     drafts.set(draftKey, draft);
   }
   return draft;
+}
+
+function readMachineHosts(): Record<string, string[]> {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(HOSTS_KEY) ?? '{}');
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string[]> = {};
+    for (const [machineId, ids] of Object.entries(parsed)) {
+      if (Array.isArray(ids)) out[machineId] = ids.filter((id): id is string => typeof id === 'string' && !!id);
+    }
+    return out;
+  } catch { return {}; }
+}
+
+function writeMachineHosts(next: Record<string, string[]>): void {
+  try {
+    if (Object.keys(next).length) localStorage.setItem(HOSTS_KEY, JSON.stringify(next));
+    else localStorage.removeItem(HOSTS_KEY);
+  } catch { /* Without storage there are no saved drafts to find later. */ }
+}
+
+/** Call whenever a machine connects and its Host id is verified. */
+export function rememberAlfredDraftHost(machineId: string, hostId: string): void {
+  if (!machineId || !hostId) return;
+  const all = readMachineHosts();
+  const known = all[machineId] ?? [];
+  if (known.includes(hostId)) return;
+  writeMachineHosts({ ...all, [machineId]: [...known, hostId] });
+}
+
+/** A machine's id changed on this phone (edited, or matched to the Mac's id). */
+export function moveAlfredDraftMachine(fromId: string, toId: string): void {
+  if (!fromId || !toId || fromId === toId) return;
+  const all = readMachineHosts();
+  const moving = all[fromId];
+  if (!moving) return;
+  const { [fromId]: _, ...rest } = all;
+  writeMachineHosts({ ...rest, [toId]: [...new Set([...(rest[toId] ?? []), ...moving])] });
+}
+
+/** Unpairing a machine, connected or not, removes every Alfred draft saved
+ * under any Host id it ever answered as, and forgets those ids. */
+export function discardAlfredTextDraftsForMachine(machineId: string, liveHostId?: string): void {
+  const all = readMachineHosts();
+  const { [machineId]: known = [], ...rest } = all;
+  discardAlfredTextDraftsForHosts([machineId, liveHostId ?? '', ...known]);
+  if (machineId in all) writeMachineHosts(rest);
 }
 
 /** Unpairing a machine removes every saved Alfred draft for it: on disk, in
