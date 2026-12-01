@@ -31,3 +31,5 @@
 .cr-filters { display:flex; flex-wrap:wrap; gap:4px; padding:4px 0 8px; }
 .cr-filters button { width:auto; border:1px solid var(--line); font-size:12px; }
 .cr-filters button[aria-pressed=true] { background:var(--line); }
+.cr-note { flex:1 1 160px; min-width:0; padding:6px 10px; color:var(--text); background:var(--bg); border:1px solid var(--line); border-radius:7px; }
+.cr-dock details pre { max-height:18vh; overflow:auto; white-space:pre-wrap; }

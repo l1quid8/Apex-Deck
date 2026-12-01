@@ -72,8 +72,8 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     const action = ".cr-actions .primary";
     await until("document.querySelector('.cr-actions .primary:not(:disabled)')?.textContent === 'Merge to main'");
     await click(action);
-    await until("document.querySelector('.cr-actions .primary:not(:disabled)')?.textContent === 'Cancel merge'");
-    await click(action);
+    await until("document.querySelector('.cr-actions .git-primary:disabled')?.textContent === 'Waiting for checks…'");
+    await click('[aria-label="Cancel merge"]');
     await until("window.writes.length === 2");
     const checkout = {root:'/fixture/Deck',branch:'feature',repo:'fixture/deck',head:'a'.repeat(40),generation:9};
     assert.deepEqual(await run("window.writes"), [
