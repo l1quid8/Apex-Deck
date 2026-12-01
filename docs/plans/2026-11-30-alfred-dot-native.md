@@ -34,6 +34,21 @@ Slices 1, 1b, 2–4 are UI-only and can ship one at a time. Slice 5 waits for it
 - The Host's `personal-stream` emits work labels for live admin turns. Alfred's working disclosure renders the matching labels it receives while the tab is open. Other personal replies retain the existing working status.
 - General live progress, saved step counts and suggested next steps need Host follow-ups keyed by assistant and personal event or message ID. The existing room step index and reply decision API use room transcript sequence numbers.
 
+## Slice 1c: Host feeds for Alfred's steps (rev 3)
+
+What you should see: every Alfred reply shows its live work steps while he works, a tappable "N steps" under the finished reply that opens the list, and up to three tappable Next steps under his latest reply. Today only admin turns stream steps, and nothing is saved.
+
+Host work, owned by the personal worker (`personal_worker/`), keyed by assistant id + personal event id. No room sequence numbers, no new phone-side state.
+
+1. **Live steps for every reply.** `run` already threads a progress listener into `assistant_inference::reason` through `request.admin`; only `admin_conversation` sets it. Set the same `personal-stream` listener on the plain `tools.reason` path. One shared helper, so both paths emit identical `work`/`text` events. Rename `AdminTurn` is out of scope.
+2. **Saved steps.** The listener also collects `Progress::Work` steps into a capped `ReplySteps`-shaped record (reuse `apex_core::work_steps`, `STEPS_PER_REPLY_MAX`, `dropped`). On settle, append one line to `personal/<assistant>.steps.jsonl` keyed by event id, in the same write path that saves the reply (failure to save steps never fails the reply; it just drops the count). The saved assistant `PersonalMessage` gets `stepCount` (u32, skip if 0). New read `personal_steps { assistantId, eventId }` returns the record. Stopped or failed replies save what ran, with the outcome.
+3. **Next steps.** After a settled chat reply, when Reply suggestions is not Off, run `next_steps::ASK_THREE` read-only against the same profile, 20 s timeout, cancelled by any newer human message or Stop for that assistant. Result saved as `nextSteps: [String]` on that `PersonalMessage` (max `MAX_STEPS`), emitted via `personal-changed`. Tapping one on the phone sends it as a normal `personal_send`. Skipped for task/approval/admin-receipt replies and when the assistant is paused.
+4. **Phone.** `ApexAgentAll` renders `stepCount` with the existing steps disclosure (fetches `personal_steps` on tap) and `nextSteps` with the existing suggestion chips. Old Hosts lack the fields, so both stay hidden.
+
+Not in 1c: steps for delegated room work (already in that room), syncing to other devices beyond the existing `personal-changed` reload, cost display.
+
+Tests: Host unit tests for (a) plain reply emits `personal-stream` work events with its event id, (b) steps saved and `stepCount` set, steps-file failure still saves the reply, (c) next steps saved once, skipped on Off/paused/new message/Stop; phone tests for both renders and old-Host hiding. Live: fake provider that emits 3 steps, phone shows live steps, "3 steps", and 3 chips; tapping one sends once.
+
 ## Drafts (slice 1)
 
 Today the draft lives in React memory: it survives tab switches, not relaunch. Slice 1 saves the **text only** to phone `localStorage`, keyed by host id + Alfred lane, written on change (debounced) and deleted when the Host acknowledges the send. Attachments, quotes and Plan/TL;DR state are not persisted; a relaunch restores the words. This is presentation state on one device, so it stays phone-side and does not break the architectural rule. It is not synced to the Mac.
@@ -58,6 +73,7 @@ Today the draft lives in React memory: it survives tab switches, not relaunch. S
 ## Review log
 
 - Rev 1 → Null (2026-11-30): assistant Pause exists via the Host (slice 2 keeps Pause); `ApexAgentAll` can live in a tab; kept-list gaps found (steps, N steps, Next steps, Queue for…, call strip, `/plan` chip); drafts memory-only; "Seen" unsourced. Rev 2 adds slice 1b, moves the call strip to slice 4, and specifies Drafts and Seen.
+- Rev 3 (2026-11-30): slices 1–4 built (PR #121, `17807c2c`). Adds slice 1c, the Host feeds that 1b could not wire: live steps for every reply, saved "N steps", Next steps. To Null.
 
 ## Owners
 
