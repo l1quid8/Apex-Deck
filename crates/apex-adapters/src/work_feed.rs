@@ -240,6 +240,101 @@ pub(crate) fn todo_write(input: &Value) -> Vec<TodoItem> {
 
 // ------------------------------------------------------------------- Grok
 
+/// Equivalent Claude tool names for shared labels, activity and file diffs.
+pub(crate) fn grok_claude_tool(name: &str) -> &str {
+    match name {
+        "run_terminal_command" => "Bash",
+        "read_file" => "Read",
+        "search_replace" => "Edit",
+        "write" => "Write",
+        "grep" => "Grep",
+        "web_fetch" => "WebFetch",
+        "web_search" => "WebSearch",
+        other => other,
+    }
+}
+
+pub(crate) fn grok_step(
+    id: &str,
+    parent: Option<&str>,
+    name: &str,
+    input: &Value,
+    cwd: Option<&str>,
+) -> WorkStep {
+    let field = |key: &str| input[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let tool = grok_claude_tool(name);
+    match name {
+        "read_file" if field("target_file").is_some() => {
+            claude_step(id, parent, tool, &serde_json::json!({"file_path": input["target_file"]}), cwd)
+        }
+        "list_dir" => {
+            let path = field("target_directory").unwrap_or("");
+            let label = if path.is_empty() { "List".into() } else { format!("List {}", file_name(path)) };
+            running(id, parent, StepKind::Tool, &label, path)
+        }
+        _ => claude_step(id, parent, tool, input, cwd),
+    }
+}
+
+/// Decode the tool result shapes Grok reports in its Claude-style envelope.
+pub(crate) fn grok_output(raw: &str) -> (String, Option<i32>, bool) {
+    let Ok(result) = serde_json::from_str::<Value>(raw) else {
+        return (raw.to_string(), None, false);
+    };
+    let exit_code = |result: &Value| {
+        result["exit_code"].as_i64().and_then(|code| i32::try_from(code).ok())
+    };
+    let code = exit_code(&result);
+    match result["type"].as_str() {
+        Some("Bash") => {
+            let output = result["output_for_prompt"].as_str().map(|text| {
+                let (header, body) = text.split_once('\n').unwrap_or((text, ""));
+                if header.strip_prefix("exit: ").is_some_and(|code| code.trim_end().parse::<i32>().is_ok()) {
+                    body
+                } else {
+                    text
+                }
+            });
+            let failed = code.is_some_and(|code| code != 0)
+                || result["timed_out"] == true
+                || !result["signal"].is_null();
+            (output.unwrap_or(raw).to_string(), code, failed)
+        }
+        Some("GrepSearch") => {
+            let bytes = result["stdout"].as_array().and_then(|bytes| {
+                bytes.iter().map(|byte| u8::try_from(byte.as_u64()?).ok()).collect::<Option<Vec<_>>>()
+            });
+            let output = bytes.as_deref().map(String::from_utf8_lossy);
+            let output = output.as_deref().unwrap_or(raw);
+            let matches = output.strip_prefix("<workspace_result workspace_path=")
+                .and_then(|wrapped| wrapped.split_once("\">\n"))
+                .and_then(|(_, body)| body.strip_suffix("\n</workspace_result>"))
+                .unwrap_or(output);
+            (matches.to_string(), code, code.is_some_and(|code| code >= 2))
+        }
+        Some("TaskOutput") => {
+            let task = &result["Result"];
+            let code = exit_code(task);
+            let output = task["output"].as_str().unwrap_or(raw);
+            (output.to_string(), code, code.is_some_and(|code| code != 0))
+        }
+        kind => {
+            let output = match kind {
+                Some("ReadFile") => result["FileContent"]["raw_output"].as_str()
+                    .or_else(|| result["FileNotFound"].as_str()),
+                Some("SearchReplace") => result["EditsApplied"]["tool_output_for_prompt_concise"].as_str()
+                    .or_else(|| result["NoMatchesFound"]["message"].as_str()),
+                Some("ListDir" | "WebFetch") => result["Content"]["content"].as_str(),
+                Some("BackgroundTaskStarted") => result["summary"].as_str(),
+                Some("Text") => result["text"].as_str(),
+                _ => None,
+            };
+            let failed = kind == Some("ReadFile") && result["FileNotFound"].is_string();
+            (output.unwrap_or(raw).to_string(), None, failed)
+        }
+    }
+}
+
 /// Grok's to-do tool. It reaches Deck through the Claude Code reader, but
 /// it hands the list back in the result rather than in the call.
 pub(crate) fn grok_todo_tool(name: &str) -> bool {
