@@ -793,6 +793,11 @@ fn random_token() -> String {
         if let Some(model) = model.as_deref().and_then(|m| clean_model(Some(m))) { cmd.arg("--model").arg(model); }
         if let Some(effort) = clean_effort(self.config.effort.as_deref()) { cmd.arg("--effort").arg(effort); }
         cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1").stdin(Stdio::piped());
+        // Claude uses the login name to locate its existing macOS Keychain entry.
+        #[cfg(target_os = "macos")]
+        if let Some(user) = std::env::var_os("USER") {
+            cmd.env("USER", user);
+        }
         let child = self.processes.spawn_cleared(&mut cmd).map_err(|e| ParticipantError::Failed(e.to_string()))?;
         let prompt = render_prompt(&request.system, &request.turns);
         let finished = claude_session::run_with_computer(child, &prompt, Some(cwd.display().to_string()),
