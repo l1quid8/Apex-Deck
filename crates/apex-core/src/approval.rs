@@ -171,6 +171,10 @@ impl Decision {
 pub trait Approver: Send + Sync {
     async fn decide(&self, action: ProposedAction) -> Decision;
 
+    /// Observe an action already forbidden by the effective access level.
+    /// This notification cannot authorize the operation.
+    fn access_denied(&self, _action: ProposedAction) {}
+
     /// Ask about a plan card. The answer may carry an instruction for the
     /// bot (which steps to do and skip). By default there is none.
     async fn decide_plan(&self, action: ProposedAction) -> PlanAnswer {
@@ -191,6 +195,36 @@ pub trait Approver: Send + Sync {
 pub struct PlanAnswer {
     pub decision: Decision,
     pub note: Option<String>,
+}
+
+/// Captures the first request from an unattended turn. No live card is opened.
+pub(crate) struct PrintApprover<'a> {
+    pub stop: &'a std::sync::atomic::AtomicBool,
+    pub action: Mutex<Option<ProposedAction>>,
+}
+
+#[async_trait]
+impl Approver for PrintApprover<'_> {
+    async fn decide(&self, action: ProposedAction) -> Decision {
+        self.access_denied(action);
+        Decision::Reject
+    }
+
+    fn access_denied(&self, action: ProposedAction) {
+        self.action.lock().unwrap().get_or_insert(action);
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    async fn ask(&self, questions: Vec<Question>) -> Answer {
+        self.decide(ProposedAction {
+            kind: ActionKind::Other,
+            title: "Answer a question".into(),
+            detail: questions.into_iter().map(|q| q.question).collect::<Vec<_>>().join("\n"),
+            expires_at: None,
+            risky: false,
+        }).await;
+        Answer::Skipped
+    }
 }
 
 /// Rejects everything. Used where nobody can be asked, so that a backend

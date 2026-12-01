@@ -447,7 +447,10 @@ impl<'a> Turn<'a> {
         }
         let card = || ProposedAction { kind: ActionKind::Edit, title: format!("{verb} {}", resolved.shown), detail: diff.to_string(), expires_at: None, risky: false };
         match self.access {
-            Access::Read => Need::Refuse("This agent has read-only access, so it can't change files.".into()),
+            Access::Read => {
+                self.approver.access_denied(card());
+                Need::Refuse("This agent has read-only access, so it can't change files.".into())
+            }
             Access::Ask => Need::Ask(card()),
             // Settings that start programs (MCP servers, Claude Code hooks,
             // git config) can turn an edit into a command, so they ask.
@@ -460,9 +463,13 @@ impl<'a> Turn<'a> {
         if self.plan {
             return Need::Refuse("Plan mode is on, so no commands may be run. Present the plan with exit_plan_mode.".into());
         }
+        let card = || ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: command.to_string(), expires_at: None, risky: false };
         match self.access {
-            Access::Read => Need::Refuse("This agent has read-only access, so it can't run commands.".into()),
-            Access::Ask | Access::Edits => Need::Ask(ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: command.to_string(), expires_at: None, risky: false }),
+            Access::Read => {
+                self.approver.access_denied(card());
+                Need::Refuse("This agent has read-only access, so it can't run commands.".into())
+            }
+            Access::Ask | Access::Edits => Need::Ask(card()),
             Access::Full => Need::Free,
         }
     }

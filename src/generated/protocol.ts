@@ -3283,6 +3283,9 @@ export type RoomEvent = {
   request: string;
   type: "approval_requested";
 } | {
+  action: ProposedAction;
+  type: "print_approval_required";
+} | {
   approved: boolean;
   id: ParticipantId;
   request: string;

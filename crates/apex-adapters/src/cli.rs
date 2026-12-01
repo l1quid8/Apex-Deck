@@ -1003,6 +1003,10 @@ impl Timed<'_> {
 
 #[async_trait]
 impl Approver for Timed<'_> {
+    fn access_denied(&self, action: ProposedAction) {
+        self.inner.access_denied(action);
+    }
+
     async fn decide(&self, action: ProposedAction) -> Decision {
         let _asking = self.waiting();
         let decision = self.inner.decide(action).await;

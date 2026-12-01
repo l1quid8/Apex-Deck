@@ -678,6 +678,10 @@ struct TurnApprover<'a> {
 
 #[async_trait::async_trait]
 impl Approver for TurnApprover<'_> {
+    fn access_denied(&self, action: ProposedAction) {
+        self.inner.access_denied(action);
+    }
+
     async fn decide(&self, action: ProposedAction) -> Decision {
         let decision = self.inner.decide(action).await;
         if decision == Decision::ApproveAlways {

@@ -90,6 +90,8 @@ pub enum RoomEvent {
     /// A participant wants to do something and is waiting for a yes or no.
     /// `request` names it when the answer is given.
     ApprovalRequested { id: ParticipantId, request: String, action: ProposedAction },
+    /// An unattended print turn stopped before the proposed action.
+    PrintApprovalRequired { action: ProposedAction },
     /// A proposed action was answered.
     ApprovalResolved { id: ParticipantId, request: String, approved: bool },
     /// A participant asked the person something and is waiting. `request`
@@ -256,6 +258,12 @@ impl TurnApprover<'_> {
 
 #[async_trait]
 impl Approver for TurnApprover<'_> {
+    fn access_denied(&self, action: ProposedAction) {
+        if !self.stop.load(Ordering::SeqCst) {
+            self.inner.access_denied(action);
+        }
+    }
+
     async fn decide(&self, action: ProposedAction) -> Decision {
         self.active().await;
         let answer = self.inner.decide(action).await;
