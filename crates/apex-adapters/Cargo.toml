@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cap-std = "4"
+cap-fs-ext = "4"
+cap-tempfile = "4"
 schemars.workspace = true
 apex-core = { path = "../apex-core" }
 async-trait.workspace = true

@@ -38,7 +38,36 @@ impl Default for Slot {
         }
     }
 }
+struct GrantedPrint {
+    scope: crate::PrintScope,
+    profile: crate::ParticipantConfig,
+    prompt: String,
+}
+
+impl GrantedPrint {
+    fn matches(&self, config: &crate::ParticipantConfig) -> bool {
+        let mut config = config.clone();
+        // The room has independent saved access. The grant ceiling belongs to the profile.
+        config.access = self.profile.access;
+        config == self.profile && self.scope.supports(&config.backend) && self.scope.within_profile(config.access)
+    }
+}
+
+/// Own the thread's editor while a signed turn completes admission. A
+/// cancelled admission drops the reservation before any operation runs.
+struct PrintEditor {
+    editor: Arc<Mutex<Option<ParticipantId>>>,
+    held: bool,
+}
+impl Drop for PrintEditor {
+    fn drop(&mut self) {
+        if self.held { *self.editor.lock().unwrap() = None; }
+    }
+}
+
 struct Ticket {
+    grant: Option<GrantedPrint>,
+    print_editor: Option<PrintEditor>,
     id: ParticipantId,
     slot: Arc<Slot>,
     generation: u64,
@@ -58,6 +87,7 @@ impl Drop for Ticket {
 pub struct TurnBatch {
     client_message_id: Option<String>,
     tickets: Vec<Ticket>,
+    admitted_lease: Option<crate::WriteLease>,
     sequential: bool,
     limit: Option<usize>,
     pending: Arc<AtomicUsize>,
@@ -289,6 +319,8 @@ impl ConcurrentRoom {
             previous,
             release: Some(release),
             origin: None,
+            grant: None,
+            print_editor: None,
         }
     }
     pub async fn begin_post(
@@ -451,39 +483,100 @@ impl ConcurrentRoom {
         commit: &(dyn Fn(&crate::RoomSnapshot) -> Result<(), String> + Send + Sync),
         sink: Sink<'_>,
     ) -> Result<TurnBatch, String> {
+        if access != Access::Read {
+            return Err("Elevated print turns require a signed grant.".into());
+        }
+        self.begin_print(text, id, request_id, None, &|| Ok(()), commit, sink).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn begin_granted_print_post(
+        &self, text: &str, id: ParticipantId, request_id: String, scope: crate::PrintScope,
+        expected_profile: &crate::ParticipantConfig,
+        consume: &(dyn Fn() -> Result<(), String> + Send + Sync),
+        commit: &(dyn Fn(&crate::RoomSnapshot) -> Result<(), String> + Send + Sync),
+        sink: Sink<'_>,
+    ) -> Result<TurnBatch, String> {
+        let grant = GrantedPrint { scope, profile: expected_profile.clone(), prompt: text.to_owned() };
+        self.begin_print(text, id, request_id, Some(grant), consume, commit, sink).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn begin_print(
+        &self, text: &str, id: ParticipantId, request_id: String, grant: Option<GrantedPrint>,
+        consume: &(dyn Fn() -> Result<(), String> + Send + Sync),
+        commit: &(dyn Fn(&crate::RoomSnapshot) -> Result<(), String> + Send + Sync),
+        sink: Sink<'_>,
+    ) -> Result<TurnBatch, String> {
+        let stop = Arc::new(AtomicBool::new(false));
         let mut room = self.room.lock().await;
         self.check_open()?;
-        if !room.has(&id) {
-            return Err("print recipient no longer exists".into());
-        }
-        if access == Access::Read {
-            if let Some(cfg) = room.configs().into_iter().find(|c| c.id == id) {
-                if !cfg.backend.enforces_print_read() {
-                    return Err(format!(
-                        "Agent '{}' cannot enforce Read access in print mode.",
-                        cfg.display_name
-                    ));
-                }
-            }
-        }
         if request_id.is_empty() || request_id.len() > 128 || text.trim().is_empty() {
             return Err("invalid print request".into());
         }
-        let stop = Arc::new(AtomicBool::new(false));
+        if !room.has(&id) { return Err("print recipient no longer exists".into()); }
+        let roster = room.configs().into_iter().map(|cfg| cfg.id).collect();
+        let mut batch = self.batch(vec![id.clone()], false, Some(0), roster, false);
+        if grant.is_some() {
+            drop(room);
+            let ticket = &mut batch.tickets[0];
+            ticket.previous.clone().await;
+            if let Some(gate) = &self.write_gate {
+                let acquired = if batch.retained_owner {
+                    gate.acquire_retained(batch.write_owner.clone(), stop.clone()).await
+                } else {
+                    gate.acquire(batch.write_owner.clone(), stop.clone()).await
+                };
+                batch.admitted_lease = Some(acquired.map_err(|_| "Print grant admission cancelled.")?);
+            }
+            loop {
+                if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) {
+                    return Err("Print grant admission cancelled.".into());
+                }
+                {
+                    let mut held = self.editor.lock().unwrap();
+                    if held.is_none() {
+                        *held = Some(id.clone());
+                        ticket.print_editor = Some(PrintEditor { editor: self.editor.clone(), held: true });
+                        break;
+                    }
+                }
+                futures_timer::Delay::new(std::time::Duration::from_millis(10)).await;
+            }
+            room = self.room.lock().await;
+            self.check_open()?;
+        }
+        let cfg = room.configs().into_iter().find(|c| c.id == id).ok_or("print recipient no longer exists")?;
+        let access = if let Some(grant) = &grant {
+            if !grant.scope.folder().is_some_and(std::path::Path::is_absolute) || !grant.matches(&cfg) || room.plan_handle().load(Ordering::SeqCst) {
+                return Err("Agent profile or Plan mode cannot enforce the print grant.".into());
+            }
+            grant.scope.access()
+        } else {
+            if !cfg.backend.enforces_print_read() {
+                return Err(format!("Agent '{}' cannot enforce Read access in print mode.", cfg.display_name));
+            }
+            Access::Read
+        };
         let active = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let message = {
             let requests = self.voice_requests.lock().unwrap();
-            if requests.contains_key(&request_id) {
+            let message_id = format!("apex-print:{request_id}");
+            if requests.contains_key(&request_id) || room.client_message(&message_id).is_some()
+                || room.transcript().iter().any(|m| m.client_message_id.as_ref() == Some(&message_id)) {
                 return Err("print request ID reused".into());
             }
             if requests.len() >= 4096 {
                 return Err("print request limit reached; restart host before another run".into());
             }
             drop(requests);
-            // Admission writers share the room lock. Reserve the ID only after persistence succeeds.
-            let message = room.accept_post_with_id(Speaker::Human, text, vec![id.clone()], true,
-                Some(format!("apex-print:{request_id}")), commit)?;
+            let message = if grant.is_some() {
+                room.accept_granted_print(text, message_id, commit, consume)?
+            } else {
+                room.accept_post_with_id(Speaker::Human, text, vec![id.clone()], true,
+                    Some(message_id), commit)?
+            };
             self.voice_requests.lock().unwrap().insert(request_id.clone(), RequestEntry {
                 participant: id.clone(),
                 text: text.to_string(),
@@ -495,13 +588,7 @@ impl ConcurrentRoom {
         };
         let print_seq = message.seq;
         sink(RoomEvent::MessageAdded { message });
-        let mut batch = self.batch(
-            vec![id],
-            false,
-            Some(0),
-            room.configs().into_iter().map(|c| c.id).collect(),
-            false,
-        );
+        batch.tickets[0].grant = grant;
         batch.tickets[0].origin = Some((request_id, stop, false));
         batch.access_override = Some(access);
         batch.input_cutoff = Some(print_seq);
@@ -593,6 +680,7 @@ impl ConcurrentRoom {
         TurnBatch {
             client_message_id: None,
             tickets,
+            admitted_lease: None,
             sequential,
             limit,
             pending: self.pending.clone(),
@@ -626,7 +714,7 @@ impl ConcurrentRoom {
         }
     }
     pub async fn run(&self, mut batch: TurnBatch, sink: Sink<'_>) {
-        let mut write_lease: Option<crate::WriteLease> = None;
+        let mut write_lease = batch.admitted_lease.take();
         let mut hops = 0;
         loop {
             let tickets = std::mem::take(&mut batch.tickets);
@@ -782,7 +870,7 @@ impl ConcurrentRoom {
     #[allow(clippy::too_many_arguments)]
     async fn run_one(
         &self,
-        ticket: Ticket,
+        mut ticket: Ticket,
         prepared: Option<Prepared>,
         sink: Sink<'_>,
         retain_write_lease: Arc<AtomicBool>,
@@ -878,12 +966,27 @@ impl ConcurrentRoom {
             sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
             return (Vec::new(), Vec::new());
         }
+        if let Some(grant) = &ticket.grant {
+            if !grant.matches(participant.config()) || request.plan {
+                sink(RoomEvent::Failed { id: ticket.id.clone(), error: "print_exit:10:Agent profile or Plan mode changed before the print grant could run.".into() });
+                sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
+                return (Vec::new(), Vec::new());
+            }
+            // A grant authorizes just this prompt. Pins, summaries, checklists and
+            // earlier prompts can have been supplied by a less privileged caller.
+            request.system = grant.profile.persona.clone();
+            request.notes.clear();
+            request.cwd = grant.scope.folder().map(std::path::Path::to_owned);
+            request.turns = vec![crate::ViewTurn { role: crate::Role::User, content: grant.prompt.clone() }];
+            request.unseen.clear();
+            request.room_reply = false;
+        }
         if let Some((context, read_only)) = runner_context {
             request.system.push_str("\n\n");
             request.system.push_str(context);
             if *read_only { request.access = Some(Access::Read); request.plan = true; }
         }
-        let existing_active_copy = if !request.plan && request.access != Some(Access::Read) {
+        let existing_active_copy = if ticket.grant.is_none() && !request.plan && request.access != Some(Access::Read) {
             if let Some(provider) = &self.copies {
                 provider.active_copy(&ticket.id).await
             } else {
@@ -899,7 +1002,7 @@ impl ConcurrentRoom {
         let mut copy_refused: Option<String> = None;
         let existing_active_copy = match existing_active_copy {
             Some(grant) => Some(grant),
-            None if !request.plan && request.access != Some(Access::Read) => match &self.copies {
+            None if ticket.grant.is_none() && !request.plan && request.access != Some(Access::Read) => match &self.copies {
                 Some(provider) if self.room.lock().await.configs().len() > 1 => {
                     match provider.copy_for(&ticket.id).await {
                         Ok(path) => Some(CopyGrant { path, task_branch: None }),
@@ -917,7 +1020,12 @@ impl ConcurrentRoom {
 
         // A task folder is never folded back, so its turn is not a copy turn
         // and takes no editor slot: nothing it does lands in the shared folder.
-        let (mut editor, held_by, mut is_copy_turn) = if let Some(grant) = existing_active_copy {
+        let (mut editor, held_by, mut is_copy_turn) = if let Some(mut reservation) = ticket.print_editor.take() {
+            // Move this reservation into the running editor guard without unlocking.
+            reservation.held = false;
+            sink(RoomEvent::EditorChanged { id: Some(ticket.id.clone()) });
+            (Some(EditorGuard { editor: self.editor.clone(), sink, retained: false }), None, false)
+        } else if let Some(grant) = existing_active_copy {
             request.cwd = Some(grant.path.clone());
             let line = match &grant.task_branch {
                 Some(branch) => task_turn_line(&grant.path, branch),
@@ -1026,7 +1134,7 @@ impl ConcurrentRoom {
             }
         }
         let effective_access = if request.plan { Access::Read } else { request.access.unwrap_or(participant.config().access) };
-        let _turn_lease = if let Some(hook) = &self.turn_lifecycle {
+        let _turn_lease = if ticket.grant.is_some() { None } else if let Some(hook) = &self.turn_lifecycle {
             hook.start(&ticket.id, &mut request, effective_access).await
         } else { None };
         if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
@@ -1078,7 +1186,9 @@ impl ConcurrentRoom {
                     _ => {}
                 }
             }
-            crate::room::remember_checklist(&checklists, &ticket.id, shown, update);
+            if !matches!(ticket.origin, Some((_, _, false))) {
+                crate::room::remember_checklist(&checklists, &ticket.id, shown, update);
+            }
             sink(progress_event(&ticket.id, update));
         };
         let interacted = AtomicBool::new(false);
@@ -1087,7 +1197,7 @@ impl ConcurrentRoom {
             sink(event);
         };
         let interactive = RoomApprover { desk: &desk, id: &ticket.id, on_event: &approval_events };
-        let unattended = crate::approval::PrintApprover { stop: &request_stop, action: Mutex::default() };
+        let unattended = crate::approval::PrintApprover { scope: ticket.grant.as_ref().map(|grant| &grant.scope), stop: &request_stop, action: Mutex::default() };
         let approver: &dyn crate::Approver = if matches!(ticket.origin, Some((_, _, false))) {
             &unattended
         } else {

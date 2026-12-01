@@ -117,6 +117,9 @@ NATIVE_REGIONS = (
         "476f3aa8980db94f14b06a17bc2ef267359a9d80793e6c93c4e775b304ffd627",
         # The authenticated device Caller initializes the new cancellation field to None.
         "5fb155e579f2ddd968f5e9faee75e52f6300656b9e79bf5e95c71bcae43fb83e",
+        # Both device routes refuse print grant management. Isolated test
+        # dispatch also keeps grant creation and revocation behind the receipt gate.
+        "639480ccf39d05da3816a69f81228830902771c903bffcd5d69711bbe908f07d",
     }),
 )
 

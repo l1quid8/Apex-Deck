@@ -13,6 +13,8 @@ export const hmrDaemon = (repo) => path.join(repo, 'target', 'debug', 'apex-daem
 
 export const hmrBlockedCommands = new Set([
   'provenance_execute',
+  'print_grant_create',
+  'print_grant_revoke',
   'backend_stop',
 ]);
 

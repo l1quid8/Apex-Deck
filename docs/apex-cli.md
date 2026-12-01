@@ -6,6 +6,39 @@ first; the desktop and iOS apps remain optional. On macOS, new installations use
 `~/Library/Application Support/dev.apexdeck.app/`. Provider subscription sign-in stays inside the official
 Codex and Claude Code runtimes; install those runtimes before provider setup.
 
+### Run a prompt with a signed grant
+
+A plain `apex -p "Review this folder"` runs at Read. To authorize recurring work,
+open **Settings → Terminal → Print grants** on the computer that runs the agent.
+Select the folder and saved agent, enter the allowed actions, and confirm the
+grant. On macOS the signed CLI also supports `apex grants create`,
+`apex grants list`, and `apex grants revoke <id>` from an interactive terminal. The Mac shows a native confirmation before signing a change.
+
+Choose **Never expires** independently of **Unlimited runs**. Choosing both
+keeps the grant usable until you revoke it, within its assigned folder, agent
+configuration, and access ceiling. The list still records how many runs used it.
+
+For example, in the assigned folder, with a grant covering `run:npm test`:
+
+```sh
+apex -p "Run the tests" --agent reviewer --grant "$GRANT_ID" --allow 'run:npm test'
+```
+
+`--allow` selects rules from the grant. Omit it to use all granted rules.
+Commands start in the grant folder with the account's filesystem permissions.
+For example, granting `npm test` also authorizes the test scripts that npm loads from that project.
+Commands match the complete argument list. `run:npm test` permits two arguments
+(`npm`, `test`), so a different subcommand or extra option needs its own rule.
+An invalid, revoked, expired, exhausted, or unsupported grant exits with code
+10. A tool request that needs additional approval stops the turn with code 20.
+
+On macOS, direct OpenAI-compatible text agents support scoped grants. Claude
+Code supports a Full grant on a Full profile using a fresh native print
+process. Claude's administrator-managed settings and hooks still apply.
+Codex, Muse, Gemini, Grok, and arbitrary CLI commands currently
+refuse granted turns. Windows supports scoped file edits on compatible API
+agents with the protected broker. Linux supports read-only print mode.
+
 ### npm install (recommended)
 
 ```sh

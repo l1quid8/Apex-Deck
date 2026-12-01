@@ -16,11 +16,13 @@ Usage: apex [--data-dir <absolute-path>] [--thread <id>] [--connect-deck]\n\
        apex -p [<prompt>] [--agent <name>] [--folder <path> | --thread <id>]\n\
                [--grant <id>] [--allow <grant>]... [--timeout <duration>]\n\
                [--output-format text|json|stream-json] [--data-dir <absolute-path>] [--connect-deck]\n\
+       apex grants list|create|revoke <id> [--data-dir <absolute-path>] [--connect-deck]\n\
        apex backend status|stop [--data-dir <absolute-path>]\n\
        apex --help | --version\n\n\
 Starts or reuses the shared local backend automatically. Agents and threads are shared with Apex Deck.\n\
 --connect-deck attaches only; --data-dir selects an isolated store. APEX_DECK_DATA_DIR is honored.\n\
--p / --print runs one read-only turn without an interactive terminal (piped stdin is prepended to prompt).\n\
+-p / --print runs one turn without a terminal. Read is the default; --grant selects a signed grant.\n\
+Piped stdin is prepended to the prompt.\n\
 /login attaches Codex or Claude · /agents create saves an agent\n\
 Enter sends · Shift/Alt+Enter or Ctrl-J adds a line · Ctrl-C exits\n\
 / commands · @ agent completion · Esc stops current-thread work\n\
@@ -87,6 +89,7 @@ pub enum Launch {
     Interactive(Args),
     Print(PrintArgs),
     Backend { args: Args, stop: bool },
+    Grants { args: Args, action: crate::grants::Action },
 }
 
 /// `apex <version> (<commit>[-dirty])`. Printing the commit also puts it in the
@@ -139,6 +142,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Launch, String> {
     let mut thread = None;
     let mut connect_deck = false;
     let mut backend = None;
+    let mut grants = None;
 
     let mut print_mode = false;
     let mut prompt: Option<String> = None;
@@ -174,6 +178,15 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Launch, String> {
                 }
             }
             "--connect-deck" => connect_deck = true,
+            "grants" if !print_mode && grants.is_none() => {
+                use crate::grants::Action;
+                grants = Some(match args.next().as_deref() {
+                    Some("list") => Action::List,
+                    Some("create") => Action::Create,
+                    Some("revoke") => Action::Revoke(args.next().filter(|s| !s.starts_with('-') && !s.is_empty()).ok_or("Specify the grant ID to revoke.")?),
+                    _ => return Err("Usage: apex grants list|create|revoke <id>".into()),
+                });
+            }
             "backend" if !print_mode => {
                 backend = Some(match args.next().as_deref() {
                     Some("status") => false,
@@ -245,6 +258,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Launch, String> {
         }
     }
 
+    if grants.is_some() && (backend.is_some() || print_mode || thread.is_some()) {
+        return Err("Grant administration requires a separate interactive terminal command.".into());
+    }
     if print_mode && backend.is_some() {
         return Err("Cannot combine -p with `backend`.".into());
     }
@@ -297,6 +313,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Launch, String> {
         thread,
         connect_deck,
     };
+    if let Some(action) = grants { return Ok(Launch::Grants { args, action }); }
     Ok(match backend {
         Some(stop) => Launch::Backend { args, stop },
         None => Launch::Interactive(args),

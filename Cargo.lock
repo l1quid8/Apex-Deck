@@ -150,6 +150,9 @@ dependencies = [
  "apex-core",
  "async-trait",
  "base64 0.22.1",
+ "cap-fs-ext",
+ "cap-std",
+ "cap-tempfile",
  "csv",
  "futures",
  "getrandom 0.3.4",
@@ -178,6 +181,8 @@ dependencies = [
  "apex-host",
  "apex-provenance",
  "base64 0.22.1",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
  "crossterm",
  "futures",
  "libc",
@@ -198,10 +203,12 @@ dependencies = [
  "async-trait",
  "futures",
  "futures-timer",
+ "globset",
  "schemars",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "shell-words",
  "unicode-general-category",
 ]
 
@@ -707,6 +714,20 @@ dependencies = [
  "io-extras",
  "io-lifetimes 3.0.1",
  "rustix 1.1.6",
+]
+
+[[package]]
+name = "cap-tempfile"
+version = "4.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "038b3f6a5d4b5641b1bb99d638eb7a22013de84f81c528d8930de06d7383fbd5"
+dependencies = [
+ "cap-std",
+ "rand 0.9.5",
+ "rustix 1.1.6",
+ "rustix-linux-procfs",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

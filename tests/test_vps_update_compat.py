@@ -56,31 +56,7 @@ class SourceCompatibilityTests(unittest.TestCase):
 
     def test_native_retired_full_access_route_remains_read_only(self):
         self.stage_native()
-        current = self.command.read_text()
-        # The retired route shipped before the debug-only Dev HMR seam existed.
-        gate = '        #[cfg(all(debug_assertions, feature = "dev-hmr"))]\n'
-        # Restore the historical device Caller and terminal room lookup, which
-        # both predate print-mode connection cancellation.
-        pre_hmr = current.replace(
-            "session: Some(Arc::from(session.as_str())), cancel: None",
-            "session: Some(Arc::from(session.as_str()))",
-        ).replace("        Command::PrintTurn { thread, .. } => thread.as_deref(),\n", "")
-        for seam in (
-            gate + "        if crate::dev_hmr::is_registered(self.data_dir()) {\n"
-            "            if crate::dev_hmr::admits_command(&command) {\n"
-            "                return self.dispatch_command(command, caller).await;\n"
-            "            }\n"
-            '            return Err("Broker receipts and standalone backend stop are disabled in unprivileged Dev HMR mode.".into());\n'
-            "        }\n",
-            gate + "        if crate::dev_hmr::is_registered(self.data_dir()) { return self.call_from(command, caller).await; }\n",
-        ):
-            self.assertEqual(pre_hmr.count(seam), 1)
-            pre_hmr = pre_hmr.replace(seam, "")
-        previous = pre_hmr.replace(
-            "Command::PersonalBrowserSession {}",
-            "Command::PersonalBrowserSession {} | Command::AgentFullAccess { .. }", 1
-        )
-        self.assertNotEqual(previous, pre_hmr)
+        previous = (ROOT / "tests/fixtures/vps-update/37c401e-routing.rs.txt").read_text()
         self.command.write_text(previous)
         self.assertTrue(self.compat.prepare_source(self.source)["native_maintenance"])
         self.assertEqual(self.command.read_text(), previous)

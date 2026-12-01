@@ -3,7 +3,36 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { printGrantConfirmation } from '../desktop/printGrantConfirmation.mjs';
 const mod=await import('../desktop/provenance.mjs').catch(()=>({}));
+
+test('native print grant confirmation preserves all four expiry and run limit choices', () => {
+  const args = { folder: '/work', agent: 'editor', allow: ['edit:docs/**'], profileKey: 'profile' };
+  const expires = Date.now() + 86_400_000;
+  for (const expiresAt of [expires, null]) {
+    for (const maxRuns of [3, null]) {
+      const prompt = printGrantConfirmation({ cmd: 'print_grant_create', args: { ...args, expiresAt, maxRuns } });
+      assert.equal(prompt.detail.includes('Never expires'), expiresAt === null);
+      assert.equal(prompt.detail.includes('Unlimited runs'), maxRuns === null);
+      assert.equal(prompt.detail.includes('until you revoke it'), expiresAt === null && maxRuns === null);
+      assert.equal(prompt.buttons[prompt.defaultId], 'Cancel');
+      assert.equal(prompt.buttons[prompt.cancelId], 'Cancel');
+      assert.match(prompt.detail, /edit:docs\/\*\*/);
+    }
+  }
+  for (const partial of [{ expiresAt: null }, { maxRuns: null }, { maxRuns: 0, expiresAt: null }]) {
+    assert.throws(() => printGrantConfirmation({ cmd: 'print_grant_create', args: { ...args, ...partial } }));
+  }
+  for (const [rule, effect] of [['full', 'anywhere your account has access'], ['run:npm test', 'can access other files']]) {
+    const prompt = printGrantConfirmation({
+      cmd: 'print_grant_create', args: { ...args, allow: [rule], expiresAt: null, maxRuns: 1 },
+    });
+    assert.ok(prompt.detail.includes(effect));
+  }
+  const revoke = printGrantConfirmation({ cmd: 'print_grant_revoke', args: { id: 'g_1' } });
+  assert.match(revoke.detail, /g_1/);
+  assert.equal(revoke.buttons[revoke.defaultId], 'Cancel');
+});
 
 test('every host command requiring provenance enters desktop attestation',()=>{
   const source=readFileSync(new URL('../crates/apex-host/src/command.rs',import.meta.url),'utf8');
@@ -37,6 +66,8 @@ test('approval grants, permission edits, trash and action labels bind exact sign
     {id:33,cmd:'room_set_trashed',args:{id:'thread-1',trashed:true}},
     {id:34,cmd:'computer_set_action_labels',args:{enabled:true}},
     {id:35,cmd:'computer_set_app_prompts',args:{skip:true}},
+    {id:36,cmd:'print_grant_create',args:{folder:'/work',agent:'writer',profileKey:'profile',allow:['edit:docs/**'],expiresAt:null,maxRuns:null}},
+    {id:37,cmd:'print_grant_revoke',args:{id:'g_1'}},
   ];
   const response=command=>{
     const payload=JSON.stringify({domain:channel.DOMAIN,kind:'submission',receipt:{uid:501,dataDir:'/data',command,key:'k'}});

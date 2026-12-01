@@ -838,8 +838,12 @@ where
                             daemon.require_confinement().await
                         } else { Ok(()) };
                         let allowed = match &guard {
-                            _ if trust != Trust::Local && matches!(&*command, Command::PrintTurn { .. }) => {
+                            _ if trust != Trust::Local && matches!(&*command, Command::PrintTurn { .. }
+                                | Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. } | Command::PrintGrantList {}) => {
                                 Err("Print mode requires a local terminal connection.".into())
+                            }
+                            _ if daemon.uses_linux_device_policy() && matches!(&*command, Command::PrintTurn { grant: Some(_), .. }) => {
+                                Err(apex_host::print_mode::exit_error(10, apex_host::print_grants::LINUX_UNAVAILABLE))
                             }
                             // The downgrade classification relies on the device
                             // route checking old_level under the room lock. A

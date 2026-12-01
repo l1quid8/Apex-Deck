@@ -770,8 +770,38 @@ fn random_token() -> String {
         })
     }
 
-    /// A Claude Code turn that puts each edit and command to the person
-    /// first. See claude_session.rs for the conversation with the program.
+    /// Start a fresh Claude process with an explicit built-in tool list.
+    /// Safe mode skips project customizations. Managed machine policy still applies.
+    async fn granted_claude(&self, request: TurnRequest, scope: &apex_core::PrintScope,
+        progress: ProgressSink<'_>, approver: &dyn Approver) -> Result<Reply, ParticipantError> {
+        let Backend::Agent { tool: AgentTool::ClaudeCode, model } = &self.config.backend else {
+            return Err(ParticipantError::Failed("This provider cannot enforce a signed print grant.".into()));
+        };
+        if !scope.is_full() || request.plan || request.access != Some(Access::Full) || request.room_reply ||
+            request.admin.is_some() || request.computer.is_some() || self.tools_disabled || self.computer_only ||
+            self.isolation.is_some() || request.cwd.as_deref() != scope.folder() {
+            return Err(ParticipantError::Failed("Invalid native print grant context.".into()));
+        }
+        let cwd = scope.folder().ok_or_else(|| ParticipantError::Failed("Missing grant folder.".into()))?;
+        let root = crate::api_tools::print::folder(cwd).map_err(|e| ParticipantError::Failed(e.to_string()))?;
+        let mut cmd = crate::api_tools::shell::grant_command(self.path.as_deref(), cwd, root, "claude")
+            .map_err(ParticipantError::Failed)?;
+        cmd.args(["-p", "--safe-mode", "--strict-mcp-config", "--setting-sources", "",
+            "--no-session-persistence", "--disable-slash-commands", "--tools", "Read,Glob,Grep,Edit,Write,Bash",
+            "--permission-mode", "bypassPermissions", "--output-format", "stream-json", "--verbose",
+            "--include-partial-messages", "--input-format", "stream-json", "--permission-prompt-tool", "stdio"]);
+        if let Some(model) = model.as_deref().and_then(|m| clean_model(Some(m))) { cmd.arg("--model").arg(model); }
+        if let Some(effort) = clean_effort(self.config.effort.as_deref()) { cmd.arg("--effort").arg(effort); }
+        cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1").stdin(Stdio::piped());
+        let child = self.processes.spawn_cleared(&mut cmd).map_err(|e| ParticipantError::Failed(e.to_string()))?;
+        let prompt = render_prompt(&request.system, &request.turns);
+        let finished = claude_session::run_with_computer(child, &prompt, Some(cwd.display().to_string()),
+            progress, approver, None, false, &[], false).await.map_err(|e| ParticipantError::Failed(e.to_string()))?;
+        if let Some(error) = finished.cleanup_error { return Err(ParticipantError::CleanupIncomplete(error)); }
+        self.settle("claude", finished.success, &finished.status, &finished.stderr, finished.reader)
+    }
+
+    /// A Claude Code turn that puts each edit and command to the person first.
     async fn run_claude_asking(
         &self,
         program: &str,
@@ -1008,6 +1038,8 @@ impl Timed<'_> {
 #[async_trait]
 impl Approver for Timed<'_> {
     fn stop_on_approval(&self) -> bool { self.inner.stop_on_approval() }
+    fn print_scope(&self) -> Option<&apex_core::PrintScope> { self.inner.print_scope() }
+    fn stopped(&self) -> bool { self.inner.stopped() }
 
     fn access_denied(&self, action: ProposedAction) {
         self.inner.access_denied(action);
@@ -1068,6 +1100,9 @@ impl Participant for CliParticipant {
         on_progress: ProgressSink<'_>,
         approver: &dyn Approver,
     ) -> Result<Reply, ParticipantError> {
+        if let Some(scope) = approver.print_scope() {
+            return self.granted_claude(request, scope, on_progress, approver).await;
+        }
         if self.tools_disabled && (request.access.is_some_and(|access| access != Access::Read) || request.plan) {
             return Err(ParticipantError::Failed("Text-only turns cannot request workspace access or planning tools.".into()));
         }

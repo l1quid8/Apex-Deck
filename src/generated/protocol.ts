@@ -2597,6 +2597,24 @@ export type Command = {
   cmd: "room_targets";
 } | {
   args: {
+    agent: string;
+    allow: Array<string>;
+    expiresAt: number | null;
+    folder: string;
+    maxRuns: number | null;
+    profileKey: string;
+  };
+  cmd: "print_grant_create";
+} | {
+  args: {
+    id: string;
+  };
+  cmd: "print_grant_revoke";
+} | {
+  args: Record<string, never>;
+  cmd: "print_grant_list";
+} | {
+  args: {
     id: string;
   };
   cmd: "room_refresh_plans";
@@ -4347,6 +4365,18 @@ export interface Commands {
   post_capabilities: Record<string, never>;
   preview_probe: {
     address: string;
+  };
+  print_grant_create: {
+    agent: string;
+    allow: Array<string>;
+    expiresAt: number | null;
+    folder: string;
+    maxRuns: number | null;
+    profileKey: string;
+  };
+  print_grant_list: Record<string, never>;
+  print_grant_revoke: {
+    id: string;
   };
   print_turn: {
     agent?: string | null;

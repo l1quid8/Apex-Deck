@@ -24,6 +24,7 @@ pub mod images;
 pub mod mods;
 pub mod preview;
 pub mod print_mode;
+pub mod print_grants;
 pub mod pty;
 pub mod reply_images;
 pub mod storage;
