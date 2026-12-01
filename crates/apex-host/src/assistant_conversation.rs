@@ -39,7 +39,7 @@ mod tests {
                 cwd: "/p".into(),
                 named_only_workers: vec!["image-bot".into()],
                 snapshot: RoomSnapshot {
-                    next_origin_seq: 0, client_messages: Default::default(), import_move_id: None, import_skipped: vec![], import_profiles: Default::default(),
+                    next_origin_seq: 0, client_messages: Default::default(), participant_holds: Default::default(), import_move_id: None, import_skipped: vec![], import_profiles: Default::default(),
                     kind: apex_core::RoomKind::Work,
                     participants: profiles,
                     transcript: vec![],
@@ -694,7 +694,7 @@ mod tests {
         SavedRoom { mounts: vec![],
             cwd: Some(cwd.into()),
             snapshot: RoomSnapshot {
-                next_origin_seq: 0, client_messages: Default::default(), import_move_id: None, import_skipped: vec![], import_profiles: Default::default(),
+                next_origin_seq: 0, client_messages: Default::default(), participant_holds: Default::default(), import_move_id: None, import_skipped: vec![], import_profiles: Default::default(),
                 kind: apex_core::RoomKind::Work,
                 participants: vec![],
                 transcript: messages

@@ -6,7 +6,7 @@
 export const PROTOCOL = 1 as const;
 
 /** What a daemon may list in its welcome; clients gate features on these. */
-export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "assistant_ship_v1", "tool_inventory_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
+export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "assistant_ship_v1", "tool_inventory_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 /** What a participant is allowed to do to the workspace it runs in. */
@@ -477,6 +477,25 @@ export type HandoffSelection = "back" | {
 /** Which piece is still missing from a pending handoff. */
 export type HandoffSlot = "project" | "thread" | "workers";
 
+/** A private draft, written to the transcript only when its target can run it. */
+export type HeldMessage = {
+  id: string;
+  interactiveAnswers?: boolean | null;
+  keepDefault?: boolean;
+  text: string;
+};
+
+/**
+ * The original request fingerprint reserves the ID after editing, removing,
+ * or delivering a draft, without retaining a second copy of its text.
+ */
+export type HeldRequest = {
+  interactiveAnswers?: boolean | null;
+  keepDefault?: boolean;
+  participant: ParticipantId;
+  textSha256: string;
+};
+
 export type HwButton = "home" | "lock";
 
 export type Input = {
@@ -619,6 +638,19 @@ export type ParticipantConfig = {
    * "bf_emma"). `None` uses the app's default voice.
    */
   voice?: string | null;
+};
+
+export type ParticipantHold = {
+  draining?: boolean;
+  error?: string | null;
+  pauseId: string;
+  queue: Array<HeldMessage>;
+};
+
+export type ParticipantHolds = {
+  participants?: Record<string, ParticipantHold>;
+  receipts?: Record<string, Array<string>>;
+  requests?: Record<string, HeldRequest>;
 };
 
 /**
@@ -796,6 +828,7 @@ export type RoomSnapshot = {
   last_targets?: Array<ParticipantId>;
   nextOriginSeq?: number;
   options: RoomOptions;
+  participantHolds?: ParticipantHolds;
   participants: Array<ParticipantConfig>;
   pins?: Array<string>;
   /** The thread's Plan switch: every bot plans and changes nothing. */
@@ -2638,10 +2671,51 @@ export type Command = {
     interactiveAnswers?: boolean | null;
     keepDefault?: boolean;
     maxBotHops?: number | null;
+    respectParticipantHolds?: boolean;
     targets: Array<ParticipantId>;
     text: string;
   };
   cmd: "room_post_to";
+} | {
+  args: {
+    id: string;
+    participant: ParticipantId;
+  };
+  cmd: "room_hold_pause";
+} | {
+  args: {
+    id: string;
+    interactiveAnswers?: boolean | null;
+    keepDefault?: boolean;
+    messageId: string;
+    participant: ParticipantId;
+    text: string;
+  };
+  cmd: "room_hold_post";
+} | {
+  args: {
+    id: string;
+    participant: ParticipantId;
+    pauseId: string;
+  };
+  cmd: "room_hold_resume";
+} | {
+  args: {
+    id: string;
+    messageId: string;
+    participant: ParticipantId;
+    pauseId: string;
+    text: string;
+  };
+  cmd: "room_hold_edit";
+} | {
+  args: {
+    id: string;
+    messageId: string;
+    participant: ParticipantId;
+    pauseId: string;
+  };
+  cmd: "room_hold_remove";
 } | {
   args: Record<string, never>;
   cmd: "post_capabilities";
@@ -4578,6 +4652,36 @@ export interface Commands {
   room_git_status: {
     id: string;
   };
+  room_hold_edit: {
+    id: string;
+    messageId: string;
+    participant: ParticipantId;
+    pauseId: string;
+    text: string;
+  };
+  room_hold_pause: {
+    id: string;
+    participant: ParticipantId;
+  };
+  room_hold_post: {
+    id: string;
+    interactiveAnswers?: boolean | null;
+    keepDefault?: boolean;
+    messageId: string;
+    participant: ParticipantId;
+    text: string;
+  };
+  room_hold_remove: {
+    id: string;
+    messageId: string;
+    participant: ParticipantId;
+    pauseId: string;
+  };
+  room_hold_resume: {
+    id: string;
+    participant: ParticipantId;
+    pauseId: string;
+  };
   room_import: {
     cwd?: string | null;
     expectedRoomRevision?: number | null;
@@ -4613,6 +4717,7 @@ export interface Commands {
     interactiveAnswers?: boolean | null;
     keepDefault?: boolean;
     maxBotHops?: number | null;
+    respectParticipantHolds?: boolean;
     targets: Array<ParticipantId>;
     text: string;
   };
