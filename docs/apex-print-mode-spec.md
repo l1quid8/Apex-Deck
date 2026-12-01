@@ -1,6 +1,6 @@
 # `apex -p` design spec (print mode)
 
-Status: draft for review · 2026-11-29 · design only, nothing here is built yet.
+Original print-mode design, 2026-11-29. The interactive-only issuance design below has since been extended to enrolled provisioning scripts. [Current macOS CLI grant management](cli-grant-management.md)
 
 ## What it is for
 

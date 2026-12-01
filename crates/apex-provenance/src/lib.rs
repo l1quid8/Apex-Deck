@@ -1,5 +1,6 @@
 //! Root-owned submission authority. No shell execution and no general file API;
 //! updates are one queued request file that launchd hands to the update job.
+pub mod provisioner;
 #[cfg(target_os="linux")]
 pub mod linux_runtime;
 #[cfg(target_os="linux")]

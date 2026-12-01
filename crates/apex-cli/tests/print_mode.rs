@@ -740,3 +740,15 @@ fn grant_administration_is_separate_from_print_mode() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("interactive terminal"));
 }
+
+#[test]
+fn scripted_management_requires_explicit_create_limits_and_rejects_use_credentials() {
+    use apex_cli::args::{parse,Launch};
+    let parse_args = |args: &[&str]| parse(args.iter().map(|s| s.to_string()));
+    let create = ["grants","create","--yes","--provisioner","ci","--key","private-key","--folder","/work","--agent","bot","--allow","run:npm test","--expires","never","--max-runs","unlimited"];
+    assert!(matches!(parse_args(&create), Ok(Launch::Grants { options, .. }) if options.yes && options.allow == ["run:npm test"]));
+    assert!(parse_args(&create[..create.len()-2]).is_err());
+    assert!(parse_args(&["grants","revoke","id","--grant","use-only","--yes"]).is_err());
+    assert!(parse_args(&["grants","revoke","id","--yes","--key","private-key","--provisioner","ci"]).is_ok());
+    assert!(parse_args(&["-p","prompt","--yes"]).is_err());
+}

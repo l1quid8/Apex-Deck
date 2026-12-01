@@ -58,8 +58,7 @@ fn cli_submission(command: &serde_json::Value) -> bool {
         | "room_set_plan" | "room_runner_start" | "room_runner_action"
         | "room_add_participant" | "room_update_participant" | "room_remove_participant"
         | "room_set_options" | "room_create" | "room_set_trashed"
-        | "agent_profile_save" | "provider_setup_begin" | "backend_stop"
-        | "print_grant_create" | "print_grant_revoke"))
+        | "agent_profile_save" | "provider_setup_begin" | "backend_stop"))
 }
 fn peer(stream: &UnixStream, hash: Option<&str>, role: Peer) -> (u32, bool) {
     let uid = u32::MAX;
@@ -408,6 +407,21 @@ fn run() -> Result<(), String> {
                         request["assistantRoom"].as_bool().ok_or("Missing assistant scope")?,
                         request["nonce"].as_str().unwrap_or(""), trusted_daemon,
                     )?,
+                    #[cfg(target_os = "macos")]
+                    Some("issue_grant_management") => {
+                        if !trusted_cli || cli_uid != uid { return Err("Expected the pinned CLI".into()); }
+                        let id = request["provisioner"].as_str().ok_or("Missing provisioner")?;
+                        if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                            return Err("Invalid provisioner name".into());
+                        }
+                        let bytes = root_file(&Path::new(ROOT).join("provisioners").join(format!("{id}.json")))?;
+                        let policy: provisioner::Enrollment = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                        let proof = serde_json::from_value(request["proof"].clone()).map_err(|e| e.to_string())?;
+                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_millis() as u64;
+                        policy.authorize(next, id, uid, folder, &request["command"], &proof, now)?;
+                        let receipt = next.issue(uid, folder, request["command"].clone(), true)?;
+                        json!({"domain":DOMAIN,"kind":"submission","receipt":receipt})
+                    }
                     Some("issue") => {
                         let role = if trusted { Some(Peer::App) } else if trusted_cli && cli_uid == uid { Some(Peer::Cli) } else { None };
                         let allowed = role.is_some_and(|role| may_issue(role, &request["command"]));
@@ -799,7 +813,10 @@ mod cli_admission_tests {
     }
     #[test]
     fn cli_can_only_issue_first_build_submissions() {
-        for cmd in ["room_post","room_decide","room_answer","room_set_plan","room_runner_start","room_runner_action","room_add_participant","room_update_participant","room_remove_participant","room_set_options","room_create","agent_profile_save","provider_setup_begin","print_grant_create","print_grant_revoke"] {
+        for cmd in ["print_grant_create","print_grant_revoke"] {
+            assert!(!may_issue(Peer::Cli, &json!({"cmd":cmd})));
+        }
+        for cmd in ["room_post","room_decide","room_answer","room_set_plan","room_runner_start","room_runner_action","room_add_participant","room_update_participant","room_remove_participant","room_set_options","room_create","agent_profile_save","provider_setup_begin"] {
             assert!(may_issue(Peer::Cli, &json!({"cmd":cmd})), "{cmd}");
         }
         for cmd in ["devices_add","pair_approve","provenance_execute","personal_permission_set","room_mount","room_fork","assistant_message","unknown"] {
