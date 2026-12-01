@@ -233,6 +233,10 @@ struct ModelReply {
     remember: Vec<ProposedFact>,
     #[serde(default)]
     forget: Vec<String>,
+    /// Parsed from the accepted object along with the reply. A map keeps
+    /// duplicate metadata keys from invalidating otherwise readable text.
+    #[serde(flatten, skip_serializing)]
+    reply_metadata: serde_json::Map<String, serde_json::Value>,
     /// Delegations Deck couldn't read; the rest of the reply still counts.
     #[serde(skip)]
     bad_delegations: usize,
@@ -244,7 +248,7 @@ impl ModelReply {
     }
 
     fn plain(text: &str) -> Self {
-        ModelReply { reply: text.trim().to_owned(), handoff_draft: None, delegations: vec![], task: None, schedule: None, helpers: vec![], remember: vec![], forget: vec![], bad_delegations: 0 }
+        ModelReply { reply: text.trim().to_owned(), handoff_draft: None, delegations: vec![], task: None, schedule: None, helpers: vec![], remember: vec![], forget: vec![], reply_metadata: Default::default(), bad_delegations: 0 }
     }
 }
 
@@ -848,7 +852,6 @@ impl Host {
         };
         let computing=request.computer.is_some();
         request.system.push_str(&computer::prompt_with_diagnostic(reach,computing,seen.report,computer_failure));
-        let bytes=request.system.len();
         if computing {
             let marked=self.change_assistant(&snapshot.id,|assistant| {
                 if let Some(saved)=assistant.events.iter_mut().find(|e|e.id==event.id) { saved.computer_started=true; }
@@ -863,6 +866,16 @@ impl Host {
         }
         let admission=self.personal_model_event_admission(&snapshot.id,&event.id,&profile)?;
         if !admission {drop(lease);self.computer.revoke(Some(&computer::thread(&snapshot.id)),None);self.personal_stops.lock().unwrap().remove(&key);return Ok(())}
+        let voice_reply = reply_details::is_voice_request(&event.request_id);
+        // Chips are sent as the user's own words, so outside text must not shape them.
+        let wants_next_steps = !voice_reply && !computing && !seen.any()
+            && self.reply_suggestions.mode() == crate::reply_suggestions::Mode::NextSteps;
+        if wants_next_steps {
+            request.system.push_str(reply_details::NEXT_STEPS_PROMPT);
+        }
+        let bytes = request.system.len();
+        let (progress, collected) = reply_details::listen(self, &snapshot.id, &event.id);
+        request.admin = Some(progress);
         // Stop first: nothing of a stopped reply may run, and dropping the call ends its tools.
         let answer=tokio::select! {
             biased;
@@ -871,7 +884,7 @@ impl Host {
             output=async {
                 if !computing && snapshot.workspace_config_version==Some(4) {
                     self.admin_conversation(tools,&snapshot.id,&event.id,&text,profile.clone(),request,attachment_roots,seen.any()).await
-                } else {(tools.reason)(profile.clone(),request,attachment_roots).await}
+                } else {(tools.reason)(profile.clone(),request,attachment_roots).await.map(|out| (out, false))}
             }=>Some(output),
         };
         drop(lease);
@@ -881,9 +894,16 @@ impl Host {
             return Ok(());
         };
         match answer {
-            Ok(out) => {
+            Ok((out, admin_acted)) => {
+                #[cfg(test)]
+                tests::reply_boundary(self, &snapshot.id, &event.id, "provider-returned");
                 let cost = cost_entry("reply", &out, bytes, endpoint(&profile), now());
-                let mut reply = computer::settle_reply(parse_reply(&out.text), &out, crate::personal::permissions::full_access(&snapshot));
+                let mut raw = parse_reply(&out.text);
+                let next_steps = reply_details::take_next_steps(
+                    &mut raw,
+                    wants_next_steps && !admin_acted && !out.computer_used && !out.text_only_computer,
+                );
+                let mut reply = computer::settle_reply(raw, &out, crate::personal::permissions::full_access(&snapshot));
                 if let Some(proposed)=reply.task.as_ref() {
                     if let Some(tool)=proposed.tool.as_deref() {
                         if let Some(prompt)=self.propose_model_handoff_control(&snapshot.id,&event.id,tool,&proposed.argv)? {
@@ -891,7 +911,13 @@ impl Host {
                         }
                     }
                 }
-                self.commit_reply(tools, &snapshot.id, &event.id, &text, reply, cost, seen, out.computer_used)
+                let mut steps = collected.lock().unwrap();
+                steps.fit();
+                let details = reply_details::CompletedReply {
+                    steps: Some(&steps),
+                    next_steps,
+                };
+                self.commit_reply(tools, &snapshot.id, &event.id, &text, reply, cost, seen, out.computer_used, details)
             }
             Err(error) => self.finish_event(&snapshot.id, &event.id, Err(error)),
         }
@@ -1043,24 +1069,30 @@ impl Host {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn commit_reply(self: &Arc<Self>, tools: &WorkerTools, assistant_id: &str, event_id: &str, asked: &str, mut reply: ModelReply, cost: CostEntry, seen: context::Seen, screen: bool) -> Result<(), String> {
+    fn commit_reply(self: &Arc<Self>, tools: &WorkerTools, assistant_id: &str, event_id: &str, asked: &str, mut reply: ModelReply, cost: CostEntry, seen: context::Seen, screen: bool, details: reply_details::CompletedReply<'_>) -> Result<(), String> {
         let initial=self.personal_get(assistant_id)?;
         if !initial.events.iter().any(|e|e.id==event_id && e.state==EventState::Processing) {return Ok(());}
+        let mut next_steps = details.next_steps;
         if seen.any() && (!reply.delegations.is_empty()||reply.handoff_draft.is_some())
             && self.save_unrouted_human_handoff(assistant_id,event_id).is_ok() {
             // A fresh human request remains actionable after outside reports,
             // but none of this prompt's model-selected work is authorization.
+            next_steps.clear();
             reply.reply="Choose the project for your request, then the thread and workers to confirm the handoff.".into();
             reply.delegations.clear();reply.handoff_draft=None;reply.bad_delegations=0;
             reply.task=None;reply.schedule=None;reply.helpers.clear();reply.remember.clear();reply.forget.clear();
         }
         if let Some(draft)=reply.handoff_draft.as_ref() {
+            #[cfg(test)]
+            tests::reply_boundary(self, assistant_id, event_id, "before-handoff-draft");
             if let Err(error)=self.save_personal_handoff_draft(assistant_id,event_id,draft,seen.any()) {
+                next_steps.clear();
                 reply.reply=format!("{}\nI couldn't save that handoff: {error}",reply.reply.trim());
             }
         }
         // Normalize once before saving; recovery consumes exactly this payload.
         let bulk_error=reply.task.as_mut().and_then(|task|self.personal_normalize_bulk_delete(&initial,task).err());
+        if bulk_error.is_some() { next_steps.clear(); }
         let mut frozen=Vec::new();
         let human_request=initial.events.iter().find(|event|event.id==event_id).and_then(|event|match &event.source {
             EventSource::Human{text,..}=>Some(text.as_str()), _=>None,
@@ -1085,12 +1117,16 @@ impl Host {
         }
         let mut text=reply.reply.trim().to_owned();
         if reply.bad_delegations>0 {text=if frozen.is_empty() {"I couldn't start that job. Deck turned down the project details I sent, so nothing is running.".into()} else {format!("{text}\nI couldn't prepare one of the requested jobs; the other jobs are ready.")};}
+        let step_count = details.steps.filter(|steps| !steps.steps.is_empty())
+            .and_then(|steps| self.append_personal_steps(assistant_id, event_id, steps).ok().map(|()| steps.steps.len()));
         let prepared=crate::personal::PreparedPersonalReply {
-            reply:text,cost,remember:reply.remember.iter().map(|f|serde_json::to_value(f).unwrap()).collect(),forget:reply.forget,
+            reply:text,cost,step_count,next_steps,remember:reply.remember.iter().map(|f|serde_json::to_value(f).unwrap()).collect(),forget:reply.forget,
             helpers:reply.helpers.iter().map(|h|h.assignment.trim().chars().take(2_000).collect::<String>()).filter(|s|!s.is_empty()).take(MAX_HELPERS).collect(),
             proposed_task:reply.task.map(|t|{let mut saved=serde_json::to_value(t).unwrap();if let Some(error)=bulk_error {saved["preparationError"]=serde_json::json!(error);}saved}),proposed_schedule:reply.schedule.map(|t|serde_json::to_value(t).unwrap()),
             delegated_request_ids:frozen.iter().map(|f|f.request_id.clone()).collect(),delegations:frozen,screen,outside:seen.any(),
         };
+        #[cfg(test)]
+        tests::reply_boundary(self, assistant_id, event_id, "before-save");
         let saved=self.change_assistant(assistant_id,|a| {
             if reply_stopped(a,event_id) {return Ok(false);}
             let Some(event)=a.events.iter_mut().find(|e|e.id==event_id && e.state==EventState::Processing) else {return Ok(false)};
@@ -1099,6 +1135,8 @@ impl Host {
             Ok(true)
         })?;
         if !saved {return Ok(());}
+        #[cfg(test)]
+        tests::reply_boundary(self, assistant_id, event_id, "after-save");
         let a=self.personal_get(assistant_id)?;
         let saved=a.events.iter().find(|e|e.id==event_id).and_then(|e|e.saved_reply.clone()).ok_or("Saved reply is unavailable.")?;
         self.recover_saved_reply(tools,assistant_id,event_id,asked,saved,seen)
@@ -1124,6 +1162,8 @@ impl Host {
                 Ok(receipt)=> {
                     let task_id=receipt["taskId"].as_str().filter(|s|!s.is_empty()).ok_or("Delegation receipt is missing its task.")?.to_owned();
                     admitted.push((frozen.clone(),task_id,receipt["standingTrust"]==true));
+                    #[cfg(test)]
+                    tests::reply_boundary(self, assistant_id, event_id, "delegation-admitted");
                 }
                 Err(error)=>failures.push(format!("I couldn't start the job in {}: {error}",self.delegation_project(&frozen.project))),
             }
@@ -1142,6 +1182,8 @@ impl Host {
         let native=if full {None} else {room.as_ref().and_then(|r|r.as_ref().ok()).and_then(|target|proposed_task.as_ref().and_then(|task|self.personal_management_request(&current,target,event_id,asked,task)))};
         let routine=if full {None} else {room.as_ref().and_then(|r|r.as_ref().ok()).and_then(|target|proposed_task.as_ref().and_then(|task|self.personal_routine_request(&current,target,event_id,asked,task)))};
         let local=self.local_host_id()?;
+        #[cfg(test)]
+        tests::reply_boundary(self, assistant_id, event_id, "before-publication");
         self.change_assistant(assistant_id,|a| {
             if reply_stopped(a,event_id) || a.archived_at.is_some() {return Ok(());}
             let Some(event)=a.events.iter_mut().find(|e|e.id==event_id) else {return Ok(())};
@@ -1159,7 +1201,12 @@ impl Host {
             // The reason follows in the app's own "No task was made" line.
             let text=if refused.is_some() {"I couldn't start that, so nothing is running.".to_owned()} else {text};
             if prepared.screen {a.post_outside(OutsideSource::Screen,text,Some(event_id.into()),at);} else {let kind=if refused.is_some() || text=="I couldn't start that job. Deck turned down the project details I sent, so nothing is running." || !failures.is_empty() {"delegation_failed"} else {"chat"};let task_id=if admitted.len()==1 {Some(admitted[0].1.clone())} else {None};a.post("assistant",kind,text,task_id,Some(event_id.into()),at);}
-            let message_id=a.messages.last().unwrap().id.clone();
+            let message = a.messages.last_mut().expect("the reply was just appended");
+            message.step_count = prepared.step_count;
+            if message.text == prepared.reply {
+                message.next_steps.clone_from(&prepared.next_steps);
+            }
+            let message_id = message.id.clone();
             for (frozen,task_id,_) in &admitted {
                 a.announcement_receipts.insert(frozen.announcement_id.clone(),crate::personal::AnnouncementReceipt {task_id:task_id.clone(),message_id:message_id.clone()});
             }
@@ -1236,7 +1283,7 @@ impl Host {
             return self.assistant_tasks.handoff_for_request(&request_id).map_err(|e|e.to_string())?.map(|(_,task)|task.id).ok_or("The saved handoff could not be admitted.".into());
         }
         let (owner,revision,standing_allowed)=self.capture_personal_handoff(&a,event_id,&project,false)?;
-        let prepared=crate::personal::PreparedPersonalReply {reply:reply_text,cost:CostEntry {at:now(),purpose:"handoff".into(),kind:"text".into(),source:crate::personal::CostSource::Reported,micros:Some(0),input_tokens:None,output_tokens:None,bytes_out:0,endpoint:String::new()},remember:vec![],forget:vec![],helpers:vec![],proposed_task:None,proposed_schedule:None,screen:false,outside:false,delegated_request_ids:vec![request_id.clone()],delegations:vec![crate::personal::FrozenDelegation {delegation_id,request_id:request_id.clone(),brief,destination,mode,review_criteria:vec![],project,announcement_id:format!("ann-{event_id}:0"),owner,revision,standing_allowed}]};
+        let prepared=crate::personal::PreparedPersonalReply {reply:reply_text,step_count:None,next_steps:vec![],cost:CostEntry {at:now(),purpose:"handoff".into(),kind:"text".into(),source:crate::personal::CostSource::Reported,micros:Some(0),input_tokens:None,output_tokens:None,bytes_out:0,endpoint:String::new()},remember:vec![],forget:vec![],helpers:vec![],proposed_task:None,proposed_schedule:None,screen:false,outside:false,delegated_request_ids:vec![request_id.clone()],delegations:vec![crate::personal::FrozenDelegation {delegation_id,request_id:request_id.clone(),brief,destination,mode,review_criteria:vec![],project,announcement_id:format!("ann-{event_id}:0"),owner,revision,standing_allowed}]};
         self.change_assistant(assistant_id,|a| {
             if reply_stopped(a,event_id) {return Err("Reply stopped by you.".into());}
             let e=a.events.iter_mut().find(|e|e.id==event_id).ok_or("Original request unavailable.")?;
@@ -2456,6 +2503,7 @@ pub(crate) mod computer;
 pub(crate) mod connectors;
 mod context;
 mod admin;
+mod reply_details;
 pub(crate) mod delegation_reports;
 pub(crate) mod gateway;
 pub(crate) mod machine;

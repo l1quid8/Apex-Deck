@@ -96,7 +96,7 @@ final class ApexGeneratedCardsPlugin: CAPPlugin, CAPBridgedPlugin, WKScriptMessa
                 NotificationCenter.default.addObserver(self, selector: #selector(self.suspend),
                                                        name: notification, object: nil)
             }
-            for notification in [UIScene.didActivateNotification, Notification.Name("ApexGeneratedCardsUnlocked")] {
+            for notification in [UIScene.didActivateNotification, AppLock.didUnlock] {
                 NotificationCenter.default.addObserver(self, selector: #selector(self.resume),
                                                        name: notification, object: nil)
             }

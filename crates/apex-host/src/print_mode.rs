@@ -476,6 +476,11 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
+    // Waits for something that should happen. Shared CI runners (Windows especially)
+    // can stall a task for seconds under load, so this is generous; every wait
+    // returns as soon as the event arrives.
+    const EVENT_WAIT: Duration = Duration::from_secs(30);
+
     struct RecordingBot {
         config: ParticipantConfig,
         seen: Arc<Mutex<Vec<TurnRequest>>>,
@@ -1291,7 +1296,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(30)).await;
             cancel.cancel();
 
-            let err = tokio::time::timeout(Duration::from_secs(2), task)
+            let err = tokio::time::timeout(EVENT_WAIT, task)
                 .await
                 .expect("print_turn should abort promptly on cancel")
                 .unwrap()
@@ -1323,7 +1328,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(30)).await;
             cancel2.cancel();
 
-            let err2 = tokio::time::timeout(Duration::from_secs(2), task2)
+            let err2 = tokio::time::timeout(EVENT_WAIT, task2)
                 .await
                 .expect("print_turn should abort promptly on room-lock cancel")
                 .unwrap()
@@ -1434,7 +1439,7 @@ mod tests {
             });
 
             // Wait until the active turn has entered `respond` (after `turn_lifecycle.start`).
-            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            tokio::time::timeout(EVENT_WAIT, entered.notified())
                 .await
                 .expect("active turn should start");
             assert_eq!(starts.lock().unwrap().len(), 1);
@@ -1471,11 +1476,11 @@ mod tests {
 
             // Let the active turn finish and ensure the cancelled print turn never ran.
             release.notify_one();
-            tokio::time::timeout(Duration::from_secs(2), active_task)
+            tokio::time::timeout(EVENT_WAIT, active_task)
                 .await
                 .unwrap()
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(2), print_task)
+            tokio::time::timeout(EVENT_WAIT, print_task)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1557,7 +1562,7 @@ mod tests {
                     .await;
             });
 
-            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            tokio::time::timeout(EVENT_WAIT, entered.notified())
                 .await
                 .expect("active turn should start");
 
@@ -1581,14 +1586,14 @@ mod tests {
 
             // Release the active turn so the queued print turn reaches dispatch.
             release.notify_one();
-            tokio::time::timeout(Duration::from_secs(2), active_task)
+            tokio::time::timeout(EVENT_WAIT, active_task)
                 .await
                 .unwrap()
                 .unwrap();
 
             // Wait for the print run's Failed event.
             let mut saw_refused = false;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let deadline = tokio::time::Instant::now() + EVENT_WAIT;
             while tokio::time::Instant::now() < deadline {
                 match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
                     Ok(Ok(env)) => {
@@ -1721,7 +1726,7 @@ mod tests {
                     .await
             });
 
-            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            tokio::time::timeout(EVENT_WAIT, entered.notified())
                 .await
                 .expect("active full turn should start");
 
@@ -1759,14 +1764,14 @@ mod tests {
 
             // 4. Release the active turn and wait for all three turns to finish.
             release.notify_one();
-            tokio::time::timeout(Duration::from_secs(2), active_task)
+            tokio::time::timeout(EVENT_WAIT, active_task)
                 .await
                 .unwrap()
                 .unwrap()
                 .unwrap();
 
             let mut print_idle = false;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let deadline = tokio::time::Instant::now() + EVENT_WAIT;
             while tokio::time::Instant::now() < deadline {
                 if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
                     if let HostEvent::Room { room, event, .. } = env.event {

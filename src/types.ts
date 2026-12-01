@@ -161,6 +161,8 @@ export interface RoomState {
   /** Effective responders from the same checkpoint as snapshot. */
   untagged_responders?: string[];
   roomRevision?: number;
+  runId?: string;
+  assistantOwner?: import("./assistantIdentity").AssistantRef | null;
   hostNow?: number;
   /** From the protected room manifest; editable transcript files cannot set this. */
   legacy?: import("./legacyImport").LegacyMarker | null;

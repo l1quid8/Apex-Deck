@@ -21,6 +21,7 @@ import { assistantDisplayName } from '../src/assistantName.ts';
 import { findTrigger, menuItems } from '../src/composerMenu.ts';
 import { mentionFor } from '../src/slug.ts';
 import { parseComposer } from '../src/commands.ts';
+import { getSpeech, mergeDictatedDraft } from '../src/personalSpeech.ts';
 
 const require = createRequire(import.meta.url);
 const { transform } = require('sucrase');
@@ -71,6 +72,7 @@ function harness(props, { effects = false, voice = {} } = {}) {
     return { settings, candidates: [], slot: { live: false, look: settings.look }, hint: undefined, who: () => undefined, ...voice };
   };
   const bindings = { observeDesignContext, captureDesignContext, HandoffPillView: HandoffPillStub, HandoffDraftView: HandoffDraftStub, HandoffTaskQuestion: HandoffQuestionStub, HandoffControlConfirmationView: () => null, useShipOffers: () => ({ offers: [], refresh() {} }), ShipOfferCard: () => null, projectTaskKey, useComposerHistory: historyHookFor(hooks), assistantHistoryTexts, PersonalTaskTiming: () => null, assistantConversationMessages, PersonalAlwaysPermission: () => null, taskMessageDeleted, assistantComposerDraftFor, useAssistantComposerDraftState: draftHookFor(hooks), React, Markdown: MarkdownStub, LegacyBadge: LegacyBadgeStub, ...hooks, mergeProjectConversations, replyTarget, laneMentions, mentionedLane, mentionsAll, withoutLaneMentions, PersonalPanels: PersonalPanelsStub, PersonalCall: PersonalCallStub, TaskViewContext, personalTaskGroup, personalTaskKey, ApexAgentMessageActions: ApexAgentMessageActionsStub, ApexAgentReplyQuote: ApexAgentReplyQuoteStub, ApexAgentComposerTools: ApexAgentComposerToolsStub, findTrigger, mentionFor, parseComposer, assistantDisplayName, formatApexAgentQuote, messageStateKey, retryMessageText, LandingTexture: LandingTextureStub, useAssistantVoice, composerButton, withTldr, ThreadComposerBox, ComposerModeControls, VoiceCallBar: VoiceCallBarStub, VoiceCallControls: VoiceCallControlsStub, VoiceCallCapsule: VoiceCallCapsuleStub, VoiceSessionStrip: VoiceSessionStripStub, createPortal: children => children };
+  Object.assign(bindings, { PhoneComposerRow: 'phone-composer-row', PhoneHandset: 'phone-handset', CompactMenu: 'compact-menu', ArrowUp: 'arrow-up', useSuggestionsMode: () => ({ mode: null }), getSpeech, mergeDictatedDraft });
   const component = new Function(...Object.keys(bindings), `${compiled}\nreturn ApexAgentAll;`)(...Object.values(bindings));
   const replies = [], mutations = [];
   const callbacks = { onReply: async (...args) => { replies.push(args); }, onMutate: async (...args) => { mutations.push(args); }, onSetUp() {}, onClose() {} };
@@ -1092,6 +1094,262 @@ test('embedded shared composer forwards one voice candidate and switches empty m
   const control=find(box,n=>n.type===VoiceCallControlsStub);assert.deepEqual(control.props.candidates,[candidate]);assert.equal(control.props.disabled,false);assert.equal(find(box,n=>n.type==='button'&&n.props['aria-label']==='Send'),null);
   find(box,n=>n.type==='textarea').props.onChange({target:{value:'Keep my draft'}});tree=h.render();assert.equal(find(tree,n=>n.type===VoiceCallControlsStub),null);assert.ok(find(tree,n=>n.type==='button'&&n.props['aria-label']==='Send'));assert.equal(find(tree,n=>n.type==='textarea').props.value,'Keep my draft');
  } finally {window.apexDeck=previous;}
+});
+
+test('the Alfred handset owns hands-free calls via header and banner without expanding into the composer', () => {
+  const previous = globalThis.Capacitor;
+  globalThis.Capacitor = {
+    Plugins: {
+      SpeechRecognition: {
+        requestPermissions: async () => ({ speechRecognition: 'granted' }),
+        available: async () => ({ available: true }),
+        addListener: async () => ({ remove() {} }),
+        start: () => new Promise(() => {}),
+        stop: () => {},
+      },
+    },
+  };
+  try {
+    const { lane } = personalLane();
+    const starts = [];
+    let entry;
+    let bannerArg;
+    const phoneCall = {
+      live: false, hint: 'Listening… or type here',
+      onVisibility() {},
+      render(button, disabled, header, banner) {
+        entry = header;
+        bannerArg = banner;
+        return React.createElement('phone-call', { button, disabled });
+      },
+    };
+    const h = harness({ phone: true, phoneTab: true, personal: lane, workspaces: [], monitors: [], phoneCall });
+    const row = () => {
+      const tree = h.render();
+      return find(tree, node => node.type === ApexAgentComposerToolsStub).props.render(null, null);
+    };
+    const initialTree = h.render();
+    const headerSlot = find(initialTree, node => node.props?.className === 'alfred-dot-call-slot');
+    const bannerSlot = find(initialTree, node => node.props?.className === 'alfred-dot-call-banner-slot');
+    assert.ok(bannerSlot, 'banner slot mounts under Alfred header');
+    const bannerTarget = { id: 'banner-slot' };
+    headerSlot.props.ref({});
+    bannerSlot.props.ref(bannerTarget);
+    let composer = row();
+    assert.equal(find(composer, node => node.type === 'phone-call').props.button, false, 'header Call does not duplicate a call mic in the composer');
+    assert.equal(bannerArg, bannerTarget, 'banner slot target is forwarded to phoneCall.render');
+    const idleBtn = entry.render(() => starts.push('header'), false, false);
+    assert.match(idleBtn.props['aria-label'], /^Call /);
+    assert.equal(idleBtn.props['aria-pressed'], undefined);
+    const connectingBtn = entry.render(() => {}, false, true);
+    assert.match(connectingBtn.props.className, /\bis-connecting\b/);
+    assert.match(connectingBtn.props['aria-label'], /^Starting call with /);
+    idleBtn.props.onClick();
+    assert.deepEqual(starts, ['header']);
+
+    phoneCall.live = true;
+    const liveTree = h.render();
+    assert.match(liveTree.children[0].props.className, /\bis-in-call\b/);
+    composer = find(liveTree, node => node.type === ApexAgentComposerToolsStub).props.render(null, null);
+    const liveBtn = entry.render(() => {}, true, false);
+    assert.match(liveBtn.props.className, /\bis-live\b/);
+    assert.equal(liveBtn.props['aria-pressed'], true);
+    assert.equal(find(composer, node => node.type === 'phone-composer-row').props.inputClassName, undefined, 'phoneTab never expands call pill into composer');
+    assert.equal(find(composer, node => node.type === 'phone-call').props.button, false, 'phoneTab keeps button=false even while live');
+    const disabledMic = find(composer, node => node.props?.className?.includes('ph-dictate-mic'));
+    assert.ok(disabledMic, 'empty composer keeps dictation mic in place while on a call to prevent layout jump');
+    assert.equal(disabledMic.props.disabled, true);
+    assert.equal(disabledMic.props['aria-label'], 'Dictation unavailable during a call');
+    assert.equal(find(composer, node => node.props?.['aria-label'] === 'Send'), null, 'no disabled Send when empty during a call');
+
+    const input = find(composer, node => node.type === 'textarea');
+    assert.notEqual(input.props.placeholder, phoneCall.hint, 'phoneTab composer keeps normal message placeholder during a call');
+    input.props.onChange({ target: { value: 'Keep my draft' } });
+    composer = row();
+    assert.equal(find(composer, node => node.type === 'phone-call').props.button, false);
+    assert.equal(find(composer, node => node.props?.className?.includes('ph-dictate-mic')), null, 'typing during a live call swaps to Send');
+    assert.ok(find(composer, node => node.props?.['aria-label'] === 'Send'));
+
+    phoneCall.live = false;
+    composer = row();
+    assert.equal(find(composer, node => node.type === 'phone-call').props.button, false);
+    assert.equal(find(composer, node => node.type === 'textarea').props.value, 'Keep my draft');
+    assert.ok(find(composer, node => node.props?.['aria-label'] === 'Send'));
+  } finally {
+    if (previous) globalThis.Capacitor = previous; else delete globalThis.Capacitor;
+  }
+});
+
+test('mergeDictatedDraft appends spoken text cleanly and never wipes an existing draft on silence', () => {
+  assert.equal(mergeDictatedDraft('', 'check the build'), 'check the build');
+  assert.equal(mergeDictatedDraft('   ', '  check the build  '), 'check the build');
+  assert.equal(mergeDictatedDraft('Hey Alfred,', 'check the build'), 'Hey Alfred, check the build');
+  assert.equal(mergeDictatedDraft('Hey Alfred,\n', 'check the build'), 'Hey Alfred,\ncheck the build');
+  assert.equal(mergeDictatedDraft('Keep this', ''), 'Keep this');
+  assert.equal(mergeDictatedDraft('Keep this', '   '), 'Keep this');
+});
+
+test('Alfred composer mic dictates into the draft without shifting controls, commits on tap-to-edit, and keeps errors inline', async () => {
+  const previous = globalThis.Capacitor;
+  const stops = [];
+  let onPartial;
+  let resolveListen;
+  let rejectListen;
+  globalThis.Capacitor = {
+    Plugins: {
+      SpeechRecognition: {
+        requestPermissions: async () => ({ speechRecognition: 'granted' }),
+        available: async () => ({ available: true }),
+        addListener: async (_event, callback) => { onPartial = text => callback({ matches: [text] }); return { remove() {} }; },
+        start: () => new Promise((resolve, reject) => { resolveListen = resolve; rejectListen = reject; }),
+        stop: () => { stops.push('stop'); },
+      },
+    },
+  };
+  try {
+    const { lane, calls } = personalLane();
+    let headerEntry;
+    const callStarts = [];
+    const phoneCall = {
+      live: false, hint: 'Listening… or type here',
+      onVisibility() {},
+      render(button, disabled, header) {
+        headerEntry = header;
+        return React.createElement('phone-call', { button, disabled });
+      },
+    };
+    const h = harness({ phone: true, phoneTab: true, personal: lane, workspaces: [], monitors: [], phoneCall }, { effects: true });
+    let lastTree;
+    const row = () => {
+      lastTree = h.render();
+      h.flushEffects();
+      return find(lastTree, node => node.type === ApexAgentComposerToolsStub).props.render(null, null);
+    };
+    find(h.render(), node => node.props?.className === 'alfred-dot-call-slot').props.ref({});
+    let composer = row();
+    const dictateBtn = () => find(composer, node => node.props?.className?.includes('ph-dictate-mic'));
+    assert.equal(dictateBtn().props['aria-label'], 'Dictate message');
+    assert.equal(dictateBtn().props['aria-pressed'], false);
+    assert.equal(dictateBtn().props.className.includes('ph-call-mic'), false, 'dictation mic does not inherit ph-call-swap');
+    assert.equal(find(composer, node => node.props?.['aria-label'] === 'Send'), null);
+
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+
+    // Start dictation and stream partial words into the draft without mounting Send.
+    dictateBtn().props.onClick();
+    await flush();
+    composer = row();
+    assert.equal(dictateBtn().props['aria-label'], 'Stop dictation');
+    assert.equal(dictateBtn().props['aria-pressed'], true);
+    assert.ok(find(dictateBtn(), node => node.type === 'rect' && node.props?.width === '11'), 'Stop square renders while dictating');
+    assert.ok(find(composer, node => node.props?.className === 'ph-dictate-live'), 'recording wave renders while dictating');
+    assert.equal(find(composer, node => node.type === 'phone-composer-row').props.inputClassName, 'ph-dictating');
+    assert.equal(find(composer, node => node.type === 'textarea').props.placeholder, 'Listening…');
+
+    onPartial('Check @alfred');
+    composer = row();
+    assert.equal(find(composer, node => node.type === 'textarea').props.value, 'Check @alfred');
+    assert.equal(find(lastTree, node => node.type === ApexAgentComposerToolsStub).props.trigger, null, 'composer trigger popup stays suppressed during dictation');
+    assert.equal(calls.length, 0, 'dictation never auto-sends');
+    assert.equal(find(composer, node => node.props?.['aria-label'] === 'Send'), null, 'Send stays hidden while dictating so Stop never shifts');
+
+    // Empty/whitespace partials do not wipe the active transcript.
+    onPartial('   ');
+    composer = row();
+    assert.equal(find(composer, node => node.type === 'textarea').props.value, 'Check @alfred');
+
+    // Tap Stop dictation and resolve with final text: Send reappears and draft stays editable.
+    dictateBtn().props.onClick();
+    resolveListen({ matches: ['Check the build status'] });
+    await flush();
+    composer = row();
+    assert.equal(stops.length, 1);
+    assert.equal(dictateBtn().props['aria-pressed'], false);
+    assert.equal(find(composer, node => node.props?.className === 'ph-dictate-live'), null);
+    assert.equal(find(composer, node => node.type === 'textarea').props.value, 'Check the build status');
+    assert.ok(find(composer, node => node.props?.['aria-label'] === 'Send'), 'Send appears after stopping dictation with draft text');
+    assert.equal(calls.length, 0);
+
+    // Focusing/tapping the textarea while dictating commits dictated text cleanly (stopDictation(false)).
+    dictateBtn().props.onClick();
+    await flush();
+    onPartial('on PR 121');
+    composer = row();
+    assert.equal(find(composer, node => node.type === 'textarea').props.value, 'Check the build status on PR 121');
+    find(composer, node => node.type === 'textarea').props.onPointerDown();
+    resolveListen({ matches: ['on PR 121 today'] });
+    await flush();
+    composer = row();
+    assert.equal(dictateBtn().props['aria-pressed'], false);
+    assert.equal(find(composer, node => node.type === 'textarea').props.value, 'Check the build status on PR 121 today');
+
+    // Manual edit cancels late results.
+    dictateBtn().props.onClick();
+    await flush();
+    onPartial('extra');
+    composer = row();
+    find(composer, node => node.type === 'textarea').props.onChange({ target: { value: 'Check PR 121 now' } });
+    resolveListen({ matches: ['late stale transcript'] });
+    await flush();
+    composer = row();
+    assert.equal(find(composer, node => node.type === 'textarea').props.value, 'Check PR 121 now', 'late speech after manual edit cannot overwrite user text');
+
+    // Dictation errors render inline in .ph-dictate-error (not .apex-agent-error above the transcript) and can be dismissed.
+    dictateBtn().props.onClick();
+    await flush();
+    rejectListen(new Error('Microphone permission is off.'));
+    await flush();
+    composer = row();
+    assert.equal(find(lastTree, node => node.props?.className === 'apex-agent-error'), null, 'dictation errors do not inject .apex-agent-error under the Dot header');
+    const inlineError = find(composer, node => node.props?.className?.includes('ph-dictate-error'));
+    assert.ok(inlineError);
+    assert.match(textOf(inlineError), /Microphone permission is off\./);
+    find(inlineError, node => node.props?.className === 'ph-dictate-error-dismiss').props.onClick();
+    composer = row();
+    assert.equal(find(composer, node => node.props?.className?.includes('ph-dictate-error')), null);
+
+    // Sending while dictating sends the draft and prevents late speech from refilling the box.
+    dictateBtn().props.onClick();
+    await flush();
+    onPartial('please');
+    composer = row();
+    assert.equal(find(composer, node => node.type === 'textarea').props.value, 'Check PR 121 now please');
+    find(h.render(), node => node.type === 'form').props.onSubmit({ preventDefault() {} });
+    resolveListen({ matches: ['late post-send text'] });
+    await flush();
+    composer = row();
+    assert.deepEqual(calls, [['send', 'Check PR 121 now please']]);
+    assert.equal(find(composer, node => node.type === 'textarea').props.value, '', 'late speech after Send does not refill the box');
+
+    // Starting a header Call stops active dictation before calling.
+    find(composer, node => node.type === 'textarea').props.onChange({ target: { value: 'Draft before call' } });
+    composer = row();
+    dictateBtn().props.onClick();
+    await flush();
+    headerEntry.render(() => callStarts.push('call'), false).props.onClick();
+    resolveListen({ matches: ['ignored after call'] });
+    await flush();
+    composer = row();
+    assert.deepEqual(callStarts, ['call']);
+    assert.equal(find(composer, node => node.type === 'textarea').props.value, 'Draft before call');
+
+    // Active call elsewhere disables dictation.
+    h.props.phoneVoiceBusy = true;
+    composer = row();
+    assert.equal(dictateBtn().props.disabled, true);
+    h.props.phoneVoiceBusy = false;
+
+    // Live call hides the dictation mic when a draft exists, and keeps it disabled in place when empty.
+    phoneCall.live = true;
+    composer = row();
+    assert.equal(dictateBtn(), null);
+    find(composer, node => node.type === 'textarea').props.onChange({ target: { value: '' } });
+    composer = row();
+    assert.equal(dictateBtn().props.disabled, true);
+    assert.equal(dictateBtn().props['aria-label'], 'Dictation unavailable during a call');
+  } finally {
+    if (previous) globalThis.Capacitor = previous; else delete globalThis.Capacitor;
+  }
 });
 
 test('the real shared TLDR control decorates the exact personal reply without altering its destination',async()=>{

@@ -54,3 +54,212 @@ test(
     }
   },
 );
+
+test(
+  "header-banner VoiceCall stays out of the composer, reports connecting state, and clears stale scope when setup/error sheet closes",
+  { timeout: 150000 },
+  async () => {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), "phone-voice-banner-"));
+    const html = `<html><body><div id="root"></div><script type="module">
+ import React, { useState } from 'react';
+ import { createRoot } from 'react-dom/client';
+ import { VoiceCall } from '/src/phone/VoiceCall.tsx';
+ let state = { status: 'off', voices: ['am_michael'], muted: false };
+ const listeners = new Set();
+ const emit = () => listeners.forEach(f => f());
+ const scope = { hostId: 'h', roomId: 'assistant:alfred', participantId: 'alfred' };
+ let settings = { silenceMs: 700, look: 'pill', preferences: {} };
+ window.ends = 0;
+ window.starts = 0;
+ window.held = false;
+ window.installed = true;
+ const voice = {
+   engine: () => 'local',
+   refreshSettings: () => window.held ? new Promise(r => { window.release = r; }) : Promise.resolve(),
+   startWanted: () => () => true,
+   controller: {
+     getState: () => state,
+     start: async s => {
+       window.starts++;
+       state = { ...state, status: 'listening', scope: s, startedAt: Date.now(), muted: false, error: undefined };
+       emit();
+     },
+     switchAgent: async s => { state = { ...state, scope: s, status: 'listening' }; emit(); },
+     mute: m => { state = { ...state, muted: m }; emit(); },
+     end: async () => {
+       window.ends++;
+       state = { ...state, status: 'off', scope: undefined, startedAt: undefined, muted: false, error: undefined };
+       emit();
+     },
+     preview() {},
+   },
+   subscribe: f => { listeners.add(f); return () => listeners.delete(f); },
+   view: () => ({ weak: false, attention: false }),
+   settings: () => settings,
+   settingsFor: () => settings,
+   look: () => settings.look,
+   save: s => { settings = s; emit(); },
+   candidates: (hostId, roomId) => [{ hostId, roomId, participantId: 'alfred', profileId: roomId, name: 'Alfred', aliases: [] }],
+ };
+ window.failCall = () => {
+   state = { ...state, status: 'error', scope, error: 'Connection lost' };
+   emit();
+ };
+ window.needSetup = () => {
+   window.installed = false;
+   state = { ...state, status: 'setup', scope };
+   emit();
+ };
+ window.voiceState = () => state;
+ const link = { status: async () => ({ installed: window.installed, supported: true, downloadBytes: 1000 }) };
+ function Sheet(p) {
+   return React.createElement('section', { role: 'dialog' },
+     React.createElement('h2', null, p.title),
+     React.createElement('button', { type: 'button', onClick: p.onClose }, 'Close'),
+     p.children,
+   );
+ }
+ function App() {
+   const [headerTarget, setHeaderTarget] = useState(null);
+   const [bannerTarget, setBannerTarget] = useState(null);
+   return React.createElement('div', { className: 'ph-app' },
+     React.createElement('header', { className: 'test-header' },
+       React.createElement('span', { ref: setHeaderTarget }),
+     ),
+     React.createElement('div', { className: 'test-banner-slot', ref: setBannerTarget }),
+     React.createElement('form', { className: 'test-composer' },
+       React.createElement(VoiceCall, {
+         voice,
+         hostId: 'h',
+         roomId: 'assistant:alfred',
+         machine: 'Mac',
+         link,
+         canSetUp: true,
+         disabled: false,
+         button: false,
+         header: headerTarget ? {
+           target: headerTarget,
+           render: (onClick, live, connecting) => React.createElement('button', {
+             type: 'button',
+             className: 'test-call-btn',
+             'data-live': String(live),
+             'data-connecting': String(Boolean(connecting)),
+             onClick,
+           }, live ? 'In call' : connecting ? 'Connecting' : 'Call'),
+         } : undefined,
+         banner: bannerTarget,
+         inHeaderBanner: true,
+         Sheet,
+       }),
+     ),
+   );
+ }
+ createRoot(document.getElementById('root')).render(React.createElement(App));
+ window.ready = true;
+ </script></body></html>`;
+    const server = await createServer({
+      cacheDir: path.join(temp, "cache"),
+      server: { port: 0 },
+      logLevel: "error",
+      plugins: [
+        {
+          name: "voice-banner-ui",
+          configureServer(s) {
+            s.middlewares.use("/__voice_banner", async (_q, r) => {
+              r.setHeader("Content-Type", "text/html");
+              r.end(await s.transformIndexHtml("/__voice_banner", html));
+            });
+          },
+        },
+      ],
+    });
+    await server.listen();
+    const url = `http://localhost:${server.httpServer.address().port}/__voice_banner`;
+    const main = path.join(temp, "main.cjs");
+    fs.writeFileSync(
+      main,
+      `
+ const { app, BrowserWindow } = require('electron');
+ const assert = require('node:assert/strict');
+ app.whenReady().then(async () => {
+   const win = new BrowserWindow({ show: false, width: 393, height: 852 });
+   const run = s => win.webContents.executeJavaScript(s);
+   const wait = async s => {
+     for (let i = 0; i < 100; i++) {
+       if (await run(s)) return;
+       await new Promise(r => setTimeout(r, 20));
+     }
+     throw Error('Timed out ' + s);
+   };
+   try {
+     await win.loadURL(${JSON.stringify(url)});
+     await wait('window.ready && !!document.querySelector(".test-call-btn")');
+     assert.equal(await run('document.querySelector(".test-composer").children.length'), 0, 'no composer pill or mic when idle');
+     assert.equal(await run('document.querySelector(".test-call-btn").dataset.live'), 'false');
+     assert.equal(await run('document.querySelector(".test-call-btn").dataset.connecting'), 'false');
+     assert.equal(await run('!!document.querySelector(".ph-call-dot-banner")'), false);
+
+     // Connecting state is forwarded while tap() awaits refreshSettings.
+     await run('window.held = true; document.querySelector(".test-call-btn").click()');
+     await wait('!!window.release && document.querySelector(".test-call-btn").dataset.connecting === "true"');
+     assert.equal(await run('document.querySelector(".test-call-btn").dataset.live'), 'false');
+     assert.equal(await run('document.querySelector(".test-composer").children.length'), 0);
+
+     // Release -> call goes live in the header banner, never inside the composer.
+     await run('window.held = false; window.release()');
+     await wait('!!document.querySelector(".test-banner-slot .ph-call-dot-banner")');
+     assert.equal(await run('document.querySelector(".test-call-btn").dataset.live'), 'true');
+     assert.equal(await run('document.querySelector(".test-call-btn").dataset.connecting'), 'false');
+     assert.equal(await run('!!document.querySelector(".ph-call-pill")'), false, 'never renders in-composer call pill');
+     assert.equal(await run('!!document.querySelector(".ph-call-mic")'), false, 'never renders in-composer call mic');
+     assert.equal(await run('document.querySelector(".test-composer").children.length'), 0, 'composer stays empty of voice controls');
+
+     // Banner Mute toggles muted state and styling.
+     await run('document.querySelector(".ph-call-dot-banner [aria-label=Mute]").click()');
+     await wait('!!document.querySelector(".ph-call-dot-banner.muted [aria-label=Unmute]")');
+
+     // Banner middle opens Call settings and hides Call controls look selector.
+     await run('document.querySelector(".ph-call-dot-banner-tap").click()');
+     await wait('document.querySelector("[role=dialog]")?.textContent.includes("Call with Alfred")');
+     assert.equal(await run('document.querySelector("[role=dialog]").textContent.includes("Call controls")'), false, 'look selector hidden when inHeaderBanner');
+     await run('[...document.querySelectorAll("[role=dialog] button")].find(b => b.textContent === "Close").click()');
+     await wait('!document.querySelector("[role=dialog]")');
+
+     // Banner End call ends the call and unmounts the banner.
+     await run('document.querySelector(".ph-call-dot-banner [aria-label=\\'End call\\']").click()');
+     await wait('!document.querySelector(".ph-call-dot-banner") && document.querySelector(".test-call-btn").dataset.live === "false"');
+     assert.equal(await run('window.ends'), 1);
+
+     // Dismissing the error sheet calls voice.controller.end() to clear stale scope.
+     await run('window.failCall()');
+     await wait('document.querySelector("[role=dialog]")?.textContent.includes("Connection lost")');
+     await run('[...document.querySelectorAll("[role=dialog] button")].find(b => b.textContent === "Close").click()');
+     await wait('!document.querySelector("[role=dialog]") && window.ends === 2');
+     assert.equal(await run('window.voiceState().status'), 'off');
+     assert.equal(await run('window.voiceState().scope'), undefined);
+
+     // Dismissing the setup sheet also calls voice.controller.end() to clear stale scope.
+     await run('window.needSetup()');
+     await wait('document.querySelector("[role=dialog]")?.textContent.includes("Voice calls on Mac")');
+     await run('[...document.querySelectorAll("[role=dialog] button")].find(b => b.textContent === "Close").click()');
+     await wait('!document.querySelector("[role=dialog]") && window.ends === 3');
+     assert.equal(await run('window.voiceState().status'), 'off');
+     assert.equal(await run('window.voiceState().scope'), undefined);
+
+     app.exit(0);
+   } catch (e) {
+     console.error(e.stack);
+     app.exit(1);
+   }
+ });
+ `,
+    );
+    try {
+      const result = await runElectronScenario(electron, main, temp);
+      assert.equal(result.code, 0, result.output);
+    } finally {
+      await server.close();
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+  },
+);

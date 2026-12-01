@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { Backend } from "./backend";
-import { suggestionsMode, type SuggestionsMode } from "./replyDecision";
+import type { SuggestionsMode } from "./replyDecision";
+import { useSuggestionsMode } from "./useSuggestionsMode";
 
 import "./reply-suggestions-setting.css";
 
@@ -11,28 +12,17 @@ const descriptions: Record<SuggestionsMode, string> = {
 };
 
 export function ReplySuggestionsSetting({ backend, hostName }: { backend: Backend; hostName?: string }) {
-  const [mode, setMode] = useState<SuggestionsMode | null>(null);
+  const { mode, loadError, refresh, confirmMode } = useSuggestionsMode(backend);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-  const [revision, setRevision] = useState(0);
-  useEffect(() => {
-    let live = true, changed = false;
-    const sub = backend.onSettingsChanged?.(raw => {
-      changed = true;
-      if (live) setMode(suggestionsMode(raw));
-    });
-    void backend.call("settings_load").then(raw => {
-      if (live && !changed) setMode(suggestionsMode(raw));
-    }).catch(e => { if (live) setError(String(e)); });
-    return () => { live = false; void sub?.then(off => off()).catch(() => {}); };
-  }, [backend, revision]);
+  const [saveError, setSaveError] = useState("");
+  const error = saveError || loadError;
   async function save(next: SuggestionsMode) {
-    setSaving(true); setError("");
+    setSaving(true); setSaveError("");
     try {
       const result = await backend.call<{ mode: SuggestionsMode }>("settings_reply_suggestions_set", { mode: next });
       if (result.mode !== next) throw new Error("The Host did not confirm this change.");
-      setMode(result.mode);
-    } catch (e) { setError(String(e)); }
+      confirmMode(result.mode);
+    } catch (e) { setSaveError(String(e)); }
     finally { setSaving(false); }
   }
   return <>
@@ -48,6 +38,6 @@ export function ReplySuggestionsSetting({ backend, hostName }: { backend: Backen
         <option value="next_steps">Up to three next steps</option>
       </select>
     </div>
-    {error && <span role="alert">{error} <button onClick={() => { setError(""); setRevision(n => n + 1); }}>Refresh</button></span>}
+    {error && <span role="alert">{error} <button onClick={() => { setSaveError(""); refresh(); }}>Refresh</button></span>}
   </>;
 }

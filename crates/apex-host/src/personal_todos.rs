@@ -38,7 +38,7 @@ fn apply(record: &mut PersonalAssistant, input: &TodoInput, at: u64) -> Result<(
         todos.push(Todo{id:id.clone(),text:text.into(),status:"open".into(),created_at:at,updated_at:at,due_at:input.due_at,remind_at:input.remind_at});
         if let Some(when)=input.remind_at {
             let notice_id=record.next_notice_id();
-            record.notices.push(crate::personal::Notice{id:notice_id,text:format!("Reminder: {text}"),task_id:Some(id.clone()),urgent:true,at,deliver_at:when,delivered_at:None,seen_at:None,fingerprint:format!("todo-reminder:{id}:{when}")});
+            record.notices.push(crate::personal::Notice{question:None,id:notice_id,text:format!("Reminder: {text}"),task_id:Some(id.clone()),urgent:true,at,deliver_at:when,delivered_at:None,seen_at:None,fingerprint:format!("todo-reminder:{id}:{when}")});
         }
         record.extra.insert("taskManagerTodoCounter".into(),json!(counter));
     } else {

@@ -161,7 +161,13 @@ export const ApexAgentComposerTools = forwardRef<ApexAgentComposerToolsHandle, {
       chooser.current?.click(); return;
     }
     if (item.kind === 'attach-folder') { onChooseFolder?.(); void attachFolder(); return; }
-    if (item.kind === 'command') { if (item.command) onCommand(item.command); else insert(item.label + ' ', activeTrigger); return; }
+    if (item.kind === 'command') {
+      if (item.command) {
+        if (phone && item.command.name === 'plan' && activeTrigger?.kind === 'command') insert('', activeTrigger);
+        onCommand(item.command);
+      } else insert(item.label + ' ', activeTrigger);
+      return;
+    }
     if (item.kind === 'mention') { insert(item.label + ' ', activeTrigger); return; }
     if (item.kind === 'server') { insert(item.label + ' ', activeTrigger); return; }
     if (item.kind === 'tools') { if (onTools) onTools(); else insert('!', activeTrigger); }

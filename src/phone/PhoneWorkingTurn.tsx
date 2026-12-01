@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { toolLine } from '../phoneRules';
 import { ChevronDown } from './icons';
 
 /** The live-turn surface shared by phone threads and the assistant conversation. */
@@ -21,4 +22,18 @@ export function PhoneWorkingTurn({ name, doing, header, open, progressId, onTogg
     </div>
     {children}
   </section>;
+}
+
+export const MAX_STEPS_SHOWN = 6;
+
+/** Recent Host activity for a live turn that supplies labels. */
+export function PhoneActivitySteps({ name, steps, active }: { name: string; steps: readonly string[]; active: boolean }) {
+  const shown = steps.slice(-MAX_STEPS_SHOWN);
+  const earlier = steps.length - shown.length;
+  return <ol className="ph-steps" aria-label={`${name}'s steps so far`}>
+    {earlier > 0 && <li className="ph-step done">{earlier === 1 ? '1 earlier step' : `${earlier} earlier steps`}</li>}
+    {shown.map((step, index) => (
+      <li key={earlier + index} className={`ph-step${active && index === shown.length - 1 ? ' now' : ' done'}`}>{toolLine(step)}</li>
+    ))}
+  </ol>;
 }

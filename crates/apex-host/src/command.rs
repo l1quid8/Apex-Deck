@@ -75,6 +75,8 @@ pub enum Command {
     ProjectMemoryPromote { #[serde(flatten)] input: crate::project_memory_service::PromoteNote },
     PersonalList {},
     PersonalGet { assistant_id: String },
+    /// The work steps behind a published personal assistant reply.
+    PersonalSteps { assistant_id: String, event_id: String },
     PersonalCreate { #[serde(flatten)] input: crate::personal::CreateInput },
     /// An assistant proposes project work. Creates a proposal; never dispatches.
     PersonalProjectDelegate { #[serde(flatten)] input: crate::assistant_delegation::DelegationInput },
@@ -487,7 +489,7 @@ impl Command {
             // Project
             ProjectMemoryList { .. } | ProjectList { .. } | ProjectAdd { .. } | ProjectRename { .. } | ProjectRemove { .. } => Policy::OPEN,
             // Personal
-            PersonalList { .. } | PersonalGet { .. } | PersonalReact { .. } | PersonalApprovalOptions { .. } | PersonalConversationNew { .. }
+            PersonalList { .. } | PersonalGet { .. } | PersonalSteps { .. } | PersonalReact { .. } | PersonalApprovalOptions { .. } | PersonalConversationNew { .. }
             | PersonalHandoffOptions { .. } | PersonalHandoffQuestion { .. } | PersonalAvatarOptions { .. } | PersonalAvatarStatus { .. }
             | PersonalAvatarAsset { .. } | PersonalNoticesSeen { .. } | PersonalPushRegister { .. } | PersonalMachineResult { .. } | PersonalMachineAllowed { .. }
             | PersonalExecuteLocal { .. } | PersonalConnectors { .. } | PersonalBrowserView { .. } | PersonalBrowserTakeOver { .. } | PersonalBrowserInput { .. } => Policy::OPEN,
@@ -906,6 +908,10 @@ impl Host {
                 let a = self.personal_get(&assistant_id)?;
                 reply(crate::personal::PersonalAssistantView::from(&a))
             },
+            PersonalSteps { assistant_id, event_id } => {
+                let host = Arc::clone(self);
+                reply(blocking(move || host.personal_steps(&assistant_id, &event_id)).await?)
+            }
             PersonalCreate { mut input } => {
                 if input.workspace_version == Some(4) {
                     // Validate the complete runtime selection before any durable insertion.
@@ -1622,7 +1628,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 276);
+        assert_eq!(names.len(), 277);
         for name in [
             "project_triage_feedback",
             "project_triage_queue",
@@ -1689,6 +1695,7 @@ mod tests {
         assert!(names.contains(&"personal_project_propose_ui".to_string()));
         assert!(names.contains(&"answer_save".to_string()));
         assert!(names.contains(&"room_steps".to_string()));
+        assert!(names.contains(&"personal_steps".to_string()));
         assert!(names.contains(&"personal_workspace_configure".to_string()));
         assert!(names.contains(&"personal_send".to_string()));
         assert!(names.contains(&"personal_react".to_string()));

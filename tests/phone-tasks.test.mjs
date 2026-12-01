@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phoneHandoffTasks } from '../src/phone/taskFeed.ts';
+import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phoneHandoffTasks, handoffQuestionThread, onAlfredThreadRoute, backReturnsToAlfred } from '../src/phone/taskFeed.ts';
 const owner = {hostId:'local',workspaceId:'p',cwd:'/p',conversationId:'c'};
 const task = {id:'t',owner,workspaceId:'p',status:'ready_for_review',revision:2,originalRequest:'Review result',updatedAtMs:10};
 function fixture() {
@@ -68,10 +68,10 @@ test('phone Tasks uses the shared list, complete detail, and owner-qualified thr
  detail.props.onOpenProject({workspaceId:'p'});
  assert.deepEqual(calls.slice(1),[['create',rows[0],{workspaceId:'p'},{id:'worker'}],['project',rows[0],{workspaceId:'p'}]]);
  const app=await readFile(new URL('../src/phone/PhoneApp.tsx',import.meta.url),'utf8');
- assert.match(app,/\[CheckCircle, "Tasks", "tasks"\]/);
- assert.match(app,/item === "tasks" && taskAttention/);
- assert.match(app,/<PhoneMore .*onOpen=\{setTab\}/);
- assert.match(app,/\[Command, "Agents", "agents"\], \[Terminal, "Code", "code"\], \[MessageSquare, "Threads", "threads"\], \[CheckCircle, "Tasks", "tasks"\], \[More, "More", "more"\]/);
+ assert.match(app,/const moreAttention = taskAttention \|\| terminalNeedsAnswer \|\| reviewAttention/);
+ const more=await readFile(new URL('../src/phone/PhoneMore.tsx',import.meta.url),'utf8');
+ assert.match(more,/item: "tasks", title: "Tasks"/);
+ assert.match(more,/item: "review", title: "Code Review"/);
 });
 
 test('phone shares personal todos and scheduled rows with the same owner and revision',()=>{
@@ -98,5 +98,21 @@ test('phone conversation projects only its selected assistant tasks and wires sh
  assert.match(app,/delegatedTasks=\{handoffTasks\}/);
  assert.match(app,/onOpenProjectTask=\{openHandoffTask\}/);
  assert.match(app,/WorkspaceTaskDetails row=\{handoffDetail\}/);
- assert.match(app, /<\/Sheet>\}\s*<\/div>\}\s*\{assistantWorkspace/, "task sheet must share the conversation stacking context");
+ const phoneFrame = app.slice(app.indexOf('<div className="phone-frame">'), app.indexOf('{assistantWorkspace && assistantWorkspaceHost'));
+ assert.match(phoneFrame, /<main className="ph-alfred" inert=\{covered\}>[\s\S]*?\{showAlfredConversation && handoffDetail && <Sheet/, 'task sheet and its inert conversation share the phone frame');
+ assert.doesNotMatch(phoneFrame, /className="apex-agent-backdrop"/);
+});
+
+test('an Alfred handoff waiting on you opens its thread; other handoffs open details',()=>{
+  assert.equal(handoffQuestionThread({status:'needs_you',executionThreadId:'room-qa'}),'room-qa');
+  assert.equal(handoffQuestionThread({status:'needs_you',executionThreadId:null}),null,'no thread yet: details');
+  for (const status of ['running','proposed','ready_for_review','failed','done']) assert.equal(handoffQuestionThread({status,executionThreadId:'room-qa'}),null,status);
+  assert.equal(handoffQuestionThread(undefined),null);
+  const route = {hostId:'mac',id:'room-qa'};
+  assert.equal(backReturnsToAlfred(route,'room-qa','mac','room-qa'),true,'the question thread opened: Back goes to Alfred');
+  assert.equal(backReturnsToAlfred(route,'room-qa','mac',undefined),false,'thread not loaded yet: no Alfred route');
+  assert.equal(onAlfredThreadRoute(route,'room-other','mac'),false,'another thread opened from the list ends the route');
+  assert.equal(backReturnsToAlfred(route,'room-other','mac','room-other'),false,'Back from that other thread stays in Threads');
+  assert.equal(onAlfredThreadRoute(route,'room-qa','vps'),false,'same id on another machine is a different thread');
+  assert.equal(backReturnsToAlfred(null,'room-qa','mac','room-qa'),false);
 });

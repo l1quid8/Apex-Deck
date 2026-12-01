@@ -819,6 +819,11 @@ impl Host {
             RoomEvent::ApprovalRequested { .. } | RoomEvent::QuestionRequested { .. } | RoomEvent::ApprovalResolved { .. } | RoomEvent::QuestionResolved { .. } => {
                 let (approvals, questions) = { let live = handle.live.lock().unwrap(); (live.view.approvals.clone(), live.view.questions.clone()) };
                 changed = self.assistant_tasks.set_run_waits(&entry.task_id, &run_id, approvals, questions).is_ok();
+                if changed {
+                    if let RoomEvent::QuestionRequested { request, .. } = event {
+                        self.record_worker_question(&task, room, &run_id, request);
+                    }
+                }
             }
             _ => {}
         }
@@ -1544,13 +1549,15 @@ impl Host {
         // room lock in this synchronous function.
         let live = handle.live.lock().unwrap();
         let execution = self.assistant_tasks.execution(&id).map_err(|e| e.to_string())?;
+        let assistant_owner = execution.as_ref().and_then(|entry| self.assistant_tasks.get(&entry.task_id).ok().flatten())
+            .and_then(|task| task.lineage.map(|lineage| lineage.assistant));
         let runner = self.runner_service.lock().unwrap().state(&id).ok().flatten();
         let mut progress = match self.store.live_progress(&id) {
             Ok(progress) => progress,
             Err(error) => { eprintln!("[apex-deck] ignoring unreadable optional turn progress for {id}: {error}"); Default::default() }
         };
         progress.extend(self.steps.snapshot(&id));
-        Ok(serde_json::json!({"untagged_responders":snapshot.untagged_responders,"snapshot":snapshot,"cwd":saved.cwd,"mounts":saved.mounts,"legacy":handle.legacy,"active":live.view.active,"approvals":live.view.approvals,"questions":live.view.questions,"next_steps":live.view.next_steps,"streams":live.view.streams,"activity":live.view.activity,"progress":progress,"plan":handle.plan.load(Ordering::SeqCst),"recovery_seq":*seq,"assistantTaskId":execution.map(|e|e.task_id),"runId":handle.task_run_id.lock().unwrap().clone(),"runner": runner,"roomRevision":handle.observation_revision.load(Ordering::SeqCst),"hostNow":runner_runtime::now()}))
+        Ok(serde_json::json!({"untagged_responders":snapshot.untagged_responders,"snapshot":snapshot,"cwd":saved.cwd,"mounts":saved.mounts,"legacy":handle.legacy,"active":live.view.active,"approvals":live.view.approvals,"questions":live.view.questions,"next_steps":live.view.next_steps,"streams":live.view.streams,"activity":live.view.activity,"progress":progress,"plan":handle.plan.load(Ordering::SeqCst),"recovery_seq":*seq,"assistantTaskId":execution.map(|e|e.task_id),"assistantOwner":assistant_owner,"runId":handle.task_run_id.lock().unwrap().clone(),"runner": runner,"roomRevision":handle.observation_revision.load(Ordering::SeqCst),"hostNow":runner_runtime::now()}))
 
     }
 

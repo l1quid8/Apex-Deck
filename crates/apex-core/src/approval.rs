@@ -261,7 +261,7 @@ pub struct ApprovalDesk {
     next: AtomicU64,
     /// "Always allow" answers, oldest first.
     always: Mutex<Vec<AllowedRule>>,
-    /// Questions waiting for words, not a yes or no. Ids share `next`.
+    /// Questions waiting for words, not a yes or no.
     asking: Waiting<Answer>,
     /// What a bot is told when its plan is approved, by card id.
     plan_notes: Mutex<HashMap<String, String>>,
@@ -321,7 +321,13 @@ impl ApprovalDesk {
     /// question is dropped (stop, or the desk goes away) the receiver gets
     /// an error, which callers show as dropped and tell the bot was skipped.
     pub fn open_question_for(&self, participant: ParticipantId) -> (String, oneshot::Receiver<Answer>) {
-        let id = format!("ask-{}", self.next.fetch_add(1, Ordering::SeqCst) + 1);
+        // A delayed phone notification can outlive this desk and its room.
+        static NEXT_QUESTION: AtomicU64 = AtomicU64::new(0);
+        static PROCESS_EPOCH: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| {
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        });
+        let sequence = NEXT_QUESTION.fetch_add(1, Ordering::Relaxed);
+        let id = format!("ask-{:x}-{:x}-{sequence:x}", *PROCESS_EPOCH, std::process::id());
         let (sender, receiver) = oneshot::channel();
         self.asking.lock().unwrap().insert(id.clone(), (Some(participant), sender));
         (id, receiver)

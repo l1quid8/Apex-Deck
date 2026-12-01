@@ -9,6 +9,11 @@ let terminalCache: TerminalCache = {};
 export function readTerminalCache(): TerminalCache { return terminalCache; }
 export function writeTerminalCache(next: TerminalCache): void { terminalCache = next; }
 
+export const closedKey = (id: string) => `apex-deck.phone.closed-terminals.${id}`;
+export function readClosed(machineId: string): Set<string> {
+  try { return new Set(JSON.parse(localStorage.getItem(closedKey(machineId)) ?? "[]") as string[]); } catch { return new Set(); }
+}
+
 export function appendTail(current: string, chunk: string, byteLimit = 8192): string {
   let text = current + chunk;
   let bytes = 0;

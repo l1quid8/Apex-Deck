@@ -51,6 +51,7 @@ function fixture(storage = new Map(), options = {}) {
     queue: () => q,
     participants: () => [{ id: "null", display_name: "Null" }],
     roomTitle: options.roomTitle,
+    personalAssistant: options.personalAssistant,
     onScreen: () => screen,
     storage: {
       getItem: (k) => storage.get(k) ?? null,
@@ -127,6 +128,51 @@ test("call transcripts target chosen agent; leaving preserves turn and releases 
   assert.equal(f.stopped.length, 0);
   assert.deepEqual(f.awake, [true, false]);
   assert.ok(f.closed.some((x) => x[1] === "app left the screen"));
+});
+test("Alfred calls post to the authenticated personal conversation and end when its identity changes", async () => {
+  const roomId = "assistant:alfred";
+  const spoken = [];
+  let record = { hostId: "authenticated-host", id: "alfred", profile: { voice: "bf_emma" }, messages: [], events: [] };
+  const f = fixture(new Map(), {
+    personalAssistant: (host, room) => host === "h" && room === roomId ? {
+      name: "Alfred",
+      assistant: record,
+      offline: false,
+      sendRequest: async (text, request) => {
+        spoken.push([text, request]);
+        record = { ...record, events: [{ id: "reply", state: "done" }],
+          messages: [{ id: "message", eventId: "reply", role: "assistant", kind: "chat", text: "I can check the build." }] };
+        return { eventId: "reply" };
+      },
+      cancelReply: async () => {},
+    } : null,
+  });
+  f.host.backend.call = async (command, args) => {
+    assert.equal(command, "personal_get");
+    assert.deepEqual(args, { assistantId: "alfred" });
+    return record;
+  };
+  assert.deepEqual(f.voice.candidates("another-machine", roomId), []);
+  const [candidate] = f.voice.candidates("h", roomId);
+  await f.voice.controller.start(candidate);
+  try {
+    assert.equal(f.sent.find((entry) => entry.type === "start").voice, "bf_emma");
+    f.event({ type: "ready", voices: ["bf_emma"] });
+    f.event({ type: "transcript", utteranceId: "u", text: "check the build" });
+    await tick();
+    assert.equal(spoken[0][0], "check the build");
+    assert.ok(spoken[0][1]);
+    assert.deepEqual(f.posts, []);
+    assert.ok(f.sent.some((entry) => entry.type === "speak" && entry.text === "I can check the build."));
+
+    record = { ...record, hostId: "replacement-host" };
+    f.voice.checkPersonalScope();
+    await tick();
+    assert.equal(f.voice.controller.getState().status, "off");
+    assert.ok(f.closed.some((entry) => entry[1] === "assistant unavailable"));
+  } finally {
+    await f.voice.controller.end();
+  }
 });
 test("settings aliases survive recreation and warm only previously called hosts", async () => {
   const f = fixture();

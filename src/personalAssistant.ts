@@ -10,7 +10,7 @@ import type { AssistantLook, AssistantProjectBinding } from "./assistantIdentity
 import type { ProjectMemoryApi } from "./projectMemory.ts";
 
 export type PersonalLegacyMarker = { sourceSha256: string; importedAtMs: number; originalId?: string; originalStatus?: string; verified: false };
-export type PersonalMessage = { id: string; role: "human" | "assistant" | "system"; kind: "chat" | "approval" | "result" | "update" | "helper" | "notice" | "delegation_failed"; text: string; at: number; taskId?: string; eventId?: string; reactions?: string[]; legacy?: PersonalLegacyMarker };
+export type PersonalMessage = { id: string; role: "human" | "assistant" | "system"; kind: "chat" | "approval" | "result" | "update" | "helper" | "notice" | "delegation_failed"; text: string; at: number; taskId?: string; eventId?: string; reactions?: string[]; legacy?: PersonalLegacyMarker; stepCount?: number; nextSteps?: string[] };
 export type ToolClass = "read" | "write" | "send" | "spend";
 /** Dot's four rule choices: do it without asking, only when I say so, ask first, hand it to me. */
 export type ActionMode = "auto" | "onRequest" | "ask" | "handOff";
@@ -44,7 +44,7 @@ export type Fact = {
   legacy?: PersonalLegacyMarker;
 };
 export type Schedule = { id: string; goal: string; argv: string[]; everyMs?: number; dailyAt?: string; nextAt?: number; status: "proposed" | "active" | "cancelled"; createdAt: number; lastTaskId?: string; runs: number; paramsHash: string; decision?: PersonalDecision };
-export type Notice = { id: string; text: string; taskId?: string; urgent: boolean; at: number; deliverAt: number; deliveredAt?: number; seenAt?: number; fingerprint: string };
+export type Notice = { id: string; text: string; taskId?: string; question?: import("./phone/alfredQuestion").AlfredQuestionTarget; urgent: boolean; at: number; deliverAt: number; deliveredAt?: number; seenAt?: number; fingerprint: string };
 export type CostEntry = { at: number; purpose: "reply" | "helper" | "summary" | "check" | "avatar"; kind: "text" | "image" | "audio" | "video" | "tool"; source: "reported" | "estimated" | "unknown"; micros?: number; inputTokens?: number; outputTokens?: number; bytesOut: number; endpoint: string };
 export type StandingRule = { id: string; text: string; class: ToolClass; mode: ActionMode; createdAt: number };
 export type AssistantCapability = 'conversationRead' | 'fileRead' | 'statusRead' | 'threadCreate' | 'threadOrganize' | 'threadArchive' | 'threadTrash' | 'threadDelete' | 'participantAdd' | 'participantRemove' | 'agentAssign' | 'agentMessage' | 'workPause' | 'workResume' | 'fileEdit' | 'commandRun' | 'browserUse' | 'computerUse' | 'spend' | 'publish' | 'approvalDelegate';
@@ -117,6 +117,8 @@ export type PersonalWorkspaceConfigure = {
 export type PersonalLane = {
   /** Host-qualified keys for composer drafts and attachment ownership. */
   ref?: import("./assistantIdentity.ts").AssistantRef;
+  /** Phone/desktop transport route for the authenticated host in ref. */
+  routeHostId?: string;
   draftKey?: string;
   attachmentKey?: string;
   currentThread?: { id: string; title: string; project?: {hostId:string;cwd:string} };
@@ -129,6 +131,7 @@ export type PersonalLane = {
   setUp?: () => Promise<void>;
   designRoute?: string;
   send(text: string, design?: import("./designContext").CapturedDesign): Promise<void>;
+  readSteps?(eventId: string): Promise<import("./types").ReplySteps | null>;
   answerResponsibility?(messageId: string, text: string): Promise<void>;
   handoffSelect?(draft: PendingHandoff, selection: HandoffSelection): Promise<HandoffSelectReceipt>;
   handoffOptions?(draftId: string): Promise<HandoffOptions>;

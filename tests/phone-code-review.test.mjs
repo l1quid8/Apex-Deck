@@ -12,7 +12,8 @@ test("phone More filters tiles and opens an attention PR on the selected machine
   const fixture = `<html><meta name="viewport" content="width=device-width,initial-scale=1"><div id="root"></div>
     <script type="module">
     import React from 'react'; import {createRoot} from 'react-dom/client';
-    import {PhoneMore, PhoneCodeReview} from '/src/phone/PhoneCodeReview.tsx';
+    import {PhoneMore} from '/src/phone/PhoneMore.tsx';
+    import {PhoneCodeReview} from '/src/phone/PhoneCodeReview.tsx';
     import '/src/styles.css'; import '/src/phone/phone.css';
     const projects = ['local', 'server'].map(hostId => ({id:hostId, hostId, name:'Repo', path:'/repo'}));
     const hosts = ['local', 'server'].map(id => ({machine:{id, name:id}, backend:{call:async cmd => {

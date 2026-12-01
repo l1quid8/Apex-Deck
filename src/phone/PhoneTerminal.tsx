@@ -7,7 +7,7 @@ import type { PtySummary } from "../backend";
 import type { PhoneHost } from "../phoneBackend";
 import { nextTitle } from "../terminalTitle";
 import { copyText } from "../copyText";
-import { age, appendTail, askLine, arrowCode, controlCode, dotState, fromPhone, groupForSheet, isYesNo, lastLine, nextDotChange, questionText, readTerminalCache, stripAnsi, stripOrder, swipeIntent, writeTerminalCache, type PhoneTerminal as PhoneTerminalInfo } from "./phoneTerminals";
+import { age, appendTail, askLine, arrowCode, controlCode, dotState, fromPhone, groupForSheet, isYesNo, lastLine, nextDotChange, questionText, closedKey, readClosed, readTerminalCache, stripAnsi, stripOrder, swipeIntent, writeTerminalCache, type PhoneTerminal as PhoneTerminalInfo } from "./phoneTerminals";
 import { copyLastOutput, endTerminal, renameTerminal, resizePhoneTerminal } from "./terminalActions";
 import { Check, ChevronDown, Plus, X } from "./icons";
 
@@ -20,7 +20,6 @@ type Props = {
   /** Whether a terminal is open, so the header can show ‹ Code instead of the Code title. */
   onViewingChange?: (viewing: boolean) => void;
 };
-const closedKey = (id: string) => `apex-deck.phone.closed-terminals.${id}`;
 const dotText: Record<string, string> = { ask: "Needs an answer", run: "Running", idle: "Idle", fail: "Failed", ended: "Finished" };
 /** The Code home lists this many of the machine's terminals; See all has the rest. */
 const HOME_ROWS = 8;
@@ -105,9 +104,6 @@ export function PhoneTerminal({ host, hosts, name, cwd, openSwitcher, resumeSign
   }, [dotDue]);
   useEffect(() => { selectedStrip.current?.scrollIntoView({ block: "nearest", inline: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }); }, [terminal?.id]);
 
-  function readClosed(machineId: string): Set<string> {
-    try { return new Set(JSON.parse(localStorage.getItem(closedKey(machineId)) ?? "[]") as string[]); } catch { return new Set(); }
-  }
   function closeLocally(item: PhoneTerminalInfo) {
     const closed = readClosed(item.machineId); closed.add(item.id);
     try { localStorage.setItem(closedKey(item.machineId), JSON.stringify([...closed])); } catch { /* memory still hides until navigation */ }

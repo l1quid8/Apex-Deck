@@ -2188,19 +2188,25 @@ mod approver_tests {
         let approver = RoomApprover { desk: &desk, id: &id, on_event: &sink };
         let asked = vec![Question { header: "DB".into(), question: "Which\u{200b} one?".into(), options: vec![QuestionOption { label: "SQLite".into(), description: String::new() }], multi_select: false }];
         let (answer, answered) = futures::executor::block_on(async {
-            futures::join!(approver.ask(asked), async { desk.answer("ask-1", Answer::Answered(vec![vec!["SQLite".into()]])) })
+            futures::join!(approver.ask(asked), async {
+                let request = match &events.lock().unwrap()[0] {
+                    RoomEvent::QuestionRequested { request, .. } => request.clone(),
+                    event => panic!("expected a question, got {event:?}"),
+                };
+                desk.answer(&request, Answer::Answered(vec![vec!["SQLite".into()]]))
+            })
         });
         assert!(answered);
         assert_eq!(answer, Answer::Answered(vec![vec!["SQLite".into()]]));
         let events = events.into_inner().unwrap();
-        match &events[0] {
+        let request = match &events[0] {
             RoomEvent::QuestionRequested { request, questions, .. } => {
-                assert_eq!(request, "ask-1");
                 assert_eq!(questions[0].question, "Which one?", "cleaned before anyone sees it");
+                request.clone()
             }
             other => panic!("expected a question, got {other:?}"),
-        }
-        assert_eq!(events[1], RoomEvent::QuestionResolved { id: id.clone(), request: "ask-1".into(), end: QuestionEnd::Answered, answers: vec![vec!["SQLite".into()]] });
+        };
+        assert_eq!(events[1], RoomEvent::QuestionResolved { id: id.clone(), request, end: QuestionEnd::Answered, answers: vec![vec!["SQLite".into()]] });
         assert_eq!(events.len(), 2);
     }
 

@@ -1,0 +1,142 @@
+.ph-app .alfred-memory {
+  position: fixed;
+  inset: 0;
+  box-sizing: border-box;
+  width: 100%;
+  height: var(--ph-height, 100dvh);
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: max(8px, env(safe-area-inset-top)) 16px max(12px, env(safe-area-inset-bottom));
+  overflow: hidden;
+  border: 0;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.alfred-memory > .personal-panels {
+  height: 100%;
+  font-size: 15px;
+  gap: 10px;
+}
+
+.alfred-memory-header {
+  display: grid;
+  grid-template-columns: 44px 1fr 44px;
+  align-items: center;
+  gap: 8px;
+}
+
+.alfred-memory-header h1 {
+  margin: 0;
+  text-align: center;
+  font-size: 20px;
+}
+
+.alfred-memory-back {
+  display: grid;
+  width: 44px;
+  height: 44px;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--panel);
+  color: inherit;
+}
+
+.alfred-memory-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  background: var(--panel);
+}
+
+.alfred-memory-tabs button {
+  min-height: 44px;
+  padding: 4px;
+  border: 0;
+  border-radius: 18px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+}
+
+.alfred-memory-tabs button[aria-selected="true"] {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.alfred-memory .personal-panels-body {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  padding: 2px 0 12px;
+}
+
+.alfred-memory .personal-panels-body :is(button, input, select, summary) {
+  min-height: 44px;
+  max-width: 100%;
+}
+
+.alfred-memory .personal-panels-muted {
+  font-size: 13px;
+}
+
+.alfred-memory .assistant-memory-controls {
+  flex-wrap: wrap;
+}
+
+.alfred-memory .assistant-memory-controls > select {
+  min-width: 0;
+}
+
+.alfred-memory .assistant-panel-subtitle,
+.alfred-memory .assistant-memory-scope-info {
+  margin-bottom: 10px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.alfred-memory .assistant-memory-controls {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.alfred-memory .assistant-memory-search {
+  box-sizing: border-box;
+  width: 100%;
+  margin-bottom: 12px;
+}
+
+.alfred-memory .assistant-memory-note {
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--panel);
+}
+
+.alfred-memory .assistant-memory-title button {
+  margin-left: auto;
+}
+
+.alfred-memory-permissions {
+  margin: 4px 0 16px;
+  padding: 0 0 4px;
+  border-bottom: 1px solid var(--line);
+}
+
+.alfred-memory-permissions > summary {
+  align-content: center;
+  cursor: pointer;
+}
+
+.alfred-memory-permissions > section > h4:first-child {
+  display: none;
+}

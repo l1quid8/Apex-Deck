@@ -60,6 +60,7 @@ pub mod personal_worker;
 pub mod personal_handoff;
 pub mod assistant_handoff_reply;
 mod personal_task_lifecycle;
+mod personal_questions;
 mod personal_todos;
 mod personal_archive;
 mod personal_voice;

@@ -1,5 +1,6 @@
 /* The action row sits under the bubble, outside its border, like a thread message. */
-.apex-agent-all .assistant-chat-transcript > .apex-agent-message-row {
+.apex-agent-all .assistant-chat-transcript > .apex-agent-message-row,
+.apex-agent-dot .assistant-entry-group > .apex-agent-message-row {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -11,7 +12,8 @@
   border: 0;
   background: transparent;
 }
-.apex-agent-all .assistant-chat-transcript > .apex-agent-message-row.human {
+.apex-agent-all .assistant-chat-transcript > .apex-agent-message-row.human,
+.apex-agent-dot .assistant-entry-group > .apex-agent-message-row.human {
   align-self: flex-end;
   align-items: flex-end;
 }
@@ -70,5 +72,6 @@
   .apex-agent-message-actions .msg-action { min-width: 36px; height: 36px; }
 }
 @media (max-width: 380px) {
-  .apex-agent-all .assistant-chat-transcript > .apex-agent-message-row { max-width: 100%; }
+  .apex-agent-all .assistant-chat-transcript > .apex-agent-message-row,
+  .apex-agent-dot .assistant-entry-group > .apex-agent-message-row { max-width: 100%; }
 }

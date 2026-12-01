@@ -4,12 +4,12 @@ import { workspaceHost } from "../hostSession";
 import type { PhoneHost } from "../phoneBackend";
 import { getCachedReviewQueue, getReviewAttention, useReviewAttention } from "../reviewQueue";
 import type { Workspace } from "../types";
-import { CheckCircle, ChevronRight, Command, Folder, GitBranch, Terminal } from "./icons";
+import { ChevronRight } from "./icons";
 
-type Project = { key: string; host: PhoneHost; workspace: Workspace };
+export type ReviewProject = { key: string; host: PhoneHost; workspace: Workspace };
 
-function reviewProjects(hosts: PhoneHost[], workspaces: Workspace[]): Project[] {
-  const projects: Project[] = [];
+export function reviewProjects(hosts: PhoneHost[], workspaces: Workspace[]): ReviewProject[] {
+  const projects: ReviewProject[] = [];
   for (const workspace of workspaces) {
     if (workspace.hidden || !workspace.path) continue;
     const host = hosts.find(host => host.machine.id === workspaceHost(workspace));
@@ -21,51 +21,23 @@ function reviewProjects(hosts: PhoneHost[], workspaces: Workspace[]): Project[] 
   return projects;
 }
 
-function AttentionSubscription({ project, changed }: { project: Project; changed(): void }) {
+export function ReviewAttentionSubscription({ project, changed }: { project: ReviewProject; changed(): void }) {
   const count = useReviewAttention(project.host.backend, project.workspace.path);
   useEffect(changed, [count, changed]);
   return null;
 }
 
-const destinations = [
-  ["agents", "Agents", Command],
-  ["code", "Code", Terminal],
-  ["tasks", "Tasks", CheckCircle],
-  ["library", "Library", Folder],
-  ["review", "Code Review", GitBranch],
-] as const;
-
-export function PhoneMore({ hosts, workspaces, covered, onOpen }: {
-  hosts: PhoneHost[]; workspaces: Workspace[]; covered: boolean;
-  onOpen(tab: typeof destinations[number][0]): void;
+export function ReviewAttentionWatch({ hosts, workspaces, onAttention }: {
+  hosts: PhoneHost[]; workspaces: Workspace[]; onAttention(needsAttention: boolean): void;
 }) {
-  const [query, setQuery] = useState("");
-  const [, changed] = useReducer(value => value + 1, 0);
+  const [tick, changed] = useReducer(value => value + 1, 0);
   const projects = reviewProjects(hosts, workspaces);
-  const counts = projects.map(({ host, workspace }) => getReviewAttention(host.backend, workspace.path));
-  const total = counts.reduce<number>((sum, count) => sum + (count ?? 0), 0);
-  const partial = counts.includes(undefined);
-  const queryText = query.trim().toLowerCase();
-  const tiles = destinations.filter(([tab, name]) => {
-    const words = tab === "review" ? name + " awaiting review needs attention pull requests" : name;
-    return words.toLowerCase().includes(queryText);
-  });
-  return <main className="ph-content ph-more" inert={covered}>
-    <input type="search" className="ph-search" placeholder="Search More" aria-label="Search More" value={query}
-      onChange={event => setQuery(event.target.value)} />
-    <div className="ph-more-grid">
-      {tiles.map(([tab, label, Icon]) =>
-        <button type="button" key={tab} onClick={() => onOpen(tab)}>
-          <Icon size={22} /><strong>{label}</strong>
-          {tab === "review" && <small>{total > 0 ? `${partial ? "At least " : ""}${total} awaiting review` : "Project pull requests"}</small>}
-        </button>)}
-    </div>
-    {!tiles.length && <p className="ph-intro">No matching sections.</p>}
-    {projects.map(project => <AttentionSubscription key={project.key} project={project} changed={changed} />)}
-  </main>;
+  const needsAttention = projects.some(({ host, workspace }) => (getReviewAttention(host.backend, workspace.path) ?? 0) > 0);
+  useEffect(() => { onAttention(needsAttention); }, [needsAttention, onAttention, tick]);
+  return <>{projects.map(project => <ReviewAttentionSubscription key={project.key} project={project} changed={changed} />)}</>;
 }
 
-function ProjectRow({ project, onOpen }: { project: Project; onOpen(): void }) {
+function ProjectRow({ project, onOpen }: { project: ReviewProject; onOpen(): void }) {
   const count = useReviewAttention(project.host.backend, project.workspace.path);
   return <button type="button" className="ph-srow" onClick={onOpen}>
     <span className="ph-grow"><strong>{project.workspace.name}</strong><small>{project.workspace.path}</small></span>

@@ -1,4 +1,5 @@
 import type { Backend } from "../backend.ts";
+import type { PersonalAssistantRecord, PersonalLane } from "../personalAssistant.ts";
 import type { ParticipantQueues } from "../turnQueue.ts";
 import {
   createVoiceController,
@@ -11,6 +12,7 @@ import { connectServerVoice } from "../voice/serverClient.ts";
 import { openVoiceAudio } from "../voice/audio.ts";
 import { preferenceFor, readVoiceSettings, voiceFor } from "../voice/settings.ts";
 import { createThreadVoiceBridge } from "../voice/threadBridge.ts";
+import { createPersonalVoiceBridge } from "../voice/personalBridge.ts";
 import { machineVoice, type PhoneTouched } from "./machineVoice.ts";
 import type { CallLook } from "../voice/callView.ts";
 import type {
@@ -39,6 +41,7 @@ export interface PhoneVoiceDeps {
     roomId: string,
   ): readonly { id: string; display_name: string; media?: unknown; voice?: string | null }[];
   roomTitle?(hostId: string, roomId: string): string | undefined;
+  personalAssistant?(hostId: string, roomId: string): PersonalLane | null;
   onScreen(hostId: string, roomId: string): boolean;
   storage: Pick<Storage, "getItem" | "setItem">;
   keepAwake(on: boolean): void;
@@ -73,6 +76,7 @@ export interface PhoneVoice {
     error: unknown,
   ): void;
   threadOpened(hostId: string, roomId: string): void;
+  checkPersonalScope(): void;
   leftScreen(): void;
 }
 export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
@@ -131,6 +135,8 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
   );
   const warm = new Map<string, number>(),
     bridges = new Map<string, ReturnType<typeof createThreadVoiceBridge>>();
+  let personalBridge: { scope: CallScope; bridge: ReturnType<typeof createPersonalVoiceBridge> } | undefined;
+  let personalSession: { scope: CallScope; owner: string | undefined } | undefined;
   const listeners = new Set<() => void>();
   let weak = false,
     attention = false,
@@ -142,8 +148,18 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
     if (!h) throw Error("This machine is no longer paired");
     return h;
   };
-  const candidates = (hostId: string, roomId: string): VoiceCandidate[] =>
-    deps
+  const candidates = (hostId: string, roomId: string): VoiceCandidate[] => {
+    if (deps.personalAssistant && roomId.startsWith("assistant:")) {
+      const lane = deps.personalAssistant(hostId, roomId);
+      const record = lane?.assistant;
+      if (!lane || !record || lane.offline || !lane.sendRequest || !lane.cancelReply) return [];
+      return [{
+        hostId, roomId, roomTitle: lane.name, participantId: record.id,
+        profileId: roomId, name: lane.name, agentVoice: record.profile?.voice,
+        aliases: preferenceFor(settingsFor(hostId), hostId, roomId, roomId, record.id).aliases,
+      }];
+    }
+    return deps
       .participants(hostId, roomId)
       .filter((p) => !p.media)
       .map((p) => ({
@@ -157,7 +173,8 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
         aliases: preferenceFor(settingsFor(hostId), hostId, p.id, roomId, p.id)
           .aliases,
       }));
-  const bridge = (scope: CallScope) => {
+  };
+  const threadBridge = (scope: CallScope) => {
     const key = JSON.stringify([scope.hostId, scope.roomId, scope.participantId]);
     let made = bridges.get(key);
     if (made) return made;
@@ -181,6 +198,29 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
     });
     bridges.set(key, made);
     return made;
+  };
+  const sameScope = (a: CallScope, b?: CallScope) =>
+    a.hostId === b?.hostId && a.roomId === b.roomId && a.participantId === b.participantId;
+  const bridge = (scope: CallScope) => {
+    if (!deps.personalAssistant || !scope.roomId.startsWith("assistant:")) return threadBridge(scope);
+    if (personalBridge && sameScope(personalBridge.scope, scope)) return personalBridge.bridge;
+    const lane = deps.personalAssistant(scope.hostId, scope.roomId);
+    const record = lane?.assistant;
+    if (!lane || !record || lane.offline || record.id !== scope.participantId || !lane.sendRequest || !lane.cancelReply)
+      throw Error("This assistant is unavailable.");
+    const owner = record.hostId;
+    const delivery = createPersonalVoiceBridge({
+      scope, recordHostId: owner,
+      send: lane.sendRequest,
+      stop: lane.cancelReply,
+      read: () => {
+        if (deps.personalAssistant!(scope.hostId, scope.roomId)?.assistant?.hostId !== owner)
+          throw Error("Assistant voice identity changed");
+        return host(scope.hostId).backend.call<PersonalAssistantRecord>("personal_get", { assistantId: scope.participantId });
+      },
+    });
+    personalBridge = { scope, bridge: delivery };
+    return delivery;
   };
   const focus = (s: CallScope) => {
     if (!deps.onScreen(s.hostId, s.roomId)) {
@@ -238,15 +278,17 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
         return s ? candidates(s.hostId, s.roomId) : [];
       },
       bridge,
-      voice: (s) =>
-        voiceFor(
+      voice: (s) => {
+        const candidate = candidates(s.hostId, s.roomId).find((p) => p.participantId === s.participantId);
+        return voiceFor(
           settingsFor(s.hostId),
           s.hostId,
-          s.participantId,
+          candidate?.profileId ?? s.participantId,
           s.roomId,
           s.participantId,
-          deps.participants(s.hostId, s.roomId).find((p) => p.id === s.participantId)?.voice,
-        ),
+          candidate?.agentVoice,
+        );
+      },
       silence: () => {
         const s = local.getState().scope;
         return (s ? settingsFor(s.hostId) : settings).silenceMs;
@@ -288,6 +330,18 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
   controller.subscribe(() => {
     const s = controller.getState(),
       on = !["off", "error", "setup"].includes(s.status);
+    if (personalBridge && (!on || !sameScope(personalBridge.scope, s.scope))) {
+      personalBridge.bridge.dispose();
+      personalBridge = undefined;
+    }
+    if (deps.personalAssistant && on && s.scope?.roomId.startsWith("assistant:")) {
+      if (!personalSession || !sameScope(personalSession.scope, s.scope)) {
+        const owner = deps.personalAssistant(s.scope.hostId, s.scope.roomId)?.assistant?.hostId;
+        personalSession = { scope: s.scope, owner };
+      }
+    } else {
+      personalSession = undefined;
+    }
     if (on !== awake) {
       awake = on;
       deps.keepAwake(on);
@@ -337,7 +391,14 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
       };
     },
     failed: (hostId, roomId, participantId, id, error) =>
-      bridge({ hostId, roomId, participantId }).fail(id, error),
+      threadBridge({ hostId, roomId, participantId }).fail(id, error),
+    checkPersonalScope: () => {
+      if (!personalSession) return;
+      const { scope, owner } = personalSession;
+      const record = deps.personalAssistant?.(scope.hostId, scope.roomId)?.assistant;
+      if (!record || record.id !== scope.participantId || record.hostId !== owner)
+        void controller.end("assistant unavailable");
+    },
     threadOpened: (id, room) => {
       const s = controller.getState().scope;
       if (s?.hostId === id && s.roomId === room) {

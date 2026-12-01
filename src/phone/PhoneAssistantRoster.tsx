@@ -12,7 +12,7 @@ import type { usePersonalAssistants } from "../usePersonalAssistants";
 import "../assistant-workspace.css";
 
 type Collection = ReturnType<typeof usePersonalAssistants>;
-type EditorTarget = { routeId: string; hostId: string; assistant?: AssistantRef };
+export type EditorTarget = { routeId: string; hostId: string; assistant?: AssistantRef };
 const emptyProfiles: ParticipantConfig[] = [];
 
 export function PhoneAssistantRoster({ collection, hosts, onOpen }: {
@@ -21,34 +21,8 @@ export function PhoneAssistantRoster({ collection, hosts, onOpen }: {
   onOpen(): void;
 }) {
   const [target, setTarget] = useState<EditorTarget | null>(null);
-  const route = collection.hosts.find(h => h.routeHostId === target?.routeId && h.hostId === target?.hostId);
-  const backend = hosts.find(h => h.machine.id === route?.routeHostId)?.backend;
-  const [snapshot, setSnapshot] = useState<{ backend: typeof backend; profiles: ParticipantConfig[]; projects: Workspace[] }>();
-  const [problem, setProblem] = useState("");
   const [restoreError, setRestoreError] = useState("");
-  useEffect(() => {
-    let active = true;
-    setProblem("");
-    if (backend && target) {
-      const owner = target.hostId;
-      void Promise.all([backend.sessionLoad(), backend.call<ProjectMonitor[]>("monitor_list")])
-        .then(([session, monitors]) => {
-          if (!active) return;
-          const owned = (session?.workspaces ?? []).filter(p => !p.hostId || p.hostId === "local" || p.hostId === owner);
-          const projects = owned.filter(p => !p.hidden);
-          for (const monitor of monitors) {
-            if (monitor.hostId !== owner && monitor.hostId !== "local") continue;
-            if (owned.some(p => p.id === monitor.workspaceId)) continue;
-            projects.push({ id: monitor.workspaceId, name: monitor.cwd.split(/[/\\]/).filter(Boolean).pop() ?? monitor.cwd, path: monitor.cwd, hostId: owner });
-          }
-          setSnapshot({ backend, profiles: session?.profiles ?? emptyProfiles, projects });
-        }).catch(error => { if (active) setProblem(String(error)); });
-    }
-    return () => { active = false; };
-  }, [backend, target]);
   const open = (ref: AssistantRef) => { collection.select(ref); setTarget(null); onOpen(); };
-  const editing = target?.assistant ? collection.lane(target.assistant) : null;
-  const available = route?.state === "ready" || route?.state === "empty";
   return <>
     <div className="ph-section">Your assistants</div>
     <div className="ph-list">
@@ -81,7 +55,44 @@ export function PhoneAssistantRoster({ collection, hosts, onOpen }: {
       }}>Restore {row.name} on {row.hostName}</button>)}
       {restoreError && <p role="alert">{restoreError}</p>}
     </details>}
-    {target && <AssistantCreationDialog title={target.assistant ? "Assistant settings" : "Add a teammate"} onClose={() => setTarget(null)}>
+    {target && <PhoneAssistantEditor target={target} collection={collection} hosts={hosts} onOpen={open} onClose={() => setTarget(null)} />}
+  </>;
+}
+
+export function PhoneAssistantEditor({ target, collection, hosts, onOpen, onClose }: {
+  target: EditorTarget;
+  collection: Collection;
+  hosts: PhoneHost[];
+  onOpen(ref: AssistantRef): void;
+  onClose(): void;
+}) {
+  const route = collection.hosts.find(h => h.routeHostId === target.routeId && h.hostId === target.hostId);
+  const backend = hosts.find(h => h.machine.id === route?.routeHostId)?.backend;
+  const [snapshot, setSnapshot] = useState<{ backend: typeof backend; profiles: ParticipantConfig[]; projects: Workspace[] }>();
+  const [problem, setProblem] = useState("");
+  useEffect(() => {
+    let active = true;
+    setProblem("");
+    if (backend) {
+      const owner = target.hostId;
+      void Promise.all([backend.sessionLoad(), backend.call<ProjectMonitor[]>("monitor_list")])
+        .then(([session, monitors]) => {
+          if (!active) return;
+          const owned = (session?.workspaces ?? []).filter(p => !p.hostId || p.hostId === "local" || p.hostId === owner);
+          const projects = owned.filter(p => !p.hidden);
+          for (const monitor of monitors) {
+            if (monitor.hostId !== owner && monitor.hostId !== "local") continue;
+            if (owned.some(p => p.id === monitor.workspaceId)) continue;
+            projects.push({ id: monitor.workspaceId, name: monitor.cwd.split(/[/\\]/).filter(Boolean).pop() ?? monitor.cwd, path: monitor.cwd, hostId: owner });
+          }
+          setSnapshot({ backend, profiles: session?.profiles ?? emptyProfiles, projects });
+        }).catch(error => { if (active) setProblem(String(error)); });
+    }
+    return () => { active = false; };
+  }, [backend, target]);
+  const editing = target.assistant ? collection.lane(target.assistant) : null;
+  const available = route?.state === "ready" || route?.state === "empty";
+  return <AssistantCreationDialog title={target.assistant ? "Assistant settings" : "Add a teammate"} onClose={onClose}>
       {!backend || !available || (target.assistant && !editing) ? <p role="alert">Reconnect the assistant’s machine to continue.</p>
         : problem ? <p role="alert">{problem}</p>
         : snapshot?.backend !== backend ? <p role="status">Loading this machine…</p>
@@ -94,8 +105,7 @@ export function PhoneAssistantRoster({ collection, hosts, onOpen }: {
               if (brief) prefillAssistantComposer(assistantIdentityKey(ref), brief);
               return ref;
             }}
-            onArchived={() => setTarget(null)}
-            onSaved={ref => { if (ref) open(ref); else setTarget(null); }} />}
-    </AssistantCreationDialog>}
-  </>;
+            onArchived={onClose}
+            onSaved={ref => { if (ref) onOpen(ref); else onClose(); }} />}
+    </AssistantCreationDialog>;
 }
