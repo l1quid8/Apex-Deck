@@ -2958,6 +2958,54 @@ mod tests {
     }
 
     #[test]
+    fn grok_foreground_launch_accepts_run_in_background_and_text_result() {
+        let fixture = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"spawn_subagent","input":{"description":"Count lines","prompt":"Count lines in a.txt","run_in_background":false}}]}}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Helper text."}}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"child","name":"read_file","input":{}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","is_error":false,"content":"{\"type\":\"Text\",\"text\":\"The line count is 4\"}"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Parent reply."}]}}
+"#;
+        let (steps, outcome) = read(OutputFormat::GrokStream, &[fixture]);
+        let all = work(&steps);
+        assert_eq!(step(&all, "child").parent.as_deref(), Some("a"));
+        let helper = step(&all, "a");
+        assert_eq!(helper.status, StepStatus::Done);
+        assert_eq!(helper.output.as_deref(), Some("The line count is 4"));
+        assert_eq!(text(&steps), "Parent reply.");
+        assert_eq!(outcome.text, "Parent reply.");
+    }
+
+    #[test]
+    fn grok_overlapping_helpers_leave_unattributed_activity_top_level() {
+        let foreground_pair = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"spawn_subagent","input":{"description":"Alpha","prompt":"Check A","background":false}},{"type":"tool_use","id":"b","name":"spawn_subagent","input":{"description":"Bravo","prompt":"Check B","run_in_background":false}}]}}
+"#;
+        let background_then_foreground = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"spawn_subagent","input":{"description":"Alpha","prompt":"Check A","run_in_background":true}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"{\"type\":\"Text\",\"text\":\"Subagent started in background.\\nsubagent_id: child-a\"}"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b","name":"spawn_subagent","input":{"description":"Bravo","prompt":"Check B","run_in_background":false}}]}}
+"#;
+        let overlap = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Unattributed text."}}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"ambiguous","name":"read_file","input":{}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"ambiguous","content":"File read."},{"type":"tool_result","tool_use_id":"b","is_error":false,"content":"Check B passed."}]}}
+{"type":"result","result":"Parent reply."}
+"#;
+        for (launches, scenario) in [
+            (foreground_pair, "two foreground helpers"),
+            (background_then_foreground, "background and foreground helpers"),
+        ] {
+            let (steps, outcome) = read(OutputFormat::GrokStream, &[launches, overlap]);
+            let all = work(&steps);
+            assert_eq!(step(&all, "a").status, StepStatus::Running, "{scenario}");
+            let helper = step(&all, "b");
+            assert_eq!(helper.parent, None, "{scenario}");
+            assert_eq!(helper.status, StepStatus::Done, "{scenario}");
+            assert_eq!(helper.output.as_deref(), Some("Check B passed."), "{scenario}");
+            assert_eq!(step(&all, "ambiguous").parent, None, "{scenario}");
+            assert_eq!(text(&steps), "Unattributed text.", "{scenario}");
+            assert_eq!(outcome.text, "Parent reply.", "{scenario}");
+        }
+    }
+
+    #[test]
     fn grok_todo_write_feeds_the_todo_list() {
         let (steps, _) = read(OutputFormat::GrokStream, &[GROK_FIXTURE]);
         let lists = todos(&steps);

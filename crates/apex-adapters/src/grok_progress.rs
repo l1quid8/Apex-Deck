@@ -48,10 +48,11 @@ impl GrokProgress {
     pub(crate) fn tool_use(&mut self, key: &str, name: &str, input: &Value) -> bool {
         let (control, hidden) = match name {
             "spawn_subagent" => {
-                self.launches.insert(
-                    key.to_string(),
-                    input["background"].as_bool() == Some(false),
-                );
+                let background = input["run_in_background"]
+                    .as_bool()
+                    .or_else(|| input["background"].as_bool());
+                self.launches
+                    .insert(key.to_string(), background == Some(false));
                 return false;
             }
             "get_command_or_subagent_output" | "wait_commands_or_subagents" => {
@@ -105,13 +106,12 @@ impl GrokProgress {
             }
 
             self.launches.remove(key);
-            let completed = !failed && payload["type"] == "SubagentCompleted";
             result.helpers.push(HelperUpdate {
                 key: key.to_string(),
-                status: if completed {
-                    StepStatus::Done
-                } else {
+                status: if failed {
                     StepStatus::Failed
+                } else {
+                    StepStatus::Done
                 },
                 output: payload["output"]
                     .as_str()
