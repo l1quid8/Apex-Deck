@@ -67,7 +67,7 @@ fn project_event(task: &mut AssistantTask, run: &str, event: &RoomEvent, seq: u6
     p.observed_at_ms=at; p.source_sequence=seq;
     match event {
         RoomEvent::TurnStarted{..} => {p.worker_started=true;p.todos.clear();p.latest_activity=None;},
-        RoomEvent::Todo{items,..} => {p.todos=items.iter().take(2000).map(|i|ConversationTodo {text:bounded(&i.text),status:match i.status {TodoStatus::Pending=>"open",TodoStatus::InProgress=>"running",TodoStatus::Completed=>"done",TodoStatus::Cancelled=>"cancelled"}.into()}).collect();},
+        RoomEvent::Todo{items,..} => {p.todos=items.iter().take(2000).map(|i|ConversationTodo {text:bounded(&i.text),status:match i.status {TodoStatus::Pending=>"open",TodoStatus::InProgress=>"running",TodoStatus::Completed=>"done",TodoStatus::Cancelled=>"cancelled",TodoStatus::Failed=>"failed"}.into()}).collect();},
         _ => p.latest_activity=Some(text.clone()),
     }
     // Activity can be frequent. Keep only meaningful milestone/question events

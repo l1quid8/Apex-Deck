@@ -661,6 +661,7 @@ fn random_token() -> String {
         format: OutputFormat,
         prompt: String,
         on_progress: ProgressSink<'_>,
+        approver: &dyn Approver,
     ) -> Result<Reply, ParticipantError> {
         let mut child = self.start(program, args)?;
         let mut stdin = child.stdin.take().expect("stdin was piped");
@@ -681,6 +682,7 @@ fn random_token() -> String {
 
         let cwd = self.cwd.as_ref().map(|dir| dir.to_string_lossy().into_owned());
         let mut reader = EventReader::new(format, cwd);
+        reader.observe_read_restrictions = self.config.access == Access::Read && approver.stop_on_approval();
         let mut decoder = Utf8Chunks::default();
         let mut cleaner = AnsiStripper::default();
         let mut buffer = [0u8; 4096];
@@ -697,6 +699,7 @@ fn random_token() -> String {
             }
             let text = clean(decoder.push(&buffer[..read]));
             let steps=reader.push(&text);
+            if let Some(action) = reader.restricted_action.take() { approver.access_denied(action); }
             if self.tools_disabled && reader.has_native_action() {
                 child.terminate_tree().await.map_err(ParticipantError::CleanupIncomplete)?;
                 return Err(ParticipantError::Failed("Model-only provider attempted a native action; turn refused".into()));
@@ -706,6 +709,7 @@ fn random_token() -> String {
         let tail = clean(decoder.finish());
         let mut steps=reader.push(&tail);
         steps.extend(reader.finish());
+        if let Some(action) = reader.restricted_action.take() { approver.access_denied(action); }
         if self.tools_disabled && reader.has_native_action() {
             child.terminate_tree().await.map_err(ParticipantError::CleanupIncomplete)?;
             return Err(ParticipantError::Failed("Model-only provider attempted a native action; turn refused".into()));
@@ -766,8 +770,38 @@ fn random_token() -> String {
         })
     }
 
-    /// A Claude Code turn that puts each edit and command to the person
-    /// first. See claude_session.rs for the conversation with the program.
+    /// Start a fresh Claude process with an explicit built-in tool list.
+    /// Safe mode skips project customizations. Managed machine policy still applies.
+    async fn granted_claude(&self, request: TurnRequest, scope: &apex_core::PrintScope,
+        progress: ProgressSink<'_>, approver: &dyn Approver) -> Result<Reply, ParticipantError> {
+        let Backend::Agent { tool: AgentTool::ClaudeCode, model } = &self.config.backend else {
+            return Err(ParticipantError::Failed("This provider cannot enforce a signed print grant.".into()));
+        };
+        if !scope.is_full() || request.plan || request.access != Some(Access::Full) || request.room_reply ||
+            request.admin.is_some() || request.computer.is_some() || self.tools_disabled || self.computer_only ||
+            self.isolation.is_some() || request.cwd.as_deref() != scope.folder() {
+            return Err(ParticipantError::Failed("Invalid native print grant context.".into()));
+        }
+        let cwd = scope.folder().ok_or_else(|| ParticipantError::Failed("Missing grant folder.".into()))?;
+        let root = crate::api_tools::print::folder(cwd).map_err(|e| ParticipantError::Failed(e.to_string()))?;
+        let mut cmd = crate::api_tools::shell::grant_command(self.path.as_deref(), cwd, root, "claude")
+            .map_err(ParticipantError::Failed)?;
+        cmd.args(["-p", "--safe-mode", "--strict-mcp-config", "--setting-sources", "",
+            "--no-session-persistence", "--disable-slash-commands", "--tools", "Read,Glob,Grep,Edit,Write,Bash",
+            "--permission-mode", "bypassPermissions", "--output-format", "stream-json", "--verbose",
+            "--include-partial-messages", "--input-format", "stream-json", "--permission-prompt-tool", "stdio"]);
+        if let Some(model) = model.as_deref().and_then(|m| clean_model(Some(m))) { cmd.arg("--model").arg(model); }
+        if let Some(effort) = clean_effort(self.config.effort.as_deref()) { cmd.arg("--effort").arg(effort); }
+        cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1").stdin(Stdio::piped());
+        let child = self.processes.spawn_cleared(&mut cmd).map_err(|e| ParticipantError::Failed(e.to_string()))?;
+        let prompt = render_prompt(&request.system, &request.turns);
+        let finished = claude_session::run_with_computer(child, &prompt, Some(cwd.display().to_string()),
+            progress, approver, None, false, &[], false).await.map_err(|e| ParticipantError::Failed(e.to_string()))?;
+        if let Some(error) = finished.cleanup_error { return Err(ParticipantError::CleanupIncomplete(error)); }
+        self.settle("claude", finished.success, &finished.status, &finished.stderr, finished.reader)
+    }
+
+    /// A Claude Code turn that puts each edit and command to the person first.
     async fn run_claude_asking(
         &self,
         program: &str,
@@ -1003,6 +1037,14 @@ impl Timed<'_> {
 
 #[async_trait]
 impl Approver for Timed<'_> {
+    fn stop_on_approval(&self) -> bool { self.inner.stop_on_approval() }
+    fn print_scope(&self) -> Option<&apex_core::PrintScope> { self.inner.print_scope() }
+    fn stopped(&self) -> bool { self.inner.stopped() }
+
+    fn access_denied(&self, action: ProposedAction) {
+        self.inner.access_denied(action);
+    }
+
     async fn decide(&self, action: ProposedAction) -> Decision {
         let _asking = self.waiting();
         let decision = self.inner.decide(action).await;
@@ -1058,6 +1100,9 @@ impl Participant for CliParticipant {
         on_progress: ProgressSink<'_>,
         approver: &dyn Approver,
     ) -> Result<Reply, ParticipantError> {
+        if let Some(scope) = approver.print_scope() {
+            return self.granted_claude(request, scope, on_progress, approver).await;
+        }
         if self.tools_disabled && (request.access.is_some_and(|access| access != Access::Read) || request.plan) {
             return Err(ParticipantError::Failed("Text-only turns cannot request workspace access or planning tools.".into()));
         }
@@ -1176,7 +1221,11 @@ impl Participant for CliParticipant {
         }
         let program = program.as_str();
         let loaded = crate::attachments::for_request(&request, &self.attachment_roots)?;
-        let mut prompt = render_prompt(&phone_env::with_hint(&request.system_with_notes(), self.deck.as_ref().filter(|_| !self.tools_disabled), &self.config), &loaded.with_note(&request.turns));
+        let mut system = phone_env::with_hint(&request.system_with_notes(), self.deck.as_ref().filter(|_| !self.tools_disabled), &self.config);
+        if format == OutputFormat::AntigravityStream && !self.tools_disabled {
+            system.push_str("\nFor work with multiple meaningful steps, use the native update_steps checklist if available. Record a short list before starting, keep it current as you work, and mark finished steps done. If you delegate, check the helpers with manage_subagents list after they report back. Follow the user's directions if they specify otherwise.\n");
+        }
+        let mut prompt = render_prompt(&system, &loaded.with_note(&request.turns));
         let skipped_image = !loaded.skipped.is_empty();
         let images = loaded.images;
         let mut staged = None;
@@ -1244,7 +1293,7 @@ impl Participant for CliParticipant {
                 Backend::Agent { tool: AgentTool::Codex, .. } => codex_server::can_retain(hooked, bridge.is_some()),
                 _ => false,
             };
-        let mut live = self.live.as_ref().and_then(|slot| {
+        let mut live = self.live.as_ref().filter(|_| !approver.stop_on_approval()).and_then(|slot| {
             if !eligible {
                 if request.room_reply { slot.clear(); }
                 return None;
@@ -1299,7 +1348,7 @@ impl Participant for CliParticipant {
             if matches!(&self.config.backend, Backend::Agent { tool: AgentTool::Grok, .. }) {
                 let root = self.cwd.as_deref().and_then(grok_images::session_root);
                 let before = root.as_deref().map(grok_images::pictures_in).unwrap_or_default();
-                let mut reply = self.run(program, &args, format, prompt, on_progress).await?;
+                let mut reply = self.run(program, &args, format, prompt, on_progress, &approver).await?;
                 if let Some(root) = &root {
                     let pictures = grok_images::new_pictures(&before, &grok_images::pictures_in(root));
                     events::attach_images(&mut reply.text, &pictures);
@@ -1307,9 +1356,9 @@ impl Participant for CliParticipant {
                 return Ok(reply);
             }
             if matches!(&self.config.backend, Backend::Agent { tool: AgentTool::Gemini, .. }) && program != "gemini" {
-                return self.run(program, &args, format, crate::presets::agy_stdin_line(&prompt), on_progress).await;
+                return self.run(program, &args, format, crate::presets::agy_stdin_line(&prompt), on_progress, &approver).await;
             }
-            self.run(program, &args, format, prompt, on_progress).await
+            self.run(program, &args, format, prompt, on_progress, &approver).await
         };
         let turn = async {
             if let Some(bridge) = &bridge {

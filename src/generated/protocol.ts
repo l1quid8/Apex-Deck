@@ -1105,7 +1105,7 @@ export type TodoItem = {
   text: string;
 };
 
-export type TodoStatus = "pending" | "in_progress" | "completed" | "cancelled";
+export type TodoStatus = "pending" | "in_progress" | "completed" | "failed" | "cancelled";
 
 /**
  * Tokens a participant has used in one thread, over the turns that
@@ -2630,6 +2630,24 @@ export type Command = {
   cmd: "room_targets";
 } | {
   args: {
+    agent: string;
+    allow: Array<string>;
+    expiresAt: number | null;
+    folder: string;
+    maxRuns: number | null;
+    profileKey: string;
+  };
+  cmd: "print_grant_create";
+} | {
+  args: {
+    id: string;
+  };
+  cmd: "print_grant_revoke";
+} | {
+  args: Record<string, never>;
+  cmd: "print_grant_list";
+} | {
+  args: {
     id: string;
   };
   cmd: "room_refresh_plans";
@@ -3356,6 +3374,9 @@ export type RoomEvent = {
   id: ParticipantId;
   request: string;
   type: "approval_requested";
+} | {
+  action: ProposedAction;
+  type: "print_approval_required";
 } | {
   approved: boolean;
   id: ParticipantId;
@@ -4418,6 +4439,18 @@ export interface Commands {
   post_capabilities: Record<string, never>;
   preview_probe: {
     address: string;
+  };
+  print_grant_create: {
+    agent: string;
+    allow: Array<string>;
+    expiresAt: number | null;
+    folder: string;
+    maxRuns: number | null;
+    profileKey: string;
+  };
+  print_grant_list: Record<string, never>;
+  print_grant_revoke: {
+    id: string;
   };
   print_turn: {
     agent?: string | null;

@@ -1686,3 +1686,143 @@ fn only_agents_with_the_deck_cli_at_full_are_told_about_task_start_in_their_copy
         }
     });
 }
+
+#[test]
+fn signed_print_waits_without_debit_and_excludes_a_revoked_prompt() {
+    use futures::{FutureExt, poll};
+    use std::task::Poll;
+    block_on(async {
+        let writer = Arc::new(ScriptedParticipant::new("writer", &["done"]));
+        let mut profile = writer.config().clone();
+        profile.access = apex_core::Access::Edits;
+        let gate = apex_core::CheckoutWriteGate::new();
+        let room = ConcurrentRoom::new(Room::new(vec![writer.clone(), Arc::new(ScriptedParticipant::new("other", &[]))], RoomOptions::default()))
+            .with_write_gate(gate.clone(), None);
+        let folder = std::env::temp_dir().canonicalize().unwrap();
+        let scope = apex_core::PrintScope::parse(&["edit:src/*.rs".into()]).unwrap().in_folder(folder.clone());
+        let calls = AtomicUsize::new(0);
+        let writes = Mutex::new(Vec::new());
+        let save = |snapshot: &apex_core::RoomSnapshot| {
+            writes.lock().unwrap().push(snapshot.transcript.last().map(|m| m.text.clone()));
+            Ok(())
+        };
+        let denied = || { calls.fetch_add(1, Ordering::SeqCst); Err("print_exit:10:revoked".into()) };
+        let held = gate.acquire("previous writer", Default::default()).await.unwrap();
+        let mut attempt = Box::pin(room.begin_granted_print_post("forbidden prompt", profile.id.clone(), "revoked".into(), scope.clone(), &profile, &denied, &save, &|_| {}));
+        assert!(matches!(poll!(&mut attempt), Poll::Pending));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(writes.lock().unwrap().is_empty());
+        // A dropped client while waiting never persists or spends a use.
+        {
+            let mut cancelled = Box::pin(room.begin_granted_print_post("cancelled", profile.id.clone(), "cancel".into(), scope.clone(), &profile, &denied, &save, &|_| {}));
+            assert!(matches!(poll!(&mut cancelled), Poll::Pending));
+        }
+        assert!(room.room().try_lock().is_some(), "a waiting print must not lock the room");
+        drop(held);
+        assert!(matches!(attempt.await, Err(ref e) if e == "print_exit:10:revoked"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(writer.requests().is_empty());
+        assert!(writes.lock().unwrap().iter().all(|text| text.as_deref() != Some("forbidden prompt")));
+        assert!(room.room().lock().await.transcript().is_empty());
+        let success = || { calls.fetch_add(1, Ordering::SeqCst); Ok(()) };
+        let batch = room.begin_granted_print_post("current prompt", profile.id.clone(), "run-1".into(), scope.clone(), &profile, &success, &save, &|_| {}).await.unwrap();
+        room.run(batch, &|_| {}).await;
+        room.finish_print_request("run-1");
+        let req = writer.requests().pop().unwrap();
+        assert_eq!(req.access, Some(apex_core::Access::Ask));
+        assert_eq!(req.cwd.as_deref(), Some(folder.as_path()));
+        assert_eq!(req.turns.len(), 1);
+        assert_eq!(req.turns[0].content, "current prompt");
+        assert!(!req.room_reply);
+        let reused = room.begin_granted_print_post("duplicate", profile.id.clone(), "run-1".into(), scope, &profile, &success, &save, &|_| {}).now_or_never().unwrap();
+        assert!(matches!(reused, Err(ref e) if e.contains("reused")));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let interactive = room.begin_post("new interactive request", Some(vec![profile.id.clone()]), &|_| {}).await.unwrap();
+        room.run(interactive, &|_| {}).await;
+        let req = writer.requests().pop().unwrap();
+        assert!(!req.turns.iter().any(|turn| turn.content.contains("current prompt")));
+        assert!(!req.unseen.iter().any(|m| m.from_print_run()));
+        assert_eq!(room.room().lock().await.configs()[0].access, apex_core::Access::Read);
+    });
+}
+
+#[test]
+fn signed_print_with_a_lost_debit_reply_cannot_spend_again_after_restart() {
+    block_on(async {
+        let writer = Arc::new(ScriptedParticipant::new("writer", &[]));
+        let mut profile = writer.config().clone();
+        profile.access = apex_core::Access::Edits;
+        let scope = apex_core::PrintScope::parse(&["edit:src/*.rs".into()]).unwrap()
+            .in_folder(std::env::temp_dir().canonicalize().unwrap());
+        let room = ConcurrentRoom::new(Room::new(vec![writer.clone()], RoomOptions::default()));
+        let debits = AtomicUsize::new(0);
+        let persisted = Mutex::new(None);
+        let commit = |snapshot: &apex_core::RoomSnapshot| {
+            *persisted.lock().unwrap() = Some(snapshot.clone());
+            Ok(())
+        };
+        let lose_reply = || {
+            debits.fetch_add(1, Ordering::SeqCst);
+            Err("Broker acknowledgement lost".into())
+        };
+        let submit = async |runtime: &ConcurrentRoom| {
+            let result = runtime.begin_granted_print_post(
+                "unaccepted prompt", profile.id.clone(), "lost-reply".into(), scope.clone(),
+                &profile, &lose_reply, &commit, &|_| {},
+            ).await;
+            assert!(runtime.room().lock().await.transcript().is_empty());
+            result.err().unwrap()
+        };
+        let first = submit(&room).await;
+        assert_eq!(first, "Broker acknowledgement lost");
+        let retry = submit(&room).await;
+        assert!(retry.contains("reused"));
+        let snapshot = persisted.lock().unwrap().clone().unwrap();
+        assert!(snapshot.transcript.is_empty());
+        let restored = ConcurrentRoom::new(Room::restore(vec![writer.clone()], snapshot));
+        let after_restart = submit(&restored).await;
+        assert!(after_restart.contains("reused"));
+        assert_eq!(debits.load(Ordering::SeqCst), 1);
+        assert!(writer.requests().is_empty());
+    });
+}
+
+#[test]
+fn signed_print_with_a_failed_prompt_save_keeps_only_the_spent_reservation() {
+    block_on(async {
+        let writer = Arc::new(ScriptedParticipant::new("writer", &["unused"]));
+        let mut profile = writer.config().clone();
+        profile.access = apex_core::Access::Edits;
+        let scope = apex_core::PrintScope::parse(&["edit:src/*.rs".into()]).unwrap()
+            .in_folder(std::env::temp_dir().canonicalize().unwrap());
+        let room = ConcurrentRoom::new(Room::new(vec![writer.clone()], RoomOptions::default()));
+        let debits = AtomicUsize::new(0);
+        let consume = || { debits.fetch_add(1, Ordering::SeqCst); Ok(()) };
+        let persisted = Mutex::new(None);
+        let commit = |snapshot: &apex_core::RoomSnapshot| {
+            if !snapshot.transcript.is_empty() { return Err("Cannot save prompt".into()); }
+            *persisted.lock().unwrap() = Some(snapshot.clone());
+            Ok(())
+        };
+        let submit = async |runtime: &ConcurrentRoom| {
+            runtime.begin_granted_print_post(
+                "never dispatched", profile.id.clone(), "failed-save".into(), scope.clone(),
+                &profile, &consume, &commit, &|_| panic!("unsaved prompt was emitted"),
+            ).await.err().unwrap()
+        };
+        assert_eq!(submit(&room).await, "Cannot save prompt");
+        let saved = persisted.lock().unwrap().clone().unwrap();
+        let live = room.room().lock().await.snapshot();
+        assert!(live.transcript.is_empty());
+        assert_eq!(live.next_origin_seq, saved.next_origin_seq);
+        assert_eq!(live.client_messages, saved.client_messages);
+        let record = &saved.client_messages["apex-print:failed-save"];
+        assert_eq!(record.human_seq, None);
+        assert_eq!(record.state, apex_core::ClientMessageState::Interrupted);
+        assert!(submit(&room).await.contains("reused"));
+        let restored = ConcurrentRoom::new(Room::restore(vec![writer.clone()], saved));
+        assert!(submit(&restored).await.contains("reused"));
+        assert_eq!(debits.load(Ordering::SeqCst), 1);
+        assert!(writer.requests().is_empty());
+    });
+}

@@ -76,6 +76,8 @@ const MAX_ACTIVITY: usize = 120;
 
 pub(crate) struct EventReader {
     native_action: bool,
+    pub(crate) observe_read_restrictions: bool,
+    pub(crate) restricted_action: Option<ProposedAction>,
     format: OutputFormat,
     /// The workspace folder, so file paths can be shown relative to it.
     cwd: Option<String>,
@@ -143,12 +145,16 @@ pub(crate) struct EventReader {
     /// Codex app server: every helper thread this thread started, finished
     /// or not, so the helper's work is kept under it.
     known_helpers: HashSet<String>,
+    /// Antigravity child conversation IDs mapped to the launch rows in this turn.
+    antigravity_helpers: HashMap<String, String>,
 }
 
 impl EventReader {
     pub(crate) fn new(format: OutputFormat, cwd: Option<String>) -> Self {
         Self {
             native_action: false,
+            observe_read_restrictions: false,
+            restricted_action: None,
             format,
             cwd,
             partial: String::new(),
@@ -181,6 +187,7 @@ impl EventReader {
             background_calls: HashSet::new(),
             background_tasks: HashMap::new(),
             known_helpers: HashSet::new(),
+            antigravity_helpers: HashMap::new(),
         }
     }
 
@@ -423,6 +430,9 @@ impl EventReader {
                     match block["type"].as_str() {
                         Some("tool_use") => {
                             let name = block["name"].as_str().unwrap_or("a tool");
+                            if self.observe_read_restrictions && self.restricted_action.is_none() {
+                                self.restricted_action = self.read_restricted_call(name, &block["input"]);
+                            }
                             let line = self.claude_activity(name, &block["input"]);
                             self.doing(line, steps);
                             // Kept until the tool reports whether the edit
@@ -763,6 +773,18 @@ impl EventReader {
             _ => return Vec::new(),
         };
         vec![FileChange::new(path, diff)]
+    }
+
+    /// Native calls hard-disabled by Read, as reported by Claude and Grok.
+    fn read_restricted_call(&self, name: &str, input: &Value) -> Option<ProposedAction> {
+        let tool = match name {
+            "run_terminal_command" => "Bash",
+            "search_replace" => "Edit",
+            "write" | "write_file" => "Write",
+            "AskUserQuestion" | "ask_user_question" | "Bash" | "Edit" | "Write" | "NotebookEdit" => name,
+            _ => return None,
+        };
+        Some(self.claude_action(tool, input))
     }
 
     /// What a Claude Code permission request is asking for, in a form the
@@ -1226,31 +1248,8 @@ impl EventReader {
                     self.say(delta, steps);
                 }
                 match step["step_type"].as_str() {
-                    Some("tool") => {
-                        let tool_name = step["tool_name"]
-                            .as_str()
-                            .or_else(|| step["tool_info"]["name"].as_str())
-                            .unwrap_or("tool");
-                        let params = &step["tool_info"]["parameters"];
-                        let state = step["state"].as_str();
-                        if state == Some("ACTIVE") {
-                            let activity = self.antigravity_activity(tool_name, params);
-                            self.doing(activity, steps);
-                            let changes = self.antigravity_changes(tool_name, params);
-                            if let Some(id) = step["step_index"].as_u64().map(|n| n.to_string()) {
-                                if !changes.is_empty() {
-                                    self.edits.insert(id, changes);
-                                }
-                            }
-                        } else if state == Some("DONE") {
-                            let changes = step["step_index"]
-                                .as_u64()
-                                .map(|n| n.to_string())
-                                .and_then(|id| self.edits.remove(&id))
-                                .unwrap_or_else(|| self.antigravity_changes(tool_name, params));
-                            steps.extend(changes.into_iter().map(Step::Change));
-                        }
-                    }
+                    Some("tool") => self.antigravity_tool(step, steps),
+                    Some("subagent") => self.antigravity_subagents(step, steps),
                     Some("agent_response") => {
                         if let Some(usage) = step.get("usage") {
                             let input = usage["input_tokens"].as_u64().unwrap_or(0);
@@ -1312,6 +1311,101 @@ impl EventReader {
         }
     }
 
+    fn antigravity_tool(&mut self, step: &Value, steps: &mut Vec<Step>) {
+        let info = &step["tool_info"];
+        let name = step["tool_name"].as_str().or_else(|| info["name"].as_str()).unwrap_or("tool");
+        let params = &info["parameters"];
+        let state = step["state"].as_str();
+        let output = info["output"].as_str().unwrap_or_default();
+        if name == "update_steps" {
+            // DONE also carries the tool's validation errors. The last line
+            // of a successful response is OK, with optional timestamps above it.
+            if state == Some("DONE") && output.trim_end().lines().last() == Some("OK") {
+                if let Some(items) = work_feed::antigravity_todos(params) {
+                    steps.push(Step::Todo(items));
+                }
+            }
+            return;
+        }
+        if name == "invoke_subagent" && state == Some("ACTIVE") {
+            self.doing("Starting a helper".into(), steps);
+            self.antigravity_subagents(step, steps);
+            return;
+        }
+        let Some(key) = antigravity_step_key(step) else { return };
+        let label = self.antigravity_activity(name, params);
+        match state {
+            Some("ACTIVE") => {
+                self.doing(label.clone(), steps);
+                self.work_step(work_feed::antigravity_tool(&key, &label), steps);
+                let changes = self.antigravity_changes(name, params);
+                if !changes.is_empty() {
+                    self.edits.insert(key, changes);
+                }
+            }
+            Some("DONE") => {
+                if name == "invoke_subagent" {
+                    self.stop_unlaunched_antigravity_helpers(&key, steps);
+                } else if name == "manage_subagents" && params["Action"].as_str() == Some("list") {
+                    for (id, status) in work_feed::antigravity_helper_statuses(output) {
+                        if let Some(mut helper) = self.antigravity_helpers.get(&id).and_then(|key| self.work.get(key)).cloned() {
+                            helper.status = status;
+                            self.work_step(helper, steps);
+                        }
+                    }
+                }
+                let work = self.work.get(&key).cloned().unwrap_or_else(|| work_feed::antigravity_tool(&key, &label));
+                let duration_ms = step["duration_seconds"].as_f64()
+                    .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+                    .map(|seconds| (seconds * 1000.0).round() as u64);
+                self.work_step(WorkStep { status: StepStatus::Done, duration_ms, ..work }, steps);
+                let changes = self.edits.remove(&key).unwrap_or_else(|| self.antigravity_changes(name, params));
+                steps.extend(changes.into_iter().map(Step::Change));
+            }
+            _ => {}
+        }
+    }
+
+    fn antigravity_subagents(&mut self, step: &Value, steps: &mut Vec<Step>) {
+        let state = step["state"].as_str();
+        if !matches!(state, Some("ACTIVE" | "DONE")) {
+            return;
+        }
+        let Some(launch_key) = antigravity_step_key(step) else { return };
+        let agents = step["subagent_info"]["subagents"].as_array()
+            .or_else(|| step["tool_info"]["parameters"]["Subagents"].as_array());
+        for (index, agent) in agents.into_iter().flatten().take(STEPS_PER_REPLY_MAX).enumerate() {
+            let key = format!("{launch_key}:helper:{index}");
+            let role = ["role", "Role", "type_name", "TypeName"].iter()
+                .filter_map(|field| agent[*field].as_str())
+                .find(|name| !name.trim().is_empty())
+                .unwrap_or("Helper");
+            let prompt = agent["initial_prompt"].as_str().or_else(|| agent["Prompt"].as_str()).unwrap_or_default();
+            if !self.work.contains_key(&key) {
+                self.work_step(work_feed::antigravity_helper(&key, role, prompt), steps);
+            }
+            // DONE acknowledges the launch. The child can still be running.
+            if let Some(id) = agent["conversation_id"].as_str().filter(|id| !id.is_empty()) {
+                if self.work.contains_key(&key) {
+                    self.antigravity_helpers.insert(id.to_string(), key);
+                }
+            }
+        }
+        if state == Some("DONE") {
+            self.stop_unlaunched_antigravity_helpers(&launch_key, steps);
+        }
+    }
+
+    fn stop_unlaunched_antigravity_helpers(&mut self, launch_key: &str, steps: &mut Vec<Step>) {
+        let prefix = format!("{launch_key}:helper:");
+        let unlaunched: Vec<_> = self.work.keys().filter(|key| {
+            key.starts_with(&prefix) && !self.antigravity_helpers.values().any(|launched| launched == *key)
+        }).cloned().collect();
+        for key in unlaunched {
+            self.end_step(&key, StepStatus::Stopped, steps);
+        }
+    }
+
     fn antigravity_activity(&self, tool: &str, params: &Value) -> String {
         let field = |key: &str| params[key].as_str().map(str::trim).filter(|s| !s.is_empty());
         let path = || field("AbsolutePath").or_else(|| field("TargetFile")).or_else(|| field("Path")).or_else(|| field("path")).map(|p| self.short_path(p));
@@ -1324,7 +1418,7 @@ impl EventReader {
             "find_by_name" => field("pattern").map(|p| format!("Looking for files matching {p}")),
             "search_web" => field("query").map(|q| format!("Searching the web for {q}")),
             "read_url_content" => field("Url").map(|u| format!("Fetching {u}")),
-            "invoke_subagent" => Some("Starting a helper".to_string()),
+            "define_subagent" => Some("Defining a helper".to_string()),
             _ => None,
         };
         line.unwrap_or_else(|| format!("Using {tool}"))
@@ -1359,6 +1453,12 @@ impl EventReader {
         });
         inside.unwrap_or(path).to_string()
     }
+}
+
+fn antigravity_step_key(step: &Value) -> Option<String> {
+    let index = step["step_index"].as_u64()?;
+    let conversation = step["conversation_id"].as_str().unwrap_or_default();
+    Some(format!("agy:{conversation}:{index}"))
 }
 
 /// Convert a reported USD estimate to integer microdollars without accepting
@@ -1942,6 +2042,21 @@ mod tests {
     }
 
     #[test]
+    fn blocked_shell_call_is_observed_before_provider_result() {
+        for tool in ["run_terminal_command", "Bash"] {
+            let mut reader = EventReader::new(OutputFormat::ClaudeStream, None);
+            reader.observe_read_restrictions = true;
+            let event = serde_json::json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"c","name":tool,"input":{"command":"npm test"}}
+            ]}});
+            let _ = reader.push(&format!("{event}\n"));
+            let action = reader.restricted_action.unwrap();
+            assert_eq!(action.kind, ActionKind::Command);
+            assert_eq!(action.detail, "npm test");
+        }
+    }
+
+    #[test]
     fn claude_permission_requests_are_described_for_a_person() {
         let reader = EventReader::new(OutputFormat::ClaudeStream, Some("/work/project".into()));
         let edit = reader.claude_action("Edit", &serde_json::json!({"file_path":"/work/project/a.txt","old_string":"hi","new_string":"hello"}));
@@ -2379,6 +2494,55 @@ mod tests {
         assert!(steps.iter().any(|s| matches!(s, Step::Activity(act) if act == "Writing design/studio/canvas.json")));
         assert!(steps.iter().any(|s| matches!(s, Step::Change(c) if c.path == "design/studio/canvas.json" && c.added == 1)));
         assert!(steps.iter().any(|s| matches!(s, Step::Change(c) if c.path == "src/app.ts" && c.added == 1 && c.removed == 1)));
+    }
+
+    #[test]
+    fn antigravity_checklist_uses_only_successful_replacements() {
+        let stream = r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"parameters":{"steps":[{"title":"Inspect","status":"in_progress"}]}}}}
+{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"parameters":{"steps":[{"title":"Inspect","status":"in_progress"},{"title":"Verify","status":"pending"}]},"output":"Created At: 2026-12-01T09:34:04Z\nCompleted At: 2026-12-01T09:34:04Z\nOK"}}}
+{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"parameters":{"steps":[]},"output":"Error: tools denied"}}}
+{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"parameters":{"steps":[{"title":"Unknown","status":"unexpected"}]},"output":"OK"}}}
+{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"parameters":{"steps":[{"title":"Inspect","status":"done"},{"title":"Verify","status":"failed"},{"title":"Retry","status":"skipped"}]},"output":"OK"}}}
+"#;
+        let (steps, _) = read(OutputFormat::AntigravityStream, &[stream]);
+        assert_eq!(todos(&steps), [
+            vec![("Inspect".into(), TodoStatus::InProgress), ("Verify".into(), TodoStatus::Pending)],
+            vec![("Inspect".into(), TodoStatus::Completed), ("Verify".into(), TodoStatus::Failed), ("Retry".into(), TodoStatus::Cancelled)],
+        ]);
+        assert!(work(&steps).is_empty());
+    }
+
+    #[test]
+    fn antigravity_old_stream_keeps_normal_tools_and_launches_a_named_helper() {
+        let stream = include_str!("../tests/fixtures/work_steps/gemini_turn.jsonl");
+        let mut reader = EventReader::new(OutputFormat::AntigravityStream, Some("/tmp/probe-all".into()));
+        let steps = reader.push(stream);
+        let all = work(&steps);
+        assert!(all.iter().any(|work| work.label == "Reading a.txt" && work.status == StepStatus::Done));
+        let helpers: Vec<_> = all.iter().filter(|work| work.kind == StepKind::Helper).collect();
+        assert_eq!(helpers.len(), 1);
+        assert_eq!((helpers[0].label.as_str(), helpers[0].status), ("Line Counter", StepStatus::Running));
+        assert!(helpers[0].detail.contains("report its line count"));
+        assert!(todos(&steps).is_empty());
+    }
+
+    #[test]
+    fn antigravity_parallel_helpers_use_child_statuses_by_id() {
+        let launch = r#"{"event":"step_update","step_update":{"conversation_id":"parent","step_index":3,"state":"ACTIVE","step_type":"subagent","tool_name":"invoke_subagent","subagent_info":{"subagents":[{"role":"Alpha"},{"role":"Bravo"}]}}}
+{"event":"step_update","step_update":{"conversation_id":"parent","step_index":3,"state":"DONE","step_type":"subagent","tool_name":"invoke_subagent","subagent_info":{"subagents":[{"role":"Alpha","conversation_id":"alpha"},{"role":"Bravo","conversation_id":"bravo"}]}}}
+{"event":"step_update","step_update":{"conversation_id":"parent","step_index":4,"state":"DONE","step_type":"system_message"}}
+"#;
+        let list = r#"{"event":"step_update","step_update":{"conversation_id":"parent","step_index":5,"state":"DONE","step_type":"tool","tool_name":"manage_subagents","tool_info":{"parameters":{"Action":"list"},"output":"Created At: 2026-12-01T09:34:41Z\nCompleted At: 2026-12-01T09:34:41Z\nYou have 2 active subagent(s):\n[{\"role\":\"Bravo\",\"conversationId\":\"bravo\",\"state\":\"idle\"},{\"role\":\"Alpha\",\"conversationId\":\"alpha\",\"state\":\"running\"}]"}}}
+"#;
+        let mut reader = EventReader::new(OutputFormat::AntigravityStream, None);
+        let started = work(&reader.push(launch));
+        assert_eq!(started.iter().map(|w| (w.label.as_str(), w.status)).collect::<Vec<_>>(), [
+            ("Alpha", StepStatus::Running), ("Bravo", StepStatus::Running),
+        ]);
+        let updated = work(&reader.push(list));
+        let bravo = step(&updated, &started[1].key);
+        assert_eq!((bravo.kind, bravo.label.as_str(), bravo.status), (StepKind::Helper, "Bravo", StepStatus::Done));
+        assert!(updated.iter().all(|w| w.key != started[0].key));
     }
 
     #[test]

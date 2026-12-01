@@ -22,6 +22,7 @@ import { ModelGatewaySettings } from "./ModelGatewaySettings";
 import { gatewayOwner } from "./modelGateway";
 import { ModsSettings } from "./ModsSettings";
 import { PhonesSettings } from "./PhonesSettings";
+import { PrintGrantSettings } from "./PrintGrantSettings";
 import { ComputerUseSettings } from "./ComputerUseSettings";
 import { shortcutList } from "./shortcuts";
 import { updateActions, updateNote, type UpdateStatus } from "./updates.ts";
@@ -411,7 +412,10 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
             {resolvedSection==='models' && <ProvidersSection settings={settings} onChange={onChange} agents={agents} profiles={profiles} backend={backend} highlightId={highlightId} />}
             {resolvedSection==='calls' && <CallsSection settings={settings} onChange={onChange} backend={backend} highlightId={highlightId} />}
             {resolvedSection==='threads' && <ThreadsSection settings={settings} onChange={onChange} highlightId={highlightId} />}
-            {resolvedSection==='terminal' && <TerminalSection settings={settings} onChange={onChange} highlightId={highlightId} />}
+            {resolvedSection==='terminal' && <>
+              <TerminalSection settings={settings} onChange={onChange} highlightId={highlightId} />
+              {backend.host?.id === 'local' && !backend.demo && <PrintGrantSettings backend={backend} highlight={highlightId === 'print-grants'} />}
+            </>}
             {resolvedSection==='extensions' && <ExtensionsSection backend={backend} highlightId={highlightId} />}
             {resolvedSection==='shortcuts' && <ShortcutsSection highlightId={highlightId} />}
             {resolvedSection==='data' && <DataSection settings={settings} onChange={onChange} backend={backend} onSection={onSection} />}

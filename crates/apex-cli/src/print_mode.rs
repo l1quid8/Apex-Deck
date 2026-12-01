@@ -18,6 +18,7 @@ pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_UNREACHABLE: i32 = 3;
 pub const EXIT_AUTH: i32 = 4;
 pub const EXIT_ACCESS_REFUSED: i32 = 10;
+pub const EXIT_APPROVAL: i32 = 20;
 pub const EXIT_TIMEOUT: i32 = 30;
 pub const EXIT_INTERRUPTED: i32 = 130;
 
@@ -114,6 +115,7 @@ pub struct EventWriter<W: Write> {
     seq: u64,
     last_message: Option<String>,
     usage: Option<Value>,
+    approval: Option<Value>,
 }
 
 impl<W: Write> EventWriter<W> {
@@ -125,6 +127,7 @@ impl<W: Write> EventWriter<W> {
             seq: 0,
             last_message: None,
             usage: None,
+            approval: None,
         }
     }
 
@@ -223,6 +226,40 @@ impl<W: Write> EventWriter<W> {
         }
     }
 
+    pub fn approval_required(&mut self, thread: &str, action: &apex_core::ProposedAction) {
+        use apex_core::ActionKind;
+        let mut payload = serde_json::Map::new();
+        payload.insert("thread".into(), json!(thread));
+        payload.insert("tool".into(), json!(action.kind));
+        payload.insert("reason".into(), json!(action.title));
+        payload.insert("detail".into(), json!(action.detail));
+        match action.kind {
+            ActionKind::Command => {
+                // Providers may supply shell source instead of a structured argv.
+                if let Ok(argv) = serde_json::from_str::<Vec<String>>(&action.detail) {
+                    payload.insert("argv".into(), json!(argv));
+                } else {
+                    payload.insert("command".into(), json!(action.detail));
+                }
+            }
+            ActionKind::Edit => {
+                if let Some(path) = action.title.strip_prefix("Edit ").or_else(|| action.title.strip_prefix("Write ")) {
+                    let multiple = path.strip_suffix(" files").is_some_and(|n| n.parse::<usize>().is_ok());
+                    if path != "files" && !multiple {
+                        payload.insert("path".into(), json!(path));
+                    }
+                }
+            }
+            _ => {}
+        }
+        if self.format == OutputFormat::StreamJson {
+            let mut map = self.base_event("approval_required");
+            map.extend(payload.clone());
+            self.write_json_line(Value::Object(map));
+        }
+        self.approval = Some(Value::Object(payload));
+    }
+
     pub fn finish(&mut self, exit: i32, reason: &str) {
         match self.format {
             OutputFormat::Text => {
@@ -244,7 +281,7 @@ impl<W: Write> EventWriter<W> {
                 map.insert("reason".into(), json!(reason));
                 map.insert("usage".into(), self.usage.clone().unwrap_or(Value::Null));
                 map.insert("text".into(), json!(self.last_message));
-                map.insert("approval".into(), Value::Null);
+                map.insert("approval".into(), json!(self.approval));
                 self.write_json_line(Value::Object(map));
             }
             OutputFormat::StreamJson => {
@@ -568,11 +605,14 @@ async fn run_inner(
                     continue;
                 }
                 match *event {
+                    RoomEvent::PrintApprovalRequired { action } => {
+                        writer.approval_required(&started.thread, &action);
+                    }
                     RoomEvent::WorkStep { step, .. } => {
                         writer.emit_step(&step);
                     }
                     RoomEvent::MessageAdded { message } => {
-                        if matches!(message.speaker, Speaker::Bot(_)) {
+                        if matches!(message.speaker, Speaker::Bot(ref by) if by.as_str() == started.agent) {
                             writer.emit_message(&message.text);
                         }
                     }
@@ -607,6 +647,14 @@ async fn run_inner(
                     }
                     RoomEvent::Passed { .. } => {
                         passed = true;
+                    }
+                    RoomEvent::Stopped | RoomEvent::Idle if writer.approval.is_some() && failure.is_none() => {
+                        writer.finish(EXIT_APPROVAL, "Stopped: approval needed, no one to ask");
+                        return EXIT_APPROVAL;
+                    }
+                    RoomEvent::Stopped if failure.is_some() => {
+                        let (kind, code, msg) = failure.take().unwrap();
+                        return fail_run(&mut writer, kind, code, &msg);
                     }
                     RoomEvent::Stopped => {
                         let msg = "Turn stopped.";

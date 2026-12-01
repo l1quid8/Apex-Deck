@@ -3164,3 +3164,44 @@ for line in sys.stdin:
     bot.cancel_active_turn().await.unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn signed_print_full_claude_uses_fresh_native_tools_in_bound_folder() {
+    let provider = fake_tool("grant-claude", "claude", r#"#!/bin/sh
+printf '%s\n' "$@" > args
+env > launch-env
+IFS= read -r prompt
+printf '%s\n' "$prompt" > input
+echo '{"type":"system","subtype":"init","tools":["Read","Edit","Write","Glob","Grep","Bash"],"mcp_servers":[],"permissionMode":"bypassPermissions"}'
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"op","name":"Bash","input":{"command":"pwd"}}]}}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
+"#);
+    let cwd = provider.join("workspace");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut ctx = context_in(&provider);
+    ctx.cwd = Some(cwd.clone());
+    ctx.live_sessions = true;
+    ctx.deck = Some(apex_adapters::DeckEnv { bin: "/never".into(), socket: "/never".into(), room: "other".into(), simulator: true });
+    let cfg = config("claude", Backend::Agent { tool: apex_core::AgentTool::ClaudeCode, model:None });
+    let bot = build(cfg.clone(), &ctx);
+    let mut profile = cfg;
+    profile.access = Access::Full;
+    let scope = apex_core::PrintScope::parse(&["full".into()]).unwrap().in_folder(cwd.clone());
+    let room = apex_core::ConcurrentRoom::new(Room::new(vec![bot], RoomOptions::default()));
+    let batch = room.begin_granted_print_post("this turn only", profile.id.clone(), "native-run".into(),
+        scope, &profile, &|| Ok(()), &|_| Ok(()), &|_| {}).await.unwrap();
+    let events = Mutex::new(Vec::new());
+    room.run(batch, &|evt| events.lock().unwrap().push(evt)).await;
+    let events = events.into_inner().unwrap();
+    assert!(events.iter().all(|evt| !matches!(evt, apex_core::RoomEvent::PrintApprovalRequired {..} | apex_core::RoomEvent::Failed {..})), "{events:?}");
+    assert!(events.iter().any(|evt| matches!(evt, apex_core::RoomEvent::MessageAdded {message} if message.text == "ok")));
+    let args = std::fs::read_to_string(cwd.join("args")).unwrap();
+    for required in ["--safe-mode", "--strict-mcp-config", "--setting-sources", "--disable-slash-commands", "--no-session-persistence", "bypassPermissions", "Read,Glob,Grep,Edit,Write,Bash"] {
+        assert!(args.lines().any(|line| line == required), "missing {required}");
+    }
+    assert!(!args.contains("--resume") && !args.contains("--mcp-config"));
+    assert!(!std::fs::read_to_string(cwd.join("launch-env")).unwrap().contains("APEX_DECK_"));
+    assert!(std::fs::read_to_string(cwd.join("input")).unwrap().contains("this turn only"));
+    std::fs::remove_dir_all(provider).unwrap();
+}

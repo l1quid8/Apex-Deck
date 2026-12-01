@@ -176,6 +176,8 @@ mod inner {
             command,
             crate::command::Command::ProvenanceExecute { .. }
                 | crate::command::Command::BackendStop { .. }
+                | crate::command::Command::PrintGrantCreate { .. }
+                | crate::command::Command::PrintGrantRevoke { .. }
         )
     }
 

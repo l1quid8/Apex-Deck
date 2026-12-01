@@ -99,6 +99,7 @@ pub(crate) struct Env {
     pub temp: Option<PathBuf>,
     pub cargo_target_dir: Option<PathBuf>,
     pub access: Option<apex_core::Access>,
+    pub granted: bool,
     pub data_dir: Option<PathBuf>,
     #[allow(dead_code)]
     pub observed_addrs: Vec<std::net::IpAddr>,
@@ -118,6 +119,18 @@ impl Env {
     /// A shell running `script` in the project folder, with nothing to read
     /// from and the output piped back.
     fn command(&self, script: &str) -> Result<Command, String> {
+        if self.granted {
+            #[cfg(unix)]
+            {
+                let cwd = self.cwd.as_deref().ok_or("Missing grant folder.")?;
+                let root = super::print::folder(cwd).map_err(|e| e.to_string())?;
+                let mut cmd = grant_command(self.path.as_deref(), cwd, root, "/bin/sh")?;
+                cmd.arg("-c").arg(script);
+                return Ok(cmd);
+            }
+            #[cfg(not(unix))]
+            return Err("Cannot pin the granted command folder on this platform.".into());
+        }
         #[cfg(unix)]
         let mut command = {
             let shell = if std::path::Path::new("/bin/bash").exists() { "/bin/bash" } else { "/bin/sh" };
@@ -306,7 +319,12 @@ fn start(env: &Env, registry: &Registry, script: &str) -> Result<Started, String
         }
     }
     let mut command = env.command(script)?;
-    let mut child = registry.spawn(&mut command).map_err(|e| format!("Couldn't start the shell: {e}"))?;
+    let child = if env.granted { registry.spawn_cleared(&mut command) } else { registry.spawn(&mut command) }
+        .map_err(|e| format!("Couldn't start the shell: {e}"))?;
+    Ok(capture(child))
+}
+
+fn capture(mut child: OwnedChild) -> Started {
     let output = Arc::new(Mutex::new(Output::default()));
     let out = child.stdout.take().map(|p| tokio::spawn(pump(p, output.clone())));
     let err = child.stderr.take().map(|p| tokio::spawn(pump(p, output.clone())));
@@ -318,7 +336,7 @@ fn start(env: &Env, registry: &Registry, script: &str) -> Result<Started, String
             let _ = err.await;
         }
     });
-    Ok((child, output, readers))
+    (child, output, readers)
 }
 
 /// How a command ended.
@@ -333,7 +351,49 @@ pub(crate) struct Finished {
 
 /// Run `script` to the end, or until `timeout`.
 pub(crate) async fn run(env: &Env, registry: &Registry, script: &str, timeout: Duration) -> Result<Finished, String> {
-    let (mut child, output, mut readers) = start(env, registry, script)?;
+    complete(start(env, registry, script)?, timeout).await
+}
+
+/// Execute exactly these arguments, without a shell or an inherited project
+/// PATH. Only an actual executable outside the workspace can be selected.
+pub(super) async fn run_argv(env: &Env, registry: &Registry, cwd: &std::path::Path,
+    root: cap_std::fs::Dir, argv: &[String], timeout: Duration) -> Result<Finished, String> {
+    let program = argv.first().ok_or("Missing granted executable.")?;
+    let mut cmd = grant_command(env.path.as_deref(), cwd, root, program)?;
+    cmd.args(&argv[1..]);
+    let child = registry.spawn_cleared(&mut cmd).map_err(|e| e.to_string())?;
+    complete(capture(child), timeout).await
+}
+
+pub(crate) fn grant_command(path: Option<&str>, cwd: &std::path::Path, root: cap_std::fs::Dir, program: &str) -> Result<Command, String> {
+    let path = path.map(std::ffi::OsString::from).or_else(|| std::env::var_os("PATH")).unwrap_or_default();
+    let directories: Vec<_> = std::env::split_paths(&path).filter(|p| p.is_absolute())
+        .filter_map(|p| p.canonicalize().ok()).filter(|p| !p.starts_with(cwd)).collect();
+    #[cfg(windows)]
+    let program = if program.to_ascii_lowercase().ends_with(".exe") { program.to_owned() } else { format!("{program}.exe") };
+    let binary = directories.iter().map(|d| d.join(&program)).filter_map(|p| p.canonicalize().ok())
+        .find(|p| p.is_file() && !p.starts_with(cwd)).ok_or("Granted executable is unavailable outside the project.")?;
+    let mut cmd = Command::new(binary);
+    cmd.env("PATH", std::env::join_paths(directories).map_err(|e| e.to_string())?)
+        .env("TERM", "dumb").env("NO_COLOR", "1").env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    for key in ["HOME", "TMPDIR", "SystemRoot", "USERPROFILE", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(key) { cmd.env(key, value); }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: fchdir is async-signal-safe and the closure holds the open directory.
+        unsafe { cmd.pre_exec(move || {
+            if libc::fchdir(root.as_raw_fd()) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+        }); }
+    }
+    #[cfg(not(unix))]
+    { let _ = root; cmd.current_dir(cwd); }
+    Ok(cmd)
+}
+
+async fn complete((mut child, output, mut readers): Started, timeout: Duration) -> Result<Finished, String> {
     let (code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(status) => (status.ok().and_then(|s| s.code()), false),
         Err(_) => {

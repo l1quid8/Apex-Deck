@@ -134,7 +134,7 @@ pub fn digest(
     // in chronological order. An older huge message must not hide the current ask.
     let mut recent = Vec::new();
     let mut recent_size = context.chars().count();
-    for message in transcript.iter().rev().take(KEEP_NEWEST) {
+    for message in transcript.iter().rev().take(KEEP_NEWEST).filter(|m| !m.from_print_run()) {
         let line = excerpt(message, roster);
         let left = context_budget.saturating_sub(recent_size);
         if left <= 32 {
@@ -156,7 +156,7 @@ pub fn digest(
     let mut size = context.chars().count();
     let mut offered = vec![];
     for &seq in candidates {
-        let Some(message) = transcript.get(seq).filter(|m| m.seq == seq && offerable(m)) else {
+        let Some(message) = transcript.get(seq).filter(|m| m.seq == seq && !m.from_print_run() && offerable(m)) else {
             continue;
         };
         let line = excerpt(message, roster);
