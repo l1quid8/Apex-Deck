@@ -122,16 +122,25 @@ function Stats({ added, deleted }: { added: number; deleted: number }) {
 }
 
 // Count only lines in the unified hunks. Keep metadata-only changes readable.
-const FilePatch = memo(function FilePatch({ patch, first, partial }: { patch: string; first: boolean; partial: boolean }) {
+const FilePatch = memo(function FilePatch({ patch, first, partial, mobile }: { patch: string; first: boolean; partial: boolean; mobile?: boolean }) {
   const [open, setOpen] = useState(first);
+  const [expanded, setExpanded] = useState(false);
   const hunk = patch.search(/^@@ /m);
   const header = hunk < 0 ? patch : patch.slice(0, hunk);
   const content = hunk < 0 ? patch.replace(/^diff --git .*\n?|^index .*\n?/gm, "") : patch.slice(hunk);
   const title = header.match(/^\+\+\+ b\/(.+)$/m)?.[1] ?? header.match(/^--- a\/(.+)$/m)?.[1]
     ?? header.match(/^rename to (.+)$/m)?.[1] ?? header.match(/^diff --git .* b\/(.+)$/m)?.[1] ?? header.split("\n", 1)[0];
+  const lines = content.trimEnd().split("\n");
+  const previewLength = 10;
+  const preview = mobile && lines.length > previewLength + 2;
   return <details className="cr-file" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>{title}{hunk >= 0 && !partial && <Stats added={content.match(/^\+/gm)?.length ?? 0} deleted={content.match(/^-/gm)?.length ?? 0} />}</summary>
-    {open && <Diff text={content} />}
+    <summary><span className="cr-file-path">{title}</span>{hunk >= 0 && !partial && <Stats added={content.match(/^\+/gm)?.length ?? 0} deleted={content.match(/^-/gm)?.length ?? 0} />}</summary>
+    {open && <>
+      <Diff text={preview && !expanded ? lines.slice(0, previewLength).join("\n") : content} />
+      {preview && <button className="cr-expand" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        {expanded ? "Show preview" : partial ? "Show remaining preview lines" : "Show full patch"} <span>· {lines.length} lines</span>
+      </button>}
+    </>}
   </details>;
 });
 
@@ -202,13 +211,13 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
       <div className="cr-meta cr-reference">{repo} · <button title="Open pull request on GitHub" onClick={() => void backend.openTarget(`https://github.com/${repo}/pull/${pr.number}`, null, false).catch(reason => setStatus(String(reason)))}>#{pr.number} ↗</button> · @{pr.author}<span className="cr-state">{pr.draft ? "Draft" : pr.workflow?.fix_requested ? "Fix requested" : pr.review === "APPROVED" ? "Approved" : pr.review === "CHANGES_REQUESTED" ? "Changes requested" : pr.review === "REVIEW_REQUIRED" || pr.needsAttention ? "Needs review" : "Open"}</span></div>
       <h2>{pr.title}</h2>
       {pr.description && <p className="cr-description">{pr.description}</p>}
-      <div className="cr-meta"><span className={`cr-check cr-check-${pr.checks}`}>Checks {pr.checks}</span> <code>{pr.branch} → {pr.base}</code> <span className="plus">+{pr.additions}</span> <span className="minus">−{pr.deletions}</span>
+      <div className="cr-meta"><span className={`cr-check cr-check-${pr.checks}`}>Checks {pr.checks}</span> <code>{pr.branch} → {pr.base}</code> <Stats added={pr.additions} deleted={pr.deletions} />
         {pr.roomId && onOpenRoom && <button onClick={() => onOpenRoom(pr.roomId!)}>Open thread ↗</button>}
       </div>
       {readError ? <p role="alert">{readError} <button onClick={() => retry(n => n + 1)}>Retry diff</button></p> :
         !diff ? <p role="status">Reading diff…</p> : <>
           {mobile && patches.length > 0 && <h3 className="cr-files-label">Changed files · {patches.length}{diff.truncated ? "+" : ""}</h3>}
-          {patches.length ? patches.map((patch, i) => <FilePatch key={i} patch={patch} first={i === 0} partial={diff.truncated && i === patches.length - 1} />) : <p>No patch for this revision.</p>}
+          {patches.length ? patches.map((patch, i) => <FilePatch key={i} mobile={mobile} patch={patch} first={i === 0} partial={diff.truncated && i === patches.length - 1} />) : <p>No patch for this revision.</p>}
           {diff.truncated && <p>Large diff. The preview shows part of this change.</p>}
           {!!diff.comments?.length && <section className="cr-feedback"><h3>Recent activity</h3>{diff.comments.map((comment,i) => <p key={i}><strong>{comment.author}</strong> {comment.body}</p>)}</section>}
         </>}
