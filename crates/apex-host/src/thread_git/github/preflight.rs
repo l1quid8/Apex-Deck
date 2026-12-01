@@ -2,7 +2,7 @@
 //! person is asked to approve anything. Read-only: it pushes nothing, opens
 //! nothing and changes no saved state.
 
-use super::{reconcile, required, Decision, Pull, Required, Shell, PULL_FIELDS};
+use super::{check_state_passed, reconcile, required, Decision, Pull, Required, Shell, FAILED_CHECK_STATES, PULL_FIELDS};
 use crate::thread_git::{Checks, Phase, Workflow};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -72,8 +72,6 @@ struct Extra {
     is_draft: bool,
 }
 
-const FAILED: [&str; 7] = ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"];
-
 fn result(check: &serde_json::Value) -> &str {
     check["conclusion"].as_str().filter(|s| !s.is_empty()).or_else(|| check["state"].as_str()).unwrap_or("")
 }
@@ -136,8 +134,8 @@ pub(crate) async fn read(shell: &impl Shell, w: &Workflow, data: &Path) -> Resul
     let protection = required(shell, w, &pr, data, root).await?;
 
     let rollup = &pr.status_check_rollup;
-    let failed: Vec<&str> = rollup.iter().filter(|c| FAILED.contains(&result(c))).map(name).collect();
-    let passed = rollup.iter().filter(|c| matches!(result(c), "SUCCESS" | "SKIPPED" | "NEUTRAL")).count();
+    let failed: Vec<&str> = rollup.iter().filter(|c| FAILED_CHECK_STATES.contains(&result(c))).map(name).collect();
+    let passed = rollup.iter().filter(|c| check_state_passed(result(c))).count();
     let pending = rollup.len() - passed - failed.len();
     let mut lines = Vec::new();
     lines.push(if let Some(first) = failed.first() {

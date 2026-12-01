@@ -117,6 +117,18 @@ function updateAge(date: string) {
   return `· ${Math.floor(minutes / 1440)}d ago`;
 }
 
+function checkLabel(pr: TriagePull, mobile: boolean) {
+  const details = pr.checkDetails;
+  if (details && pr.checks === "passed" && details.total > 0) {
+    return `Checks ${details.passed}/${details.total}`;
+  }
+  if (details && pr.checks === "failed" && details.failed > 0) {
+    const count = `${details.failed} ${details.failed === 1 ? "check" : "checks"} failing`;
+    return !mobile && details.firstFailedName ? `${count} · ${details.firstFailedName}` : count;
+  }
+  return `Checks ${pr.checks}`;
+}
+
 function Stats({ added, deleted }: { added: number; deleted: number }) {
   return <span className="cr-stats"><b>+{added}</b> <b>−{deleted}</b></span>;
 }
@@ -216,7 +228,7 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
       <div className="cr-meta cr-reference"><span className="cr-repo" title={repo}>{repo}</span> · <button title="Open pull request on GitHub" onClick={() => void backend.openTarget(`https://github.com/${repo}/pull/${pr.number}`, null, false).catch(reason => setStatus(String(reason)))}>#{pr.number} ↗</button> {showAuthor && <span className="cr-author" title={pr.author}>· @{pr.author}</span>}{mobile && threadLink}<span className="cr-state">{pr.draft ? "Draft" : pr.workflow?.fix_requested ? "Fix requested" : pr.review === "APPROVED" ? "Approved" : pr.review === "CHANGES_REQUESTED" ? "Changes requested" : pr.review === "REVIEW_REQUIRED" || pr.needsAttention ? "Needs review" : "Open"}</span></div>
       <h2>{pr.title}</h2>
       {pr.description && <p className="cr-description">{pr.description}</p>}
-      <div className="cr-meta cr-revision"><span className={`cr-check cr-check-${pr.checks}`}>Checks {pr.checks}</span> <code title={`${pr.branch} → ${pr.base}`}>{pr.branch} → {pr.base}</code> <Stats added={pr.additions} deleted={pr.deletions} />
+      <div className="cr-meta cr-revision"><span className={`cr-check cr-check-${pr.checks}`}>{checkLabel(pr, !!mobile)}</span> <code title={`${pr.branch} → ${pr.base}`}>{pr.branch} → {pr.base}</code> <Stats added={pr.additions} deleted={pr.deletions} />
         {!mobile && threadLink}
       </div>
       {readError ? <p role="alert">{readError} <button onClick={() => retry(n => n + 1)}>Retry diff</button></p> :

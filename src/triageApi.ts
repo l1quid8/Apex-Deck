@@ -18,6 +18,7 @@ export interface TriagePull {
   author: string;
   draft: boolean;
   checks: 'passed' | 'failed' | 'pending' | 'unknown';
+  checkDetails?: { total: number; passed: number; failed: number; firstFailedName: string | null } | null;
   review: string;
   mergeState: string;
   updatedAt: string;

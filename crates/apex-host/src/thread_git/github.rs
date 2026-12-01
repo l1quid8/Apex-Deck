@@ -97,6 +97,14 @@ struct FailedCheck<'a> {
     result: &'a str,
     url: &'a str,
 }
+pub(crate) const FAILED_CHECK_STATES: [&str; 7] = [
+    "FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE",
+];
+
+pub(crate) fn check_state_passed(state: &str) -> bool {
+    matches!(state, "SUCCESS" | "SKIPPED" | "NEUTRAL")
+}
+
 fn failing_checks(pr: &Pull) -> Vec<FailedCheck<'_>> {
     let mut failures = Vec::new();
     for check in &pr.status_check_rollup {
@@ -105,17 +113,7 @@ fn failing_checks(pr: &Pull) -> Vec<FailedCheck<'_>> {
             .filter(|s| !s.is_empty())
             .or_else(|| check["state"].as_str())
             .unwrap_or("");
-        if [
-            "FAILURE",
-            "ERROR",
-            "TIMED_OUT",
-            "CANCELLED",
-            "ACTION_REQUIRED",
-            "STARTUP_FAILURE",
-            "STALE",
-        ]
-        .contains(&result)
-        {
+        if FAILED_CHECK_STATES.contains(&result) {
             failures.push(FailedCheck {
                 name: check["name"]
                     .as_str()

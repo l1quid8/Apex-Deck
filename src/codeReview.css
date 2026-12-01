@@ -51,6 +51,7 @@
 .code-review.mobile .cr-reference button { color: inherit; border: 0; padding: 0; }
 .code-review.mobile .cr-meta code { background: #161616; border: 1px solid #282828; border-radius: 7px; padding: 2px 7px; }
 .code-review.mobile .cr-check { border: 1px solid currentColor; border-radius: 20px; padding: 1px 8px; font-size: 11px; }
+.cr-check { overflow-wrap: anywhere; }
 .cr-check-passed { color: #6ee7a8; }
 .cr-check-failed { color: #fca5a5; }
 .code-review.mobile .cr-files-label { margin: 18px 0 6px; font-size: 12px; color: #aaa; text-transform: uppercase; letter-spacing: .04em; }

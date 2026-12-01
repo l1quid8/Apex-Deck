@@ -1,6 +1,6 @@
 //! Project-scoped GitHub reads and commit-bound review submissions.
 use crate::git_changes::git;
-use crate::thread_git::{repository, Phase, Workflow};
+use crate::thread_git::{check_state_passed, repository, Phase, Workflow, FAILED_CHECK_STATES};
 use crate::Host;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -60,7 +60,13 @@ const QUERY: &str = r#"query($owner:String!, $name:String!, $requested:String!) 
         number title bodyText url headRefName headRefOid baseRefName baseRefOid isCrossRepository
         author { login } viewerDidAuthor isDraft reviewDecision mergeStateStatus updatedAt
         comments { totalCount } additions deletions
-        commits(last:1) { nodes { commit { statusCheckRollup { state } } } }
+        commits(last:1) { nodes { commit { statusCheckRollup {
+          state
+          contexts(first:100) {
+            totalCount checkRunCountsByState { state count } statusContextCountsByState { state count }
+            nodes { ... on CheckRun { name conclusion } ... on StatusContext { context state } }
+          }
+        } } } }
       }
     }
   }
@@ -68,6 +74,42 @@ const QUERY: &str = r#"query($owner:String!, $name:String!, $requested:String!) 
     nodes { ... on PullRequest { number } }
   }
 }"#;
+
+/// Keep one sampled failure name per PR before the CLI's output reaches the host limit.
+fn queue_projection() -> String {
+    format!(r#"{failed} as $failed |
+      .data.repository.pullRequests.nodes[] |= (
+        .bodyText |= .[:512] |
+        (.commits.nodes[].commit.statusCheckRollup | select(. != null) | .contexts) |= (
+          .firstFailedName = (first(.nodes[] | (.conclusion // .state) as $state |
+            select($failed | index($state)) | (.name // .context)) // null) |
+          del(.nodes)
+        )
+      )"#, failed = json!(FAILED_CHECK_STATES))
+}
+
+fn check_details(rollup: &Value) -> Option<Value> {
+    let contexts = &rollup["contexts"];
+    let total = contexts["totalCount"].as_u64()?;
+    // GitHub counts all contexts, including those beyond the sampled names.
+    let check_runs = contexts["checkRunCountsByState"].as_array()?;
+    let statuses = contexts["statusContextCountsByState"].as_array()?;
+    let (mut reported, mut passed, mut failed) = (0, 0, 0);
+    for bucket in check_runs.iter().chain(statuses) {
+        let state = bucket["state"].as_str()?;
+        let count = bucket["count"].as_u64()?;
+        reported += count;
+        if check_state_passed(state) {
+            passed += count;
+        } else if FAILED_CHECK_STATES.contains(&state) {
+            failed += count;
+        }
+    }
+    (reported == total).then(|| json!({
+        "total": total, "passed": passed, "failed": failed,
+        "firstFailedName": contexts["firstFailedName"].as_str(),
+    }))
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -126,11 +168,8 @@ fn summary(
         room.participants.iter().find(|p| p.id.as_str() == workflow.builder)
             .map(|p| p.display_name.as_str())
     });
-    let checks = match pr
-        .commits
-        .pointer("/nodes/0/commit/statusCheckRollup/state")
-        .and_then(Value::as_str)
-    {
+    let rollup = &pr.commits["nodes"][0]["commit"]["statusCheckRollup"];
+    let checks = match rollup["state"].as_str() {
         Some("SUCCESS") => "passed",
         Some("FAILURE" | "ERROR") => "failed",
         Some("PENDING" | "EXPECTED") => "pending",
@@ -169,7 +208,8 @@ fn summary(
         "builderName": builder_name, "description": pr.body_text.trim(), "mergeReady": merge_ready,
         "number": pr.number, "title": pr.title, "url": pr.url, "branch": pr.head_ref_name,
         "workflow": linked.map(|(_,w)|w), "baseHead": pr.base_ref_oid, "base": pr.base_ref_name, "head": pr.head_ref_oid, "author": pr.author.map(|a|a.login).unwrap_or_else(||"ghost".to_owned()),
-        "draft": pr.is_draft, "checks": checks, "review": review, "mergeState": pr.merge_state_status,
+        "draft": pr.is_draft, "checks": checks, "checkDetails": check_details(rollup),
+        "review": review, "mergeState": pr.merge_state_status,
         "updatedAt": pr.updated_at, "roomId": linked.map(|(id, _)| id), "additions": pr.additions,
         "deletions": pr.deletions, "needsAttention": needs_attention, "viewerIsAuthor": pr.viewer_did_author,
         "commentCount": pr.comments.total_count
@@ -276,9 +316,8 @@ impl Host {
                     "graphql",
                     "-f",
                     &format!("query={QUERY}"),
-                    // Bound each preview before the CLI output reaches the host response limit.
                     "--jq",
-                    ".data.repository.pullRequests.nodes[].bodyText |= .[:512]",
+                    &queue_projection(),
                     "-f",
                     &format!("owner={owner}"),
                     "-f",
@@ -572,6 +611,47 @@ mod tests {
     }
 
     #[test]
+    fn queue_counts_all_check_runs_and_legacy_statuses() {
+        let mut pr = pull();
+        let rollup = &mut pr.commits["nodes"][0]["commit"]["statusCheckRollup"];
+        *rollup = json!({
+            "state": "FAILURE",
+            "contexts": {
+                "totalCount": 110,
+                "checkRunCountsByState": [
+                    {"state":"SUCCESS","count":98}, {"state":"SKIPPED","count":2},
+                    {"state":"NEUTRAL","count":1}, {"state":"TIMED_OUT","count":1},
+                    {"state":"QUEUED","count":2}
+                ],
+                "statusContextCountsByState": [
+                    {"state":"SUCCESS","count":3}, {"state":"PENDING","count":2},
+                    {"state":"ERROR","count":1}
+                ],
+                "firstFailedName": "menu-pos.test"
+            }
+        });
+        let row = summary(pr, "o/r", Some("main"), &[], &HashSet::new(), &[]);
+        assert_eq!(row["checks"], "failed");
+        assert_eq!(row["checkDetails"], json!({
+            "total":110, "passed":104, "failed":2, "firstFailedName":"menu-pos.test"
+        }));
+    }
+
+    #[test]
+    fn absent_samples_and_incomplete_counts_do_not_invent_results() {
+        let mut rollup = json!({"contexts":{
+            "totalCount":101, "checkRunCountsByState":[{"state":"SUCCESS","count":100}],
+            "statusContextCountsByState":[{"state":"FAILURE","count":1}], "firstFailedName":null
+        }});
+        assert_eq!(check_details(&rollup), Some(json!({
+            "total":101, "passed":100, "failed":1, "firstFailedName":null
+        })));
+        rollup["contexts"]["totalCount"] = json!(102);
+        assert!(check_details(&rollup).is_none());
+        assert!(check_details(&Value::Null).is_none());
+    }
+
+    #[test]
     fn linked_builder_name_follows_membership_in_its_own_room() {
         let room: crate::storage::ChatListEntry = serde_json::from_value(json!({
             "id": "room", "kind": "work", "title": "Review", "updatedAt": 0, "archived": false,
@@ -697,6 +777,13 @@ mod tests {
         let pr = &queue["items"][0];
         assert!(pr["description"].is_string());
         assert!(pr["mergeReady"].is_boolean());
+        if let Some(details) = pr["checkDetails"].as_object() {
+            let total = details["total"].as_u64().unwrap();
+            let passed = details["passed"].as_u64().unwrap();
+            let failed = details["failed"].as_u64().unwrap();
+            assert!(passed + failed <= total);
+            assert!(failed > 0 || details["firstFailedName"].is_null());
+        }
         let request = |head: String| Command::ProjectTriageDiff {
             root: root.clone(),
             repository: queue["repository"].as_str().unwrap().into(),
