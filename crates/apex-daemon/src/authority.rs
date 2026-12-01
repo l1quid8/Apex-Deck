@@ -600,7 +600,7 @@ pub(crate) mod tests {
             ("project_memory_forget", true, json!({"assistant":{"hostId":"owner","assistantId":"asst-1"},"project":{"hostId":"owner","workspaceId":"w","cwd":"/p"},"id":"note-1","expectedVersion":1})),
             ("project_memory_stage", true, json!({"assistant":{"hostId":"owner","assistantId":"asst-1"},"project":{"hostId":"owner","workspaceId":"w","cwd":"/p"},"taskId":"task-1","attempt":1,"runId":"run-1","expectedTaskRevision":1,"text":"x","kind":"fact"})),
             ("project_memory_promote", true, json!({"assistant":{"hostId":"owner","assistantId":"asst-1"},"project":{"hostId":"owner","workspaceId":"w","cwd":"/p"},"taskId":"task-1","attempt":1,"runId":"run-1","expectedTaskRevision":1,"scratchId":"scratch-1","promotionId":"delivery-1"})),
-            ("personal_push_register", true, json!({ "assistantId": "asst-1", "token": "ab" })),
+            ("personal_push_register", true, json!({ "assistantId": "asst-1", "token": "ab", "topic": "dev.apexdeck.phone.nightly" })),
             ("personal_machine_link", true, json!({ "assistantId": "asst-1", "hostId": "mac", "name": "Mac", "folder": "/x" })),
             ("personal_machine_unlink", true, json!({ "assistantId": "asst-1", "hostId": "mac" })),
             ("personal_machine_result", true, json!({ "assistantId": "asst-1", "hostId": "mac", "taskId": "pt-1", "opId": "o" })),

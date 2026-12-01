@@ -78,6 +78,6 @@ test('on a touch screen a hold previews the prompt and does not send it; a tap s
 test('phone suggestions follow the offering reply, and only a question waits above the composer', () => {
   const src = fs.readFileSync('src/phone/PhoneApp.tsx', 'utf8');
   assert.match(src, /props\.steps\.offer\.by === message\.speaker\.id && newestReply\.get\(message\.speaker\.id\) === message\.seq &&\s*<ReplyNextSteps/);
-  assert.match(src, /<QuestionForm phone view=\{questionOnly\(formView\(openRoom\?\.asks\)\)\}/);
-  assert.doesNotMatch(src, /<QuestionForm phone view=\{formView\(/);
+  assert.match(src, /<QuestionForm\b[^>]*\bphone view=\{linkedQuestion \? targetedForm : questionOnly\(formView\(openRoom\?\.asks\)\)\}/);
+  assert.doesNotMatch(src, /<QuestionForm\b[^>]*\bphone view=\{formView\(/);
 });

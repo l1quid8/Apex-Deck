@@ -4,7 +4,7 @@
 export type Speech = {
   canListen: boolean;
   /** Resolves with the final text once the person stops talking. `onPartial` gets the words so far. */
-  listen(onPartial: (text: string) => void): Promise<string>;
+  listen(onPartial: (text: string) => void, signal?: AbortSignal): Promise<string>;
   /** Ends listening early, which makes `listen` resolve with what it has. */
   stop(): void;
   speak(text: string): Promise<void>;
@@ -27,6 +27,14 @@ type WebRecognizer = {
   start(): void; stop(): void;
 };
 
+/** Appends dictated words onto an existing draft without wiping it on silence. */
+export function mergeDictatedDraft(base: string, spoken: string): string {
+  const clean = spoken.trim();
+  if (!clean) return base;
+  if (!base.trim()) return clean;
+  return /\s$/.test(base) ? `${base}${clean}` : `${base} ${clean}`;
+}
+
 /** Code fences become a short pointer to the chat; markdown marks are dropped. */
 export function spokenText(text: string): string {
   return text
@@ -36,21 +44,43 @@ export function spokenText(text: string): string {
     .trim();
 }
 
-async function listenNative(plugin: CapacitorSpeech, onPartial: (text: string) => void): Promise<string> {
+let nativeIdle: Promise<void> = Promise.resolve();
+
+async function listenNative(plugin: CapacitorSpeech, onPartial: (text: string) => void, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) return "";
   const permission = await plugin.requestPermissions();
+  if (signal?.aborted) return "";
   if (permission?.speechRecognition === "denied") throw new Error("Microphone or speech permission is off. Turn it on in Settings.");
   const { available } = await plugin.available();
+  if (signal?.aborted) return "";
   if (!available) throw new Error("Speech recognition is not available on this device.");
+  await nativeIdle;
+  if (signal?.aborted) return "";
   let latest = "";
   const handle = await plugin.addListener("partialResults", ({ matches }) => {
-    latest = matches?.[0] ?? latest;
-    onPartial(latest);
+    if (signal?.aborted) return;
+    const next = matches?.[0]?.trim();
+    if (next) {
+      latest = next;
+      onPartial(latest);
+    }
   });
+  let stopping: Promise<void> | null = null;
+  const stop = () => {
+    if (!stopping) stopping = Promise.resolve(plugin.stop()).then(() => {}, () => {});
+    return stopping;
+  };
   try {
+    if (signal?.aborted) return "";
+    signal?.addEventListener("abort", stop, { once: true });
     const result = await plugin.start({ language: "en-US", partialResults: true, popup: false });
-    return ((result && result.matches?.[0]) || latest).trim();
+    return ((result && result.matches?.[0]?.trim()) || latest).trim();
   } finally {
-    await handle.remove();
+    signal?.removeEventListener("abort", stop);
+    const cleanup = (signal?.aborted ? stop() : Promise.resolve())
+      .then(() => Promise.resolve(handle.remove()).then(() => {}, () => {}));
+    nativeIdle = nativeIdle.then(() => cleanup, () => cleanup);
+    await cleanup;
   }
 }
 
@@ -112,9 +142,16 @@ export function getSpeech(): Speech {
 
   return {
     canListen: !!plugin || !!Recognition,
-    listen(onPartial) {
-      if (plugin) return listenNative(plugin, onPartial);
-      if (Recognition) return listenWeb(Recognition, onPartial, (next) => { recognizer = next; });
+    listen(onPartial, signal) {
+      if (signal?.aborted) return Promise.resolve("");
+      if (plugin) return listenNative(plugin, onPartial, signal);
+      if (Recognition) {
+        const pending = listenWeb(Recognition, onPartial, (next) => { recognizer = next; });
+        const active = recognizer;
+        const stop = () => active?.stop();
+        signal?.addEventListener("abort", stop, { once: true });
+        return pending.finally(() => signal?.removeEventListener("abort", stop));
+      }
       return Promise.reject(new Error("Speech recognition is not available here."));
     },
     stop() {

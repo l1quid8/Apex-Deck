@@ -29,18 +29,19 @@ import { composerButton } from './voice/callView';
 import { phoneQueueCopy } from './composerStatus';
 import { ThreadComposerBox, ComposerModeControls, PhoneComposerRow, ComposerPlanControl } from './ThreadComposer';
 import { withTldr } from './tldr';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Markdown } from './Markdown';
 import { LegacyBadge } from './LegacyImportScreen';
 import './apex-agent-panel.css';
 import './assistant-tasks.css';
 import './apex-agent-dock.css';
-import type { ToolServer, Workspace } from './types';
+import type { ReplySteps, ToolServer, Workspace } from './types';
 import { laneMentions, mentionedLane, mentionsAll, mergeProjectConversations, replyTarget, withoutLaneMentions, type MonitorEvidence, type ProjectMonitor } from './apexAgentModel.ts';
 import { TaskViewContext, personalTaskGroup, personalTaskKey, projectTaskKey, type TaskGroup, type TaskSummary } from './apexAgentTaskView.ts';
 import type { PersonalLane, PersonalMessage, PersonalTask } from './personalAssistant.ts';
 import { PersonalPanels, type PanelName } from './PersonalPanels.tsx';
+import { getSpeech, mergeDictatedDraft } from './personalSpeech';
 import { AlfredMemory } from './phone/AlfredMemory';
 import './personal-panels.css';
 import { PersonalCall } from './PersonalCall.tsx';
@@ -89,12 +90,36 @@ function evidenceList(items: MonitorEvidence[], open?: (item: MonitorEvidence) =
   return <ul className="apex-agent-all-evidence">{items.map((item, index) => <li key={index}><button type="button" onClick={() => open?.(item)} disabled={!open}><strong>{item.label}</strong></button>{item.excerpt && <span> · “{item.excerpt}”</span>}</li>)}</ul>;
 }
 
+/** Older hosts send only a count. Inspect a single step when it comes into view. */
+function AlfredSingleStep({ load, offline }: { load: () => Promise<ReplySteps | null>; offline: boolean }) {
+  const marker = useRef<HTMLSpanElement>(null);
+  const reader = useRef(load);
+  reader.current = load;
+  const [record, setRecord] = useState<ReplySteps | null | undefined>(undefined);
+  useEffect(() => {
+    if (offline || !marker.current) return;
+    let live = true;
+    const observer = new IntersectionObserver(entries => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      observer.disconnect();
+      reader.current().then(value => { if (live) setRecord(value); }, () => { if (live) setRecord(null); });
+    });
+    observer.observe(marker.current);
+    return () => { live = false; observer.disconnect(); };
+  }, [offline]);
+  if (record === undefined && !offline) return <span ref={marker} aria-hidden="true" style={{display: "block", height: 1}} />;
+  if (record?.steps.length === 1 && record.steps[0].key === "assistant-model-request"
+    && record.steps[0].label === "Generate reply" && !record.todo.length && !record.dropped) return null;
+  return <SavedSteps count={1} cached={record} load={load} unavailableText="Steps are no longer available." />;
+}
+
 /** One conversation across every watched project. Replies go to the project they name, or the last one discussed. */
-export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, assistantAvatar, alfredAvatarActions, subscribeToAssistantSteps, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, onOpenProjectTask, onDelegateTask, onAdminTarget, delegatedTasks=[] }: {
+export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, phoneCovered = false, phoneVoiceBusy = false, assistantAvatar, alfredAvatarActions, subscribeToAssistantSteps, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, onOpenProjectTask, onOpenQuestion, onDelegateTask, onAdminTarget, delegatedTasks=[] }: {
   /** The personal assistant on its durable host, shown as one more lane in this conversation. */
   delegatedTasks?: AssistantTask[];
   onVoiceFocus?: () => void;
   onOpenProjectTask?: (key: string) => boolean;
+  onOpenQuestion?: (target: import("./phone/alfredQuestion").AlfredQuestionTarget) => void;
   /** Opens the Delegate a task form, for a job Alfred couldn't start. */
   onDelegateTask?: () => void;
   voiceBackend?: Backend;
@@ -103,10 +128,16 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   voiceHeader?: HTMLElement | null;
   phoneCall?: {
     live: boolean;
+    look?: 'bar' | 'pill' | 'capsule';
     hint: string;
-    onVisibility(visible: boolean): void;
+    onVisibility: (shown: boolean) => void;
     onReturn?: () => void;
-    render(button: boolean, disabled: boolean, header?: { target: HTMLElement; render: PhoneCallHeader }): ReactNode;
+    render: (
+      button: boolean,
+      disabled: boolean,
+      header?: { target: HTMLElement; render: PhoneCallHeader },
+      banner?: HTMLElement | null,
+    ) => ReactNode;
   };
   onOpenBrowser?: () => void;
   personal?: PersonalLane | null;
@@ -117,6 +148,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   /** Compact touch layout used by the iOS assistant overlay. */
   phone?: boolean;
   phoneTab?: boolean;
+  phoneCovered?: boolean;
+  phoneVoiceBusy?: boolean;
   assistantAvatar?: ReactNode;
   alfredAvatarActions?: AlfredAvatarActions;
   subscribeToAssistantSteps?: Backend["onAssistantStream"];
@@ -312,6 +345,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const [alfredBrowserOpen, setAlfredBrowserOpen] = useState(false);
   const openAlfredBrowser = () => { setPanelOpen(null); setAlfredBrowserOpen(true); };
   const [phoneCallHeader, setPhoneCallHeader] = useState<HTMLSpanElement | null>(null);
+  const [phoneCallBanner, setPhoneCallBanner] = useState<HTMLDivElement | null>(null);
   const [tldr,setTldr]=useAssistantComposerDraftState(draftKey,'tldr',false);
   const [planOn,setPlanOn]=useAssistantComposerDraftState(draftKey,'planOn',false);
   const shipOffers = useShipOffers(personal);
@@ -346,12 +380,6 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const composerMenu = useRef<ComposerMenuHandle | null>(null);
   const composerTools = useRef<ApexAgentComposerToolsHandle | null>(null);
   const [caret, setCaret] = useState(0);
-  useEffect(() => {
-    const input = composerInput.current;
-    if (!input) return;
-    input.style.height = '0px';
-    input.style.height = `${Math.min(input.scrollHeight, embedded ? 200 : 144)}px`;
-  }, [text, view]);
   // Scroll positions are remembered per view; null means the chat has not been left yet.
   const scrollDraft = assistantComposerDraftFor(draftKey);
   if (scrollDraft && !scrollDraft.fields.has('scroll')) scrollDraft.fields.set('scroll', { chat: null, tasks: 0, notifications: 0 });
@@ -392,6 +420,61 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const historyLane = globalReply ? '*' : attachmentLane ?? replyQuotes[0]?.laneId ?? target;
   const composerHistory = useComposerHistory(JSON.stringify([draftKey, assistant?.hostId, assistant?.id, filterWorkspaceId, focus, attachmentLane, replyQuotes[0]?.laneId]), text, writeText, () => assistantHistoryTexts(entries, historyLane), assistantComposerDraftFor(draftKey));
   const setText = composerHistory.setText;
+  const speech = useMemo(() => (phoneTab && !embedded ? getSpeech() : null), [phoneTab, embedded]);
+  const [dictating, setDictating] = useState(false);
+  const [dictationError, setDictationError] = useState('');
+  const dictation = useRef<{ abort: AbortController; discarded: boolean; stopped: boolean } | null>(null);
+  const textRef = useRef(text);
+  textRef.current = text;
+  const stopDictation = useCallback((discard = false) => {
+    const current = dictation.current;
+    if (!current) return;
+    if (discard) current.discarded = true;
+    current.stopped = true;
+    current.abort.abort();
+    setDictating(false);
+  }, []);
+  useEffect(() => {
+    if (view !== 'chat' || !!panelOpen || alfredBrowserOpen || calling || !!phoneCall?.live || phoneVoiceBusy || phoneCovered) stopDictation(true);
+  }, [view, panelOpen, alfredBrowserOpen, calling, phoneCall?.live, phoneVoiceBusy, phoneCovered, stopDictation]);
+  useEffect(() => () => stopDictation(true), [stopDictation]);
+  const applyDictated = (base: string, spoken: string) => {
+    const next = mergeDictatedDraft(base, spoken);
+    if (next === textRef.current) return;
+    if (!base.trim() && next.trim()) {
+      setDraftFallback(filterWorkspaceId ?? focus ?? lastSpoken ?? (assistant ? PERSONAL : onOverview ? '*' : null));
+      setDraftTaskContext(selectedTaskContext);
+    }
+    textRef.current = next;
+    setText(next);
+    setCaret(next.length);
+  };
+  const dictate = async () => {
+    if (dictation.current && !dictation.current.stopped) {
+      stopDictation(false);
+      return;
+    }
+    if (!speech?.canListen || busy || phoneVoiceBusy || phoneCall?.live || calling) return;
+    if (dictation.current) dictation.current.discarded = true;
+    const base = textRef.current;
+    const session = { abort: new AbortController(), discarded: false, stopped: false };
+    dictation.current = session;
+    setDictationError('');
+    setDictating(true);
+    try {
+      const result = await speech.listen((partial) => {
+        if (!session.discarded && !session.abort.signal.aborted) applyDictated(base, partial);
+      }, session.abort.signal);
+      if (!session.discarded && result) applyDictated(base, result);
+    } catch (cause) {
+      if (!session.discarded && !session.abort.signal.aborted) setDictationError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (dictation.current === session) {
+        dictation.current = null;
+        setDictating(false);
+      }
+    }
+  };
   const bottom = useRef<HTMLDivElement | null>(null);
   const isPinnedToBottom = useRef(true);
   const phoneScrollGesture = useRef(false);
@@ -495,6 +578,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   // On the phone a Next step goes into the box after anything already typed,
   // so it can be edited before sending (the thread composer does the same).
   const fillSuggestion = (prompt: string) => {
+    stopDictation(true);
+    setDictationError('');
     const next = stepDraft(text, prompt);
     setText(next); setCaret(next.length);
     requestAnimationFrame(() => { const input = composerInput.current; if (!input) return; input.focus(); input.setSelectionRange(next.length, next.length); });
@@ -530,6 +615,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   };
   const send = (event: React.FormEvent) => {
     event.preventDefault();
+    stopDictation(true);
+    setDictationError('');
     isPinnedToBottom.current = true;
     if (busy || sending.current || attachmentState.pending || attachmentState.hasErrors) return;
     const raw = text.trim();
@@ -804,6 +891,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       return <article className={`assistant-chat-message assistant apex-agent-personal-notice${seen ? ' is-seen' : ' is-unseen'}`} key={`notice:${notice.id}`}>
         <small>{personal?.name ?? 'Assistant'} · {whenText(notice.at)}{notice.urgent ? ' · Urgent' : ''}</small>
         <p>{notice.text}</p>
+        {notice.question && onOpenQuestion && <button type="button" className="apex-agent-task-link"
+          onClick={() => onOpenQuestion(notice.question!)}>Open question in thread</button>}
         {task && <button type="button" className="apex-agent-task-link" data-status={task.status} onClick={() => openTask(personalTaskKey(assistant!.hostId, task.id, personal?.ref?.assistantId))}>{taskLinkText(task)}</button>}
       </article>;
     })}
@@ -814,7 +903,9 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       return;
     }
     if (text.trim() && text !== value && !window.confirm('Replace the current draft with this message?')) return;
+    stopDictation(true);
     setError('');
+    setDictationError('');
     setText(value); setReplyQuotes([]); setDraftTaskContext(null); onClearTaskContext?.(); setFocus(lane); setDraftFallback(lane);
     requestAnimationFrame(() => composerInput.current?.focus());
   };
@@ -831,21 +922,34 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     : queueCopy?.placeholder ?? (composerDestination === PERSONAL ? `Message ${personal!.name}…` : 'Ask about any project…');
 
   const sendDisabled = busy || (!text.trim() && !attachmentState.paths.length) || attachmentState.pending || attachmentState.hasErrors || (!selectedTaskContext && !target && !globalReply);
-  const phoneMic = phone && !embedded && !!personal && !!assistant && !selectedTaskContext && !globalReply && composerLane === PERSONAL && !text.trim() && !attachmentState.paths.length && !attachmentState.pending && !attachmentState.hasErrors;
+  const hasDraftContent = !!text.trim() || !!attachmentState.paths.length || attachmentState.pending || attachmentState.hasErrors;
+  const phoneMic = phone && !phoneTab && !embedded && !!personal && !!assistant && !selectedTaskContext && !globalReply && composerLane === PERSONAL && !hasDraftContent;
+  const showDictateMic = phoneTab && !embedded && !!speech?.canListen && !calling && (!phoneCall?.live || !hasDraftContent);
+  const showPhoneSend = phoneTab ? (!dictating && (hasDraftContent || (!showDictateMic && !phoneCall?.live))) : !phoneMic;
+  useLayoutEffect(() => {
+    const input = composerInput.current;
+    if (!input) return;
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(input.scrollHeight, phone ? 140 : embedded ? 200 : 144)}px`;
+    if (dictating) input.scrollTop = input.scrollHeight;
+  }, [text, view, dictating, showPhoneSend, tldr, phone, embedded]);
   const callDisabled = busy || !!personal?.offline;
-  const phoneCallControl = phoneCall?.render(phoneMic || phoneCall.live, callDisabled, phoneCallHeader && view === 'chat' ? {
+  const dictateDisabled = busy || phoneVoiceBusy || !!phoneCall?.live || calling;
+  const phoneCallControl = phoneCall?.render(phoneTab ? false : (phoneMic || phoneCall.live), callDisabled, phoneCallHeader && view === 'chat' ? {
     target: phoneCallHeader,
-    render: (onClick, live) => <button className="alfred-dot-control alfred-dot-call" type="button" aria-label={live ? `Call settings for ${conversationName}` : `Call ${conversationName}`} disabled={callDisabled && !live} onClick={onClick}><PhoneHandset size={20}/></button>,
-  } : undefined);
-  const composerField = <textarea onPaste={event=>{const files=Array.from(event.clipboardData.files);if(files.length){event.preventDefault();composerTools.current?.attachFiles(files);}}} ref={composerInput} className="apex-agent-all-input" value={text} onChange={(event) => { const value = event.target.value; if (!value.trim()) { setDraftFallback(null); setDraftTaskContext(undefined); } else if (!text.trim()) { setDraftFallback(filterWorkspaceId ?? focus ?? lastSpoken ?? (assistant ? PERSONAL : onOverview ? '*' : null)); setDraftTaskContext(selectedTaskContext); } setText(value); setCaret(event.currentTarget?.selectionStart ?? value.length); }} onClick={(event) => setCaret(event.currentTarget?.selectionStart ?? text.length)} onKeyUp={(event) => setCaret(event.currentTarget?.selectionStart ?? text.length)} rows={1} aria-label={`Message ${conversationName}`} placeholder={(phoneCall?.live ? phoneCall.hint : voice.hint) ?? composerPlaceholder}
+    render: (onClick, live, connecting) => <button className={`alfred-dot-control alfred-dot-call${live ? ' is-live' : ''}${connecting ? ' is-connecting' : ''}`} type="button" aria-pressed={live || undefined} aria-label={live ? `Call settings for ${conversationName}` : connecting ? `Starting call with ${conversationName}` : `Call ${conversationName}`} disabled={callDisabled && !live} onClick={() => { stopDictation(true); onClick(); }}><PhoneHandset size={20}/></button>,
+  } : undefined, phoneTab && view === 'chat' ? phoneCallBanner : undefined);
+  const composerField = <textarea onPaste={event=>{const files=Array.from(event.clipboardData.files);if(files.length){event.preventDefault();composerTools.current?.attachFiles(files);}}} ref={composerInput} className="apex-agent-all-input" value={text} onPointerDown={() => { if (dictating) stopDictation(false); }} onFocus={() => { if (dictating) stopDictation(false); }} onChange={(event) => { stopDictation(true); setDictationError(''); const value = event.target.value; if (!value.trim()) { setDraftFallback(null); setDraftTaskContext(undefined); } else if (!text.trim()) { setDraftFallback(filterWorkspaceId ?? focus ?? lastSpoken ?? (assistant ? PERSONAL : onOverview ? '*' : null)); setDraftTaskContext(selectedTaskContext); } setText(value); setCaret(event.currentTarget?.selectionStart ?? value.length); }} onClick={(event) => setCaret(event.currentTarget?.selectionStart ?? text.length)} onKeyUp={(event) => setCaret(event.currentTarget?.selectionStart ?? text.length)} rows={1} aria-label={`Message ${conversationName}`} placeholder={(dictating ? 'Listening…' : (!phoneTab && phoneCall?.live ? phoneCall.hint : voice.hint)) ?? composerPlaceholder}
           onKeyDown={(event) => { if (composerMenu.current?.key(event)) return; if (composerHistory.onKeyDown(event)) { if (!text && !draftFallback) setDraftFallback(historyLane); return; } if((event.metaKey||event.ctrlKey)&&event.shiftKey&&event.key.toLowerCase()==='t'){event.preventDefault();setTldr(!tldr);return;} if (event.key === 'Escape' && pendingReply && personal?.cancelReply) {event.preventDefault();void run(()=>personal!.cancelReply!(pendingReply.id));return;} if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} />;
   const composerControls = <><ComposerModeControls planOn={planOn && !phone} onPlan={()=>setPlanOn(false)} tldr={tldr} onTldr={()=>{setTldr(!tldr);composerInput.current?.focus();}}/>
         {embedded&&round.mic&&!(voice.slot.live && voice.slot.look === 'capsule')&&<VoiceCallControls settings={voice.settings} candidates={voice.candidates} who={voice.who} disabled={!!personal?.offline}/>}
         {phone && !embedded && <>{phoneCallControl
           ?? (phoneMic && <button type="button" className="ph-call-mic" aria-label="Voice call" disabled={callDisabled} onClick={() => setCalling(true)}><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0014 0v-2M12 19v3m-4 0h8"/></svg></button>)}
-          {!phoneMic && <button type="submit" className="ph-send assistant-phone-send" aria-label={busy ? "Sending…" : queueCopy?.sendLabel ?? "Send"} disabled={sendDisabled}><ArrowUp size={21}/></button>}</>}
+          {showDictateMic && dictating && <span className="ph-dictate-live" aria-hidden="true"><i /><i /><i /></span>}
+          {showDictateMic && <button type="button" className={`ph-dictate-mic${dictating ? ' active' : ''}`} aria-pressed={dictating} aria-label={phoneCall?.live ? 'Dictation unavailable during a call' : dictating ? 'Stop dictation' : 'Dictate message'} disabled={dictateDisabled} onClick={() => void dictate()}>{dictating ? <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="6.5" width="11" height="11" rx="2.5" fill="currentColor"/></svg> : <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0014 0v-2M12 19v3m-4 0h8"/></svg>}</button>}
+          {showPhoneSend && <button type="submit" className="ph-send assistant-phone-send" aria-label={busy ? "Sending…" : queueCopy?.sendLabel ?? "Send"} disabled={sendDisabled}><ArrowUp size={21}/></button>}</>}
         {embedded&&round.send&&<button type="submit" className="round-send" aria-label="Send" disabled={busy||attachmentState.pending||attachmentState.hasErrors||(!text.trim()&&!attachmentState.paths.length)}>↑</button>}</>;
-  const composerToolsView = <ApexAgentComposerTools phone={phone && !embedded} render={phone && !embedded ? (tools, tray) => <>{tray}<PhoneComposerRow tools={tools} inputClassName={phoneCall?.live ? 'ph-in-call' : undefined}>{composerField}{composerControls}</PhoneComposerRow></> : undefined} draftKey={draftKey} ref={composerTools} value={text} disabled={busy} onChange={(value) => { setText(value); setCaret(composerInput.current?.selectionStart ?? value.length); }} inputRef={composerInput} menuRef={composerMenu} planOn={planOn} participants={lanes.map((lane) => ({ id: lane.id, display_name: lane.name, mention: laneHandles.get(lane.id) }))} servers={serversByLane[composerLane] ?? []} serverStatus={serverStatusByLane[composerLane]} includeAll={!!onOverview && !filterWorkspaceId} allMentionDetail="Ask across projects" onTools={composerLane === PERSONAL && assistant ? () => setPanelOpen('connections') : undefined} folderUnavailableReason={pickFolderUnavailableReason} filesUnavailableReason={!saveAttachment ? 'File attachments are unavailable on this destination.' : undefined} trigger={findTrigger(text, caret)}
+  const composerToolsView = <ApexAgentComposerTools phone={phone && !embedded} render={phone && !embedded ? (tools, tray) => <>{tray}{dictationError && <p className="ph-caption warn ph-dictate-error" role="alert"><span>{dictationError}</span><button type="button" className="ph-dictate-error-dismiss" aria-label="Dismiss dictation error" onClick={() => setDictationError('')}>×</button></p>}<PhoneComposerRow tools={tools} inputClassName={!phoneTab && phoneCall?.live ? 'ph-in-call' : dictating ? 'ph-dictating' : undefined}>{composerField}{composerControls}</PhoneComposerRow></> : undefined} draftKey={draftKey} ref={composerTools} value={text} disabled={busy} onChange={(value) => { stopDictation(true); setDictationError(''); setText(value); setCaret(composerInput.current?.selectionStart ?? value.length); }} inputRef={composerInput} menuRef={composerMenu} planOn={planOn} participants={lanes.map((lane) => ({ id: lane.id, display_name: lane.name, mention: laneHandles.get(lane.id) }))} servers={serversByLane[composerLane] ?? []} serverStatus={serverStatusByLane[composerLane]} includeAll={!!onOverview && !filterWorkspaceId} allMentionDetail="Ask across projects" onTools={composerLane === PERSONAL && assistant ? () => setPanelOpen('connections') : undefined} folderUnavailableReason={pickFolderUnavailableReason} filesUnavailableReason={!saveAttachment ? 'File attachments are unavailable on this destination.' : undefined} trigger={dictating ? null : findTrigger(text, caret)}
           saveAttachment={saveAttachment && !selectedTaskContext ? (name, bytes) => {
             if (busy || sending.current) throw new Error('Wait until the current message finishes before adding attachments.');
             const lane = attachmentLane ?? replyQuotes[0]?.laneId ?? target ?? PERSONAL;
@@ -886,7 +990,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       ? <time className="alfred-dot-day" dateTime={date.toISOString()}>{day} {clock(at)}</time>
       : <div className="assistant-conversation-day">{date.toLocaleDateString(undefined, { month: 'long', day: 'numeric' })}</div>;
   };
-  return <TaskViewContext.Provider value={taskContextValue}><section className={`apex-agent ${embedded ? 'assistant-conversation thread-chat' : 'widget'} apex-agent-all${phoneTab ? ' apex-agent-dot' : ''}`} role="region" aria-label={conversationName} data-alfred-view={phoneTab ? view : undefined} onKeyDown={onEscape}>
+  return <TaskViewContext.Provider value={taskContextValue}><section className={`apex-agent ${embedded ? 'assistant-conversation thread-chat' : 'widget'} apex-agent-all${phoneTab ? ' apex-agent-dot' : ''}${phoneTab && phoneCall?.live ? ' is-in-call' : ''}`} role="region" aria-label={conversationName} data-alfred-view={phoneTab ? view : undefined} onKeyDown={onEscape}>
     {phoneTab ? <header className="alfred-dot-header">
       {view === 'chat' ? <details ref={dotMenu} className="apex-agent-more" onClick={(event) => {
         if ((event.target as HTMLElement).closest('button:not(:disabled)')) event.currentTarget.open = false;
@@ -909,7 +1013,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           </div>}
       {assistant && personal && view === 'chat' && (phoneCall
         ? <span className="alfred-dot-call-slot" ref={setPhoneCallHeader}/>
-        : <button className="alfred-dot-control alfred-dot-call" type="button" aria-label={`Call ${conversationName}`} disabled={callDisabled} onClick={() => setCalling(true)}><PhoneHandset size={20}/></button>)}
+        : <button className="alfred-dot-control alfred-dot-call" type="button" aria-label={`Call ${conversationName}`} disabled={callDisabled} onClick={() => { stopDictation(true); setCalling(true); }}><PhoneHandset size={20}/></button>)}
     </header> : !embedded && <header className="apex-agent-head">
       <div className="apex-agent-head-row">
         <div className="apex-agent-brand"><h1>{conversationName}</h1></div>
@@ -924,6 +1028,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
         <button type="button" role="tab" className="apex-agent-view-tab" aria-selected={view === 'notifications'} onClick={() => switchView('notifications')}>Notifications{notificationCount > 0 && <b className="apex-agent-tabs-count">{` · ${notificationCount}`}</b>}</button>
       </div>
     </header>}
+    {phoneTab && assistant && personal && view === 'chat' && phoneCall && <div className="alfred-dot-call-banner-slot" ref={setPhoneCallBanner} />}
     {filterWorkspaceId && <div className="apex-agent-filter-bar" role="status"><span>Showing {filterName} only</span><button type="button" onClick={() => onClearFilter?.()}>Show all</button></div>}
     {error && <div className="apex-agent-error" role="alert">{error}</div>}
     <div className="apex-agent-tabpanel" ref={scroller} onTouchMove={phoneTab ? markPhoneScrollGesture : undefined} onWheel={phoneTab ? markPhoneScrollGesture : undefined} onScroll={(event) => {
@@ -1017,7 +1122,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           )?.decision;
           const personalBody = <>
             <small className={`apex-agent-message-meta${phoneTab && lanes.length <= 1 && !item.legacy && item.kind !== 'helper' && item.role !== 'system' ? ' alfred-dot-redundant-author' : ''}`}>{embedded&&item.role==='assistant'&&assistantAvatar}{item.role === 'human' ? 'You' : item.role === 'system' ? 'App' : personal!.name}{lanes.length > 1 && <> · <button type="button" className="apex-agent-project-tag" onClick={() => { setFocus(PERSONAL); setDraftFallback(PERSONAL); }} title={`Reply to ${personal!.name}`}>{personal!.hostName}</button></>}{item.legacy && <LegacyBadge />}{item.kind === 'helper' && <span className="apex-agent-helper-label">Helper</span>}{embedded&&item.role==='assistant'&&<time>{clock(item.at)}</time>}</small>
-            {attachedHandoffs.length ? attachedHandoffs.map((job, index) => <span key={job.id}>{handoffPill(job, index === 0 ? message.text : '')}<HandoffTaskQuestion task={job} lane={personal!} /></span>) : item.role === 'human' ? <p>{message.text}</p> : <div className={`apex-agent-message-body${phone ? " ph-md" : ""}`}><Markdown text={message.text} onOpen={openMessageLink} /></div>}
+            {attachedHandoffs.length ? attachedHandoffs.map((job, index) => <span key={job.id}>{handoffPill(job, index === 0 ? message.text : '')}<HandoffTaskQuestion task={job} lane={personal!} onOpenQuestion={onOpenQuestion} /></span>) : item.role === 'human' ? <p>{message.text}</p> : <div className={`apex-agent-message-body${phone ? " ph-md" : ""}`}><Markdown text={message.text} onOpen={openMessageLink} /></div>}
             {item.taskProblem && task && <button type="button" className="apex-agent-task-link plain dot-link" onClick={() => openTask(personalTaskKey(assistant!.hostId, task.id, personal?.ref?.assistantId))}>Review task</button>}
             {item.kind === 'delegation_failed' && onDelegateTask && <button type="button" className="assistant-chat-action" onClick={onDelegateTask}>Delegate a task</button>}
             {plannedJob && <button type="button" className="assistant-chat-action" onClick={() => onOpenProjectTask?.(projectTaskKey(plannedJob.owner.hostId, plannedJob.owner.workspaceId, plannedJob.id))}>{plannedJob.status === 'proposed' ? 'Review plan' : 'Open task'}</button>}
@@ -1038,7 +1143,9 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
               </div>)}
             {item.role !== 'human' && shipOffers.offers.filter(offer => offer.messageId === item.id).map(offer => <ShipOfferCard key={offer.pr} offer={offer} lane={personal!} refresh={shipOffers.refresh} />)}
             {phone && item.role === 'assistant' && eventId && item.stepCount !== undefined && item.stepCount > 0 && personal?.readSteps &&
-              <SavedSteps count={item.stepCount} unavailableText="Steps are no longer available." load={() => personal.readSteps!(eventId)} />}
+              (item.stepCount === 1
+                ? <AlfredSingleStep key={JSON.stringify([personal.draftKey, eventId])} offline={!!personal.offline} load={() => personal.readSteps!(eventId)} />
+                : <SavedSteps count={item.stepCount} unavailableText="Steps are no longer available." load={() => personal.readSteps!(eventId)} />)}
             {!!nextSteps?.length && <ReplyNextSteps disabled={busy || assistant?.paused}
               offer={{ by: personal!.name, pending: false, steps: nextSteps.map(text => ({ label: text, prompt: text })) }}
               onStep={step => phone ? fillSuggestion(step.prompt) : sendSuggestion(step.prompt)} />}

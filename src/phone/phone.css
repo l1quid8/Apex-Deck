@@ -292,7 +292,7 @@
 /* iOS keeps :hover on the last button touched, and the Mac themes fill a hovered button, so a tapped tab, row or
    heading stayed grey. Touch has no hover, so these keep their own background (a press still shows). */
 @media (hover: none) {
-  .ph-app :is(.ph-tabs button, .ph-list > button, .ph-tl-thread, .ph-tl-p, .ph-tl-archived, .ph-back, .ph-head .ph-icon, .ph-nav .ph-icon, .ph-nav-title, .ph-section-action, .ph-list-add, .ph-term-resume, .ph-wt-sheet-list > .ph-srow, .ph-wt-head .ph-icon, .ph-jump, .ph-ai, .ph-ai-link):hover:not(:active) { background-color: transparent; }
+  .ph-app :is(.ph-list > button, .ph-tl-thread, .ph-tl-p, .ph-tl-archived, .ph-back, .ph-head .ph-icon, .ph-nav .ph-icon, .ph-nav-title, .ph-section-action, .ph-list-add, .ph-term-resume, .ph-wt-sheet-list > .ph-srow, .ph-wt-head .ph-icon, .ph-jump, .ph-ai, .ph-ai-link, .ph-call-mic, .ph-dictate-mic, .ph-more-mic, .ph-dictate-error-dismiss, .ph-call-dot-banner-tap):hover:not(:active) { background-color: transparent; }
 }
 
 .ph-empty { padding: 44px 10px; text-align: center; color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 4px; }
@@ -470,31 +470,55 @@
 .ph-caption { font-size: 11px; color: var(--muted); margin: 6px 2px 8px !important; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ph-caption.warn { color: var(--amber); white-space: normal; }
 
+/* The visible tab row already clears the home indicator. */
+:root:not([data-keyboard]) .ph-app:has(.ph-tabs:not([hidden])) .apex-agent-dot .apex-agent-all-composer {
+  padding-bottom: 2px;
+}
+
 /* Bottom tabs. Hidden while the keyboard is up, like an iPhone app. */
 .ph-tabs {
+  position: relative;
+  isolation: isolate;
   flex: none;
   display: flex;
-  padding: 4px 8px env(safe-area-inset-bottom);
-  border-top: 1px solid var(--line);
-  background: var(--panel);
+  justify-content: center;
+  gap: 20px;
+  /* At the reference inset, float 22px up. Keep each target center above larger gesture insets. */
+  padding: 14px 0 max(22px, calc(env(safe-area-inset-bottom) - 22px));
+}
+.ph-tabs::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: auto 0 0;
+  height: 96px;
+  background: linear-gradient(transparent, var(--tab-backdrop, #000) 55%);
+  pointer-events: none;
 }
 .ph-tabs button {
   position: relative;
-  flex: 1;
-  min-width: 0;
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 66px;
+  height: 44px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 22px;
+  color: #9a9a9a;
   background: transparent;
-  border: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
-  color: var(--muted);
-  padding: 6px 4px !important;
-  font-size: 11px;
-  min-height: 52px;
 }
-.ph-tabs button.on { color: var(--mint); }
-.ph-tabs button.on svg { color: var(--brand-cyan); }
+.ph-tabs button.on {
+  color: #f2f2f2;
+  --tab-fill: rgba(42, 42, 42, .92);
+  --tab-edge: rgba(154, 154, 154, .16);
+}
+/* Native taps can keep :hover after a notification selects a different section. */
+.ph-tabs button,
+:root .ph-app .ph-tabs button:hover:not(:disabled) {
+  background: var(--tab-fill, transparent);
+  border-color: var(--tab-edge, transparent);
+}
 :root[data-keyboard] .ph-tabs { display: none; }
 :root[data-keyboard] .ph-composer { padding-bottom: 6px; }
 
@@ -828,7 +852,7 @@
 
 /* TL;DR pill: the desktop's pill, by Send. Grey when off; lit, with the box's spinning glow, when on. */
 .ph-input > .tldr-pill { position: relative; flex: none; align-self: flex-end; display: inline-flex; height: 2.2em; min-height: 0; margin: 0 -2px 12px 0; padding: 0; font-size: 9px; border: 1px solid #3a3a3a; border-radius: 999px; background: none; filter: grayscale(1); transition: font-size .25s, box-shadow .3s, border-color .3s, filter .3s; }
-.ph-input > .tldr-pill::before { content: ""; position: absolute; inset: -13px -8px; }
+.ph-input > .tldr-pill::before { content: ""; position: absolute; inset: -13px -4px; }
 .ph-input > .tldr-pill[aria-pressed="true"] { font-size: 10px; border-color: transparent; filter: none; box-shadow: 0 0 7px var(--tldr-hot), 0 0 15px color-mix(in srgb, var(--tldr-amber) 50%, transparent); }
 .ph-composer.tldr .ph-input {
   border-color: transparent;
@@ -1091,7 +1115,8 @@
 /* Alfred fills the space above the section tabs like any phone section. */
 .ph-alfred { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .ph-app .ph-task-alfred { gap: 6px; max-width: 40cqw; color: var(--mint); font-size: 14px; }
-.ph-tabs .identicon { width: 21px; height: 21px; }
+.ph-tabs .identicon { width: 26px; height: 26px; border-radius: 7px; }
+.ph-tabs button:not(.on) .identicon { filter: grayscale(1) brightness(.75); }
 
 /* ApexAgent is a full-screen project view on the phone. */
 .ph-project-assistant { text-align: left; }
@@ -1361,7 +1386,7 @@
 .ph-term-root .ph-term-row.disabled { cursor: default; }
 .ph-term-sheet .ph-term-row { cursor: pointer; }
 .ph-term-sheet .ph-term-row:hover:not(:disabled) { background-color: var(--panel-2); border-color: var(--line); color: var(--text); }
-.ph-tabs-amber-dot { position: absolute; top: 5px; right: calc(50% - 18px); width: 7px; height: 7px; border-radius: 50%; background: var(--amber); }
+.ph-tabs-amber-dot { position: absolute; top: 7px; right: 14px; width: 8px; height: 8px; border-radius: 50%; background: #f7b74f; box-shadow: 0 0 0 2px var(--tab-backdrop, #000); }
 .ph-speed { padding: 6px 14px 10px; display: grid; gap: 8px; }
 .ph-speed .ph-segment { margin-bottom: 0; }
 .ph-speed small { color: var(--muted); font-size: 12px; }

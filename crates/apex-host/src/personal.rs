@@ -279,6 +279,8 @@ pub struct Notice {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<crate::personal_questions::WorkerQuestionNotice>,
     pub urgent: bool,
     pub at: u64,
     /// Held until then by quiet hours or the digest.

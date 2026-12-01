@@ -1,3 +1,4 @@
+import { taskQuestionLinks, type AlfredQuestionTarget } from "./phone/alfredQuestion";
 /**
  * Task 7: Slim handoff pill, read-only popover, clarification UI
  * - One sentence + small pill + hover/focus Stop (quiet, same height)
@@ -349,7 +350,7 @@ export function HandoffDraftView({draft, lane}: {draft: PendingHandoff; lane: Pe
   </section>;
 }
 
-export function HandoffTaskQuestion({task, lane}: {task: AssistantTask; lane: PersonalLane}) {
+export function HandoffTaskQuestion({task, lane, onOpenQuestion}: {task: AssistantTask; lane: PersonalLane; onOpenQuestion?: (target: AlfredQuestionTarget) => void}) {
   const [question, setQuestion] = useState<HandoffQuestion | null>(null);
   const [problem, setProblem] = useState('');
   const [busy, setBusy] = useState(false);
@@ -358,7 +359,11 @@ export function HandoffTaskQuestion({task, lane}: {task: AssistantTask; lane: Pe
     if (task.status === 'needs_you' || task.resultData?.pendingQuestions?.length) lane.handoffQuestion?.(task.id).then(value => { if(current) setQuestion(value); }).catch(error => { if(current) setProblem(String(error)); });
     return () => {current = false;};
   }, [handoffQuestionKey(task), lane.ref?.hostId, lane.ref?.assistantId]);
-  if (!question) return problem ? <p role="alert">{problem}</p> : null;
+  const threadLinks = onOpenQuestion && taskQuestionLinks(task).map((target, index, all) =>
+    <button className="apex-agent-task-link" type="button" key={target.request} onClick={() => onOpenQuestion(target)}>
+      {all.length === 1 ? "Open question in thread" : `Open question ${index + 1} in thread`}
+    </button>);
+  if (!question) return <>{problem && <p role="alert">{problem}</p>}{threadLinks}</>;
   const control = async (action: 'continue' | 'stop') => {
     if (busy || !lane.handoffControl) return; setBusy(true); setProblem('');
     try { await lane.handoffControl({taskId:task.id,expectedTaskRevision:task.revision,action,questionId:question.questionId,expectedQuestionRevision:question.questionRevision}); } catch(error) {setProblem(error instanceof Error ? error.message : String(error));} finally {setBusy(false);}
@@ -366,6 +371,7 @@ export function HandoffTaskQuestion({task, lane}: {task: AssistantTask; lane: Pe
   return <fieldset disabled={busy || lane.offline}>
     {problem && <p role="alert">{problem}</p>}
     {question.canContinue ? <PausedQuestion workerName={question.workerName} questionText={question.text} questionId={question.questionId} taskRev={task.revision} onContinue={() => void control('continue')} onStop={() => void control('stop')} onAsk={text => void lane.send(text).catch(error => setProblem(String(error)))} /> : <p>Waiting for you · {question.workerName}: {question.text}</p>}
+    {threadLinks}
   </fieldset>;
 }
 

@@ -30,7 +30,7 @@ async function openBigThread(t, answer) {
   const env = {
     ...helpers, ...progress, cardSession: 'mac-session',
     openPane: { id: 'big', workspaceId: 'ws', title: 'Big thread' }, openWorkspace: { id: 'ws' }, openHostId: 'mac', openLink: { id: 'mac', status: 'online' }, openPath: '/p', viewingPending: false,
-    room: null, roomRef: { current: null },
+    room: null, roomRef: { current: null }, questionLink: null,
     setRoom: (next) => { env.room = typeof next === 'function' ? next(env.room) : next; env.roomRef.current = env.room; },
     phoneHost: () => host, toLink: (status) => status.kind === 'connected' ? 'online' : 'offline', isChatSpace: () => false,
     threadKey: (pane, hostId) => `${hostId}:${pane.id}`, queueKey: (hostId, id) => JSON.stringify([hostId, id]),

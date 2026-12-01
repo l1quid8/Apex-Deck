@@ -61,7 +61,7 @@ test('phone Alfred shows live and saved steps and sends suggestions in the curre
     f.queued = queued;
     f.activeMessage = { id: 'human', eventId: 'active', at: 1, role: 'human', kind: 'chat', text: 'Check the results' };
     f.messages = [
-      { id: 'previous', eventId: 'missing', at: 1, role: 'assistant', kind: 'chat', text: 'Previous reply', stepCount: 1, nextSteps: ['Old suggestion'] },
+      { id: 'previous', eventId: 'missing', at: 1, role: 'assistant', kind: 'chat', text: 'Previous reply', stepCount: 2, nextSteps: ['Old suggestion'] },
       { id: 'latest', eventId: 'done', at: 2, role: 'assistant', kind: 'chat', text: 'Test report', stepCount: 3, nextSteps: ['Run checks', 'Explain the output', 'Summarize'] },
     ];
     f.update = (assistantId, eventId, text, kind = 'work') => {

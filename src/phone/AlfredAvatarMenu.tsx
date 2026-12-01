@@ -5,7 +5,7 @@ import type { LinkView } from '../phoneRules';
 import { Check, ChevronRight, Files, Laptop } from './icons';
 import './alfred-avatar-menu.css';
 
-export type AlfredMenuComputer = Pick<LinkView, 'id' | 'name' | 'status'>;
+export type AlfredMenuComputer = Pick<LinkView, 'id' | 'name' | 'status'> & { folders?: string[] };
 
 export type AlfredAvatarActions = {
   computers: AlfredMenuComputer[];
@@ -89,6 +89,9 @@ export function AlfredAvatarMenu({ name, avatar, computers, homeRouteId, startsO
           {computer === home && <small>{name} runs on</small>}
           <span>{computer.name}</span>
           <small data-reachability={computer.status}>{reachability[computer.status]}</small>
+          {computer.folders?.length ? <ul aria-label="Allowed folders">{[...new Set(computer.folders)].map(folder =>
+            <li key={folder}>{folder}</li>)}</ul> : null}
+          {computer === home && onEdit && <button type="button" onClick={() => choose(onEdit)}>Edit project access</button>}
         </li>)}</ul> : <small>No paired computers</small>}
       </div>
       <button type="button" disabled={!onEdit} onClick={() => onEdit && choose(onEdit)}>

@@ -11,6 +11,14 @@ use crate::personal::{
 };
 use crate::personal_worker::{browser, connectors};
 
+fn validated_push_topic(topic: Option<&str>) -> Result<Option<String>, String> {
+    match topic.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) if matches!(t, "dev.apexdeck.phone" | "dev.apexdeck.phone.nightly") => Ok(Some(t.to_owned())),
+        Some(_) => Err("That isn't a recognized Apple push topic.".into()),
+        None => Ok(None),
+    }
+}
+
 /// Only what's given changes.
 #[derive(schemars::JsonSchema, Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -247,11 +255,7 @@ impl crate::Host {
     pub fn personal_push_register(&self, id: &str, token: &str, topic: Option<&str>) -> Result<Changed, String> {
         let token = token.trim();
         if token.len() < 32 || token.len() > 200 || !token.chars().all(|c| c.is_ascii_hexdigit()) { return Err("That isn't an Apple push token.".into()); }
-        let topic = match topic.map(str::trim).filter(|t| !t.is_empty()) {
-            Some(t) if matches!(t, "dev.apexdeck.phone" | "dev.apexdeck.phone.nightly") => Some(t.to_owned()),
-            Some(_) => return Err("That isn't a recognized Apple push topic.".into()),
-            None => None,
-        };
+        let topic = validated_push_topic(topic)?;
         self.changed(id, |assistant| {
             if let Some(existing) = assistant.push_devices.iter_mut().find(|d| d.token == token) {
                 if topic.is_some() { existing.topic = topic; }
@@ -393,6 +397,14 @@ mod personal_workspace_tests {
     use std::sync::Arc;
 
     static FIXTURE: std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+
+    #[test]
+    fn production_push_topic_validation_rejects_vpstest_and_unknown_topics() {
+        assert_eq!(super::validated_push_topic(Some("dev.apexdeck.phone")).unwrap().as_deref(), Some("dev.apexdeck.phone"));
+        assert_eq!(super::validated_push_topic(Some("dev.apexdeck.phone.nightly")).unwrap().as_deref(), Some("dev.apexdeck.phone.nightly"));
+        assert!(super::validated_push_topic(Some("dev.apexdeck.phone.vpstest")).is_err());
+        assert!(super::validated_push_topic(Some("com.example.other")).is_err());
+    }
 
     async fn fixture() -> (std::path::PathBuf, Arc<Host>, Value) {
         let root = std::env::temp_dir().join(format!("personal-workspace-{}-{}-{}", std::process::id(), FIXTURE.fetch_add(1,std::sync::atomic::Ordering::SeqCst), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -575,6 +587,8 @@ mod personal_workspace_tests {
         host.personal_push_register("asst-1", &legacy_token, None).unwrap();
         host.personal_push_register("asst-1", &stable_token, Some("dev.apexdeck.phone")).unwrap();
         host.personal_push_register("asst-1", &nightly_token, Some("dev.apexdeck.phone.nightly")).unwrap();
+        let vpstest_token = "d".repeat(64);
+        assert!(host.personal_push_register("asst-1", &vpstest_token, Some("dev.apexdeck.phone.vpstest")).is_err());
         assert!(host.personal_push_register("asst-1", &nightly_token, Some("com.example.other")).is_err());
 
         let devices = host.personal_get("asst-1").unwrap().push_devices;
@@ -582,6 +596,7 @@ mod personal_workspace_tests {
         assert_eq!(devices[0].topic, None);
         assert_eq!(devices[1].topic.as_deref(), Some("dev.apexdeck.phone"));
         assert_eq!(devices[2].topic.as_deref(), Some("dev.apexdeck.phone.nightly"));
+        assert!(!devices.iter().any(|device| device.token == vpstest_token));
 
         // Re-registering an existing token with a topic updates it in place.
         host.personal_push_register("asst-1", &legacy_token, Some("dev.apexdeck.phone.nightly")).unwrap();

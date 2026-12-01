@@ -2893,7 +2893,7 @@ async fn lifecycle_exact_delegated_purge_preserves_worker_chat_checkout_notebook
     assert!(f.host.assistant_tasks.prepare_handoff(input.clone()).is_err());
     let mut second_input=input;second_input.request_id="project-linked-cleanup".into();second_input.lineage.as_mut().unwrap().delegation_id="project-linked-cleanup".into();
     let second=f.host.assistant_tasks.prepare_handoff(second_input).unwrap();let second=f.host.assistant_tasks.transition(&second.id,second.revision,&owner,crate::assistant_tasks::TaskStatus::Cancelled,None).unwrap();
-    f.host.change_assistant(&f.id,|a|{a.post("assistant","result","Linked task status".into(),Some(second.id.clone()),None,1);a.post("assistant","chat","Normal conversation".into(),None,None,1);a.notices.push(crate::personal::Notice{id:"linked-notice".into(),text:"Linked status".into(),task_id:Some(second.id.clone()),urgent:false,at:1,deliver_at:1,delivered_at:None,seen_at:None,fingerprint:"linked-notice".into()});Ok(())}).unwrap();
+    f.host.change_assistant(&f.id,|a|{a.post("assistant","result","Linked task status".into(),Some(second.id.clone()),None,1);a.post("assistant","chat","Normal conversation".into(),None,None,1);a.notices.push(crate::personal::Notice{question:None,id:"linked-notice".into(),text:"Linked status".into(),task_id:Some(second.id.clone()),urgent:false,at:1,deliver_at:1,delivered_at:None,seen_at:None,fingerprint:"linked-notice".into()});Ok(())}).unwrap();
     let command=crate::command::Command::from_json(serde_json::json!({"cmd":"project_task_lifecycle","args":{"taskId":second.id,"revision":second.revision,"owner":owner,"action":"purge"}})).unwrap();
     let crate::command::Command::ProjectTaskLifecycle{input}=command else {panic!("wrong command")};f.host.project_task_lifecycle(input).await.unwrap();
     assert!(!f.get().messages.iter().any(|m|m.task_id.as_deref()==Some(second.id.as_str())),"linked project purge must clear assistant status lines");
@@ -2914,7 +2914,7 @@ async fn lifecycle_exact_schedule_purge_requires_cancelled_and_settled_generated
     }
     f.host.change_assistant(&f.id,|a|{let t=a.task_mut(&task_id).unwrap();t.status=TaskStatus::Done;t.receipts.push(serde_json::from_value(serde_json::json!({"opId":"schedule-once","paramsHash":"sha256:once","phase":"attempted","outputExcerpt":"","rerunAfterRestart":false,"startedAt":1})).unwrap());Ok(())}).unwrap();
     assert!(f.host.personal_task_lifecycle(purge()).await.is_err());
-    f.host.change_assistant(&f.id,|a|{a.task_mut(&task_id).unwrap().receipts[0].finished_at=Some(2);for id in ["selected-schedule","unselected-schedule"] {a.notices.push(crate::personal::Notice{id:id.into(),text:"Schedule status".into(),task_id:Some(id.into()),urgent:false,at:1,deliver_at:1,delivered_at:None,seen_at:None,fingerprint:id.into()});}Ok(())}).unwrap();
+    f.host.change_assistant(&f.id,|a|{a.task_mut(&task_id).unwrap().receipts[0].finished_at=Some(2);for id in ["selected-schedule","unselected-schedule"] {a.notices.push(crate::personal::Notice{question:None,id:id.into(),text:"Schedule status".into(),task_id:Some(id.into()),urgent:false,at:1,deliver_at:1,delivered_at:None,seen_at:None,fingerprint:id.into()});}Ok(())}).unwrap();
     f.host.personal_task_lifecycle(purge()).await.unwrap();
     assert_eq!(f.get().schedules.iter().map(|s|s.id.as_str()).collect::<Vec<_>>(),vec!["unselected-schedule"]);
     assert!(!f.get().notices.iter().any(|n|n.task_id.as_deref()==Some("selected-schedule")));assert!(f.get().notices.iter().any(|n|n.task_id.as_deref()==Some("unselected-schedule")));

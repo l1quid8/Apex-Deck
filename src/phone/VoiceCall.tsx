@@ -12,7 +12,7 @@ import "./voice-call.css";
 export type PhoneVoiceWho = (participantId: string) => { seed: string; color: string } | undefined;
 type SheetProps = { title: string; tag?: ReactNode; onClose(): void; children: ReactNode };
 type Base = { voice: PhoneVoice; hostId: string; roomId: string; who?: PhoneVoiceWho };
-export type PhoneCallHeader = (onClick: () => void, live: boolean) => ReactNode;
+export type PhoneCallHeader = (onClick: () => void, live: boolean, connecting?: boolean) => ReactNode;
 
 // One sheet for the whole call, shared by the mic, the pill, the strip (look A) and the capsule (look C).
 type Open = "settings" | "pick" | "setup" | null;
@@ -169,8 +169,12 @@ export function VoiceCall(props: Base & {
   button?: boolean;
   /** An additional entry point in the chat header, sharing setup with the composer. */
   header?: { target: HTMLElement; render: PhoneCallHeader };
+  /** Portal target for an active call banner anchored to the chat header. */
+  banner?: HTMLElement | null;
   /** Keep the call controls in the compose row for this chat. */
   inComposer?: boolean;
+  /** Host active call controls in the header banner instead of composer looks. */
+  inHeaderBanner?: boolean;
   Sheet: React.ComponentType<SheetProps>;
 }) {
   const { voice, hostId, roomId, link, machine, canSetUp, Sheet, who } = props;
@@ -178,6 +182,7 @@ export function VoiceCall(props: Base & {
   const shown = useSyncExternalStore(subscribeOpen, () => open);
   const [setup, setSetup] = useState<ServerVoiceStatus>();
   const [problem, setProblem] = useState("");
+  const [starting, setStarting] = useState(false);
   const pending = useRef<AbortController | null>(null);
   const { state, live, candidates } = call;
   const choices = call.here && state.candidates?.length ? state.candidates : undefined;
@@ -195,8 +200,12 @@ export function VoiceCall(props: Base & {
   useEffect(() => {
     setSetup(undefined);
     setProblem("");
+    setStarting(false);
     if (open !== null) setOpen(null);
-    return () => pending.current?.abort();
+    return () => {
+      pending.current?.abort();
+      pending.current = null;
+    };
   }, [hostId, roomId]);
   useEffect(() => {
     if (call.here && state.status === "setup") void refresh().then(() => setOpen("setup"));
@@ -233,18 +242,31 @@ export function VoiceCall(props: Base & {
   const pref = (c: VoiceCandidate) => preferenceFor(voice.settingsFor(hostId), c.hostId, c.profileId, c.roomId, c.participantId);
   const savePref = (c: VoiceCandidate, patch: { voice?: string; aliases?: string[] }) =>
     voice.save(withChatPreference(voice.settingsFor(hostId), c.hostId, c.profileId, c.roomId, c.participantId, patch), hostId);
-  const close = () => setOpen(null);
+  const close = () => {
+    setOpen(null);
+    if (!live && call.here && (state.status === "setup" || state.status === "error")) {
+      void voice.controller.end();
+    }
+  };
   const onCallClick = () => {
     if (live) return setOpen("settings");
     if (props.disabled) return;
     pending.current?.abort();
     const next = new AbortController();
     pending.current = next;
-    void tap(next.signal).catch((e) => {
-      if (next.signal.aborted) return;
-      setProblem(String(e));
-      setOpen("setup");
-    });
+    setStarting(true);
+    void tap(next.signal)
+      .catch((e) => {
+        if (next.signal.aborted) return;
+        setProblem(String(e));
+        setOpen("setup");
+      })
+      .finally(() => {
+        if (pending.current === next) {
+          pending.current = null;
+          setStarting(false);
+        }
+      });
   };
 
   const button =
@@ -347,7 +369,7 @@ export function VoiceCall(props: Base & {
             <input type="text" placeholder="e.g. Nul, Knoll" defaultValue={pref(c).aliases.join(", ")}
               onBlur={(e) => savePref(c, { aliases: e.target.value.split(",").map((x) => x.trim()).filter(Boolean) })} />
           </label>
-          {!props.inComposer && <div className="ph-call-set">
+          {!props.inComposer && !props.inHeaderBanner && <div className="ph-call-set">
             <span>Call controls</span>
             <span className="ph-call-seg">
               {CALL_LOOKS.map((l) => (
@@ -407,11 +429,28 @@ export function VoiceCall(props: Base & {
     );
   }
 
+  const headerEl = props.header ? createPortal(props.header.render(onCallClick, live, starting), props.header.target) : null;
+  const bannerEl = props.banner && live ? createPortal(
+    <div className={`ph-call-dot-banner${tone(call)}`} role="region" aria-label={`Voice call with ${call.name}`} style={agentStyle(who, state.scope?.participantId)}>
+      <button type="button" className="ph-call-dot-banner-tap" aria-label={`${call.name} · ${call.line.status}. Call settings`} onClick={() => setOpen("settings")}>
+        <i className="ph-call-live" />
+        <span className="ph-call-status" role="status">{call.line.status}</span>
+        <Wave mode={call.line.wave} />
+        <Clock since={state.startedAt} />
+      </button>
+      <Mute muted={call.state.muted} voice={voice} small />
+      <End voice={voice} small />
+    </div>,
+    props.banner,
+  ) : null;
+  const sheetEl = sheet ? createPortal(sheet, document.querySelector(".ph-app") ?? document.body) : null;
+
   return (
     <>
       {button}
-      {props.header && createPortal(props.header.render(onCallClick, live), props.header.target)}
-      {sheet && createPortal(sheet, document.querySelector(".ph-app") ?? document.body)}
+      {headerEl}
+      {bannerEl}
+      {sheetEl}
     </>
   );
 }

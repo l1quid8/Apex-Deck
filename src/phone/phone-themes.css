@@ -8,6 +8,15 @@
   --brand-gradient: linear-gradient(135deg, var(--deck-accent), color-mix(in srgb, var(--deck-accent) 70%, var(--deck-text)));
   background: var(--deck-bg);
 }
+:root[data-deck-light="true"] .ph-tabs {
+  --tab-backdrop: var(--bg);
+}
+:root[data-deck-light="true"] .ph-tabs button { color: var(--muted); }
+:root[data-deck-light="true"] .ph-tabs button.on {
+  --tab-fill: var(--deck-selected, var(--panel-2));
+  --tab-edge: var(--deck-edge, var(--line));
+  color: var(--text);
+}
 :root[data-deck-theme="glass"] .phone-frame {
   background-color: var(--deck-bg);
   background-image: var(--deck-backdrop-image);
@@ -15,7 +24,7 @@
   --phone-glass: rgb(var(--deck-panel) / max(.62, var(--deck-opacity, .76)));
   --phone-sheet: rgb(var(--deck-panel) / max(.86, var(--deck-opacity, .86)));
 }
-:root[data-deck-theme="glass"] .ph-app :is(.ph-head, .ph-nav, .ph-tabs, .ph-composer) {
+:root[data-deck-theme="glass"] .ph-app :is(.ph-head, .ph-nav, .ph-composer) {
   background: var(--phone-glass);
   border-color: var(--deck-edge);
   -webkit-backdrop-filter: blur(var(--deck-blur)) saturate(1.2);
@@ -36,7 +45,6 @@
   -webkit-backdrop-filter: blur(var(--deck-blur)) saturate(1.2);
   backdrop-filter: blur(var(--deck-blur)) saturate(1.2);
 }
-:root:is([data-deck-theme="glass"], [data-deck-theme="flat"], [data-deck-theme="clay"]) .ph-app .ph-tabs button.on svg { color: var(--accent); }
 :root:is([data-deck-theme="glass"], [data-deck-theme="flat"], [data-deck-theme="clay"]) .ph-app .ph-msg { margin-bottom: calc(18px * var(--deck-density, 1)); }
 /* A finished message has its actions under it, so the space goes under those. */
 :root:is([data-deck-theme="glass"], [data-deck-theme="flat"], [data-deck-theme="clay"]) .ph-app .ph-said > .ph-msg { margin-bottom: 2px; }
@@ -121,7 +129,7 @@
 /* Keep solid controls and readable text when the system requests it, or the
    web view cannot composite backdrop-filter. The selected skin is retained. */
 @media (prefers-reduced-transparency: reduce) {
-  :root[data-deck-theme="glass"] .ph-app :is(.ph-head, .ph-nav, .ph-tabs, .ph-composer, .ph-group, .ph-location-group, .ph-composer-panel, .ph-composer-group, .ph-composer-attachments, .ph-msg.human, .ph-sheet, .ph-toast, .ph-undo, .appearance-section) {
+  :root[data-deck-theme="glass"] .ph-app :is(.ph-head, .ph-nav, .ph-composer, .ph-group, .ph-location-group, .ph-composer-panel, .ph-composer-group, .ph-composer-attachments, .ph-msg.human, .ph-sheet, .ph-toast, .ph-undo, .appearance-section) {
     background: var(--panel);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
@@ -132,5 +140,5 @@
   :root[data-deck-theme="glass"] .phone-frame { --phone-glass: var(--panel); --phone-sheet: var(--panel); }
 }
 :root[data-phone-solid][data-deck-theme="glass"] .phone-frame { background-image: none; }
-:root[data-phone-solid][data-deck-theme="glass"] .ph-app :is(.ph-head, .ph-nav, .ph-tabs, .ph-composer, .ph-group, .ph-location-group, .ph-composer-panel, .ph-composer-group, .ph-composer-attachments, .ph-msg.human, .ph-sheet, .ph-toast, .ph-undo, .appearance-section) { background: var(--panel); }
+:root[data-phone-solid][data-deck-theme="glass"] .ph-app :is(.ph-head, .ph-nav, .ph-composer, .ph-group, .ph-location-group, .ph-composer-panel, .ph-composer-group, .ph-composer-attachments, .ph-msg.human, .ph-sheet, .ph-toast, .ph-undo, .appearance-section) { background: var(--panel); }
 :root[data-phone-solid] .ph-app * { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }

@@ -24,6 +24,7 @@ import Capacitor
 /// trapping the user behind a cover nothing can open.
 final class AppLock {
     static let shared = AppLock()
+    static let didUnlock = Notification.Name("ApexAppDidUnlock")
 
     /// How long the app may be in the background before it locks again.
     static let grace: TimeInterval = 60
@@ -126,7 +127,7 @@ final class AppLock {
 
     func unlock() {
         locked = false
-        NotificationCenter.default.post(name: Notification.Name("ApexGeneratedCardsUnlocked"), object: nil)
+        NotificationCenter.default.post(name: AppLock.didUnlock, object: nil)
         unlockedAt = Date()
         hideCover()
         changed?()

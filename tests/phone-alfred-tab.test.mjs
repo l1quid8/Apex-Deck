@@ -11,14 +11,21 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
 <div id="root"></div><script type="module">
   import React from 'react';
   import { createRoot } from 'react-dom/client';
-  import { PhoneApp } from '/src/phone/PhoneApp.tsx';
   import { machinesKey } from '/src/phoneRules.ts';
   import '/src/styles.css';
+  import '/src/glass-theme.css';
+  import '/src/clay-theme.css';
+  import '/src/appearance-settings.css';
+  import '/src/bot-chip-styles.css';
+  import { PhoneApp } from '/src/phone/PhoneApp.tsx';
   import '/src/phone/phone.css';
+  import '/src/phone/composer-panel.css';
+  import '/src/phone/work-location.css';
+  import '/src/phone/phone-themes.css';
   const assistant = {
     id: 'alfred', name: 'Alfred', hostId: 'fixture-host', revision: 1,
     allowedFolders: [], projects: [], tasks: [], messages: [
-      { id: 'first', role: 'assistant', kind: 'message', at: 1, text: 'Good morning.' },
+      { id: 'first', role: 'assistant', kind: 'message', at: 1, text: 'Good morning.', eventId: 'first-event', stepCount: 1 },
     ],
   };
   assistant.facts = [{ id: 'note', text: 'Review the release notes first.', kind: 'preference', explicit: true, confidence: 100, source: { messageId: 'first' }, createdAt: 1 }];
@@ -32,37 +39,92 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
     },
     requestPermissions: async () => ({ receive: 'denied' }),
   };
-  window.openAssistantNotification = (assistantId) => pushListeners.get('pushNotificationActionPerformed')({
-    notification: { data: { hostId: 'fixture-host', assistantId } },
+  window.speechStops = 0;
+  window.Capacitor.Plugins.SpeechRecognition = {
+    requestPermissions: async () => ({ speechRecognition: 'granted' }),
+    available: async () => ({ available: true }),
+    addListener: async (_name, callback) => {
+      window.speechPartial = text => callback({ matches: [text] });
+      return { remove: async () => {} };
+    },
+    start: () => new Promise(resolve => { window.speechResolve = resolve; }),
+    stop: async () => { window.speechStops++; window.speechResolve?.({ matches: [] }); },
+  };
+  window.openAssistantNotification = (assistantId, question, actionId, choiceLabels) => pushListeners.get('pushNotificationActionPerformed')({
+    actionId, notification: { data: { hostId: 'fixture-host', assistantId, question, choiceLabels } },
   });
   const session = { version: 1, workspaces: [], panes: [], profiles: [], section: 'threads' };
   const machine = { id: 'local', name: 'Test Mac', kind: 'mac', url: 'ws://fixture', token: 'fixture' };
   const backup = { ...machine, id: 'backup', kind: 'server', name: 'Backup Server', url: 'ws://unreachable' };
   const replies = {
-    hello: { protocol: 1, host_id: 'fixture-host', boot_id: 'boot', last_seq: 0, resumed: false, capabilities: ['assistant_permissions_v1'] },
-    session_load: session, personal_list: [assistant, teammate], agents_detect: [], chat_list: [], personal_configure: { assistant }, monitor_list: [],
+    hello: { protocol: 1, host_id: 'fixture-host', boot_id: 'boot', last_seq: 0, resumed: false, capabilities: ['assistant_permissions_v1','assistant_delegation','assistant_workspace_v4'] },
+    room_targets: [], session_load: session, personal_list: [assistant, teammate], agents_detect: [], chat_list: [], personal_configure: { assistant }, monitor_list: [],
     personal_browser_session: { session: 'fixture-browser' },
     personal_browser_view: { title: 'Live browser fixture', url: 'https://example.test', width: 100, height: 100 },
   };
+  const q = (request, who, text) => ({ request, id: who, questions: [{ header: 'Database', question: text, options: [{ label: 'SQLite', description: '' }], multi_select: false }] });
+  replies.room_state = { assistantTaskId: 'task', assistantOwner: { hostId: 'fixture-host', assistantId: 'alfred' }, runId: 'run-2', questions: [
+    q('request-1', 'sam', 'Wrong question?'),
+    q('changed', 'maya', 'Choose the updated option'),
+    q('request-2', 'maya', 'Which database?'),
+  ], snapshot: { participants: [{ id: 'maya', display_name: 'Maya', backend: {kind:'agent',tool:'codex'} }] } };
+  if (new URLSearchParams(location.search).has('worker')) {
+    const workspace = { id: 'project', name: 'Installer QA', path: '/project', hostId: 'local' };
+    const owner = { hostId: 'local', cwd: workspace.path, workspaceId: workspace.id, conversationId: 'conversation' };
+    const project = { ...owner, hostId: 'fixture-host' };
+    session.workspaces.push(workspace);
+    replies.monitor_get = owner;
+    replies.assistant_tasks_list = { workspaceId: workspace.id, revision: 1, tasks: [{
+      id: 'task', owner, workspaceId: workspace.id, status: 'needs_you', revision: 1, originalRequest: 'Check database', updatedAtMs: 1,
+      executionThreadId: 'room', attempts: [{ runId: 'run-2' }], lineage: { assistant: { hostId: 'fixture-host', assistantId: 'alfred' }, project },
+    }], executions: [{
+      taskId: 'task', workspaceId: workspace.id, threadId: 'room',
+      pane: { id: 'room', kind: 'chat', workspaceId: workspace.id, hostId: 'local', title: 'Worker thread', executionPath: workspace.path,
+        assistantTaskId: 'task', started: true, participants: [], options: {} },
+    }] };
+    Object.assign(replies.room_state, { approvals: [], active: [], votes: [], pins: [], cut: {}, room: "room" });
+    Object.assign(replies.room_state.snapshot, { options: { policy: 'everyone' }, transcript: [] });
+  }
+  const params = new URLSearchParams(location.search);
+  const second = { ...backup, id: 'studio', name: 'Studio Mac', url: 'ws://studio' };
+  if (params.has('setup')) replies.personal_list = [];
   window.WebSocket = class extends EventTarget {
     constructor(url) {
       super();
-      queueMicrotask(() => this.dispatchEvent(new Event(url.includes('unreachable') ? 'close' : 'open')));
+      this.studio = url.includes('studio');
+      if (!url.includes('unreachable')) window.disconnectWorker = () => { window.workerDisconnected = true; this.close(); };
+      queueMicrotask(() => this.dispatchEvent(new Event(window.workerDisconnected || url.includes('unreachable') ? 'close' : 'open')));
     }
     close() { this.dispatchEvent(new Event('close')); }
     send(line) {
       const { id, cmd, args } = JSON.parse(line);
+      if (cmd === 'room_answer') {
+        (window.workerAnswers ??= []).push(args);
+        window.workerAnswer = args;
+        replies.room_state.questions = replies.room_state.questions.filter(item => item.request !== args.request);
+      }
       if (cmd === 'personal_pause') {
         assistant.paused = args.paused;
         assistant.revision++;
         window.pauseRequest = args;
       }
-      queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {
-        data: JSON.stringify({ id, ok: cmd === 'personal_pause' ? { assistant } : replies[cmd] ?? null }),
-      })));
+      if (cmd === 'room_state' && window.workerDeleted) {
+        queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({id, err: 'no group chat with id ' + args.id}) })));
+        return;
+      }
+      if (cmd === 'personal_steps') {
+        window.stepReads = (window.stepReads || 0) + 1;
+        replies.personal_steps = {by:'alfred',seq:1,todo:[],dropped:0,steps:[{key:'assistant-model-request',kind:'other',label:'Generate reply',detail:'',status:'done',parent:null,folder:null,output:null,exit_code:null,duration_ms:null}]};
+      }
+      const respond = () => this.dispatchEvent(new MessageEvent('message', {
+        data: JSON.stringify({ id, ok: cmd === 'hello' && this.studio ? { ...replies.hello, host_id: 'studio-host' } : cmd === 'personal_pause' ? { assistant } : replies[cmd] ?? null }),
+      }));
+      if (cmd === "room_state" && window.deferSnapshot) window.releaseSnapshot = () => { window.deferSnapshot = false; respond(); };
+      else if (cmd === "room_answer" && window.deferAnswer) window.releaseAnswer = () => { window.deferAnswer = false; respond(); };
+      else queueMicrotask(respond);
     }
   };
-  localStorage.setItem(machinesKey(), new URLSearchParams(location.search).has('unpaired') ? '[]' : JSON.stringify([machine, backup]));
+  localStorage.setItem(machinesKey(), new URLSearchParams(location.search).has('unpaired') ? '[]' : JSON.stringify(params.has("multi") ? [machine, second, backup] : [machine, backup]));
   createRoot(document.querySelector('#root')).render(React.createElement(PhoneApp));
 </script>`;
 
@@ -70,7 +132,7 @@ async function scenario(url) {
   const { app, BrowserWindow } = require('electron');
   const assert = require('node:assert/strict');
   await app.whenReady();
-  const win = new BrowserWindow({ show: false, width: 320, height: 700, webPreferences: { backgroundThrottling: false } });
+  const win = new BrowserWindow({ show: false, width: 402, height: 874, useContentSize: true, webPreferences: { backgroundThrottling: false } });
   const run = fn => win.webContents.executeJavaScript('(' + fn.toString() + ')()');
   async function wait(fn) {
     for (let i = 0; i < 400; i++) {
@@ -80,21 +142,128 @@ async function scenario(url) {
     throw Error('Timed out on ' + fn + '\n' + await run(() => document.body.innerText));
   }
   async function openFromMore(name) {
-    await run(() => [...document.querySelectorAll('.ph-tabs button')].find(button => button.textContent === 'More').click());
+    await run(() => document.querySelector('.ph-tabs [aria-label^="More"]').click());
     await wait(() => document.querySelector('.ph-more-tile'));
     await win.webContents.executeJavaScript(`[...document.querySelectorAll('.ph-more-tile')].find(tile => tile.querySelector('strong').textContent === ${JSON.stringify(name)}).click()`);
   }
+  async function checkFloatingTabs(selected) {
+    await wait(() => [...document.querySelectorAll('.ph-tabs button')].every(button => button.getAnimations().length === 0));
+    const layout = await run(() => {
+      const nav = document.querySelector('.ph-tabs');
+      const style = getComputedStyle(nav);
+      const buttons = [...nav.querySelectorAll('button')];
+      const frames = buttons.map(button => button.getBoundingClientRect());
+      return {
+        viewport: innerWidth,
+        centered: frames[0].left === innerWidth - frames.at(-1).right,
+        sizes: frames.map(frame => [frame.width, frame.height]),
+        gaps: frames.slice(1).map((frame, i) => frame.left - frames[i].right),
+        bottomInsets: frames.map(frame => innerHeight - frame.bottom),
+        barBackground: [style.backgroundColor, style.backgroundImage],
+        barBorders: [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth],
+        buttons: buttons.map(button => {
+          const css = getComputedStyle(button);
+          const icon = button.querySelector('svg, img, .identicon')?.getBoundingClientRect();
+          return {
+            name: button.ariaLabel,
+            current: button.getAttribute('aria-current') === 'page',
+            iconOnly: !!icon?.width && !!icon.height && button.innerText.trim() === '',
+            painted: css.backgroundColor !== 'rgba(0, 0, 0, 0)' || css.backgroundImage !== 'none',
+            edge: css.borderTopColor,
+            radius: parseFloat(css.borderTopLeftRadius),
+          };
+        }),
+      };
+    });
+    assert.equal(layout.viewport, 402);
+    assert.ok(layout.centered, 'tab targets are centered in the viewport');
+    assert.deepEqual(layout.sizes, [[66, 44], [66, 44], [66, 44]]);
+    assert.deepEqual(layout.gaps, [20, 20]);
+    assert.deepEqual(layout.bottomInsets, [22, 22, 22], 'desktop emulation has zero safe-area inset');
+    assert.deepEqual(layout.barBackground, ['rgba(0, 0, 0, 0)', 'none']);
+    assert.deepEqual(layout.barBorders, ['0px', '0px', '0px', '0px']);
+    for (const button of layout.buttons) {
+      assert.ok(button.iconOnly, button.name + ' shows only its icon');
+      assert.equal(button.current, button.name === selected);
+      assert.equal(button.painted, button.current, 'only the selected tab has a background');
+      assert.equal(button.edge !== 'rgba(0, 0, 0, 0)', button.current, 'only the selected tab has a visible edge');
+      if (button.current) assert.ok(button.radius >= 22, 'the highlight has fully rounded ends');
+    }
+  }
   try {
     await win.loadURL(url);
-    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.textContent === 'Threads');
-    assert.equal(await run(() => [...document.querySelectorAll('.ph-tabs button')].some(button => button.textContent === 'Alfred')), true, 'Alfred is a bottom tab');
-    assert.deepEqual(await run(() => [...document.querySelectorAll('.ph-tabs button')].map(button => button.textContent)), ['Alfred', 'Threads', 'More'], 'three bottom buttons, as in v39');
+    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel === 'Threads');
+    const debug = win.webContents.debugger;
+    debug.attach();
+    try {
+      const { root } = await debug.sendCommand('DOM.getDocument');
+      const { nodeId } = await debug.sendCommand('DOM.querySelector', { nodeId: root.nodeId, selector: '.ph-tabs' });
+      const { nodes } = await debug.sendCommand('Accessibility.queryAXTree', { nodeId, role: 'button' });
+      assert.deepEqual(nodes.map(node => node.name.value), ['Alfred', 'Threads', 'More'], 'the three icon buttons expose their names to screen readers');
+      await checkFloatingTabs('Threads');
 
-    await run(() => [...document.querySelectorAll('.ph-tabs button')].find(button => button.textContent === 'Alfred').click());
+      // iOS can preserve the previous tab's hover after programmatic navigation.
+      await debug.sendCommand('DOM.enable');
+      await debug.sendCommand('CSS.enable');
+      const threads = await debug.sendCommand('DOM.querySelector', { nodeId, selector: '[aria-label="Threads"]' });
+      await debug.sendCommand('CSS.forcePseudoState', { nodeId: threads.nodeId, forcedPseudoClasses: ['hover'] });
+      await run(() => document.querySelector('.ph-tabs [aria-label^="More"]').click());
+      await wait(() => document.querySelector('.ph-more-tile'));
+      const moreGeom = await run(() => {
+        const search = document.querySelector('.ph-more-search').getBoundingClientRect();
+        const grid = document.querySelector('.ph-more-grid').getBoundingClientRect();
+        return { searchBottom: search.bottom, gridTop: grid.top, leftDelta: Math.abs(search.left - grid.left), rightDelta: Math.abs(search.right - grid.right) };
+      });
+      assert.ok(moreGeom.searchBottom <= moreGeom.gridTop, 'More search bar sits above the tiles');
+      assert.ok(moreGeom.leftDelta <= 1 && moreGeom.rightDelta <= 1, 'More search bar aligns with tile edges');
+      const { nodeId: html } = await debug.sendCommand('DOM.querySelector', { nodeId: root.nodeId, selector: 'html' });
+      const originalTheme = await run(() => document.documentElement.getAttribute('data-deck-theme'));
+      for (const theme of ['clay', 'flat', 'glass']) {
+        await debug.sendCommand('DOM.setAttributeValue', { nodeId: html, name: 'data-deck-theme', value: theme });
+        await checkFloatingTabs('More');
+      }
+      if (originalTheme === null) await debug.sendCommand('DOM.removeAttribute', { nodeId: html, name: 'data-deck-theme' });
+      else await debug.sendCommand('DOM.setAttributeValue', { nodeId: html, name: 'data-deck-theme', value: originalTheme });
+    } finally {
+      debug.detach();
+    }
+
+    await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
     await wait(() => document.querySelector('.ph-alfred [aria-label="Message Alfred"]'));
-    assert.equal(await run(() => document.querySelector('.ph-tabs [aria-current="page"]').textContent), 'Alfred');
+    await checkFloatingTabs('Alfred');
+    await wait(() => window.stepReads > 0);
+    assert.equal(await run(() => !!document.querySelector('.work-steps-toggle')), false);
+    assert.equal(await run(() => getComputedStyle(document.querySelector('.ph-alfred .apex-agent-all-composer')).paddingBottom), '2px', 'Alfred composer skips extra bottom safe-area padding above visible floating tabs');
+    win.setContentSize(320, 700);
+    await wait(() => innerWidth === 320);
+    assert.equal(await run(() => document.querySelector('.ph-tabs [aria-current="page"]').ariaLabel), 'Alfred');
     assert.equal(await run(() => Boolean(document.querySelector('.ph-alfred')?.closest('.apex-agent-backdrop'))), false);
     assert.equal(await run(() => Boolean(document.querySelector('.ph-tabs').closest('[inert]'))), false);
+
+    // Header owns hands-free Call; composer mic dictates into the draft without shifting controls.
+    assert.ok(await run(() => document.querySelector('.alfred-dot-call[aria-label="Call Alfred"]')));
+    assert.ok(await run(() => document.querySelector('.ph-dictate-mic[aria-label="Dictate message"]')));
+    const micStartX = await run(() => document.querySelector('.ph-dictate-mic').getBoundingClientRect().x);
+    await run(() => document.querySelector('[aria-label="Dictate message"]').click());
+    await wait(() => document.querySelector('[aria-label="Stop dictation"]')?.getAttribute('aria-pressed') === 'true' && typeof window.speechPartial === 'function');
+    assert.ok(await run(() => Boolean(document.querySelector('.ph-dictate-live'))), 'recording indicator shows while dictating');
+    assert.equal(await run(() => getComputedStyle(document.querySelector('.ph-input > .tldr-pill')).display), 'none', 'TL;DR pill hides while dictating');
+    const stopXBeforeSpeech = await run(() => document.querySelector('[aria-label="Stop dictation"]').getBoundingClientRect().x);
+    await run(() => window.speechPartial('Dictated draft for Alfred'));
+    await wait(() => document.querySelector('[aria-label="Message Alfred"]').value === 'Dictated draft for Alfred');
+    assert.equal(await run(() => Boolean(document.querySelector('.ph-send'))), false, 'Send stays hidden while dictating');
+    const stopXAfterSpeech = await run(() => document.querySelector('[aria-label="Stop dictation"]').getBoundingClientRect().x);
+    assert.equal(stopXAfterSpeech, stopXBeforeSpeech, 'Stop button never shifts horizontally when speech arrives');
+    assert.equal(stopXAfterSpeech, micStartX, 'Stop button stays in the exact same right-edge slot as Dictate');
+    await run(() => document.querySelector('[aria-label="Stop dictation"]').click());
+    await wait(() => document.querySelector('[aria-label="Dictate message"]')?.getAttribute('aria-pressed') === 'false' && window.speechStops === 1);
+    assert.ok(await run(() => Boolean(document.querySelector('.ph-send'))), 'Send appears after stopping dictation');
+    assert.equal(await run(() => document.querySelector('[aria-label="Message Alfred"]').value), 'Dictated draft for Alfred', 'dictated draft stays editable without sending');
+    assert.ok(await run(() => {
+      const tldr = document.querySelector('.ph-input > .tldr-pill').getBoundingClientRect();
+      const mic = document.querySelector('.ph-dictate-mic').getBoundingClientRect();
+      return tldr.right <= mic.left;
+    }), 'TL;DR pill and dictation mic never overlap');
 
     await run(() => {
       const input = document.querySelector('[aria-label="Message Alfred"]');
@@ -104,6 +273,7 @@ async function scenario(url) {
       document.documentElement.style.setProperty('--ph-height', '390px');
     });
     assert.equal(await run(() => getComputedStyle(document.querySelector('.ph-tabs')).display), 'none');
+    assert.equal(await run(() => getComputedStyle(document.querySelector('.ph-alfred .apex-agent-all-composer')).paddingBottom), '8px', 'Alfred composer restores bottom padding when keyboard is up');
     assert.ok(await run(() => document.querySelector('.ph-alfred form').getBoundingClientRect().bottom <= 391), 'Alfred composer fits above the keyboard');
 
     await run(() => {
@@ -130,16 +300,16 @@ async function scenario(url) {
     await openFromMore('Agents');
     await wait(() => document.querySelector('.ph-assistant-row .ph-srow:not(:disabled)'));
     await run(() => document.querySelector('.ph-assistant-row .ph-srow').click());
-    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.textContent === 'Alfred');
+    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel === 'Alfred');
     assert.equal(await run(() => document.querySelector('[aria-label="Message Alfred"]').value), 'Keep this draft');
     await run(() => document.querySelector('[aria-label="Message Alfred"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
     await wait(() => document.querySelector('.ph-head h1')?.textContent === 'Agents');
-    assert.equal(await run(() => document.querySelector('.ph-tabs button.on')?.textContent), 'More', 'More stays lit on screens it opens');
+    assert.equal(await run(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel), 'More', 'More stays lit on screens it opens');
 
     await openFromMore('Tasks');
     await wait(() => document.querySelector('[aria-label="Open Alfred"]'));
     await run(() => document.querySelector('[aria-label="Open Alfred"]').click());
-    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.textContent === 'Alfred');
+    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel === 'Alfred');
 
     await openFromMore('Library');
     await wait(() => document.querySelector('.ph-head h1')?.textContent === 'Library');
@@ -149,14 +319,64 @@ async function scenario(url) {
 
     await run(() => window.openAssistantNotification('alfred'));
     await wait(() => document.querySelector('[aria-label="Alfred options"]'));
+    await run(() => window.openAssistantNotification('alfred', { hostId: 'fixture-host', roomId: 'room', taskId: 'task', runId: 'run-2', request: 'request-2' }));
+    await wait(() => document.querySelector('.qform-ask')?.textContent.includes('Which database?'));
+    assert.equal(await run(() => document.querySelector('.qform-ask').textContent.includes('Wrong question?')), false);
+    await run(() => document.querySelector('.qform-options button').click());
+    await wait(() => window.workerAnswer?.request === 'request-2');
+    assert.deepEqual(await run(() => window.workerAnswer.answers), [['SQLite']]);
+    await wait(() => document.body.innerText.includes('This question is no longer waiting for an answer.'));
+    await run(() => window.openAssistantNotification('alfred'));
+    await wait(() => document.querySelector('[aria-label="Message Alfred"]')?.value === 'Keep this draft');
+
+    await run(() => { window.deferSnapshot = true; window.deferAnswer = true; });
+    await run(() => window.openAssistantNotification('alfred', { hostId: 'fixture-host', roomId: 'room', taskId: 'task', runId: 'run-2', request: 'request-1' }, 'apex.question.choice.0', ['SQLite']));
+    await wait(() => !!window.releaseSnapshot);
+    assert.equal(await run(() => !!document.querySelector('.qform-ask,dialog[open]')), false, 'no manual form while the notification answer is pending');
+    await run(() => window.releaseSnapshot());
+    await wait(() => !!window.releaseAnswer);
+    await run(() => window.openAssistantNotification('alfred', { hostId: 'fixture-host', roomId: 'room', taskId: 'task', runId: 'run-2', request: 'request-1' }, 'apex.question.choice.0', ['SQLite']));
+    assert.equal(await run(() => !!document.querySelector('.qform-ask,dialog[open]')), false, 'a duplicate tap cannot race the pending acknowledgement');
+    await run(() => window.releaseAnswer());
+    await wait(() => document.body.innerText.includes('Answer sent.') && !document.querySelector('dialog[open]'));
+    await wait(() => window.workerAnswers.length === 2);
+    assert.deepEqual(await run(() => window.workerAnswer.answers), [['SQLite']]);
+    await run(() => window.openAssistantNotification('alfred', { hostId: 'fixture-host', roomId: 'room', taskId: 'task', runId: 'run-2', request: 'request-1' }, 'apex.question.choice.0', ['SQLite']));
+    await wait(() => document.body.innerText.includes('This question is no longer waiting for an answer.') && !document.querySelector('dialog[open]'));
+    assert.equal(await run(() => window.workerAnswers.length), 2, 'a second notification action cannot submit a resolved question');
+    await run(() => window.openAssistantNotification('alfred'));
+    await wait(() => document.querySelector('[aria-label="Message Alfred"]')?.value === 'Keep this draft');
+
+    await run(() => window.openAssistantNotification('alfred', { hostId: 'fixture-host', roomId: 'room', taskId: 'task', runId: 'run-2', request: 'changed' }, 'apex.question.choice.0', ['Older label']));
+    await wait(() => document.querySelector('.qform-ask')?.textContent.includes('Choose the updated option'));
+    assert.equal(await run(() => window.workerAnswers.length), 2, 'changed choices require a fresh tap');
+    await run(() => window.openAssistantNotification('alfred'));
+    await wait(() => !document.querySelector('dialog[open]'));
+
+    await run(() => { window.workerDeleted = true; });
+    for (const action of [undefined, 'apex.question.choice.0']) {
+      await win.webContents.executeJavaScript(`window.openAssistantNotification('alfred', {hostId:'fixture-host', roomId:'room', taskId:'task', runId:'run-2', request:'request-1'}, ${JSON.stringify(action)}, ['SQLite'])`);
+      await wait(() => document.querySelector('[aria-label="Worker question"] [role="alert"]')?.textContent === 'This thread is no longer available.');
+      await run(() => [...document.querySelectorAll('[aria-label="Worker question"] button')].find(button => button.textContent === 'Back to Alfred').click());
+      await wait(() => !document.querySelector('[aria-label="Worker question"]'));
+      assert.equal(await run(() => window.workerAnswers.length), 2);
+    }
+    await run(() => { window.workerDeleted = false; });
+
     const openAvatar = () => run(() => document.querySelector('[aria-label="Alfred options"]').click());
     const selectOption = label => win.webContents.executeJavaScript(`[...document.querySelectorAll('.alfred-avatar-menu button')].find(button => button.textContent.trim() === ${JSON.stringify(label)}).click()`);
+    assert.ok(await run(() => {
+      const avatar = document.querySelector('.alfred-dot-header .alfred-dot-avatar').getBoundingClientRect();
+      const name = document.querySelector('.alfred-dot-header .alfred-dot-name').getBoundingClientRect();
+      return name.top >= avatar.bottom + 4;
+    }), 'Alfred header avatar and name pill stay cleanly separated');
     await openAvatar();
     assert.equal(await run(() => document.querySelector('.alfred-avatar-menu').innerText.includes('Backup Server')), false);
     assert.ok(await run(() => {
+      const name = document.querySelector('.alfred-dot-header .alfred-dot-name').getBoundingClientRect();
       const bounds = document.querySelector('.alfred-avatar-menu').getBoundingClientRect();
-      return bounds.width >= 230 && bounds.left >= 0 && bounds.right <= innerWidth;
-    }), 'the glass dropdown fits a narrow phone');
+      return bounds.width >= 230 && bounds.left >= 0 && bounds.right <= innerWidth && bounds.top >= name.bottom + 4;
+    }), 'the glass dropdown fits a narrow phone below the name pill');
     await selectOption('Computers');
     assert.match(await run(() => document.querySelector('.alfred-avatar-menu').textContent), /Alfred runs on\s*Test Mac\s*Online/);
     assert.match(await run(() => document.querySelector('.alfred-avatar-menu').textContent), /Backup Server\s*(?:Offline|Connecting)/);
@@ -193,16 +413,43 @@ async function scenario(url) {
     await openAvatar();
     await selectOption('Set as start screen');
     await win.reload();
-    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.textContent === 'Alfred');
+    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel === 'Alfred');
     await wait(() => document.querySelector('[aria-label="Alfred options"]'));
     await openAvatar();
     await selectOption('Remove as start screen');
     await win.reload();
-    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.textContent === 'Threads');
+    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel === 'Threads');
+
+    await win.loadURL(url + '?worker');
+    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel === 'Threads');
+    await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
+    await wait(() => document.querySelector('[aria-label="Message Alfred"]'));
+    await run(() => window.openAssistantNotification('alfred', { hostId: 'fixture-host', roomId: 'room', taskId: 'task', runId: 'run-2', request: 'request-2' }));
+    await wait(() => document.querySelector('.ph-nav-back[aria-label="Back to Alfred"]'));
+    await run(() => window.disconnectWorker());
+    await wait(() => document.querySelector('.ph-question-route')?.textContent.includes('Connecting to the worker thread'));
+    assert.equal(await run(() => !!document.querySelector('.qform-options button')), false, 'offline keeps unrelated questions out of this route');
+    await run(() => document.querySelector('[aria-label="Back to Alfred"]').click());
+    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel === 'Alfred');
+
+    for (const multi of [true, false]) {
+      await win.loadURL(url + (multi ? '?setup&multi' : '?setup'));
+      await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel === 'Threads');
+      await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
+      await wait(() => [...document.querySelectorAll('.ph-alfred button')].some(button => button.textContent === 'Set up Alfred'));
+      await run(() => [...document.querySelectorAll('.ph-alfred button')].find(button => button.textContent === 'Set up Alfred').click());
+      if (multi) {
+        await wait(() => document.querySelectorAll('[aria-label="Choose a machine"] button').length === 2);
+        assert.deepEqual(await run(() => [...document.querySelectorAll('[aria-label="Choose a machine"] button')].map(button => button.textContent).sort()), ['Studio Mac', 'Test Mac']);
+        await run(() => [...document.querySelectorAll('[aria-label="Choose a machine"] button')].find(button => button.textContent === 'Studio Mac').click());
+      }
+      await wait(() => document.querySelector('dialog.assistant-creation[open] [aria-label="Assistant name"]'));
+      assert.equal(await run(() => document.querySelector('.ph-tabs [aria-current="page"]').ariaLabel), 'Alfred');
+    }
 
     await win.loadURL(url + '?unpaired');
-    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.textContent === 'Threads');
-    await run(() => [...document.querySelectorAll('.ph-tabs button')].find(button => button.textContent === 'Alfred').click());
+    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel === 'Threads');
+    await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
     await wait(() => [...document.querySelectorAll('button')].some(button => button.textContent === 'Pair a machine'));
     await run(() => [...document.querySelectorAll('button')].find(button => button.textContent === 'Pair a machine').click());
     await wait(() => document.querySelector('[aria-label="Back to Alfred"]'));

@@ -34,6 +34,10 @@ pub fn quiet_until(assistant: &PersonalAssistant, at: u64) -> Option<u64> {
 
 /// Queue a notice unless it says nothing new. Returns whether it was queued.
 pub fn notify(assistant: &mut PersonalAssistant, text: String, task_id: Option<String>, urgent: bool, fingerprint: String, now: u64) -> bool {
+    save_notice(assistant, text, task_id, urgent, fingerprint, None, now)
+}
+
+pub(crate) fn save_notice(assistant: &mut PersonalAssistant, text: String, task_id: Option<String>, urgent: bool, fingerprint: String, question: Option<crate::personal_questions::WorkerQuestionNotice>, now: u64) -> bool {
     if assistant.notices.iter().any(|n| n.fingerprint == fingerprint) {
         return false;
     }
@@ -46,7 +50,8 @@ pub fn notify(assistant: &mut PersonalAssistant, text: String, task_id: Option<S
     assistant.notices.push(Notice {
         id, text, task_id, urgent, at: now, deliver_at,
         // Already on screen: record it so it isn't repeated, but don't ping.
-        delivered_at: human_here.then_some(now), seen_at: human_here.then_some(now),
+        delivered_at: (question.is_none() && human_here).then_some(now), seen_at: (question.is_none() && human_here).then_some(now),
+        question,
         fingerprint,
     });
     if assistant.notices.len() > MAX_NOTICES {

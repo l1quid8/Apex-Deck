@@ -77,6 +77,7 @@ test('the phone sends its bundle APNs topic when ApexAppInfo reports Nightly or 
   for (const [bundleId, expectedTopic] of [
     ['dev.apexdeck.phone.nightly', 'dev.apexdeck.phone.nightly'],
     ['dev.apexdeck.phone', 'dev.apexdeck.phone'],
+    ['dev.apexdeck.phone.vpstest', null],
   ]) {
     const savedInterval = globalThis.setInterval;
     globalThis.setInterval = () => 0;
@@ -111,7 +112,7 @@ test('the phone sends its bundle APNs topic when ApexAppInfo reports Nightly or 
       await settle();
       await settle();
       const registered = calls.filter(([cmd]) => cmd === 'personal_push_register').map(([, args]) => args);
-      assert.deepEqual(registered, [{ assistantId: 'asst-1', token: 'token-abc', topic: expectedTopic }]);
+      assert.deepEqual(registered, expectedTopic ? [{ assistantId: 'asst-1', token: 'token-abc', topic: expectedTopic }] : []);
     } finally {
       globalThis.setInterval = savedInterval;
       delete globalThis.Capacitor;

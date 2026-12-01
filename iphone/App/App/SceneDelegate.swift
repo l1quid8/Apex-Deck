@@ -4,8 +4,9 @@ import ApexRemote
 
 /// Registers the app's own native plugins, which the Capacitor CLI doesn't
 /// discover because they aren't npm packages.
-class AppBridgeViewController: CAPBridgeViewController {
+class AppBridgeViewController: MainViewController {
     override func capacitorDidLoad() {
+        super.capacitorDidLoad()
         bridge?.registerPluginInstance(ApexRemotePlugin())
         bridge?.registerPluginInstance(ApexSshPlugin())
         bridge?.registerPluginInstance(ApexScannerPlugin())
@@ -13,6 +14,7 @@ class AppBridgeViewController: CAPBridgeViewController {
         bridge?.registerPluginInstance(ApexAppInfoPlugin())
         bridge?.registerPluginInstance(AppLockPlugin())
         bridge?.registerPluginInstance(ApexGeneratedCardsPlugin())
+        if let bridge { AlfredQuestionNotifications.shared.attach(to: bridge.notificationRouter) }
     }
 }
 
@@ -88,6 +90,10 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         AppLock.shared.window = window
         AppLock.shared.started()
 
+        if let response = connectionOptions.notificationResponse,
+           response.notification.request.trigger is UNPushNotificationTrigger {
+            AlfredQuestionNotifications.shared.didReceive(response: response)
+        }
         SceneDelegateProxy.shared.scene(scene, willConnectTo: session, options: connectionOptions)
     }
 
@@ -116,6 +122,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func sceneDidBecomeActive(_ scene: UIScene) {
         AppLock.shared.didBecomeActive()
+        AlfredQuestionNotifications.shared.deliverWhenUnlocked()
     }
 
     func sceneDidDisconnect(_ scene: UIScene) {

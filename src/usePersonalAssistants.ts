@@ -1,3 +1,4 @@
+import { readAlfredQuestion, readNotificationChoice } from "./phone/alfredQuestion.ts";
 import { stageDesignContext, type CapturedDesign } from "./designContext.ts";
 import { completeCommand, type BoundCommandArgs, type HostCommandArgs } from "./daemon/requests.ts";
 import { useEffect, useRef, useState } from "react";
@@ -29,7 +30,7 @@ export type PersonalAssistantsOptions = {
   hostBackend: (routeHostId: string) => Backend;
   offlineHost: (routeHostId: string) => boolean;
   open?: boolean; device?: string; bridge?: boolean;
-  onOpen?: (ref: AssistantRef | null) => void;
+  onOpen?: (ref: AssistantRef | null, question?: import("./phone/alfredQuestion").AlfredQuestionLink) => void;
   viewContext?: (routeHostId: string, hostId: string, owner: AssistantRef) => PersonalViewContext | undefined;
   currentThread?: (routeHostId: string, hostId: string, owner: AssistantRef) => PersonalLane["currentThread"];
   storage?: Pick<Storage, "getItem" | "setItem">;
@@ -74,7 +75,7 @@ export class PersonalAssistantsCollection {
   private clock = 0;
   private bridges = new Set<string>();
   private pushRegistered = new Set<string>();
-  private pushTopicPromise?: Promise<string | undefined>;
+  private pushTopicPromise?: Promise<string | undefined | null>;
   private token?: string;
   private zones = new Set<string>();
   localHostId?: string;
@@ -415,14 +416,14 @@ export class PersonalAssistantsCollection {
       finally { this.bridges.delete(key); }
     }));
   };
-  private pushTopic(): Promise<string | undefined> {
+  private pushTopic(): Promise<string | undefined | null> {
     if (this.pushTopicPromise) return this.pushTopicPromise;
     const plugin = (globalThis as unknown as { Capacitor?: { Plugins?: { ApexAppInfo?: AppInfoPlugin } } }).Capacitor?.Plugins?.ApexAppInfo;
     if (!plugin?.getInfo) return Promise.resolve(undefined);
     this.pushTopicPromise = plugin.getInfo().then(
       info => {
         const candidate = typeof info?.pushTopic === "string" ? info.pushTopic : typeof info?.bundleId === "string" ? info.bundleId : undefined;
-        return candidate && ALLOWED_PUSH_TOPICS.has(candidate) ? candidate : undefined;
+        return candidate === undefined || ALLOWED_PUSH_TOPICS.has(candidate) ? candidate : null;
       },
       () => { this.pushTopicPromise = undefined; return undefined; },
     );
@@ -431,6 +432,7 @@ export class PersonalAssistantsCollection {
   registerPushToken = async (token: string) => {
     this.token = token;
     const topic = await this.pushTopic();
+    if (topic === null) return;
     await Promise.all([...this.rows.values()].map(async row => {
       const key = JSON.stringify([assistantIdentityKey(row.ref), token, topic ?? ""]);
       if (row.assistant.archivedAt!=null || this.pushRegistered.has(key) || this.offline(row)) return;
@@ -443,8 +445,9 @@ export class PersonalAssistantsCollection {
     }));
   };
   openNotification = (data: unknown): AssistantRef | null => {
-    const info = (data as { notification?: { data?: { hostId?: string; assistantId?: string } } })?.notification?.data;
+    const info = (data as { notification?: { data?: { hostId?: string; assistantId?: string; question?: unknown; choiceLabels?: unknown } } })?.notification?.data;
     let ref: AssistantRef | null = null;
+    let question: import("./phone/alfredQuestion").AlfredQuestionLink | undefined;
     if (typeof info?.hostId === "string" && typeof info.assistantId === "string") {
       try {
         const candidate = { hostId: info.hostId, assistantId: info.assistantId };
@@ -452,10 +455,15 @@ export class PersonalAssistantsCollection {
         if (row?.assistant.archivedAt!=null) { this.pendingNotification=null; }
         else if (row) { ref = { ...row.ref }; this.select(ref); }
         else { this.pendingNotification = candidate; this.pendingAfter = ++this.clock; this.emit(); }
+        const target = readAlfredQuestion(info.question);
+        if (target && row?.assistant.archivedAt == null) {
+          const choice = readNotificationChoice((data as { actionId?: unknown }).actionId, info.choiceLabels);
+          question = { ...target, assistant: candidate, ...(choice && { choice }) };
+        }
       } catch { /* Malformed notifications open the current safe view. */ }
     }
     // Legacy notifications have no host owner; opening the current safe view never guesses by id.
-    this.options.onOpen?.(ref); return ref;
+    this.options.onOpen?.(ref, question); return ref;
   };
   /** A notification for an unseen identity never presents another assistant as its writable destination. */
   pendingLane = (): PersonalLane | null => {

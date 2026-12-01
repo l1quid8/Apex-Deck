@@ -3,7 +3,8 @@
 //! `{"keyPath": "/path/AuthKey_ABC123.p8", "keyId": "ABC123", "teamId": "TEAM123",
 //!   "topic": "dev.apexdeck.phone", "sandbox": true}`.
 //! The phone registers its device token with `personal_push_register`.
-//! A push carries only the notice's short text, never task output.
+//! Question alerts include their prompt and choices only when the assistant allows
+//! sending text through APNs. Local-only assistants send an opaque question reference.
 
 use serde::Deserialize;
 use serde_json::json;
@@ -15,10 +16,16 @@ fn default_topic() -> String {
     apex_provenance::channel::IOS_ID.to_owned()
 }
 
-fn device_topic<'a>(device: &'a crate::personal::PushDevice, config: &'a Apns) -> &'a str {
+fn supported_topic(topic: &str) -> bool {
+    matches!(topic, "dev.apexdeck.phone" | "dev.apexdeck.phone.nightly")
+}
+
+fn device_topic<'a>(device: &'a crate::personal::PushDevice, config: &'a Apns) -> Option<&'a str> {
     match device.topic.as_deref() {
-        Some(topic @ ("dev.apexdeck.phone" | "dev.apexdeck.phone.nightly")) => topic,
-        _ => config.topic.as_str(),
+        Some(topic) if supported_topic(topic) => Some(topic),
+        Some(_) => None,
+        None if supported_topic(&config.topic) => Some(config.topic.as_str()),
+        None => None,
     }
 }
 
@@ -59,6 +66,72 @@ fn notice_payload(host_id: &str, assistant_id: &str, name: &str, body: &str) -> 
     json!({ "aps": { "alert": { "title": name, "body": body }, "sound": "default" }, "hostId": host_id, "assistantId": assistant_id })
 }
 
+// Native categories are registered at launch. Only publish choices that can be shown
+// in full on one notification and answered by selecting a single option.
+fn add_question_actions(payload: &mut serde_json::Value, pending: &serde_json::Value) {
+    let Some(questions) = pending["questions"].as_array() else { return };
+    let [question] = questions.as_slice() else { return };
+    let Ok(question) = serde_json::from_value::<apex_core::question::Question>(question.clone()) else { return };
+    let readable = |text: &str, limit: usize| {
+        !text.trim().is_empty() && text.chars().count() <= limit && !text.chars().any(char::is_control)
+    };
+    if question.multi_select || !(1..=3).contains(&question.options.len()) || !readable(&question.question, 160) {
+        return;
+    }
+    let labels: Vec<_> = question.options.iter().map(|option| option.label.as_str()).collect();
+    if labels.iter().enumerate().any(|(index, label)| !readable(label, 40) || labels[..index].contains(label)) {
+        return;
+    }
+    let category = if labels == ["Restart now", "Tonight at 11 PM"] {
+        "apex.question.restart".to_owned()
+    } else {
+        format!("apex.question.choices.{}", labels.len())
+    };
+    let mut body = question.question;
+    for (index, label) in labels.iter().enumerate() {
+        body.push_str(&format!("\n{}. {label}", index + 1));
+    }
+    let mut actionable = payload.clone();
+    actionable["aps"]["category"] = json!(category);
+    actionable["aps"]["alert"]["body"] = json!(body);
+    actionable["choiceLabels"] = json!(labels);
+    if actionable.to_string().len() <= 4096 {
+        *payload = actionable;
+    }
+}
+
+fn grouped_payloads(host: &str, assistant: &str, name: &str, local_only: bool, notices: &[Notice],
+    pending: impl Fn(&crate::personal_questions::WorkerQuestionNotice) -> Option<serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    let mut payloads = Vec::new();
+    let mut updates = Vec::new();
+    for notice in notices {
+        if let Some(question) = &notice.question {
+            let Some(live) = pending(question) else { continue };
+            let mut payload = notice_payload(host, assistant, name, "A worker has a question for you.");
+            payload["question"] = json!(question);
+            payload["aps"]["category"] = json!("apex.question.open");
+            if !local_only {
+                add_question_actions(&mut payload, &live);
+            }
+            payloads.push(payload);
+        } else {
+            updates.push(notice.text.as_str());
+        }
+    }
+    if !updates.is_empty() {
+        let body: String = if local_only {
+            "New update from your assistant.".into()
+        } else if updates.len() == 1 {
+            updates[0].chars().take(240).collect()
+        } else {
+            format!("{} updates: {}", updates.len(), updates.join(" · ")).chars().take(240).collect()
+        };
+        payloads.push(notice_payload(host, assistant, name, &body));
+    }
+    payloads
+}
+
 impl Host {
     /// Push delivered notices to every phone registered with their assistant.
     pub(crate) async fn personal_push(&self, notices: Vec<(String, Notice)>) {
@@ -67,6 +140,10 @@ impl Host {
             Ok(config) => config,
             Err(error) => { eprintln!("Personal assistant push: apns.json is invalid: {error}"); return; }
         };
+        if !supported_topic(&config.topic) {
+            eprintln!("Personal assistant push: apns.json names an unsupported APNs topic");
+            return;
+        }
         let jwt = match token(&config, crate::personal::now() / 1000) {
             Ok(jwt) => jwt,
             Err(error) => { eprintln!("Personal assistant push: {error}"); return; }
@@ -75,27 +152,35 @@ impl Host {
             Ok(client) => client,
             Err(error) => { eprintln!("Personal assistant push: {error}"); return; }
         };
-        let base = if config.sandbox { "https://api.sandbox.push.apple.com" } else { "https://api.push.apple.com" };
+
         let assistants = self.personal_list().unwrap_or_default();
-        // Several notices at once go out as one push.
+        // Batch ordinary updates per assistant. Each worker question has its own target.
         let mut by_assistant: std::collections::BTreeMap<String, Vec<Notice>> = Default::default();
-        for (id, notice) in notices { by_assistant.entry(id).or_default().push(notice); }
+        for (id, notice) in notices {
+            by_assistant.entry(id).or_default().push(notice);
+        }
         for (id, notices) in by_assistant {
             let Some(assistant) = assistants.iter().find(|a| a.id == id) else { continue };
-            let body = if notices.len() == 1 { notices[0].text.clone() } else { format!("{} updates: {}", notices.len(), notices.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join(" · ")) };
-            // Local-only: nothing the assistant wrote leaves for Apple's servers.
-            let body: String = if assistant.privacy.local_only { "New update from your assistant.".into() } else { body.chars().take(240).collect() };
-            for device in &assistant.push_devices {
-                let payload = notice_payload(&assistant.host_id, &id, &assistant.name, &body);
-                let sent = client.post(format!("{base}/3/device/{}", device.token))
-                    .header("authorization", format!("bearer {jwt}"))
-                    .header("apns-topic", device_topic(device, &config))
-                    .header("apns-push-type", "alert")
-                    .json(&payload).send().await;
-                match sent {
-                    Ok(response) if response.status().is_success() => {}
-                    Ok(response) => eprintln!("Personal assistant push: APNs answered {}", response.status()),
-                    Err(error) => eprintln!("Personal assistant push: {error}"),
+            let payloads = grouped_payloads(&assistant.host_id, &id, &assistant.name, assistant.privacy.local_only, &notices,
+                |target| self.pending_worker_question(&assistant.host_id, &id, target));
+            for payload in payloads {
+                for device in &assistant.push_devices {
+                    let Some(topic) = device_topic(device, &config) else { continue };
+                    let base = if config.sandbox {
+                        "https://api.sandbox.push.apple.com"
+                    } else {
+                        "https://api.push.apple.com"
+                    };
+                    let sent = client.post(format!("{base}/3/device/{}", device.token))
+                        .header("authorization", format!("bearer {jwt}"))
+                        .header("apns-topic", topic)
+                        .header("apns-push-type", "alert")
+                        .json(&payload).send().await;
+                    match sent {
+                        Ok(response) if response.status().is_success() => {}
+                        Ok(response) => eprintln!("Personal assistant push: APNs answered {}", response.status()),
+                        Err(error) => eprintln!("Personal assistant push: {error}"),
+                    }
                 }
             }
         }
@@ -115,6 +200,56 @@ mod tests {
     }
 
     #[test]
+    fn worker_questions_have_their_own_alerts_with_exact_targets() {
+        fn notice(request: &str) -> crate::personal::Notice {
+            let target = crate::personal_questions::WorkerQuestionNotice {
+                host_id: "workers".into(), room_id: "room".into(), task_id: "task".into(),
+                run_id: "run".into(), request: request.into(),
+            };
+            serde_json::from_value(serde_json::json!({
+                "id": request, "text": "Private question", "urgent": true,
+                "at": 1, "deliverAt": 1, "fingerprint": request, "question": target,
+            })).unwrap()
+        }
+        let notices = vec![notice("one"), notice("two"), notice("already-answered")];
+        let live = serde_json::json!({"questions": [{"question":"Choose a time", "options":[{"label":"Restart now"},{"label":"Tonight at 11 PM"}]}]});
+        let pending = |target: &crate::personal_questions::WorkerQuestionNotice| (target.request != "already-answered").then(|| live.clone());
+        let payloads = super::grouped_payloads("assistant-host", "alfred", "Alfred", true, &notices, pending);
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["question"]["request"], "one");
+        assert_eq!(payloads[1]["question"]["request"], "two");
+        assert_eq!(payloads[0]["question"]["hostId"], "workers");
+        assert_eq!(payloads[0]["hostId"], "assistant-host");
+        assert!(!payloads[0].to_string().contains("Private question"));
+        assert!(!payloads[0].to_string().contains("Restart now"));
+        assert_eq!(payloads[0]["aps"]["category"], "apex.question.open");
+        let actionable = super::grouped_payloads("assistant-host", "alfred", "Alfred", false, &notices, pending);
+        assert_eq!(actionable.len(), 2);
+        assert_eq!(actionable[0]["aps"]["category"], "apex.question.restart");
+        assert_eq!(actionable[0]["choiceLabels"], serde_json::json!(["Restart now", "Tonight at 11 PM"]));
+    }
+
+    #[test]
+    fn numbered_buttons_match_the_labels_shown_and_complex_questions_open_in_chat() {
+        use serde_json::json;
+        let question = json!({"question": "Which database?", "options": [{"label":"SQLite"}, {"label":"Postgres"}]});
+        let mut alert = json!({"aps":{"category":"apex.question.open","alert":{}}});
+        let original = alert.clone();
+        super::add_question_actions(&mut alert, &json!({"questions":[question]}));
+        assert_eq!(alert["aps"]["category"], "apex.question.choices.2");
+        assert_eq!(alert["aps"]["alert"]["body"], "Which database?\n1. SQLite\n2. Postgres");
+        assert_eq!(alert["choiceLabels"], json!(["SQLite", "Postgres"]));
+        let mut multi = question.clone();
+        multi["multi_select"] = json!(true);
+        for unsupported in [json!([multi]), json!([question, question]), json!([]),
+            json!([{"question":"Choose", "options":[{"label":"X"},{"label":"X"}]}])] {
+            let mut alert = original.clone();
+            super::add_question_actions(&mut alert, &json!({"questions": unsupported}));
+            assert_eq!(alert, original);
+        }
+    }
+
+    #[test]
     fn apns_topic_defaults_to_active_channel_and_honors_per_device_topic() {
         let config: super::Apns = serde_json::from_str(
             r#"{"keyPath":"/tmp/key.p8","keyId":"ABC","teamId":"TEAM123"}"#
@@ -124,9 +259,12 @@ mod tests {
         let stable = crate::personal::PushDevice { token: "b".repeat(64), added_at: 2, topic: Some("dev.apexdeck.phone".into()) };
         let nightly = crate::personal::PushDevice { token: "c".repeat(64), added_at: 3, topic: Some("dev.apexdeck.phone.nightly".into()) };
         let unknown = crate::personal::PushDevice { token: "d".repeat(64), added_at: 4, topic: Some("com.example.rogue".into()) };
-        assert_eq!(super::device_topic(&legacy, &config), apex_provenance::channel::IOS_ID);
-        assert_eq!(super::device_topic(&stable, &config), "dev.apexdeck.phone");
-        assert_eq!(super::device_topic(&nightly, &config), "dev.apexdeck.phone.nightly");
-        assert_eq!(super::device_topic(&unknown, &config), apex_provenance::channel::IOS_ID);
+        assert_eq!(super::device_topic(&legacy, &config), Some(apex_provenance::channel::IOS_ID));
+        assert_eq!(super::device_topic(&stable, &config), Some("dev.apexdeck.phone"));
+        assert_eq!(super::device_topic(&nightly, &config), Some("dev.apexdeck.phone.nightly"));
+        assert_eq!(super::device_topic(&unknown, &config), None);
+        let vpstest = crate::personal::PushDevice { token: "e".repeat(64), added_at: 5, topic: Some("dev.apexdeck.phone.vpstest".into()) };
+        assert_eq!(super::device_topic(&vpstest, &config), None);
+        assert!(!super::supported_topic("dev.apexdeck.phone.vpstest"));
     }
 }
