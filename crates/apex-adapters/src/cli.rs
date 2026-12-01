@@ -1003,6 +1003,8 @@ impl Timed<'_> {
 
 #[async_trait]
 impl Approver for Timed<'_> {
+    fn stop_on_approval(&self) -> bool { self.inner.stop_on_approval() }
+
     fn access_denied(&self, action: ProposedAction) {
         self.inner.access_denied(action);
     }
@@ -1248,7 +1250,7 @@ impl Participant for CliParticipant {
                 Backend::Agent { tool: AgentTool::Codex, .. } => codex_server::can_retain(hooked, bridge.is_some()),
                 _ => false,
             };
-        let mut live = self.live.as_ref().and_then(|slot| {
+        let mut live = self.live.as_ref().filter(|_| !approver.stop_on_approval()).and_then(|slot| {
             if !eligible {
                 if request.room_reply { slot.clear(); }
                 return None;

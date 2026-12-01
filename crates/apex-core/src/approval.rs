@@ -171,6 +171,9 @@ impl Decision {
 pub trait Approver: Send + Sync {
     async fn decide(&self, action: ProposedAction) -> Decision;
 
+    /// Whether this turn stops on the first request for human input.
+    fn stop_on_approval(&self) -> bool { false }
+
     /// Observe an action already forbidden by the effective access level.
     /// This notification cannot authorize the operation.
     fn access_denied(&self, _action: ProposedAction) {}
@@ -205,6 +208,8 @@ pub(crate) struct PrintApprover<'a> {
 
 #[async_trait]
 impl Approver for PrintApprover<'_> {
+    fn stop_on_approval(&self) -> bool { true }
+
     async fn decide(&self, action: ProposedAction) -> Decision {
         self.access_denied(action);
         Decision::Reject

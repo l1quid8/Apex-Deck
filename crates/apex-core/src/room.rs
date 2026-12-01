@@ -258,6 +258,8 @@ impl TurnApprover<'_> {
 
 #[async_trait]
 impl Approver for TurnApprover<'_> {
+    fn stop_on_approval(&self) -> bool { self.inner.stop_on_approval() }
+
     fn access_denied(&self, action: ProposedAction) {
         if !self.stop.load(Ordering::SeqCst) {
             self.inner.access_denied(action);

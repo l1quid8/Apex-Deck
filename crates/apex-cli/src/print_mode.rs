@@ -243,8 +243,11 @@ impl<W: Write> EventWriter<W> {
                 }
             }
             ActionKind::Edit => {
-                if let Some((_, path)) = action.title.split_once(' ') {
-                    payload.insert("path".into(), json!(path));
+                if let Some(path) = action.title.strip_prefix("Edit ").or_else(|| action.title.strip_prefix("Write ")) {
+                    let multiple = path.strip_suffix(" files").is_some_and(|n| n.parse::<usize>().is_ok());
+                    if path != "files" && !multiple {
+                        payload.insert("path".into(), json!(path));
+                    }
                 }
             }
             _ => {}

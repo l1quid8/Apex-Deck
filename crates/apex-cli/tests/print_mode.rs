@@ -106,6 +106,21 @@ fn assembles_prompt_with_piped_stdin_and_rejects_empty() {
 }
 
 #[test]
+fn edit_summary_without_one_known_file_omits_path() {
+    for title in ["Edit files", "Edit 2 files"] {
+        let mut out = Vec::new();
+        let mut writer = EventWriter::new(&mut out, OutputFormat::StreamJson, "run".into());
+        writer.approval_required("thread", &apex_core::ProposedAction {
+            kind: apex_core::ActionKind::Edit, title: title.into(), detail: "diff".into(),
+            expires_at: None, risky: false,
+        });
+        let event: Value = serde_json::from_slice(&out).unwrap();
+        assert!(event.get("path").is_none());
+        assert_eq!(event["reason"], title);
+    }
+}
+
+#[test]
 fn event_writer_formats_text_json_and_stream_json() {
     let started = PrintTurnStarted {
         run_id: "run-1".into(),
