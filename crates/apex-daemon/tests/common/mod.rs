@@ -440,7 +440,19 @@ pub fn chat_terminal_and_approval(conn: &mut Conn) {
         let frame = conn.frames.next().expect("closed before terminal output");
         append_terminal(&mut terminal_output, &frame);
     }
-    conn.call("pty_kill", json!({ "id": "term" })).1.unwrap();
+    let (kill_events, killed) = conn.call("pty_kill", json!({ "id": "term" }));
+    killed.unwrap();
+    // The exit event comes from the terminal's reader thread and can land after
+    // the kill reply. Wait for it so it is ordered before the session save below.
+    let is_exit = |frame: &Value| frame["event"] == "pty-exit" && frame["payload"]["id"] == "term";
+    if !kill_events.iter().any(is_exit) {
+        let start = std::time::Instant::now();
+        loop {
+            assert!(start.elapsed() < PATIENCE, "terminal exit did not arrive");
+            let frame = conn.frames.next().expect("closed before terminal exit");
+            if is_exit(&frame) { break; }
+        }
+    }
 
     conn.call("session_save", json!({ "session": { "version": 1, "panes": [{ "id": "t1", "kind": "chat" }] } })).1.unwrap();
 }
