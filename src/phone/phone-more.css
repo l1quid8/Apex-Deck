@@ -20,9 +20,9 @@
   user-select: none;
   -webkit-touch-callout: none;
 }
-.ph-more-words { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ph-more-words { display: flex; flex-direction: column; gap: 2px; min-width: 0; width: 100%; }
 .ph-more-words strong { font-size: 17px; font-weight: 500; }
-.ph-more-words small { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.ph-more-words small { display: block; font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 .ph-more-words small.ph-more-needs { color: var(--amber); }
 .ph-more-mint svg { color: var(--mint); }
 .ph-more-cyan svg { color: var(--brand-cyan); }

@@ -18,8 +18,8 @@ export function PhoneMore({ covered, taskAttention, terminalNeedsAnswer, onOpen,
   const held = useRef(false);
   const clearHold = () => { if (holdTimer.current) clearTimeout(holdTimer.current); holdTimer.current = null; };
   const tiles = [
-    { item: "agents", title: "Agents", detail: "Your agents and assistants", Icon: Command, tone: "mint", attention: false },
-    { item: "code", title: "Code", detail: terminalNeedsAnswer ? "A terminal needs you" : "Terminals · hold to switch", Icon: Terminal, tone: "cyan", attention: terminalNeedsAnswer },
+    { item: "agents", title: "Agents", detail: "Agents and assistants", Icon: Command, tone: "mint", attention: false },
+    { item: "code", title: "Code", detail: terminalNeedsAnswer ? "A terminal needs you" : "Hold to switch", Icon: Terminal, tone: "cyan", attention: terminalNeedsAnswer },
     { item: "tasks", title: "Tasks", detail: taskAttention ? "Needs you" : "To-dos and handoffs", Icon: CheckCircle, tone: "amber", attention: taskAttention },
     { item: "library", title: "Library", detail: "Files and images", Icon: Folder, tone: "plain", attention: false },
   ] as const;
