@@ -109,6 +109,7 @@ fn summary(
     default_branch: Option<&str>,
     workflows: &[(String, Workflow)],
     requested: &HashSet<u64>,
+    rooms: &[crate::storage::ChatListEntry],
 ) -> Value {
     let mut candidates = workflows.iter().filter(|(_, w)| {
         !pr.is_cross_repository
@@ -120,6 +121,11 @@ fn summary(
     });
     let first = candidates.next();
     let linked = first.filter(|_| candidates.next().is_none());
+    let builder_name = linked.and_then(|(room_id, workflow)| {
+        let room = rooms.iter().find(|room| &room.id == room_id)?;
+        room.participants.iter().find(|p| p.id.as_str() == workflow.builder)
+            .map(|p| p.display_name.as_str())
+    });
     let checks = match pr
         .commits
         .pointer("/nodes/0/commit/statusCheckRollup/state")
@@ -160,7 +166,7 @@ fn summary(
         None => requested_here || (pr.viewer_did_author && (needs_fix || merge_ready)),
     };
     json!({
-        "description": pr.body_text.trim(), "mergeReady": merge_ready,
+        "builderName": builder_name, "description": pr.body_text.trim(), "mergeReady": merge_ready,
         "number": pr.number, "title": pr.title, "url": pr.url, "branch": pr.head_ref_name,
         "workflow": linked.map(|(_,w)|w), "baseHead": pr.base_ref_oid, "base": pr.base_ref_name, "head": pr.head_ref_oid, "author": pr.author.map(|a|a.login).unwrap_or_else(||"ghost".to_owned()),
         "draft": pr.is_draft, "checks": checks, "review": review, "mergeState": pr.merge_state_status,
@@ -312,7 +318,7 @@ impl Host {
         let workflows = self.thread_git.for_rooms(room_ids)?;
         let items: Vec<_> = pulls
             .into_iter()
-            .map(|p| summary(p, &repo, response["data"]["repository"]["defaultBranchRef"]["name"].as_str(), &workflows, &requested))
+            .map(|p| summary(p, &repo, response["data"]["repository"]["defaultBranchRef"]["name"].as_str(), &workflows, &requested, &rooms))
             .collect();
         Ok(
             json!({"repository":repo,"items":items,"truncated":connection["pageInfo"]["hasNextPage"]}),
@@ -581,7 +587,7 @@ mod tests {
             pr.is_draft = draft;
             link.1.phase = phase;
             link.1.fix_requested = fix;
-            let row = summary(pr, "o/r", Some("main"), std::slice::from_ref(&link), &HashSet::new());
+            let row = summary(pr, "o/r", Some("main"), std::slice::from_ref(&link), &HashSet::new(), &[]);
             assert_eq!(
                 row["needsAttention"], expected,
                 "{:?} fix={fix} draft={draft}",
@@ -599,13 +605,13 @@ mod tests {
         pr.merge_state_status = "BLOCKED".into();
         pr.review_decision = Some("REVIEW_REQUIRED".into());
         assert_eq!(
-            summary(pr, "o/r", Some("main"), &[linked()], &HashSet::new())["needsAttention"],
+            summary(pr, "o/r", Some("main"), &[linked()], &HashSet::new(), &[])["needsAttention"],
             false
         );
         let mut pr = pull();
         pr.merge_state_status = "BLOCKED".into();
         assert_eq!(
-            summary(pr, "o/r", Some("main"), &[linked()], &HashSet::from([7]))["needsAttention"],
+            summary(pr, "o/r", Some("main"), &[linked()], &HashSet::from([7]), &[])["needsAttention"],
             true
         );
     }
@@ -619,16 +625,16 @@ mod tests {
         base.base_ref_name = "stable".into();
         let mut default_target = pull();
         default_target.base_ref_name = "stable".into();
-        assert_eq!(summary(default_target, "o/r", Some("stable"), std::slice::from_ref(&link), &HashSet::new())["roomId"], "room");
+        assert_eq!(summary(default_target, "o/r", Some("stable"), std::slice::from_ref(&link), &HashSet::new(), &[])["roomId"], "room");
         let mut moved = pull();
         moved.head_ref_oid = "def0".into();
         for pr in [fork, base, moved] {
             assert!(
-                summary(pr, "o/r", Some("main"), std::slice::from_ref(&link), &HashSet::new())["roomId"]
+                summary(pr, "o/r", Some("main"), std::slice::from_ref(&link), &HashSet::new(), &[])["roomId"]
                     .is_null()
             );
         }
-        assert!(summary(pull(), "o/r", Some("main"), &[link.clone(), link], &HashSet::new())["roomId"].is_null());
+        assert!(summary(pull(), "o/r", Some("main"), &[link.clone(), link], &HashSet::new(), &[])["roomId"].is_null());
     }
 
     #[test]
@@ -636,13 +642,13 @@ mod tests {
         let mut pr = pull();
         pr.viewer_did_author = false;
         assert_eq!(
-            summary(pr, "o/r", Some("main"), &[], &HashSet::from([7]))["needsAttention"],
+            summary(pr, "o/r", Some("main"), &[], &HashSet::from([7]), &[])["needsAttention"],
             true
         );
         let mut reviewed = pull();
         reviewed.viewer_did_author = false;
         assert_eq!(
-            summary(reviewed, "o/r", Some("main"), &[], &HashSet::new())["needsAttention"],
+            summary(reviewed, "o/r", Some("main"), &[], &HashSet::new(), &[])["needsAttention"],
             false
         );
     }

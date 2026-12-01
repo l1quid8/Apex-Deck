@@ -22,7 +22,8 @@ test("phone More filters tiles and opens an attention PR on the selected machine
       if(id==='notes') throw new Error('fatal: not a git repository');
       return {repository:'owner/repo',items:(id==='empty'?[]:[1,2]).map(number => ({
         number, title:id+' PR '+number, needsAttention:number===2, head:'abc', branch:'feature/'+'long-branch-name-'.repeat(8), base:'main',
-        description:'Explain the change.',mergeReady:true,checks:'passed',review:'',mergeState:'CLEAN',roomId:number===1?'room':null,viewerIsAuthor:true,author:'tester',additions:1,deletions:1
+        description:'Explain the change.',mergeReady:true,checks:'passed',review:'',mergeState:'CLEAN',roomId:number===1?'room':null,
+        workflow:number===1?{head:'abc',branch:'feature/'+'long-branch-name-'.repeat(8),repo:'owner/repo',pr:1,phase:'ready'}:null,builderName:number===1?'Asstra':null,viewerIsAuthor:true,author:'tester',additions:1,deletions:1
       }))};
     }}}));
     function App(){
@@ -93,6 +94,12 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           await run(()=>document.querySelector('[aria-label="Choose pull request"]').click());
           await run(()=>Array.from(document.querySelectorAll('.cr-picker button')).find(el=>el.textContent.includes('server PR 1')).click());
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='server PR 1');
+          assert.ok(await run(()=>document.querySelector('.cr-actions').textContent.includes('Ask @Asstra to fix')));
+          assert.ok(await run(()=>{
+            const link=document.querySelector('.cr-reference .cr-thread-link').getBoundingClientRect();
+            const pr=document.querySelector('.cr-reference button').getBoundingClientRect();
+            return link.top<pr.bottom && pr.top<link.bottom;
+          }));
           await run(()=>document.querySelector('[aria-label="Close Code Review"]').click());
           await wait(()=>document.querySelectorAll('.ph-more-grid button').length===5);
           await run(()=>window.single());

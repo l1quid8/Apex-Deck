@@ -7,6 +7,7 @@ export interface TriagePull {
   number: number;
   title: string;
   description?: string;
+  builderName?: string | null;
   mergeReady?: boolean;
   url: string;
   branch: string;
