@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { emptyCatalog, parseChatList, withListedRooms, promotedWork } from '../src/chatCatalog.ts';
 import React from 'react';
-import { reconcileWorkPanes, workPresentation } from '../src/workThreadMetadata.ts';
+import { discoverWorkspaces, reconcileWorkPanes, workPresentation } from '../src/workThreadMetadata.ts';
 import { withoutTrashedPanes, closeTrashedPanes } from '../src/threadTrash.ts';
 import { sidebarSections } from '../src/sidebarModel.ts';
 import { pruneOpenThreads, openKeyParts } from '../src/phone/openThreads.ts';
@@ -32,19 +32,27 @@ test('actual phone Work rows include CLI threads once and keep identical ids on 
 });
 const listed = (rows, at) => withListedRooms(emptyCatalog(), 'local', 'Mac', parseChatList('local', { rooms: rows.map(row => ({ id: 'thread', kind: 'work', cwd: '/repo', title: 'Host title', metadataRevision: 1, ...row })) }), at);
 
-function phone() {
+const machineThreadKey = (host, id) => JSON.stringify([host, id]);
+const flagsStart = source.indexOf('const WORK_FLAGS_KEY');
+const flagsCode = transform(source.slice(flagsStart, source.indexOf('function readSession', flagsStart)), { transforms: ['typescript'] }).code;
+function phone(storage = new Map()) {
   const refs = [];
   let cursor = 0;
   const env = {
     session: { version: 1, workspaces, panes: [pane], profiles: [] }, workspaces,
     catalog: emptyCatalog(), seen: {}, visibleAssistantRegistry: {}, links: [{ id: 'local', status: 'online' }], onlineKey: 'local',
-    sessionRef: { current: null }, SESSION_KEY: 'session', localStorage: { setItem() {} },
+    sessionRef: { current: null }, SESSION_KEY: 'session', hosts: [], machineThreadKey,
+    localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key,value) => storage.set(key,value) },
+    linkOfPane: pane => env.linkOf(env.session.workspaces.find(w => w.id === pane.workspaceId)?.hostId ?? 'local'),
+    useState: init => [init(), () => {}],
+    discoverWorkspaces, workSpace: (host, path) => `chat-work:${host}:${path}`, folderName: path => path.split("/").pop(),
     reconcileWorkPanes, workPresentation, withoutTrashedPanes, closeTrashedPanes, sidebarSections,
     mergeAssistantPanes: panes => panes, linkOf: id => env.links.find(link => link.id === id),
     useMemo: fn => fn(), useEffect: fn => fn(),
     useRef: value => refs[cursor++] ?? (refs[cursor - 1] = { current: value }),
     setSession: change => { env.session = typeof change === 'function' ? change(env.session) : change; },
   };
+  Object.assign(env, new Function('env', `with(env){${flagsCode};return {readWorkFlags, WORK_FLAGS_KEY}}`)(env));
   return { env, render() { cursor = 0; return new Function('env', `with(env){${code};return {panes,sections,workspaces}}`)(env); } };
 }
 
@@ -60,6 +68,91 @@ test('actual phone saved Work presentation hides a missing folder and restores i
   p.env.catalog = listed([{cwdAvailable:true}], 2);
   assert.equal(p.render().sections.projects[0].panes[0].id, 'thread');
   assert.equal(p.env.session.panes.length, 1);
+});
+
+test('a phone paired only to the VPS groups rooms by project and includes empty projects', () => {
+  const p = phone();
+  p.env.session = null;
+  p.env.links = [{id:'vps', status:'online'}];
+  const rooms = [
+    {id:'one', kind:'work', cwd:'/srv/Apex-Deck'},
+    {id:'two', kind:'work', cwd:'/srv/worktrees/fix', projectCwd:'/srv/Apex-Deck'},
+    {id:'three', kind:'work', cwd:'/srv/arcane_trader'},
+  ];
+  p.env.catalog = withListedRooms(emptyCatalog(), 'vps', 'Server', parseChatList('vps', {rooms}), 1);
+  p.env.catalog.hosts.vps.projects = [{name:'Empty', path:'/srv/empty', removed:false, revision:1}];
+  p.render();
+  const {sections, panes} = p.render();
+  assert.equal(panes.find(pane => pane.id === 'two').mount, '/srv/worktrees/fix');
+  assert.deepEqual(Object.fromEntries(sections.projects.map(({workspace, panes}) => {
+    assert.equal(workspace.hostId, 'vps');
+    return [workspace.path, panes.map(p => p.id).sort()];
+  })), {'/srv/Apex-Deck':['one','two'], '/srv/arcane_trader':['three'], '/srv/empty':[]});
+});
+
+function vpsThreadFixture(macPanes = []) {
+  const storage = new Map();
+  const project = { ...workspaces[0], hostId: 'vps' };
+  let row = { id: 'thread', kind: 'work', cwd: '/repo', title: 'First send', metadataRevision: 1 };
+  function reload(macOnline = false) {
+    const p = phone(storage);
+    const env = p.env;
+    env.session = { ...env.session, workspaces: [project], panes: macPanes, macPaneIds: macPanes.map(p => p.id) };
+    env.links = [{id:'vps', status:'online'}];
+    async function refreshChats(host) {
+      assert.equal(host, 'vps');
+      const rows = parseChatList(host, {rooms:[row]});
+      env.catalog = withListedRooms(emptyCatalog(), host, 'Server', rows, row.metadataRevision);
+      return rows;
+    }
+    const host = { machine: {kind:'server'}, backend: {async call(method, fields) {
+      assert.equal(method, 'chat_update_meta');
+      assert.equal(fields.id, row.id);
+      if (fields.title !== undefined) Object.assign(row, { title: fields.title, titleExplicit: true });
+      if (fields.archived !== undefined) Object.assign(row, { archived: fields.archived, archiveExplicit: true });
+      row.metadataRevision++;
+    }} };
+    Object.assign(env, { macOnline, findRoom, catalogRef: {get current() {return env.catalog;}},
+      phoneHost: id => id === 'vps' ? host : null, sessionHost: () => 'vps', refreshChats,
+      setWorkFlags() {}, saveSession: () => assert.fail('Unexpected Mac session write'),
+    });
+    refreshChats('vps');
+    p.render();
+    const view = p.render();
+    const patchStart = source.indexOf('  async function savePanePatch');
+    const patchCode = transform(source.slice(patchStart, source.indexOf('  function patchPane', patchStart)), {transforms:['typescript']}).code;
+    const patch = new Function('env', `with(env){${patchCode};return savePanePatch}`)(env);
+    return { pane: view.panes[0], sections: view.sections, edit: fields => patch(view.panes[0], fields) };
+  }
+  return reload;
+}
+
+test('offline pin and unread survive refresh after the Mac discovers a VPS thread', async () => {
+  // Each action must work before the phone has any local flag for this thread.
+  for (const flag of ['pinned', 'unread']) {
+    const reload = vpsThreadFixture([pane]);
+    await reload().edit({[flag]: true});
+    assert.equal(reload().pane[flag], true);
+    await reload().edit({[flag]: undefined});
+    assert.equal(reload().pane[flag], undefined);
+  }
+});
+
+test('VPS thread actions survive a catalog reload and an empty Mac layout', async () => {
+  const reload = vpsThreadFixture();
+  await reload().edit({title:'Renamed'});
+  assert.equal(reload().pane.title, 'Renamed');
+  await reload(true).edit({pinned:true});
+  await reload().edit({unread:true});
+  assert.equal(reload().sections.pinned[0].unread, true);
+  await reload().edit({archived:true, pinned:false});
+  assert.equal(reload().sections.archived[0].title, 'Renamed');
+  await reload().edit({archived:false});
+  await reload().edit({unread:undefined});
+  const restored = reload();
+  assert.equal(restored.sections.projects[0].panes[0].id, 'thread');
+  assert.equal(restored.sections.pinned.length, 0);
+  assert.equal(restored.pane.unread, undefined);
 });
 
 test('phone project, pinned and archive lists hide Trash while preserving the saved pane', () => {

@@ -90,7 +90,7 @@ import {
 } from "../phoneRules";
 import { mentionTarget, recipientName } from "../recipients";
 import { mentionFor } from "../slug";
-import { ageWords, homeShort, hostTints, noteActive, sidebarSections, unarchiveThreads } from "../sidebarModel";
+import { ageWords, homeShort, hostTints, noteActive, sidebarSections } from "../sidebarModel";
 import { webSocketConnect } from "../daemon/webSocketLink";
 import { FinalError, LOST, type Connect } from "../daemon/client";
 import { irohConnect } from "../daemon/irohLink";
@@ -114,7 +114,7 @@ import { PhoneArtifacts } from "./ArtifactSheet";
 import { LockRow } from "./LockRow";
 import { deleteThreadGate, deleteThreadWords, removeThreadFrom } from "./threadDelete";
 import { AgentSheet } from "./AgentSheet";
-import { draftAgents, removeAgent, saveAgentDraft, type AgentSave } from "./agentEdit";
+import { draftAgents, resolveDraftRoster, workDraftRoster, removeAgent, saveAgentDraft, type AgentSave } from "./agentEdit";
 import { createPhoneChatDelivery } from "./phoneChatDelivery";
 import { carriedEntry } from "../threadState";
 import { leftBehindWords, type ChatDeliveryStatus } from "../chatDelivery";
@@ -129,7 +129,7 @@ import { handOffChoices, handOffLabel, MORE_DETAILS, moreDetailsText, partQuote,
 import { applyHistoryChange, historyConfirmation, planHistoryChange, retryBot } from "../threadHistoryActions";
 import { failedLine, saveGoBackAlways, type GoBack } from "../revertConfirm";
 import { archivedDetail, foldChoice, machineNote, readFolds, threadState } from "./threadListRules";
-import { reconcileWorkPanes, workPresentation } from "../workThreadMetadata.ts";
+import { discoverWorkspaces, reconcileWorkPanes, workPresentation } from "../workThreadMetadata.ts";
 import { changeProject } from "../projectLifecycle.ts";
 import { closeTrashedPanes, withoutTrashedPanes } from "../threadTrash.ts";
 import { stepDraft } from "./stepDraft";
@@ -275,9 +275,22 @@ function toLink(status: HostConnection["status"]): LinkStatus {
   return "connecting";
 }
 
-function readSession(): AppSession | null {
+// A reconciled cache can include VPS catalog rows absent from the Mac layout.
+type PhoneSession = AppSession & { macPaneIds?: string[] };
+const macLayout = (session: AppSession): PhoneSession => ({ ...session, macPaneIds: session.panes.map(pane => pane.id) });
+const WORK_FLAGS_KEY = "apex-deck.phone.work-flags.v1";
+type WorkFlags = { pinned?: boolean; unread?: boolean };
+function readWorkFlags(): Record<string, WorkFlags> {
   try {
-    const parsed = JSON.parse(localStorage.getItem(SESSION_KEY) ?? "") as AppSession;
+    const flags = JSON.parse(localStorage.getItem(WORK_FLAGS_KEY) ?? "{}");
+    return flags && typeof flags === "object" && !Array.isArray(flags) ? flags : {};
+  }
+  catch { return {}; }
+}
+
+function readSession(): PhoneSession | null {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(SESSION_KEY) ?? "") as PhoneSession;
     return parsed?.version === 1 && Array.isArray(parsed.workspaces) && Array.isArray(parsed.panes) ? parsed : null;
   } catch {
     return null;
@@ -499,7 +512,7 @@ export function PhoneApp() {
   const gateRef = useRef<PairingGate | null>(null);
   const noticeRef = useRef<(message: string) => void>(() => {});
   const [tick, setTick] = useState(0);
-  const [session, setSession] = useState<AppSession | null>(readSession);
+  const [session, setSession] = useState<PhoneSession | null>(readSession);
   const sessionRef = useRef(session);
   sessionRef.current = session;
   const pendingSessionEvents = useRef<AppSession[]>([]);
@@ -803,11 +816,11 @@ export function PhoneApp() {
     macHost.backend.sessionLoad().then((loaded) => {
       if (!live || !loaded || loaded.version !== 1) return;
       const next = sessionEventVersion.current === eventVersion
-        ? loaded
-        : sessionRef.current ?? pendingSessionEvents.current.reduce(
+        ? macLayout(loaded)
+        : sessionRef.current ?? macLayout(pendingSessionEvents.current.reduce(
           (current, remote) => mergePhoneSessionChange(current, remote, { tag: phoneSaveTag.current, seq: phoneSaveSeq.current }),
           loaded,
-        );
+        ));
       pendingSessionEvents.current = [];
       sessionRef.current = next;
       setSession(next);
@@ -829,9 +842,10 @@ export function PhoneApp() {
       const next = mergePhoneSessionChange(current, remote, { tag: phoneSaveTag.current, seq: phoneSaveSeq.current });
       if (next === current) return;
       sessionEventVersion.current++;
-      sessionRef.current = next;
-      setSession(next);
-      try { localStorage.setItem(SESSION_KEY, JSON.stringify(next)); } catch { /* the list still updates in memory */ }
+      const updated = macLayout(next);
+      sessionRef.current = updated;
+      setSession(updated);
+      try { localStorage.setItem(SESSION_KEY, JSON.stringify(updated)); } catch { /* the list still updates in memory */ }
     }).then((unlisten) => { if (live) stop = unlisten; else unlisten(); }).catch(() => {});
     return () => { live = false; stop(); };
   }, [macHost, macOnline]);
@@ -900,18 +914,32 @@ export function PhoneApp() {
   useEffect(() => {
     const previous = priorWorkCatalog.current;
     priorWorkCatalog.current = catalog;
-    if (!session) return;
-    const reconciled = reconcileWorkPanes(session.panes, session.workspaces, catalog, previous, (hostId) => linkOf(hostId)?.status === "online");
-    const nextPanes = closeTrashedPanes(reconciled, session.workspaces, catalog);
-    if (nextPanes === session.panes) return;
+    const saved = session?.workspaces ?? [];
+    const projects = discoverWorkspaces(saved, catalog, hostId => hostId !== "local" && linkOf(hostId)?.status === "online", workSpace, folderName);
+    if (!session && projects.length === 0) return;
+    const base: PhoneSession = session ?? { version: 1, workspaces: [], panes: [], profiles: [], macPaneIds: [], activeWorkspace: null, focusedPane: null, section: "threads" };
+    const reconciled = reconcileWorkPanes(base.panes, projects, catalog, previous, (hostId) => linkOf(hostId)?.status === "online");
+    const nextPanes = closeTrashedPanes(reconciled, projects, catalog);
+    if (nextPanes === base.panes && projects === saved) return;
     // Host metadata updates the phone's cache, never writes a stale layout back to the Mac.
-    const next = { ...session, panes: nextPanes };
+    const next = { ...base, workspaces: projects, panes: nextPanes };
     sessionRef.current = next;
     setSession(next);
     try { localStorage.setItem(SESSION_KEY, JSON.stringify(next)); } catch { /* memory still updates */ }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [catalog, savedPanes, workspaces, onlineKey]);
-  const humanPanes = useMemo(() => presentation.panes.map((pane) => (seen[pane.id] ?? 0) > (pane.activeAt ?? 0) ? { ...pane, activeAt: seen[pane.id] } : pane), [presentation.panes, seen]);
+  const [workFlags, setWorkFlags] = useState(readWorkFlags);
+  const humanPanes = useMemo(() => presentation.panes.map(pane => {
+    const hostId = linkOfPane(pane)?.id;
+    const flags = hostId ? workFlags[machineThreadKey(hostId, pane.id)] : null;
+    const activeAt = seen[pane.id] ?? 0;
+    return {
+      ...pane,
+      ...(flags?.pinned !== undefined && { pinned: flags.pinned || undefined }),
+      ...(flags?.unread !== undefined && { unread: flags.unread ? true as const : undefined }),
+      ...(activeAt > (pane.activeAt ?? 0) && { activeAt }),
+    };
+  }), [presentation, seen, workFlags, hosts]);
   const panes = useMemo(() => withoutTrashedPanes(mergeAssistantPanes(humanPanes, visibleAssistantRegistry), workspaces, catalog), [humanPanes, visibleAssistantRegistry, workspaces, catalog]);
   const sections = useMemo(() => sidebarSections(panes, workspaces, "threads", new Set()), [panes, workspaces]);
   // The queue outlives renders, so it reads the machines and who is working as they are now.
@@ -983,7 +1011,18 @@ export function PhoneApp() {
   const openPane = pickOpenPane(panes, chatPlaces.panes, openId, openHost, sessionHost);
   const pendingWorkspace = workspaces.find((workspace) => workspace.id === pending?.workspaceId) ?? null;
   const viewingPending = pending !== null && openId === pending.id;
-  const pendingAgents = draftAgents(session?.profiles ?? [], pending?.agents);
+  const draftHostId = pendingWorkspace ? workspaceHost(pendingWorkspace) : null;
+  const [draftRoster, setDraftRoster] = useState<{ hostId: string; profiles: ParticipantConfig[] } | null>(null);
+  const { profileHostId, profiles: draftProfiles } = resolveDraftRoster(draftHostId, session?.profiles, draftRoster);
+  useEffect(() => {
+    if (!profileHostId || linkOf(profileHostId)?.status !== "online") return;
+    let live = true;
+    chatProfilesOn(profileHostId).then(rows => {
+      if (live) setDraftRoster(workDraftRoster(profileHostId, rows));
+    }).catch(error => { if (live) setNotice(words(error)); });
+    return () => { live = false; };
+  }, [profileHostId, onlineKey]);
+  const pendingAgents = draftAgents(draftProfiles, pending?.agents);
   const openWorkspace = viewingPending ? pendingWorkspace : workspaces.find((workspace) => workspace.id === openPane?.workspaceId) ?? chatPlaces.workspaces.find((workspace) => workspace.id === openPane?.workspaceId) ?? null;
   /** The open chat's row, when the open thread is a chat. Null for every Work thread. */
   const openChat = openPane && isChatSpace(openPane.workspaceId) && openPane.hostId ? findRoom(chatView, openPane.hostId, openPane.id) : null;
@@ -994,7 +1033,7 @@ export function PhoneApp() {
   /** Where the open thread's draft, quotes and TL;DR are kept: its machine and its id, so a same-id thread
    *  on another machine never shares them. */
   const openKey = openPane ? threadKey(openPane, openHostId) : openId;
-  const openPath = openPane?.executionPath ?? openWorkspace?.path ?? "";
+  const openPath = openPane?.executionPath ?? openPane?.mount ?? openWorkspace?.path ?? "";
   const openLink = linkOf(openHostId) ?? hostOf(openWorkspace);
   const cardHost = phoneHost(openHostId);
   const cardConnection = cardHost?.connection.get();
@@ -1522,16 +1561,54 @@ export function PhoneApp() {
       if (!fresh) throw new Error("The Mac has no saved threads.");
       const next = { ...await change(fresh), savedBy: `${phoneSaveTag.current}:${++phoneSaveSeq.current}` };
       await macHost.backend.sessionSave(next);
-      sessionRef.current = next;
-      setSession(next);
-      try { localStorage.setItem(SESSION_KEY, JSON.stringify(next)); } catch { /* saved on the Mac */ }
+      const updated = macLayout(next);
+      sessionRef.current = updated;
+      setSession(updated);
+      try { localStorage.setItem(SESSION_KEY, JSON.stringify(updated)); } catch { /* saved on the Mac */ }
       return next;
     });
   }
 
-  /** Change one saved thread on the Mac. */
-  function patchPane(id: string, change: (pane: Pane) => Pane) {
-    saveSession((current) => ({ ...current, panes: current.panes.map((item) => item.id === id ? change(item) : item) })).catch((error) => setNotice(words(error)));
+  type ThreadPatch = Partial<Pick<Pane, "title" | "pinned" | "unread">> & { archived?: boolean };
+  async function savePanePatch(pane: Pane, patch: ThreadPatch) {
+    const hostId = sessionHost(pane);
+    const row = findRoom(catalogRef.current, hostId, pane.id);
+    const host = phoneHost(hostId);
+    if (host?.machine.kind === "server" && row?.kind === "work") {
+      if (patch.title !== undefined || patch.archived !== undefined) {
+        await host.backend.call("chat_update_meta", { id: pane.id, title: patch.title, archived: patch.archived });
+        const listed = await refreshChats(hostId);
+        if (!listed?.some(item => item.id === pane.id && item.kind === "work")) {
+          throw new Error(`Couldn’t refresh this thread on ${host.machine.name} after saving.`);
+        }
+      }
+      if (!("pinned" in patch || "unread" in patch)) return;
+      const key = machineThreadKey(hostId, pane.id);
+      const all = readWorkFlags();
+      const flags = all[key];
+      const macOwnsPane = session?.macPaneIds?.includes(pane.id);
+      if (flags || !macOwnsPane || !macOnline) {
+        all[key] = {
+          ...flags,
+          ...("pinned" in patch && { pinned: !!patch.pinned }),
+          ...("unread" in patch && { unread: !!patch.unread }),
+        };
+        localStorage.setItem(WORK_FLAGS_KEY, JSON.stringify(all));
+        setWorkFlags(all);
+        return;
+      }
+    }
+    await saveSession(current => {
+      if (!current.panes.some(item => item.id === pane.id)) throw new Error("This thread is no longer in the saved thread list.");
+      const { archived, ...fields } = patch;
+      return { ...current, panes: current.panes.map(item => item.id === pane.id
+        ? { ...item, ...fields, ...(archived !== undefined && { archived: archived || undefined, closed: true }) }
+        : item) };
+    });
+  }
+
+  function patchPane(pane: Pane, patch: ThreadPatch) {
+    void savePanePatch(pane, patch).catch(error => setNotice(words(error)));
   }
 
   // ---- Agents: created and changed from the Agents tab, saved to the same list the Mac's Agents page reads.
@@ -1595,12 +1672,17 @@ export function PhoneApp() {
     setMenu(null);
     setAsk(null);
     const pane = panes.find((item) => item.id === id);
-    if (pane?.unread) patchPane(id, (item) => ({ ...item, unread: undefined }));
+    if (pane?.unread) patchPane(pane, { unread: undefined });
+  }
+
+  function canStartOn(workspace: Workspace) {
+    const target = hostOf(workspace);
+    const needsLegacySave = target?.kind === "server" && !phoneHost(target.id)?.supports("chat_rooms");
+    return newThreadGate(target ?? undefined, needsLegacySave && !macOnline);
   }
 
   function startIn(workspace: Workspace) {
-    const target = hostOf(workspace);
-    const gate = newThreadGate(mac, target ?? undefined);
+    const gate = canStartOn(workspace);
     if (!gate.ok) { setNotice(gate.reason); return; }
     const action = pressNewThread(pending ? { workspaceId: pending.workspaceId, text: draftFor(pending.id).text, files: draftFor(pending.id).files.length } : null, workspace.id);
     if (action === "blocked" && pending) { setNotice("Send or clear the draft you already started."); openThread(pending.id); return; }
@@ -1903,25 +1985,47 @@ export function PhoneApp() {
     stick(true);
     setSending(true);
     try {
+      const serverCatalog = host.machine.kind === "server" && host.supports("chat_rooms");
       let pane = openPane;
       const loaded = room && pane && room.id === pane.id ? room : null;
       let participants = loaded ? loaded.participants : [];
       let transcriptLength = loaded ? loaded.messages.length : 0;
       if (viewingPending && pending) {
+        const admission = canStartOn(openWorkspace);
+        if (!admission.ok) { setNotice(admission.reason); return; }
         if (!pendingAgents.length) { setNotice("Choose an agent before sending this thread's first message."); setMenu({ kind: "draft-bots" }); return; }
-        const made = pendingRoomIds.current[pending.id] ?? { id: `pane-${Date.now().toString(36)}`, workspaceId: pending.workspaceId, kind: "chat" as const, title: "New thread" };
+        const previous = pendingRoomIds.current[pending.id];
+        const made = previous?.workspaceId === pending.workspaceId ? previous : { id: `pane-${crypto.randomUUID()}`, workspaceId: pending.workspaceId, kind: "chat" as const, title: "New thread" };
         pendingRoomIds.current[pending.id] = made;
         // Open the room before saving or showing it, so a second open keeps the chosen agents.
-        const state = await loadRoomState(host.backend, made.id, pendingAgents, NEW_THREAD, openPath);
+        const useHostProfiles = profileHostId && host.supports("work_profile_ids_v1");
+        if (profileHostId && !useHostProfiles && pendingAgents.some(agent => agent.backend.kind === "open_ai_compatible")) {
+          throw new Error("Update the VPS helper to start a Work thread with a saved API agent. Your draft is still here.");
+        }
+        const snapshot = useHostProfiles
+          ? await host.backend.call<RoomSnapshot>("room_create", {
+              id: made.id, participants: { profiles: pendingAgents.map(agent => agent.id) }, options: NEW_THREAD, cwd: openPath,
+            })
+          : (await loadRoomState(host.backend, made.id, pendingAgents, NEW_THREAD, openPath)).snapshot;
         await setPlanBeforeContinuation(
           made.id,
           pendingDraftPlans[pending.id] ?? false,
           (roomId, enabled) => host.backend.roomSetPlan(roomId, enabled),
-          () => saveSession((current) => ({ ...current, panes: [...current.panes, made] })).then(() => undefined),
+          async () => {
+            if (serverCatalog) {
+              await host.backend.call("chat_update_meta", { id: made.id, title: threadTitleFromMessage(draft.text) });
+              const rows = await refreshChats(host.machine.id);
+              if (!rows?.some(row => row.id === made.id && row.kind === "work")) {
+                throw new Error(`Couldn’t confirm the thread on ${host.machine.name}. Your draft is still here.`);
+              }
+            } else {
+              await saveSession(current => current.panes.some(item => item.id === made.id) ? current : { ...current, panes: [...current.panes, made] });
+            }
+          },
         );
         pane = made;
-        participants = state.snapshot.participants.map(toPerson);
-        transcriptLength = state.snapshot.transcript.length;
+        participants = snapshot.participants.map(toPerson);
+        transcriptLength = snapshot.transcript.length;
         // The new thread's box names its machine, as every Work thread's does. Files picked while this
         // was still a draft go there, which is where the box now reads them from.
         const madeBox = threadKey(made, host.machine.id);
@@ -1979,6 +2083,10 @@ export function PhoneApp() {
       });
       if (sentQuotes.length) setQuotes((all) => ({ ...all, [sentBox]: (all[sentBox] ?? []).filter((quote) => !sentQuotes.includes(quote)) }));
       setNotice("");
+      if (serverCatalog && (viewingPending || !macOnline)) {
+        setSeen(all => ({ ...all, [sentPane.id]: Date.now() }));
+        return;
+      }
       // One save for the title and Recents, so the two can't overwrite each other.
       const title = transcriptLength === 0 || sentPane.title === "New thread" ? threadTitleFromMessage(draft.text) : "New thread";
       await saveSession((current) => ({
@@ -2319,11 +2427,11 @@ export function PhoneApp() {
     }
   }
 
-  /** Bring an archived thread back on the Mac, then open it here, as the Mac's Archived list does. */
-  async function restoreArchived(id: string) {
+  /** Bring an archived thread back to its project, then open it here, as the Mac's Archived list does. */
+  async function restoreArchived(pane: Pane) {
     try {
-      await saveSession((current) => ({ ...current, panes: unarchiveThreads(current.panes, [id]) }));
-      openThread(id);
+      await savePanePatch(pane, { archived: false });
+      openThread(pane.id);
     } catch (error) {
       setNotice(words(error));
     }
@@ -2595,7 +2703,7 @@ export function PhoneApp() {
   /** An unsent draft has no room yet, so pointing it elsewhere only changes where it will be saved. */
   function pointDraft(target: Workspace) {
     if (!pending) return;
-    const gate = newThreadGate(mac, hostOf(target) ?? undefined);
+    const gate = canStartOn(target);
     if (!gate.ok) { setNotice(gate.reason); return; }
     if (pending.workspaceId !== target.id) setPending({ ...pending, workspaceId: target.id });
     setSheet(null);
@@ -3518,12 +3626,12 @@ export function PhoneApp() {
                   <ChevronRight size={18} />
                 </button>
               )}
-              <MenuRow label={menuPane.pinned ? "Unpin" : "Pin"} onClick={() => { patchPane(menuPane.id, (item) => ({ ...item, pinned: item.pinned ? undefined : true })); setMenu(null); }} />
+              <MenuRow label={menuPane.pinned ? "Unpin" : "Pin"} onClick={() => { patchPane(menuPane, { pinned: !menuPane.pinned }); setMenu(null); }} />
               <MenuRow label="Rename…" onClick={() => setMenu({ kind: "rename", id: menuPane.id, text: menuPane.title })} />
-              {!menuPane.unread && <MenuRow label="Mark as unread" onClick={() => { patchPane(menuPane.id, (item) => ({ ...item, unread: true })); setMenu(null); if (openId === menuPane.id) setOpenId(null); }} />}
+              {!menuPane.unread && <MenuRow label="Mark as unread" onClick={() => { patchPane(menuPane, { unread: true }); setMenu(null); if (openId === menuPane.id) setOpenId(null); }} />}
               {workspace?.path && <MenuRow label="Copy folder path" onClick={() => { copyPath(workspace.path); setMenu(null); }} />}
               <MenuRow label="Artifacts" detail="Pages, drawings and documents its replies made" onClick={() => setMenu({ kind: "artifacts", id: menuPane.id })} />
-              <MenuRow label="Archive" danger onClick={() => { patchPane(menuPane.id, (item) => ({ ...item, archived: true, pinned: undefined })); setMenu(null); if (openId === menuPane.id) setOpenId(null); }} />
+              <MenuRow label="Archive" danger onClick={() => { patchPane(menuPane, { archived: true, pinned: false }); setMenu(null); if (openId === menuPane.id) setOpenId(null); }} />
               <MenuRow label="Delete thread…" danger onClick={() => setMenu({ kind: "delete", id: menuPane.id })} />
             </Sheet>
           );
@@ -3531,7 +3639,7 @@ export function PhoneApp() {
         {(menu?.kind === "draft-bots" || botPanel?.pull) && viewingPending && pending && (
           <Sheet title="Agents for this thread" pull={botPanel?.pull} onClose={() => { setMenu(null); setBotPanel(null); }}>
             <p className="ph-sheet-text">Choose who joins before the first message. These choices apply to this thread.</p>
-            <div className="ph-bot-list">{(session?.profiles ?? []).map(config => {
+            <div className="ph-bot-list">{draftProfiles.map(config => {
               const who = toPerson(config);
               const picked = pendingAgents.some(agent => agent.id === config.id);
               return <div className="ph-bot-entry" key={config.id}><div className="ph-bot-row">
@@ -3542,7 +3650,7 @@ export function PhoneApp() {
                 }}>{picked ? <Check size={18} /> : <Plus size={18} />}</button>
               </div></div>;
             })}</div>
-            {!(session?.profiles.length) && <p className="ph-sheet-text">No saved agents yet. Add one in Agents first.</p>}
+            {!draftProfiles.length && <p className="ph-sheet-text">No saved agents yet. Add one in Agents first.</p>}
             {!pendingAgents.length && <p className="ph-sheet-text ph-amber">Choose at least one agent to send a message.</p>}
             <button type="button" className="primary ph-wide" onClick={() => { setMenu(null); setBotPanel(null); }}>Done</button>
           </Sheet>
@@ -3626,7 +3734,7 @@ export function PhoneApp() {
         })()}
         {menu?.kind === "rename" && menuPane && (
           <Sheet title="Rename thread" onClose={() => setMenu(null)}>
-            <form onSubmit={(event) => { event.preventDefault(); const title = menu.text.trim(); if (!title) return; patchPane(menu.id, (item) => ({ ...item, title })); setMenu(null); }}>
+            <form onSubmit={(event) => { event.preventDefault(); const title = menu.text.trim(); if (!title) return; patchPane(menuPane, { title }); setMenu(null); }}>
               <label className="ph-label">Thread title<input value={menu.text} autoFocus onChange={(event) => setMenu({ ...menu, text: event.target.value })} /></label>
               <button type="submit" className="primary ph-wide" disabled={!menu.text.trim()}>Save</button>
               <button type="button" className="ph-plain ph-wide" onClick={() => setMenu(null)}>Cancel</button>
@@ -3644,12 +3752,12 @@ export function PhoneApp() {
                 <p className="ph-meta">{threadCount(count)}</p>
               </div>
               <MenuRow label="New thread here" onClick={() => startIn(menuProject)} />
-              <MenuRow label={menuProject.pinned ? "Unpin project" : "Pin project"} onClick={() => {
+              {!menuProject.id.startsWith("chat-work:") && <MenuRow label={menuProject.pinned ? "Unpin project" : "Pin project"} onClick={() => {
                 saveSession((current) => ({ ...current, workspaces: current.workspaces.map((item) => item.id === menuProject.id ? { ...item, pinned: item.pinned ? undefined : true } : item) })).catch((error) => setNotice(words(error)));
                 setMenu(null);
-              }} />
+              }} />}
               {menuProject.path && <MenuRow label="Copy folder path" detail={folderCopyText(menuProject.path)} onClick={() => { copyPath(menuProject.path); setMenu(null); }} />}
-              <MenuRow label="Remove project…" danger onClick={() => setMenu({ kind: "remove", id: menuProject.id })} />
+              {!menuProject.id.startsWith("chat-work:") && <MenuRow label="Remove project…" danger onClick={() => setMenu({ kind: "remove", id: menuProject.id })} />}
             </Sheet>
           );
         })()}
@@ -3660,7 +3768,7 @@ export function PhoneApp() {
               const workspace = workspaces.find((item) => item.id === pane.workspaceId) ?? null;
               const link = workspace ? hostOf(workspace) : null;
               return (
-                <button key={pane.id} type="button" className="ph-arch-row" onClick={() => { void restoreArchived(pane.id); }}>
+                <button key={pane.id} type="button" className="ph-arch-row" onClick={() => { void restoreArchived(pane); }}>
                   <strong>{pane.title}</strong>
                   <small>{archivedDetail({ project: workspace?.name, machine: link?.name, age: pane.activeAt ? ageWords(Date.now() - pane.activeAt) : undefined })}</small>
                 </button>

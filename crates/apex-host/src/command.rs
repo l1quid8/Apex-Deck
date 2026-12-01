@@ -16,6 +16,14 @@ use serde_json::Value;
 
 use crate::Host;
 
+/// A Work room can use complete desktop configs or selections from this host's phone roster.
+#[derive(schemars::JsonSchema, Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum WorkParticipants {
+    Configs(Vec<ParticipantConfig>),
+    Saved { profiles: Vec<String> },
+}
+
 #[derive(schemars::JsonSchema, Debug, Clone, Deserialize)]
 #[serde(tag = "cmd", content = "args", rename_all = "snake_case", rename_all_fields = "camelCase")]
 // Commands arrive one at a time from the UI and are matched once, so the
@@ -222,7 +230,7 @@ pub enum Command {
     FolderAccept { path: String, who: Option<String> },
     FolderWithdraw { path: String },
     TrustStatus {},
-    RoomCreate { id: String, participants: Vec<ParticipantConfig>, options: RoomOptions, cwd: Option<String> },
+    RoomCreate { id: String, participants: WorkParticipants, options: RoomOptions, cwd: Option<String> },
     ChatProfiles {},
     ChatList {},
     ProjectList {},
@@ -1086,7 +1094,18 @@ impl Host {
             LibraryRemove { file } => reply(self.library_remove(file)?),
             LibraryRename { file, name } => reply(self.library_rename(file, name)?),
             RoomMount { id, cwd } => reply(self.room_mount(id, cwd)?),
-            RoomCreate { id, participants, options, cwd } => reply(self.room_create(id, participants, options, cwd)?),
+            RoomCreate { id, participants, options, cwd } => {
+                let configs = match participants {
+                    WorkParticipants::Configs(configs) => configs,
+                    WorkParticipants::Saved { profiles } => {
+                        let saved = self.chat_saved_profiles()?;
+                        profiles.into_iter().map(|profile| crate::chat_bots::resolve(&saved,
+                            crate::chat_bots::ChatBotRequest { profile, ..Default::default() }
+                        )).collect::<Result<Vec<_>, _>>()?
+                    }
+                };
+                reply(self.room_create(id, configs, options, cwd)?)
+            }
             ChatProfiles {} => reply(self.chat_profiles()?),
             ChatList {} => reply(self.chat_list()?),
             ProjectList {} => reply(self.project_list()?),
