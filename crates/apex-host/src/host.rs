@@ -172,6 +172,12 @@ pub(crate) mod participant_holds;
 
 mod pr_watch_runtime;
 
+pub(crate) enum ClientTurn {
+    Normal,
+    Decision,
+    Review(ParticipantConfig),
+}
+
 pub struct Host {
     pub maintenance: Arc<crate::maintenance::MaintenanceGate>,
     paths: HostPaths,
@@ -184,6 +190,7 @@ pub struct Host {
     settings_write: Mutex<()>,
     pub(crate) personal_admin: crate::personal_admin::AdminState,
     pub(crate) triage: crate::triage::TriageState,
+    pub(crate) review_requests: crate::triage_review_ledger::ReviewLedger,
     pub(crate) thread_git: crate::thread_git::ThreadGit,
     pr_watch: crate::pr_watch::PrWatch,
     pub(crate) print_grants: crate::print_grants::PrintGrants,
@@ -366,6 +373,7 @@ impl Host {
         let host = Arc::new(Host {
             maintenance,
             triage: Default::default(),
+            review_requests: crate::triage_review_ledger::ReviewLedger::new(&paths.data),
             thread_git: crate::thread_git::ThreadGit::new(&paths.data),
             pr_watch: crate::pr_watch::PrWatch::load(&paths.data),
             print_grants: crate::print_grants::PrintGrants::new(&paths.data),
@@ -1656,23 +1664,29 @@ impl Host {
                 }
             }
             let receipt = match &event {
-                RoomEvent::MessageAdded { message } if allow_receipts && crate::thread_git::marker(&message.text).is_some() => {
+                RoomEvent::MessageAdded { message } if crate::thread_git::marker(&message.text).is_some() => {
                     match &message.speaker {
-                        apex_core::Speaker::Bot(by) => turn_models.lock().unwrap().remove(by).map(|(p, plan)| (p, plan, message.text.clone())),
+                        apex_core::Speaker::Bot(by) => turn_models.lock().unwrap().remove(by).map(|(config, plan)| (config, plan, message.clone())),
                         _ => None,
                     }
                 }
                 _ => None,
             };
-            if let Err(why) = self.persist_and_emit(id, handle, event) {
+            if let Err(why) = self.persist_and_emit(id, handle, event)
+                .and_then(|()| match &receipt {
+                    Some((by, _, message)) if message.reply_to_client_message_id.as_deref().is_some_and(|key| key.starts_with("triage-review-"))
+                        => self.review_requests.record_reply(id, message, by),
+                    _ => Ok(()),
+                })
+            {
                 *error.lock().unwrap() = Some(why.clone());
                 handle.runtime.stop(None);
                 handle.approvals.reject_all();
                 self.room_event(id, RoomEvent::Failed { id: ParticipantId::new("storage"), error: why });
                 return;
             }
-            if let (Some((by, plan, text)), Some(cwd)) = (receipt, &handle.context.cwd) {
-                self.receive_receipt(id, handle, cwd, &by, plan, &text);
+            if let (true, Some((by, plan, message)), Some(cwd)) = (allow_receipts, receipt, &handle.context.cwd) {
+                self.receive_receipt(id, handle, cwd, &by, plan, &message.text);
             }
         }
     }
@@ -1939,7 +1953,8 @@ impl Host {
         let batch = batch.with_reply_decisions(self.reply_suggestions.mode() != crate::reply_suggestions::Mode::Off);
         // Unattended Read turns may emit ordinary text only. The saved profile
         // can be Full and must never lend its Git authority to a print reply.
-        let allow_receipts = batch.access_override().is_none();
+        let allow_receipts = batch.access_override().is_none()
+            && !client_message_id.as_deref().is_some_and(|key| key.starts_with("triage-review-"));
         handle.runtime.run(batch, &self.turn_sink_with_receipts(id, handle, &error, allow_receipts)).await;
         if let Some(request_id) = client_message_id.as_deref() {
             // A failed provider-progress save leaves the durable ID owned but
@@ -1949,6 +1964,9 @@ impl Host {
             else { room.finish_client_message(request_id); }
         }
         let saved = self.checkpoint_room(handle, id).await;
+        if let Some(key) = client_message_id.as_deref().filter(|key| key.starts_with("triage-review-")) {
+            self.record_linked_review_pass(id, key).await?;
+        }
         if let Some(key) = client_message_id.filter(|id| id.starts_with("triage-fix-")) {
             let _decision = self.triage.lock_room(id).await;
             self.thread_git.finish_fix_turn(id, &key)?;
@@ -2090,11 +2108,11 @@ impl Host {
     /// Revalidate the caller's authority after waiting for the room and at acceptance.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn room_client_post_checked(self: &Arc<Self>, id: String, text: String, targets: Option<Vec<ParticipantId>>, request_id: String, voice: bool, background: bool, hops: Option<usize>, answers: Option<bool>, capability: apex_core::GeneratedUiCapability, check: &(dyn Fn() -> Result<(), String> + Send + Sync)) -> Result<serde_json::Value, String> {
-        self.room_client_post_keeping_default(id, text, targets, request_id, voice, background, hops, answers, capability, false, false, check).await
+        self.room_client_post_keeping_default(id, text, targets, request_id, voice, background, hops, answers, capability, false, ClientTurn::Normal, check).await
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn room_client_post_keeping_default(self: &Arc<Self>, id: String, text: String, targets: Option<Vec<ParticipantId>>, request_id: String, voice: bool, background: bool, hops: Option<usize>, answers: Option<bool>, capability: apex_core::GeneratedUiCapability, keep_default: bool, single_reply: bool, check: &(dyn Fn() -> Result<(), String> + Send + Sync)) -> Result<serde_json::Value, String> {
+    pub(crate) async fn room_client_post_keeping_default(self: &Arc<Self>, id: String, text: String, targets: Option<Vec<ParticipantId>>, request_id: String, voice: bool, background: bool, hops: Option<usize>, answers: Option<bool>, capability: apex_core::GeneratedUiCapability, keep_default: bool, mode: ClientTurn, check: &(dyn Fn() -> Result<(), String> + Send + Sync)) -> Result<serde_json::Value, String> {
         if self.assistant_tasks.execution(&id).map_err(|error| error.to_string())?.is_some() { return Err("Call the agent in a regular thread; task execution owns this conversation".into()); }
         if !self.rooms.lock().unwrap().contains_key(&id) { self.room_open(id.clone(), vec![], RoomOptions::default(), None, true)?; }
         let runner_gate = self.runner_gate(&id);
@@ -2124,7 +2142,11 @@ impl Host {
         drop(runner_guard);
         if let Some(batch) = batch {
             handle.observation_revision.fetch_add(1, Ordering::SeqCst);
-            let batch = if single_reply { batch.single_reply() } else { batch };
+            let batch = match mode {
+                ClientTurn::Normal => batch,
+                ClientTurn::Decision => batch.single_reply(),
+                ClientTurn::Review(profile) => batch.read_only_review(profile, crate::triage_review_dispatch::REVIEW_INSTRUCTIONS),
+            };
             let batch = batch.with_answer_guidance(if voice { Some(false) } else { answers }, capability);
             if background { self.run_batch_in_background(id.clone(), handle.clone(), batch); }
             else { self.run_batch(&id, &handle, batch).await?; }

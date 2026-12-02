@@ -147,6 +147,7 @@ export interface DesktopChats {
   connectionOf(hostId: string): HostConnectionStore | null;
   machineName(hostId: string): string;
   refresh(hostId: string): Promise<void>;
+  resolveRoom(hostId: string, id: string): Promise<ChatEntry | null>;
   profiles(hostId: string): Promise<ChatProfile[]>;
   create(hostId: string, profiles: string[]): Promise<ChatEntry>;
   setTrashed(row: ChatEntry, trashed: boolean): Promise<void>;
@@ -296,6 +297,16 @@ export function useDesktopChats({ machines, backendOf, connectionOf, onError, st
     connectionOf: (id) => live.current.connectionOf(id),
     machineName,
     refresh,
+    async resolveRoom(hostId, id) {
+      const known = findRoom(catalogRef.current, hostId, id);
+      if (known) return known;
+      // A review dispatch can create a room between periodic catalog reads.
+      const askedAt = Date.now();
+      const reply = await need(hostId).call("chat_list", {});
+      const fresh = withListedChatResponse(catalogRef.current, hostId, machineName(hostId), reply, askedAt);
+      setCatalog(current => withListedChatResponse(current, hostId, machineName(hostId), reply, askedAt));
+      return findRoom(fresh, hostId, id);
+    },
     async profiles(hostId) { return parseChatProfiles(await need(hostId).call<unknown>("chat_profiles", {})); },
     async create(hostId, profiles) {
       const backend = need(hostId);

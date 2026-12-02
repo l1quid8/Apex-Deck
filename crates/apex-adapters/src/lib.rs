@@ -62,7 +62,7 @@ pub use catalog::{codex_models_from_cache, installed_models, reported_models};
 pub use gateway_sandbox::{isolation_available, Isolation as GatewayIsolation};
 pub use codex_hook::{codex_hook_main, hook_command as codex_hook_command, HOOK_ARG as CODEX_HOOK_ARG};
 
-pub use api_info::{balance as api_balance, model as api_model, ApiModel, MediaSpec, ModelKind};
+pub use api_info::{balance as api_balance, cached_kind as cached_model_kind, model as api_model, ApiModel, MediaSpec, ModelKind};
 pub use cli::CliParticipant;
 pub use openai::{cost_micros as api_cost_micros, list_models, OpenAiCompatParticipant};
 pub use phone_env::{DeckEnv, DAEMON_SOCKET, PHONE_HINT};

@@ -36,12 +36,24 @@ function installFixture(backend) {
         checkDetails: window.checkDetails ?? { total: 4, passed: 4, failed: 0, firstFailedName: null },
         mergeState: "CLEAN", needsAttention: true,
         additions: 1, deletions: 0, author: "builder", workflow: { ...checkout, phase, pr: 7, detail: "" } };
+      if (window.dedicated) item.reviewRequests = [{ roomId: "new-review", reviewerName: "Negron", status: "passed" }];
       if (window.reviewRequired) {
         item.mergeState = "BLOCKED";
         item.review = "APPROVED"; // Another reviewer has approved; the viewer may still submit a review.
         item.viewerIsAuthor = false;
       }
       return { repository: checkout.repo, items: [item], truncated: false };
+    }
+    if (cmd === "chat_list" && window.dedicated) return { rooms: [{
+      id: "new-review", kind: "chat", title: "Review PR #7", participants: [], updatedAt: Date.now(),
+    }] };
+    if (cmd === "project_triage_reviewers") return { reviewers: [
+      { id: "thread:builder", name: "Builder", provider: "Codex", model: "GPT", linked: true, eligible: false, reason: "Built this revision", destination: "Group chat" },
+      { id: "thread:n", name: "Negron", provider: "Claude Code", model: "Sonnet", linked: true, eligible: true, destination: "Group chat" },
+    ] };
+    if (cmd === "project_triage_dispatch_review") {
+      window.reviewDispatch = args;
+      return { roomId: "room", reviewerName: "Negron", status: "requested" };
     }
     if (cmd === "project_triage_diff") {
       window.diffReads++;
@@ -110,6 +122,16 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     await run("window.checkState = 'failed'; window.checkDetails = {total:4, passed:3, failed:1, firstFailedName:'menu-pos.test'}; window.finishReviewTurn()");
     await until("document.querySelector('.cr-content h2').textContent === 'updated'");
     assert.equal(await run("document.querySelector('.cr-check').textContent"), "1 check failing · menu-pos.test");
+    await click(".cr-ask-review");
+    await until("document.querySelectorAll('.cr-reviewer-row').length === 2");
+    assert.ok(await run("document.querySelector('.cr-reviewer-row').disabled"));
+    await click(".cr-reviewer-row:not(:disabled)");
+    assert.equal(await run("document.querySelector('.cr-review-destination').textContent"), "Linked thread · Group chat");
+    await run("document.querySelector('.cr-reviewer-picker textarea').focus()");
+    await win.webContents.insertText("Check the retry");
+    await click(".cr-review-send");
+    await until("document.querySelector('.cr-review-receipt')?.textContent.includes('Negron')");
+    assert.deepEqual(await run("window.reviewDispatch"), {root:'/fixture/Deck',repository:'fixture/deck',number:7,baseHead:'b'.repeat(40),head:'a'.repeat(40),reviewer:'thread:n',body:'Check the retry'});
     await run("window.checkState = 'pending'; window.checkDetails = {total:4, passed:2, failed:0, firstFailedName:null}; window.finishReviewTurn()");
     await until("document.querySelector('.cr-check').textContent === 'Checks pending'");
     assert.equal(await run("window.diffReads"), await run("window.before"));
@@ -144,5 +166,12 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     await run("window.oldHost = false");
     await click('[aria-label="Close Code Review"]');
     await until("!document.querySelector('.code-review') && document.querySelector('main.canvas').getBoundingClientRect().width > 0");
+    await run("window.dedicated = true");
+    await click('[aria-label="More for Deck"]');
+    await click(menu);
+    await click('[aria-label="Refresh pull requests"]');
+    await until("document.querySelector('.cr-review-receipt')?.textContent.includes('Review passed')");
+    await click(".cr-review-receipt button");
+    await until("document.querySelector('[data-pane-id=new-review]')?.getAttribute('aria-label') === 'Chat: Review PR #7'");
   `, { plugins: [fixture] });
 });

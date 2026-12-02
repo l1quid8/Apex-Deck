@@ -79,7 +79,7 @@ test('remote attachment readers stay stable across renders and reject removed ho
 test('source edits reject offline rather than saving after reconnection', async () => {
   const c = store.hostConnectionStore('at', 'AT'); let calls = 0;
   const guarded = mod.guardHostWrites({ call: async () => calls++ }, c);
-  for (const name of ['project_triage_review','project_triage_feedback']) await assert.rejects(guarded.call(name, {}), /queued/);
+  for (const name of ['project_triage_review','project_triage_feedback','project_triage_dispatch_review']) await assert.rejects(guarded.call(name, {}), /queued/);
   await assert.rejects(guarded.call('monitor_sources_update', { workspaceId: 'p' }), /queued/);
   await assert.rejects(guarded.call('personal_react', { assistantId: 'a', messageId: 'm', emoji: '👍', enabled: true }), /queued/);
   await assert.rejects(guarded.call('monitor_react', { workspaceId: 'p', messageId: 'm', emoji: '👍', enabled: true }), /queued/);
