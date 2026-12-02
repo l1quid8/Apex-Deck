@@ -1120,7 +1120,14 @@ pub async fn run(args: Args) -> Result<(), String> {
                 s.notice = crate::remote::DESKTOP_SETUP.into();
             } else if command == "remote-pair" {
                 let Some(client) = client.as_ref() else { s.notice = "Backend disconnected.".into(); continue; };
-                if let Err(error) = crate::remote::enable_if_needed(client).await {
+                let ready = tokio::select! {
+                    _ = tokio::signal::ctrl_c() => break,
+                    _ = async { #[cfg(unix)] { terminate.recv().await; } #[cfg(not(unix))] std::future::pending::<()>().await; } => break,
+                    result = tokio::time::timeout(Duration::from_secs(30), crate::remote::enable_if_needed(client)) => {
+                        result.unwrap_or_else(|_| Err("The host did not confirm phone connection status. Reopen /remote to check.".into()))
+                    }
+                };
+                if let Err(error) = ready {
                     s.notice = error;
                     continue;
                 }
