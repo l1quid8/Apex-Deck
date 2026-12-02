@@ -392,9 +392,22 @@ async fn antigravity_review_runs_with_read_permissions_in_both_work_rooms() {
         let bin = home.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         std::os::unix::fs::symlink("/usr/bin/git", bin.join("git")).unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.env_clear();
+        #[cfg(target_os = "linux")]
+        {
+            // Host Git runs in the real project jail. CI supplies the daemon
+            // that answers its init/probe commands in place of the test binary.
+            let init = std::env::var_os("APEX_JAIL_INIT")
+                .expect("set APEX_JAIL_INIT to the built apex-daemon");
+            child.env("APEX_JAIL_INIT", init);
+            let bwrap = apex_adapters::linux_jail::find_bwrap(None)
+                .expect("host tests require bubblewrap");
+            std::os::unix::fs::symlink(bwrap, bin.join("bwrap")).unwrap();
+        }
+        let output = child
             .args(["--exact", "triage::dispatch_tests::antigravity_review_runs_with_read_permissions_in_both_work_rooms", "--nocapture"])
-            .env_clear().env("HOME", home.path()).env("PATH", &bin).env("SHELL", "/bin/false")
+            .env("HOME", home.path()).env("PATH", &bin).env("SHELL", "/bin/false")
             .env(CHILD, home.path()).output().unwrap();
         assert!(
             output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
