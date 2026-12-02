@@ -4088,6 +4088,39 @@ impl Host {
         Ok(text)
     }
 
+    /// Admit one assignment while its sender is still running. The scheduler
+    /// owns the turn capability and target reservation. Return as soon as the
+    /// assignment is saved and the worker is scheduled.
+    pub(crate) async fn task_delegate(
+        self: &Arc<Self>, room: String, bot: String, turn: String, target: String, assignment: String,
+    ) -> Result<String, String> {
+        let handle = self.handle(&room)?;
+        let gate = self.runner_gate(&room);
+        let _runner = gate.lock().await;
+        let _action = handle.lock_checkout().await?;
+        self.refuse_moved_chat(&room)?;
+        if self.assistant_tasks.execution(&room).map_err(|e| e.to_string())?.is_some() {
+            return Err("Task execution owns this conversation".into());
+        }
+        if self.runner_service.lock().unwrap().state(&room)?.is_some_and(|state| matches!(
+            state.phase, crate::runner::RunnerPhase::Running | crate::runner::RunnerPhase::Waiting | crate::runner::RunnerPhase::Scheduled
+        )) {
+            return Err("A runner owns this thread".into());
+        }
+        let batch = handle.runtime.begin_delegation(
+            &ParticipantId::new(bot), &turn, &target, &assignment,
+            &|snapshot| self.commit_client_snapshot(&room, &handle, snapshot),
+            &|event| self.publish_committed_post(&room, &handle, event),
+        ).await?;
+        if let Some(batch) = batch {
+            handle.observation_revision.fetch_add(1, Ordering::SeqCst);
+            self.run_batch_in_background(room, handle.clone(), batch);
+            Ok(format!("Assignment accepted for {target}. You can continue your work."))
+        } else {
+            Ok(format!("This assignment was already accepted for {target}."))
+        }
+    }
+
     /// `"$APEX_DECK_BIN" task status`: the agent's task branch in this thread,
     /// with the pull request Deck saved for it. Asks GitHub nothing.
     pub fn task_status(&self, room: String, bot: String) -> Result<String, String> {

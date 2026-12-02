@@ -1,5 +1,7 @@
 //! Runtime scheduling, separate from the durable room. A slot serializes one
 //! participant; the transcript lock is held only for request/settle phases.
+mod delegation;
+use delegation::{Delegations, DelegatedAssignment};
 use crate::room::{progress_event, RoomApprover};
 use crate::{
     Access, ApprovalDesk, ChangeRecord, Participant, ParticipantId, Progress, Room, RoomEvent, Speaker,
@@ -53,13 +55,13 @@ impl GrantedPrint {
     }
 }
 
-/// Own the thread's editor while a signed turn completes admission. A
-/// cancelled admission drops the reservation before any operation runs.
-struct PrintEditor {
+/// Hold the shared editor across admission. Cancellation releases it before
+/// any provider operation runs.
+struct ReservedEditor {
     editor: Arc<Mutex<Option<ParticipantId>>>,
     held: bool,
 }
-impl Drop for PrintEditor {
+impl Drop for ReservedEditor {
     fn drop(&mut self) {
         if self.held { *self.editor.lock().unwrap() = None; }
     }
@@ -67,11 +69,12 @@ impl Drop for PrintEditor {
 
 struct Ticket {
     grant: Option<GrantedPrint>,
-    print_editor: Option<PrintEditor>,
+    reserved_editor: Option<ReservedEditor>,
     id: ParticipantId,
     slot: Arc<Slot>,
     generation: u64,
     previous: Ready,
+    finished: Ready,
     release: Option<oneshot::Sender<()>>,
     origin: Option<(String, Arc<AtomicBool>, bool)>,
     copy_preflight: Option<Result<PathBuf, String>>,
@@ -88,14 +91,16 @@ impl Drop for Ticket {
 pub struct TurnBatch {
     client_message_id: Option<String>,
     tickets: Vec<Ticket>,
-    admitted_lease: Option<crate::WriteLease>,
+    /// Isolated children keep the checkout reserved through their own fold/cleanup.
+    checkout: Arc<Mutex<Option<crate::WriteLease>>>,
+    human_dispatch: bool,
+    assignment: Option<DelegatedAssignment>,
     sequential: bool,
     limit: Option<usize>,
     pending: Arc<AtomicUsize>,
     generations: HashMap<ParticipantId, u64>,
     write_owner: String,
     retained_owner: bool,
-    retain_write_lease: Arc<AtomicBool>,
     answers: bool,
     generated_ui: GeneratedUiCapability,
     reply_decisions: bool,
@@ -119,6 +124,10 @@ impl TurnBatch {
         self.answers = answers.unwrap_or(true);
         self.generated_ui = generated_ui;
         self
+    }
+    fn request_for(&self, room: &Room, id: &ParticipantId) -> Option<(Arc<dyn Participant>, TurnRequest, usize)> {
+        room.request_for_turn(id, self.answers, self.generated_ui, self.access_override,
+            self.input_cutoff, &self.hop_seqs, self.assignment.is_some())
     }
     /// Per-turn clamp, independent of the saved participant config.
     pub fn access_override(&self) -> Option<Access> {
@@ -196,6 +205,7 @@ pub struct ConcurrentRoom {
     turn_start: Option<Arc<dyn TurnStartHook>>,
     turn_lifecycle: Option<Arc<dyn TurnLifecycleHook>>,
     copies: Option<Arc<dyn CopyProvider>>,
+    delegations: Delegations,
     voice_requests: VoiceRequests,
 }
 /// Request-scoped turns (voice and print mode): who asked, the words, and
@@ -225,6 +235,7 @@ impl ConcurrentRoom {
             turn_start: None,
             turn_lifecycle: None,
             copies: None,
+            delegations: Delegations::default(),
             voice_requests: Arc::default(),
         }
     }
@@ -278,12 +289,15 @@ impl ConcurrentRoom {
     /// left to the host task lifecycle; transient manual owners are released.
     pub fn release_cleanup_hold(&self, id: &ParticipantId) -> bool {
         if self.busy() { return false; }
-        let Some((owner, durable)) = self.cleanup_holds.lock().unwrap().remove(id) else { return false; };
+        let mut holds = self.cleanup_holds.lock().unwrap();
+        let Some((owner, durable)) = holds.remove(id) else { return false; };
+        let owner_still_held = holds.values().any(|(other, _)| other == &owner);
+        drop(holds);
         {
             let mut editor = self.editor.lock().unwrap();
             if editor.as_ref() == Some(id) { *editor = None; }
         }
-        if !durable {
+        if !durable && !owner_still_held {
             if let Some(gate) = &self.write_gate { gate.release(&owner); }
         }
         true
@@ -317,15 +331,17 @@ impl ConcurrentRoom {
     }
     fn reserve(id: ParticipantId, slot: Arc<Slot>, generation: u64) -> Ticket {
         let (release, done) = oneshot::channel();
+        let finished = async move { let _ = done.await; }.boxed().shared();
         let previous = {
             let mut tail = slot.tail.lock().unwrap();
             let previous = tail.clone();
             let predecessor = previous.clone();
+            let release = finished.clone();
             // Even a dropped/unstarted ticket must wait for its predecessor
             // before allowing the following ticket through.
             *tail = async move {
                 predecessor.await;
-                let _ = done.await;
+                release.await;
             }
             .boxed()
             .shared();
@@ -336,10 +352,11 @@ impl ConcurrentRoom {
             slot,
             generation,
             previous,
+            finished,
             release: Some(release),
             origin: None,
             grant: None,
-            print_editor: None,
+            reserved_editor: None,
             copy_preflight: None,
         }
     }
@@ -441,6 +458,7 @@ impl ConcurrentRoom {
             room.configs().into_iter().map(|c| c.id).collect(),
             !voice && room.answers_handle().load(Ordering::SeqCst),
         );
+        batch.human_dispatch = !voice;
         batch.client_message_id = Some(request_id);
         batch.input_cutoff = Some(message.seq);
         if room.kind().is_work() && !voice && batch.tickets.len() == 1 {
@@ -498,6 +516,7 @@ impl ConcurrentRoom {
             room.configs().into_iter().map(|c| c.id).collect(),
             room.answers_handle().load(Ordering::SeqCst),
         );
+        batch.human_dispatch = is_human;
         batch.input_cutoff = Some(human_seq);
         if room.kind().is_work() && is_human && batch.tickets.len() == 1 {
             batch.direct_request = Some((batch.tickets[0].id.clone(), text.to_string(), human_seq));
@@ -591,7 +610,7 @@ impl ConcurrentRoom {
                 } else {
                     gate.acquire(batch.write_owner.clone(), stop.clone()).await
                 };
-                batch.admitted_lease = Some(acquired.map_err(|_| "Print grant admission cancelled.")?);
+                *batch.checkout.lock().unwrap() = Some(acquired.map_err(|_| "Print grant admission cancelled.")?);
             }
             loop {
                 if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) {
@@ -601,7 +620,7 @@ impl ConcurrentRoom {
                     let mut held = self.editor.lock().unwrap();
                     if held.is_none() {
                         *held = Some(id.clone());
-                        ticket.print_editor = Some(PrintEditor { editor: self.editor.clone(), held: true });
+                        ticket.reserved_editor = Some(ReservedEditor { editor: self.editor.clone(), held: true });
                         break;
                     }
                 }
@@ -744,14 +763,15 @@ impl ConcurrentRoom {
         TurnBatch {
             client_message_id: None,
             tickets,
-            admitted_lease: None,
+            checkout: Arc::default(),
+            human_dispatch: false,
+            assignment: None,
             sequential,
             limit,
             pending: self.pending.clone(),
             generations,
             write_owner: self.write_owner.clone().unwrap_or_else(|| format!("manual-{}", NEXT_WRITE_OWNER.fetch_add(1, Ordering::Relaxed))),
             retained_owner: self.write_owner.is_some(),
-            retain_write_lease: Arc::default(),
             answers,
             generated_ui: GeneratedUiCapability::Unsupported,
             reply_decisions: false,
@@ -763,6 +783,7 @@ impl ConcurrentRoom {
         }
     }
     pub fn stop(&self, id: Option<&ParticipantId>) {
+        self.delegations.revoke(id);
         if let Some(hook)=&self.turn_lifecycle {hook.revoke(id);}
         for entry in self.voice_requests.lock().unwrap().values() {
             if (id.is_none() || id == Some(&entry.participant)) && !entry.done.load(Ordering::SeqCst) {
@@ -778,15 +799,15 @@ impl ConcurrentRoom {
         }
     }
     pub async fn run(&self, mut batch: TurnBatch, sink: Sink<'_>) {
-        let mut write_lease = batch.admitted_lease.take();
+        let mut assigned_request = self.prepare_delegated_request(&mut batch).await;
         let mut hops = 0;
         loop {
             let tickets = std::mem::take(&mut batch.tickets);
             let mut next = Vec::new();
             if batch.sequential {
                 for ticket in tickets {
-                    let prepared = self.admit_writer(&ticket, &batch, &mut write_lease, None).await;
-                    let (ids, produced) = self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs).await;
+                    let prepared = self.admit_writer(&ticket, &batch, assigned_request.take()).await;
+                    let (ids, produced) = self.run_one(ticket, prepared, sink, &batch).await;
                     next.extend(ids);
                     batch.hop_seqs.extend(produced);
                 }
@@ -801,7 +822,7 @@ impl ConcurrentRoom {
                             // A queued bot can change access before its previous turn ends.
                             // Resolve its execution snapshot only after that FIFO wait.
                             ticket.previous.clone().now_or_never()?;
-                            room.request_for_turn(&ticket.id, batch.answers, batch.generated_ui, batch.access_override, batch.input_cutoff, &batch.hop_seqs).map(|(p, r, shown)| {
+                            batch.request_for(&room, &ticket.id).map(|(p, r, shown)| {
                                 (p, r, shown, room.approvals_handle())
                             })
                         })
@@ -824,7 +845,7 @@ impl ConcurrentRoom {
                     let write_turns = async {
                         let mut admitted = Vec::with_capacity(writers.len());
                         for (index, (mut ticket, prepared)) in writers {
-                            let prepared = self.admit_writer(&ticket, &batch, &mut write_lease, prepared).await;
+                            let prepared = self.admit_writer(&ticket, &batch, prepared).await;
                             if ticket.grant.is_none()
                                 && self.room.lock().await.configs().len() > 1
                                 && prepared.as_ref().is_some_and(|(participant, request, _, _)| {
@@ -847,23 +868,19 @@ impl ConcurrentRoom {
                         if has_fallback_writer {
                             let mut results = Vec::with_capacity(admitted.len());
                             for (index, ticket, prepared) in admitted {
-                                results.push((index, self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs).await));
+                                results.push((index, self.run_one(ticket, prepared, sink, &batch).await));
                             }
                             results
                         } else {
-                        futures::future::join_all(admitted.into_iter().map(|(index, ticket, prepared)| {
-                            let batch = &batch;
-                            async move {
-                                (index, self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs).await)
-                            }
-                        })).await
+                            futures::future::join_all(admitted.into_iter().map(|(index, ticket, prepared)| {
+                                let batch = &batch;
+                                async move { (index, self.run_one(ticket, prepared, sink, batch).await) }
+                            })).await
                         }
                     };
                     let read_turns = futures::future::join_all(readers.into_iter().map(|(index, (ticket, prepared))| {
                         let batch = &batch;
-                        async move {
-                            (index, self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs).await)
-                        }
+                        async move { (index, self.run_one(ticket, prepared, sink, batch).await) }
                     }));
                     let (mut results, readers) = futures::join!(write_turns, read_turns);
                     results.extend(readers);
@@ -898,7 +915,7 @@ impl ConcurrentRoom {
                         // A failed copy means at least one writer will use the
                         // shared editor; serialize the whole set to preserve Full access.
                         for (ticket, prepared) in scheduled {
-                            let (ids, produced) = self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs).await;
+                            let (ids, produced) = self.run_one(ticket, prepared, sink, &batch).await;
                             next.extend(ids);
                             wave_produced.extend(produced);
                         }
@@ -906,7 +923,7 @@ impl ConcurrentRoom {
                     for (ids, produced) in futures::future::join_all(
                         scheduled
                             .into_iter()
-                            .map(|(t, p)| self.run_one(t, p, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs)),
+                            .map(|(t, p)| self.run_one(t, p, sink, &batch)),
                     )
                     .await
                     {
@@ -917,6 +934,7 @@ impl ConcurrentRoom {
                 }
                 batch.hop_seqs.extend(wave_produced);
             }
+            batch.human_dispatch = false;
             batch.direct_request = None;
             let mut unique = Vec::new();
             for id in next {
@@ -948,16 +966,12 @@ impl ConcurrentRoom {
                 .collect();
         }
         let _room = self.room.lock().await;
-        if batch.retain_write_lease.load(Ordering::SeqCst) {
-            if let Some(lease) = write_lease.as_mut() { lease.retain(); }
-        }
         drop(batch);
         if !self.busy() {
-            drop(write_lease);
             sink(RoomEvent::Idle);
         }
     }
-    async fn admit_writer(&self, ticket: &Ticket, batch: &TurnBatch, lease: &mut Option<crate::WriteLease>, prepared: Option<Prepared>) -> Option<Prepared> {
+    async fn admit_writer(&self, ticket: &Ticket, batch: &TurnBatch, prepared: Option<Prepared>) -> Option<Prepared> {
         let Some(gate) = &self.write_gate else { return prepared; };
         ticket.previous.clone().await;
         {
@@ -971,7 +985,7 @@ impl ConcurrentRoom {
             Some(prepared) => Some(prepared),
             None => {
                 let room = self.room.lock().await;
-                room.request_for_turn(&ticket.id, batch.answers, batch.generated_ui, batch.access_override, batch.input_cutoff, &batch.hop_seqs)
+                batch.request_for(&room, &ticket.id)
                     .map(|(p, r, shown)| (p, r, shown, room.approvals_handle()))
             }
         };
@@ -979,7 +993,7 @@ impl ConcurrentRoom {
             request.access != Some(Access::Read)
                 || (request.plan && batch.access_override != Some(Access::Read) && participant.config().access != Access::Read)
         });
-        if lease.is_some() || !should_admit { return prepared; }
+        if batch.checkout.lock().unwrap().is_some() || !should_admit { return prepared; }
         let stop = ticket.origin.as_ref().map(|(_, stop, _)| stop.clone()).unwrap_or_else(|| ticket.slot.stop.clone());
         // Cancellation while queued removes the waiter; never reduce access to Read.
         let acquired = if batch.retained_owner {
@@ -988,33 +1002,23 @@ impl ConcurrentRoom {
             gate.acquire(batch.write_owner.clone(), stop).await
         };
         match acquired {
-            Ok(guard) => *lease = Some(guard),
+            Ok(guard) => *batch.checkout.lock().unwrap() = Some(guard),
             Err(crate::WriteWaitError::Cancelled) => {},
             Err(crate::WriteWaitError::Occupied(_)) => unreachable!("acquisition queues behind its owner"),
         }
         prepared
     }
-    // Nine parts of one turn: the ticket it runs, the snapshot prepared for it,
-    // and the channels it reports through. Nothing here is optional.
-    #[allow(clippy::too_many_arguments)]
     async fn run_one(
         &self,
         mut ticket: Ticket,
         prepared: Option<Prepared>,
         sink: Sink<'_>,
-        retain_write_lease: Arc<AtomicBool>,
-        write_owner: String,
-        durable_owner: bool,
-        answers: bool,
-        generated_ui: GeneratedUiCapability,
-        reply_decisions: bool,
-        runner_context: Option<&(String, bool)>,
-        direct_request: Option<&(ParticipantId, String, usize)>,
-        client_message_id: Option<String>,
-        access_override: Option<Access>,
-        input_cutoff: Option<usize>,
-        hop_seqs: &[usize],
+        batch: &TurnBatch,
     ) -> (Vec<ParticipantId>, Vec<usize>) {
+        let answers = batch.answers;
+        let generated_ui = batch.generated_ui;
+        let runner_context = batch.runner_context.as_ref();
+        let access_override = batch.access_override;
         let request_stop = ticket.origin.as_ref().map(|(_, stop, _)| stop.clone()).unwrap_or_else(|| ticket.slot.stop.clone());
         let tagged = |event: RoomEvent| {
             sink(event.clone());
@@ -1068,7 +1072,7 @@ impl ConcurrentRoom {
             prepared
         } else {
             let room = self.room.lock().await;
-            let Some((participant, request, shown)) = room.request_for_turn(&ticket.id, answers, generated_ui, access_override, input_cutoff, hop_seqs) else {
+            let Some((participant, request, shown)) = batch.request_for(&room, &ticket.id) else {
                 // Even a canceled/removed turn owns a recipient reservation.
                 // Release it before dropping the ticket, so clients can safely
                 // dispatch the next turn without relying on unversioned Idle.
@@ -1151,9 +1155,23 @@ impl ConcurrentRoom {
         let task_start = participant.config().has_deck_cli()
             && request.access.unwrap_or(participant.config().access) == Access::Full;
 
-        // A task folder is never folded back, so its turn is not a copy turn
-        // and takes no editor slot: nothing it does lands in the shared folder.
-        let (mut editor, held_by, mut is_copy_turn) = if let Some(mut reservation) = ticket.print_editor.take() {
+        if let Some(assignment) = &batch.assignment {
+            if existing_active_copy.is_none() && request.access != Some(Access::Read) && !request.plan {
+                // The source may still be writing or folding. Once it finishes,
+                // reserve the shared editor without reducing the worker's access.
+                match self.reserve_assignment_editor(&ticket, assignment).await {
+                    Ok(reservation) => ticket.reserved_editor = Some(reservation),
+                    Err(reason) => {
+                        if let Some(error) = reason {
+                            sink(RoomEvent::Failed { id: ticket.id.clone(), error });
+                        }
+                        sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
+                        return (Vec::new(), Vec::new());
+                    }
+                }
+            }
+        }
+        let (mut editor, held_by, mut is_copy_turn) = if let Some(mut reservation) = ticket.reserved_editor.take() {
             // Move this reservation into the running editor guard without unlocking.
             reservation.held = false;
             sink(RoomEvent::EditorChanged { id: Some(ticket.id.clone()) });
@@ -1277,7 +1295,7 @@ impl ConcurrentRoom {
             return (Vec::new(), Vec::new());
         }
         if ticket.origin.as_ref().is_some_and(|(_, _, is_voice)| *is_voice) { request.system.push_str("\nThis is a voice call. Begin with a concise speakable sentence. End with a short plain-language result. Keep code in the thread.\n"); }
-        if reply_decisions && ticket.origin.is_none() && runner_context.is_none() {
+        if batch.reply_decisions && ticket.origin.is_none() && runner_context.is_none() {
             request.system.push('\n');
             request.system.push_str(if effective_access == Access::Full {
                 DECK_ASKS_FULL
@@ -1286,7 +1304,8 @@ impl ConcurrentRoom {
             });
             request.system.push('\n');
         }
-        let direct = direct_request.filter(|(id, _, _)| {
+        let delegation = self.open_delegation(batch, &ticket, participant.config(), &mut request, effective_access).await;
+        let direct = batch.direct_request.as_ref().filter(|(id, _, _)| {
             id == &ticket.id && !request.plan && runner_context.is_none() && participant.config().media.is_none()
         });
         let retry_request = direct.map(|_| request.clone());
@@ -1337,6 +1356,7 @@ impl ConcurrentRoom {
             &interactive
         };
         let mut outcome = Room::interruptible(participant.as_ref(), request, request_stop.clone(), &progress, approver).await;
+        let assigned = delegation.map(|guard| guard.finish()).unwrap_or_default();
         if let (Some((_, original, source_seq)), Some(mut retry), Ok(first)) = (direct, retry_request, &outcome) {
             let step = crate::continuation::unfinished_step(original, &first.text);
             if let Some(step) = step.filter(|step| {
@@ -1354,6 +1374,7 @@ impl ConcurrentRoom {
                     drop(room);
                     // The private continuation is never saved in the room transcript.
                     retry.room_reply = false;
+                    retry.delegation_turn = None;
                     retry.turns.push(crate::ViewTurn { role: crate::Role::Assistant, content: first.text.clone() });
                     retry.turns.push(crate::ViewTurn { role: crate::Role::User, content: format!(
                         "[Apex continuation] Carry out only the already requested step ({step}) using the original request's exact arguments and restrictions. Report the result or the blocker. Do not repeat completed work."
@@ -1374,8 +1395,8 @@ impl ConcurrentRoom {
             _ => None,
         };
         if let Some(error) = &cleanup_error {
-            retain_write_lease.store(true, Ordering::SeqCst);
-            self.cleanup_holds.lock().unwrap().insert(ticket.id.clone(), (write_owner, durable_owner));
+            if let Some(lease) = batch.checkout.lock().unwrap().as_mut() { lease.retain(); }
+            self.cleanup_holds.lock().unwrap().insert(ticket.id.clone(), (batch.write_owner.clone(), batch.retained_owner));
             sink(RoomEvent::Failed { id: ticket.id.clone(), error: format!("worker cleanup incomplete: {error}") });
             if let Some(editor) = editor.as_mut() { editor.retain(); }
         }
@@ -1385,7 +1406,7 @@ impl ConcurrentRoom {
         room.record_changes(changes.into_inner().unwrap());
         let reply_id = match &ticket.origin {
             Some((id, _, false)) => Some(format!("apex-print:{id}")),
-            _ => client_message_id,
+            _ => batch.client_message_id.clone(),
         };
         room.set_reply_client_message(reply_id);
         let before_len = room.transcript().len();
@@ -1403,7 +1424,7 @@ impl ConcurrentRoom {
             }
             Vec::new()
         } else {
-            room.settle(&ticket.id, shown, outcome, sink)
+            room.settle(&ticket.id, shown, outcome, sink).into_iter().filter(|id| !assigned.contains_key(id)).collect()
         };
         let produced = room.transcript()[before_len..].iter().map(|m| m.seq).collect();
         room.set_reply_client_message(None);

@@ -1,0 +1,290 @@
+//! A sender can assign a leaf turn while its provider is still running.
+//! The opaque capability and its receipts live for exactly that provider turn.
+use super::*;
+
+type Checkout = Arc<Mutex<Option<crate::WriteLease>>>;
+
+#[derive(Clone, Default)]
+pub(super) struct Delegations {
+    turns: Arc<Mutex<HashMap<ParticipantId, ActiveTurn>>>,
+}
+
+struct ActiveTurn {
+    token: String,
+    source_generation: u64,
+    roster_generations: HashMap<ParticipantId, u64>,
+    input_cutoff: usize,
+    source_done: Ready,
+    checkout: Checkout,
+    write_owner: String,
+    answers: bool,
+    generated_ui: GeneratedUiCapability,
+    assigned: HashMap<ParticipantId, String>,
+}
+
+pub(super) struct DelegatedAssignment {
+    source_done: Ready,
+}
+
+pub(super) struct TurnGuard {
+    turns: Delegations,
+    sender: ParticipantId,
+    token: String,
+}
+
+impl TurnGuard {
+    fn remove(&self) -> Option<ActiveTurn> {
+        let mut turns = self.turns.turns.lock().unwrap();
+        if turns
+            .get(&self.sender)
+            .is_some_and(|turn| turn.token == self.token)
+        {
+            turns.remove(&self.sender)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn finish(self) -> HashMap<ParticipantId, String> {
+        self.remove().map(|turn| turn.assigned).unwrap_or_default()
+    }
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+impl Delegations {
+    pub(super) fn revoke(&self, id: Option<&ParticipantId>) {
+        let mut turns = self.turns.lock().unwrap();
+        match id {
+            Some(id) => {
+                turns.remove(id);
+            }
+            None => turns.clear(),
+        }
+    }
+}
+
+impl ConcurrentRoom {
+    pub(super) async fn open_delegation(
+        &self,
+        batch: &TurnBatch,
+        ticket: &Ticket,
+        profile: &crate::ParticipantConfig,
+        request: &mut TurnRequest,
+        effective_access: Access,
+    ) -> Option<TurnGuard> {
+        let cutoff = batch.input_cutoff?;
+        if !batch.human_dispatch
+            || batch.sequential
+            || batch.limit == Some(0)
+            || batch.access_override.is_some()
+            || batch.runner_context.is_some()
+            || ticket.origin.is_some()
+            || effective_access != Access::Full
+            || !profile.has_deck_cli()
+            || (self.write_gate.is_some() && request.cwd.is_none())
+        {
+            return None;
+        }
+        let room = self.room.lock().await;
+        if !room.kind().is_work() || room.configs().len() < 2 {
+            return None;
+        }
+        let mut bytes = [0u8; 24];
+        getrandom::fill(&mut bytes).ok()?;
+        let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let sender = ticket.id.clone();
+        let mut turns = self.delegations.turns.lock().unwrap();
+        if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) {
+            return None;
+        }
+        turns.insert(
+            sender.clone(),
+            ActiveTurn {
+                token: token.clone(),
+                source_generation: ticket.generation,
+                roster_generations: batch.generations.clone(),
+                input_cutoff: cutoff,
+                source_done: ticket.finished.clone(),
+                checkout: batch.checkout.clone(),
+                write_owner: batch.write_owner.clone(),
+                answers: batch.answers,
+                generated_ui: batch.generated_ui,
+                assigned: HashMap::new(),
+            },
+        );
+        request.delegation_turn = Some(token.clone());
+        Some(TurnGuard {
+            turns: self.delegations.clone(),
+            sender,
+            token,
+        })
+    }
+
+    /// Accept and persist a single assignment under the room's admission lock. The
+    /// host runs a returned batch in the background. A repeated identical action
+    /// during the same turn returns no batch and publishes no additional note.
+    pub async fn begin_delegation(
+        &self,
+        sender: &ParticipantId,
+        turn: &str,
+        target: &str,
+        assignment: &str,
+        commit: &(dyn Fn(&crate::RoomSnapshot) -> Result<(), String> + Send + Sync),
+        sink: Sink<'_>,
+    ) -> Result<Option<TurnBatch>, String> {
+        let mut room = self.room.lock().await;
+        self.check_open()?;
+        let mut turns = self.delegations.turns.lock().unwrap();
+        let active = turns
+            .get_mut(sender)
+            .filter(|active| {
+                active.token == turn
+                    && active.source_generation == self.slot(sender).generation.load(Ordering::SeqCst)
+            })
+            .ok_or("This agent turn is no longer authorized to delegate.")?;
+        let roster = room.configs();
+        let profile = roster
+            .iter()
+            .find(|p| &p.id == sender && p.access == Access::Full && p.has_deck_cli())
+            .ok_or("Delegation requires a Full-access coding agent.")?;
+        if room.plan_handle().load(Ordering::SeqCst)
+            || room.options().policy == TurnPolicy::RoundRobin
+            || room.options().max_bot_hops == Some(0)
+            || room.participant_holds().get(sender).is_some()
+        {
+            return Err("This thread or agent is paused for delegation.".into());
+        }
+        let target = target.trim();
+        let handle = target.strip_prefix('@').unwrap_or(target).to_lowercase();
+        if handle.is_empty() || handle == "all" || handle == "everyone" {
+            return Err("Name one participant in this thread.".into());
+        }
+        let mut matches = roster.iter().filter(|p| {
+            crate::mention_for(p) == handle || (!target.starts_with('@') && p.id.as_str() == target)
+        });
+        let recipient = matches.next().ok_or("Unknown participant in this thread.")?;
+        if matches.next().is_some() {
+            return Err("That participant name is ambiguous. Use an exact @mention.".into());
+        }
+        if &recipient.id == sender {
+            return Err("Choose a different participant for the assignment.".into());
+        }
+        let assignment = assignment.trim();
+        if assignment.is_empty() || assignment.len() > 16_384 {
+            return Err("Give the participant a short, nonempty assignment (up to 16384 bytes).".into());
+        }
+        if let Some(previous) = active.assigned.get(&recipient.id) {
+            return if previous == assignment {
+                Ok(None)
+            } else {
+                Err("This participant already has a different assignment from this turn.".into())
+            };
+        }
+        if room.named_only(&recipient.id) {
+            return Err("Only the user can call this participant.".into());
+        }
+        if room.participant_holds().get(&recipient.id).is_some() {
+            return Err("This participant is paused.".into());
+        }
+        if self.cleanup_holds.lock().unwrap().contains_key(&recipient.id) {
+            return Err("This participant still needs cleanup.".into());
+        }
+        let generation = self.slot(&recipient.id).generation.load(Ordering::SeqCst);
+        if active.roster_generations.get(&recipient.id) != Some(&generation) {
+            return Err("This participant was stopped or added after the sender's turn began.".into());
+        }
+        let note = format!(
+            "{} assigned @{}:\n{assignment}",
+            profile.display_name,
+            crate::mention_for(recipient)
+        );
+        let id = recipient.id.clone();
+        // Reserve before the durable append. If saving fails, the unstarted
+        // batch drops and the participant slot and room reservation are released.
+        let mut batch = self.batch(
+            vec![id.clone()],
+            true,
+            Some(0),
+            roster.iter().map(|p| p.id.clone()).collect(),
+            active.answers,
+        );
+        if batch.tickets[0].previous.clone().now_or_never().is_none() {
+            return Err("This participant is already working or queued.".into());
+        }
+        // A Stop racing the persist must invalidate this original ticket even if
+        // the slot generation advanced between validation and reservation.
+        batch.tickets[0].generation = generation;
+        let message = room.accept_post(
+            Speaker::Bot(ParticipantId::new("deck")),
+            &note,
+            vec![id.clone()],
+            true,
+            commit,
+        )?;
+        batch.input_cutoff = Some(active.input_cutoff);
+        batch.hop_seqs.push(message.seq);
+        batch.assignment = Some(DelegatedAssignment {
+            source_done: active.source_done.clone(),
+        });
+        batch.checkout = active.checkout.clone();
+        batch.write_owner = active.write_owner.clone();
+        batch.generated_ui = active.generated_ui;
+        active.assigned.insert(id, assignment.to_owned());
+        drop(turns);
+        sink(RoomEvent::MessageAdded { message });
+        Ok(Some(batch))
+    }
+
+    /// Freeze the worker's normal profile and transcript together, just as a
+    /// concurrent wave does. A reader can release its checkout reference as
+    /// soon as this snapshot fixes its effective access.
+    pub(super) async fn prepare_delegated_request(&self, batch: &mut TurnBatch) -> Option<Prepared> {
+        batch.assignment.as_ref()?;
+        let room = self.room.lock().await;
+        let (participant, request, shown) = batch.request_for(&room, &batch.tickets[0].id)?;
+        if request.access == Some(Access::Read) && !request.plan {
+            batch.checkout = Arc::default();
+        }
+        Some((participant, request, shown, room.approvals_handle()))
+    }
+
+    /// The parent and its workers keep one checkout guard. Acquiring another
+    /// guard here could deadlock a later parent hop queued on this worker.
+    pub(super) async fn reserve_assignment_editor(
+        &self,
+        ticket: &Ticket,
+        assignment: &DelegatedAssignment,
+    ) -> Result<ReservedEditor, Option<String>> {
+        let stopped = || ticket.generation != ticket.slot.generation.load(Ordering::SeqCst);
+        let done = assignment.source_done.clone();
+        while !stopped() && done.clone().now_or_never().is_none() {
+            futures::future::select(
+                done.clone(),
+                futures_timer::Delay::new(std::time::Duration::from_millis(10)),
+            )
+            .await;
+        }
+        while !stopped() {
+            if self.has_cleanup_holds() {
+                return Err(Some("The shared folder is waiting for worker cleanup.".into()));
+            }
+            {
+                let mut editor = self.editor.lock().unwrap();
+                if editor.is_none() {
+                    *editor = Some(ticket.id.clone());
+                    return Ok(ReservedEditor {
+                        editor: self.editor.clone(),
+                        held: true,
+                    });
+                }
+            }
+            futures_timer::Delay::new(std::time::Duration::from_millis(10)).await;
+        }
+        Err(None)
+    }
+}

@@ -3080,7 +3080,7 @@ async fn retained_claude_room_turns_rotate_the_code_mode_relay() {
 }
 
 #[cfg(unix)]
-async fn exercise_room_session(tool: apex_core::AgentTool, name: &str, with_hook: bool, code_mode: bool) {
+fn room_session_script(code_mode: bool) -> String {
     let script = r#"#!/usr/bin/python3
 import json, os, socket, sys
 last = None
@@ -3129,7 +3129,49 @@ for line in sys.stdin:
         send({"method":"item/completed","params":{"threadId":"thread","turnId":turn,"item":{"type":"agentMessage","id":"i","text":"noted"}}})
         send({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":turn,"status":"completed"}}})
 "#;
-    let script = script.replace("EXPECT_CODE_MODE", if code_mode { "True" } else { "False" });
+    script.replace("EXPECT_CODE_MODE", if code_mode { "True" } else { "False" })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delegation_command_tracks_the_current_turn_in_fresh_and_retained_workers() {
+    use apex_core::AgentTool;
+    for (tool, name) in [(AgentTool::ClaudeCode, "claude"), (AgentTool::Codex, "codex")] {
+        let dir = fake_tool(&format!("delegate-{name}"), name, &room_session_script(false));
+        let context = BuildContext {
+            live_sessions: true,
+            deck: Some(apex_adapters::DeckEnv { bin: "/A/apex-daemon".into(), socket: "/D/daemon.sock".into(), room: "room".into(), simulator: false }),
+            ..context_in(&dir)
+        };
+        let mut config = config("bot", Backend::Agent { tool, model: None });
+        config.access = Access::Full;
+        let bot = build(config, &context);
+        let mut turn = request("first message");
+        turn.room_reply = true;
+        turn.delegation_turn = Some("grant-1".into());
+        bot.respond(turn.clone(), &|_| {}).await.unwrap();
+        for grant in [Some("grant-2".to_string()), None] {
+            turn.turns.push(ViewTurn { role: Role::Assistant, content: "noted".into() });
+            turn.turns.push(ViewTurn { role: Role::User, content: "[User]: next".into() });
+            turn.delegation_turn = grant;
+            bot.respond(turn.clone(), &|_| {}).await.unwrap();
+        }
+        let log = std::fs::read_to_string(dir.join("room-turns.jsonl")).unwrap();
+        let turns: Vec<(u32, serde_json::Value)> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(turns.len(), 3);
+        assert!(turns.iter().all(|(pid, _)| *pid == turns[0].0), "{name} did not resume");
+        assert!(turns[0].1.to_string().contains("task delegate --turn grant-1"));
+        let second = turns[1].1.to_string();
+        assert!(second.contains("task delegate --turn grant-2") && !second.contains("grant-1"));
+        assert!(!turns[2].1.to_string().contains("task delegate"));
+        bot.cancel_active_turn().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(unix)]
+async fn exercise_room_session(tool: apex_core::AgentTool, name: &str, with_hook: bool, code_mode: bool) {
+    let script = room_session_script(code_mode);
     let dir = fake_tool(&format!("room-live-{name}-{with_hook}-{code_mode}"), name, &script);
     let log = dir.join("room-turns.jsonl");
     let _ = std::fs::remove_file(&log);

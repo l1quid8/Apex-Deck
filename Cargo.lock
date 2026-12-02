@@ -201,6 +201,7 @@ dependencies = [
  "async-trait",
  "futures",
  "futures-timer",
+ "getrandom 0.3.4",
  "globset",
  "schemars",
  "serde",
