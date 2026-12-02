@@ -18,7 +18,7 @@ import { siteMemory } from './browserPermissions.mjs';
 import { appFile, safeName, snapshotFile, startupFolders, writeNew } from './files.mjs';
 import { LOCAL, LOCAL_NAME, loadHosts, saveHosts, validHost, assertHostUnused } from './hosts.mjs';
 import { openTauriApps, tauriStorage } from './legacy.mjs';
-import { socketLink, sshLink } from './link.mjs';
+import { savedSshLink, socketLink, sshLink } from './link.mjs';
 import { createHostLinks } from './hostLinks.mjs';
 import { applyHostUpdate, bindHostIdentity, checkWelcome, probeWelcome, verifiedLink } from './hostIdentity.mjs';
 import { QuitGate, editsElsewhere, unsavedFile } from './quit.mjs';
@@ -644,8 +644,8 @@ const connectionKnownHosts = () => path.join(app.getPath('userData'), 'ssh_known
 const remoteKey = () => desktopKey(app.getPath('userData'));
 const openRemoteHost = (host, handlers) => host.transport === 'paired'
   ? pairedLink(bin, remoteKey(), host, handlers)
-  : sshLink({ ...host, knownHostsFile: connectionKnownHosts() }, handlers);
-const probeHost = (host) => probeWelcome((handlers) => sshLink({ ...host, knownHostsFile: connectionKnownHosts() }, handlers));
+  : savedSshLink({ ...host, knownHostsFile: connectionKnownHosts() }, handlers);
+const probeHost = (host, signal) => probeWelcome((handlers) => sshLink({ ...host, knownHostsFile: connectionKnownHosts() }, handlers), { signal });
 const hostPairings = new Map();
 function hostPairing(entry) {
   let pairing = hostPairings.get(entry);
@@ -679,8 +679,8 @@ function connectionSetup(entry) {
   setup = createConnectionSetup({
     sshOptions: ['-o', `GlobalKnownHostsFile="${connectionKnownHosts().replace(/\\/g, '/').replace(/"/g, '\\"')}" /etc/ssh/ssh_known_hosts /etc/ssh/ssh_known_hosts2`],
     async remember(line) { await fs.promises.appendFile(connectionKnownHosts(), line, { mode: 0o600 }); },
-    async verify(host) {
-      const welcome = await probeHost(host);
+    async verify(host, signal) {
+      const welcome = await probeHost(host, signal);
       return { daemonHostId: checkWelcome(undefined, welcome) };
     },
     async save(host) {
@@ -720,9 +720,9 @@ handle('connection:update', async (_entry, id, fields) => {
   const host = remoteHost(id);
   if (!host) return { ok: false, reason: 'changed', words: 'There is no such server.' };
   if (host.transport === 'paired') return { ok: false, reason: 'invalid', words: 'This host uses a paired connection. Remove it and pair again to change its connection.' };
-  const before = { name: host.name, ssh: host.ssh, command: host.command, port: host.port };
+  const before = { name: host.name, ssh: host.ssh, command: host.command, port: host.port, sshOs: host.sshOs };
   let valid;
-  try { valid = validHost(fields ?? {}, hosts.hosts.filter((h) => h.id !== id).map((h) => h.name)); }
+  try { valid = validHost({ ...fields, sshOs: host.sshOs }, hosts.hosts.filter((h) => h.id !== id).map((h) => h.name)); }
   catch (e) { return { ok: false, reason: 'invalid', words: e.message }; }
   let probed = null;
   if (valid.ssh !== host.ssh || valid.command !== host.command || valid.port !== host.port) {

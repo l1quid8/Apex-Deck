@@ -4,18 +4,21 @@
 
 import fs from 'node:fs';
 import { validPairedHost } from './hostPairing.mjs';
+import { attachCommand } from './sshBootstrap.mjs';
 
 /** This computer's id; it's always there and never saved. */
 export const LOCAL = 'local';
 export const LOCAL_NAME = process.platform === 'win32' ? 'This PC' : 'This Mac';
 
 const COMMAND = /^[\w@%+=:,./~-]+$/;
+const UNIX_PATH = /^\/[\p{L}\p{N} _@%+=:,./~'-]+$/u;
+const WINDOWS_PATH = /^[a-z]:[\\/][^:"<>|?*\p{Cc}]+$/iu;
 
 /**
  * The host as it will be saved, or an Error with words to show. `taken`
  * holds the names of the other hosts.
  */
-export function validHost({ name, ssh, command, port }, taken) {
+export function validHost({ name, ssh, command, port, sshOs }, taken) {
   const destination = String(ssh ?? '').trim();
   // ssh would read a leading "-" as an option, and anything with spaces or
   // control characters is not one destination.
@@ -23,7 +26,9 @@ export function validHost({ name, ssh, command, port }, taken) {
     throw new Error('Use an SSH destination such as me@vps.example.com, or a Host name from ~/.ssh/config.');
   }
   const daemon = command === undefined || command === null ? 'apex-daemon' : String(command).trim();
-  if (!COMMAND.test(daemon)) throw new Error('The daemon command is a program name or path, such as apex-daemon or /usr/local/bin/apex-daemon.');
+  if (sshOs !== undefined && !['Linux', 'Darwin', 'Windows'].includes(sshOs)) throw new Error('The SSH host has an unsupported operating system.');
+  const platformPath = sshOs === 'Windows' ? WINDOWS_PATH.test(daemon) : sshOs && UNIX_PATH.test(daemon);
+  if (!COMMAND.test(daemon) && !platformPath) throw new Error('The daemon command must be a program name or an absolute path.');
   const label = String(name ?? '').trim();
   if (!label) throw new Error('Give the host a name.');
   if (label.length > 40) throw new Error('Keep the name to 40 characters.');
@@ -32,16 +37,16 @@ export function validHost({ name, ssh, command, port }, taken) {
   // This PC must retain its name and identity when opened on Windows.
   if (lower === 'this mac' || taken.some((other) => other.toLowerCase() === lower)) throw new Error(`There's already a host called ${label}.`);
   if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) throw new Error('Use an SSH port from 1 to 65535.');
-  return { name: label, ssh: destination, command: daemon, ...(port === undefined ? {} : { port }) };
+  return { name: label, ssh: destination, command: daemon, ...(port === undefined ? {} : { port }), ...(sshOs === undefined ? {} : { sshOs }) };
 }
 
 /** `ssh` arguments that run the daemon on `host` and attach to it. */
-export function sshArgs(host) {
+export function sshArgs(host, command = attachCommand(host)) {
   return [
     '-T', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-o', 'ConnectTimeout=15',
     ...(host.port === undefined ? [] : ['-p', String(host.port)]),
     ...(host.knownHostsFile ? ['-o', 'StrictHostKeyChecking=yes', '-o', `GlobalKnownHostsFile="${host.knownHostsFile.replace(/\\/g, '/').replace(/"/g, '\\"')}" /etc/ssh/ssh_known_hosts /etc/ssh/ssh_known_hosts2`] : []),
-    '--', host.ssh, `${host.command} --stdio --attach`,
+    '--', host.ssh, command,
   ];
 }
 

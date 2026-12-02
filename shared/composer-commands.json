@@ -173,6 +173,30 @@
     }
   },
   {
+    "key": "remote",
+    "label": "/remote",
+    "detail": "Pair a phone with this machine",
+    "surfaces": [
+      "cli"
+    ],
+    "handler": "remote",
+    "argumentMode": "none",
+    "scope": "client",
+    "appCommand": null
+  },
+  {
+    "key": "rc",
+    "label": "/rc",
+    "detail": "Shortcut for /remote",
+    "surfaces": [
+      "cli"
+    ],
+    "handler": "remote",
+    "argumentMode": "none",
+    "scope": "client",
+    "appCommand": null
+  },
+  {
     "key": "threads",
     "label": "/threads",
     "detail": "Open a shared thread",

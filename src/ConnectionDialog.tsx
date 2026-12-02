@@ -74,7 +74,7 @@ export function ConnectionDialog({ mode: start, hosts: known, api, uses = "", on
     const ticket = ++asked.current;
     setTest({ state: "testing" });
     try {
-      const probe = await api.check!({ ssh: ssh.trim(), command: cmd, port: portNumber });
+      const probe = await api.check!({ ssh: ssh.trim(), command: cmd, port: portNumber, sshOs: editing?.sshOs });
       if (ticket !== asked.current) return;
       const found = classifyIdentity(hosts, editing?.id ?? null, probe.daemonHostId);
       const version = probe.version ? `apex-daemon ${probe.version}` : "an apex-daemon older than 0.5.1";

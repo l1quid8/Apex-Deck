@@ -35,6 +35,16 @@ test('the feed a release writes is exactly what installed copies accept', () => 
   assert.throws(() => buildManifest({ ...facts, sha256: 'nope' }));
 });
 
+test('desktop bootstrap images are separate from the legacy Linux daemon index', { skip: channel.nightly }, () => {
+  const linux = { arch: 'arm64', name: 'apex-daemon-linux-arm64', size: 12, sha256: 'a'.repeat(64) };
+  const mac = { os: 'darwin', arch: 'arm64', name: 'apex-daemon-darwin-arm64', size: 34, sha256: 'b'.repeat(64) };
+  const feed = buildManifest({ ...facts, daemons: [linux], bootstrapDaemons: [mac] });
+  assert.deepEqual(feed.daemons, [linux]);
+  assert.deepEqual(feed.bootstrapDaemons, [mac]);
+  const upload = publishSteps(facts.version, '/release', facts.name, [...feed.daemons, ...feed.bootstrapDaemons])[1];
+  assert.ok(upload.includes(mac.name));
+});
+
 test('an ad hoc build is never published as an update', () => {
   assert.equal(teamOf('Identifier=dev.apexdeck.app\nTeamIdentifier=TEAM123456\n'), 'TEAM123456');
   assert.throws(() => teamOf('Signature=adhoc\nTeamIdentifier=not set\n'), /ad hoc/);

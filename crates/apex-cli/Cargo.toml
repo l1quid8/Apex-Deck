@@ -24,6 +24,7 @@ uuid = { version = "1", features = ["v4"] }
 unicode-width = "0.2"
 base64 = "0.22"
 ring = "0.17"
+reqwest = { version = "0.13", features = ["stream"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

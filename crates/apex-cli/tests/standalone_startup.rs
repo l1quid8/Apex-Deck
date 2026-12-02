@@ -38,3 +38,16 @@ fn version_names_the_build_commit_so_packagers_can_check_it() {
     assert!(line.starts_with(&format!("apex {} (", env!("CARGO_PKG_VERSION"))), "{line}");
     assert!(line.contains(apex_daemon::build_info::commit()), "{line}");
 }
+#[test]
+fn connect_takes_an_ssh_alias_and_optional_thread_only() {
+    let launch = parse(["connect", "deck-test", "--thread", "chat-1"].map(str::to_string)).unwrap();
+    assert_eq!(launch, Launch::Connect { alias: "deck-test".into(), thread: Some("chat-1".into()) });
+    for args in [
+        vec!["connect", "-oProxyCommand=foo"],
+        vec!["connect", "deck test"],
+        vec!["connect", "deck", "--data-dir", "/tmp"],
+        vec!["connect", "deck", "-p", "message"],
+    ] {
+        assert!(parse(args.into_iter().map(str::to_string)).is_err());
+    }
+}

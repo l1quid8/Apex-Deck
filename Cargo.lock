@@ -185,6 +185,7 @@ dependencies = [
  "futures",
  "libc",
  "ratatui",
+ "reqwest",
  "ring",
  "serde",
  "serde_json",

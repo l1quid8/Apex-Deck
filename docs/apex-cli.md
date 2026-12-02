@@ -6,6 +6,30 @@ first; the desktop and iOS apps remain optional. On macOS, new installations use
 `~/Library/Application Support/dev.apexdeck.app/`. Provider subscription sign-in stays inside the official
 Codex and Claude Code runtimes; install those runtimes before provider setup.
 
+### Connect to a machine over SSH
+
+Run `apex connect build-box` to open a host from your OpenSSH configuration,
+or use `apex connect me@server.example.com --thread <id>` to open a specific
+remote thread. On first connection, check the SSH fingerprint. The CLI then
+checks for Apex on the host. It attaches to a running daemon, starts a stopped
+one, or installs a checksum-verified release for the SSH account. Linux supports
+x86-64 and ARM64 on Stable and Nightly. On Apple Silicon Macs and x64 Windows
+PCs, first-time installation requires a signed daemon in the Stable release
+feed. For Nightly on those hosts, install Deck Nightly first.
+
+The CLI records the daemon’s store identity for the SSH destination. Reconnect
+uses that identity and refreshes the thread. After a disconnect, check the
+thread before retrying a submission whose outcome is unknown. Use an SSH key
+or agent for unattended reconnects. Commands that need a provider login or a
+local approval still require the appropriate host interface.
+
+On iPhone, **Add a machine → Remote SSH** checks the host and sets up the
+daemon when a matching release is available. Linux can finish pairing over
+SSH on a standalone host. Administrator-managed Linux installations, macOS,
+and Windows require a pairing invitation from the installed Deck app. Open
+**Settings → Phones → Pair phone** on the host and scan the QR code. Installing
+the daemon alone on a clean Mac or PC does not issue a phone invitation.
+
 ### Run a prompt with a signed grant
 
 A plain `apex -p "Review this folder"` runs at Read. To authorize recurring work,

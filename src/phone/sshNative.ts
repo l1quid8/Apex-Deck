@@ -3,6 +3,10 @@
 // stop it partway through pairing or leave a sign-in behind.
 
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
+import posixProbe from "../../shared/ssh-bootstrap/probe.sh?raw";
+import windowsProbe from "../../shared/ssh-bootstrap/probe.ps1?raw";
+import posixInstall from "../../shared/ssh-bootstrap/install.sh?raw";
+import windowsInstall from "../../shared/ssh-bootstrap/install.ps1?raw";
 
 import { ConnectFailure, runSetup, type ConnectStage, type SetupDeps, type SshSession, type SshStream } from "./sshRun.ts";
 import type { ServerKey, SetupEvent, SshRequest } from "./sshSetup.ts";
@@ -102,13 +106,13 @@ export interface SetupRuns {
   decideTrust(trust: boolean): void;
 }
 
-export function setupRuns(deps: () => SetupDeps): SetupRuns {
+export function setupRuns(deps: () => Omit<SetupDeps, "desktopScripts">): SetupRuns {
   let run: { cancel(): void; decideTrust: (trust: boolean) => void; events: SetupEvent[]; watchers: Set<(event: SetupEvent) => void> } | null = null;
   return {
     start(request) {
       const watchers = new Set<(event: SetupEvent) => void>();
       const events: SetupEvent[] = [];
-      const started = runSetup(request, deps(), (event) => {
+      const started = runSetup(request, { ...deps(), desktopScripts: { posixProbe, windowsProbe, posixInstall, windowsInstall } }, (event) => {
         events.push(event);
         watchers.forEach((heard) => heard(event));
       });

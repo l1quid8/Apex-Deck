@@ -198,6 +198,7 @@ export type SetupEvent =
   | { kind: "trust"; fresh: boolean; message: string }
   /** `trust` is set when the server's key changed: the key the person may choose to trust. */
   | { kind: "failed"; id: string; label: string; message: string; trust?: ServerKey }
+  | { kind: "qr"; message: string }
   | { kind: "done"; message: string };
 
 export interface SshRequest {

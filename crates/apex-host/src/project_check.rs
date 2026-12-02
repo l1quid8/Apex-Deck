@@ -498,7 +498,8 @@ mod tests {
         let pid_file = temp.path().join("pid.txt");
         let cmd = format!("sleep 30 & echo $! > \"{}\"; wait", pid_file.display());
 
-        let res = run_check_with_timeout(&temp.data(), temp.path(), &cmd, Duration::from_millis(100)).await;
+        // Allow the jailed shell to start and publish the PID on busy CI hosts.
+        let res = run_check_with_timeout(&temp.data(), temp.path(), &cmd, Duration::from_secs(5)).await;
         assert_eq!(res, CheckResult::TimedOut);
 
         let pid_str = fs::read_to_string(&pid_file).expect("pid file should exist");
