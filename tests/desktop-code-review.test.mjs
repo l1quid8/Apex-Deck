@@ -27,6 +27,8 @@ function installFixture(backend) {
     if (cmd === "project_triage_queue") {
       window.reads.push(args.root);
       if (window.readFailure) throw new Error("Host temporarily unavailable");
+      // A host built before Code Review: serde names every command it knows.
+      if (window.oldHost) throw new Error("unknown variant `project_triage_queue`, expected one of `provenance_execute`, `session_load`");
       if (args.root === projects[2].path) throw new Error("fatal: not a git repository");
       if (args.root === projects[1].path) return { repository: "fixture/empty", items: [], truncated: false };
       const item = { number: 7, updatedAt: window.metadata, title: window.metadata, roomId: "room", head: window.newHead || checkout.head, branch: checkout.branch,
@@ -128,6 +130,18 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     await run("[...document.querySelectorAll('.ws-name')].find(e=>e.textContent.trim()==='Empty').click()");
     await until("document.querySelector('.cr-empty')?.textContent.includes('fixture/empty')");
     assert.ok(await run("document.querySelector('.rail').getBoundingClientRect().width > 0"));
+    // The host behind an already-loaded empty queue turns out to predate Code Review.
+    await run("window.oldHost = true");
+    await click('[aria-label="Refresh pull requests"]');
+    // LOCAL_HOST_NAME: "This PC" on Windows.
+    const outdated = (process.platform === "win32" ? "This PC" : "This Mac") + " needs an Apex Deck update to use Code Review.";
+    await until("document.querySelector('.code-review [role=alert]')?.textContent === " + JSON.stringify(outdated));
+    assert.equal(await run("!!document.querySelector('.code-review .cr-empty')"), false);
+    await click('[aria-label="More for Empty"]');
+    assert.equal(await run("document.querySelector('[data-key=code-review]').disabled"), true);
+    assert.equal(await run("document.querySelector('[data-key=code-review]').title"), outdated);
+    await dismissMenu();
+    await run("window.oldHost = false");
     await click('[aria-label="Close Code Review"]');
     await until("!document.querySelector('.code-review') && document.querySelector('main.canvas').getBoundingClientRect().width > 0");
   `, { plugins: [fixture] });
