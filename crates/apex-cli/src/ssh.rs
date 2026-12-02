@@ -30,41 +30,24 @@ pub(crate) fn valid_alias(alias: &str) -> bool {
 }
 
 // OpenSSH uses exit 255 for both network outages and authentication failures.
-// Retry only recognized transport failures. Prefer SSH's diagnostic over the
-// generic EOF from the protocol reader.
+// Keep retrying unfamiliar transport diagnostics. ProxyJump can append a
+// connection-closed message, so look for permanent failures across all lines.
 pub(crate) fn retryable_disconnect(error: &str) -> bool {
     let diagnostics = error.to_ascii_lowercase();
-    // ProxyJump may append its own connection-closed message after the real failure.
-    if [
+    ![
         "permission denied",
+        "authentication failed",
         "host key verification failed",
         "host identification has changed",
         "too many authentication failures",
         "different apex store",
         "saved deck host identity",
+        "invalid resume cursor",
+        "daemon refused protocol",
+        "remote apex start script failed:",
     ]
     .iter()
     .any(|reason| diagnostics.contains(reason))
-    {
-        return false;
-    }
-    let detail = diagnostics.lines().last().unwrap_or("").trim();
-    [
-        "connection refused",
-        "connection timed out",
-        "operation timed out",
-        "network is unreachable",
-        "no route to host",
-        "connection reset by peer",
-        "broken pipe",
-        "temporary failure in name resolution",
-        "daemon closed before hello",
-        "daemon hello timed out",
-    ]
-    .iter()
-    .any(|reason| detail.ends_with(reason))
-        || detail.starts_with("connection closed by ")
-        || detail.starts_with("ssh command timed out on ")
 }
 
 fn command(alias: &str, remote: &str, interactive: bool, first_contact: bool) -> Command {
@@ -350,6 +333,8 @@ mod tests {
             "Daemon closed before hello\nuser@host: Permission denied (publickey,password).",
             "Permission denied (publickey).\nConnection closed by UNKNOWN port 65535",
             "Daemon returned an invalid resume cursor.",
+            "Remote Apex start script failed: The installed Deck task uses a different store.",
+            "Daemon refused protocol 1 or sent an invalid hello",
         ] {
             assert!(!retryable_disconnect(error), "{error}");
         }
@@ -357,6 +342,11 @@ mod tests {
             "Daemon closed before hello",
             "ssh: connect to host box port 22: Connection refused",
             "read: Connection reset by peer",
+            "ssh: Could not resolve hostname box: Name or service not known",
+            "kex_exchange_identification: Connection closed by remote host",
+            "ssh: connect to host box port 22: Host is down",
+            "ssh: connect to host box port 22: Network is down",
+            "unrecognized transport diagnostic",
         ] {
             assert!(retryable_disconnect(error), "{error}");
         }

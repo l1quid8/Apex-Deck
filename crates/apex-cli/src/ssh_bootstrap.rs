@@ -321,6 +321,11 @@ impl Host {
             .platform
             .run_script(alias, &variables, body, deadline, interactive)
             .await?;
+        // OpenSSH reports transport failures with 255. Other nonzero exit
+        // codes come from the remote startup command and need user attention.
+        if result.status.code().is_some_and(|code| code != 0 && code != 255) {
+            return Err(format!("Remote Apex start script failed: {}", result.error));
+        }
         if !result.status.success() {
             return Err(result.error);
         }
