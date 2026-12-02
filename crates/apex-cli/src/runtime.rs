@@ -273,7 +273,7 @@ fn submit(s: &mut AppState, client: &Option<Client>, data: &Path, tx: &mpsc::Sen
     }
     let parsed = parse_input(&s.editor.text);
     let is_diff = matches!(&parsed, ParsedInput::Command { key, .. } if key == "diff");
-    let independent = matches!(parsed,ParsedInput::Command{key,..} if matches!(key.as_str(),"threads"|"help"|"agents"|"usage"|"stop"|"new"|"diff"));
+    let independent = matches!(parsed,ParsedInput::Command{key,..} if matches!(key.as_str(),"threads"|"help"|"agents"|"usage"|"stop"|"new"|"diff"|"remote"|"rc"));
     if s.busy && !independent {
         s.notice =
             "A submission is still pending. Esc can stop active work; /threads switches threads."
@@ -1067,7 +1067,7 @@ pub async fn run(args: Args) -> Result<(), String> {
     }
     let (tx, mut updates) = mpsc::channel(2048);
     let net = tokio::spawn(network(args.data.clone(), tx.clone()));
-    let mut client = None;
+    let mut client: Option<Client> = None;
     let mut events = Some(EventStream::new());
     let mut tick = tokio::time::interval(Duration::from_millis(80));
     let (mut welcome_index, mut menu_rect, mut loading, mut dirty, mut answer) =
@@ -1079,7 +1079,27 @@ pub async fn run(args: Args) -> Result<(), String> {
     loop {
         if let Some(command)=s.setup.take() {
             if command=="new work"{s.workspace_prompt=true;s.editor.take();s.notice="Workspace: enter an absolute existing folder · /cancel cancels · access defaults to Ask".into();s.view=1;}
-            else if command.starts_with("login ") {
+            else if command == "remote-ssh" {
+                s.notice = crate::remote::SSH_SETUP.into();
+            } else if command == "remote-desktop" {
+                s.notice = crate::remote::DESKTOP_SETUP.into();
+            } else if command == "remote-pair" || command == "remote-enable-pair" {
+                if command == "remote-enable-pair" {
+                    let Some(client) = client.as_ref() else { s.notice = "Backend disconnected.".into(); continue; };
+                    if let Err(error) = client.request("remote_set", json!({"enabled": true})).await {
+                        s.notice = error;
+                        continue;
+                    }
+                }
+                drop(events.take());
+                Guard::restore();
+                let result = crate::remote::pair(&args.data).await;
+                let guard = Guard::enter().map_err(|e| e.to_string())?;
+                std::mem::forget(guard);
+                terminal.clear().map_err(|e| e.to_string())?;
+                events = Some(EventStream::new());
+                s.notice = result.unwrap_or_else(|error| error);
+            } else if command.starts_with("login ") {
                 let words:Vec<_>=command.split_whitespace().collect();
                 let provider=words.get(1).copied().unwrap_or("");let method=words.get(2).copied().unwrap_or("reuse");
                 let authorization=match client.as_ref(){Some(client)=>controller::execute(client,&args.data,"provider_setup_begin",json!({"provider":provider,"method":method})).await,None=>Err("Backend disconnected; login was not started".into())};

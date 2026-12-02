@@ -290,6 +290,7 @@ pub async fn dispatch(text: &str, c: &Context) -> Result<Outcome, String> {
         ..Outcome::default()
     };
     match row.handler {
+        HandlerId::Remote => return crate::remote::menu_for_host(&c.client).await,
         HandlerId::Projects => {
             let (verb, rest) = arg.split_once(char::is_whitespace).unwrap_or((&arg,""));
             let cwd = c.state["mounts"].as_array().and_then(|m|m.first()).and_then(|m|m["from"].as_str()).or_else(||c.state["cwd"].as_str()).map(PathBuf::from).unwrap_or(std::env::current_dir().map_err(|e|e.to_string())?);
