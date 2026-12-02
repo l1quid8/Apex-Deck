@@ -4593,6 +4593,14 @@ button.mod-status:hover { color: var(--text); }
 .bot-settings .bot-meters { flex-direction: row; flex-wrap: wrap; gap: 3px 12px; margin-top: 2px; }
 .bot-settings .bot-meter { display: inline-flex; width: auto; gap: 5px; font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 10.5px; }
 .bot-settings .bot-meter-track { width: 28px; height: 3px; }
+/* One row per plan limit: bar, percent, then countdown and clock time of the next reset. */
+.bot-settings .bot-meters.bot-meters-rows { display: grid; grid-template-columns: 24px minmax(40px, 1fr) 30px auto; gap: 5px 6px; width: 100%; margin-top: 6px; }
+/* Subgrid keeps every bar and time in the same columns, whatever each reset text's width. */
+.bot-settings .bot-meters-rows .bot-meter { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; width: auto; }
+.bot-settings .bot-meters-rows .bot-meter-track { width: 100%; height: 5px; }
+.bot-meter-when { display: none; }
+.bot-settings .bot-meters-rows .bot-meter-when { display: inline; justify-self: end; color: var(--muted); font-size: 10.5px; white-space: nowrap; }
+.bot-settings .bot-meters-rows .bot-meter-when b { font-weight: 500; color: var(--text); }
 .bot-settings fieldset { gap: 8px; padding-top: 6px; }
 .quick-strip { display: flex; flex-wrap: wrap; gap: 2px; margin: 0 -6px; }
 .quick-cell { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 8px 2px 6px; border: 0; border-radius: 6px; background: transparent; color: var(--text); font: inherit; cursor: pointer; transition: background-color 140ms ease, color 140ms ease; }
