@@ -1955,7 +1955,9 @@ impl Host {
         // can be Full and must never lend its Git authority to a print reply.
         let allow_receipts = batch.access_override().is_none()
             && !client_message_id.as_deref().is_some_and(|key| key.starts_with("triage-review-"));
-        handle.runtime.run(batch, &self.turn_sink_with_receipts(id, handle, &error, allow_receipts)).await;
+        // Foreground commands can wait for several turns in one task. Keep the
+        // scheduler's per-turn future off the command caller's stack.
+        Box::pin(handle.runtime.run(batch, &self.turn_sink_with_receipts(id, handle, &error, allow_receipts))).await;
         if let Some(request_id) = client_message_id.as_deref() {
             // A failed provider-progress save leaves the durable ID owned but
             // interrupted; it can never dispatch again under the same ID.

@@ -1372,7 +1372,9 @@ impl Participant for CliParticipant {
             if bridge.is_some() { prompt.push_str(crate::code_mode_mcp::HINT); }
             prompt
         });
-        let turn = async {
+        // The bridge and silence watchdog both poll this provider future. Keep
+        // its backend-specific state off the Tokio worker stack as they nest.
+        let turn = Box::pin(async {
             let finish = |live: Option<LiveTurn>, reply: &Reply| {
                 if request.room_reply {
                     let continued = live.as_ref().is_some_and(|turn| turn.tail.is_some());
@@ -1420,7 +1422,7 @@ impl Participant for CliParticipant {
                 return self.run(program, &args, format, crate::presets::agy_stdin_line(&prompt), on_progress, &approver).await;
             }
             self.run(program, &args, format, prompt, on_progress, &approver).await
-        };
+        });
         let turn = async {
             if let Some(bridge) = &bridge {
                 let context = BuildContext {cwd:self.cwd.clone(),path:self.path.clone(),temp:self.temp.clone(),
