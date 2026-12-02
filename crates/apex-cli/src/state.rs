@@ -117,6 +117,7 @@ pub struct AppState {
     pub drafts: HashMap<String, Editor>,
     pub answering: bool,
     pub connected: bool,
+    pub reconnect_stopped: bool,
     pub busy: bool,
     pub history: std::cell::RefCell<HistoryScroll>,
     pub streams: HashMap<String, String>,

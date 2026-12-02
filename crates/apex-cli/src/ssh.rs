@@ -29,6 +29,44 @@ pub(crate) fn valid_alias(alias: &str) -> bool {
         }
 }
 
+// OpenSSH uses exit 255 for both network outages and authentication failures.
+// Retry only recognized transport failures. Prefer SSH's diagnostic over the
+// generic EOF from the protocol reader.
+pub(crate) fn retryable_disconnect(error: &str) -> bool {
+    let diagnostics = error.to_ascii_lowercase();
+    // ProxyJump may append its own connection-closed message after the real failure.
+    if [
+        "permission denied",
+        "host key verification failed",
+        "host identification has changed",
+        "too many authentication failures",
+        "different apex store",
+        "saved deck host identity",
+    ]
+    .iter()
+    .any(|reason| diagnostics.contains(reason))
+    {
+        return false;
+    }
+    let detail = diagnostics.lines().last().unwrap_or("").trim();
+    [
+        "connection refused",
+        "connection timed out",
+        "operation timed out",
+        "network is unreachable",
+        "no route to host",
+        "connection reset by peer",
+        "broken pipe",
+        "temporary failure in name resolution",
+        "daemon closed before hello",
+        "daemon hello timed out",
+    ]
+    .iter()
+    .any(|reason| detail.ends_with(reason))
+        || detail.starts_with("connection closed by ")
+        || detail.starts_with("ssh command timed out on ")
+}
+
 fn command(alias: &str, remote: &str, interactive: bool, first_contact: bool) -> Command {
     #[cfg(windows)]
     let executable = std::env::var_os("SystemRoot")
@@ -172,7 +210,8 @@ pub(crate) async fn run(
     script: Option<&str>,
 ) -> Result<CommandOutput, String> {
     const LIMIT: u64 = 64 * 1024;
-    let (mut process, stdout, mut stdin) = Process::open(alias, remote, interactive, first_contact)?;
+    let (mut process, stdout, mut stdin) =
+        Process::open(alias, remote, interactive, first_contact)?;
     let mut bytes = Vec::new();
     let mut stdout = stdout.take(LIMIT + 1);
     let wait = async {
@@ -301,6 +340,27 @@ impl IdentityPin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_retries_transport_errors_and_stops_on_identity_or_auth_failures() {
+        for error in [
+            "Reached a different Apex store. Restore the original store to reconnect.",
+            "The remote data folder does not match the saved Deck host identity.",
+            "Daemon closed before hello\nHost key verification failed.",
+            "Daemon closed before hello\nuser@host: Permission denied (publickey,password).",
+            "Permission denied (publickey).\nConnection closed by UNKNOWN port 65535",
+            "Daemon returned an invalid resume cursor.",
+        ] {
+            assert!(!retryable_disconnect(error), "{error}");
+        }
+        for error in [
+            "Daemon closed before hello",
+            "ssh: connect to host box port 22: Connection refused",
+            "read: Connection reset by peer",
+        ] {
+            assert!(retryable_disconnect(error), "{error}");
+        }
+    }
 
     #[test]
     fn ssh_bootstrap_and_reconnect_use_distinct_prompt_policies() {

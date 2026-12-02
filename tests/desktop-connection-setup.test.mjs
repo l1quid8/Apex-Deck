@@ -333,3 +333,48 @@ test('the Linux probe refuses a missing managed binary even if a user binary exi
     }), /Repair the administrator-managed Deck installation/);
   } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 });
+
+test('Linux user service verifies lingering before startup after SSH logout', { skip: process.platform !== 'linux' }, async () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'deck-linger-'));
+  const socket = (await import('node:net')).createServer();
+  try {
+    await new Promise((resolve, reject) => socket.once('error', reject).listen(path.join(temp, 'socket'), resolve));
+    const stub = (name, body) => fs.writeFileSync(path.join(temp, name), '#!/bin/sh\n' + body, { mode: 0o755 });
+    stub('daemon', `case "$1" in
+      endpoint) echo "$HOME/socket";;
+      data-dir) echo "$HOME";;
+      doctor) [ ! -f "$HOME/running" ] || echo 'endpoint: socket (answers)';;
+    esac`);
+    stub('systemctl', `case "$*" in
+      "show -p LoadState "*) echo not-found;;
+      "--user show-environment"|"--user cat "*|"--user daemon-reload") exit 0;;
+      "-p ExecStart --value --user show "*) echo "{ path=$HOME/daemon ; argv[]=$HOME/daemon serve ; }";;
+      "--user enable --now "*) touch "$HOME/running";;
+      *) exit 1;;
+    esac`);
+    stub('loginctl', `case "$1" in
+      show-user) cat "$HOME/linger";;
+      --no-ask-password) echo attempted >> "$HOME/attempts"
+        [ "$2" = enable-linger ] && [ "$ALLOW" = yes ] && echo yes > "$HOME/linger";;
+      *) exit 1;;
+    esac`);
+    const script = new URL('../shared/ssh-bootstrap/start.sh', import.meta.url);
+    const run = allow => execFileSync('sh', [], {
+      input: fs.readFileSync(script),
+      env: { ...process.env, HOME: temp, PATH: temp + ':' + process.env.PATH, ALLOW: allow,
+        apex_bin: path.join(temp, 'daemon'), apex_os: 'Linux', apex_service: 'deck-linger-test.service',
+        apex_authority: '', apex_expected_id: '' }, stdio: 'pipe',
+    });
+    fs.writeFileSync(path.join(temp, 'linger'), 'no\n');
+    assert.throws(() => run('no'), /sudo loginctl enable-linger/);
+    assert.equal(fs.existsSync(path.join(temp, 'running')), false);
+    run('yes');
+    assert.ok(fs.existsSync(path.join(temp, 'running')));
+    fs.unlinkSync(path.join(temp, 'running'));
+    run('no');
+    assert.equal(fs.readFileSync(path.join(temp, 'attempts'), 'utf8'), 'attempted\nattempted\n');
+  } finally {
+    socket.close();
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});

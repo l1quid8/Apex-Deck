@@ -61,6 +61,15 @@ if [ "$apex_os" = Linux ]; then
       exit 1
     fi
   elif systemctl --user show-environment >/dev/null 2>&1; then
+    account=$(id -un)
+    linger() { loginctl show-user "$account" -p Linger --value 2>/dev/null; }
+    if [ "$(linger)" != yes ]; then
+      loginctl --no-ask-password enable-linger "$account" >/dev/null 2>&1 || true
+      if [ "$(linger)" != yes ]; then
+        printf 'The Deck user service needs lingering to survive SSH logout. Ask the host administrator to run: sudo loginctl enable-linger %s\n' "$account" >&2
+        exit 1
+      fi
+    fi
     units="$HOME/.config/systemd/user"
     mkdir -p "$units"
     if [ ! -f "$units/$apex_service" ] && ! systemctl --user cat "$apex_service" >/dev/null 2>&1; then

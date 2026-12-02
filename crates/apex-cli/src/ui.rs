@@ -1181,6 +1181,8 @@ pub fn draw(f: &mut Frame, s: &AppState, welcome_index: usize) -> Rect {
             safe(&names),
             suffix
         )
+    } else if s.reconnect_stopped {
+        " Disconnected · draft retained · reconnect stopped ".into()
     } else {
         " Disconnected · draft retained · reconnecting ".into()
     };

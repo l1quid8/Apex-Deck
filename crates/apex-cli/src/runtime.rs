@@ -25,7 +25,7 @@ enum Update {
     ProfileDone(Result<Outcome,String>),
     Connected(Client, Value),
     Event(Value),
-    Offline(String),
+    Offline { notice: String, retry: bool },
     Loaded {
         generation: u64,
         id: Option<String>,
@@ -78,7 +78,6 @@ impl Backend {
                     || host.start(alias, Some(host_id), false),
                 )
                 .await
-                .map_err(|error| format!("Could not reconnect to {alias}: {error}"))
             }
         }
     }
@@ -139,10 +138,22 @@ async fn network(backend: Backend, mut initial: Option<Session>, tx: mpsc::Sende
                         return;
                     }
                 }
-                if tx.send(Update::Offline("Daemon disconnected. Pending submissions may have unknown outcomes; refresh before retrying.".into())).await.is_err(){return;}
+                if tx.send(Update::Offline { notice: "Daemon disconnected. Pending submissions may have unknown outcomes; refresh before retrying.".into(), retry: true }).await.is_err(){return;}
             }
             Err(error) => {
-                if tx.send(Update::Offline(error)).await.is_err() {
+                let (notice, retry) = match &backend {
+                    Backend::Ssh { alias, .. } => {
+                        let retry = crate::ssh::retryable_disconnect(&error);
+                        let notice = if retry {
+                            format!("Reconnecting to {alias}: {error}")
+                        } else {
+                            format!("Automatic reconnect stopped. Resolve the error and run apex connect {alias} again. {error}")
+                        };
+                        (notice, retry)
+                    }
+                    Backend::Local(_) => (error, true),
+                };
+                if tx.send(Update::Offline { notice, retry }).await.is_err() || !retry {
                     return;
                 }
             }
@@ -1313,7 +1324,7 @@ async fn run_session(args: Args, backend: Backend, initial: Option<Session>) -> 
                     s.connected(&hello);
                     client=Some(c);s.connected=false;s.notice="Connected. Loading authoritative threads…".into();load(&s,&client,&tx);loading=true;
                 },
-                Update::Offline(error)=>{s.generation+=1;s.busy=false;s.connected=false;client=None;loading=false;s.notice=error;
+                Update::Offline { notice, retry }=>{s.generation+=1;s.busy=false;s.connected=false;client=None;loading=false;s.notice=notice;s.reconnect_stopped=!retry;
                     if s.ssh_alias.is_some() {
                         answer=None;s.answering=false;
                     }
