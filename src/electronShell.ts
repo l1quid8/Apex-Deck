@@ -3,7 +3,7 @@
 // Electron's main process. Commands go over that link with DaemonClient; the
 // shell's own jobs go to main through the bridge.
 
-import type { Backend, BrowserApi, DropSnapshot, HostEntry, HostUpdateResult, HostConnectionFields, ConnectionSetupApi, RemoteAccessState } from "./backend";
+import type { Backend, BrowserApi, DropSnapshot, HostEntry, HostUpdateResult, HostConnectionFields, HostConnectionProbe, ConnectionSetupApi, RemoteAccessState } from "./backend";
 import { commandBackend, type Shell, type Transport } from "./commandBackend.ts";
 import { createHostBackends, guardHostWrites } from "./hostBackends.ts";
 import { hostConnectionStore } from "./hostConnections.ts";
@@ -47,7 +47,7 @@ export interface DeckBridge {
     add(host: HostConnectionFields): Promise<HostEntry[]>;
     remove(id: string): Promise<HostEntry[]>;
     references(hostIds: string[]): Promise<void>;
-    check(fields: { ssh: string; command?: string; port?: number }): Promise<{ daemonHostId: string; version: string | null }>;
+    check(fields: HostConnectionProbe): Promise<{ daemonHostId: string; version: string | null }>;
     update(id: string, fields: HostConnectionFields): Promise<HostUpdateResult>;
   };
   remote: {
@@ -252,7 +252,7 @@ export async function electronBackend(bridge: DeckBridge): Promise<Backend> {
     add: (host: HostConnectionFields) => bridge.connection.add(host),
     remove: (id: string) => bridge.connection.remove(id),
     references: (hostIds: string[]) => bridge.connection.references(hostIds),
-    check: (fields: { ssh: string; command?: string; port?: number }) => bridge.connection.check(fields),
+    check: (fields: HostConnectionProbe) => bridge.connection.check(fields),
     update: (id: string, fields: HostConnectionFields) => bridge.connection.update(id, fields),
   };
   // A deck shortcut pressed in a docked page reaches the deck as if pressed here.

@@ -56,12 +56,39 @@ enum Update {
     ProgressDetail { generation: u64, request: u64, result: Result<Value, String> },
     SavedProgressIndex { generation: u64, result: Result<Value, String> },
 }
-async fn network(data: PathBuf, tx: mpsc::Sender<Update>) {
+type Session = (Client, mpsc::Receiver<Value>, Value);
+
+enum Backend {
+    Local(PathBuf),
+    Ssh { alias: String, command: String, host_id: String },
+}
+
+impl Backend {
+    async fn connect(&self, cursor: Option<Cursor>) -> Result<Session, String> {
+        match self {
+            Self::Local(data) => Client::connect(data, cursor).await,
+            Self::Ssh { alias, command, host_id } => {
+                let session = Client::connect_ssh(alias, command, false, cursor).await
+                    .map_err(|error| format!("Could not reconnect to {alias}: {error}"))?;
+                if session.2["host_id"].as_str() != Some(host_id) {
+                    return Err(format!("SSH alias {alias} reached a different Apex store. Restore the original store to reconnect."));
+                }
+                Ok(session)
+            }
+        }
+    }
+}
+
+async fn network(backend: Backend, mut initial: Option<Session>, tx: mpsc::Sender<Update>) {
     let mut cursor: Option<Cursor> = None;
     let delays = [250, 500, 1000, 2000, 5000];
     let mut attempt = 0usize;
     loop {
-        match Client::connect(&data, cursor.clone()).await {
+        let session = match initial.take() {
+            Some(session) => Ok(session),
+            None => backend.connect(cursor.clone()).await,
+        };
+        match session {
             Ok((client, mut events, hello)) => {
                 if hello["resumed"] != true {
                     cursor = Some(Cursor {
@@ -174,8 +201,10 @@ fn apply_outcome(s: &mut AppState, out: Outcome) -> bool {
     opened || out.refresh
 }
 fn record_input(s: &mut AppState, data: &Path) {
-    if let Err(error)=s.input_history.record(data,&s.editor.text) {
-        s.notice=format!("Input history could not be saved: {error}");
+    if s.ssh_alias.is_none() {
+        if let Err(error)=s.input_history.record(data,&s.editor.text) {
+            s.notice=format!("Input history could not be saved: {error}");
+        }
     }
     s.input_history.reset_navigation();
 }
@@ -274,6 +303,10 @@ fn submit(s: &mut AppState, client: &Option<Client>, data: &Path, tx: &mpsc::Sen
     let parsed = parse_input(&s.editor.text);
     match &parsed {
         ParsedInput::Command { key, args } if ordinary && matches!(key.as_str(), "remote" | "rc") => {
+            if s.ssh_alias.is_some() {
+                s.notice = "Pair a phone from Apex on the SSH host.".into();
+                return;
+            }
             if !args.is_empty() {
                 s.notice = format!("/{key} takes no arguments");
                 return;
@@ -1086,6 +1119,46 @@ pub fn host_lacks_provider_setup(error: &str) -> bool {
 }
 
 pub async fn run(args: Args) -> Result<(), String> {
+    let backend = Backend::Local(args.data.clone());
+    run_session(args, backend, None).await
+}
+
+pub async fn run_ssh(alias: String, thread: Option<String>) -> Result<(), String> {
+    crate::authority::assert_trusted_startup()?;
+    let pin = crate::ssh::IdentityPin::for_alias(&alias)?;
+    let expected = pin.expected()?;
+    eprintln!("Connecting to {alias} over SSH. Automatic reconnect uses an SSH key or agent.");
+    let mut host = crate::ssh_bootstrap::Host::probe(&alias, expected.is_some()).await?;
+    if !host.installed() {
+        if expected.is_some() {
+            return Err(format!("The Apex installation for the recorded store on {alias} was not found. Restore it on the SSH host and reconnect."));
+        }
+        host.install(&alias).await?;
+    }
+    let command = host.attach()?;
+    let initial = match Client::connect_ssh(&alias, &command, true, None).await {
+        Ok(session) => session,
+        Err(error) if crate::ssh_bootstrap::needs_start(&error) => {
+            host.start(&alias, expected.as_deref()).await?;
+            Client::connect_ssh(&alias, &command, true, None).await
+                .map_err(|error| format!("Could not attach to {alias}: {error}"))?
+        }
+        Err(error) => return Err(format!("Could not attach to {alias}: {error}")),
+    };
+    let host_id = initial.2["host_id"].as_str()
+        .filter(|id| id.len() <= 256 && id.chars().all(|c| !c.is_control()))
+        .ok_or("The SSH host returned an invalid Apex store identity.")?.to_owned();
+    if expected.as_ref().is_some_and(|id| id != &host_id) {
+        return Err(format!("SSH alias {alias} reached a different Apex store. Restore the original store to reconnect."));
+    }
+    pin.check(&alias, &host_id)?;
+    let backend = Backend::Ssh { alias, command, host_id };
+    // Only the local backend uses this directory for history and setup.
+    let args = Args { data: PathBuf::new(), thread, connect_deck: false };
+    run_session(args, backend, Some(initial)).await
+}
+
+async fn run_session(args: Args, backend: Backend, initial: Option<Session>) -> Result<(), String> {
     let old = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         Guard::restore();
@@ -1096,12 +1169,18 @@ pub async fn run(args: Args) -> Result<(), String> {
         Terminal::new(CrosstermBackend::new(io::stdout())).map_err(|e| e.to_string())?;
     let mut s = AppState::default();
     s.launch_folder=std::env::current_dir().map_err(|e|e.to_string())?;
-    match crate::history::History::load(&args.data) {Ok(history)=>s.input_history=history,Err(error)=>s.notice=format!("Input history could not be loaded: {error}")};
+    match &backend {
+        Backend::Local(_) => match crate::history::History::load(&args.data) {
+            Ok(history)=>s.input_history=history,
+            Err(error)=>s.notice=format!("Input history could not be loaded: {error}"),
+        },
+        Backend::Ssh { alias, .. } => s.ssh_alias = Some(alias.clone()),
+    }
     if let Some(id) = args.thread {
         s.select(id);
     }
     let (tx, mut updates) = mpsc::channel(2048);
-    let net = tokio::spawn(network(args.data.clone(), tx.clone()));
+    let net = tokio::spawn(network(backend, initial, tx.clone()));
     let mut client: Option<Client> = None;
     let mut events = Some(EventStream::new());
     let mut tick = tokio::time::interval(Duration::from_millis(80));
@@ -1113,6 +1192,10 @@ pub async fn run(args: Args) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     loop {
         if let Some(command)=s.setup.take() {
+            if s.ssh_alias.is_some() && command != "agents saved" {
+                s.notice = "Run this setup command in Apex on the SSH host.".into();
+                continue;
+            }
             if command=="new work"{s.workspace_prompt=true;s.editor.take();s.notice="Workspace: enter an absolute existing folder · /cancel cancels · access defaults to Ask".into();s.view=1;}
             else if command == "remote-ssh" {
                 s.notice = crate::remote::SSH_SETUP.into();
@@ -1184,6 +1267,9 @@ pub async fn run(args: Args) -> Result<(), String> {
                     client=Some(c);s.connected=false;s.notice="Connected. Loading authoritative threads…".into();load(&s,&client,&tx);loading=true;
                 },
                 Update::Offline(error)=>{s.generation+=1;s.busy=false;s.connected=false;client=None;loading=false;s.notice=error;
+                    if s.ssh_alias.is_some() {
+                        answer=None;s.answering=false;
+                    }
                     restore_pending_draft(&mut s);
                 },
                 Update::Event(event)=>{let kind=event["event"].as_str().unwrap_or("");if kind=="session-changed"||kind=="thread-catalog-changed"{dirty=true;}
@@ -1193,7 +1279,13 @@ pub async fn run(args: Args) -> Result<(), String> {
                 Update::Loaded{generation,id,result}=>{
                     if generation!=s.generation{continue;}loading=false;
                     match result{Ok((rows,state))=>{s.threads=rows;if let (Some(id),Some(state))=(&id,&state){if s.install_snapshot(id,generation,state.clone()){announce_request(&mut s,answer.is_some());}if let Some(client)=client.clone(){let tx=tx.clone();let room=id.clone();tokio::spawn(async move{let result=client.request("room_steps",json!({"room":room})).await;let _=tx.send(Update::SavedProgressIndex{generation,result}).await;});}}else if id.is_some() && s.selected==id {s.selected=None;s.rooms.clear();s.streams.clear();s.menu=None;s.card=None;s.diff=None;s.view=0;s.generation+=1;s.notice="Thread removed, archived, or in Trash. /threads lists available threads.".into();}s.connected=client.is_some()&&!s.overflowed;if s.notice=="Connected. Loading authoritative threads…"{s.notice.clear();}},Err(e)=>{
-                        s.notice=e;s.connected=client.is_some()&&!s.overflowed;s.threads.clear();
+                        s.notice=e;
+                        if s.ssh_alias.is_some() {
+                            s.connected=false;
+                            dirty=true;
+                            continue;
+                        }
+                        s.connected=client.is_some()&&!s.overflowed;s.threads.clear();
                         if s.selected.is_some(){s.selected=None;s.diff=None;s.rooms.clear();s.streams.clear();s.view=0;s.generation+=1;}
                         dirty=false;
                     }}

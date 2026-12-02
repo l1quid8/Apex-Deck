@@ -46,7 +46,7 @@ export function assetName(version, arch, { date, commit } = {}) {
 }
 
 /** The feed, checked by the same parser every installed Deck uses. */
-export function buildManifest({ version, notes = '', minimumSystemVersion, archs, name, size, sha256, daemons = [], buildNumber, commit, tag }) {
+export function buildManifest({ version, notes = '', minimumSystemVersion, archs, name, size, sha256, daemons = [], bootstrapDaemons = [], buildNumber, commit, tag }) {
   const packages = archs.map((lipo) => {
     const arch = ARCH[lipo];
     if (!arch) throw new Error(`Unsupported architecture ${lipo}`);
@@ -54,7 +54,7 @@ export function buildManifest({ version, notes = '', minimumSystemVersion, archs
   });
   const manifest = channel.nightly
     ? { schemaVersion: 1, channel: 'nightly', version, buildNumber, commit, tag, notes, packages, daemons }
-    : { schemaVersion: 1, version, notes, packages, daemons };
+    : { schemaVersion: 1, version, notes, packages, daemons, ...(bootstrapDaemons.length && { bootstrapDaemons }) };
   parseManifest(manifest);
   return manifest;
 }
@@ -133,6 +133,7 @@ function main(argv) {
 
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'apex-release-check-'));
   let info;
+  let bootstrapImage;
   try {
     const expanded = path.join(scratch, 'expanded');
     run('/usr/sbin/pkgutil', ['--expand-full', fixed.pkg, expanded]);
@@ -140,6 +141,16 @@ function main(argv) {
     const team = teamOf(run('/usr/bin/codesign', ['-d', '--verbose=2', app]));
     run('/usr/bin/codesign', ['--verify', '--deep', '--strict', `-R=identifier "${channel.APP_ID}" and anchor apple generic and certificate leaf[subject.OU] = "${team}"`, app]);
     info = JSON.parse(run('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path.join(app, 'Contents', 'Info.plist')]));
+    if (!channel.nightly) {
+      const daemon = path.join(app, 'Contents/Resources/bin/apex-daemon');
+      run('/usr/bin/codesign', ['--verify', '--strict',
+        '-R=identifier "apex-daemon" and anchor apple generic and certificate leaf[subject.OU] = "75N5HW62JH"', daemon]);
+      const archs = run('/usr/bin/lipo', ['-archs', daemon]).trim().split(/\s+/);
+      // Stable currently builds the standalone daemon for Apple Silicon.
+      if (archs.includes('arm64')) {
+        bootstrapImage = fs.readFileSync(daemon);
+      }
+    }
     info.archs = run('/usr/bin/lipo', ['-archs', path.join(app, 'Contents', 'MacOS', channel.PRODUCT)]).trim().split(/\s+/);
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
@@ -172,19 +183,26 @@ function main(argv) {
   const target = path.join(folder, name);
   fs.copyFileSync(fixed.pkg, target);
   const daemons = linuxDaemons(linux, folder);
+  const bootstrapDaemons = [];
+  if (bootstrapImage) {
+    const name = 'apex-daemon-darwin-arm64';
+    fs.writeFileSync(path.join(folder, name), bootstrapImage);
+    bootstrapDaemons.push({ os: 'darwin', arch: 'arm64', name, size: bootstrapImage.length,
+      sha256: crypto.createHash('sha256').update(bootstrapImage).digest('hex') });
+  }
   const bytes = fs.readFileSync(target);
   const manifest = buildManifest({
     version, notes, name, size: bytes.length,
     sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
     minimumSystemVersion: info.LSMinimumSystemVersion ?? '13.0',
     archs: info.archs,
-    daemons,
+    daemons, bootstrapDaemons,
     ...meta,
   });
   fs.writeFileSync(path.join(folder, MANIFEST_NAME), `${JSON.stringify(manifest, null, 2)}\n`);
   console.log(`release-update-manifest: wrote ${target} and ${MANIFEST_NAME} (${version}, commit ${sidecar.commit || 'unknown'})`);
   console.log('Publish, in this order:');
-  for (const step of publishSteps(version, folder, name, daemons, meta)) console.log(`  ${step}`);
+  for (const step of publishSteps(version, folder, name, [...daemons, ...bootstrapDaemons], meta)) console.log(`  ${step}`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -84,11 +84,11 @@ export async function probeWelcome(open, { timeoutMs = 20000 } = {}) {
  */
 export function applyHostUpdate(state, hostId, fields, { before, probed }) {
   const host = state.hosts.find((h) => h.id === hostId);
-  if (!host || host.name !== before.name || host.ssh !== before.ssh || host.command !== before.command || host.port !== before.port) {
+  if (!host || host.name !== before.name || host.ssh !== before.ssh || host.command !== before.command || host.port !== before.port || host.sshOs !== before.sshOs) {
     throw failure('changed', 'This server changed or was removed while Deck was checking it. Try again.');
   }
   let valid;
-  try { valid = validHost(fields ?? {}, state.hosts.filter((h) => h.id !== hostId).map((h) => h.name)); }
+  try { valid = validHost({ ...fields, sshOs: host.sshOs }, state.hosts.filter((h) => h.id !== hostId).map((h) => h.name)); }
   catch (e) { throw failure('invalid', e.message); }
   let daemonHostId = host.daemonHostId;
   if (valid.ssh !== host.ssh || valid.command !== host.command || valid.port !== host.port) {

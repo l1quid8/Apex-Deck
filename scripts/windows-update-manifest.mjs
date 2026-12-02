@@ -9,9 +9,11 @@
 // draft release, because Windows Decks read the feed from the latest release.
 
 import fs from 'node:fs';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { WINDOWS_MANIFEST_NAME, parseManifest, fileSha256, windowsAssetTag } from '../desktop/updater.mjs';
+import { WINDOWS_MANIFEST_NAME, parseManifest, fileSha256, windowsAssetTag, windowsSigner } from '../desktop/updater.mjs';
 import { channel } from '../desktop/channel.mjs';
 import { windowsRelease, INSTALLER_NAME } from './package-win.mjs';
 import { windowsOutput } from './windows-build.mjs';
@@ -49,6 +51,20 @@ async function main(argv) {
   const manifest = buildWindowsManifest({ version, notes, size, sha256 }, nightly);
   fs.mkdirSync(folder, { recursive: true });
   if (!nightly) fs.copyFileSync(installer, path.join(folder, windowsAssetName(version)));
+  if (!nightly && process.env.APEX_DECK_WIN_SIGN === '1') {
+    // Use the very image signed and staged by the installer job. Unsigned
+    // engineering installers never advertise a remote bootstrap artifact.
+    const source = path.resolve(windowsOutput, 'win-unpacked/resources/bin', channel.WINDOWS_DAEMON);
+    const run = async (command, args, options) => (await promisify(execFile)(command, args, options)).stdout;
+    const signer = await windowsSigner(run, source);
+    if (!signer || !/(?:^|,\s*)CN=Tyler Caldwell(?:,|$)/.test(signer.subject)) {
+      throw new Error('The SSH bootstrap daemon needs the Apex Windows publisher signature.');
+    }
+    const name = 'apex-daemon-windows-x86_64.exe';
+    const target = path.join(folder, name);
+    fs.copyFileSync(source, target);
+    manifest.bootstrapDaemons = [{ os: 'windows', arch: 'x86_64', name, size: fs.statSync(target).size, sha256: await fileSha256(target) }];
+  }
   fs.writeFileSync(path.join(folder, WINDOWS_MANIFEST_NAME), `${JSON.stringify(manifest, null, 2)}\n`);
   console.log(`windows-update-manifest: wrote ${folder} for ${version}\n${sha256}  ${installer}`);
   if (nightly) console.log(`nightly-windows.yml publishes the installer to ${windowsAssetTag(nightly.tag)} and this feed to the rolling nightly prerelease.`);

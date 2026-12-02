@@ -45,5 +45,11 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        Launch::Connect { alias, thread } => {
+            if let Err(error) = runtime::run_ssh(alias, thread).await {
+                eprintln!("apex: {}", apex_cli::input::clean(&error));
+                std::process::exit(1);
+            }
+        }
     }
 }

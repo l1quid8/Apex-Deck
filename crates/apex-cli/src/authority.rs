@@ -131,7 +131,7 @@ fn supported(name: &str) -> bool {
     )
 }
 
-fn needs_authority(command: &Value) -> Result<bool, AuthorityError> {
+pub(crate) fn needs_authority(command: &Value) -> Result<bool, AuthorityError> {
     let name = command["cmd"].as_str().ok_or("Missing command")?;
     if !supported(name) {
         return Err("Command is outside the interactive CLI surface.".into());

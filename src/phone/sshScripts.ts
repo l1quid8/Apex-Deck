@@ -69,7 +69,9 @@ export const loginShell = (script: string): string => `bash -lc ${shellQuote(scr
 export const probeScript = (channel: HostChannel = "stable"): string => {
   const cfg = hostChannelConfig(channel);
   return `${PATHS}
-echo "os=$(uname -s)"
+os=$(uname -s)
+echo "os=$os"
+[ "$os" = Linux ] || exit 0
 echo "arch=$(uname -m)"
 echo "user=$(id -un)"
 echo "uid=$(id -u)"

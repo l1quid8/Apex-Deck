@@ -109,7 +109,6 @@ import { AddHowPicker } from "./AddHow";
 import { RemoteSsh } from "./RemoteSsh";
 import { setupRuns, signInId, sshPlugin, type SetupRuns } from "./sshNative";
 import { resolveAppChannel } from "./appChannel";
-import type { SetupDeps } from "./sshRun";
 import { PairSheet } from "./PairSheet";
 import { PhoneLibrary } from "./PhoneLibrary";
 import { ComposerPanel, type ComposerAttachment } from "./ComposerPanel";
@@ -483,7 +482,7 @@ export function PhoneApp() {
   const ready = automaticReady.current;
   const ssh = useMemo(() => sshPlugin(), []);
   /** Add a machine over SSH. Lives here so the run outlasts the sheet it started in. */
-  const sshRuns = useMemo<SetupRuns | null>(() => (ssh && plugin ? setupRuns((): SetupDeps => ({
+  const sshRuns = useMemo<SetupRuns | null>(() => (ssh && plugin ? setupRuns(() => ({
     connect: (request, known) => ssh.connect(request, known),
     channel: resolveAppChannel,
     releaseTag: import.meta.env.VITE_SSH_RELEASE_TAG || undefined,
@@ -5630,7 +5629,7 @@ function Machines({ machines, links, routes, covered, machineIcon, missing, pair
           <img className="ph-logo-wide" src="/branding/logo-horizontal.svg" alt="Apex Deck" width="160" height="40" />
           <h3>Add a machine</h3>
           <AddHowPicker pairing={pairing} how={how} onHow={setHow} />
-          <RemoteSsh setup={setup} onCancel={machines.length > 0 ? () => setAdding(false) : undefined} onDone={() => setAdding(false)} />
+          <RemoteSsh setup={setup} onCancel={machines.length > 0 ? () => setAdding(false) : undefined} onDone={() => setAdding(false)} onPairByQr={() => setHow("qr")} />
         </div>
       )}
       {adding && how !== "ssh" && (

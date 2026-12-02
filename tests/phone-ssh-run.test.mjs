@@ -18,6 +18,9 @@ test("PAIR script omits --tier", () => {
 const SHA = "a".repeat(64);
 const FEED = JSON.stringify({ schemaVersion: 1, version: "0.9.8", daemons: [{ arch: "x86_64", name: "apex-daemon-linux-x86_64", sha256: SHA }] });
 const LINK = "apexdeck://pair?p=test";
+const desktopScripts = Object.fromEntries(Object.entries({ posixProbe: "probe.sh", windowsProbe: "probe.ps1", posixInstall: "install.sh", windowsInstall: "install.ps1" })
+  .map(([key, file]) => [key, fs.readFileSync(new URL(`../shared/ssh-bootstrap/${file}`, import.meta.url), "utf8")]));
+const decodedCommand = (command) => command.includes("-EncodedCommand ") ? Buffer.from(command.split(" ").at(-1), "base64").toString("utf16le") : command;
 
 /** A server that answers each script by what's in it. `pair` scripts the machine's side of pairing. */
 function server(over = {}) {
@@ -31,7 +34,12 @@ function server(over = {}) {
     tools: over.tools ?? "claude=installed\ncodex=installed\n",
   };
   const answer = (command) => {
-    if (command.includes("uname -s")) return { stdout: Object.entries(answers.probe).map(([key, value]) => `${key}=${value}`).join("\n") };
+    const body = decodedCommand(command);
+    if (body.includes("apex_command") && body.includes("apex_default")) return over.desktopProbe ?? { code: 1 };
+    if (body.includes("apex_hash")) return over.desktopInstall ?? {};
+    if (/apex-deck-update(?:-windows)?\.json/.test(body) && over.desktopFeed) return over.desktopFeed;
+    if (command.includes("uname -s")) return over.probeResult ?? { stdout: Object.entries(answers.probe).map(([key, value]) => `${key}=${value}`).join("\n") };
+    if (command === "cmd.exe /d /c ver") return over.windowsProbe ?? { code: 127 };
     if (command.includes("apex-deck-update.json")) return over.feed ?? { stdout: FEED };
     if (command.includes("sudo -n true")) return { code: over.sudoFree ? 0 : 1 };
     if (command.includes("sudo -S -p '' -k true")) return { code: over.badPassword ? 1 : 0 };
@@ -79,6 +87,7 @@ function deps(box, over = {}) {
   const keys = {};
   return {
     saved, keys,
+    desktopScripts,
     connect: async () => box.session,
     knownKey: () => null,
     rememberKey: (hostPort, fingerprint) => { keys[hostPort] = fingerprint; },
@@ -200,13 +209,92 @@ test("a refused sign-in fails on its own line and still wipes", async () => {
   assert.equal(ask.password, "");
 });
 
-test("anything but Linux stops with a plain reason", async () => {
-  for (const [probe, label] of [[{ os: "Darwin" }, "Not a Linux server"], [{ arch: "riscv64" }, "No Deck build for this system"]]) {
-    const box = server({ probe });
+const desktopResponses = [
+  { os: "Darwin", arch: "arm64", platform: "darwin", home: "/Users/Darwin User", target: "/Users/Darwin User/.local/bin/apex-daemon", bin: "/Library/Application Support/Apex Deck Provenance/TrustedUI/Apex Deck.app/Contents/Resources/bin/apex-daemon", asset: "apex-daemon-darwin-arm64", probe: { probe: { os: "Darwin" } } },
+  { os: "Windows", arch: "AMD64", platform: "windows", home: "C:\\Users\\O'Neil", target: "C:\\Users\\O''Neil\\.local\\bin\\apex-daemon.exe", bin: "C:\\Program Files\\Apex Deck\\resources\\bin\\apex-daemon.exe", asset: "apex-daemon-windows-x86_64.exe", probe: { probeResult: { code: 1 }, windowsProbe: { stdout: "\r\nMicrosoft Windows [Version 10.0.26100.1]\r\n" } } },
+];
+
+for (const { os, arch, platform, home, target, bin, asset, probe } of desktopResponses) {
+  const response = (path) => ({ stdout: `os=${os}\narch=${arch}\nhome=${home}\nbin=${path}\n` });
+  const assetDescriptor = { os: platform, arch: os === "Windows" ? "x86_64" : arch, name: asset, sha256: SHA, size: 12345 };
+  const releaseFeed = (...bootstrapDaemons) => ({ stdout: JSON.stringify({ schemaVersion: 1, version: "0.9.20", bootstrapDaemons }) });
+  const feed = releaseFeed(assetDescriptor);
+
+  test(`${os} SSH installs the signed account daemon and hands off to QR approval`, async () => {
+    const box = server({ ...probe, desktopProbe: response(""), desktopFeed: feed });
+    const dependency = deps(box, { deps: { keep: async () => assert.fail("unpaired SSH credentials must not be kept") } });
+    const { failed, events, ask } = await run(box, dependency, request({ keep: true }));
+    assert.equal(failed, undefined);
+    assert.equal(events.at(-1)?.kind, "qr");
+    assert.match(events.at(-1).message, /Settings → Phones → Pair phone/);
+    assert.ok(events.some(event => event.id === "install" && event.text.includes("daemon installed")));
+    const commands = box.ran.map(decodedCommand);
+    const installed = commands.find(command => command.includes("apex_hash"));
+    assert.ok(installed.includes(target));
+    assert.ok(installed.includes(`/download/v0.9.20/${asset}`));
+    assert.ok(installed.includes(SHA));
+    assert.ok(installed.includes(os === "Windows" ? "Get-AuthenticodeSignature" : "codesign --verify"));
+    assert.ok(commands.slice(1).every(command => !/remote on|trust-host|pair --json|launchctl|ScheduledTask|\bsudo\b/.test(command)));
+    assert.equal(box.state.onLine, undefined);
+    assert.equal(dependency.saved.length, 0);
+    assert.equal(ask.password, "");
+    assert.equal(box.state.closed, true);
+  });
+
+  test(`${os} SSH reuses the installed daemon and leaves approval with Deck`, async () => {
+    const box = server({ ...probe, desktopProbe: response(bin) });
+    const dependency = deps(box);
+    const { events } = await run(box, dependency);
+    assert.equal(events.at(-1)?.kind, "qr");
+    assert.ok(events.some(event => event.id === "install" && event.text.includes("daemon found")));
+    assert.ok(box.ran.map(decodedCommand).every(command => !command.includes("apex_hash") && !/apex-deck-update(?:-windows)?\.json/.test(command)));
+    assert.equal(box.state.onLine, undefined);
+    assert.equal(dependency.saved.length, 0);
+  });
+
+  test(`${os} SSH stops on missing release assets or a broken native deployment`, async () => {
+    for (const [desktopProbe, desktopFeed, message] of [
+      [response(""), { stdout: FEED }, /No verified .* daemon/],
+      [response(""), releaseFeed(assetDescriptor, assetDescriptor), /No verified .* daemon/],
+      [{ code: 1, stderr: "Repair the installed Deck authority" }, feed, /Repair the installed Deck authority/],
+    ]) {
+      const box = server({ ...probe, desktopProbe, desktopFeed });
+      const dependency = deps(box);
+      const { failed, events } = await run(box, dependency);
+      assert.match(failed.message, message);
+      assert.match(failed.message, /Install the Deck desktop app/);
+      assert.ok(events.every(event => event.kind !== "qr" && event.kind !== "paired"));
+      assert.ok(box.ran.map(decodedCommand).every(command => !command.includes("apex_hash")));
+      assert.equal(dependency.saved.length, 0);
+    }
+  });
+}
+
+test("unsupported or failed system probes cannot start the installer", async () => {
+  for (const [response, label, commands] of [
+    [{ probe: { os: "FreeBSD" } }, "Couldn't verify a supported host", 1],
+    [{ probe: { arch: "riscv64" } }, "No Deck build for this system", 1],
+    [{ probeResult: { code: -1, stdout: "os=Linux\narch=x86_64\n" } }, "Couldn't verify a supported host", 1],
+  ]) {
+    const box = server(response);
     const { failed } = await run(box, deps(box));
     assert.equal(failed?.label, label);
+    assert.equal(box.ran.length, commands);
     assert.equal(box.state.closed, true);
   }
+});
+
+test("Linux setup ignores same-architecture downloads for other operating systems", async () => {
+  const feed = JSON.parse(FEED);
+  feed.daemons.unshift(
+    { os: "windows", arch: "x86_64", name: "apex-daemon-windows-x86_64.exe", sha256: SHA },
+    { os: "darwin", arch: "x86_64", name: "apex-daemon-darwin-x86_64", sha256: SHA },
+  );
+  const box = server({ feed: { stdout: JSON.stringify(feed) } });
+  const { failed } = await run(box, deps(box));
+  assert.equal(failed, undefined);
+  assert.ok(box.ran.some((command) => command.includes("/apex-daemon-linux-x86_64")));
+  assert.ok(box.ran.every((command) => !/apex-daemon-(darwin|windows)-x86_64/.test(command)));
 });
 
 test("a failed checksum stops at the install line and nothing pairs", async () => {

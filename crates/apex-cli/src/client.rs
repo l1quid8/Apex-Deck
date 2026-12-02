@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Cursor {
@@ -30,6 +31,7 @@ struct Inner {
     next: AtomicU64,
     task: tokio::task::AbortHandle,
     max_frame: usize,
+    ssh: bool,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -58,17 +60,54 @@ impl Client {
             )
         })?;
         let (r, w) = apex_daemon::ipc::split(stream);
+        Self::session(r, w, since, None, Duration::from_secs(10)).await
+    }
+
+    pub(crate) async fn connect_ssh(
+        alias: &str,
+        command: &str,
+        interactive: bool,
+        since: Option<Cursor>,
+    ) -> Result<(Self, mpsc::Receiver<Value>, Value), ClientError> {
+        let (process, r, w) = crate::ssh::Process::open(alias, command, interactive, false)?;
+        let deadline = if interactive { Duration::from_secs(180) } else { Duration::from_secs(25) };
+        Self::session(r, w, since, Some(process), deadline).await
+    }
+
+    pub(crate) fn is_ssh(&self) -> bool {
+        self.0.ssh
+    }
+
+    async fn session<R, W>(
+        r: R,
+        w: W,
+        since: Option<Cursor>,
+        mut process: Option<crate::ssh::Process>,
+        deadline: Duration,
+    ) -> Result<(Self, mpsc::Receiver<Value>, Value), ClientError>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         let (mut input, mut output) = apex_daemon::protocol::lines(r, w);
-        output
-            .send(json!({"id":0,"cmd":"hello","args":{"protocol":1,"since":since}}).to_string())
-            .await
-            .map_err(|e| e.to_string())?;
-        let line = tokio::time::timeout(Duration::from_secs(10), input.next())
-            .await
-            .map_err(|_| "Daemon hello timed out")?
-            .ok_or("Daemon closed before hello")?
-            .map_err(|e| e.to_string())?;
-        let frame: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        let handshake = async {
+            output
+                .send(json!({"id":0,"cmd":"hello","args":{"protocol":1,"since":since}}).to_string())
+                .await
+                .map_err(|e| e.to_string())?;
+            let line = input.next().await.ok_or("Daemon closed before hello")?.map_err(|e| e.to_string())?;
+            serde_json::from_str::<Value>(&line).map_err(|e| e.to_string())
+        };
+        let frame = match tokio::time::timeout(deadline, handshake).await {
+            Ok(Ok(frame)) => frame,
+            failure => {
+                let error = failure.unwrap_or_else(|_| Err("Daemon hello timed out".into())).unwrap_err();
+                return Err(match process.as_mut() {
+                    Some(process) => process.explain(error).await,
+                    None => error,
+                });
+            }
+        };
         let hello = frame
             .get("ok")
             .filter(|v| {
@@ -96,7 +135,9 @@ impl Client {
         let max_frame = hello["max_frame_bytes"].as_u64().unwrap() as usize;
         let (tx, mut requests) = mpsc::channel::<Request>(128);
         let (events, rx) = mpsc::channel(2048);
+        let ssh = process.is_some();
         let task = tokio::spawn(async move {
+            let _process = process;
             let mut pending: HashMap<u64, Reply> = HashMap::new();
             let failure = loop {
                 tokio::select! {
@@ -136,6 +177,7 @@ impl Client {
                 next: AtomicU64::new(1),
                 task: task.abort_handle(),
                 max_frame,
+                ssh,
             })),
             rx,
             hello,

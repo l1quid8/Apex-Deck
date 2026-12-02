@@ -13,6 +13,7 @@ pub const DEFAULT_PRINT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const HELP: &str = concat!(
     "Apex standalone CLI\n\n\
 Usage: apex [--data-dir <absolute-path>] [--thread <id>] [--connect-deck]\n\
+       apex connect <ssh-alias> [--thread <id>]\n\
        apex -p [<prompt>] [--agent <name>] [--folder <path> | --thread <id>]\n\
                [--grant <id>] [--allow <grant>]... [--timeout <duration>]\n\
                [--output-format text|json|stream-json] [--data-dir <absolute-path>] [--connect-deck]\n\
@@ -23,6 +24,7 @@ Usage: apex [--data-dir <absolute-path>] [--thread <id>] [--connect-deck]\n\
        apex --help | --version\n\n\
 Starts or reuses the shared local backend automatically. Agents and threads are shared with Apex Deck.\n\
 --connect-deck attaches only; --data-dir selects an isolated store. APEX_DECK_DATA_DIR is honored.\n\
+connect attaches to a running remote backend through an OpenSSH alias.\n\
 -p / --print runs one turn without a terminal. Read is the default; --grant selects a signed grant.\n\
 Piped stdin is prepended to the prompt.\n\
 /login attaches Codex or Claude · /agents create saves an agent\n\
@@ -89,6 +91,7 @@ pub enum Launch {
     Help,
     Version,
     Interactive(Args),
+    Connect { alias: String, thread: Option<String> },
     Print(PrintArgs),
     Backend { args: Args, stop: bool },
     Grants { args: Args, action: crate::grants::Action, options: crate::grants::Options },
@@ -140,6 +143,10 @@ pub fn parse_duration(raw: &str) -> Result<Duration, String> {
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Launch, String> {
     let mut args = args.into_iter().peekable();
+    if args.peek().is_some_and(|s| s == "connect") {
+        args.next();
+        return parse_connect(args);
+    }
     let mut data = None;
     let mut thread = None;
     let mut connect_deck = false;
@@ -337,4 +344,25 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Launch, String> {
         Some(stop) => Launch::Backend { args, stop },
         None => Launch::Interactive(args),
     })
+}
+
+fn parse_connect(mut args: impl Iterator<Item = String>) -> Result<Launch, String> {
+    let usage = "Usage: apex connect <ssh-alias> [--thread <id>]";
+    let alias = args.next().ok_or(usage)?;
+    if matches!(alias.as_str(), "-h" | "--help") {
+        return Ok(Launch::Help);
+    }
+    if !crate::ssh::valid_alias(&alias) {
+        return Err(format!("Invalid SSH alias. {usage}"));
+    }
+    let thread = match args.next().as_deref() {
+        Some("--thread") => Some(args.next().filter(|s| !s.starts_with('-') && !s.trim().is_empty())
+            .ok_or("--thread requires an ID")?),
+        None => None,
+        _ => return Err(usage.into()),
+    };
+    if args.next().is_some() {
+        return Err(usage.into());
+    }
+    Ok(Launch::Connect { alias, thread })
 }

@@ -3,6 +3,7 @@
 // detaches from it and sign-out and the wipe still happen.
 
 import type { Paired } from "./pairing.ts";
+import { desktopFeedCommand, desktopInstall, desktopPlatformName, desktopProbe, type DesktopSshOs, type DesktopSshScripts } from "./desktopSshBootstrap.ts";
 import {
   AI_TOOLS,
   dataFolderCheck,
@@ -29,7 +30,7 @@ import {
 import type { ServerKey, SetupEvent, SshRequest } from "./sshSetup.ts";
 
 export const REPO_RELEASES = "https://github.com/l1quid8/Apex-Deck/releases";
-const SERVER_ONLY = "Remote SSH is for Linux servers. On a Mac, open Deck there and use a QR code.";
+const DESKTOP_PAIRING = "Install the Deck desktop app on that machine if needed. Open Deck → Settings → Phones → Pair phone, scan its QR code here, and approve the matching code in Deck.";
 
 export interface ExecResult { code: number; stdout: string; stderr: string }
 
@@ -78,6 +79,7 @@ export interface SetupDeps {
   releases?: string;
   /** Read the feed from this tag, not the channel's default release. A pre-release is never "latest". */
   releaseTag?: string;
+  desktopScripts: DesktopSshScripts;
 }
 
 const LINUX_ARCH: Record<string, string> = { x86_64: "x86_64", amd64: "x86_64", aarch64: "arm64", arm64: "arm64" };
@@ -119,7 +121,8 @@ export function readFeed(text: string, channel: HostChannel = "stable"): Feed {
     nightlyMeta = { buildNumber: value.buildNumber, commit: value.commit, tag: value.tag, assetTag: value.assetTag };
   }
   const daemons = Array.isArray(value.daemons) ? value.daemons.filter((entry): entry is DaemonAsset =>
-    typeof entry?.arch === "string" && typeof entry?.name === "string" && /^[A-Za-z0-9._-]+$/.test(entry.name) && /^[a-f0-9]{64}$/.test(entry?.sha256)) : [];
+    (entry?.os === undefined || entry.os === "linux") && typeof entry?.arch === "string" &&
+    typeof entry?.name === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(entry.name) && /^[a-f0-9]{64}$/.test(entry?.sha256)) : [];
   return { channel, version: value.version, ...nightlyMeta, daemons };
 }
 
@@ -264,8 +267,51 @@ export function runSetup(request: SshRequest, deps: SetupDeps, emit: (event: Set
     step("key", `Server key ${known ? "matches" : "saved"} (${ssh.fingerprint.slice(0, 15)}…)`);
     step("signin", `Signed in as ${request.user}${request.key ? ` with ${request.key.name}` : " with password"}`);
 
-    const probe = report((await ssh.exec(probeScript(channel))).stdout);
-    if (probe.os !== "Linux") throw new StepFailure("system", "Not a Linux server", probe.os === "Darwin" ? SERVER_ONLY : `This is ${probe.os || "an unknown system"}. ${SERVER_ONLY}`);
+    const system = await ssh.exec(probeScript(channel));
+    const probe = system.code === 0 ? report(system.stdout) : {};
+    const windowsShell = /^(Windows(?:_NT)?|MINGW\w*|MSYS|CYGWIN)([-_].*)?$/i;
+    if (!probe.os && system.code >= 0) {
+      stopIfCancelled();
+      const windows = await ssh.exec("cmd.exe /d /c ver", { timeoutS: 10 });
+      if (windows.code === 0 && /^Microsoft Windows \[/im.test(windows.stdout)) probe.os = "Windows";
+    }
+    const desktop: DesktopSshOs | null = probe.os === "Darwin" ? "Darwin" : windowsShell.test(probe.os ?? "") ? "Windows" : null;
+    if (desktop) {
+      request.keep = false;
+      step("system", desktopPlatformName(desktop));
+      const inspected = await ssh.exec(desktopProbe(desktop, channel, deps.desktopScripts), { timeoutS: 15 }).catch((error: unknown) => {
+        throw new StepFailure("system", "Couldn't check the Deck installation", `${error instanceof Error ? error.message : String(error)} ${DESKTOP_PAIRING}`);
+      });
+      stopIfCancelled();
+      const info = report(inspected.stdout);
+      if (inspected.code !== 0 || info.os !== desktop) {
+        throw new StepFailure("system", "Couldn't check the Deck installation", [tail(inspected), DESKTOP_PAIRING].filter(Boolean).join(" "));
+      }
+      if (info.bin) {
+        step("install", `${labelName} daemon found on this machine`);
+      } else {
+        if (channel === "nightly") {
+          throw new StepFailure("install", "Deck Nightly installation required", `Install Deck Nightly on that machine. ${DESKTOP_PAIRING}`);
+        }
+        try {
+          const feed = await ssh.exec(desktopFeedCommand(desktop, releases, deps.releaseTag), { timeoutS: 45 });
+          stopIfCancelled();
+          if (feed.code !== 0) throw new Error("The Deck release list could not be reached from this machine.");
+          const installCommand = desktopInstall(desktop, info.arch ?? "", info.home ?? "", feed.stdout, releases, deps.desktopScripts);
+          const installed = await ssh.exec(installCommand, { timeoutS: 700 });
+          stopIfCancelled();
+          if (installed.code !== 0) throw new Error(tail(installed) || "The daemon download or installation failed.");
+          step("install", `${labelName} daemon installed for this SSH account`);
+        } catch (error) {
+          stopIfCancelled();
+          throw new StepFailure("install", `Couldn't install ${labelName}`, `${error instanceof Error ? error.message : String(error)} ${DESKTOP_PAIRING}`);
+        }
+      }
+      return { kind: "qr", message: DESKTOP_PAIRING } as const;
+    }
+    if (probe.os !== "Linux") {
+      throw new StepFailure("system", "Couldn't verify a supported host", "SSH setup supports Linux, macOS and Windows. Check the SSH destination and try again.");
+    }
     const arch = LINUX_ARCH[probe.arch];
     if (!arch) throw new StepFailure("system", "No Deck build for this system", `Deck has no build for ${probe.arch || "this processor"}.`);
     step("system", `Linux ${arch}`);
@@ -423,7 +469,7 @@ export function runSetup(request: SshRequest, deps: SetupDeps, emit: (event: Set
     deps.save(made, { ...request, channel }, "linux");
     emit({ kind: "paired", name: made.name });
     emit({ kind: "step", id: "pair", text: `Paired and saved as ${request.label || made.name}` });
-    return notes.trim();
+    return { kind: "done", message: [`${where} is ready.`, notes.trim()].filter(Boolean).join(" ") } as const;
   };
 
   const wipe = () => {
@@ -434,18 +480,18 @@ export function runSetup(request: SshRequest, deps: SetupDeps, emit: (event: Set
 
   const done = (async () => {
     let failure: unknown = null;
-    let notes = "";
+    let completed: Awaited<ReturnType<typeof run>> | null = null;
     try {
-      notes = await run();
+      completed = await run();
     } catch (error) {
       failure = error;
     }
     await (session as SshSession | null)?.close().catch(() => {});
     const kept = request.keep;
     wipe();
-    if (failure === null) {
+    if (completed && !cancelled) {
       emit({ kind: "step", id: "signout", text: kept ? "Signed out; sign-in kept with Face ID" : "Signed out and sign-in wiped" });
-      emit({ kind: "done", message: [`${where} is ready.`, notes].filter(Boolean).join(" ") });
+      emit(completed);
       return;
     }
     // Stopping cuts the connection, so the step it landed in fails for that reason alone.

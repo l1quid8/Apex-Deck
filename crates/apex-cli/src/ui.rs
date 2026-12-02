@@ -285,6 +285,9 @@ fn header(s: &AppState, width: u16) -> Line<'static> {
                 Style::default().fg(DIM_GRAY),
             ));
         }
+        if let Some(alias) = &s.ssh_alias {
+            spans.push(Span::styled(format!(" · SSH {alias}"), Style::default().fg(CYAN)));
+        }
         spans.push(Span::styled("  ·  ", Style::default().fg(DIM_GRAY)));
         spans.push(Span::styled(
             thread.to_string(),
