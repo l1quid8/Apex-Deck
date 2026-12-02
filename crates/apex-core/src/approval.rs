@@ -174,6 +174,9 @@ pub trait Approver: Send + Sync {
     /// Whether this turn stops on the first request for human input.
     fn stop_on_approval(&self) -> bool { false }
 
+    /// This provider invocation is bound to a Code Review request.
+    fn read_only_review(&self) -> bool { false }
+
     /// Broker-checked rules for this unattended turn only.
     fn print_scope(&self) -> Option<&crate::PrintScope> { None }
     fn stopped(&self) -> bool { false }
@@ -206,6 +209,7 @@ pub struct PlanAnswer {
 
 /// Captures the first request from an unattended turn. No live card is opened.
 pub(crate) struct PrintApprover<'a> {
+    pub review: bool,
     pub scope: Option<&'a crate::PrintScope>,
     pub stop: &'a std::sync::atomic::AtomicBool,
     pub action: Mutex<Option<ProposedAction>>,
@@ -213,6 +217,7 @@ pub(crate) struct PrintApprover<'a> {
 
 #[async_trait]
 impl Approver for PrintApprover<'_> {
+    fn read_only_review(&self) -> bool { self.review }
     fn stop_on_approval(&self) -> bool { true }
     fn print_scope(&self) -> Option<&crate::PrintScope> { self.scope }
     fn stopped(&self) -> bool { self.stop.load(Ordering::SeqCst) }

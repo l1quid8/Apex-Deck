@@ -8,6 +8,7 @@ import {createServer} from 'vite';
 import {runElectronScenario} from './helpers/electron-test.mjs';
 
 for (const [name, query] of [
+  ['phone opens a newly dispatched dedicated Work review from More', '?reviewerPicker'],
   ['phone Git controls recover a pending wait on reopen, cancel, and request a fix once', ''],
   ['phone reply suggestions share the Host setting, decisions, and active merge across modes', '?suggestions'],
   ['phone agent suggestions work on connections without native Git actions', '?suggestions&textOnly'],

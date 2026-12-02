@@ -323,6 +323,9 @@ impl Participant for OpenAiCompatParticipant {
         // Venice lists those, so other providers skip the lookup.
         if crate::api_info::is_venice(base_url) {
             if let Some(info) = crate::api_info::model(base_url, api_key_env.as_deref(), model).await.filter(|m| m.kind != crate::ModelKind::Text) {
+                if approver.read_only_review() {
+                    return Err(ParticipantError::NotConfigured("Choose a text model for code review.".into()));
+                }
                 if signed {
                     return Err(ParticipantError::NotConfigured("Signed print grants require a text model.".into()));
                 }

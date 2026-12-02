@@ -186,8 +186,18 @@ enum Need {
 
 impl<'a> Turn<'a> {
     pub fn new(tools: &'a ToolBox, access: Access, plan: bool, own: Access, approver: &'a dyn Approver, progress: ProgressSink<'a>) -> Self {
-        // Leave the MCP client's long-lived servers on the room folder across turns.
-        let servers = if tools.computer_only || approver.print_scope().is_some() { vec![] } else { tools.mcp.servers(tools.env.cwd.as_deref(), Some(own)) };
+        // Review permissions belong to this turn, including child Code Mode calls.
+        let review = approver.read_only_review();
+        let access = if review { Access::Read } else { access };
+        let plan = plan && !review;
+        // Plan mode can resume the saved access after approval. A scoped Read
+        // turn has no such transition and must also use Read for its children.
+        let own = if !plan && access == Access::Read { Access::Read } else { own };
+        let servers = if review || tools.computer_only || approver.print_scope().is_some() {
+            Vec::new()
+        } else {
+            tools.mcp.servers(tools.env.cwd.as_deref(), Some(own))
+        };
         if !servers.is_empty() {
             let menu: Vec<apex_core::server_request::ToolServer> = servers.iter().map(|s| s.name.clone().into()).collect();
             progress(Progress::ToolServers(&menu));
@@ -197,7 +207,7 @@ impl<'a> Turn<'a> {
     }
 
     pub fn with_computer(mut self, computer: Option<&apex_core::ComputerTurn>) -> Self {
-        if self.approver.print_scope().is_some() { return self; }
+        if self.approver.print_scope().is_some() || self.approver.read_only_review() { return self; }
         if let Some(computer) = computer {
             self.servers.retain(|s| s.name != crate::computer::SERVER);
             self.servers.push(mcp_client::ServerSpec { name: crate::computer::SERVER.into(), transport: mcp_client::Transport::Stdio {
@@ -1278,6 +1288,41 @@ done
                 assert!(answers.asked.lock().unwrap().is_empty(), "{case}: an unidentified server cannot execute");
             }
         }
+    }
+
+    #[test]
+    fn review_tool_menu_keeps_read_access_and_omits_personal_servers_and_computer() {
+        struct Review;
+        #[async_trait::async_trait]
+        impl Approver for Review {
+            fn read_only_review(&self) -> bool { true }
+            async fn decide(&self, _: ProposedAction) -> Decision { Decision::Reject }
+        }
+        use mcp_client::{ServerSpec, Transport};
+        let servers = vec![
+            ServerSpec { name: "personal-http".into(), transport: Transport::Http {
+                url: "https://example.invalid/mcp".into(), headers: vec![],
+            }},
+            ServerSpec { name: "personal-stdio".into(), transport: Transport::Stdio {
+                command: "fixture".into(), args: vec![], env: vec![],
+            }},
+        ];
+        let tools = ToolBox { mcp: mcp_client::fixture_pool(servers), ..toolbox(&std::env::temp_dir()) };
+        let progress = |_: Progress<'_>| {};
+        let computer = apex_core::ComputerTurn {
+            relay: "/fixture/relay".into(), thread_id: "review".into(), participant_id: "reviewer".into(), token: "t".repeat(64),
+        };
+        let ordinary = Turn::new(&tools, Access::Full, false, Access::Full, &NoApprover, &progress);
+        assert_eq!(ordinary.servers.len(), 2);
+        let scoped = Turn::new(&tools, Access::Read, false, Access::Full, &NoApprover, &progress);
+        assert_eq!(scoped.own, Access::Read);
+        assert_eq!(scoped.servers.iter().map(|server| server.name.as_str()).collect::<Vec<_>>(), ["personal-stdio"]);
+        let review = Turn::new(&tools, Access::Read, false, Access::Full, &Review, &progress).with_computer(Some(&computer));
+        assert_eq!((review.access, review.own), (Access::Read, Access::Read));
+        assert!(review.servers.is_empty() && !review.trusted_computer);
+        let offered = names(&review);
+        assert!(offered.iter().any(|name| name == "read_file"));
+        assert!(offered.iter().all(|name| !matches!(name.as_str(), "mcp_list_tools" | "mcp_call" | "write_file" | "run_command")));
     }
 
     #[test]

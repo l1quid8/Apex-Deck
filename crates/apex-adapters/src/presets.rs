@@ -116,7 +116,7 @@ fn agy_settings(access: Access) -> Option<String> {
     Some(settings.to_string())
 }
 
-pub(crate) fn resolve_gemini_program(path: Option<&str>) -> &'static str {
+pub fn resolve_gemini_program(path: Option<&str>) -> &'static str {
     let check_path = |p_str: &str| -> Option<&'static str> {
         for dir in std::env::split_paths(p_str) {
             for candidate in ["agy", "gemini", "antigravity"] {

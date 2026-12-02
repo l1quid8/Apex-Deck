@@ -78,10 +78,21 @@ struct ModelOnlyRefusal {
 impl ModelOnlyRefusal {
     fn block(&self) { self.blocked.store(true,Ordering::SeqCst); self.wake.notify_one(); }
 }
-struct RefuseNative(std::sync::Arc<ModelOnlyRefusal>);
+struct RefuseNative {
+    refusal: std::sync::Arc<ModelOnlyRefusal>,
+    review: bool,
+}
 #[async_trait]
 impl Approver for RefuseNative {
-    async fn decide(&self,_action:ProposedAction)->Decision { self.0.block(); Decision::Reject }
+    fn read_only_review(&self) -> bool { self.review }
+    fn stop_on_approval(&self) -> bool { self.review }
+    fn access_denied(&self, _action: ProposedAction) {
+        if self.review { self.refusal.block(); }
+    }
+    async fn decide(&self, _action: ProposedAction) -> Decision {
+        self.refusal.block();
+        Decision::Reject
+    }
 }
 
 /// A participant backed by a command-line tool.
@@ -106,6 +117,7 @@ pub struct CliParticipant {
     tools_disabled: bool,
     /// Set only by the progress/approval guard around a model-only turn.
     native_guarded: bool,
+    review_scoped: bool,
     mcp_disabled: bool,
     isolation: Option<std::sync::Arc<crate::gateway_sandbox::Isolation>>,
     processes: Registry,
@@ -126,7 +138,7 @@ pub struct CliParticipant {
 
 impl CliParticipant {
     pub fn new(config: ParticipantConfig) -> Self {
-        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, code_mode: None, code_mode_cancel: Default::default() }
+        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, review_scoped: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, code_mode: None, code_mode_cancel: Default::default() }
     }
 
     /// Start a conversation turn with tools disabled at both the CLI and
@@ -163,6 +175,37 @@ impl CliParticipant {
         !self.tools_disabled && !self.mcp_disabled && self.isolation.is_none()
             && self.codex_hook.as_ref().is_some_and(|p| p.is_file())
             && matches!(self.config.backend, Backend::Agent { tool: AgentTool::ClaudeCode | AgentTool::Codex, .. })
+    }
+
+    /// Every review uses a freshly scoped provider. Native Work agy has
+    /// per-invocation Read deny rules. Other routes use the talk-only adapter.
+    fn for_review(&self, request: &mut TurnRequest) -> Self {
+        let native_agy = !self.tools_disabled
+            && matches!(self.config.backend, Backend::Agent { tool: AgentTool::Gemini, .. });
+        let mut scoped = self.clone();
+        if !native_agy {
+            scoped = scoped.with_tools_disabled();
+            scoped.cwd = None;
+            request.cwd = None;
+        }
+        scoped.review_scoped = true;
+        scoped.native_guarded = false;
+        scoped.config.access = Access::Read;
+        scoped.plan = None;
+        scoped.computer = None;
+        scoped.computer_only = false;
+        scoped.deck = None;
+        scoped.codex_hook = None;
+        scoped.code_mode = None;
+        scoped.live = None;
+        scoped.attachment_roots.clear();
+        // Rebuild the provider's sandbox with this turn's permissions. A
+        // sandbox inherited from a device turn could still admit its socket.
+        scoped.isolation = None;
+        request.computer = None;
+        request.access = Some(Access::Read);
+        request.plan = false;
+        scoped
     }
 
     /// Disable personal MCP servers for a gateway turn. Unsupported backends
@@ -1042,6 +1085,7 @@ impl Timed<'_> {
 
 #[async_trait]
 impl Approver for Timed<'_> {
+    fn read_only_review(&self) -> bool { self.inner.read_only_review() }
     fn stop_on_approval(&self) -> bool { self.inner.stop_on_approval() }
     fn print_scope(&self) -> Option<&apex_core::PrintScope> { self.inner.print_scope() }
     fn stopped(&self) -> bool { self.inner.stopped() }
@@ -1101,10 +1145,13 @@ impl Participant for CliParticipant {
 
     async fn respond_with_approvals(
         &self,
-        request: TurnRequest,
+        mut request: TurnRequest,
         on_progress: ProgressSink<'_>,
         approver: &dyn Approver,
     ) -> Result<Reply, ParticipantError> {
+        if approver.read_only_review() && !self.review_scoped {
+            return self.for_review(&mut request).respond_with_approvals(request, on_progress, approver).await;
+        }
         if let Some(scope) = approver.print_scope() {
             return self.granted_claude(request, scope, on_progress, approver).await;
         }
@@ -1115,7 +1162,7 @@ impl Participant for CliParticipant {
             let mut scoped=self.clone();
             scoped.native_guarded=true;
             let refusal=std::sync::Arc::new(ModelOnlyRefusal::default());
-            let deny=RefuseNative(refusal.clone());
+            let deny = RefuseNative { refusal: refusal.clone(), review: self.review_scoped };
             let progress=|event:Progress<'_>| {
                 let native=match event {
                     Progress::Work(step)=>step.kind!=apex_core::work_steps::StepKind::Thinking,
@@ -1140,7 +1187,7 @@ impl Participant for CliParticipant {
             }
             return result.unwrap_or_else(||Err(ParticipantError::Failed("Model-only native action guard stopped the turn".into())));
         }
-        let computer = request.computer.clone().filter(|_| self.computer_only || (!self.tools_disabled && !self.mcp_disabled));
+        let computer = request.computer.clone().filter(|_| !self.review_scoped && (self.computer_only || (!self.tools_disabled && !self.mcp_disabled)));
         if computer != self.computer {
             let mut scoped=self.clone(); scoped.computer=computer;
             return scoped.respond_with_approvals(request,on_progress,approver).await;
@@ -1212,6 +1259,15 @@ impl Participant for CliParticipant {
             return scoped.respond_with_approvals(request, on_progress, approver).await;
         }
         let (program, mut args, format) = self.command_line()?;
+        // Native agy implements Work Read using per-session deny rules. The
+        // standalone gemini CLI only has the separate tool-free Chat route.
+        if self.review_scoped && !self.tools_disabled
+            && matches!(self.config.backend, Backend::Agent { tool: AgentTool::Gemini, .. })
+            && (program != "agy" || self.config.access != Access::Read)
+        {
+            return Err(ParticipantError::Failed("The read-only agy runtime changed. Refresh Code Review before trying again.".into()));
+        }
+
         #[cfg(unix)]
         if self.isolation.is_none() && crate::linux_jail::should_jail(self.config.access) {
             if let Some(data_dir) = &self.data_dir {
@@ -1316,7 +1372,9 @@ impl Participant for CliParticipant {
             if bridge.is_some() { prompt.push_str(crate::code_mode_mcp::HINT); }
             prompt
         });
-        let turn = async {
+        // The bridge and silence watchdog both poll this provider future. Keep
+        // its backend-specific state off the Tokio worker stack as they nest.
+        let turn = Box::pin(async {
             let finish = |live: Option<LiveTurn>, reply: &Reply| {
                 if request.room_reply {
                     let continued = live.as_ref().is_some_and(|turn| turn.tail.is_some());
@@ -1364,7 +1422,7 @@ impl Participant for CliParticipant {
                 return self.run(program, &args, format, crate::presets::agy_stdin_line(&prompt), on_progress, &approver).await;
             }
             self.run(program, &args, format, prompt, on_progress, &approver).await
-        };
+        });
         let turn = async {
             if let Some(bridge) = &bridge {
                 let context = BuildContext {cwd:self.cwd.clone(),path:self.path.clone(),temp:self.temp.clone(),
@@ -1426,6 +1484,75 @@ impl Participant for CliParticipant {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn review_discards_incoming_and_retained_computer_capabilities_before_cli_setup() {
+        use apex_core::{ComputerTurn, TurnRequest};
+        let config = serde_json::from_value(serde_json::json!({
+            "id":"codex", "display_name":"Codex", "backend":{"kind":"agent","tool":"codex"}, "access":"full"
+        })).unwrap();
+        let mut bot = super::CliParticipant::new(config).with_context(&crate::BuildContext {
+            live_sessions: true, codex_hook: Some("/fixture/codex-hook".into()),
+            ..Default::default()
+        }).with_computer_tools_only();
+        let grant = ComputerTurn { relay: "/fixture/SpikeMCP".into(), thread_id: "work".into(), participant_id: "codex".into(), token: "fixture-token".into() };
+        bot.computer = Some(grant.clone());
+        let mut request = TurnRequest { computer: Some(grant), ..Default::default() };
+        let review = bot.for_review(&mut request);
+        assert!(request.computer.is_none());
+        assert!(review.live.is_none() && !review.computer_on() && review.computer.is_none());
+        assert!(!review.computer_only && review.codex_hook.is_none() && !review.code_mode_on());
+        assert!(review.tools_disabled && review.mcp_disabled);
+        assert!(review.review_scoped);
+        assert!(bot.computer_on() && bot.live.is_some());
+    }
+
+    #[test]
+    fn linked_cli_reviews_disable_personal_mcp_for_every_model_only_provider() {
+        for tool in ["codex", "claude_code", "grok", "muse"] {
+            let config = serde_json::from_value(serde_json::json!({
+                "id":"reviewer", "display_name":"Reviewer", "backend":{"kind":"agent","tool":tool}, "access":"full"
+            })).unwrap();
+            let work = super::CliParticipant::new(config).with_context(&crate::BuildContext {
+                cwd: Some("/fixture/work".into()), live_sessions: true, ..Default::default()
+            });
+            let mut request = apex_core::TurnRequest { cwd: Some("/fixture/work".into()), ..Default::default() };
+            let review = work.for_review(&mut request);
+            assert!(review.tools_disabled && review.mcp_disabled && !review.computer_on(), "{tool}");
+            assert!(review.live.is_none() && review.cwd.is_none() && request.cwd.is_none());
+            assert_eq!(review.config.access, apex_core::Access::Read);
+            assert!(work.live.is_some() && !work.tools_disabled && !work.mcp_disabled);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn work_review_refuses_standalone_gemini_after_agy_disappears() {
+        use apex_core::{Access, Approver, Decision, Participant, ProposedAction, TurnRequest};
+        use std::os::unix::fs::PermissionsExt;
+        struct Review;
+        #[async_trait::async_trait]
+        impl Approver for Review {
+            fn read_only_review(&self) -> bool { true }
+            async fn decide(&self, _: ProposedAction) -> Decision { panic!("Review asked for approval"); }
+        }
+
+        let temp = crate::attachments::Staged::new().unwrap();
+        let binary = temp.dir.join("gemini");
+        std::fs::write(&binary, "#!/bin/sh\ntouch \"$0.launched\"\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = serde_json::from_value(serde_json::json!({
+            "id":"negron", "display_name":"Negron", "access":"read",
+            "backend":{"kind":"agent","tool":"gemini"}
+        })).unwrap();
+        let reviewer = super::CliParticipant::new(config).with_context(&crate::BuildContext {
+            path: Some(temp.dir.to_string_lossy().into_owned()), ..Default::default()
+        });
+        let request = TurnRequest { access: Some(Access::Read), ..Default::default() };
+        let error = reviewer.respond_with_approvals(request, &|_| {}, &Review).await.unwrap_err();
+        assert!(error.to_string().contains("read-only agy runtime changed"));
+        assert!(!temp.dir.join("gemini.launched").exists());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn full_setting_allows_launch_without_a_second_approval() {

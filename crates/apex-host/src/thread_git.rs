@@ -142,7 +142,7 @@ pub struct Workflow {
     pub repo: String,
     pub head: String,
     pub builder: String,
-    builder_model: String,
+    pub(crate) builder_model: String,
     pub reviewer: Option<String>,
     pub phase: Phase,
     pub generation: u64,

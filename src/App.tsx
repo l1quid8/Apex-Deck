@@ -3569,11 +3569,18 @@ export function App() {
         </main>
         {reviewProject && <main className="project-review-canvas" aria-label={`Code Review for ${reviewProject.name}`}>
           {reviewedWorkspace && reviewRoute
-            ? <CodeReview key={JSON.stringify([reviewProject.id, workspaceHost(reviewProject), reviewProject.path])} backend={reviewRoute} cwd={reviewProject.path} onClose={() => setReviewProject(null)} onOpenRoom={room => {
+            ? <CodeReview key={JSON.stringify([reviewProject.id, workspaceHost(reviewProject), reviewProject.path])} backend={reviewRoute} cwd={reviewProject.path} onClose={() => setReviewProject(null)} onOpenRoom={async room => {
                 const pane = viewPanes.find(item => item.id === room && item.kind === "chat" && item.workspaceId === reviewedWorkspace.id);
                 if (pane) { setOpenChat(null); focusPane(pane); return; }
-                const row = findRoom(chats.catalog, workspaceHost(reviewedWorkspace), room);
-                if (row?.kind === "work") { openWorkThread(row, room); return; }
+                const hostId = workspaceHost(reviewedWorkspace);
+                try {
+                  const row = await chats.resolveRoom(hostId, room);
+                  if (row?.kind === "chat") {
+                    setMainView({kind:"workspace"}); setCreatingAssistant(false); setOpenChat({ hostId, room });
+                    return;
+                  }
+                  if (row?.kind === "work") { openWorkThread(row, room, row); return; }
+                } catch (error) { toast(String(error)); return; }
                 toast("This conversation is unavailable on the project's machine.");
               }} />
             : <div className="picker"><p role="status">Reconnect this project's machine or restore its folder to open Code Review.</p><button onClick={() => setReviewProject(null)}>Close Code Review</button></div>}
