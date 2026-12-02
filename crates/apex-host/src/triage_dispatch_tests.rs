@@ -108,8 +108,7 @@ async fn wire(host: &Arc<Host>, cmd: &str, args: Value) -> Result<Value, String>
     Box::pin(host.call(command)).await
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn reviewer_commands_dispatch_once_to_the_selected_model_in_linked_and_dedicated_rooms() {
+fn review_project() -> (Repo, Arc<Host>, String, String) {
     let repo = Repo::new();
     let path = repo.root();
     let root = path.to_str().unwrap();
@@ -142,6 +141,14 @@ async fn reviewer_commands_dispatch_once_to_the_selected_model_in_linked_and_ded
         })
         .unwrap();
     host.project_change(root.into(), None, "add").unwrap();
+    (repo, host, base, head)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reviewer_commands_dispatch_once_to_the_selected_model_in_linked_and_dedicated_rooms() {
+    let (repo, host, base, head) = review_project();
+    let path = repo.root();
+    let root = path.to_str().unwrap();
     let (url, mut requests, server) = serve_reviewer(head.clone()).await;
     let profile = |id: &str, model: &str| {
         serde_json::from_value::<ParticipantConfig>(json!({
@@ -281,5 +288,184 @@ async fn reviewer_commands_dispatch_once_to_the_selected_model_in_linked_and_ded
     let items = queue["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
     assert!(items.iter().all(|pr| pr.get("reviewRequests").is_none()));
+    host.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_review_runs_with_read_permissions_in_both_work_rooms() {
+    use std::os::unix::fs::PermissionsExt;
+    const CHILD: &str = "APEX_TRIAGE_AGY_FIXTURE";
+
+    // Discovery and execution both read process-wide PATH. Start a fresh
+    // test process so other tests and the user's installed providers are isolated.
+    let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/git", bin.join("git")).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "triage::dispatch_tests::antigravity_review_runs_with_read_permissions_in_both_work_rooms", "--nocapture"])
+            .env_clear().env("HOME", home.path()).env("PATH", &bin).env("SHELL", "/bin/false")
+            .env(CHILD, home.path()).output().unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+
+    let (repo, host, base, head) = review_project();
+    let root = repo.root().to_str().unwrap();
+    let install = |name: &str, script: &str| {
+        let path = home.join("bin").join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let reply = json!({"event":"result","result":{"status":"SUCCESS","response":format!("Fixture reviewed.\nDeck review passed {head}")}});
+    install(
+        "agy",
+        &format!(
+            r#"#!/bin/sh
+case " $* " in *" /usage "*) exit 1;; esac
+printf '%s\n' "$@" > "$HOME/review-args"
+/bin/cat > "$HOME/review-input"
+echo turn >> "$HOME/review-count"
+printf '%s\n' '{reply}'
+"#
+        ),
+    );
+    install(
+        "gemini",
+        "#!/bin/sh\necho unexpected >> \"$HOME/native-launches\"\nexit 99\n",
+    );
+    let builder: ParticipantConfig = serde_json::from_value(
+        json!({"id":"builder","display_name":"Builder","backend":{"kind":"scripted"}}),
+    )
+    .unwrap();
+    let reviewer: ParticipantConfig = serde_json::from_value(json!({
+        "id":"saved-gemini","display_name":"Gemini reviewer","access":"full",
+        "backend":{"kind":"agent","tool":"gemini","model":"fixture-argon"}
+    }))
+    .unwrap();
+    host.session_save(json!({"profiles":[reviewer.clone()]}))
+        .unwrap();
+    host.room_create(
+        "builder-room".into(),
+        vec![builder.clone(), reviewer],
+        RoomOptions::default(),
+        Some(root.into()),
+    )
+    .unwrap();
+    host.thread_git
+        .record(
+            "builder-room",
+            host.data_dir(),
+            repo.root(),
+            &builder,
+            &format!("Deck built {head}"),
+        )
+        .unwrap();
+
+    let mut linked_request = Value::Null;
+    for number in [7, 8] {
+        let mut args = json!({"root":root,"repository":"test/repo","number":number,"baseHead":base,"head":head});
+        let options = wire(&host, "project_triage_reviewers", args.clone())
+            .await
+            .unwrap();
+        let choice = options["reviewers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| {
+                r["name"] == "Gemini reviewer"
+                    && r["eligible"] == true
+                    && r["linked"] == (number == 7)
+            })
+            .unwrap_or_else(|| panic!("{options}"));
+        args["reviewer"] = choice["id"].clone();
+        args["body"] = json!("Check migration compatibility");
+        if number == 7 {
+            linked_request = args.clone();
+        }
+        let dispatched = wire(&host, "project_triage_dispatch_review", args)
+            .await
+            .unwrap();
+        let room = dispatched["roomId"].as_str().unwrap();
+        assert_eq!(room == "builder-room", number == 7);
+        let snapshot = host.store().room(room).unwrap().unwrap().snapshot;
+        assert!(snapshot.kind.is_work());
+        if number == 8 {
+            assert_eq!(snapshot.participants.len(), 1);
+            assert_eq!(snapshot.participants[0].access, apex_core::Access::Read);
+        }
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let snapshot = host.store().room(room).unwrap().unwrap().snapshot;
+                if snapshot.transcript.iter().any(|m| {
+                    matches!(&m.speaker, Speaker::Bot(id) if id.as_str() == "saved-gemini")
+                        && m.text.contains("Fixture reviewed.")
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "agy did not reply: {:?}",
+                host.store()
+                    .room(room)
+                    .unwrap()
+                    .unwrap()
+                    .snapshot
+                    .transcript
+            )
+        });
+        let argv = std::fs::read_to_string(home.join("review-args")).unwrap();
+        let args: Vec<_> = argv.lines().collect();
+        assert!(!args.contains(&"--dangerously-skip-permissions"));
+        assert!(args.windows(2).any(|w| w == ["--model", "fixture-argon"]));
+        let settings = args
+            .windows(2)
+            .find(|w| w[0] == "--settings")
+            .expect("Read settings");
+        let rules: Value = serde_json::from_str(settings[1]).unwrap();
+        assert_eq!(
+            rules["permissions"]["deny"],
+            json!(["write_file(*)", "command(*)", "mcp(*)"])
+        );
+        let input: Value =
+            serde_json::from_slice(&std::fs::read(home.join("review-input")).unwrap()).unwrap();
+        let text = input["message"]["content"].as_str().unwrap();
+        for expected in [
+            &head[..],
+            &base[..],
+            "Check migration compatibility",
+            "+review fixture",
+        ] {
+            assert!(text.contains(expected), "agy stdin missing {expected}");
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(home.join("review-count"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    std::fs::remove_file(home.join("bin/agy")).unwrap();
+    assert!(
+        wire(&host, "project_triage_dispatch_review", linked_request)
+            .await
+            .is_err()
+    );
+    assert!(
+        !home.join("native-launches").exists(),
+        "stale Work selection switched executables"
+    );
     host.shutdown();
 }

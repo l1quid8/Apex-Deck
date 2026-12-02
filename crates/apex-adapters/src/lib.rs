@@ -66,7 +66,7 @@ pub use api_info::{balance as api_balance, cached_kind as cached_model_kind, mod
 pub use cli::CliParticipant;
 pub use openai::{cost_micros as api_cost_micros, list_models, OpenAiCompatParticipant};
 pub use phone_env::{DeckEnv, DAEMON_SOCKET, PHONE_HINT};
-pub use presets::{agent_command, allow_reading};
+pub use presets::{agent_command, allow_reading, resolve_gemini_program};
 pub use owned_process::{OwnedChild as OwnedProcessChild, Registry as OwnedProcessRegistry};
 pub use executable::program as executable_program;
 #[cfg(windows)]

@@ -1042,6 +1042,7 @@ impl Timed<'_> {
 
 #[async_trait]
 impl Approver for Timed<'_> {
+    fn read_only_review(&self) -> bool { self.inner.read_only_review() }
     fn stop_on_approval(&self) -> bool { self.inner.stop_on_approval() }
     fn print_scope(&self) -> Option<&apex_core::PrintScope> { self.inner.print_scope() }
     fn stopped(&self) -> bool { self.inner.stopped() }
@@ -1212,6 +1213,15 @@ impl Participant for CliParticipant {
             return scoped.respond_with_approvals(request, on_progress, approver).await;
         }
         let (program, mut args, format) = self.command_line()?;
+        // Native agy implements Work Read using per-session deny rules. The
+        // standalone gemini CLI only has the separate tool-free Chat route.
+        if approver.read_only_review() && !self.tools_disabled
+            && matches!(self.config.backend, Backend::Agent { tool: AgentTool::Gemini, .. })
+            && (program != "agy" || self.config.access != Access::Read)
+        {
+            return Err(ParticipantError::Failed("The read-only agy runtime changed. Refresh Code Review before trying again.".into()));
+        }
+
         #[cfg(unix)]
         if self.isolation.is_none() && crate::linux_jail::should_jail(self.config.access) {
             if let Some(data_dir) = &self.data_dir {
@@ -1426,6 +1436,35 @@ impl Participant for CliParticipant {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn work_review_refuses_standalone_gemini_after_agy_disappears() {
+        use apex_core::{Access, Approver, Decision, Participant, ProposedAction, TurnRequest};
+        use std::os::unix::fs::PermissionsExt;
+        struct Review;
+        #[async_trait::async_trait]
+        impl Approver for Review {
+            fn read_only_review(&self) -> bool { true }
+            async fn decide(&self, _: ProposedAction) -> Decision { panic!("Review asked for approval"); }
+        }
+
+        let temp = crate::attachments::Staged::new().unwrap();
+        let binary = temp.dir.join("gemini");
+        std::fs::write(&binary, "#!/bin/sh\ntouch \"$0.launched\"\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = serde_json::from_value(serde_json::json!({
+            "id":"negron", "display_name":"Negron", "access":"read",
+            "backend":{"kind":"agent","tool":"gemini"}
+        })).unwrap();
+        let reviewer = super::CliParticipant::new(config).with_context(&crate::BuildContext {
+            path: Some(temp.dir.to_string_lossy().into_owned()), ..Default::default()
+        });
+        let request = TurnRequest { access: Some(Access::Read), ..Default::default() };
+        let error = reviewer.respond_with_approvals(request, &|_| {}, &Review).await.unwrap_err();
+        assert!(error.to_string().contains("read-only agy runtime changed"));
+        assert!(!temp.dir.join("gemini.launched").exists());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn full_setting_allows_launch_without_a_second_approval() {

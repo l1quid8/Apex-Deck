@@ -1353,7 +1353,7 @@ impl ConcurrentRoom {
             sink(event);
         };
         let interactive = RoomApprover { desk: &desk, id: &ticket.id, on_event: &approval_events };
-        let unattended = crate::approval::PrintApprover { scope: ticket.grant.as_ref().map(|grant| &grant.scope), stop: &request_stop, action: Mutex::default() };
+        let unattended = crate::approval::PrintApprover { review: ticket.review_profile.is_some(), scope: ticket.grant.as_ref().map(|grant| &grant.scope), stop: &request_stop, action: Mutex::default() };
         let approver: &dyn crate::Approver = if ticket.review_profile.is_some() || matches!(ticket.origin, Some((_, _, false))) {
             &unattended
         } else {
