@@ -101,9 +101,9 @@ function ProjectReview({ backend, cwd, mobile, onClose, onSwitchProject, onOpenR
         {queue?.truncated && <p>Showing the most recent open pull requests.</p>}
       </div>}
     </header>
-    {error && <p role="alert" className="cr-refresh-error">{queue && "Showing the last loaded queue. "}{error}</p>}
+    {error && <p role="alert" className="cr-refresh-error">{queue && pr && "Showing the last loaded queue. "}{error}</p>}
     {!queue ? !error && <p role="status" className="cr-empty">Loading pull requests…</p>
-      : !pr ? <p className="cr-empty">No open pull requests in {queue.repository}.</p>
+      : !pr ? !error && <p className="cr-empty">No open pull requests in {queue.repository}.</p>
       : <PullReview current={!error} mobile={mobile} key={JSON.stringify([queue.repository, pr.number])} backend={backend} cwd={cwd} repo={queue.repository} pr={pr} onOpenRoom={onOpenRoom} />}
   </section>;
 }

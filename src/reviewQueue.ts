@@ -1,8 +1,10 @@
 import { useEffect, useSyncExternalStore } from "react";
 import type { Backend } from "./backend";
+import { LOCAL_HOST_NAME } from "./hostFacts";
 import { triageQueue, type TriageQueue } from "./triageApi";
 
-interface Snapshot { queue?: TriageQueue; error?: string }
+/** `outdated` names the machine whose host predates Code Review. */
+interface Snapshot { queue?: TriageQueue; error?: string; outdated?: string }
 interface Entry {
   snapshot: Snapshot;
   listeners: Set<() => void>;
@@ -30,7 +32,13 @@ async function read(backend: Backend, cwd: string, item: Entry) {
     const queue = await triageQueue(backend, cwd);
     item.snapshot = { queue };
   } catch (error) {
-    item.snapshot = { queue: item.snapshot.queue, error: String(error) };
+    const text = String(error);
+    // A host built before Code Review refuses the command by name. Its old
+    // queue, if any, came from another build and is no longer evidence.
+    if (hostLacksCodeReview(text)) {
+      const outdated = `${backend.host?.name ?? LOCAL_HOST_NAME} needs an Apex Deck update to use Code Review.`;
+      item.snapshot = { error: outdated, outdated };
+    } else item.snapshot = { queue: item.snapshot.queue, error: text };
   } finally {
     const next = waiting.shift();
     if (next) next(); else active--;
@@ -82,10 +90,16 @@ export function getReviewAttention(backend: Backend | null, cwd: string) {
   return count(backend ? getCachedReviewQueue(backend, cwd) : undefined);
 }
 
+export function hostLacksCodeReview(error: string) {
+  return /unknown variant `project_triage_/.test(error);
+}
+
 /** Only a confirmed repository mismatch disables entry. Transient GitHub errors can be retried in the pane. */
 export function reviewUnavailable(backend: Backend | null, cwd: string): string | undefined {
   if (!backend) return "Reconnect this project's machine to open Code Review.";
-  const error = hosts.get(backend)?.get(cwd)?.snapshot.error;
+  const snapshot = hosts.get(backend)?.get(cwd)?.snapshot;
+  if (snapshot?.outdated) return snapshot.outdated;
+  const error = snapshot?.error;
   if (error && /not a git repository|no such remote ['"]origin['"]|Origin must name a GitHub repository/i.test(error)) {
     return "Code Review requires a GitHub repository with an origin remote.";
   }
