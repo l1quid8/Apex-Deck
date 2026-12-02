@@ -88,7 +88,7 @@ function Start-ScheduledTask { throw 'validated task start' }
 
 // Exercise the exact PowerShell command that OpenSSH starts. A one-way
 // probe cannot detect a PowerShell wrapper that swallows stdin or buffers replies.
-test('Windows SSH attach exchanges two frames before stdin closes', {
+test('Windows SSH attach exchanges live requests before stdin closes', {
   skip: process.platform !== 'win32', timeout: 60000,
 }, async t => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'deck-ssh-pipe-'));
@@ -116,13 +116,20 @@ test('Windows SSH attach exchanges two frames before stdin closes', {
   const relay = spawn(exe, args, { env, stdio: ['pipe', 'pipe', 'inherit'] });
   children.unshift(relay);
   const lines = readline.createInterface({ input: relay.stdout })[Symbol.asyncIterator]();
-  for (const [id, cmd, args] of [[0, 'hello', { protocol: 1 }], [1, 'chat_list', {}]]) {
+  for (const [id, cmd, args] of [[0, 'hello', { protocol: 1 }], [1, 'voice_server_status', {}], [2, 'chat_list', {}]]) {
     relay.stdin.write(JSON.stringify({ id, cmd, args }) + '\n');
     const timeout = setTimeout(() => relay.kill(), 10000);
     try {
       const frame = JSON.parse((await lines.next()).value);
       assert.equal(frame.id, id);
-      assert.ok(frame.ok, frame.err);
+      if (cmd === 'chat_list') {
+        // This isolated daemon has no broker enrollment for its temporary store.
+        assert.equal(frame.err, 'Host does not own this protected provenance scope');
+      } else if (cmd === 'hello') {
+        assert.equal(frame.ok?.protocol, 1, frame.err);
+      } else {
+        assert.equal(typeof frame.ok?.supported, 'boolean', frame.err);
+      }
     } finally { clearTimeout(timeout); }
   }
   relay.stdin.end();
