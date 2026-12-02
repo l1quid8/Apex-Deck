@@ -60,7 +60,7 @@ impl Client {
             )
         })?;
         let (r, w) = apex_daemon::ipc::split(stream);
-        Self::session(r, w, since, None, Duration::from_secs(10)).await
+        Self::session(r, w, since, None, Duration::from_secs(10), None).await
     }
 
     pub(crate) async fn connect_ssh(
@@ -68,10 +68,11 @@ impl Client {
         command: &str,
         interactive: bool,
         since: Option<Cursor>,
+        expected_host: Option<&str>,
     ) -> Result<(Self, mpsc::Receiver<Value>, Value), ClientError> {
         let (process, r, w) = crate::ssh::Process::open(alias, command, interactive, false)?;
         let deadline = if interactive { Duration::from_secs(180) } else { Duration::from_secs(25) };
-        Self::session(r, w, since, Some(process), deadline).await
+        Self::session(r, w, since, Some(process), deadline, expected_host).await
     }
 
     pub(crate) fn is_ssh(&self) -> bool {
@@ -84,6 +85,7 @@ impl Client {
         since: Option<Cursor>,
         mut process: Option<crate::ssh::Process>,
         deadline: Duration,
+        expected_host: Option<&str>,
     ) -> Result<(Self, mpsc::Receiver<Value>, Value), ClientError>
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -132,6 +134,17 @@ impl Client {
                     frame.get("err").unwrap_or(&frame)
                 )
             })?;
+        if expected_host.is_some_and(|expected| hello["host_id"].as_str() != Some(expected)) {
+            return Err("Reached a different Apex store. Restore the original store to reconnect.".into());
+        }
+        if hello["resumed"] == true
+            && !since.as_ref().is_some_and(|cursor| {
+                hello["boot_id"].as_str() == Some(cursor.boot_id.as_str())
+                    && hello["last_seq"].as_u64().is_some_and(|last| last >= cursor.seq)
+            })
+        {
+            return Err("Daemon returned an invalid resume cursor.".into());
+        }
         let max_frame = hello["max_frame_bytes"].as_u64().unwrap() as usize;
         let (tx, mut requests) = mpsc::channel::<Request>(128);
         let (events, rx) = mpsc::channel(2048);
@@ -198,5 +211,87 @@ impl Client {
         rx.await.map_err(|_| {
             "Daemon disconnected; outcome unknown; refresh before retrying".to_string()
         })?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hello(host: &str, boot: &str, last: u64, resumed: bool) -> Value {
+        json!({"id":0,"ok":{
+            "protocol":1, "host_id":host, "boot_id":boot, "last_seq":last,
+            "resumed":resumed, "capabilities":[],
+            "max_frame_bytes":apex_daemon::protocol::MAX_FRAME
+        }})
+    }
+
+    #[tokio::test]
+    async fn reconnect_resumes_events_without_resending_an_unacknowledged_prompt() {
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(client_io);
+        let server = tokio::spawn(async move {
+            let (r, w) = tokio::io::split(server_io);
+            let (mut input, mut output) = apex_daemon::protocol::lines(r, w);
+            let request: Value =
+                serde_json::from_str(&input.next().await.unwrap().unwrap()).unwrap();
+            assert!(request["args"]["since"].is_null());
+            output.send(hello("host", "boot", 4, false).to_string()).await.unwrap();
+            let request: Value =
+                serde_json::from_str(&input.next().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["cmd"], "room_post");
+        });
+        let deadline = Duration::from_secs(2);
+        let (client, mut events, _) =
+            Client::session(r, w, None, None, deadline, Some("host")).await.unwrap();
+        let result = client.request("room_post", json!({"id":"thread","text":"prompt"})).await;
+        assert!(result.unwrap_err().contains("outcome unknown"));
+        assert!(events.recv().await.is_none());
+        server.await.unwrap();
+
+        let cursor = Cursor { boot_id: "boot".into(), seq: 4 };
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(client_io);
+        let server = tokio::spawn(async move {
+            let (r, w) = tokio::io::split(server_io);
+            let (mut input, mut output) = apex_daemon::protocol::lines(r, w);
+            let request: Value =
+                serde_json::from_str(&input.next().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["args"]["since"], json!({"boot_id":"boot","seq":4}));
+            output.send(hello("host", "boot", 5, true).to_string()).await.unwrap();
+            output.send(json!({"seq":5,"event":"room-event","payload":{"room":"thread"}}).to_string()).await.unwrap();
+            let request: Value =
+                serde_json::from_str(&input.next().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["cmd"], "room_state");
+            output.send(json!({"id":request["id"],"ok":{"id":"thread"}}).to_string()).await.unwrap();
+        });
+        let (client, mut events, _) =
+            Client::session(r, w, Some(cursor), None, deadline, Some("host")).await.unwrap();
+        assert_eq!(events.recv().await.unwrap()["seq"], 5);
+        assert_eq!(client.request("room_state", json!({"id":"thread"})).await.unwrap()["id"], "thread");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconnect_rejects_a_different_store_or_inconsistent_resume() {
+        for (frame, expected_error) in [
+            (hello("other", "boot", 5, true), "different Apex store"),
+            (hello("host", "other", 5, true), "invalid resume cursor"),
+            (hello("host", "boot", 3, true), "invalid resume cursor"),
+        ] {
+            let (client_io, server_io) = tokio::io::duplex(8192);
+            let (r, w) = tokio::io::split(client_io);
+            let server = tokio::spawn(async move {
+                let (r, w) = tokio::io::split(server_io);
+                let (mut input, mut output) = apex_daemon::protocol::lines(r, w);
+                input.next().await.unwrap().unwrap();
+                output.send(frame.to_string()).await.unwrap();
+            });
+            let cursor = Cursor { boot_id: "boot".into(), seq: 4 };
+            let result =
+                Client::session(r, w, Some(cursor), None, Duration::from_secs(2), Some("host")).await;
+            assert!(matches!(result, Err(error) if error.contains(expected_error)));
+            server.await.unwrap();
+        }
     }
 }

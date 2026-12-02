@@ -137,7 +137,7 @@ export function createConnectionSetup({ run = runCommand, remember, verify, save
         const started = await scriptExec(state, script, state.info.os);
         active(state);
         if (started.code !== 0) throw new Error(started.stderr?.trim() || 'The Deck host service did not start. No host was added.');
-        const identity = await verify(state.host);
+        const identity = await verify(state.host, state.controller.signal);
         active(state);
         return await save({ ...state.host, daemonHostId: identity.daemonHostId });
       } finally { cancel(ticket); }

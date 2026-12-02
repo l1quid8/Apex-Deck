@@ -4,11 +4,11 @@ verify_file() {
   file=$1
   [ -f "$file" ] && [ ! -L "$file" ] || return 1
   if [ "$apex_os" = Darwin ]; then
-    got=$(shasum -a 256 "$file" | cut -d' ' -f1)
+    sum=$(/usr/bin/shasum -a 256 "$file") || return 3
   else
-    got=$(sha256sum "$file" | cut -d' ' -f1)
+    sum=$(sha256sum "$file") || return 3
   fi
-  [ "$got" = "$apex_hash" ] || { echo 'Download checksum did not match.' >&2; return 3; }
+  [ "${sum%% *}" = "$apex_hash" ] || { echo 'Download checksum did not match.' >&2; return 3; }
   [ -z "$apex_size" ] || [ "$(wc -c <"$file" | tr -d '[:space:]')" = "$apex_size" ] || {
     echo 'Download size did not match.' >&2
     return 3
@@ -29,11 +29,15 @@ if [ -e "$target" ] || [ -L "$target" ]; then
 fi
 mkdir -p "$(dirname "$target")"
 fresh=$(mktemp "$target.setup-XXXXXX")
-trap 'rm -f "$fresh"' EXIT HUP INT TERM
+trap 'rm -f "$fresh"' EXIT
+trap 'exit 1' HUP INT TERM
 if command -v curl >/dev/null 2>&1; then
   curl -fsSL --proto '=https' --proto-redir '=https' --max-time 600 -o "$fresh" "$apex_url"
-else
+elif command -v wget >/dev/null 2>&1; then
   wget --https-only -qO "$fresh" --timeout=600 "$apex_url"
+else
+  echo 'Install curl or wget on this SSH host so it can download the Deck release.' >&2
+  exit 1
 fi
 verify_file "$fresh"
 chmod 0755 "$fresh"

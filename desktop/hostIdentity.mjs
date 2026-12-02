@@ -50,13 +50,22 @@ const failure = (code, message) => Object.assign(new Error(message), { code });
  * runs there. Resolves with the welcome; the link is always closed.
  * `open(handlers)` opens the link, as sshLink does.
  */
-export async function probeWelcome(open, { timeoutMs = 20000 } = {}) {
+export async function probeWelcome(open, { timeoutMs = 20000, signal } = {}) {
   let link = null;
   let timer;
+  let closed = false;
+  const cancelled = new Error('Setup cancelled.');
+  let abort;
   try {
     return await new Promise((resolve, reject) => {
+      abort = () => reject(cancelled);
+      if (signal?.aborted) {
+        abort();
+        return;
+      }
+      signal?.addEventListener('abort', abort, { once: true });
       timer = setTimeout(() => reject(new Error('The connection timed out.')), timeoutMs);
-      Promise.resolve().then(() => open({
+      const callbacks = {
         onLine: (line) => {
           let frame;
           try { frame = JSON.parse(line); } catch { return; }
@@ -65,12 +74,22 @@ export async function probeWelcome(open, { timeoutMs = 20000 } = {}) {
           else resolve(frame.ok);
         },
         onClose: (reason) => reject(new Error(reason || 'The connection closed.')),
-      })).then((opened) => {
+      };
+      Promise.resolve().then(() => {
+        if (signal?.aborted) throw cancelled;
+        return open(callbacks);
+      }).then((opened) => {
+        if (closed || signal?.aborted) {
+          opened.close();
+          return;
+        }
         link = opened;
         link.send(JSON.stringify({ id: 0, cmd: 'hello', args: { protocol: 1 } }));
-      }, reject);
+      }).catch(reject);
     });
   } finally {
+    closed = true;
+    signal?.removeEventListener('abort', abort);
     clearTimeout(timer);
     link?.close();
   }

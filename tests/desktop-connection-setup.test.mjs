@@ -283,6 +283,7 @@ test('a stopped VPS system unit never falls back to a competing user service whe
       'case "$*" in',
       '  "show -p LoadState --value "*) echo loaded;;',
       '  "-p ExecStart --value show "*) printf "{ path=%s ; argv[]=%s serve ; }\\n" "$TESTBIN" "$TESTBIN";;',
+      '  "show -p User --value "*) id -un;;',
       '  "--no-ask-password start "*) exit 1;;',
       '  *) touch "$TMPSTORE/competing"; exit 1;;',
       'esac',
@@ -291,5 +292,44 @@ test('a stopped VPS system unit never falls back to a competing user service whe
     assert.throws(() => execFileSync('sh', ['-c', startScript(bin, 'Linux', 'original')], { env, stdio: 'pipe' }), /sudo systemctl start apex-daemon@[^.]+\.service/);
     assert.ok(!fs.existsSync(path.join(temp, 'competing')));
     assert.ok(!fs.existsSync(path.join(temp, 'started')));
+  } finally { fs.rmSync(temp, { recursive: true, force: true }); }
+});
+
+test('a POSIX restart checks the managed service command and account before starting it', { skip: process.platform === 'win32' }, () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'deck-vps-config-'));
+  try {
+    const bin = path.join(temp, 'custom-daemon');
+    fs.writeFileSync(bin, '#!/bin/sh\ncase "$1" in endpoint) printf "%s/socket\\n" "$TMPSTORE";; data-dir) printf "%s\\n" "$TMPSTORE";; esac\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(temp, 'systemctl'), [
+      '#!/bin/sh',
+      'case "$*" in',
+      '  "show -p LoadState --value "*) echo loaded;;',
+      '  "-p ExecStart --value show "*) printf "{ path=%s ; argv[]=%s serve%s ; }\\n" "$TESTBIN" "$TESTBIN" "$TESTARGS";;',
+      '  "show -p User --value "*) echo "$TESTUSER";;',
+      '  *) touch "$TMPSTORE/started"; exit 1;;',
+      'esac',
+    ].join('\n'), { mode: 0o755 });
+    const env = { ...process.env, PATH: temp + path.delimiter + process.env.PATH, TMPSTORE: temp, TESTBIN: bin, TESTUSER: 'different-account' };
+    const run = (args) => execFileSync('sh', ['-c', startScript(bin, 'Linux')], { env: { ...env, TESTARGS: args }, stdio: 'pipe' });
+    assert.throws(() => run(' --data-dir /somewhere/else'), /different daemon command or data folder/);
+    assert.throws(() => run(' --remote'), /different daemon command or data folder/);
+    assert.throws(() => run(''), /uses a different account/);
+    assert.ok(!fs.existsSync(path.join(temp, 'started')));
+  } finally { fs.rmSync(temp, { recursive: true, force: true }); }
+});
+
+test('the Linux probe refuses a missing managed binary even if a user binary exists', { skip: process.platform !== 'linux' }, () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'deck-probe-'));
+  try {
+    const userBin = path.join(temp, '.local', 'bin');
+    fs.mkdirSync(userBin, { recursive: true });
+    const daemon = 'test-deck-daemon';
+    fs.writeFileSync(path.join(userBin, daemon), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(userBin, 'systemctl'), '#!/bin/sh\necho loaded\n', { mode: 0o755 });
+    const script = `apex_command=${daemon}\napex_default=${daemon}\n` +
+      fs.readFileSync(new URL('../shared/ssh-bootstrap/probe.sh', import.meta.url), 'utf8');
+    assert.throws(() => execFileSync('sh', ['-c', script], {
+      env: { ...process.env, HOME: temp }, stdio: 'pipe',
+    }), /Repair the administrator-managed Deck installation/);
   } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 });

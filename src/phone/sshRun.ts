@@ -3,7 +3,7 @@
 // detaches from it and sign-out and the wipe still happen.
 
 import type { Paired } from "./pairing.ts";
-import { desktopFeedCommand, desktopInstall, desktopPlatformName, desktopProbe, type DesktopSshOs, type DesktopSshScripts } from "./desktopSshBootstrap.ts";
+import { desktopFeedCommand, desktopInstall, desktopPlatformName, desktopProbe, windowsPlatformProbe, type DesktopSshOs, type DesktopSshScripts } from "./desktopSshBootstrap.ts";
 import {
   AI_TOOLS,
   dataFolderCheck,
@@ -272,14 +272,15 @@ export function runSetup(request: SshRequest, deps: SetupDeps, emit: (event: Set
     const windowsShell = /^(Windows(?:_NT)?|MINGW\w*|MSYS|CYGWIN)([-_].*)?$/i;
     if (system.code >= 0 && probe.os !== "Linux" && probe.os !== "Darwin" && !windowsShell.test(probe.os ?? "")) {
       stopIfCancelled();
-      const windows = await ssh.exec("cmd.exe /d /c ver", { timeoutS: 10 });
-      if (windows.code === 0 && /^Microsoft Windows \[/im.test(windows.stdout)) probe.os = "Windows";
+      const windows = await ssh.exec(windowsPlatformProbe, { timeoutS: 10 });
+      if (windows.code === 0 && windows.stdout.trim() === "Windows") probe.os = "Windows";
     }
     const desktop: DesktopSshOs | null = probe.os === "Darwin" ? "Darwin" : windowsShell.test(probe.os ?? "") ? "Windows" : null;
     if (desktop) {
       request.keep = false;
       step("system", desktopPlatformName(desktop));
-      const inspected = await ssh.exec(desktopProbe(desktop, channel, deps.desktopScripts), { timeoutS: 15 }).catch((error: unknown) => {
+      const runDesktop = ({ command, stdin }: ReturnType<typeof desktopProbe>, timeoutS: number) => ssh.exec(command, { stdin, timeoutS });
+      const inspected = await runDesktop(desktopProbe(desktop, channel, deps.desktopScripts), 15).catch((error: unknown) => {
         throw new StepFailure("system", "Couldn't check the Deck installation", `${error instanceof Error ? error.message : String(error)} ${DESKTOP_PAIRING}`);
       });
       stopIfCancelled();
@@ -294,11 +295,11 @@ export function runSetup(request: SshRequest, deps: SetupDeps, emit: (event: Set
           throw new StepFailure("install", "Deck Nightly installation required", `Install Deck Nightly on that machine. ${DESKTOP_PAIRING}`);
         }
         try {
-          const feed = await ssh.exec(desktopFeedCommand(desktop, releases, deps.releaseTag), { timeoutS: 45 });
+          const feed = await runDesktop(desktopFeedCommand(desktop, releases, deps.releaseTag), 45);
           stopIfCancelled();
           if (feed.code !== 0) throw new Error("The Deck release list could not be reached from this machine.");
           const installCommand = desktopInstall(desktop, info.arch ?? "", info.home ?? "", feed.stdout, releases, deps.desktopScripts);
-          const installed = await ssh.exec(installCommand, { timeoutS: 700 });
+          const installed = await runDesktop(installCommand, 700);
           stopIfCancelled();
           if (installed.code !== 0) throw new Error(tail(installed) || "The daemon download or installation failed.");
           step("install", `${labelName} daemon installed for this SSH account`);
@@ -311,6 +312,10 @@ export function runSetup(request: SshRequest, deps: SetupDeps, emit: (event: Set
     }
     if (probe.os !== "Linux") {
       throw new StepFailure("system", "Couldn't verify a supported host", "SSH setup supports Linux, macOS and Windows. Check the SSH destination and try again.");
+    }
+    if (probe.managed === "yes") {
+      request.keep = false;
+      return { kind: "qr", message: "This Linux machine has an administrator-managed Deck installation. Open Deck there and pair from its invitation." } as const;
     }
     const arch = LINUX_ARCH[probe.arch];
     if (!arch) throw new StepFailure("system", "No Deck build for this system", `Deck has no build for ${probe.arch || "this processor"}.`);

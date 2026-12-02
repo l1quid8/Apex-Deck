@@ -1,5 +1,5 @@
 use crate::ssh;
-use apex_provenance::channel::{NIGHTLY, PRODUCT, WINDOWS_DAEMON, WINDOWS_TASK};
+use apex_provenance::channel::{NIGHTLY, PRODUCT, WINDOWS_DAEMON, WINDOWS_LAUNCHER, WINDOWS_TASK};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
 use std::time::Duration;
@@ -14,6 +14,11 @@ const START_PS: &str = include_str!("../../../shared/ssh-bootstrap/start.ps1");
 const POWERSHELL_STDIN: &str = "$ErrorActionPreference = 'Stop'; $source = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8); & ([ScriptBlock]::Create($source.ReadToEnd()))";
 const WINDOWS_COMMAND_LIMIT: usize = 8000;
 const AUTH_DEADLINE: Duration = Duration::from_secs(180);
+const DAEMON_NAME: &str = if NIGHTLY {
+    "apex-daemon-nightly"
+} else {
+    "apex-daemon"
+};
 
 pub(crate) fn needs_start(error: &str) -> bool {
     error.lines().any(|line| {
@@ -66,10 +71,11 @@ impl Platform {
         variables: &[(&str, &str)],
         body: &str,
         timeout: Duration,
+        interactive: bool,
     ) -> Result<ssh::CommandOutput, String> {
         let script = self.script(variables, body);
         let (command, input) = self.setup_command(&script);
-        ssh::run(alias, &command, timeout, false, input).await
+        ssh::run(alias, &command, timeout, interactive, false, input).await
     }
 
     fn setup_command(self, script: &str) -> (String, Option<&str>) {
@@ -154,12 +160,7 @@ impl Host {
     }
 
     pub(crate) async fn probe(alias: &str, pinned: bool) -> Result<Self, String> {
-        let daemon = if NIGHTLY {
-            "apex-daemon-nightly"
-        } else {
-            "apex-daemon"
-        };
-        let result = ssh::run(alias, "uname -s", AUTH_DEADLINE, !pinned, None).await?;
+        let result = ssh::run(alias, "uname -s", AUTH_DEADLINE, true, !pinned, None).await?;
         // 255 is the documented SSH transport/authentication error. Do not retry
         // it as a different shell or present another host-key prompt.
         if matches!(result.status.code(), None | Some(255)) {
@@ -170,13 +171,14 @@ impl Host {
                 .run_script(
                     alias,
                     &[
-                        ("apex_command", daemon),
-                        ("apex_default", daemon),
+                        ("apex_command", DAEMON_NAME),
+                        ("apex_default", DAEMON_NAME),
                         ("apex_authority", apex_provenance::channel::LINUX_ROOT),
                         ("apex_product", PRODUCT),
                     ],
                     PROBE_SH,
                     AUTH_DEADLINE,
+                    true,
                 )
                 .await?;
             if !probe.status.success() {
@@ -188,13 +190,14 @@ impl Host {
             .run_script(
                 alias,
                 &[
-                    ("apex_command", daemon),
-                    ("apex_default", daemon),
+                    ("apex_command", DAEMON_NAME),
+                    ("apex_default", DAEMON_NAME),
                     ("apex_product", PRODUCT),
                     ("apex_windows_name", WINDOWS_DAEMON),
                 ],
                 PROBE_PS,
                 AUTH_DEADLINE,
+                true,
             )
             .await?;
         if !fallback.status.success() {
@@ -224,9 +227,6 @@ impl Host {
     }
 
     pub(crate) async fn install(&mut self, alias: &str) -> Result<(), String> {
-        if NIGHTLY {
-            return Err("Automatic SSH installation is available for Apex Deck Stable. Install and start Apex Deck Nightly on the SSH host, then reconnect.".into());
-        }
         let arch = match self.arch.to_ascii_lowercase().as_str() {
             "x86_64" | "amd64" => "x86_64",
             "aarch64" | "arm64" => "arm64",
@@ -242,7 +242,10 @@ impl Host {
                 "{}\\.local\\bin\\{WINDOWS_DAEMON}",
                 self.home.trim_end_matches('\\')
             ),
-            _ => format!("{}/.local/bin/apex-daemon", self.home.trim_end_matches('/')),
+            _ => format!(
+                "{}/.local/bin/{DAEMON_NAME}",
+                self.home.trim_end_matches('/')
+            ),
         };
         let mut variables = vec![
             ("apex_bin", target.as_str()),
@@ -259,7 +262,7 @@ impl Host {
         eprintln!("Installing the released Apex Deck daemon for your SSH account on {alias}.");
         let result = self
             .platform
-            .run_script(alias, &variables, body, Duration::from_secs(780))
+            .run_script(alias, &variables, body, Duration::from_secs(780), true)
             .await?;
         if !result.status.success() {
             return Err(result.error);
@@ -268,7 +271,12 @@ impl Host {
         Ok(())
     }
 
-    pub(crate) async fn start(&self, alias: &str, expected: Option<&str>) -> Result<(), String> {
+    pub(crate) async fn start(
+        &self,
+        alias: &str,
+        expected: Option<&str>,
+        interactive: bool,
+    ) -> Result<(), String> {
         let (body, mut variables) = if self.platform == Platform::Windows {
             (
                 START_PS,
@@ -276,6 +284,8 @@ impl Host {
                     ("apex_bin", self.bin.as_str()),
                     ("apex_task", WINDOWS_TASK),
                     ("apex_product", PRODUCT),
+                    ("apex_windows_name", WINDOWS_DAEMON),
+                    ("apex_windows_launcher", WINDOWS_LAUNCHER),
                 ],
             )
         } else {
@@ -299,10 +309,17 @@ impl Host {
             )
         };
         variables.push(("apex_expected_id", expected.unwrap_or_default()));
-        eprintln!("Starting the Apex Deck backend for your SSH account on {alias}.");
+        if interactive {
+            eprintln!("Starting the Apex Deck backend for your SSH account on {alias}.");
+        }
+        let deadline = if interactive {
+            AUTH_DEADLINE
+        } else {
+            Duration::from_secs(35)
+        };
         let result = self
             .platform
-            .run_script(alias, &variables, body, AUTH_DEADLINE)
+            .run_script(alias, &variables, body, deadline, interactive)
             .await?;
         if !result.status.success() {
             return Err(result.error);
@@ -320,10 +337,17 @@ struct ReleaseAsset {
 impl ReleaseAsset {
     async fn fetch(platform: Platform, arch: &str) -> Result<Self, String> {
         const LIMIT: usize = 1024 * 1024;
-        let file = if platform == Platform::Windows {
-            "apex-deck-update-windows.json"
+        let feed_path = if NIGHTLY {
+            if platform != Platform::Linux {
+                return Err(
+                    "Install and start Apex Deck Nightly on the SSH host, then reconnect.".into(),
+                );
+            }
+            "download/nightly/apex-deck-nightly-update-linux.json"
+        } else if platform == Platform::Windows {
+            "latest/download/apex-deck-update-windows.json"
         } else {
-            "apex-deck-update.json"
+            "latest/download/apex-deck-update.json"
         };
         let client = reqwest::Client::builder()
             .https_only(true)
@@ -331,7 +355,7 @@ impl ReleaseAsset {
             .build()
             .map_err(|e| e.to_string())?;
         let mut response = client
-            .get(format!("{RELEASES}/latest/download/{file}"))
+            .get(format!("{RELEASES}/{feed_path}"))
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
@@ -345,15 +369,25 @@ impl ReleaseAsset {
         }
         let feed = serde_json::from_slice(&content)
             .map_err(|_| "Could not read the Apex Deck release list.")?;
-        Self::from_feed(&feed, platform, arch)
+        Self::from_feed(&feed, platform, arch, NIGHTLY)
     }
 
-    fn from_feed(feed: &Value, platform: Platform, arch: &str) -> Result<Self, String> {
-        let unavailable =
-            "No verified Apex Deck Stable daemon is published for this platform and architecture.";
+    fn from_feed(
+        feed: &Value,
+        platform: Platform,
+        arch: &str,
+        nightly: bool,
+    ) -> Result<Self, String> {
+        let channel = if nightly { "nightly" } else { "stable" };
+        let unavailable = if nightly {
+            "No verified Apex Deck Nightly daemon is published for this platform and architecture."
+        } else {
+            "No verified Apex Deck Stable daemon is published for this platform and architecture."
+        };
         if feed
             .get("channel")
-            .is_some_and(|channel| channel != "stable")
+            .map_or(nightly, |value| value != channel)
+            || (nightly && platform != Platform::Linux)
         {
             return Err(unavailable.into());
         }
@@ -366,6 +400,30 @@ impl ReleaseAsset {
                         .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
             })
             .ok_or(unavailable)?;
+        let tag = if nightly {
+            let commit = feed["commit"]
+                .as_str()
+                .filter(|value| is_lower_hex(value, 40))
+                .ok_or(unavailable)?;
+            let suffix = feed["tag"]
+                .as_str()
+                .and_then(|tag| tag.strip_prefix("nightly-"))
+                .ok_or(unavailable)?;
+            let (date, revision) = suffix.split_once('-').ok_or(unavailable)?;
+            if date.len() != 8
+                || !date.bytes().all(|byte| byte.is_ascii_digit())
+                || revision != &commit[..7]
+            {
+                return Err(unavailable.into());
+            }
+            let expected = format!("nightly-linux-{suffix}");
+            if feed["assetTag"] != expected {
+                return Err(unavailable.into());
+            }
+            expected
+        } else {
+            format!("v{version}")
+        };
         let key = if platform == Platform::Linux {
             "daemons"
         } else {
@@ -393,12 +451,7 @@ impl ReleaseAsset {
             .ok_or(unavailable)?;
         let hash = asset["sha256"]
             .as_str()
-            .filter(|hash| {
-                hash.len() == 64
-                    && hash
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
+            .filter(|hash| is_lower_hex(hash, 64))
             .ok_or(unavailable)?
             .to_owned();
         let size = match asset["size"].as_u64().filter(|size| *size > 0) {
@@ -407,11 +460,18 @@ impl ReleaseAsset {
             None => return Err(unavailable.into()),
         };
         Ok(Self {
-            url: format!("{RELEASES}/download/v{version}/{name}"),
+            url: format!("{RELEASES}/download/{tag}/{name}"),
             hash,
             size,
         })
     }
+}
+
+fn is_lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 #[cfg(test)]
@@ -470,17 +530,59 @@ mod tests {
         let windows =
             json!({"os":"windows","arch":"x86_64","name":"win-daemon.exe","size":10,"sha256":hash});
         let mut feed = json!({"version":"0.9.20","daemons":[linux],"bootstrapDaemons":[windows]});
-        assert!(ReleaseAsset::from_feed(&feed, Platform::Linux, "x86_64")
-            .unwrap()
-            .url
-            .ends_with("/v0.9.20/linux-daemon"));
-        assert!(ReleaseAsset::from_feed(&feed, Platform::Windows, "x86_64")
-            .unwrap()
-            .url
-            .ends_with("/v0.9.20/win-daemon.exe"));
-        assert!(ReleaseAsset::from_feed(&feed, Platform::Mac, "x86_64").is_err());
+        assert!(
+            ReleaseAsset::from_feed(&feed, Platform::Linux, "x86_64", false)
+                .unwrap()
+                .url
+                .ends_with("/v0.9.20/linux-daemon")
+        );
+        assert!(
+            ReleaseAsset::from_feed(&feed, Platform::Windows, "x86_64", false)
+                .unwrap()
+                .url
+                .ends_with("/v0.9.20/win-daemon.exe")
+        );
+        assert!(ReleaseAsset::from_feed(&feed, Platform::Mac, "x86_64", false).is_err());
         feed["channel"] = json!("nightly");
-        assert!(ReleaseAsset::from_feed(&feed, Platform::Linux, "x86_64").is_err());
+        assert!(ReleaseAsset::from_feed(&feed, Platform::Linux, "x86_64", false).is_err());
+    }
+
+    #[test]
+    fn nightly_linux_download_requires_matching_channel_commit_and_immutable_tag() {
+        let feed = json!({
+            "version":"0.9.20",
+            "channel":"nightly",
+            "commit":"abcdef0123456789abcdef0123456789abcdef01",
+            "tag":"nightly-20261202-abcdef0",
+            "assetTag":"nightly-linux-20261202-abcdef0",
+            "daemons":[{"os":"linux","arch":"arm64","name":"linux-daemon","sha256":"a".repeat(64),"size":42}]
+        });
+        let asset = ReleaseAsset::from_feed(&feed, Platform::Linux, "arm64", true).unwrap();
+        assert!(asset
+            .url
+            .ends_with("/download/nightly-linux-20261202-abcdef0/linux-daemon"));
+        assert_eq!(asset.size, "42");
+        assert!(ReleaseAsset::from_feed(&feed, Platform::Mac, "arm64", true).is_err());
+        for (field, invalid) in [
+            ("channel", json!("stable")),
+            ("channel", json!(null)),
+            ("commit", json!("abcdef0")),
+            ("commit", json!("bcdefa0123456789abcdef0123456789abcdef01")),
+            ("tag", json!("nightly-2026122-abcdef0")),
+            ("tag", json!("nightly-20261202-bcdefa0")),
+            ("assetTag", json!("nightly")),
+            ("assetTag", json!("nightly-linux-20261201-abcdef0")),
+        ] {
+            let mut invalid_feed = feed.clone();
+            invalid_feed[field] = invalid;
+            assert!(
+                ReleaseAsset::from_feed(&invalid_feed, Platform::Linux, "arm64", true).is_err(),
+                "accepted invalid {field}"
+            );
+        }
+        let mut implicit_stable = feed;
+        implicit_stable.as_object_mut().unwrap().remove("channel");
+        assert!(ReleaseAsset::from_feed(&implicit_stable, Platform::Linux, "arm64", true).is_err());
     }
 
     #[test]

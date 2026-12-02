@@ -60,22 +60,44 @@ type Session = (Client, mpsc::Receiver<Value>, Value);
 
 enum Backend {
     Local(PathBuf),
-    Ssh { alias: String, command: String, host_id: String },
+    Ssh {
+        alias: String,
+        command: String,
+        host_id: String,
+        host: crate::ssh_bootstrap::Host,
+    },
 }
 
 impl Backend {
     async fn connect(&self, cursor: Option<Cursor>) -> Result<Session, String> {
         match self {
             Self::Local(data) => Client::connect(data, cursor).await,
-            Self::Ssh { alias, command, host_id } => {
-                let session = Client::connect_ssh(alias, command, false, cursor).await
-                    .map_err(|error| format!("Could not reconnect to {alias}: {error}"))?;
-                if session.2["host_id"].as_str() != Some(host_id) {
-                    return Err(format!("SSH alias {alias} reached a different Apex store. Restore the original store to reconnect."));
-                }
-                Ok(session)
+            Self::Ssh { alias, command, host_id, host } => {
+                attach_or_start(
+                    || Client::connect_ssh(alias, command, false, cursor.clone(), Some(host_id)),
+                    || host.start(alias, Some(host_id), false),
+                )
+                .await
+                .map_err(|error| format!("Could not reconnect to {alias}: {error}"))
             }
         }
+    }
+}
+
+async fn attach_or_start<T, A, S>(
+    mut attach: impl FnMut() -> A,
+    start: impl FnOnce() -> S,
+) -> Result<T, String>
+where
+    A: std::future::Future<Output = Result<T, String>>,
+    S: std::future::Future<Output = Result<(), String>>,
+{
+    match attach().await {
+        Err(error) if crate::ssh_bootstrap::needs_start(&error) => {
+            start().await?;
+            attach().await
+        }
+        result => result,
     }
 }
 
@@ -792,6 +814,37 @@ async fn setup_agents(command:&str,s:&mut AppState,client:Option<&Client>,data:&
 #[cfg(test)]
 mod request_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ssh_restarts_a_stopped_daemon_once_and_preserves_identity_failure() {
+        use std::{cell::RefCell, future::ready};
+
+        let stopped = "Daemon closed before hello\napex-daemon: no apex-daemon is running for /tmp/store";
+        let wrong_store = "Reached a different Apex store. Restore the original store to reconnect.";
+        for (first, second, expected_steps) in [
+            (stopped, None, vec!["attach", "start", "attach"]),
+            (stopped, Some(wrong_store), vec!["attach", "start", "attach"]),
+            (stopped, Some(stopped), vec!["attach", "start", "attach"]),
+            (wrong_store, None, vec!["attach"]),
+        ] {
+            let steps = RefCell::new(Vec::new());
+            let mut errors = [Some(first), second].into_iter();
+            let result = attach_or_start(
+                || {
+                    steps.borrow_mut().push("attach");
+                    ready(errors.next().unwrap().map_or(Ok(()), |error| Err(error.to_owned())))
+                },
+                || {
+                    steps.borrow_mut().push("start");
+                    ready(Ok(()))
+                },
+            )
+            .await;
+            let expected_error = if first == stopped { second } else { Some(first) };
+            assert_eq!(result.as_ref().err().map(String::as_str), expected_error);
+            assert_eq!(steps.into_inner(), expected_steps);
+        }
+    }
     use crate::terminal::{handle_event, Intent};
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1136,23 +1189,17 @@ pub async fn run_ssh(alias: String, thread: Option<String>) -> Result<(), String
         host.install(&alias).await?;
     }
     let command = host.attach()?;
-    let initial = match Client::connect_ssh(&alias, &command, true, None).await {
-        Ok(session) => session,
-        Err(error) if crate::ssh_bootstrap::needs_start(&error) => {
-            host.start(&alias, expected.as_deref()).await?;
-            Client::connect_ssh(&alias, &command, true, None).await
-                .map_err(|error| format!("Could not attach to {alias}: {error}"))?
-        }
-        Err(error) => return Err(format!("Could not attach to {alias}: {error}")),
-    };
+    let initial = attach_or_start(
+        || Client::connect_ssh(&alias, &command, true, None, expected.as_deref()),
+        || host.start(&alias, expected.as_deref(), true),
+    )
+    .await
+    .map_err(|error| format!("Could not attach to {alias}: {error}"))?;
     let host_id = initial.2["host_id"].as_str()
         .filter(|id| id.len() <= 256 && id.chars().all(|c| !c.is_control()))
         .ok_or("The SSH host returned an invalid Apex store identity.")?.to_owned();
-    if expected.as_ref().is_some_and(|id| id != &host_id) {
-        return Err(format!("SSH alias {alias} reached a different Apex store. Restore the original store to reconnect."));
-    }
     pin.check(&alias, &host_id)?;
-    let backend = Backend::Ssh { alias, command, host_id };
+    let backend = Backend::Ssh { alias, command, host_id, host };
     // Only the local backend uses this directory for history and setup.
     let args = Args { data: PathBuf::new(), thread, connect_deck: false };
     run_session(args, backend, Some(initial)).await

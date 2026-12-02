@@ -21,7 +21,20 @@ if [ "$apex_command" = "$apex_default" ]; then
       fi
       ;;
     Linux)
-      if [ -x "/usr/local/bin/$apex_default" ]; then bin="/usr/local/bin/$apex_default"; fi
+      if [ -x "/usr/local/bin/$apex_default" ]; then
+        bin="/usr/local/bin/$apex_default"
+      else
+        template="$apex_default@.service"
+        unit="$apex_default@$(id -un).service"
+        state=$(systemctl show -p LoadState --value "$unit" 2>/dev/null || true)
+        if { [ -n "${apex_authority:-}" ] && [ -d "$apex_authority" ]; } ||
+            { [ -n "$state" ] && [ "$state" != not-found ]; } ||
+            [ -e "/etc/systemd/system/$template" ] || [ -e "/lib/systemd/system/$template" ] ||
+            [ -e "/usr/lib/systemd/system/$template" ]; then
+          echo 'Repair the administrator-managed Deck installation on this Linux host, then check the connection again.' >&2
+          exit 1
+        fi
+      fi
       ;;
   esac
 fi

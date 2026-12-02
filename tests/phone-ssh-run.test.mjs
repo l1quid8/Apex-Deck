@@ -25,6 +25,7 @@ const decodedCommand = (command) => command.includes("-EncodedCommand ") ? Buffe
 /** A server that answers each script by what's in it. `pair` scripts the machine's side of pairing. */
 function server(over = {}) {
   const ran = [];
+  const invocations = [];
   const stdin = [];
   const written = [];
   const state = { closed: false, streamClosed: false, ...over.state };
@@ -33,13 +34,13 @@ function server(over = {}) {
     running: over.running ?? "",
     tools: over.tools ?? "claude=installed\ncodex=installed\n",
   };
-  const answer = (command) => {
-    const body = decodedCommand(command);
+  const answer = (command, input) => {
+    const body = input && decodedCommand(command).includes("[Console]::ReadLine()") ? Buffer.from(input, "base64").toString("utf8") : decodedCommand(command);
     if (body.includes("apex_command") && body.includes("apex_default")) return over.desktopProbe ?? { code: 1 };
     if (body.includes("apex_hash")) return over.desktopInstall ?? {};
     if (/apex-deck-update(?:-windows)?\.json/.test(body) && over.desktopFeed) return over.desktopFeed;
     if (command.includes("uname -s")) return over.probeResult ?? { stdout: Object.entries(answers.probe).map(([key, value]) => `${key}=${value}`).join("\n") };
-    if (command === "cmd.exe /d /c ver") return over.windowsProbe ?? { code: 127 };
+    if (body.includes("[Environment]::OSVersion.Platform")) return over.windowsProbe ?? { code: 127 };
     if (command.includes("apex-deck-update.json")) return over.feed ?? { stdout: FEED };
     if (command.includes("sudo -n true")) return { code: over.sudoFree ? 0 : 1 };
     if (command.includes("sudo -S -p '' -k true")) return { code: over.badPassword ? 1 : 0 };
@@ -67,8 +68,9 @@ function server(over = {}) {
     fingerprint: "SHA256:abcdefghijklmnopqrstuvwxyz",
     async exec(command, options = {}) {
       ran.push(command);
+      invocations.push({ command, stdin: options.stdin });
       if (options.stdin) stdin.push(options.stdin);
-      return { code: 0, stdout: "", stderr: "", ...answer(command) };
+      return { code: 0, stdout: "", stderr: "", ...answer(command, options.stdin) };
     },
     async open() {
       return {
@@ -79,7 +81,7 @@ function server(over = {}) {
     },
     async close() { state.closed = true; },
   };
-  return { session, ran, stdin, written, state };
+  return { session, ran, stdin, invocations, written, state };
 }
 
 function deps(box, over = {}) {
@@ -211,7 +213,7 @@ test("a refused sign-in fails on its own line and still wipes", async () => {
 
 const desktopResponses = [
   { os: "Darwin", arch: "arm64", platform: "darwin", home: "/Users/Darwin User", target: "/Users/Darwin User/.local/bin/apex-daemon", bin: "/Library/Application Support/Apex Deck Provenance/TrustedUI/Apex Deck.app/Contents/Resources/bin/apex-daemon", asset: "apex-daemon-darwin-arm64", probe: { probe: { os: "Darwin" } } },
-  { os: "Windows", arch: "AMD64", platform: "windows", home: "C:\\Users\\O'Neil", target: "C:\\Users\\O''Neil\\.local\\bin\\apex-daemon.exe", bin: "C:\\Program Files\\Apex Deck\\resources\\bin\\apex-daemon.exe", asset: "apex-daemon-windows-x86_64.exe", probe: { probeResult: { stdout: "os=$os\r\n" }, windowsProbe: { stdout: "\r\nMicrosoft Windows [Version 10.0.26100.1]\r\n" } } },
+  { os: "Windows", arch: "AMD64", platform: "windows", home: "C:\\Users\\O'Neíl", target: "C:\\Users\\O''Neíl\\.local\\bin\\apex-daemon.exe", bin: "C:\\Program Files\\Apex Deck\\resources\\bin\\apex-daemon.exe", asset: "apex-daemon-windows-x86_64.exe", probe: { probeResult: { stdout: "os=$os\r\n" }, windowsProbe: { stdout: "\r\nWindows\r\n" } } },
 ];
 
 for (const { os, arch, platform, home, target, bin, asset, probe } of desktopResponses) {
@@ -228,7 +230,13 @@ for (const { os, arch, platform, home, target, bin, asset, probe } of desktopRes
     assert.equal(events.at(-1)?.kind, "qr");
     assert.match(events.at(-1).message, /Settings → Phones → Pair phone/);
     assert.ok(events.some(event => event.id === "install" && event.text.includes("daemon installed")));
-    const commands = box.ran.map(decodedCommand);
+    const commands = box.invocations.map(({ command, stdin }) => {
+      if (!stdin) return decodedCommand(command);
+      assert.ok(command.length < 8000);
+      assert.match(decodedCommand(command), /\[Console\]::ReadLine\(\)/);
+      assert.match(stdin, /^[A-Za-z0-9+/]+=*\n$/);
+      return Buffer.from(stdin, "base64").toString("utf8");
+    });
     const installed = commands.find(command => command.includes("apex_hash"));
     assert.ok(installed.includes(target));
     assert.ok(installed.includes(`/download/v0.9.20/${asset}`));
@@ -269,6 +277,17 @@ for (const { os, arch, platform, home, target, bin, asset, probe } of desktopRes
     }
   });
 }
+
+test("managed Linux hands off to its installed authority without reconfiguring the host", async () => {
+  const box = server({ probe: { managed: "yes" } });
+  const dependency = deps(box, { deps: { keep: async () => assert.fail("unpaired SSH credentials must not be kept") } });
+  const { events, ask } = await run(box, dependency, request({ keep: true }));
+  assert.equal(events.at(-1)?.kind, "qr");
+  assert.match(events.at(-1).message, /administrator-managed Deck/);
+  assert.equal(box.ran.length, 1);
+  assert.equal(dependency.saved.length, 0);
+  assert.equal(ask.password, "");
+});
 
 test("unsupported or failed system probes cannot start the installer", async () => {
   for (const [response, label, commands] of [

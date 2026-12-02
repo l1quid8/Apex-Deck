@@ -4,8 +4,9 @@ $arch = $env:PROCESSOR_ARCHITEW6432
 if (!$arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
 $bin = ''
 if ($apex_command -eq $apex_default) {
-    $app = Join-Path $env:ProgramFiles $apex_product
-    $installed = Join-Path $app 'resources\bin\apex-daemon.exe'
+    $programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+    $app = Join-Path $programFiles $apex_product
+    $installed = Join-Path $app "resources\bin\$apex_windows_name"
     $authority = Join-Path $env:ProgramData "$apex_product Provenance"
     if (Test-Path -LiteralPath $installed -PathType Leaf) { $bin = $installed }
     elseif ((Test-Path -LiteralPath $app) -or (Test-Path -LiteralPath $authority)) {

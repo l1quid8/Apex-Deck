@@ -11,26 +11,40 @@ export interface DesktopSshScripts {
 
 export const desktopPlatformName = (os: DesktopSshOs): string => os === "Darwin" ? "macOS" : "Windows";
 
-function command(os: DesktopSshOs, script: string, values: Record<string, string> = {}): string {
-  if (os === "Darwin") {
-    const assignments = Object.entries(values).map(([name, value]) => `${name}=${shellQuote(value)}\n`).join("");
-    return `sh -c ${shellQuote(assignments + script)}`;
-  }
-  const assignments = Object.entries(values).map(([name, value]) => `$${name} = '${value.replace(/'/g, "''")}'\n`).join("");
-  // Windows OpenSSH can start in cmd.exe. Encode the small probe/install
-  // scripts as UTF-16LE so either cmd.exe or PowerShell can invoke them.
-  const body = assignments + script;
+function powershell(script: string): string {
   let bytes = "";
-  for (let i = 0; i < body.length; i++) {
-    const unit = body.charCodeAt(i);
+  for (let i = 0; i < script.length; i++) {
+    const unit = script.charCodeAt(i);
     bytes += String.fromCharCode(unit & 0xff, unit >>> 8);
   }
-  const invocation = `powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ${btoa(bytes)}`;
-  if (invocation.length >= 8000) throw new Error("This Windows setup command is too long. Install Deck on the Windows PC, then pair by QR code.");
-  return invocation;
+  return `powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ${btoa(bytes)}`;
 }
 
-export function desktopProbe(os: DesktopSshOs, channel: HostChannel, scripts: DesktopSshScripts): string {
+export const windowsPlatformProbe = powershell("if ([Environment]::OSVersion.Platform -ne 'Win32NT') { exit 1 }; [Console]::WriteLine('Windows')");
+
+interface SshInvocation {
+  command: string;
+  stdin?: string;
+}
+
+const windowsLoader = powershell(
+  "$ErrorActionPreference = 'Stop'; $line = [Console]::ReadLine(); $source = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line)); & ([ScriptBlock]::Create($source)); exit $LASTEXITCODE",
+);
+
+function command(os: DesktopSshOs, script: string, values: Record<string, string> = {}): SshInvocation {
+  if (os === "Darwin") {
+    const assignments = Object.entries(values).map(([name, value]) => `${name}=${shellQuote(value)}\n`).join("");
+    return { command: `sh -c ${shellQuote(assignments + script)}` };
+  }
+  const assignments = Object.entries(values).map(([name, value]) => `$${name} = '${value.replace(/'/g, "''")}'\n`).join("");
+  // Windows OpenSSH may start in cmd.exe, which limits command length.
+  // Native exec writes stdin without closing it, so delimit the script with a newline.
+  let bytes = "";
+  for (const byte of new TextEncoder().encode(assignments + script)) bytes += String.fromCharCode(byte);
+  return { command: windowsLoader, stdin: `${btoa(bytes)}\n` };
+}
+
+export function desktopProbe(os: DesktopSshOs, channel: HostChannel, scripts: DesktopSshScripts): SshInvocation {
   const cfg = hostChannelConfig(channel);
   return command(os, os === "Windows" ? scripts.windowsProbe : scripts.posixProbe, {
     apex_command: cfg.daemon,
@@ -40,7 +54,7 @@ export function desktopProbe(os: DesktopSshOs, channel: HostChannel, scripts: De
   });
 }
 
-export function desktopInstall(os: DesktopSshOs, arch: string, home: string, feedText: string, releases: string, scripts: DesktopSshScripts): string {
+export function desktopInstall(os: DesktopSshOs, arch: string, home: string, feedText: string, releases: string, scripts: DesktopSshScripts): SshInvocation {
   if (feedText.length > 1024 * 1024) throw new Error("The Deck release list is too large.");
   let feed: unknown;
   try { feed = JSON.parse(feedText); } catch { throw new Error("The Deck release list could not be read."); }
@@ -58,10 +72,10 @@ export function desktopInstall(os: DesktopSshOs, arch: string, home: string, fee
   });
 }
 
-export function desktopFeedCommand(os: DesktopSshOs, releases: string, releaseTag?: string): string {
+export function desktopFeedCommand(os: DesktopSshOs, releases: string, releaseTag?: string): SshInvocation {
   const feedName = os === "Windows" ? "apex-deck-update-windows.json" : "apex-deck-update.json";
   const url = `${releases}/${releaseTag ? `download/${releaseTag}` : "latest/download"}/${feedName}`;
-  if (os === "Darwin") return readUrl(url);
+  if (os === "Darwin") return { command: readUrl(url) };
   return command(os, `$ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $feed = Invoke-WebRequest -UseBasicParsing -Uri $apex_url -TimeoutSec 30

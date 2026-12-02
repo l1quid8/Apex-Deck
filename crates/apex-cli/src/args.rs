@@ -24,7 +24,7 @@ Usage: apex [--data-dir <absolute-path>] [--thread <id>] [--connect-deck]\n\
        apex --help | --version\n\n\
 Starts or reuses the shared local backend automatically. Agents and threads are shared with Apex Deck.\n\
 --connect-deck attaches only; --data-dir selects an isolated store. APEX_DECK_DATA_DIR is honored.\n\
-connect attaches to a running remote backend through an OpenSSH alias.\n\
+connect opens the remote Apex store through an OpenSSH alias and starts the backend if needed.\n\
 -p / --print runs one turn without a terminal. Read is the default; --grant selects a signed grant.\n\
 Piped stdin is prepended to the prompt.\n\
 /login attaches Codex or Claude · /agents create saves an agent\n\

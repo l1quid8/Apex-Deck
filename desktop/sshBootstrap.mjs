@@ -53,7 +53,14 @@ export function installerPath({ home, os }) {
 
 export function startScript(bin, os, expectedId = '') {
   if (os === 'Windows') {
-    return powershellVars({ apex_bin: bin, apex_task: channel.WINDOWS_TASK, apex_product: channel.PRODUCT, apex_expected_id: expectedId }) + windowsStart;
+    return powershellVars({
+      apex_bin: bin,
+      apex_task: channel.WINDOWS_TASK,
+      apex_product: channel.PRODUCT,
+      apex_windows_name: channel.WINDOWS_DAEMON,
+      apex_windows_launcher: channel.WINDOWS_LAUNCHER,
+      apex_expected_id: expectedId,
+    }) + windowsStart;
   }
   return shellVars({
     apex_bin: bin,

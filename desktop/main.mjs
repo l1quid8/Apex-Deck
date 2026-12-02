@@ -645,7 +645,7 @@ const remoteKey = () => desktopKey(app.getPath('userData'));
 const openRemoteHost = (host, handlers) => host.transport === 'paired'
   ? pairedLink(bin, remoteKey(), host, handlers)
   : savedSshLink({ ...host, knownHostsFile: connectionKnownHosts() }, handlers);
-const probeHost = (host) => probeWelcome((handlers) => sshLink({ ...host, knownHostsFile: connectionKnownHosts() }, handlers));
+const probeHost = (host, signal) => probeWelcome((handlers) => sshLink({ ...host, knownHostsFile: connectionKnownHosts() }, handlers), { signal });
 const hostPairings = new Map();
 function hostPairing(entry) {
   let pairing = hostPairings.get(entry);
@@ -679,8 +679,8 @@ function connectionSetup(entry) {
   setup = createConnectionSetup({
     sshOptions: ['-o', `GlobalKnownHostsFile="${connectionKnownHosts().replace(/\\/g, '/').replace(/"/g, '\\"')}" /etc/ssh/ssh_known_hosts /etc/ssh/ssh_known_hosts2`],
     async remember(line) { await fs.promises.appendFile(connectionKnownHosts(), line, { mode: 0o600 }); },
-    async verify(host) {
-      const welcome = await probeHost(host);
+    async verify(host, signal) {
+      const welcome = await probeHost(host, signal);
       return { daemonHostId: checkWelcome(undefined, welcome) };
     },
     async save(host) {

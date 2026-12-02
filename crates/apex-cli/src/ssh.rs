@@ -167,11 +167,12 @@ pub(crate) async fn run(
     alias: &str,
     remote: &str,
     timeout: Duration,
+    interactive: bool,
     first_contact: bool,
     script: Option<&str>,
 ) -> Result<CommandOutput, String> {
     const LIMIT: u64 = 64 * 1024;
-    let (mut process, stdout, mut stdin) = Process::open(alias, remote, true, first_contact)?;
+    let (mut process, stdout, mut stdin) = Process::open(alias, remote, interactive, first_contact)?;
     let mut bytes = Vec::new();
     let mut stdout = stdout.take(LIMIT + 1);
     let wait = async {
