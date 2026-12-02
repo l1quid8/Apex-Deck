@@ -270,7 +270,7 @@ export function runSetup(request: SshRequest, deps: SetupDeps, emit: (event: Set
     const system = await ssh.exec(probeScript(channel));
     const probe = system.code === 0 ? report(system.stdout) : {};
     const windowsShell = /^(Windows(?:_NT)?|MINGW\w*|MSYS|CYGWIN)([-_].*)?$/i;
-    if (!probe.os && system.code >= 0) {
+    if (system.code >= 0 && probe.os !== "Linux" && probe.os !== "Darwin" && !windowsShell.test(probe.os ?? "")) {
       stopIfCancelled();
       const windows = await ssh.exec("cmd.exe /d /c ver", { timeoutS: 10 });
       if (windows.code === 0 && /^Microsoft Windows \[/im.test(windows.stdout)) probe.os = "Windows";

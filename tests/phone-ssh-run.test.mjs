@@ -211,7 +211,7 @@ test("a refused sign-in fails on its own line and still wipes", async () => {
 
 const desktopResponses = [
   { os: "Darwin", arch: "arm64", platform: "darwin", home: "/Users/Darwin User", target: "/Users/Darwin User/.local/bin/apex-daemon", bin: "/Library/Application Support/Apex Deck Provenance/TrustedUI/Apex Deck.app/Contents/Resources/bin/apex-daemon", asset: "apex-daemon-darwin-arm64", probe: { probe: { os: "Darwin" } } },
-  { os: "Windows", arch: "AMD64", platform: "windows", home: "C:\\Users\\O'Neil", target: "C:\\Users\\O''Neil\\.local\\bin\\apex-daemon.exe", bin: "C:\\Program Files\\Apex Deck\\resources\\bin\\apex-daemon.exe", asset: "apex-daemon-windows-x86_64.exe", probe: { probeResult: { code: 1 }, windowsProbe: { stdout: "\r\nMicrosoft Windows [Version 10.0.26100.1]\r\n" } } },
+  { os: "Windows", arch: "AMD64", platform: "windows", home: "C:\\Users\\O'Neil", target: "C:\\Users\\O''Neil\\.local\\bin\\apex-daemon.exe", bin: "C:\\Program Files\\Apex Deck\\resources\\bin\\apex-daemon.exe", asset: "apex-daemon-windows-x86_64.exe", probe: { probeResult: { stdout: "os=$os\r\n" }, windowsProbe: { stdout: "\r\nMicrosoft Windows [Version 10.0.26100.1]\r\n" } } },
 ];
 
 for (const { os, arch, platform, home, target, bin, asset, probe } of desktopResponses) {
@@ -272,7 +272,7 @@ for (const { os, arch, platform, home, target, bin, asset, probe } of desktopRes
 
 test("unsupported or failed system probes cannot start the installer", async () => {
   for (const [response, label, commands] of [
-    [{ probe: { os: "FreeBSD" } }, "Couldn't verify a supported host", 1],
+    [{ probe: { os: "FreeBSD" } }, "Couldn't verify a supported host", 2],
     [{ probe: { arch: "riscv64" } }, "No Deck build for this system", 1],
     [{ probeResult: { code: -1, stdout: "os=Linux\narch=x86_64\n" } }, "Couldn't verify a supported host", 1],
   ]) {
