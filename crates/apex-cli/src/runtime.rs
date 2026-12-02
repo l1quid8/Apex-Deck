@@ -272,8 +272,24 @@ fn submit(s: &mut AppState, client: &Option<Client>, data: &Path, tx: &mpsc::Sen
         return;
     }
     let parsed = parse_input(&s.editor.text);
+    match &parsed {
+        ParsedInput::Command { key, args } if ordinary && matches!(key.as_str(), "remote" | "rc") => {
+            if !args.is_empty() {
+                s.notice = format!("/{key} takes no arguments");
+                return;
+            }
+            record_input(s, data);
+            s.editor.take();
+            match crate::remote::menu_for_host() {
+                Ok(out) => { apply_outcome(s, out); }
+                Err(error) => s.notice = error,
+            }
+            return;
+        }
+        _ => {}
+    }
     let is_diff = matches!(&parsed, ParsedInput::Command { key, .. } if key == "diff");
-    let independent = matches!(parsed,ParsedInput::Command{key,..} if matches!(key.as_str(),"threads"|"help"|"agents"|"usage"|"stop"|"new"|"diff"|"remote"|"rc"));
+    let independent = matches!(parsed,ParsedInput::Command{key,..} if matches!(key.as_str(),"threads"|"help"|"agents"|"usage"|"stop"|"new"|"diff"));
     if s.busy && !independent {
         s.notice =
             "A submission is still pending. Esc can stop active work; /threads switches threads."
@@ -745,6 +761,25 @@ mod request_tests {
     use super::*;
     use crate::terminal::{handle_event, Intent};
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn host_pairing_opens_from_an_assistant_task_without_dispatching_a_room_command() {
+        let data = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&data).unwrap();
+        let mut state = AppState::default();
+        state.select("task".into());
+        state.rooms.insert("task".into(), json!({"assistantTaskId": "active-task"}));
+        state.busy = true;
+        state.editor.insert("/rc");
+        let (tx, mut rx) = mpsc::channel(1);
+
+        submit(&mut state, &None, &data, &tx);
+
+        assert!(state.menu.unwrap().title.contains("all Apex threads"));
+        assert!(state.busy);
+        assert!(rx.try_recv().is_err());
+        std::fs::remove_dir_all(data).unwrap();
+    }
     #[test]
     fn old_diff_completions_do_not_reopen_the_dismissed_view() {
         let mut state = AppState::default();
@@ -1056,7 +1091,7 @@ pub async fn run(args: Args) -> Result<(), String> {
         Guard::restore();
         old(info);
     }));
-    let _guard = Guard::enter().map_err(|e| e.to_string())?;
+    let mut guard = Some(Guard::enter().map_err(|e| e.to_string())?);
     let mut terminal =
         Terminal::new(CrosstermBackend::new(io::stdout())).map_err(|e| e.to_string())?;
     let mut s = AppState::default();
@@ -1083,22 +1118,27 @@ pub async fn run(args: Args) -> Result<(), String> {
                 s.notice = crate::remote::SSH_SETUP.into();
             } else if command == "remote-desktop" {
                 s.notice = crate::remote::DESKTOP_SETUP.into();
-            } else if command == "remote-pair" || command == "remote-enable-pair" {
-                if command == "remote-enable-pair" {
-                    let Some(client) = client.as_ref() else { s.notice = "Backend disconnected.".into(); continue; };
-                    if let Err(error) = client.request("remote_set", json!({"enabled": true})).await {
-                        s.notice = error;
-                        continue;
-                    }
+            } else if command == "remote-pair" {
+                let Some(client) = client.as_ref() else { s.notice = "Backend disconnected.".into(); continue; };
+                if let Err(error) = crate::remote::enable_if_needed(client).await {
+                    s.notice = error;
+                    continue;
                 }
                 drop(events.take());
-                Guard::restore();
-                let result = crate::remote::pair(&args.data).await;
-                let guard = Guard::enter().map_err(|e| e.to_string())?;
-                std::mem::forget(guard);
+                drop(guard.take());
+                let shutdown = async {
+                    #[cfg(unix)] { terminate.recv().await; }
+                    #[cfg(not(unix))] std::future::pending::<()>().await;
+                };
+                let result = crate::remote::pair(&args.data, shutdown).await;
+                s.notice = match result {
+                    Ok(Some(message)) => message,
+                    Ok(None) => break,
+                    Err(error) => error,
+                };
+                guard = Some(Guard::enter().map_err(|e| e.to_string())?);
                 terminal.clear().map_err(|e| e.to_string())?;
                 events = Some(EventStream::new());
-                s.notice = result.unwrap_or_else(|error| error);
             } else if command.starts_with("login ") {
                 let words:Vec<_>=command.split_whitespace().collect();
                 let provider=words.get(1).copied().unwrap_or("");let method=words.get(2).copied().unwrap_or("reuse");
@@ -1110,9 +1150,9 @@ pub async fn run(args: Args) -> Result<(), String> {
                 // Release the event reader as well as raw mode so the official
                 // provider process is the sole owner of terminal input.
                 drop(events.take());
-                Guard::restore();
+                drop(guard.take());
                 let result=crate::provider_setup::login(provider,words.get(2).copied(),&crate::provider_setup::Store::for_data(&args.data,provider)).await;
-                let guard=Guard::enter().map_err(|e|e.to_string())?;std::mem::forget(guard);
+                guard=Some(Guard::enter().map_err(|e|e.to_string())?);
                 terminal.clear().map_err(|e|e.to_string())?;events=Some(EventStream::new());
                 s.notice=match result {Ok(message)=>message,Err(error)=>error};dirty=true;
             } else {
