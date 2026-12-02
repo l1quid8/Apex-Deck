@@ -1,7 +1,7 @@
 //! Runtime scheduling, separate from the durable room. A slot serializes one
 //! participant; the transcript lock is held only for request/settle phases.
 mod delegation;
-use delegation::{Delegations, DelegatedAssignment};
+use delegation::{AssignedWorkers, DelegatedAssignment, Delegations};
 use crate::room::{progress_event, RoomApprover};
 use crate::{
     Access, ApprovalDesk, ChangeRecord, Participant, ParticipantId, Progress, Room, RoomEvent, Speaker,
@@ -95,6 +95,7 @@ pub struct TurnBatch {
     checkout: Arc<Mutex<Option<crate::WriteLease>>>,
     human_dispatch: bool,
     assignment: Option<DelegatedAssignment>,
+    assigned_workers: AssignedWorkers,
     sequential: bool,
     limit: Option<usize>,
     pending: Arc<AtomicUsize>,
@@ -152,7 +153,17 @@ impl TurnBatch {
     }
     /// Whether this chain asked for interactive-answer guidance.
     pub fn answers(&self) -> bool { self.answers }
-    pub fn client_message_id(&self) -> Option<&str> { self.client_message_id.as_deref() }
+    /// Only the original post owns finalization of the client's receipt.
+    /// Worker replies use the same ID internally for transcript correlation.
+    pub fn client_message_id(&self) -> Option<&str> {
+        if self.is_delegated() { None } else { self.client_message_id.as_deref() }
+    }
+    pub fn is_delegated(&self) -> bool { self.assignment.is_some() }
+    /// Host takes this acknowledgment before running a child and sends its
+    /// persistence result. Direct core callers acknowledge on provider settlement.
+    pub fn take_delegation_completion(&mut self) -> Option<oneshot::Sender<Result<(), String>>> {
+        self.assignment.as_mut()?.completion.take()
+    }
 }
 impl Drop for TurnBatch {
     fn drop(&mut self) {
@@ -766,6 +777,7 @@ impl ConcurrentRoom {
             checkout: Arc::default(),
             human_dispatch: false,
             assignment: None,
+            assigned_workers: AssignedWorkers::default(),
             sequential,
             limit,
             pending: self.pending.clone(),
@@ -798,7 +810,13 @@ impl ConcurrentRoom {
             }
         }
     }
-    pub async fn run(&self, mut batch: TurnBatch, sink: Sink<'_>) {
+    pub async fn run(&self, batch: TurnBatch, sink: Sink<'_>) {
+        if let Err(error) = self.run_with_delegations(batch, sink).await {
+            sink(RoomEvent::Failed { id: ParticipantId::new("deck"), error });
+        }
+    }
+
+    pub async fn run_with_delegations(&self, mut batch: TurnBatch, sink: Sink<'_>) -> Result<(), String> {
         let mut assigned_request = self.prepare_delegated_request(&mut batch).await;
         let mut hops = 0;
         loop {
@@ -965,11 +983,19 @@ impl ConcurrentRoom {
                 })
                 .collect();
         }
+        // All source tickets have settled, so no more children may be added.
+        // Keep this batch busy until their checkpoints finish. Release the
+        // checkout first, and take the transcript mutex only after the wait.
+        batch.checkout = Arc::default();
+        let finished = batch.assigned_workers.finish().await;
+        let completion = batch.take_delegation_completion();
         let _room = self.room.lock().await;
         drop(batch);
         if !self.busy() {
             sink(RoomEvent::Idle);
         }
+        if let Some(completion) = completion { let _ = completion.send(finished.clone()); }
+        finished
     }
     async fn admit_writer(&self, ticket: &Ticket, batch: &TurnBatch, prepared: Option<Prepared>) -> Option<Prepared> {
         let Some(gate) = &self.write_gate else { return prepared; };

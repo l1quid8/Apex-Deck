@@ -1931,16 +1931,32 @@ impl Host {
         Ok(accepted)
     }
 
-    pub(crate) async fn run_batch(self: &Arc<Self>, id: &str, handle: &RoomHandle, batch: TurnBatch) -> Result<(), String> {
+    pub(crate) async fn run_batch(self: &Arc<Self>, id: &str, handle: &RoomHandle, mut batch: TurnBatch) -> Result<(), String> {
+        // The originating post owns its receipt through the last worker's save.
+        let completion = batch.take_delegation_completion();
+        let result = self.run_and_checkpoint_batch(id, handle, batch).await;
+        if let Some(completion) = completion {
+            let _ = completion.send(result.clone());
+        }
+        result
+    }
+
+    async fn run_and_checkpoint_batch(self: &Arc<Self>, id: &str, handle: &RoomHandle, batch: TurnBatch) -> Result<(), String> {
         let _maintenance = self.maintenance.enter()?;
         let _chain = Chain::start(&self.chains);
         let client_message_id = batch.client_message_id().map(str::to_owned);
+        let delegated = batch.is_delegated();
         let error = Mutex::new(None);
         let batch = batch.with_reply_decisions(self.reply_suggestions.mode() != crate::reply_suggestions::Mode::Off);
         // Unattended Read turns may emit ordinary text only. The saved profile
         // can be Full and must never lend its Git authority to a print reply.
         let allow_receipts = batch.access_override().is_none();
-        handle.runtime.run(batch, &self.turn_sink_with_receipts(id, handle, &error, allow_receipts)).await;
+        let descendants = handle.runtime.run_with_delegations(
+            batch, &self.turn_sink_with_receipts(id, handle, &error, allow_receipts),
+        ).await;
+        if let Err(why) = descendants {
+            error.lock().unwrap().get_or_insert(why);
+        }
         if let Some(request_id) = client_message_id.as_deref() {
             // A failed provider-progress save leaves the durable ID owned but
             // interrupted; it can never dispatch again under the same ID.
@@ -1955,6 +1971,7 @@ impl Host {
         }
         saved?;
         if let Some(why) = error.into_inner().unwrap() { return Err(why); }
+        if delegated { return Ok(()); }
         if !handle.runtime.busy() && !handle.deleted.load(Ordering::SeqCst) {
             if let Some(cwd) = handle.context.cwd.clone() {
                 let (snapshots, thread, seq) = (Arc::clone(&self.snapshots), id.to_string(), handle.checkpoint.lock().unwrap().snapshot.transcript.len());
@@ -1977,10 +1994,11 @@ impl Host {
         // only worked out for replies nothing has overtaken.
         let revision = handle.observation_revision.load(Ordering::SeqCst);
         let answers = batch.answers();
+        let delegated = batch.is_delegated();
         self.runtime.spawn(async move {
             match host.run_batch(&id, &handle, batch).await {
                 Err(error) => host.room_event(&id, RoomEvent::Failed { id: ParticipantId::new("storage"), error }),
-                Ok(()) if !handle.busy() => crate::next_steps::suggest(Arc::clone(&host), id, handle, revision, answers),
+                Ok(()) if !delegated && !handle.busy() => crate::next_steps::suggest(Arc::clone(&host), id, handle, revision, answers),
                 Ok(()) => {}
             }
         });
@@ -4113,7 +4131,6 @@ impl Host {
             &|event| self.publish_committed_post(&room, &handle, event),
         ).await?;
         if let Some(batch) = batch {
-            handle.observation_revision.fetch_add(1, Ordering::SeqCst);
             self.run_batch_in_background(room, handle.clone(), batch);
             Ok(format!("Assignment accepted for {target}. You can continue your work."))
         } else {

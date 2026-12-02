@@ -4,6 +4,30 @@ use super::*;
 
 type Checkout = Arc<Mutex<Option<crate::WriteLease>>>;
 
+/// All accepted children of one original post, across its concurrent speakers.
+/// Host can acknowledge each child after its final checkpoint. Dropping a
+/// child before acknowledgment interrupts the original post.
+#[derive(Clone, Default)]
+pub(super) struct AssignedWorkers {
+    completions: Arc<Mutex<Vec<oneshot::Receiver<Result<(), String>>>>>,
+}
+
+impl AssignedWorkers {
+    fn register(&self) -> oneshot::Sender<Result<(), String>> {
+        let (sender, receiver) = oneshot::channel();
+        self.completions.lock().unwrap().push(receiver);
+        sender
+    }
+
+    pub(super) async fn finish(&self) -> Result<(), String> {
+        let workers = std::mem::take(&mut *self.completions.lock().unwrap());
+        for result in futures::future::join_all(workers).await {
+            result.map_err(|_| "An assigned worker stopped before completing its turn.".to_owned())??;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Delegations {
     turns: Arc<Mutex<HashMap<ParticipantId, ActiveTurn>>>,
@@ -20,10 +44,13 @@ struct ActiveTurn {
     answers: bool,
     generated_ui: GeneratedUiCapability,
     assigned: HashMap<ParticipantId, String>,
+    workers: AssignedWorkers,
+    reply_to_client_message: Option<String>,
 }
 
 pub(super) struct DelegatedAssignment {
     source_done: Ready,
+    pub(super) completion: Option<oneshot::Sender<Result<(), String>>>,
 }
 
 pub(super) struct TurnGuard {
@@ -115,6 +142,8 @@ impl ConcurrentRoom {
                 answers: batch.answers,
                 generated_ui: batch.generated_ui,
                 assigned: HashMap::new(),
+                workers: batch.assigned_workers.clone(),
+                reply_to_client_message: batch.client_message_id.clone(),
             },
         );
         request.delegation_turn = Some(token.clone());
@@ -230,7 +259,9 @@ impl ConcurrentRoom {
         batch.hop_seqs.push(message.seq);
         batch.assignment = Some(DelegatedAssignment {
             source_done: active.source_done.clone(),
+            completion: Some(active.workers.register()),
         });
+        batch.client_message_id = active.reply_to_client_message.clone();
         batch.checkout = active.checkout.clone();
         batch.write_owner = active.write_owner.clone();
         batch.generated_ui = active.generated_ui;

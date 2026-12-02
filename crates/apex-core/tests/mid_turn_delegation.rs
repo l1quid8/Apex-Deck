@@ -193,6 +193,88 @@ fn distinct_assignments_start_both_workers_before_the_orchestrator_returns() {
 }
 
 #[test]
+fn a_receipted_post_keeps_its_workers_replies_and_finishes_with_the_last_worker() {
+    check_receipted_post(Ok(()));
+}
+
+#[test]
+fn a_failed_delegated_checkpoint_reaches_the_original_post() {
+    check_receipted_post(Err("reviewer checkpoint failed".into()));
+}
+
+fn check_receipted_post(reviewer_checkpoint: Result<(), String>) {
+    const RECEIPT: &str = "mobile-work-1";
+    let (lead, release_lead) = HeldAgent::new("lead");
+    let (builder, release_builder) = HeldAgent::new("builder");
+    let (reviewer, release_reviewer) = HeldAgent::new("reviewer");
+    let other = Arc::new(ScriptedParticipant::new("other", &[]));
+    let runtime =
+        room(vec![lead.clone(), builder, reviewer, other], TurnPolicy::Mention, &CheckoutWriteGate::new());
+    let mut pool = LocalPool::new();
+    let (root, record) = pool
+        .run_until(runtime.begin_client_post(
+            "@lead split the work",
+            None,
+            RECEIPT.into(),
+            false,
+            None,
+            &|_| Ok(()),
+            &|_| {},
+        ))
+        .unwrap();
+    assert_eq!(record.state, apex_core::ClientMessageState::Running);
+    let unrelated = pool.run_until(runtime.begin_turn(vec![ParticipantId::new("other")], Some(0))).unwrap();
+    let (finish, mut finished) = oneshot::channel();
+    let room = runtime.clone();
+    pool.spawner()
+        .spawn_local(async move {
+            let outcome = room.run_with_delegations(root.unwrap(), &|_| {}).await;
+            finish.send(outcome).unwrap();
+        })
+        .unwrap();
+    let turn = lead.started_request(&mut pool).delegation_turn.unwrap();
+    let mut start_child = |target, assignment| {
+        let mut child = delegate(&runtime, &lead, &turn, target, assignment, &|_| Ok(())).unwrap().unwrap();
+        assert_eq!(child.client_message_id(), None, "only the root batch may finalize the receipt");
+        let checkpoint = child.take_delegation_completion().unwrap();
+        start(&mut pool, &runtime, child);
+        checkpoint
+    };
+    let builder_saved = start_child("@builder", "Compile the parser");
+    let reviewer_saved = start_child("@reviewer", "Review the settings");
+    release_lead.send("Work assigned.".into()).unwrap();
+    pool.run_until_stalled();
+    assert!(finished.try_recv().unwrap().is_none(), "both workers are still running");
+    release_builder.send("Parser compiled.".into()).unwrap();
+    pool.run_until_stalled();
+    builder_saved.send(Ok(())).unwrap();
+    pool.run_until_stalled();
+    assert!(finished.try_recv().unwrap().is_none(), "the reviewer is still running");
+    release_reviewer.send("Settings reviewed.".into()).unwrap();
+    pool.run_until_stalled();
+    assert!(finished.try_recv().unwrap().is_none(), "the reviewer's checkpoint is still pending");
+    reviewer_saved.send(reviewer_checkpoint.clone()).unwrap();
+    pool.run_until_stalled();
+    let result = finished.try_recv().unwrap().expect("an unrelated turn cannot hold the receipt");
+    assert_eq!(result, reviewer_checkpoint);
+    drop(unrelated);
+
+    let snapshot = runtime.room().try_lock().unwrap().snapshot();
+    let record = &snapshot.client_messages[RECEIPT];
+    for (speaker, text) in
+        [("lead", "Work assigned."), ("builder", "Parser compiled."), ("reviewer", "Settings reviewed.")]
+    {
+        let reply = snapshot
+            .transcript
+            .iter()
+            .find(|m| m.speaker == Speaker::Bot(ParticipantId::new(speaker)) && m.text == text)
+            .unwrap();
+        assert_eq!(reply.reply_to_client_message_id.as_deref(), Some(RECEIPT));
+        assert!(record.reply_seqs.contains(&reply.seq), "{speaker}'s reply is missing from the receipt");
+    }
+}
+
+#[test]
 fn rejected_delegations_do_not_persist_or_reserve_a_recipient() {
     let (lead, release_lead) = HeldAgent::new("lead");
     let (worker, release_worker) = HeldAgent::new("worker");
