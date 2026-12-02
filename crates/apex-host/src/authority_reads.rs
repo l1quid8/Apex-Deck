@@ -3,7 +3,7 @@ use std::{
     collections::HashMap,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, OnceLock, RwLock, RwLockWriteGuard, Weak},
+    sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak},
 };
 
 type SharedResult = Result<Vec<u8>, (io::ErrorKind, String)>;
@@ -27,6 +27,10 @@ fn poisoned() -> io::Error {
 
 impl ReadGate {
     pub(crate) fn read(&self, load: impl FnOnce() -> io::Result<Vec<u8>>) -> io::Result<Vec<u8>> {
+        blocking_document_io(|| self.read_shared(load))
+    }
+
+    fn read_shared(&self, load: impl FnOnce() -> io::Result<Vec<u8>>) -> io::Result<Vec<u8>> {
         let admission = self.admission.lock().map_err(|_| poisoned())?;
         let _access = self.access.read().map_err(|_| poisoned())?;
         drop(admission);
@@ -67,13 +71,27 @@ impl ReadGate {
         }
     }
 
-    pub(crate) fn write(&self) -> io::Result<RwLockWriteGuard<'_, ()>> {
+    pub(crate) fn write<T>(&self, save: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         // A waiting writer holds admission so new readers cannot extend
         // its wait on platforms whose RwLock favors readers.
-        let admission = self.admission.lock().map_err(|_| poisoned())?;
-        let access = self.access.write().map_err(|_| poisoned())?;
-        drop(admission);
-        Ok(access)
+        blocking_document_io(|| {
+            let admission = self.admission.lock().map_err(|_| poisoned())?;
+            let _access = self.access.write().map_err(|_| poisoned())?;
+            drop(admission);
+            save()
+        })
+    }
+}
+
+// The installed broker can be waiting for this daemon's hello while a document
+// operation waits for the broker. Let Tokio schedule that hello on another
+// worker, including while this caller waits for a concurrent reader or writer.
+fn blocking_document_io<T>(operation: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    if Handle::try_current().is_ok_and(|handle| handle.runtime_flavor() == RuntimeFlavor::MultiThread) {
+        tokio::task::block_in_place(operation)
+    } else {
+        operation()
     }
 }
 
@@ -97,6 +115,27 @@ mod tests {
         thread,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn daemon_can_answer_while_a_protected_read_waits_for_the_broker() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (reply, received) = mpsc::channel();
+        runtime.block_on(async {
+            let read = tokio::spawn(async move {
+                ReadGate::default().read(|| {
+                    started.send(()).unwrap();
+                    received.recv_timeout(Duration::from_secs(2)).map_err(io::Error::other)?;
+                    Ok(vec![1])
+                })
+            });
+            waiting.await.unwrap();
+            // The probe's reply must run on the executor before the broker
+            // can finish the protected read that is occupying its caller.
+            tokio::spawn(async move { reply.send(()) }).await.unwrap().unwrap();
+            assert_eq!(read.await.unwrap().unwrap(), vec![1]);
+        });
+    }
 
     #[test]
     fn overlapping_reads_issue_one_request_and_later_reads_fetch_again() {
@@ -146,11 +185,11 @@ mod tests {
         assert!(gate.access.try_write().is_err());
         release.send(()).unwrap();
         assert_eq!(reader.join().unwrap(), vec![1]);
-        {
-            let _write = gate.write().unwrap();
+        gate.write(|| {
             value.store(2, Ordering::SeqCst);
             assert!(gate.access.try_read().is_err());
-        }
+            Ok(())
+        }).unwrap();
         assert_eq!(gate.read(|| Ok(vec![value.load(Ordering::SeqCst) as u8])).unwrap(), vec![2]);
     }
 
@@ -170,8 +209,10 @@ mod tests {
         let writer_gate = gate.clone();
         let writer_value = value.clone();
         let writer = thread::spawn(move || {
-            let _write = writer_gate.write().unwrap();
-            writer_value.store(2, Ordering::SeqCst);
+            writer_gate.write(|| {
+                writer_value.store(2, Ordering::SeqCst);
+                Ok(())
+            }).unwrap()
         });
         let deadline = Instant::now() + Duration::from_secs(5);
         while gate.admission.try_lock().is_ok() {
