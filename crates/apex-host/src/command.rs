@@ -719,6 +719,9 @@ impl Host {
             // A connection that reached this machine without a receipt (SSH,
             // the WebSocket token, the local socket) is told what would work.
             SearchOpen {} => return Err(if caller.session.is_some() { crate::search::SEARCH_NEEDS_PAIRING } else { crate::search::SEARCH_REFUSED }.into()),
+            ProjectTriageFeedback { .. } | ProjectTriageQueue { .. } | ProjectTriageDiff { .. } | ProjectTriageReview { .. } if caller.session.is_some() => {
+                return Err(crate::triage::TRIAGE_NEEDS_PAIRING.into())
+            }
             command if needs_receipt(&command)? => return Err("A protected provenance receipt from the installed Apex UI is required; local socket and CLI access do not establish human origin.".into()),
             command => command,
         };

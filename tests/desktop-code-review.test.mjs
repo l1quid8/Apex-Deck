@@ -133,11 +133,13 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     // The host behind an already-loaded empty queue turns out to predate Code Review.
     await run("window.oldHost = true");
     await click('[aria-label="Refresh pull requests"]');
-    await until("document.querySelector('.code-review [role=alert]')?.textContent === 'This Mac needs an Apex Deck update to use Code Review.'");
+    // LOCAL_HOST_NAME: "This PC" on Windows.
+    const outdated = (process.platform === "win32" ? "This PC" : "This Mac") + " needs an Apex Deck update to use Code Review.";
+    await until("document.querySelector('.code-review [role=alert]')?.textContent === " + JSON.stringify(outdated));
     assert.equal(await run("!!document.querySelector('.code-review .cr-empty')"), false);
     await click('[aria-label="More for Empty"]');
     assert.equal(await run("document.querySelector('[data-key=code-review]').disabled"), true);
-    assert.equal(await run("document.querySelector('[data-key=code-review]').title"), "This Mac needs an Apex Deck update to use Code Review.");
+    assert.equal(await run("document.querySelector('[data-key=code-review]').title"), outdated);
     await dismissMenu();
     await run("window.oldHost = false");
     await click('[aria-label="Close Code Review"]');

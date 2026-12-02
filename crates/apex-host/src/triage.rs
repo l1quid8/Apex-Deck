@@ -10,6 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
+/// Code Review runs under the host's GitHub sign-in, so it needs the app's
+/// receipt or a paired device. An SSH connection reaches the host as a plain
+/// socket session and can prove neither; the app matches this wording.
+pub const TRIAGE_NEEDS_PAIRING: &str =
+    "Code Review needs this machine paired. This connection cannot prove the Apex Deck app is asking.";
+
 /// Serialize project review decisions before acquiring either checkout or room locks.
 #[derive(Default)]
 pub(crate) struct TriageState {
@@ -645,6 +651,25 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn socket_session_without_receipt_is_told_to_pair() {
+        use crate::command::{Caller, Command};
+        let data = tempfile::tempdir().unwrap();
+        let host = Host::new(crate::HostPaths { data: data.path().to_owned(), downloads: None }, tokio::runtime::Handle::current());
+        let ssh = || Caller { capability: apex_core::GeneratedUiCapability::Unsupported, session: Some(Arc::from("ssh")), cancel: None };
+        let root = data.path().display().to_string();
+        let commands = [
+            Command::ProjectTriageQueue { root: root.clone() },
+            Command::ProjectTriageDiff { root: root.clone(), repository: "o/r".into(), number: 1, base_head: None, head: "a".repeat(40) },
+            Command::from_json(json!({"cmd": "project_triage_review", "args": {"root": root, "repository": "o/r", "number": 1, "head": "a".repeat(40), "event": "COMMENT", "body": "x"}})).unwrap(),
+        ];
+        for command in commands {
+            assert_eq!(host.call_from(command, ssh()).await.unwrap_err(), TRIAGE_NEEDS_PAIRING);
+        }
+        // In-process callers keep the generic receipt refusal.
+        assert!(host.call(Command::ProjectTriageQueue { root: data.path().display().to_string() }).await.unwrap_err().contains("protected provenance receipt"));
+    }
 
     fn pull() -> Pull {
         serde_json::from_value(json!({
