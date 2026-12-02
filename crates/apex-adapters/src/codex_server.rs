@@ -682,6 +682,7 @@ struct TurnApprover<'a> {
 
 #[async_trait::async_trait]
 impl Approver for TurnApprover<'_> {
+    fn read_only_review(&self) -> bool { self.inner.read_only_review() }
     fn stop_on_approval(&self) -> bool { self.inner.stop_on_approval() }
     fn print_scope(&self) -> Option<&apex_core::PrintScope> { self.inner.print_scope() }
     fn stopped(&self) -> bool { self.inner.stopped() }

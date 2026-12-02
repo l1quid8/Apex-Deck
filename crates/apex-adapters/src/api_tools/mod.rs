@@ -188,9 +188,16 @@ impl<'a> Turn<'a> {
     pub fn new(tools: &'a ToolBox, access: Access, plan: bool, own: Access, approver: &'a dyn Approver, progress: ProgressSink<'a>) -> Self {
         // Review permissions belong to this turn, including child Code Mode calls.
         let review = approver.read_only_review();
-        let (access, own, plan) = if review { (Access::Read, Access::Read, false) } else { (access, own, plan) };
-        // Leave ordinary MCP clients on the room folder across turns.
-        let servers = if review || tools.computer_only || approver.print_scope().is_some() { vec![] } else { tools.mcp.servers(tools.env.cwd.as_deref(), Some(own)) };
+        let access = if review { Access::Read } else { access };
+        let plan = plan && !review;
+        // Plan mode can resume the saved access after approval. A scoped Read
+        // turn has no such transition and must also use Read for its children.
+        let own = if !plan && access == Access::Read { Access::Read } else { own };
+        let servers = if review || tools.computer_only || approver.print_scope().is_some() {
+            Vec::new()
+        } else {
+            tools.mcp.servers(tools.env.cwd.as_deref(), Some(own))
+        };
         if !servers.is_empty() {
             let menu: Vec<apex_core::server_request::ToolServer> = servers.iter().map(|s| s.name.clone().into()).collect();
             progress(Progress::ToolServers(&menu));
@@ -1307,6 +1314,9 @@ done
         };
         let ordinary = Turn::new(&tools, Access::Full, false, Access::Full, &NoApprover, &progress);
         assert_eq!(ordinary.servers.len(), 2);
+        let scoped = Turn::new(&tools, Access::Read, false, Access::Full, &NoApprover, &progress);
+        assert_eq!(scoped.own, Access::Read);
+        assert_eq!(scoped.servers.iter().map(|server| server.name.as_str()).collect::<Vec<_>>(), ["personal-stdio"]);
         let review = Turn::new(&tools, Access::Read, false, Access::Full, &Review, &progress).with_computer(Some(&computer));
         assert_eq!((review.access, review.own), (Access::Read, Access::Read));
         assert!(review.servers.is_empty() && !review.trusted_computer);

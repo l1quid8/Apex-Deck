@@ -78,10 +78,21 @@ struct ModelOnlyRefusal {
 impl ModelOnlyRefusal {
     fn block(&self) { self.blocked.store(true,Ordering::SeqCst); self.wake.notify_one(); }
 }
-struct RefuseNative(std::sync::Arc<ModelOnlyRefusal>);
+struct RefuseNative {
+    refusal: std::sync::Arc<ModelOnlyRefusal>,
+    review: bool,
+}
 #[async_trait]
 impl Approver for RefuseNative {
-    async fn decide(&self,_action:ProposedAction)->Decision { self.0.block(); Decision::Reject }
+    fn read_only_review(&self) -> bool { self.review }
+    fn stop_on_approval(&self) -> bool { self.review }
+    fn access_denied(&self, _action: ProposedAction) {
+        if self.review { self.refusal.block(); }
+    }
+    async fn decide(&self, _action: ProposedAction) -> Decision {
+        self.refusal.block();
+        Decision::Reject
+    }
 }
 
 /// A participant backed by a command-line tool.
@@ -1151,7 +1162,7 @@ impl Participant for CliParticipant {
             let mut scoped=self.clone();
             scoped.native_guarded=true;
             let refusal=std::sync::Arc::new(ModelOnlyRefusal::default());
-            let deny=RefuseNative(refusal.clone());
+            let deny = RefuseNative { refusal: refusal.clone(), review: self.review_scoped };
             let progress=|event:Progress<'_>| {
                 let native=match event {
                     Progress::Work(step)=>step.kind!=apex_core::work_steps::StepKind::Thinking,

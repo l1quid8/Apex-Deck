@@ -149,6 +149,9 @@ async fn reviewer_commands_dispatch_once_to_the_selected_model_in_linked_and_ded
     let (repo, host, base, head) = review_project();
     let path = repo.root();
     let root = path.to_str().unwrap();
+    // Make a personal-server definition visible to an ordinary Full profile
+    // on every CI host. A review cannot advertise it to the model.
+    std::fs::write(path.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"fixture-mcp","args":[]}}}"#).unwrap();
     let (url, mut requests, server) = serve_reviewer(head.clone()).await;
     let profile = |id: &str, model: &str| {
         serde_json::from_value::<ParticipantConfig>(json!({
@@ -224,7 +227,7 @@ async fn reviewer_commands_dispatch_once_to_the_selected_model_in_linked_and_ded
         let tool_names: Vec<_> = provider["tools"].as_array().into_iter().flatten()
             .filter_map(|tool| tool["function"]["name"].as_str()).collect();
         if number == 7 { assert!(tool_names.contains(&"read_file")); }
-        assert!(tool_names.iter().all(|name| !matches!(*name, "mcp_call" | "mcp_list_tools" | "write_file" | "run_command")));
+        assert!(tool_names.iter().all(|name| !matches!(*name, "mcp_call" | "mcp_list_tools" | "write_file" | "run_command")), "unexpected tools on PR #{number}: {tool_names:?}");
         let prompt = provider["messages"]
             .as_array()
             .unwrap()
