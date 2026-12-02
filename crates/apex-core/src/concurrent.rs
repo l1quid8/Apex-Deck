@@ -77,6 +77,12 @@ struct Ticket {
     origin: Option<(String, Arc<AtomicBool>, bool)>,
     copy_preflight: Option<Result<PathBuf, String>>,
 }
+impl Ticket {
+    /// Copy creation and the room's device grants belong to ordinary room turns.
+    fn uses_room_capabilities(&self) -> bool {
+        self.review_profile.is_none() && self.grant.is_none()
+    }
+}
 impl Drop for Ticket {
     fn drop(&mut self) {
         if let Some(release) = self.release.take() {
@@ -822,7 +828,7 @@ impl ConcurrentRoom {
                     // keep roster order and share this batch's lease, without
                     // competing for the room-local editor reservation.
                     let (writers, readers): (Vec<_>, Vec<_>) = tickets.into_iter().zip(prepared).enumerate()
-                        .partition(|(_, (_, prepared))| prepared.as_ref().is_none_or(|(participant, request, _, _)| {
+                        .partition(|(_, (ticket, prepared))| ticket.review_profile.is_none() && prepared.as_ref().is_none_or(|(participant, request, _, _)| {
                             request.access != Some(Access::Read)
                                 || (request.plan && batch.access_override != Some(Access::Read) && participant.config().access != Access::Read)
                         }));
@@ -834,7 +840,7 @@ impl ConcurrentRoom {
                         let mut admitted = Vec::with_capacity(writers.len());
                         for (index, (mut ticket, prepared)) in writers {
                             let prepared = self.admit_writer(&ticket, &batch, &mut write_lease, prepared).await;
-                            if ticket.grant.is_none()
+                            if ticket.uses_room_capabilities()
                                 && self.room.lock().await.configs().len() > 1
                                 && prepared.as_ref().is_some_and(|(participant, request, _, _)| {
                                     !request.plan
@@ -885,7 +891,7 @@ impl ConcurrentRoom {
                 } else {
                     let mut scheduled: Vec<_> = tickets.into_iter().zip(prepared).collect();
                     for (ticket, prepared) in &mut scheduled {
-                        if ticket.grant.is_none()
+                        if ticket.uses_room_capabilities()
                             && self.room.lock().await.configs().len() > 1
                             && prepared.as_ref().is_some_and(|(participant, request, _, _)| {
                                 !request.plan
@@ -1114,6 +1120,7 @@ impl ConcurrentRoom {
             // The review has a fixed Read ceiling for its entire lifetime.
             request.access = Some(Access::Read);
             request.plan = false;
+            request.computer = None;
             let mut profile = expected.clone();
             profile.access = Access::Read;
             request.system = self.room.lock().await.turn_system(&profile, answers, generated_ui, false);
@@ -1138,7 +1145,7 @@ impl ConcurrentRoom {
             request.system.push_str(context);
             if *read_only { request.access = Some(Access::Read); request.plan = true; }
         }
-        let existing_active_copy = if ticket.grant.is_none() && !request.plan && request.access != Some(Access::Read) {
+        let existing_active_copy = if ticket.uses_room_capabilities() && !request.plan && request.access != Some(Access::Read) {
             if let Some(provider) = &self.copies {
                 provider.active_copy(&ticket.id).await
             } else {
@@ -1154,7 +1161,7 @@ impl ConcurrentRoom {
         let mut copy_refused: Option<String> = None;
         let existing_active_copy = match existing_active_copy {
             Some(grant) => Some(grant),
-            None if ticket.grant.is_none() && !request.plan && request.access != Some(Access::Read) => match &self.copies {
+            None if ticket.uses_room_capabilities() && !request.plan && request.access != Some(Access::Read) => match &self.copies {
                 Some(provider) if self.room.lock().await.configs().len() > 1 => {
                     let copy_result = match ticket.copy_preflight.take() {
                         Some(result) => result,
@@ -1290,7 +1297,7 @@ impl ConcurrentRoom {
             }
         }
         let effective_access = if request.plan { Access::Read } else { request.access.unwrap_or(participant.config().access) };
-        let _turn_lease = if ticket.grant.is_some() { None } else if let Some(hook) = &self.turn_lifecycle {
+        let _turn_lease = if !ticket.uses_room_capabilities() { None } else if let Some(hook) = &self.turn_lifecycle {
             hook.start(&ticket.id, &mut request, effective_access).await
         } else { None };
         if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
@@ -1534,6 +1541,51 @@ mod tests {
             }).await;
             assert!(failure.load(Ordering::SeqCst));
             assert!(replacement.requests().is_empty());
+        });
+    }
+
+    #[test]
+    fn review_never_enters_copy_preflight_or_registers_a_device_lease() {
+        struct RoomCapabilities;
+        impl CopyProvider for RoomCapabilities {
+            fn copy_for<'a>(&'a self, _: &'a ParticipantId) -> BoxFuture<'a, Result<PathBuf, String>> {
+                panic!("read-only review requested a writable copy")
+            }
+            fn active_copy<'a>(&'a self, _: &'a ParticipantId) -> BoxFuture<'a, Option<CopyGrant>> {
+                panic!("read-only review inspected writable copies")
+            }
+            fn turn_finished<'a>(&'a self, _: &'a ParticipantId, _: bool, _: Arc<AtomicBool>) -> BoxFuture<'a, ()> {
+                panic!("read-only review finished a writable copy")
+            }
+        }
+        impl TurnLifecycleHook for RoomCapabilities {
+            fn start<'a>(&'a self, _: &'a ParticipantId, _: &'a mut TurnRequest, _: Access) -> BoxFuture<'a, Option<Box<dyn Send>>> {
+                panic!("read-only review entered the device lifecycle")
+            }
+        }
+
+        futures::executor::block_on(async {
+            for (shared_gate, sequential) in [(false, false), (true, false), (true, true)] {
+                let mut profile = crate::testing::ScriptedParticipant::new("reviewer", &["Checked"]).config().clone();
+                profile.access = Access::Full;
+                let bot = Arc::new(crate::testing::ScriptedParticipant::from_config(profile.clone()));
+                let builder = Arc::new(crate::testing::ScriptedParticipant::new("builder", &[]));
+                let room = Room::new(vec![bot.clone(), builder], RoomOptions::default());
+                let mut runtime = ConcurrentRoom::new(room)
+                    .with_copies(Arc::new(RoomCapabilities))
+                    .with_turn_lifecycle(Arc::new(RoomCapabilities));
+                if shared_gate {
+                    runtime = runtime.with_write_gate(crate::CheckoutWriteGate::new(), None);
+                }
+                let mut batch = runtime.begin_turn(vec![profile.id.clone()], Some(0)).await.unwrap()
+                    .read_only_review(profile, "Review the patch");
+                batch.sequential = sequential;
+                runtime.run(batch, &|_| {}).await;
+                let requests = bot.requests();
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].access, Some(Access::Read));
+                assert!(requests[0].computer.is_none());
+            }
         });
     }
 

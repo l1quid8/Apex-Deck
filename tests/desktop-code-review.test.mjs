@@ -36,7 +36,8 @@ function installFixture(backend) {
         checkDetails: window.checkDetails ?? { total: 4, passed: 4, failed: 0, firstFailedName: null },
         mergeState: "CLEAN", needsAttention: true,
         additions: 1, deletions: 0, author: "builder", workflow: { ...checkout, phase, pr: 7, detail: "" } };
-      if (window.dedicated) item.reviewRequests = [{ roomId: "new-review", reviewerName: "Negron", status: "passed" }];
+      if (window.dedicated === "work") item.title = "Dedicated Work review";
+      if (window.dedicated) item.reviewRequests = [{ roomId: window.dedicated === "work" ? "new-work-review" : "new-review", reviewerName: "Negron", status: "passed" }];
       if (window.reviewRequired) {
         item.mergeState = "BLOCKED";
         item.review = "APPROVED"; // Another reviewer has approved; the viewer may still submit a review.
@@ -45,7 +46,7 @@ function installFixture(backend) {
       return { repository: checkout.repo, items: [item], truncated: false };
     }
     if (cmd === "chat_list" && window.dedicated) return { rooms: [{
-      id: "new-review", kind: "chat", title: "Review PR #7", participants: [], updatedAt: Date.now(),
+      id: window.dedicated === "work" ? "new-work-review" : "new-review", kind: window.dedicated === "work" ? "work" : "chat", cwd: "/fixture/Deck", title: "Review PR #7", participants: [], updatedAt: Date.now(),
     }] };
     if (cmd === "project_triage_reviewers") return { reviewers: [
       { id: "thread:builder", name: "Builder", provider: "Codex", model: "GPT", linked: true, eligible: false, reason: "Built this revision", destination: "Group chat" },
@@ -173,5 +174,13 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     await until("document.querySelector('.cr-review-receipt')?.textContent.includes('Review passed')");
     await click(".cr-review-receipt button");
     await until("document.querySelector('[data-pane-id=new-review]')?.getAttribute('aria-label') === 'Chat: Review PR #7'");
+    await click('[aria-label="Close Review PR #7"]');
+    await run("window.dedicated = 'work'");
+    await click('[aria-label="More for Deck"]');
+    await click(menu);
+    await click('[aria-label="Refresh pull requests"]');
+    await until("document.querySelector('.cr-content h2')?.textContent === 'Dedicated Work review'");
+    await click(".cr-review-receipt button");
+    await until("document.querySelector('[data-pane-id=new-work-review]') && !document.querySelector('.code-review')");
   `, { plugins: [fixture] });
 });

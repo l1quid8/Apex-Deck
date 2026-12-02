@@ -166,7 +166,8 @@ fn capability(
             }
         }
     }
-    if kind.is_chat() {
+    let model_only_cli = matches!(config.backend, Backend::Agent { .. }) && !native_agy(config);
+    if kind.is_chat() || model_only_cli {
         apex_adapters::curator_profile_ok(config, agents::login_path().as_deref())?;
     }
     Ok(())
@@ -500,12 +501,17 @@ impl Host {
             head: head.into(),
             reviewer_id: reviewer_id.into(),
         };
-        if let Some(summary) = self
-            .review_requests
-            .get(&key)?
-            .and_then(|known| known.summary())
-        {
-            return Ok(json!(summary));
+        if let Some(known) = self.review_requests.get(&key)? {
+            if let Some(summary) = known.summary() {
+                if self.store.room_deleted(&known.room_id)? {
+                    return Err("This review was already requested. Its thread was permanently deleted.".into());
+                }
+                self.require_not_trashed(&known.room_id)?;
+                return Ok(json!(summary));
+            }
+        }
+        if let Backend::OpenAiCompatible { base_url, api_key_env, model } = &reviewer.config.backend {
+            apex_adapters::check_review_model(base_url, api_key_env.as_deref(), model).await?;
         }
         let endpoint = format!("repos/{repo}/compare/{base}...{head}");
         let (patch, truncated) = self
@@ -536,6 +542,7 @@ impl Host {
             reviewer.config.id.as_str(),
             &reviewer.name,
             body,
+            &self.store.deleted_threads()?.into_iter().collect(),
         )?;
         if request.dedicated {
             self.prepare_review_room(&request, &reviewer)?;
@@ -591,6 +598,7 @@ impl Host {
         if request.dedicated {
             selected.access = Access::Read;
         }
+        self.review_requests.begin_delivery(&request.client_id)?;
         self.room_client_post_keeping_default(
             request.room_id.clone(),
             prompt(&request, &patch),

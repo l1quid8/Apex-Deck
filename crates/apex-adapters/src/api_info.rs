@@ -340,6 +340,17 @@ pub async fn model(base_url: &str, api_key_env: Option<&str>, id: &str) -> Optio
     models(base_url, api_key_env).await.ok()?.into_iter().find(|model| model.id == id)
 }
 
+/// Venice routes text, image and video models through the same saved profile
+/// type. Resolve the selected model before accepting a review into a room.
+pub async fn check_review_model(base_url: &str, api_key_env: Option<&str>, id: &str) -> Result<(), String> {
+    if !is_venice(base_url) { return Ok(()); }
+    match model(base_url, api_key_env, id).await.map(|model| model.kind) {
+        Some(ModelKind::Text) => Ok(()),
+        Some(_) => Err("Choose a text model for code review.".into()),
+        None => Err(format!("Could not verify {id} is a text model on Venice. Refresh the model list and try again.")),
+    }
+}
+
 /// What kind of model `id` is, from the last list fetched, however old.
 /// None until the list has been fetched once. For decisions that can't
 /// wait for the network, such as who a message goes to.
@@ -501,6 +512,38 @@ mod tests {
             {"id":"seedance-2-5-us-image-to-video-private","type":"video","model_spec":{"name":"Seedance 2.5 US","constraints":{"model_type":"image-to-video","aspect_ratios":["16:9"],"resolutions":["720p"],"durations":["5s"],"audio":true,"audio_configurable":true}}},
             {"id":"wan-2-5-image-to-video","type":"video","model_spec":{"name":"Wan 2.5","constraints":{"model_type":"image-to-video","aspect_ratios":[],"resolutions":["720p"],"durations":["5s"],"audio":false,"audio_configurable":false}}}
         ] })
+    }
+
+    #[tokio::test]
+    async fn review_checks_only_the_selected_venice_text_model() {
+        let base = "https://api.venice.ai/fixture/review";
+        let mut catalog = venice_media();
+        catalog["data"].as_array_mut().unwrap().push(json!({"id":"text-fixture","type":"text"}));
+        let key = (base.to_owned(), String::new());
+        let cache = CACHE.get_or_init(Default::default);
+        cache.lock().unwrap().insert(key.clone(), (Instant::now(), parse_models(&catalog)));
+        assert!(check_review_model(base, None, "text-fixture").await.is_ok());
+        struct Review;
+        #[async_trait::async_trait]
+        impl apex_core::Approver for Review {
+            fn read_only_review(&self) -> bool { true }
+            async fn decide(&self, _: apex_core::ProposedAction) -> apex_core::Decision {
+                panic!("A media job must never ask for approval during review");
+            }
+        }
+        use apex_core::Participant;
+        for id in ["flux-2-max", "seedance-2-5-us-text-to-video-private"] {
+            assert!(check_review_model(base, None, id).await.unwrap_err().contains("text model"));
+            let config = serde_json::from_value(json!({
+                "id":"reviewer","display_name":"Reviewer","backend":{"kind":"open_ai_compatible","base_url":base,"model":id}
+            })).unwrap();
+            let bot = crate::OpenAiCompatParticipant::new(config);
+            let error = bot.respond_with_approvals(apex_core::TurnRequest::default(), &|_| {}, &Review).await.unwrap_err();
+            assert!(error.to_string().contains("Choose a text model"), "{error}");
+        }
+        assert!(check_review_model(base, None, "missing").await.unwrap_err().contains("Could not verify"));
+        cache.lock().unwrap().remove(&key);
+        assert!(check_review_model("http://localhost.invalid", None, "private-text").await.is_ok());
     }
 
     #[test]

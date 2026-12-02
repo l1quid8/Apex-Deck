@@ -6,7 +6,7 @@ use crate::thread_git::{marker, Marker};
 use apex_core::{Message, ParticipantConfig, Speaker};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -32,7 +32,11 @@ impl ReviewKey {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ReviewStatus {
-    Reserved,
+    Preparing,
+    // Older reservations did not distinguish a pending room creation from a
+    // post that may already have reached its room.
+    #[serde(alias = "reserved")]
+    Dispatching,
     Requested,
     Passed,
 }
@@ -59,10 +63,12 @@ pub(crate) struct ReviewSummary {
 
 impl ReviewRequest {
     pub(crate) fn summary(&self) -> Option<ReviewSummary> {
-        (self.status != ReviewStatus::Reserved).then(|| ReviewSummary {
-            room_id: self.room_id.clone(),
-            reviewer_name: self.reviewer_name.clone(),
-            status: self.status,
+        matches!(self.status, ReviewStatus::Requested | ReviewStatus::Passed).then(|| {
+            ReviewSummary {
+                room_id: self.room_id.clone(),
+                reviewer_name: self.reviewer_name.clone(),
+                status: self.status,
+            }
         })
     }
 }
@@ -125,23 +131,36 @@ impl ReviewLedger {
         participant: &str,
         reviewer_name: &str,
         focus: &str,
+        deleted_rooms: &HashSet<String>,
     ) -> Result<ReviewRequest, String> {
         let _guard = self.gate.lock().map_err(|e| e.to_string())?;
         let mut doc = self.read()?;
-        if let Some(existing) = doc.requests.iter().find(|r| r.key == key) {
-            return Ok(existing.clone());
+        let prior_index = doc.requests.iter().position(|r| r.key == key);
+        if let Some(index) = prior_index {
+            let prior = &doc.requests[index];
+            if !deleted_rooms.contains(&prior.room_id) {
+                return Ok(prior.clone());
+            }
+            if !prior.dedicated || prior.status != ReviewStatus::Preparing {
+                return Err("The review thread was deleted after dispatch began. Choose a different reviewer for this commit.".into());
+            }
         }
         let room_id = match linked_room {
             Some(room) => room.to_owned(),
-            None => match doc
-                .requests
-                .iter()
-                .find(|r| r.dedicated && r.key.shares_dedicated_room(&key))
-            {
+            None => match doc.requests.iter().rev().find(|r| {
+                r.dedicated
+                    && r.key.shares_dedicated_room(&key)
+                    && !deleted_rooms.contains(&r.room_id)
+            }) {
                 Some(prior) => prior.room_id.clone(),
                 None => new_id("review-room-")?,
             },
         };
+        if let Some(index) = prior_index {
+            doc.requests[index].room_id = room_id;
+            self.save(&doc)?;
+            return Ok(doc.requests[index].clone());
+        }
         let request = ReviewRequest {
             key,
             room_id,
@@ -150,11 +169,28 @@ impl ReviewLedger {
             participant: participant.into(),
             reviewer_name: reviewer_name.into(),
             focus: focus.trim().into(),
-            status: ReviewStatus::Reserved,
+            status: ReviewStatus::Preparing,
         };
         doc.requests.push(request.clone());
         self.save(&doc)?;
         Ok(request)
+    }
+
+    /// From here on a retry must use this same room, even if the host dies
+    /// between the room committing its delivery and our acknowledgement.
+    pub(crate) fn begin_delivery(&self, client_id: &str) -> Result<(), String> {
+        let _guard = self.gate.lock().map_err(|e| e.to_string())?;
+        let mut doc = self.read()?;
+        let request = doc
+            .requests
+            .iter_mut()
+            .find(|r| r.client_id == client_id)
+            .ok_or("This review request does not exist.")?;
+        if request.status == ReviewStatus::Preparing {
+            request.status = ReviewStatus::Dispatching;
+            self.save(&doc)?;
+        }
+        Ok(())
     }
 
     /// Room acceptance can race the first agent reply. A late acceptance
@@ -167,7 +203,10 @@ impl ReviewLedger {
             .iter_mut()
             .find(|r| r.client_id == client_id)
             .ok_or("This review request does not exist.")?;
-        if request.status != ReviewStatus::Reserved {
+        if matches!(
+            request.status,
+            ReviewStatus::Requested | ReviewStatus::Passed
+        ) {
             return Ok(request.clone());
         }
         request.status = ReviewStatus::Requested;
@@ -209,7 +248,10 @@ impl ReviewLedger {
                 && r.room_id == room
                 && r.participant == speaker.as_str()
                 && r.key.head == sha
-                && r.status != ReviewStatus::Passed
+                && matches!(
+                    r.status,
+                    ReviewStatus::Dispatching | ReviewStatus::Requested
+                )
                 && r.key.reviewer_id
                     == crate::triage_review_dispatch::option_id((!r.dedicated).then_some(room), by)
         }) {
@@ -282,7 +324,14 @@ mod tests {
 
     fn reserve(ledger: &ReviewLedger, key: ReviewKey, room: Option<&str>) -> ReviewRequest {
         ledger
-            .reserve(key, room, "reviewer", "Reviewer", "check retries")
+            .reserve(
+                key,
+                room,
+                "reviewer",
+                "Reviewer",
+                "check retries",
+                &HashSet::new(),
+            )
             .unwrap()
     }
 
@@ -331,6 +380,7 @@ mod tests {
                 "changed",
                 "Different",
                 "other focus",
+                &HashSet::new(),
             )
             .unwrap();
         assert_eq!(retry, requests[0]);
@@ -402,6 +452,8 @@ mod tests {
             None,
         );
         assert_eq!(current.room_id, old.room_id);
+        ledger.begin_delivery(&old.client_id).unwrap();
+        ledger.begin_delivery(&current.client_id).unwrap();
         let good = reply(&current);
         let config = reviewer("one");
         ledger
@@ -528,10 +580,57 @@ mod tests {
         let ledger = ReviewLedger::new(folder.path());
         let path = crate::authority_file::fixture_path(&ledger.path);
         std::fs::write(&path, "incomplete document").unwrap();
-        assert!(ledger.reserve(key(), None, "r", "Reviewer", "").is_err());
+        assert!(ledger
+            .reserve(key(), None, "r", "Reviewer", "", &HashSet::new())
+            .is_err());
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "incomplete document"
+        );
+    }
+
+    #[test]
+    fn deleted_rooms_are_replaced_only_before_a_post_could_have_been_delivered() {
+        let folder = tempfile::tempdir().unwrap();
+        let ledger = ReviewLedger::new(folder.path());
+        let waiting = reserve(&ledger, key(), None);
+        let mut deleted = HashSet::from([waiting.room_id.clone()]);
+        let next = |key, rooms: &HashSet<String>| {
+            ledger.reserve(key, None, "reviewer", "Reviewer", "changed", rooms)
+        };
+        let replacement = next(key(), &deleted).unwrap();
+        assert_ne!(waiting.room_id, replacement.room_id);
+        assert_eq!(waiting.client_id, replacement.client_id);
+        assert_eq!(waiting.focus, replacement.focus);
+        ledger.begin_delivery(&replacement.client_id).unwrap();
+        deleted.insert(replacement.room_id.clone());
+        assert!(next(key(), &deleted)
+            .unwrap_err()
+            .contains("after dispatch began"));
+        ledger.accepted(&replacement.client_id).unwrap();
+        assert!(next(key(), &deleted).is_err());
+        let advanced = ReviewKey {
+            head: "e".repeat(40),
+            ..key()
+        };
+        let fresh = next(advanced.clone(), &deleted).unwrap();
+        assert!(!deleted.contains(&fresh.room_id));
+        assert_eq!(next(advanced, &deleted).unwrap(), fresh);
+        assert_eq!(
+            next(
+                ReviewKey {
+                    head: "f".repeat(40),
+                    ..key()
+                },
+                &deleted
+            )
+            .unwrap()
+            .room_id,
+            fresh.room_id
+        );
+        assert_eq!(
+            serde_json::from_str::<ReviewStatus>(r#""reserved""#).unwrap(),
+            ReviewStatus::Dispatching
         );
     }
 }

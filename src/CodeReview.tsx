@@ -4,7 +4,7 @@ import { Diff } from "./ApprovalCard";
 import { actOnWorkflow } from "./replyDecision";
 import { ReviewActionButton } from "./ReplyDecisionCard";
 import { refreshAfterReview, refreshReview, useReviewQueue } from "./reviewQueue";
-import { triageDiff, triageFeedback, triageReview, type TriageDiff, type TriagePull } from "./triageApi";
+import { triageDiff, triageFeedback, triageReview, type TriageDiff, type TriagePull, type TriageReviewRequest } from "./triageApi";
 import { TriageReviewerPicker } from "./TriageReviewerPicker";
 import { GitMergeControls } from "./ThreadGitActions";
 import "./codeReview.css";
@@ -158,6 +158,10 @@ const FilePatch = memo(function FilePatch({ patch, first, partial, mobile }: { p
   </details>;
 });
 
+function sameReviewer(a: TriageReviewRequest, b: TriageReviewRequest) {
+  return a.roomId === b.roomId && a.reviewerName === b.reviewerName;
+}
+
 function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pick<Props, "backend" | "cwd" | "onOpenRoom" | "mobile"> & { repo: string; pr: TriagePull; current: boolean }) {
   const [loaded, setLoaded] = useState<{ head: string; base: string; diff: TriageDiff } | null>(null);
   const diff = loaded?.head === pr.head && loaded?.base === pr.baseHead ? loaded.diff : null;
@@ -166,10 +170,20 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
   const [mode, edit] = useState<ReviewEvent | "FEEDBACK" | null>(null);
   const [body, setBody] = useState("");
   const [status, setStatus] = useState("");
-  const [accepted, setAccepted] = useState<{ head: string; base: string; request: NonNullable<TriagePull["reviewRequests"]>[number] } | null>(null);
-  const requests = [...(pr.reviewRequests ?? [])];
-  if (accepted?.head === pr.head && accepted.base === pr.baseHead && !requests.some(row =>
-    row.roomId === accepted.request.roomId && row.reviewerName === accepted.request.reviewerName)) requests.push(accepted.request);
+  const revisionKey = JSON.stringify([pr.baseHead, pr.head]);
+  const [accepted, setAccepted] = useState<{ revision: string; rows: TriageReviewRequest[] }>({ revision: revisionKey, rows: [] });
+  const requests = pr.reviewRequests ?? [];
+  const optimistic = accepted.revision === revisionKey ? accepted.rows.filter(request =>
+    !requests.some(confirmed => sameReviewer(confirmed, request))) : [];
+  useEffect(() => {
+    const confirmed = pr.reviewRequests;
+    if (!confirmed?.length) return;
+    setAccepted(previous => {
+      if (previous.revision !== revisionKey) return previous;
+      const rows = previous.rows.filter(row => !confirmed.some(request => sameReviewer(row, request)));
+      return rows.length === previous.rows.length ? previous : { revision: revisionKey, rows };
+    });
+  }, [revisionKey, pr.reviewRequests]);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
   const drafts = draftsFor(backend);
@@ -258,11 +272,15 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
         </div>}
         {mode ? <><button disabled={busy} onClick={() => edit(null)}>Back</button><button className="primary" disabled={busy || !reviewed || !body.trim() || (mode === "FEEDBACK" && (!linked || flow?.fix_requested))} onClick={() => void submit(mode)}>{mode === "COMMENT" ? "Post comment" : mode === "FEEDBACK" ? "Send to agent" : "Request changes"}</button></> : <>
           {!mobile && <button disabled={busy} onClick={() => compose("COMMENT")}>Comment</button>}
-          <TriageReviewerPicker key={JSON.stringify([pr.baseHead, pr.head])} backend={backend} cwd={cwd} repository={repo} pr={pr}
+          <TriageReviewerPicker key={revisionKey} backend={backend} cwd={cwd} repository={repo} pr={pr}
             mobile={mobile} disabled={busy || !reviewed} note={note}
             onNote={value => { setNote(value); drafts.set(noteKey, value); }}
             onAccepted={request => {
-              setAccepted({ head: pr.head, base: pr.baseHead, request }); drafts.delete(noteKey); setNote("");
+              setAccepted(previous => ({
+                revision: revisionKey,
+                rows: [...(previous.revision === revisionKey ? previous.rows.filter(row => !sameReviewer(row, request)) : []), request],
+              }));
+              drafts.delete(noteKey); setNote("");
               void refreshAfterReview(backend, cwd);
             }} />
           {!pr.viewerIsAuthor && <button disabled={busy} onClick={() => compose("REQUEST_CHANGES")}>Request changes</button>}
@@ -278,7 +296,7 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
           {!pr.viewerIsAuthor && <ReviewActionButton className={linked && !gitBlocked ? "secondary" : "primary"} disabled={busy || !reviewed} onClick={() => void submit("APPROVE")}>Approve</ReviewActionButton>}
         </>}
       </div>
-      {requests.map((request, index) => <div className="cr-review-receipt" key={index}>
+      {[...requests, ...optimistic].map((request, index) => <div className="cr-review-receipt" key={index}>
         <span>{request.status === "passed" ? "Review passed" : "Review requested"} · {request.reviewerName}</span>
         {onOpenRoom && <button onClick={() => onOpenRoom(request.roomId)}>Open review thread ↗</button>}
       </div>)}

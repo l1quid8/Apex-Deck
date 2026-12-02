@@ -1964,15 +1964,18 @@ impl Host {
             else { room.finish_client_message(request_id); }
         }
         let saved = self.checkpoint_room(handle, id).await;
-        if let Some(key) = client_message_id.as_deref().filter(|key| key.starts_with("triage-review-")) {
-            self.record_linked_review_pass(id, key).await?;
-        }
-        if let Some(key) = client_message_id.filter(|id| id.starts_with("triage-fix-")) {
+        if let Some(key) = client_message_id.as_deref().filter(|id| id.starts_with("triage-fix-")) {
             let _decision = self.triage.lock_room(id).await;
-            self.thread_git.finish_fix_turn(id, &key)?;
+            self.thread_git.finish_fix_turn(id, key)?;
         }
         saved?;
         if let Some(why) = error.into_inner().unwrap() { return Err(why); }
+        if let Some(key) = client_message_id.as_deref().filter(|key| key.starts_with("triage-review-")) {
+            // A GitHub outage during the optional workflow update must still let the room go idle.
+            if let Err(why) = self.record_linked_review_pass(id, key).await {
+                eprintln!("[apex-deck] could not apply linked review to the Git workflow in {id}: {why}");
+            }
+        }
         if !handle.runtime.busy() && !handle.deleted.load(Ordering::SeqCst) {
             if let Some(cwd) = handle.context.cwd.clone() {
                 let (snapshots, thread, seq) = (Arc::clone(&self.snapshots), id.to_string(), handle.checkpoint.lock().unwrap().snapshot.transcript.len());

@@ -158,7 +158,8 @@ async fn reviewer_commands_dispatch_once_to_the_selected_model_in_linked_and_ded
         .unwrap()
     };
     let builder = profile("Builder", "builder-model");
-    let reviewer = profile("Reviewer", "review-model");
+    let mut reviewer = profile("Reviewer", "review-model");
+    reviewer.access = apex_core::Access::Full;
     host.session_save(json!({"profiles":[reviewer.clone()]}))
         .unwrap();
     host.room_create(
@@ -220,6 +221,10 @@ async fn reviewer_commands_dispatch_once_to_the_selected_model_in_linked_and_ded
             .unwrap()
             .unwrap();
         assert_eq!(provider["model"], "review-model");
+        let tool_names: Vec<_> = provider["tools"].as_array().into_iter().flatten()
+            .filter_map(|tool| tool["function"]["name"].as_str()).collect();
+        if number == 7 { assert!(tool_names.contains(&"read_file")); }
+        assert!(tool_names.iter().all(|name| !matches!(*name, "mcp_call" | "mcp_list_tools" | "write_file" | "run_command")));
         let prompt = provider["messages"]
             .as_array()
             .unwrap()
@@ -288,6 +293,86 @@ async fn reviewer_commands_dispatch_once_to_the_selected_model_in_linked_and_ded
     let items = queue["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
     assert!(items.iter().all(|pr| pr.get("reviewRequests").is_none()));
+    host.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dedicated_dispatch_respects_trash_and_recovers_a_deleted_destination() {
+    use crate::triage_review_ledger::ReviewKey;
+    let (repo, host, base, head) = review_project();
+    let root = repo.root().canonicalize().unwrap();
+    let (url, mut calls, server) = serve_reviewer(head.clone()).await;
+    let reviewer: ParticipantConfig = serde_json::from_value(json!({
+        "id":"Reviewer", "display_name":"Reviewer",
+        "backend":{"kind":"open_ai_compatible","base_url":url,"model":"review-model"}
+    }))
+    .unwrap();
+    host.session_save(json!({"profiles": [reviewer.clone()]}))
+        .unwrap();
+    let reviewer_id = crate::triage_review_dispatch::option_id(None, &reviewer);
+    let key = ReviewKey {
+        project: root.to_str().unwrap().into(),
+        repository: "test/repo".into(),
+        number: 8,
+        base_head: base.clone(),
+        head: "c".repeat(40),
+        reviewer_id: reviewer_id.clone(),
+    };
+    // This review belongs to the previous head. The current one will first
+    // try to reuse its room, which the person has put in Trash.
+    let old = host
+        .review_requests
+        .reserve(key, None, "Reviewer", "Reviewer", "", &Default::default())
+        .unwrap();
+    host.room_create(
+        old.room_id.clone(),
+        vec![reviewer],
+        RoomOptions::default(),
+        Some(root.display().to_string()),
+    )
+    .unwrap();
+    host.review_requests.accepted(&old.client_id).unwrap();
+    host.room_set_trashed(old.room_id.clone(), true).unwrap();
+    let args = json!({"root":root, "repository":"test/repo", "number":8, "head": head,
+        "baseHead": base, "reviewer": reviewer_id, "body":"Review this change."});
+    let dispatch = || wire(&host, "project_triage_dispatch_review", args.clone());
+    assert!(dispatch()
+        .await
+        .unwrap_err()
+        .to_lowercase()
+        .contains("trash"));
+    assert!(calls.try_recv().is_err());
+    assert!(host
+        .store
+        .chat_meta(&old.room_id)
+        .unwrap()
+        .unwrap()
+        .trashed_at
+        .is_some());
+
+    host.room_delete(old.room_id.clone()).unwrap();
+    let receipt = dispatch().await.unwrap();
+    let room = receipt["roomId"].as_str().unwrap();
+    assert_ne!(room, old.room_id);
+    assert!(host.store.room_deleted(&old.room_id).unwrap());
+    assert_eq!(dispatch().await.unwrap()["roomId"], room);
+    tokio::time::timeout(Duration::from_secs(10), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while host.room_is_busy(room) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // This commit was delivered. Its room's deletion cannot replay the same
+    // request in another room.
+    host.room_delete(room.to_owned()).unwrap();
+    assert!(dispatch().await.unwrap_err().contains("already requested"));
+    assert!(calls.try_recv().is_err());
+    server.abort();
     host.shutdown();
 }
 
@@ -369,6 +454,7 @@ printf '%s\n' '{reply}'
         )
         .unwrap();
 
+    let initial_worktrees = git(repo.root(), &["worktree", "list", "--porcelain"]);
     let mut linked_request = Value::Null;
     for number in [7, 8] {
         let mut args = json!({"root":root,"repository":"test/repo","number":number,"baseHead":base,"head":head});
@@ -425,6 +511,8 @@ printf '%s\n' '{reply}'
                     .transcript
             )
         });
+        assert_eq!(git(repo.root(), &["worktree", "list", "--porcelain"]), initial_worktrees);
+        assert!(git(repo.root(), &["for-each-ref", "refs/apex-copies/"]).is_empty());
         let argv = std::fs::read_to_string(home.join("review-args")).unwrap();
         let args: Vec<_> = argv.lines().collect();
         assert!(!args.contains(&"--dangerously-skip-permissions"));

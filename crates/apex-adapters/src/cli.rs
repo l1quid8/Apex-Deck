@@ -106,6 +106,7 @@ pub struct CliParticipant {
     tools_disabled: bool,
     /// Set only by the progress/approval guard around a model-only turn.
     native_guarded: bool,
+    review_scoped: bool,
     mcp_disabled: bool,
     isolation: Option<std::sync::Arc<crate::gateway_sandbox::Isolation>>,
     processes: Registry,
@@ -126,7 +127,7 @@ pub struct CliParticipant {
 
 impl CliParticipant {
     pub fn new(config: ParticipantConfig) -> Self {
-        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, code_mode: None, code_mode_cancel: Default::default() }
+        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, review_scoped: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, code_mode: None, code_mode_cancel: Default::default() }
     }
 
     /// Start a conversation turn with tools disabled at both the CLI and
@@ -163,6 +164,37 @@ impl CliParticipant {
         !self.tools_disabled && !self.mcp_disabled && self.isolation.is_none()
             && self.codex_hook.as_ref().is_some_and(|p| p.is_file())
             && matches!(self.config.backend, Backend::Agent { tool: AgentTool::ClaudeCode | AgentTool::Codex, .. })
+    }
+
+    /// Every review uses a freshly scoped provider. Native Work agy has
+    /// per-invocation Read deny rules. Other routes use the talk-only adapter.
+    fn for_review(&self, request: &mut TurnRequest) -> Self {
+        let native_agy = !self.tools_disabled
+            && matches!(self.config.backend, Backend::Agent { tool: AgentTool::Gemini, .. });
+        let mut scoped = self.clone();
+        if !native_agy {
+            scoped = scoped.with_tools_disabled();
+            scoped.cwd = None;
+            request.cwd = None;
+        }
+        scoped.review_scoped = true;
+        scoped.native_guarded = false;
+        scoped.config.access = Access::Read;
+        scoped.plan = None;
+        scoped.computer = None;
+        scoped.computer_only = false;
+        scoped.deck = None;
+        scoped.codex_hook = None;
+        scoped.code_mode = None;
+        scoped.live = None;
+        scoped.attachment_roots.clear();
+        // Rebuild the provider's sandbox with this turn's permissions. A
+        // sandbox inherited from a device turn could still admit its socket.
+        scoped.isolation = None;
+        request.computer = None;
+        request.access = Some(Access::Read);
+        request.plan = false;
+        scoped
     }
 
     /// Disable personal MCP servers for a gateway turn. Unsupported backends
@@ -1102,10 +1134,13 @@ impl Participant for CliParticipant {
 
     async fn respond_with_approvals(
         &self,
-        request: TurnRequest,
+        mut request: TurnRequest,
         on_progress: ProgressSink<'_>,
         approver: &dyn Approver,
     ) -> Result<Reply, ParticipantError> {
+        if approver.read_only_review() && !self.review_scoped {
+            return self.for_review(&mut request).respond_with_approvals(request, on_progress, approver).await;
+        }
         if let Some(scope) = approver.print_scope() {
             return self.granted_claude(request, scope, on_progress, approver).await;
         }
@@ -1141,7 +1176,7 @@ impl Participant for CliParticipant {
             }
             return result.unwrap_or_else(||Err(ParticipantError::Failed("Model-only native action guard stopped the turn".into())));
         }
-        let computer = request.computer.clone().filter(|_| self.computer_only || (!self.tools_disabled && !self.mcp_disabled));
+        let computer = request.computer.clone().filter(|_| !self.review_scoped && (self.computer_only || (!self.tools_disabled && !self.mcp_disabled)));
         if computer != self.computer {
             let mut scoped=self.clone(); scoped.computer=computer;
             return scoped.respond_with_approvals(request,on_progress,approver).await;
@@ -1215,7 +1250,7 @@ impl Participant for CliParticipant {
         let (program, mut args, format) = self.command_line()?;
         // Native agy implements Work Read using per-session deny rules. The
         // standalone gemini CLI only has the separate tool-free Chat route.
-        if approver.read_only_review() && !self.tools_disabled
+        if self.review_scoped && !self.tools_disabled
             && matches!(self.config.backend, Backend::Agent { tool: AgentTool::Gemini, .. })
             && (program != "agy" || self.config.access != Access::Read)
         {
@@ -1436,6 +1471,46 @@ impl Participant for CliParticipant {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn review_discards_incoming_and_retained_computer_capabilities_before_cli_setup() {
+        use apex_core::{ComputerTurn, TurnRequest};
+        let config = serde_json::from_value(serde_json::json!({
+            "id":"codex", "display_name":"Codex", "backend":{"kind":"agent","tool":"codex"}, "access":"full"
+        })).unwrap();
+        let mut bot = super::CliParticipant::new(config).with_context(&crate::BuildContext {
+            live_sessions: true, codex_hook: Some("/fixture/codex-hook".into()),
+            ..Default::default()
+        }).with_computer_tools_only();
+        let grant = ComputerTurn { relay: "/fixture/SpikeMCP".into(), thread_id: "work".into(), participant_id: "codex".into(), token: "fixture-token".into() };
+        bot.computer = Some(grant.clone());
+        let mut request = TurnRequest { computer: Some(grant), ..Default::default() };
+        let review = bot.for_review(&mut request);
+        assert!(request.computer.is_none());
+        assert!(review.live.is_none() && !review.computer_on() && review.computer.is_none());
+        assert!(!review.computer_only && review.codex_hook.is_none() && !review.code_mode_on());
+        assert!(review.tools_disabled && review.mcp_disabled);
+        assert!(review.review_scoped);
+        assert!(bot.computer_on() && bot.live.is_some());
+    }
+
+    #[test]
+    fn linked_cli_reviews_disable_personal_mcp_for_every_model_only_provider() {
+        for tool in ["codex", "claude_code", "grok", "muse"] {
+            let config = serde_json::from_value(serde_json::json!({
+                "id":"reviewer", "display_name":"Reviewer", "backend":{"kind":"agent","tool":tool}, "access":"full"
+            })).unwrap();
+            let work = super::CliParticipant::new(config).with_context(&crate::BuildContext {
+                cwd: Some("/fixture/work".into()), live_sessions: true, ..Default::default()
+            });
+            let mut request = apex_core::TurnRequest { cwd: Some("/fixture/work".into()), ..Default::default() };
+            let review = work.for_review(&mut request);
+            assert!(review.tools_disabled && review.mcp_disabled && !review.computer_on(), "{tool}");
+            assert!(review.live.is_none() && review.cwd.is_none() && request.cwd.is_none());
+            assert_eq!(review.config.access, apex_core::Access::Read);
+            assert!(work.live.is_some() && !work.tools_disabled && !work.mcp_disabled);
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn work_review_refuses_standalone_gemini_after_agy_disappears() {
