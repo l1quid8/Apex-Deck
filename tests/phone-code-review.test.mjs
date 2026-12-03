@@ -17,7 +17,7 @@ test("phone More filters tiles and opens an attention PR on the selected machine
     import '/src/styles.css'; import '/src/phone/phone.css';
     const projects = ['local', 'server', 'empty', 'notes'].map(hostId => ({id:hostId, hostId, name:'Repo', path:'/repo'}));
     const hosts = ['local', 'server', 'empty', 'notes'].map(id => ({machine:{id, name:id}, backend:{onRoomEvent:async () => () => {},call:async (cmd, args) => {
-      if(cmd === 'project_triage_reviewers') return {reviewers:[{id:'p2',name:'Negron',provider:'Claude Code',model:'Sonnet',linked:false,eligible:true,destination:'Review PR #2'}]};
+      if(cmd === 'project_triage_reviewers') return {reviewers:[{id:'p2',name:'Negron',provider:'Claude Code',model:'Sonnet',access:'full',linked:false,eligible:true,destination:'PR #2 · Negron'}]};
       if(cmd === 'project_triage_dispatch_review') {
         window.dispatched = {id,...args};
         return {roomId:'review-2',reviewerName:'Negron',status:'requested'};
@@ -107,7 +107,7 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           assert.equal(await run(()=>document.querySelector('dialog textarea').value),'Review the locking');
           assert.ok(await run(()=>Math.abs(document.querySelector('dialog').getBoundingClientRect().bottom-innerHeight)<2));
           await run(()=>document.querySelector('.cr-reviewer-row').click());
-          assert.equal(await run(()=>document.querySelector('.cr-review-destination').textContent),'Read-only thread · Review PR #2');
+          assert.equal(await run(()=>document.querySelector('.cr-review-destination').textContent),'Project thread · PR #2 · Negron · Full access');
           await run(()=>document.querySelector('.cr-review-send').click());
           await wait(()=>document.querySelector('.cr-review-receipt button'));
           assert.deepEqual(await run(()=>window.dispatched),{id:'server',root:'/repo',repository:'owner/repo',number:2,baseHead:'def',head:'abc',reviewer:'p2',body:'Review the locking'});

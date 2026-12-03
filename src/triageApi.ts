@@ -8,9 +8,11 @@ export interface TriageReviewer {
   name: string;
   provider: string;
   model: string;
+  access?: 'read' | 'ask' | 'edits' | 'full';
   linked: boolean;
   eligible: boolean;
   reason: string | null;
+  note?: string | null;
   destination: string;
 }
 

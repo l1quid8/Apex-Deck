@@ -175,7 +175,6 @@ mod pr_watch_runtime;
 pub(crate) enum ClientTurn {
     Normal,
     Decision,
-    Review(ParticipantConfig),
 }
 
 pub struct Host {
@@ -2150,7 +2149,6 @@ impl Host {
             let batch = match mode {
                 ClientTurn::Normal => batch,
                 ClientTurn::Decision => batch.single_reply(),
-                ClientTurn::Review(profile) => batch.read_only_review(profile, crate::triage_review_dispatch::REVIEW_INSTRUCTIONS),
             };
             let batch = batch.with_answer_guidance(if voice { Some(false) } else { answers }, capability);
             if background { self.run_batch_in_background(id.clone(), handle.clone(), batch); }
