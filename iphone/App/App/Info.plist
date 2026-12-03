@@ -4,6 +4,8 @@
 <dict>
 	<key>APEXChannel</key>
 	<string>$(APP_CHANNEL)</string>
+	<key>APEXDevServerURL</key>
+	<string>$(APEX_DEV_SERVER_URL)</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Unlocks $(APP_DISPLAY_NAME) when it opens, and opens SSH sign-ins you chose to keep.</string>
 	<key>CAPACITOR_DEBUG</key>

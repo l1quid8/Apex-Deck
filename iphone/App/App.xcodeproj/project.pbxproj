@@ -359,6 +359,7 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 958DCC722DB07C7200EA8C5F /* debug.xcconfig */;
 			buildSettings = {
+				APEX_DEV_SERVER_URL = "";
 				APP_CHANNEL = stable;
 				APP_DISPLAY_NAME = "Apex Deck";
 				APP_URL_SCHEME = apexdeck;
@@ -386,6 +387,7 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = AF61B01D0000000000000001 /* build-version.xcconfig */;
 			buildSettings = {
+				APEX_DEV_SERVER_URL = "";
 				APP_CHANNEL = stable;
 				APP_DISPLAY_NAME = "Apex Deck";
 				APP_URL_SCHEME = apexdeck;
@@ -522,6 +524,7 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 958DCC722DB07C7200EA8C5F /* debug.xcconfig */;
 			buildSettings = {
+				APEX_DEV_SERVER_URL = "";
 				APP_CHANNEL = nightly;
 				APP_DISPLAY_NAME = "Deck Nightly";
 				APP_URL_SCHEME = "apexdeck-nightly";
@@ -549,6 +552,7 @@
 		A11CE1042FF0000100A11CE0 /* Release-Nightly */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				APEX_DEV_SERVER_URL = "";
 				APP_CHANNEL = nightly;
 				APP_DISPLAY_NAME = "Deck Nightly";
 				APP_URL_SCHEME = "apexdeck-nightly";
