@@ -1849,3 +1849,34 @@ fn signed_print_with_a_failed_prompt_save_keeps_only_the_spent_reservation() {
         assert!(writer.requests().is_empty());
     });
 }
+
+#[test]
+fn an_agent_added_mid_turn_can_be_reached_by_a_bot_hop() {
+    block_on(async {
+        let first = Arc::new(ScriptedParticipant::new("first", &["@second continue"]));
+        let second = Arc::new(ScriptedParticipant::new("second", &["done"]));
+        let runtime = ConcurrentRoom::new(Room::new(vec![first.clone()], RoomOptions::default()));
+        let batch = runtime.begin_post("@first go", None, &|_| {}).await.unwrap();
+        assert!(runtime.room().lock().await.add_participant(second.clone()));
+        runtime.run(batch, &|_| {}).await;
+        assert_eq!(second.requests().len(), 1, "the agent that joined mid-turn answers the hop");
+    });
+}
+
+#[test]
+fn a_room_wide_stop_keeps_an_agent_added_mid_turn_from_a_later_hop() {
+    block_on(async {
+        let first = Arc::new(ScriptedParticipant::new("first", &["@second continue"]));
+        let second = Arc::new(ScriptedParticipant::new("second", &["done"]));
+        let runtime = ConcurrentRoom::new(Room::new(vec![first.clone()], RoomOptions::default()));
+        let batch = runtime.begin_post("@first go", None, &|_| {}).await.unwrap();
+        assert!(runtime.room().lock().await.add_participant(second.clone()));
+        // Stop everything once first's reply is in, before its hop is scheduled.
+        runtime.run(batch, &|event| {
+            if matches!(&event, RoomEvent::MessageAdded { message } if matches!(&message.speaker, Speaker::Bot(id) if id.as_str() == "first")) {
+                runtime.stop(None);
+            }
+        }).await;
+        assert!(second.requests().is_empty(), "Stop covers agents that joined after the chain began");
+    });
+}
