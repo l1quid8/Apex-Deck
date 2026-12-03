@@ -134,7 +134,7 @@ mod tests {
 /// Run the host in this process and serve stdin/stdout until the client
 /// leaves. Logs go to stderr only.
 fn run_in_process(paths: HostPaths, _lock: DataLock, stdin: File, stdout: File) -> Result<(), String> {
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let runtime = crate::serve::host_runtime()?;
     runtime.block_on(async {
         let stop = signals::stop_requested()?;
         let daemon = Daemon::start(&paths, None)?;

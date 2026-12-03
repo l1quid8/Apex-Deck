@@ -37,7 +37,7 @@ pub fn run(data_dir: Option<PathBuf>, options: ServeOptions) -> Result<(), Strin
     private_folder(&paths.data)?;
     let lock = DataLock::acquire(&paths.data, &format!("apex-daemon serve (pid {})", std::process::id()))
         .map_err(|e| format!("{}: {e}", paths.data.display()))?;
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let runtime = host_runtime()?;
     let result = runtime.block_on(serve(paths, socket, options, lock));
     // Sessions of clients still connected end with the runtime.
     runtime.shutdown_background();
@@ -299,6 +299,20 @@ struct StopOnDrop(tokio::task::JoinHandle<()>);
 #[cfg(target_os = "linux")]
 impl Drop for StopOnDrop {
     fn drop(&mut self) { self.0.abort(); }
+}
+
+/// Worker stack for every task that dispatches Host commands. A room post
+/// polls the dispatcher, the room scheduler and the provider in one stack;
+/// in debug builds that chain is just over tokio's 2 MiB default.
+const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+/// The multi-thread runtime the daemon serves Host commands on.
+pub(crate) fn host_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(WORKER_STACK_BYTES)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
