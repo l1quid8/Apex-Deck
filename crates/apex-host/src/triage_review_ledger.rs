@@ -18,6 +18,12 @@ pub(crate) struct ReviewKey {
     pub base_head: String,
     pub head: String,
     pub reviewer_id: String,
+    #[serde(default)]
+    pub body_hash: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl ReviewKey {
@@ -51,6 +57,8 @@ pub(crate) struct ReviewRequest {
     pub status: ReviewStatus,
     pub dedicated: bool,
     pub focus: String,
+    #[serde(default = "default_true")]
+    pub can_pass_review: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -124,6 +132,7 @@ impl ReviewLedger {
         Ok(self.read()?.requests.into_iter().find(|r| &r.key == key))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reserve(
         &self,
         key: ReviewKey,
@@ -131,6 +140,7 @@ impl ReviewLedger {
         participant: &str,
         reviewer_name: &str,
         focus: &str,
+        can_pass_review: bool,
         deleted_rooms: &HashSet<String>,
     ) -> Result<ReviewRequest, String> {
         let _guard = self.gate.lock().map_err(|e| e.to_string())?;
@@ -170,6 +180,7 @@ impl ReviewLedger {
             reviewer_name: reviewer_name.into(),
             focus: focus.trim().into(),
             status: ReviewStatus::Preparing,
+            can_pass_review,
         };
         doc.requests.push(request.clone());
         self.save(&doc)?;
@@ -248,6 +259,7 @@ impl ReviewLedger {
                 && r.room_id == room
                 && r.participant == speaker.as_str()
                 && r.key.head == sha
+                && r.can_pass_review
                 && matches!(
                     r.status,
                     ReviewStatus::Dispatching | ReviewStatus::Requested
@@ -284,12 +296,23 @@ impl ReviewLedger {
         let _guard = self.gate.lock().map_err(|e| e.to_string())?;
         let mut reviews = QueueReviews::new();
         for request in self.read()?.requests {
-            if request.key.project == project && request.key.repository == repository {
+            if request.key.project == project
+                && request.key.repository.eq_ignore_ascii_case(repository)
+            {
                 if let Some(summary) = request.summary() {
-                    reviews
+                    let list = reviews
                         .entry((request.key.number, request.key.base_head, request.key.head))
-                        .or_default()
-                        .push(summary);
+                        .or_default();
+                    if let Some(existing) = list.iter_mut().find(|item| {
+                        item.room_id == summary.room_id
+                            && item.reviewer_name == summary.reviewer_name
+                    }) {
+                        if summary.status == ReviewStatus::Passed {
+                            existing.status = ReviewStatus::Passed;
+                        }
+                    } else {
+                        list.push(summary);
+                    }
                 }
             }
         }
@@ -319,6 +342,7 @@ mod tests {
             base_head: "a".repeat(40),
             head: "b".repeat(40),
             reviewer_id: crate::triage_review_dispatch::option_id(None, &reviewer("one")),
+            body_hash: String::new(),
         }
     }
 
@@ -330,6 +354,7 @@ mod tests {
                 "reviewer",
                 "Reviewer",
                 "check retries",
+                true,
                 &HashSet::new(),
             )
             .unwrap()
@@ -380,6 +405,7 @@ mod tests {
                 "changed",
                 "Different",
                 "other focus",
+                true,
                 &HashSet::new(),
             )
             .unwrap();
@@ -581,7 +607,7 @@ mod tests {
         let path = crate::authority_file::fixture_path(&ledger.path);
         std::fs::write(&path, "incomplete document").unwrap();
         assert!(ledger
-            .reserve(key(), None, "r", "Reviewer", "", &HashSet::new())
+            .reserve(key(), None, "r", "Reviewer", "", true, &HashSet::new())
             .is_err());
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -596,7 +622,7 @@ mod tests {
         let waiting = reserve(&ledger, key(), None);
         let mut deleted = HashSet::from([waiting.room_id.clone()]);
         let next = |key, rooms: &HashSet<String>| {
-            ledger.reserve(key, None, "reviewer", "Reviewer", "changed", rooms)
+            ledger.reserve(key, None, "reviewer", "Reviewer", "changed", true, rooms)
         };
         let replacement = next(key(), &deleted).unwrap();
         assert_ne!(waiting.room_id, replacement.room_id);
@@ -632,5 +658,55 @@ mod tests {
             serde_json::from_str::<ReviewStatus>(r#""reserved""#).unwrap(),
             ReviewStatus::Dispatching
         );
+    }
+
+    #[test]
+    fn non_independent_requests_never_pass_and_distinct_instructions_reuse_the_room() {
+        let folder = tempfile::tempdir().unwrap();
+        let ledger = ReviewLedger::new(folder.path());
+        let by = reviewer("one");
+        let first = ledger
+            .reserve(
+                ReviewKey {
+                    body_hash: "first".into(),
+                    ..key()
+                },
+                None,
+                "reviewer",
+                "Reviewer",
+                "Fix the failing checks",
+                false,
+                &HashSet::new(),
+            )
+            .unwrap();
+        ledger.accepted(&first.client_id).unwrap();
+        ledger.record_reply(&first.room_id, &reply(&first), &by).unwrap();
+        let rows = ledger.for_project("/workspace", "owner/project").unwrap();
+        assert_eq!(
+            rows[&(first.key.number, first.key.base_head.clone(), first.key.head.clone())][0].status,
+            ReviewStatus::Requested
+        );
+        let second = ledger
+            .reserve(
+                ReviewKey {
+                    body_hash: "second".into(),
+                    ..key()
+                },
+                None,
+                "reviewer",
+                "Reviewer",
+                "Now review the diff",
+                true,
+                &HashSet::new(),
+            )
+            .unwrap();
+        assert_eq!(second.room_id, first.room_id);
+        assert_ne!(second.client_id, first.client_id);
+        ledger.accepted(&second.client_id).unwrap();
+        ledger.record_reply(&second.room_id, &reply(&second), &by).unwrap();
+        let rows = ledger.for_project("/workspace", "OWNER/Project").unwrap();
+        let summaries = &rows[&(second.key.number, second.key.base_head, second.key.head)];
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].status, ReviewStatus::Passed);
     }
 }

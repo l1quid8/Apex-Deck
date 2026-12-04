@@ -49,8 +49,8 @@ function installFixture(backend) {
       id: window.dedicated === "work" ? "new-work-review" : "new-review", kind: window.dedicated === "work" ? "work" : "chat", cwd: "/fixture/Deck", title: "Review PR #7", participants: [], updatedAt: Date.now(),
     }] };
     if (cmd === "project_triage_reviewers") return { reviewers: [
-      { id: "thread:builder", name: "Builder", provider: "Codex", model: "GPT", linked: true, eligible: false, reason: "Built this revision", destination: "Group chat" },
-      { id: "thread:n", name: "Negron", provider: "Claude Code", model: "Sonnet", linked: true, eligible: true, destination: "Group chat" },
+      { id: "thread:disabled", name: "Disabled", provider: "Codex", model: "GPT", access: "read", linked: true, eligible: false, reason: "Provider disabled", destination: "Group chat" },
+      { id: "thread:n", name: "Negron", provider: "Claude Code", model: "Sonnet", access: "full", linked: true, eligible: true, destination: "Group chat" },
     ] };
     if (cmd === "project_triage_dispatch_review") {
       window.reviewDispatch = args;
@@ -125,9 +125,10 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     assert.equal(await run("document.querySelector('.cr-check').textContent"), "1 check failing · menu-pos.test");
     await click(".cr-ask-review");
     await until("document.querySelectorAll('.cr-reviewer-row').length === 2");
+    assert.equal(await run("document.querySelector('.cr-ask-review').textContent"), "Ask an Agent ▾");
     assert.ok(await run("document.querySelector('.cr-reviewer-row').disabled"));
     await click(".cr-reviewer-row:not(:disabled)");
-    assert.equal(await run("document.querySelector('.cr-review-destination').textContent"), "Linked thread · Group chat");
+    assert.equal(await run("document.querySelector('.cr-review-destination').textContent"), "Linked thread · Group chat · Full access");
     await run("document.querySelector('.cr-reviewer-picker textarea').focus()");
     await win.webContents.insertText("Check the retry");
     await click(".cr-review-send");

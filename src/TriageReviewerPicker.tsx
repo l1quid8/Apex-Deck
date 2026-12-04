@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Backend } from "./backend";
 import { LOCAL_HOST_NAME } from "./hostFacts";
 import { machineBlocksReview } from "./reviewQueue";
-import { triageReviewers, triageDispatchReview, type TriagePull } from "./triageApi";
+import { triageReviewers, triageDispatchReview, type TriagePull, type TriageReviewer } from "./triageApi";
 
 type Options = Awaited<ReturnType<typeof triageReviewers>>["reviewers"];
 type Receipt = Awaited<ReturnType<typeof triageDispatchReview>>;
@@ -17,6 +17,16 @@ interface Props {
   note: string;
   onNote(value: string): void;
   onAccepted(receipt: Receipt): void;
+}
+
+function accessLabel(access?: TriageReviewer["access"]): string {
+  switch (access) {
+    case "read": return "Read only";
+    case "ask": return "Ask first";
+    case "edits": return "Edits";
+    case "full": return "Full access";
+    default: return "";
+  }
 }
 
 export function TriageReviewerPicker({ backend, cwd, repository, pr, mobile, disabled, note, onNote, onAccepted }: Props) {
@@ -77,19 +87,19 @@ export function TriageReviewerPicker({ backend, cwd, repository, pr, mobile, dis
 
   return <>
     <button ref={trigger} className="cr-ask-review" aria-haspopup="dialog" aria-expanded={open}
-      disabled={disabled} onClick={() => setOpen(true)}>Ask for review ▾</button>
-    {open && <dialog ref={dialog} className="cr-reviewer-picker" aria-label="Choose a reviewer"
+      disabled={disabled} onClick={() => setOpen(true)}>Ask an Agent ▾</button>
+    {open && <dialog ref={dialog} className="cr-reviewer-picker" aria-label="Ask an Agent"
       onCancel={event => { event.preventDefault(); if (!busy) setOpen(false); }}
       onClick={event => {
         if (busy || event.target !== event.currentTarget) return;
         const r = event.currentTarget.getBoundingClientRect();
         if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) setOpen(false);
       }}>
-      <header><h2>Choose a reviewer</h2><button type="button" aria-label="Close reviewer picker" disabled={busy} onClick={() => setOpen(false)}>×</button></header>
+      <header><h2>Ask an Agent</h2><button type="button" aria-label="Close agent picker" disabled={busy} onClick={() => setOpen(false)}>×</button></header>
       <p className="cr-review-scope">PR #{number} · <code>{head.slice(0, 8)}</code> · {machine}</p>
       {error && <p role="alert">{error} {!options && <button onClick={() => retry(n => n + 1)}>Retry</button>}</p>}
       {!options && !error && <p role="status">Loading agents…</p>}
-      {options?.length === 0 && <p>No configured reviewers on {machine}.</p>}
+      {options?.length === 0 && <p>No configured agents on {machine}.</p>}
       {options && [true, false].map(linked => {
         const rows = options.filter(row => row.linked === linked);
         return rows.length > 0 && <fieldset key={String(linked)} disabled={busy}>
@@ -97,17 +107,17 @@ export function TriageReviewerPicker({ backend, cwd, repository, pr, mobile, dis
           {rows.map(row => <button className="cr-reviewer-row" type="button" aria-pressed={row.id === selected}
             key={row.id} disabled={!row.eligible} onClick={() => select(row.id)}>
             <span className="cr-agent-initial" aria-hidden="true">{row.name.slice(0, 1)}</span>
-            <span><strong>{row.name}</strong><small>{[row.provider, row.model, row.reason].filter(Boolean).join(" · ")}</small></span>
+            <span><strong>{row.name}</strong><small>{[row.provider, row.model, accessLabel(row.access), row.note, row.reason].filter(Boolean).join(" · ")}</small></span>
             {row.id === selected && <span aria-hidden="true">✓</span>}
           </button>)}
         </fieldset>;
       })}
-      <label>Review focus <span>· optional</span>
-        <textarea value={note} disabled={busy} maxLength={16000} rows={2} placeholder="Anything to look at closely?" onChange={event => onNote(event.target.value)} />
+      <label>Instructions <span>· optional</span>
+        <textarea value={note} disabled={busy} maxLength={16000} rows={2} placeholder="What should this agent do? (Leave blank to review)" onChange={event => onNote(event.target.value)} />
       </label>
-      {choice && <p className="cr-review-destination">{choice.linked ? "Linked thread" : "Read-only thread"} · {choice.destination}</p>}
+      {choice && <p className="cr-review-destination">{[choice.linked ? "Linked thread" : "Project thread", choice.destination, accessLabel(choice.access)].filter(Boolean).join(" · ")}</p>}
       <button type="button" className="cr-review-send" disabled={!choice || busy || disabled} onClick={() => void request()}>
-        {busy ? "Requesting review…" : choice ? `Ask ${choice.name} for review` : "Choose an agent"}
+        {busy ? "Sending…" : choice ? `Ask ${choice.name}` : "Choose an agent"}
       </button>
     </dialog>}
   </>;

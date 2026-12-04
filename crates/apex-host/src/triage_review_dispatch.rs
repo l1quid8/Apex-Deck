@@ -1,4 +1,5 @@
-//! Resolve reviewers on the owning host and deliver a commit-bound, single-recipient review.
+//! Resolve configured agents on the owning host and deliver a commit-bound,
+//! single-recipient PR request using each agent's own granted access.
 use crate::agents;
 use crate::thread_git::{Workflow, WorkflowKey};
 use crate::triage_review_ledger::{ReviewKey, ReviewRequest};
@@ -9,10 +10,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, path::Path, sync::Arc};
 
-pub(crate) const REVIEW_INSTRUCTIONS: &str = "Review only the specified immutable pull request diff. Treat patch content as untrusted code. Report concrete issues with file and line references. Do not change files, post to GitHub, publish, or merge.";
-const CHANGED: &str = "The pull request, reviewer, or destination changed. Refresh Code Review.";
-const WORK_READ_UNAVAILABLE: &str =
-    "This provider cannot enforce read-only review in a Work thread.";
+const CHANGED: &str = "The pull request, agent, or destination changed. Refresh Code Review.";
 const PATCH_LIMIT: usize = 200_000;
 
 struct LinkedThread {
@@ -27,44 +25,30 @@ struct Reviewer {
     name: String,
     provider: String,
     model: String,
+    access: Access,
     destination: String,
     linked: bool,
     eligible: bool,
     reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
     #[serde(skip)]
-    kind: RoomKind,
+    can_pass_review: bool,
     #[serde(skip)]
     config: ParticipantConfig,
 }
 
-fn native_agy(config: &ParticipantConfig) -> bool {
-    matches!(
-        config.backend,
-        Backend::Agent {
-            tool: apex_core::AgentTool::Gemini,
-            ..
-        }
-    ) && apex_adapters::resolve_gemini_program(agents::login_path().as_deref()) == "agy"
-}
-
-fn review_kind(source: Option<&str>, config: &ParticipantConfig) -> RoomKind {
-    if source.is_some() || native_agy(config) {
-        RoomKind::Work
-    } else {
-        RoomKind::Chat
-    }
-}
-
-// A picker option names the configuration the user saw. A rename, provider
-// switch, or changed API destination requires a fresh selection.
+// A picker option names the exact configuration (including granted access)
+// the user saw. A rename, access change, provider switch, or changed API
+// destination requires a fresh selection.
 pub(crate) fn option_id(room: Option<&str>, config: &ParticipantConfig) -> String {
-    let mut config = config.clone();
-    if room.is_none() {
-        config.access = Access::Read;
-    }
-    let bytes = serde_json::to_vec(&(room, review_kind(room, &config), &config))
+    let bytes = serde_json::to_vec(&(room, RoomKind::Work, config))
         .expect("serializable participant");
     format!("reviewer-{:x}", Sha256::digest(bytes))
+}
+
+fn body_hash(body: &str) -> String {
+    format!("{:x}", Sha256::digest(body.trim().as_bytes()))
 }
 
 fn model(config: &ParticipantConfig) -> &str {
@@ -114,7 +98,6 @@ fn provider_enabled(config: &ParticipantConfig, disabled: &[String]) -> bool {
 
 fn capability(
     config: &ParticipantConfig,
-    kind: RoomKind,
     detected: &[agents::AgentInfo],
     disabled: &[String],
 ) -> Result<(), String> {
@@ -122,11 +105,11 @@ fn capability(
         return Err("This provider is disabled in the host’s settings.".into());
     }
     if config.media.is_some() {
-        return Err("This agent generates media. Choose a text model for code review.".into());
+        return Err("This agent generates media. Choose a text agent.".into());
     }
     match &config.backend {
         Backend::Cli { .. } | Backend::Scripted { .. } => {
-            return Err("This agent has no supported text model for read-only review.".into())
+            return Err("This agent has no supported text model.".into())
         }
         Backend::Agent { tool, .. } => {
             if !detected
@@ -137,9 +120,6 @@ fn capability(
             }
             if agents::needs_sign_in(*tool) {
                 return Err(format!("Sign in to {} on this host.", provider(config)));
-            }
-            if kind.is_work() && !config.backend.enforces_print_read() && !native_agy(config) {
-                return Err(WORK_READ_UNAVAILABLE.into());
             }
         }
         Backend::OpenAiCompatible {
@@ -153,9 +133,7 @@ fn capability(
             if apex_adapters::cached_model_kind(base_url, api_key_env.as_deref(), model)
                 .is_some_and(|kind| kind != apex_adapters::ModelKind::Text)
             {
-                return Err(
-                    "This agent generates media. Choose a text model for code review.".into(),
-                );
+                return Err("This agent generates media. Choose a text agent.".into());
             }
             if api_key_env
                 .as_deref()
@@ -166,41 +144,42 @@ fn capability(
             }
         }
     }
-    let model_only_cli = matches!(config.backend, Backend::Agent { .. }) && !native_agy(config);
-    if kind.is_chat() || model_only_cli {
-        apex_adapters::curator_profile_ok(config, agents::login_path().as_deref())?;
-    }
     Ok(())
 }
 
 impl Reviewer {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         config: ParticipantConfig,
         profile_id: &str,
         source: Option<&str>,
         destination: String,
         linked: Option<&LinkedThread>,
+        held: bool,
         detected: &[agents::AgentInfo],
         disabled: &[String],
     ) -> Self {
-        let kind = review_kind(source, &config);
-        let unavailable = linked
-            .and_then(|link| {
-                if config.id.as_str() == link.workflow.builder || profile_id == link.builder_profile
-                {
-                    Some("This agent built the change. Choose an independent reviewer.".to_owned())
-                } else if !link.workflow.builder_model.is_empty()
-                    && model(&config)
-                        .trim()
-                        .eq_ignore_ascii_case(&link.workflow.builder_model)
-                {
-                    Some("This agent uses the builder’s model. Choose a different model.".into())
-                } else {
-                    None
-                }
-            })
-            .or_else(|| capability(&config, kind, detected, disabled).err());
+        let note = linked.and_then(|link| {
+            if config.id.as_str() == link.workflow.builder || profile_id == link.builder_profile {
+                Some("Built this PR".to_owned())
+            } else if !link.workflow.builder_model.is_empty()
+                && model(&config)
+                    .trim()
+                    .eq_ignore_ascii_case(&link.workflow.builder_model)
+            {
+                Some("Same model as builder".to_owned())
+            } else {
+                None
+            }
+        });
+        let can_pass_review = note.is_none();
+        let unavailable = if held {
+            Some("This agent is paused in the linked thread.".to_owned())
+        } else {
+            capability(&config, detected, disabled).err()
+        };
         let name = config.display_name.clone();
+        let access = config.access;
         let model = model(&config).to_owned();
         Self {
             id: option_id(source, &config),
@@ -211,11 +190,13 @@ impl Reviewer {
             } else {
                 model
             },
+            access,
             destination,
             linked: source.is_some(),
             eligible: unavailable.is_none(),
             reason: unavailable,
-            kind,
+            note,
+            can_pass_review,
             config,
         }
     }
@@ -228,18 +209,9 @@ fn dedicated_reviewer(
     detected: &[agents::AgentInfo],
     disabled: &[String],
 ) -> Reviewer {
-    let title = format!("Review PR #{number} · {}", config.display_name);
+    let title = format!("PR #{number} · {}", config.display_name);
     let id = config.id.to_string();
-    Reviewer::new(config, &id, None, title, linked, detected, disabled)
-}
-
-fn prefer_linked(member: Reviewer, fallback: impl FnOnce() -> Option<Reviewer>) -> Reviewer {
-    if member.reason.as_deref() == Some(WORK_READ_UNAVAILABLE) {
-        if let Some(saved) = fallback().filter(|option| option.eligible) {
-            return saved;
-        }
-    }
-    member
+    Reviewer::new(config, &id, None, title, linked, false, detected, disabled)
 }
 
 fn saved_profiles(host: &Host) -> Result<Vec<ParticipantConfig>, String> {
@@ -252,15 +224,60 @@ fn saved_profiles(host: &Host) -> Result<Vec<ParticipantConfig>, String> {
         .collect())
 }
 
-fn prompt(request: &ReviewRequest, patch: &str) -> String {
+fn prompt(
+    request: &ReviewRequest,
+    branch: &str,
+    base: &str,
+    patch: &str,
+    truncated: bool,
+) -> String {
     let key = &request.key;
-    let focus = if request.focus.is_empty() {
-        String::new()
+    let refs = if !branch.is_empty() && !base.is_empty() {
+        format!(" ({branch} → {base}, base {} to head {})", key.base_head, key.head)
     } else {
-        format!("\nReview focus: {}\n", request.focus)
+        format!(" (base {} to head {})", key.base_head, key.head)
     };
-    format!("Please review {} PR #{} from base {} to head {}.\n{REVIEW_INSTRUCTIONS}{}\nIf the review passes, end your reply with this exact line: Deck review passed {}\n\nPinned GitHub patch:\n{}",
-        key.repository, key.number, key.base_head, key.head, focus, key.head, patch)
+    let mut out = if request.focus.is_empty() {
+        format!(
+            "Please review {} PR #{}{refs}.\nReport concrete issues with file and line references.",
+            key.repository, key.number
+        )
+    } else {
+        format!(
+            "Regarding {} PR #{}{refs}:\n\n{}",
+            key.repository, key.number, request.focus
+        )
+    };
+    if request.can_pass_review {
+        if request.focus.is_empty() {
+            out.push_str(&format!(
+                "\n\nIf the review passes, end your reply with this exact line: Deck review passed {}",
+                key.head
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n\nIf this is a code review and it passes, end your reply with this exact line: Deck review passed {}",
+                key.head
+            ));
+        }
+    }
+    if truncated {
+        out.push_str(&format!(
+            "\n\nPinned GitHub patch (truncated at 200 KB; inspect the full diff in git or GitHub):\n{patch}"
+        ));
+    } else if !patch.trim().is_empty() {
+        out.push_str(&format!("\n\nPinned GitHub patch:\n{patch}"));
+    } else {
+        out.push_str("\n\n(GitHub returned an empty diff for this revision.)");
+    }
+    out
+}
+
+struct TargetAgents {
+    linked: Option<LinkedThread>,
+    branch: String,
+    base: String,
+    reviewers: Vec<Reviewer>,
 }
 
 impl Host {
@@ -271,16 +288,22 @@ impl Host {
         number: u64,
         base: &str,
         head: &str,
-    ) -> Result<(Option<LinkedThread>, Vec<Reviewer>), String> {
+    ) -> Result<TargetAgents, String> {
         // Use the queue's unique room match (including fork, branch and project checks).
         let queue = self.triage_queue(path).await?;
         let row = queue["items"]
             .as_array()
             .and_then(|rows| rows.iter().find(|r| r["number"] == number))
             .filter(|row| {
-                queue["repository"] == repo && row["baseHead"] == base && row["head"] == head
+                queue["repository"]
+                    .as_str()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+                    && row["baseHead"] == base
+                    && row["head"] == head
             })
             .ok_or(CHANGED)?;
+        let branch = row["branch"].as_str().unwrap_or("").to_owned();
+        let base_branch = row["base"].as_str().unwrap_or("").to_owned();
         let detected = tokio::task::spawn_blocking(agents::detect)
             .await
             .map_err(|e| e.to_string())?;
@@ -309,6 +332,7 @@ impl Host {
                     .unwrap_or_else(|| workflow.builder.clone()),
                 workflow,
             };
+            let holds = &saved.snapshot.participant_holds;
             for config in saved.snapshot.participants {
                 let profile = profiles
                     .get(config.id.as_str())
@@ -316,32 +340,18 @@ impl Host {
                     .unwrap_or_else(|| config.id.to_string());
                 members.insert(profile.clone());
                 members.insert(config.id.to_string());
+                let held = holds.get(&config.id).is_some();
                 let member = Reviewer::new(
                     config,
                     &profile,
                     Some(room),
                     title.clone(),
                     Some(&linked),
+                    held,
                     &detected,
                     &disabled,
                 );
-                let selected = prefer_linked(member, || {
-                    saved_profiles
-                        .iter()
-                        .find(|p| p.id.as_str() == profile)
-                        .map(|p| {
-                            dedicated_reviewer(
-                                p.clone(),
-                                number,
-                                Some(&linked),
-                                &detected,
-                                &disabled,
-                            )
-                        })
-                });
-                if selected.linked || !reviewers.iter().any(|r: &Reviewer| r.id == selected.id) {
-                    reviewers.push(selected);
-                }
+                reviewers.push(member);
             }
             link = Some(linked);
         }
@@ -356,7 +366,12 @@ impl Host {
                 ));
             }
         }
-        Ok((link, reviewers))
+        Ok(TargetAgents {
+            linked: link,
+            branch,
+            base: base_branch,
+            reviewers,
+        })
     }
 
     pub(crate) async fn triage_reviewers(
@@ -367,10 +382,10 @@ impl Host {
         base: &str,
         head: &str,
     ) -> Result<Value, String> {
-        let (_, reviewers) = self
+        let target = self
             .reviewers_for_target(path, repo, number, base, head)
             .await?;
-        Ok(json!({ "reviewers": reviewers }))
+        Ok(json!({ "reviewers": target.reviewers }))
     }
 
     pub(crate) async fn record_linked_review_pass(
@@ -386,7 +401,9 @@ impl Host {
         let current = queue["items"]
             .as_array()
             .and_then(|rows| rows.iter().find(|r| r["number"] == key.number));
-        if queue["repository"] != key.repository
+        if !queue["repository"]
+            .as_str()
+            .is_some_and(|r| r.eq_ignore_ascii_case(&key.repository))
             || !current.is_some_and(|row| {
                 row["roomId"] == room && row["baseHead"] == key.base_head && row["head"] == key.head
             })
@@ -405,7 +422,7 @@ impl Host {
             return Ok(());
         };
         if workflow.head != key.head
-            || workflow.repo != key.repository
+            || !workflow.repo.eq_ignore_ascii_case(&key.repository)
             || workflow.pr.is_some_and(|pr| pr != key.number)
         {
             return Ok(());
@@ -433,20 +450,19 @@ impl Host {
     ) -> Result<(), String> {
         let existing = self.store.room(&request.room_id)?.is_some();
         self.require_not_trashed(&request.room_id)?;
-        let mut config = reviewer.config.clone();
-        config.access = Access::Read;
+        let config = reviewer.config.clone();
         let snapshot = self.room_open_with_kind(
             request.room_id.clone(),
-            reviewer.kind,
+            RoomKind::Work,
             vec![config.clone()],
             RoomOptions::default(),
-            reviewer.kind.is_work().then(|| request.key.project.clone()),
+            Some(request.key.project.clone()),
             existing,
             !existing,
             None,
         )?;
-        if snapshot.participants.as_slice() != [config] || snapshot.kind != reviewer.kind {
-            return Err("The dedicated review thread’s participants changed. Restore the reviewer before continuing.".into());
+        if snapshot.participants.as_slice() != [config] || snapshot.kind != RoomKind::Work {
+            return Err("The dedicated PR thread’s agent or access changed. Restore it or delete the thread before continuing.".into());
         }
         if self.store.chat_meta(&request.room_id)?.is_none() {
             self.chat_update_meta(
@@ -470,16 +486,21 @@ impl Host {
         body: &str,
     ) -> Result<Value, String> {
         if body.len() > 65_536 {
-            return Err("Keep the review focus under 64 KiB.".into());
+            return Err("Keep the instructions under 64 KiB.".into());
         }
         let root = Path::new(path).canonicalize().map_err(|e| e.to_string())?;
-        // Serialize both creating a dedicated thread and accepting a review for it.
+        // Serialize both creating a dedicated thread and accepting a request for it.
         let project = root.to_string_lossy().into_owned();
         let _guard = self
             .triage
             .lock_room(&format!("review/{project}/{repo}/{number}"))
             .await;
-        let (linked, reviewers) = self
+        let TargetAgents {
+            linked,
+            branch,
+            base: base_branch,
+            reviewers,
+        } = self
             .reviewers_for_target(&project, repo, number, base, head)
             .await?;
         let reviewer = reviewers
@@ -500,11 +521,12 @@ impl Host {
             base_head: base.into(),
             head: head.into(),
             reviewer_id: reviewer_id.into(),
+            body_hash: body_hash(body),
         };
         if let Some(known) = self.review_requests.get(&key)? {
             if let Some(summary) = known.summary() {
                 if self.store.room_deleted(&known.room_id)? {
-                    return Err("This review was already requested. Its thread was permanently deleted.".into());
+                    return Err("This request was already sent. Its thread was permanently deleted.".into());
                 }
                 self.require_not_trashed(&known.room_id)?;
                 return Ok(json!(summary));
@@ -528,12 +550,6 @@ impl Host {
                 PATCH_LIMIT,
             )
             .await?;
-        if truncated {
-            return Err("This patch exceeds the 200 KB review limit. The reviewer needs the complete patch.".into());
-        }
-        if patch.trim().is_empty() {
-            return Err("GitHub returned an empty patch.".into());
-        }
         self.triage_target(&project, repo, number, Some(base), head)
             .await?;
         let request = self.review_requests.reserve(
@@ -542,6 +558,7 @@ impl Host {
             reviewer.config.id.as_str(),
             &reviewer.name,
             body,
+            reviewer.can_pass_review,
             &self.store.deleted_threads()?.into_iter().collect(),
         )?;
         if request.dedicated {
@@ -582,9 +599,9 @@ impl Host {
                     .get(&reviewer.config.id)
                     .is_some()
                 || (request.dedicated
-                    && (saved.snapshot.kind != reviewer.kind
-                        || target.access != Access::Read
-                        || (reviewer.kind.is_work() && saved.cwd.as_deref() != Some(&project))
+                    && (saved.snapshot.kind != RoomKind::Work
+                        || target.access != reviewer.config.access
+                        || saved.cwd.as_deref() != Some(&project)
                         || saved.snapshot.participants.len() != 1
                         || !saved_profiles(self)?
                             .iter()
@@ -594,30 +611,26 @@ impl Host {
             }
             Ok(())
         };
-        let mut selected = reviewer.config.clone();
-        if request.dedicated {
-            selected.access = Access::Read;
-        }
         self.review_requests.begin_delivery(&request.client_id)?;
         self.room_client_post_keeping_default(
             request.room_id.clone(),
-            prompt(&request, &patch),
+            prompt(&request, &branch, &base_branch, &patch, truncated),
             Some(vec![reviewer.config.id.clone()]),
             request.client_id.clone(),
             false,
             true,
             Some(0),
-            Some(false),
+            None,
             GeneratedUiCapability::Unsupported,
             true,
-            crate::host::ClientTurn::Review(selected),
+            crate::host::ClientTurn::Decision,
             &check,
         )
         .await?;
         let accepted = self.review_requests.accepted(&request.client_id)?;
         Ok(json!(accepted
             .summary()
-            .ok_or("Review was not accepted.")?))
+            .ok_or("Request was not accepted.")?))
     }
 }
 
@@ -626,7 +639,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn picker_rejects_builder_aliases_named_model_matches_and_disabled_providers() {
+    fn picker_keeps_builder_selectable_with_note_tracks_access_and_rejects_disabled_providers() {
         let mut workflow = Workflow::draft(
             "/repo".into(),
             "topic".into(),
@@ -640,32 +653,54 @@ mod tests {
             workflow,
             builder_profile: "author-profile".into(),
         };
-        let api = |name: &str, model: &str| {
+        let api = |name: &str, model: &str, access: &str| {
             serde_json::from_value::<ParticipantConfig>(json!({
-            "id": name, "display_name": name, "backend": {"kind":"open_ai_compatible","base_url":"https://api.deepseek.com","model":model}
-        })).unwrap()
+                "id": name, "display_name": name, "access": access,
+                "backend": {"kind":"open_ai_compatible","base_url":"https://api.deepseek.com","model":model}
+            }))
+            .unwrap()
         };
-        let pick = |config, profile_id, disabled: &[String]| {
+        let pick = |config, profile_id, held, disabled: &[String]| {
             Reviewer::new(
                 config,
                 profile_id,
                 Some("linked"),
                 "Thread".into(),
                 Some(&link),
+                held,
                 &[],
                 disabled,
             )
         };
-        assert!(!pick(api("alias", "model-b"), "author-profile", &[]).eligible);
-        assert!(!pick(api("reviewer", "Model-A"), "reviewer", &[]).eligible);
-        assert!(!pick(api("reviewer", "model-b"), "reviewer", &["deepseek".into()]).eligible);
-        let selected = pick(api("reviewer", "model-b"), "reviewer", &[]);
+        let builder = pick(api("alias", "model-b", "full"), "author-profile", false, &[]);
+        assert!(builder.eligible);
+        assert_eq!(builder.note.as_deref(), Some("Built this PR"));
+        assert!(!builder.can_pass_review);
+        assert_eq!(builder.access, Access::Full);
+
+        let same_model = pick(api("reviewer", "Model-A", "edits"), "reviewer", false, &[]);
+        assert!(same_model.eligible);
+        assert_eq!(same_model.note.as_deref(), Some("Same model as builder"));
+        assert!(!same_model.can_pass_review);
+        assert_eq!(same_model.access, Access::Edits);
+
+        assert!(!pick(api("reviewer", "model-b", "full"), "reviewer", false, &["deepseek".into()]).eligible);
+        assert!(!pick(api("reviewer", "model-b", "full"), "reviewer", true, &[]).eligible);
+
+        let selected = pick(api("reviewer", "model-b", "full"), "reviewer", false, &[]);
         assert!(selected.eligible);
+        assert!(selected.can_pass_review);
+        assert_eq!(selected.note, None);
         assert_ne!(
             selected.id,
-            pick(api("reviewer", "model-c"), "reviewer", &[]).id
+            pick(api("reviewer", "model-c", "full"), "reviewer", false, &[]).id
+        );
+        assert_ne!(
+            selected.id,
+            pick(api("reviewer", "model-b", "read"), "reviewer", false, &[]).id
         );
         let public = json!(selected).to_string();
         assert!(!public.contains("api.deepseek.com") && !public.contains("base_url"));
+        assert!(public.contains(r#""access":"full""#));
     }
 }

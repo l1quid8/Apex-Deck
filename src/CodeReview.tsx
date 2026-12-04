@@ -31,15 +31,17 @@ function ProjectReview({ backend, cwd, mobile, onClose, onSwitchProject, onOpenR
   const touch = useRef(0);
   const items = queue?.items ?? [];
   const pr = items.find(row => row.number === selection) ?? items.find(row => row.needsAttention) ?? items[0];
+  const watchedRooms = [pr?.roomId, ...(pr?.reviewRequests ?? []).map(r => r.roomId)].filter((id): id is string => !!id);
+  const watchedKey = watchedRooms.join("\0");
   useEffect(() => {
-    const room = pr?.roomId;
-    if (!room) return;
+    if (!watchedKey) return;
+    const rooms = new Set(watchedKey.split("\0"));
     let active = true;
     const subscription = backend.onRoomEvent((id, event) => {
-      if (active && id === room && event.type === "idle") void refreshAfterReview(backend, cwd);
+      if (active && rooms.has(id) && event.type === "idle") void refreshAfterReview(backend, cwd);
     }).catch(() => undefined);
     return () => { active = false; void subscription.then(off => off?.()); };
-  }, [backend, cwd, pr?.roomId]);
+  }, [backend, cwd, watchedKey]);
   const index = pr ? items.indexOf(pr) : -1;
   const filtered = items.filter(item => {
     if (filter === "Agent PRs") return !!item.roomId;
@@ -263,7 +265,7 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
         <textarea autoFocus maxLength={16000} value={body} disabled={busy} onChange={e => { setBody(e.target.value); drafts.set(draftKey(mode), e.target.value); }} />
       </label>}
       <div className="cr-actions">
-        {!mode && <div className="cr-note-row"><input className="cr-note" aria-label={`Review note for ${repo} #${pr.number}`} placeholder="Write a review note…" maxLength={16000}
+        {!mode && <div className="cr-note-row"><input className="cr-note" aria-label={`Note or instructions for ${repo} #${pr.number}`} placeholder="Write a note or instructions…" maxLength={16000}
           disabled={busy} value={note} onChange={e => { setNote(e.target.value); drafts.set(noteKey, e.target.value); }} />
           {mobile && <button disabled={busy || !reviewed || !note.trim()} onClick={() => void run(async () => {
             await triageReview(backend, cwd, repo, pr.number, pr.head, "COMMENT", note.trim(), pr.baseHead);
@@ -297,8 +299,8 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
         </>}
       </div>
       {[...requests, ...optimistic].map((request, index) => <div className="cr-review-receipt" key={index}>
-        <span>{request.status === "passed" ? "Review passed" : "Review requested"} · {request.reviewerName}</span>
-        {onOpenRoom && <button onClick={() => onOpenRoom(request.roomId)}>Open review thread ↗</button>}
+        <span>{request.status === "passed" ? "Review passed" : "Asked"} · {request.reviewerName}</span>
+        {onOpenRoom && <button onClick={() => onOpenRoom(request.roomId)}>Open thread ↗</button>}
       </div>)}
       {linked && pr.base !== "main" && <small>Deck’s merge workflow targets main. Open this PR on GitHub to merge into {pr.base}.</small>}
       {!linked && pr.viewerIsAuthor && <small>In-app merge requires a Deck thread linked to this PR revision.</small>}

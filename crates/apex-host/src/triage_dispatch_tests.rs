@@ -163,7 +163,8 @@ async fn reviewer_commands_dispatch_once_to_the_selected_model_in_linked_and_ded
     let builder = profile("Builder", "builder-model");
     let mut reviewer = profile("Reviewer", "review-model");
     reviewer.access = apex_core::Access::Full;
-    host.session_save(json!({"profiles":[reviewer.clone()]}))
+    let reader = profile("Reader", "read-model");
+    host.session_save(json!({"profiles":[reviewer.clone(), reader.clone()]}))
         .unwrap();
     host.room_create(
         "builder-room".into(),
@@ -188,11 +189,18 @@ async fn reviewer_commands_dispatch_once_to_the_selected_model_in_linked_and_ded
             .await
             .unwrap();
         let rows = list["reviewers"].as_array().unwrap();
+        if number == 7 {
+            let builder_row = rows.iter().find(|r| r["name"] == "Builder").unwrap();
+            assert_eq!(builder_row["eligible"], true);
+            assert_eq!(builder_row["note"], "Built this PR");
+            assert_eq!(builder_row["access"], "read");
+        }
         let selected = rows
             .iter()
             .find(|r| r["name"] == "Reviewer" && r["eligible"] == true)
             .expect("eligible model");
         assert_eq!(selected["linked"], number == 7);
+        assert_eq!(selected["access"], "full");
         let mut dispatch = args.clone();
         dispatch["reviewer"] = selected["id"].clone();
         dispatch["body"] = json!("Inspect the shared.txt migration");
@@ -219,6 +227,11 @@ async fn reviewer_commands_dispatch_once_to_the_selected_model_in_linked_and_ded
         let room = first["roomId"].as_str().unwrap();
         assert_eq!(room == "builder-room", number == 7);
         assert_eq!(retry["roomId"], room);
+        let saved_room = host.store().room(room).unwrap().unwrap();
+        assert!(saved_room.snapshot.kind.is_work());
+        if number == 8 {
+            assert_eq!(saved_room.snapshot.participants[0].access, apex_core::Access::Full);
+        }
         let provider = tokio::time::timeout(Duration::from_secs(15), requests.recv())
             .await
             .unwrap()
@@ -226,8 +239,8 @@ async fn reviewer_commands_dispatch_once_to_the_selected_model_in_linked_and_ded
         assert_eq!(provider["model"], "review-model");
         let tool_names: Vec<_> = provider["tools"].as_array().into_iter().flatten()
             .filter_map(|tool| tool["function"]["name"].as_str()).collect();
-        if number == 7 { assert!(tool_names.contains(&"read_file")); }
-        assert!(tool_names.iter().all(|name| !matches!(*name, "mcp_call" | "mcp_list_tools" | "write_file" | "run_command")), "unexpected tools on PR #{number}: {tool_names:?}");
+        assert!(tool_names.contains(&"read_file"), "missing read_file on PR #{number}: {tool_names:?}");
+        assert!(tool_names.contains(&"write_file"), "Full access agent missing write_file on PR #{number}: {tool_names:?}");
         let prompt = provider["messages"]
             .as_array()
             .unwrap()
@@ -243,9 +256,10 @@ async fn reviewer_commands_dispatch_once_to_the_selected_model_in_linked_and_ded
         ] {
             assert!(
                 prompt.contains(expected),
-                "missing {expected} in reviewer request"
+                "missing {expected} in agent request"
             );
         }
+        assert!(!prompt.contains("Do not change files"), "flexible prompt should not forbid edits");
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let queue = wire(&host, "project_triage_queue", json!({"root":root}))
@@ -281,6 +295,22 @@ async fn reviewer_commands_dispatch_once_to_the_selected_model_in_linked_and_ded
                 && m.reply_to_client_message_id == posts[0].client_message_id
         ));
     }
+    // Verify a Read-only agent keeps Read access and does not receive write tools.
+    let read_args = json!({"root":root,"repository":"test/repo","number":8,"baseHead":base,"head":head});
+    let list = wire(&host, "project_triage_reviewers", read_args.clone()).await.unwrap();
+    let reader_row = list["reviewers"].as_array().unwrap().iter().find(|r| r["name"] == "Reader").unwrap();
+    assert_eq!(reader_row["access"], "read");
+    let mut read_dispatch = read_args.clone();
+    read_dispatch["reviewer"] = reader_row["id"].clone();
+    read_dispatch["body"] = json!("Check for edge cases");
+    let read_receipt = wire(&host, "project_triage_dispatch_review", read_dispatch).await.unwrap();
+    let read_room = read_receipt["roomId"].as_str().unwrap();
+    assert_eq!(host.store().room(read_room).unwrap().unwrap().snapshot.participants[0].access, apex_core::Access::Read);
+    let read_provider = tokio::time::timeout(Duration::from_secs(15), requests.recv()).await.unwrap().unwrap();
+    let read_tools: Vec<_> = read_provider["tools"].as_array().into_iter().flatten()
+        .filter_map(|tool| tool["function"]["name"].as_str()).collect();
+    assert!(read_tools.contains(&"read_file"));
+    assert!(!read_tools.contains(&"write_file"), "read-only agent got write_file: {read_tools:?}");
     assert!(
         requests.try_recv().is_err(),
         "retry sent an extra provider turn"
@@ -320,12 +350,13 @@ async fn dedicated_dispatch_respects_trash_and_recovers_a_deleted_destination() 
         base_head: base.clone(),
         head: "c".repeat(40),
         reviewer_id: reviewer_id.clone(),
+        body_hash: String::new(),
     };
     // This review belongs to the previous head. The current one will first
     // try to reuse its room, which the person has put in Trash.
     let old = host
         .review_requests
-        .reserve(key, None, "Reviewer", "Reviewer", "", &Default::default())
+        .reserve(key, None, "Reviewer", "Reviewer", "", true, &Default::default())
         .unwrap();
     host.room_create(
         old.room_id.clone(),
@@ -373,7 +404,7 @@ async fn dedicated_dispatch_respects_trash_and_recovers_a_deleted_destination() 
     // This commit was delivered. Its room's deletion cannot replay the same
     // request in another room.
     host.room_delete(room.to_owned()).unwrap();
-    assert!(dispatch().await.unwrap_err().contains("already requested"));
+    assert!(dispatch().await.unwrap_err().contains("already sent"));
     assert!(calls.try_recv().is_err());
     server.abort();
     host.shutdown();
@@ -381,7 +412,7 @@ async fn dedicated_dispatch_respects_trash_and_recovers_a_deleted_destination() 
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn antigravity_review_runs_with_read_permissions_in_both_work_rooms() {
+async fn antigravity_dispatch_uses_granted_access_in_both_work_rooms() {
     use std::os::unix::fs::PermissionsExt;
     const CHILD: &str = "APEX_TRIAGE_AGY_FIXTURE";
 
@@ -406,7 +437,7 @@ async fn antigravity_review_runs_with_read_permissions_in_both_work_rooms() {
             std::os::unix::fs::symlink(bwrap, bin.join("bwrap")).unwrap();
         }
         let output = child
-            .args(["--exact", "triage::dispatch_tests::antigravity_review_runs_with_read_permissions_in_both_work_rooms", "--nocapture"])
+            .args(["--exact", "triage::dispatch_tests::antigravity_dispatch_uses_granted_access_in_both_work_rooms", "--nocapture"])
             .env("HOME", home.path()).env("PATH", &bin).env("SHELL", "/bin/false")
             .env(CHILD, home.path()).output().unwrap();
         assert!(
@@ -438,24 +469,25 @@ printf '%s\n' '{reply}'
 "#
         ),
     );
-    install(
-        "gemini",
-        "#!/bin/sh\necho unexpected >> \"$HOME/native-launches\"\nexit 99\n",
-    );
     let builder: ParticipantConfig = serde_json::from_value(
         json!({"id":"builder","display_name":"Builder","backend":{"kind":"scripted"}}),
     )
     .unwrap();
-    let reviewer: ParticipantConfig = serde_json::from_value(json!({
-        "id":"saved-gemini","display_name":"Gemini reviewer","access":"full",
+    let full_agent: ParticipantConfig = serde_json::from_value(json!({
+        "id":"saved-gemini-full","display_name":"Gemini full","access":"full",
         "backend":{"kind":"agent","tool":"gemini","model":"fixture-argon"}
     }))
     .unwrap();
-    host.session_save(json!({"profiles":[reviewer.clone()]}))
+    let read_agent: ParticipantConfig = serde_json::from_value(json!({
+        "id":"saved-gemini-read","display_name":"Gemini read","access":"read",
+        "backend":{"kind":"agent","tool":"gemini","model":"fixture-argon"}
+    }))
+    .unwrap();
+    host.session_save(json!({"profiles":[full_agent.clone(), read_agent.clone()]}))
         .unwrap();
     host.room_create(
         "builder-room".into(),
-        vec![builder.clone(), reviewer],
+        vec![builder.clone(), full_agent],
         RoomOptions::default(),
         Some(root.into()),
     )
@@ -470,9 +502,11 @@ printf '%s\n' '{reply}'
         )
         .unwrap();
 
-    let initial_worktrees = git(repo.root(), &["worktree", "list", "--porcelain"]);
-    let mut linked_request = Value::Null;
-    for number in [7, 8] {
+    for (number, agent_name, expect_access) in [
+        (7, "Gemini full", apex_core::Access::Full),
+        (8, "Gemini full", apex_core::Access::Full),
+        (8, "Gemini read", apex_core::Access::Read),
+    ] {
         let mut args = json!({"root":root,"repository":"test/repo","number":number,"baseHead":base,"head":head});
         let options = wire(&host, "project_triage_reviewers", args.clone())
             .await
@@ -482,16 +516,13 @@ printf '%s\n' '{reply}'
             .unwrap()
             .iter()
             .find(|r| {
-                r["name"] == "Gemini reviewer"
+                r["name"] == agent_name
                     && r["eligible"] == true
-                    && r["linked"] == (number == 7)
+                    && r["linked"] == (number == 7 && agent_name == "Gemini full")
             })
             .unwrap_or_else(|| panic!("{options}"));
         args["reviewer"] = choice["id"].clone();
-        args["body"] = json!("Check migration compatibility");
-        if number == 7 {
-            linked_request = args.clone();
-        }
+        args["body"] = json!("Check failing tests and fix if needed");
         let dispatched = wire(&host, "project_triage_dispatch_review", args)
             .await
             .unwrap();
@@ -501,13 +532,18 @@ printf '%s\n' '{reply}'
         assert!(snapshot.kind.is_work());
         if number == 8 {
             assert_eq!(snapshot.participants.len(), 1);
-            assert_eq!(snapshot.participants[0].access, apex_core::Access::Read);
+            assert_eq!(snapshot.participants[0].access, expect_access);
         }
+        let expected_id = if expect_access == apex_core::Access::Full {
+            "saved-gemini-full"
+        } else {
+            "saved-gemini-read"
+        };
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let snapshot = host.store().room(room).unwrap().unwrap().snapshot;
                 if snapshot.transcript.iter().any(|m| {
-                    matches!(&m.speaker, Speaker::Bot(id) if id.as_str() == "saved-gemini")
+                    matches!(&m.speaker, Speaker::Bot(id) if id.as_str() == expected_id)
                         && m.text.contains("Fixture reviewed.")
                 }) {
                     break;
@@ -527,28 +563,30 @@ printf '%s\n' '{reply}'
                     .transcript
             )
         });
-        assert_eq!(git(repo.root(), &["worktree", "list", "--porcelain"]), initial_worktrees);
-        assert!(git(repo.root(), &["for-each-ref", "refs/apex-copies/"]).is_empty());
         let argv = std::fs::read_to_string(home.join("review-args")).unwrap();
         let args: Vec<_> = argv.lines().collect();
-        assert!(!args.contains(&"--dangerously-skip-permissions"));
         assert!(args.windows(2).any(|w| w == ["--model", "fixture-argon"]));
-        let settings = args
-            .windows(2)
-            .find(|w| w[0] == "--settings")
-            .expect("Read settings");
-        let rules: Value = serde_json::from_str(settings[1]).unwrap();
-        assert_eq!(
-            rules["permissions"]["deny"],
-            json!(["write_file(*)", "command(*)", "mcp(*)"])
-        );
+        if expect_access == apex_core::Access::Full {
+            assert!(args.contains(&"--dangerously-skip-permissions"));
+        } else {
+            assert!(!args.contains(&"--dangerously-skip-permissions"));
+            let settings = args
+                .windows(2)
+                .find(|w| w[0] == "--settings")
+                .expect("Read settings");
+            let rules: Value = serde_json::from_str(settings[1]).unwrap();
+            assert_eq!(
+                rules["permissions"]["deny"],
+                json!(["write_file(*)", "command(*)", "mcp(*)"])
+            );
+        }
         let input: Value =
             serde_json::from_slice(&std::fs::read(home.join("review-input")).unwrap()).unwrap();
         let text = input["message"]["content"].as_str().unwrap();
         for expected in [
             &head[..],
             &base[..],
-            "Check migration compatibility",
+            "Check failing tests and fix if needed",
             "+review fixture",
         ] {
             assert!(text.contains(expected), "agy stdin missing {expected}");
@@ -559,17 +597,7 @@ printf '%s\n' '{reply}'
             .unwrap()
             .lines()
             .count(),
-        2
-    );
-    std::fs::remove_file(home.join("bin/agy")).unwrap();
-    assert!(
-        wire(&host, "project_triage_dispatch_review", linked_request)
-            .await
-            .is_err()
-    );
-    assert!(
-        !home.join("native-launches").exists(),
-        "stale Work selection switched executables"
+        3
     );
     host.shutdown();
 }
