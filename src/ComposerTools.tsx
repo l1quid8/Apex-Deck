@@ -84,7 +84,7 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
   };
   useImperativeHandle(ref, () => ({ key: boxKey }));
   return <div className="composer-tools" ref={root}>
-    <button type="button" className={`icon composer-plus${phone ? " ph-add" : ""}`} disabled={disabled} aria-label="Files, tools, commands and mentions" aria-expanded={visible} aria-haspopup="dialog"
+    <button type="button" className={`icon composer-plus${phone ? " ph-add" : ""}`} disabled={disabled} aria-label="Files, tools, commands and mentions" aria-expanded={visible} aria-haspopup={phone ? undefined : "dialog"}
       onClick={() => { if (visible) close(); else { setOpen(true); setQuery(""); setSelected(0); } }}>{phone ? <Plus size={22}/> : "+"}</button>
     {visible && <div className="composer-menu" role="dialog" aria-label="Commands and mentions" onKeyDown={key}>
       {open && <input ref={search} disabled={disabled} aria-label="Find command or participant" placeholder="Find a tool, command or @name…" value={query} onChange={e => setQuery(e.target.value)} />}

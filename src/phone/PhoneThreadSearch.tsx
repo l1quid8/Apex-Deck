@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
-  createSearch, emptyView, GROUP_LABEL, highlightParts, machineLine, parseQuery, showMoreLabel, shownRows,
+  createSearch, emptyView, GROUP_LABEL, machineLine, parseQuery, plainSnippetParts, showMoreLabel, shownRows,
   type GroupKind, type MergedHit,
 } from "../globalSearch";
 import type { HostCommandArgs } from "../daemon/requests";
@@ -107,7 +107,7 @@ export function PhoneThreadSearch({ hosts, children, covered, voiceBusy, onOpen,
             return <section key={group.kind} className="ph-more-results" aria-label={GROUP_LABEL[group.kind]}>
               <h2>{GROUP_LABEL[group.kind]}</h2>
               {shown.map(hit => <button type="button" className="ph-more-hit" key={hit.key} onClick={() => onOpen(hit)}>
-                <strong>{highlightParts(hit.snippet || hit.title, hit.ranges).map((part, index) => part.hit ? <mark key={index}>{part.text}</mark> : part.text)}</strong>
+                <strong>{plainSnippetParts(hit.snippet || hit.title, hit.ranges).map((part, index) => part.hit ? <mark key={index}>{part.text}</mark> : part.text)}</strong>
                 <small>{[hit.target.type === "message" && (hit.roomTitle || "Untitled thread"), hit.target.type === "message" && hit.target.speaker, hit.machineName].filter(Boolean).join(" · ")}</small>
               </button>)}
               {!expanded.has(group.kind) && group.total > shown.length && <button type="button" className="ph-more-link" onClick={() => {

@@ -12,6 +12,7 @@ import {
   formatDaemonBuildLine,
   formatDevServerLine,
 } from '../src/phone/buildSummary.ts';
+import { plainSnippetParts } from '../src/globalSearch.ts';
 
 test('buildSummary formats app version, commit stamp, Dev HMR host, and daemon build', () => {
   assert.equal(formatBuildStamp({ commit: 'eaf10f23a', dirty: false }), 'eaf10f23a');
@@ -32,6 +33,26 @@ test('buildSummary formats app version, commit stamp, Dev HMR host, and daemon b
   assert.equal(formatDaemonBuildLine(null, null), null);
 });
 
+test('plainSnippetParts strips raw Markdown while preserving match highlights and snake_case identifiers', () => {
+  const s1 = '…fix/resolve-pr-119-121-conflicts`, `fix/ruleset-checks-mobile-dock`, `main` is *not* in this list. **Safe …';
+  const i1 = s1.indexOf('ruleset');
+  const p1 = plainSnippetParts(s1, [[i1, i1 + 7]]);
+  assert.equal(p1.map((p) => p.text).join(''), '…fix/resolve-pr-119-121-conflicts, fix/ruleset-checks-mobile-dock, main is not in this list. Safe …');
+  assert.deepEqual(p1.filter((p) => p.hit).map((p) => p.text), ['ruleset']);
+
+  const s2 = '…clean (`CLEAN`), no `REVIEW_REQUIRED` / `CHANGES_REQUESTED`, see [CodeReview.tsx](file:///src/CodeReview.tsx) for _details_';
+  const i2 = s2.indexOf('REVIEW_REQUIRED');
+  const p2 = plainSnippetParts(s2, [[i2, i2 + 15]]);
+  assert.equal(p2.map((p) => p.text).join(''), '…clean (CLEAN), no REVIEW_REQUIRED / CHANGES_REQUESTED, see CodeReview.tsx for details');
+  assert.deepEqual(p2.filter((p) => p.hit).map((p) => p.text), ['REVIEW_REQUIRED']);
+
+  const s3 = '### Summary\n> Check [PR #142](https://example.com/ruleset) soon';
+  const i3 = s3.indexOf('ruleset');
+  const p3 = plainSnippetParts(s3, [[i3, i3 + 7]]);
+  assert.equal(p3.map((p) => p.text).join(''), 'Summary Check PR #142 soon');
+  assert.deepEqual(p3.filter((p) => p.hit).map((p) => p.text), ['PR #142']);
+});
+
 test('mobile UI fixes: assistant inset, machine detail margins, tasks heading, picker focus/CTA, More back nav, version info, and Deck asks scroll', { timeout: 120000 }, async () => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'apex-phone-ui-fixes-'));
   const fixture = `<html><meta name="viewport" content="width=device-width,initial-scale=1"><div id="root"></div>
@@ -45,6 +66,11 @@ test('mobile UI fixes: assistant inset, machine detail margins, tasks heading, p
     import { PhoneApp } from '/src/phone/PhoneApp.tsx';
     import { TriageReviewerPicker } from '/src/TriageReviewerPicker.tsx';
     import { PhoneTasks } from '/src/phone/PhoneTasks.tsx';
+    import { ComposerPanel } from '/src/phone/ComposerPanel.tsx';
+    import { ComposerMenu } from '/src/ComposerTools.tsx';
+    import { WorkSteps } from '/src/WorkSteps.tsx';
+    import { PhoneMore } from '/src/phone/PhoneMore.tsx';
+    import { refreshReview } from '/src/reviewQueue.ts';
 
     const assistant = {
       id: 'alfred', name: 'Alfred Dev', hostId: 'fixture-host', revision: 1,
@@ -147,6 +173,56 @@ test('mobile UI fixes: assistant inset, machine detail margins, tasks heading, p
               profiles: [], panes: [], onOpenThread: () => {},
             })))
       );
+    } else if (mode === 'a11y') {
+      let queueCalls = 0;
+      const reviewBackend = {
+        host: { id: 'local', name: 'MacBook Pro' },
+        call: async (cmd) => {
+          if (cmd !== 'project_triage_queue') return null;
+          queueCalls += 1;
+          const openNums = queueCalls === 1 ? [1, 2, 3] : [1, 2];
+          return {
+            repository: 'l1quid8/Apex-Deck',
+            truncated: false,
+            items: openNums.map((number) => ({
+              number, title: 'PR ' + number, needsAttention: true, checks: 'passed', mergeReady: true,
+              head: 'abc', baseHead: 'def', branch: 'b', base: 'main', description: '', review: '',
+              mergeState: 'CLEAN', roomId: null, workflow: null, builderName: null, viewerIsAuthor: true,
+              author: 'l1quid8', additions: 1, deletions: 1,
+            })),
+          };
+        },
+      };
+      const hosts = [{ machine: { id: 'local', name: 'MacBook Pro' }, backend: reviewBackend }];
+      const workspaces = [{ id: 'ws-1', hostId: 'local', name: 'apex-deck', path: '/repo' }];
+      const realNow = Date.now;
+      let offsetMs = 0;
+      Date.now = () => realNow() + offsetMs;
+      window.advanceReviewClock = (ms) => { offsetMs += ms; };
+      window.setMoreCovered = () => {};
+      function A11yHarness() {
+        const [covered, setCovered] = React.useState(false);
+        window.setMoreCovered = setCovered;
+        return React.createElement('div', { className: 'ph-app' },
+          React.createElement(PhoneMore, { hosts, workspaces, covered, onOpen: () => {} }),
+          React.createElement(ComposerMenu, { phone: true, participants: [], servers: [], mods: [], planOn: false, trigger: null, choose: () => {} }),
+          React.createElement(WorkSteps, {
+            live: false,
+            turn: {
+              steps: [{ key: 't1', kind: 'tool', label: 'Search files', detail: null, output: null, output_cut: false, status: 'done', exit_code: 0, duration_ms: 10, folder: null, parent: null }],
+              todo: [],
+              timeline: [{ kind: 'activity', keys: ['t1'] }],
+            },
+          }),
+          React.createElement(ComposerPanel, {
+            onClose: () => {}, onPick: () => {}, files: [], onRemoveFile: () => {}, onTools: () => {},
+            project: 'apex-deck', machine: 'MacBook Pro', onLocation: () => {}, plan: false,
+            planPending: false, planDisabledReason: null, onPlanChange: () => {}, planError: null,
+            onRunner: () => {},
+          })
+        );
+      }
+      createRoot(document.getElementById('root')).render(React.createElement(A11yHarness));
     } else {
       createRoot(document.getElementById('root')).render(React.createElement(PhoneApp));
     }
@@ -201,9 +277,14 @@ test('mobile UI fixes: assistant inset, machine detail margins, tasks heading, p
           });
           assert.ok(askBounds.btnBottom <= askBounds.chatBottom + 2, 'Deck asks action button is visible without manual scroll: ' + JSON.stringify(askBounds));
 
-          // Return to Threads, open More -> Agents: verify < More back button + h1 and Alfred Dev left inset.
+          // Return to Threads, verify thread rows have no aria-haspopup (iOS VoiceOver button semantics).
           await run(() => document.querySelector('.ph-nav-back').click());
           await wait(() => document.querySelector('.ph-tabs [aria-label^="More"]'), 'tabs visible');
+          const threadButtons = await run(() => [...document.querySelectorAll('.ph-tl-thread, .ph-tl-p')].map(el => ({ tag: el.tagName, type: el.getAttribute('type'), hasPopup: el.getAttribute('aria-haspopup') })));
+          assert.ok(threadButtons.length > 0, 'thread and project rows rendered');
+          assert.ok(threadButtons.every(b => b.tag === 'BUTTON' && b.type === 'button' && b.hasPopup === null), 'thread and project rows expose clean button semantics: ' + JSON.stringify(threadButtons));
+
+          // Open More -> Agents: verify < More back button + h1 and Alfred Dev left inset.
           await run(() => document.querySelector('.ph-tabs [aria-label^="More"]').click());
           await wait(() => document.querySelector('.ph-more-tile'), 'more grid');
           await run(() => [...document.querySelectorAll('.ph-more-tile')].find(t => t.querySelector('strong').textContent === 'Agents').click());
@@ -290,6 +371,33 @@ test('mobile UI fixes: assistant inset, machine detail margins, tasks heading, p
           assert.equal(pickerState.sendDisabled, true);
           assert.equal(pickerState.sendBg, 'rgb(35, 35, 35)', 'Disabled Choose an agent CTA uses muted dark fill');
           assert.equal(pickerState.sendOpacity, '1');
+
+          // 4. VoiceOver & background Code Review refresh checks (Opussy items 2 & 4).
+          await win.loadURL(${JSON.stringify(baseUrl + '?mode=a11y')});
+          await wait(() => document.querySelector('[aria-label="Code Review. 3 awaiting review"]'), 'initial 3 awaiting review');
+          // Advance clock past 5s stale window and reveal PhoneMore: background refresh should update to 2 awaiting review.
+          await run(() => { window.setMoreCovered(true); window.advanceReviewClock(6000); });
+          await run(() => window.setMoreCovered(false));
+          await wait(() => document.querySelector('[aria-label="Code Review. 2 awaiting review"]'), 'refreshed 2 awaiting review');
+
+          const a11yChecks = await run(() => {
+            const plus = document.querySelector('.composer-plus.ph-add');
+            const summary = document.querySelector('.work-steps-activity > summary');
+            const summarySpan = summary?.querySelector('span');
+            const runnerIcons = [...document.querySelectorAll('.ph-composer-row .ph-composer-icon')].map((el) => el.getAttribute('aria-hidden'));
+            return {
+              plusHasPopup: plus?.getAttribute('aria-haspopup'),
+              summaryAriaLabel: summary?.getAttribute('aria-label'),
+              summarySpanHidden: summarySpan?.getAttribute('aria-hidden'),
+              summarySpanText: summarySpan?.textContent,
+              allIconsHidden: runnerIcons.length > 0 && runnerIcons.every((v) => v === 'true'),
+            };
+          });
+          assert.equal(a11yChecks.plusHasPopup, null, 'Alfred + button omits aria-haspopup on phone');
+          assert.equal(a11yChecks.summaryAriaLabel, 'Used 1 tool', 'WorkSteps summary sets explicit aria-label');
+          assert.equal(a11yChecks.summarySpanHidden, 'true', 'WorkSteps summary hides duplicate visual text from VoiceOver');
+          assert.equal(a11yChecks.summarySpanText, 'Used 1 tool');
+          assert.equal(a11yChecks.allIconsHidden, true, 'ComposerPanel decorative icons (including Goal/Loop glyphs) are aria-hidden');
 
           win.destroy();
           app.exit(0);

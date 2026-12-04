@@ -1,7 +1,7 @@
 import { useEffect, useReducer, useRef, useState } from "react";
 import type { MergedHit } from "../globalSearch";
 import type { PhoneHost } from "../phoneBackend";
-import { getCachedReviewQueue, reviewUnavailable } from "../reviewQueue";
+import { getCachedReviewQueue, refreshReviewIfStale, reviewUnavailable } from "../reviewQueue";
 import type { Workspace } from "../types";
 import { CheckCircle, Command, Folder, GitBranch, Terminal } from "./icons";
 import { ReviewAttentionSubscription, reviewProjects } from "./PhoneCodeReview";
@@ -55,6 +55,15 @@ export function PhoneMore({ covered, taskAttention = false, terminalNeedsAnswer 
   const codeDetail = terminalNeedsAnswer ? "A terminal needs you" : count === undefined ? "Tap to open · hold to switch"
     : `${count} open ${count === 1 ? "terminal" : "terminals"}`;
   const projects = reviewProjects(onlineHosts, workspaces);
+  const projectKeys = JSON.stringify(projects.map(project => project.key));
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
+  useEffect(() => {
+    if (covered) return;
+    for (const { host, workspace } of projectsRef.current) {
+      if (!reviewUnavailable(host.backend, workspace.path)) void refreshReviewIfStale(host.backend, workspace.path, 5000);
+    }
+  }, [covered, projectKeys, connectedKey]);
   const awaiting = new Set<string>();
   let reviewPartial = false;
   for (const { host, workspace } of projects) {
@@ -102,7 +111,7 @@ export function PhoneMore({ covered, taskAttention = false, terminalNeedsAnswer 
         }}>
         {renderGrid(tiles)}
       </PhoneThreadSearch>
-      {projects.map(project => <ReviewAttentionSubscription key={project.key} project={project} changed={reviewChanged} />)}
+      {projects.map(project => <ReviewAttentionSubscription key={project.key} project={project} changed={reviewChanged} interval={covered ? 60000 : 15000} />)}
     </main>
   );
 }

@@ -50,7 +50,7 @@ export function ChatRows(props: {
         const busy = props.working(row) > 0;
         const off = !where || where.status !== "online";
         return (
-          <button key={`${row.hostId}/${row.id}`} type="button" className="ph-tl-thread" aria-haspopup="menu"
+          <button key={`${row.hostId}/${row.id}`} type="button" className="ph-tl-thread"
             aria-label={`${row.title}. ${botNames(row)} on ${where?.name ?? "a machine this phone no longer has"}`}
             onContextMenu={(event) => { event.preventDefault(); props.onMenu(row); }} onClick={() => props.onOpen(row)}>
             {waiting ? <i className="ph-tl-dot wait" role="img" aria-label="Waiting to send" /> : busy ? <i className="ph-tl-dot work" role="img" aria-label="An agent is answering" /> : null}

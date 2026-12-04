@@ -155,12 +155,12 @@ export const machineThreadKey = (hostId: string, id: string): string => JSON.str
  *  chat its own machine, a Work thread the machine its project or its chat list put it on. */
 export const threadKey = (pane: { id: string; hostId?: string }, hostId: string): string => machineThreadKey(pane.hostId || hostId || "local", pane.id);
 
-/** The open thread. With a machine named (a chat or a Work thread opened from Chats), only that machine's
- *  room is it, so a same-id thread in the Mac's session never stands in for it; without one, the session's. */
+/** The open thread. With a machine named, only that machine's room can match so a same-id thread on
+ *  another machine never stands in for it; prefer the live session copy over the chat-list fallback. */
 export function pickOpenPane<S extends { id: string }, C extends { id: string; hostId?: string }>(
   session: readonly S[], chats: readonly C[], openId: string | null, openHost: string | null, hostOf: (pane: S) => string,
 ): S | C | null {
   if (openId === null) return null;
   if (openHost === null) return session.find((pane) => pane.id === openId) ?? chats.find((pane) => pane.id === openId) ?? null;
-  return chats.find((pane) => pane.id === openId && pane.hostId === openHost) ?? session.find((pane) => pane.id === openId && hostOf(pane) === openHost) ?? null;
+  return session.find((pane) => pane.id === openId && hostOf(pane) === openHost) ?? chats.find((pane) => pane.id === openId && pane.hostId === openHost) ?? null;
 }

@@ -70,29 +70,29 @@ function ProjectReview({ backend, cwd, mobile, onClose, onSwitchProject, onOpenR
     <header className="cr-header" ref={header}
       onTouchStart={e => { touch.current = e.touches[0].clientY; }}
       onTouchEnd={e => { if (mobile && pr && e.changedTouches[0].clientY - touch.current > 40) setPicker(true); }}>
-      {mobile ? <button className="cr-back" aria-label="Close Code Review" onClick={onClose}>‹ More</button> : <strong>Code Review</strong>}
+      {mobile ? <button type="button" className="cr-back" aria-label="Close Code Review" onClick={onClose}>‹ More</button> : <strong>Code Review</strong>}
       {pr && <div className="cr-step">
-        <button aria-label="Previous pull request" disabled={index === 0} onClick={() => select(items[index - 1].number)}>‹</button>
-        <button ref={trigger} aria-label="Choose pull request" aria-expanded={picker} onClick={() => setPicker(!picker)}>{index + 1} of {items.length}{queue?.truncated ? "+" : ""} ▾</button>
-        <button aria-label="Next pull request" disabled={index === items.length - 1} onClick={() => select(items[index + 1].number)}>›</button>
+        <button type="button" aria-label="Previous pull request" disabled={index === 0} onClick={() => select(items[index - 1].number)}>‹</button>
+        <button type="button" ref={trigger} aria-label="Choose pull request" aria-expanded={picker} onClick={() => setPicker(!picker)}>{index + 1} of {items.length}{queue?.truncated ? "+" : ""} ▾</button>
+        <button type="button" aria-label="Next pull request" disabled={index === items.length - 1} onClick={() => select(items[index + 1].number)}>›</button>
       </div>}
-      {(!mobile || !pr) && <button className="cr-refresh" aria-label="Refresh pull requests" onClick={() => void refreshReview(backend, cwd)}>↻</button>}
-      {!mobile && <button aria-label="Close Code Review" onClick={onClose}>×</button>}
-      {mobile && !pr && onSwitchProject && <button onClick={onSwitchProject}>Switch project</button>}
+      {(!mobile || !pr) && <button type="button" className="cr-refresh" aria-label="Refresh pull requests" onClick={() => void refreshReview(backend, cwd)}>↻</button>}
+      {!mobile && <button type="button" aria-label="Close Code Review" onClick={onClose}>×</button>}
+      {mobile && !pr && onSwitchProject && <button type="button" onClick={onSwitchProject}>Switch project</button>}
       {picker && pr && <div className="cr-picker" role="group" aria-label="Pull requests">
         {mobile && <div className="cr-picker-tools">
-          {onSwitchProject && <button onClick={onSwitchProject}>Switch project</button>}
-          <button onClick={() => void refreshReview(backend, cwd)}>Refresh pull requests</button>
+          {onSwitchProject && <button type="button" onClick={onSwitchProject}>Switch project</button>}
+          <button type="button" onClick={() => void refreshReview(backend, cwd)}>Refresh pull requests</button>
         </div>}
         <div className="cr-filters" role="group" aria-label="Filter pull requests">
           {["All open", "Agent PRs", "Needs you", "CI failing"].map(label =>
-            <button key={label} aria-pressed={filter === label} onClick={() => setFilter(label)}>{label}</button>)}
+            <button type="button" key={label} aria-pressed={filter === label} onClick={() => setFilter(label)}>{label}</button>)}
         </div>
         {!filtered.length && <p>No matching pull requests.</p>}
         {[true, false].map(ready => {
           const rows = filtered.filter(item => (item.mergeReady === true && !!item.roomId && item.base === "main") === ready);
           return rows.length > 0 && <section key={String(ready)}><strong>{ready ? "Ready to merge" : "Other open PRs"} · {rows.length}</strong>
-            {rows.map(item => <button className="cr-pick-card" key={item.number} aria-current={item.number === pr.number} onClick={() => pick(item.number)}>
+            {rows.map(item => <button type="button" className="cr-pick-card" key={item.number} aria-current={item.number === pr.number} onClick={() => pick(item.number)}>
               <i className={`cr-dot cr-check-${item.checks}`} aria-label={`Checks ${item.checks}`} />
               <span className="cr-pick-body">
                 <span className="cr-pick-head">{queue?.repository} #{item.number}<Stats added={item.additions} deleted={item.deletions} /></span>

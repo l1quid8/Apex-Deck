@@ -93,7 +93,7 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
     const hostId = workspace ? workspaceHost(workspace) : "local";
     const words = state.words && !(inside && state.tone === "paused") ? state.words : "";
     return (
-      <button key={pane.id} type="button" className="ph-tl-thread" aria-haspopup="menu" {...press.bind(() => onThreadMenu(pane.id))} onClick={() => { if (!press.held.current) onOpen(pane.id); }}>
+      <button key={pane.id} type="button" className="ph-tl-thread" {...press.bind(() => onThreadMenu(pane.id))} onClick={() => { if (!press.held.current) onOpen(pane.id); }}>
         <Dot state={state.dot} said={Boolean(words)} />
         <span className="ph-tl-l1">
           <span className={`ph-tl-name${pane.unread ? " unread" : ""}`}>{pane.title}</span>
@@ -118,7 +118,7 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
     return (
       <div key={workspace.id} className={`ph-tl-project${closed ? "" : " open"}`}>
         <div className="ph-tl-prow">
-          <button type="button" className="ph-tl-p" aria-expanded={!closed} aria-haspopup="menu" {...press.bind(() => onProjectMenu(workspace.id))} onClick={() => { if (!press.held.current) onToggle(`project:${workspace.id}`); }}>
+          <button type="button" className="ph-tl-p" aria-expanded={!closed} {...press.bind(() => onProjectMenu(workspace.id))} onClick={() => { if (!press.held.current) onToggle(`project:${workspace.id}`); }}>
             <Dot state={dot} said={false} />
             <span className="ph-tl-pname">{workspace.name}{workspace.pinned && <span className="ph-tl-pin" role="img" aria-label="Pinned"><Pin size={13} /></span>}</span>
             {closed && <span className="ph-tl-count" aria-label={`${threads.length} ${threads.length === 1 ? "thread" : "threads"}`}>{threads.length}</span>}
