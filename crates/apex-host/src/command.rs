@@ -1648,7 +1648,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 280);
+        assert_eq!(names.len(), 281);
         for name in [
             "project_triage_feedback",
             "task_delegate",
