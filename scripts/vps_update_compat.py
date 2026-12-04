@@ -120,6 +120,12 @@ NATIVE_REGIONS = (
         # Both device routes refuse print grant management. Isolated test
         # dispatch also keeps grant creation and revocation behind the receipt gate.
         "639480ccf39d05da3816a69f81228830902771c903bffcd5d69711bbe908f07d",
+        # Socket sessions without a receipt get the Code Review pairing message
+        # for ProjectTriage* commands instead of the generic receipt refusal.
+        # Refusal only; nothing reaches dispatch that the receipt gate refused.
+        "bf5082af8a56b85512f25a8933e8a892260477cdc0323cf2c8e91d00e1d7288e",
+        # Both reviewer commands share the same unauthenticated socket refusal.
+        "86e3eb575b399a9d4eb3b487b7d92b10b1f6d9ee8b562d28b26b35cd86d2f083",
     }),
 )
 

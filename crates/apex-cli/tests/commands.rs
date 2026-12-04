@@ -1,5 +1,16 @@
 use apex_cli::commands::{catalog, parse_input, runner_input, ParsedInput};
 #[test]
+fn remote_and_rc_share_a_host_wide_cli_command() {
+    for name in ["remote", "rc"] {
+        let row = catalog().unwrap().into_iter().find(|row| row.key == name).unwrap();
+        assert_eq!(row.handler, apex_cli::commands::HandlerId::Remote);
+        assert_eq!(row.scope, "client");
+        assert_eq!(row.argument_mode, "none");
+        assert_eq!(row.surfaces, ["cli"]);
+        assert_eq!(parse_input(&format!("/{name}")), ParsedInput::Command { key: name.into(), args: String::new() });
+    }
+}
+#[test]
 fn shared_lifecycle_commands_parse_without_a_selected_thread() {
     for (text, handler) in [("/projects rename New project", "projects"), ("/delete", "delete"), ("/archive", "archive"), ("/folder /tmp", "folder")] {
         assert!(matches!(parse_input(text),ParsedInput::Command{key,..} if key==handler),"{text}");

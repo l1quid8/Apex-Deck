@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { ConnectionSetupApi, ConnectionSetupReview, HostConnectionFields, HostEntry, HostPairingState } from "./backend";
+import type { ConnectionSetupApi, ConnectionSetupReview, ConnectionSetupTrust, HostConnectionFields, HostEntry, HostPairingState } from "./backend";
 import { ipcWords as words } from "./electronShell";
 
 export function AddHostSheet({ api, hosts, fill, onClose, onSaved }: {
@@ -12,7 +12,7 @@ export function AddHostSheet({ api, hosts, fill, onClose, onSaved }: {
   const [name, setName] = useState(fill?.name ?? "");
   const [port, setPort] = useState(fill?.port?.toString() ?? "");
   const [command, setCommand] = useState(fill?.command ?? "apex-daemon");
-  const [review, setReview] = useState<ConnectionSetupReview | null>(null);
+  const [review, setReview] = useState<ConnectionSetupTrust | null>(null);
   const [busy, setBusy] = useState("");
   const [problem, setProblem] = useState("");
   const [invitation, setInvitation] = useState("");
@@ -87,32 +87,31 @@ export function AddHostSheet({ api, hosts, fill, onClose, onSaved }: {
     catch (error) { if (ticket === sequence.current) { setReview(null); setProblem(words(error)); } }
     finally { busyRef.current = false; if (ticket === sequence.current) setBusy(""); }
   };
-  const check = () => run("Checking SSH sign-in and machine identity…", async () => {
+  const connect = () => run(`Connecting to ${ssh.trim()}…`, async () => {
     const p = port.trim() === "" ? undefined : Number(port);
     if (p !== undefined && (!Number.isInteger(p) || p < 1 || p > 65535)) throw new Error("Enter a port from 1 to 65535, or leave it blank to use SSH configuration.");
     const label = name.trim() || ssh.trim().split("@").at(-1) || "";
     if (label.toLowerCase() === "this mac" || hosts.some(host => host.name.toLowerCase() === label.toLowerCase())) throw new Error(`Another host is already called ${label}.`);
     const ticket = sequence.current;
-    const result = await api.check({ ssh: ssh.trim(), name: name.trim(), command: command.trim() || "apex-daemon", port: p });
-    if (ticket === sequence.current) setReview(result);
+    const result: ConnectionSetupReview = review
+      ? await api.trust(review.ticket)
+      : await api.check({ ssh: ssh.trim(), name: name.trim(), command: command.trim() || "apex-daemon", port: p });
+    if (ticket !== sequence.current) return;
+    if (result.kind === "trust") {
+      setReview(result);
+      return;
+    }
+    setReview(null);
+    const connected = await api.finish(result.ticket);
+    if (ticket === sequence.current) callbacks.current.onSaved(connected, `Connected ${name.trim() || ssh.trim()}. Pick a folder on it from Projects › +.`);
   });
-  const trust = () => run("Checking SSH with the trusted fingerprint…", async () => {
-    const ticket = sequence.current;
-    const result = await api.trust(review!.ticket);
-    if (ticket === sequence.current) setReview(result);
-  });
-  const finish = () => run(review?.kind === "install" ? "Installing Deck and verifying the host connection…" : "Starting Deck if needed and verifying the host connection…", async () => {
-    const ticket = sequence.current;
-    const result = await api.finish(review!.ticket);
-    if (ticket === sequence.current) callbacks.current.onSaved(result, `Connected ${name.trim() || ssh.trim()}. Pick a folder on it from Projects › +.`);
-  });
-  const title = page === "choose" ? "Add host" : page === "pair" ? "Pair an existing host" : review?.kind === "trust" ? "Trust this machine?" : review?.kind === "install" ? "Set up Deck on this host" : review?.kind === "ready" ? "Deck is ready" : "Connect over SSH";
+  const title = page === "choose" ? "Add host" : page === "pair" ? "Pair an existing host" : review ? "Trust this machine?" : "Connect over SSH";
   return createPortal(<div className="confirm-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
-    <form ref={dialog} className="confirm connection-dialog add-host-sheet" role="dialog" aria-modal="true" aria-labelledby="add-host-title" aria-busy={!!busy || pair.kind === "dialing" || pair.kind === "verifying"} onSubmit={event => { event.preventDefault(); if (!busy && page === "ssh") void (review?.kind === "trust" ? trust() : review ? finish() : check()); else if (!busy && page === "pair" && !pairActive && invitation.trim()) void pairHost(); }}>
+    <form ref={dialog} className="confirm connection-dialog add-host-sheet" role="dialog" aria-modal="true" aria-labelledby="add-host-title" aria-busy={!!busy || pair.kind === "dialing" || pair.kind === "verifying"} onSubmit={event => { event.preventDefault(); if (!busy && page === "ssh") void connect(); else if (!busy && page === "pair" && !pairActive && invitation.trim()) void pairHost(); }}>
       <strong id="add-host-title">{title}</strong>
       {page === "choose" && <>
-        <p className="muted">Connect this desktop to another Mac or Linux server.</p>
-        <button type="button" className="conn-route" onClick={() => reset("ssh")}><strong>Remote SSH →</strong><small>Use your SSH key. Deck checks the machine and guides setup.</small></button>
+        <p className="muted">Connect this desktop to a Mac, Windows PC, or Linux server.</p>
+        <button type="button" className="conn-route" onClick={() => reset("ssh")}><strong>Remote SSH →</strong><small>Use your SSH key to connect and set up Deck.</small></button>
         <button type="button" className="conn-route" onClick={() => reset("pair")}><strong>QR code / pairing link →</strong><small>Deck already running there? Pair from its invitation.</small></button>
         <p className="muted">Connecting your iPhone? Keep using Pair a phone in Settings › Phones.</p>
       </>}
@@ -125,28 +124,23 @@ export function AddHostSheet({ api, hosts, fill, onClose, onSaved }: {
         {pair.kind === "failed" && <p className="conn-test bad" role="alert">{pair.message}</p>}
       </>}
       {page === "ssh" && !review && <>
-        <p className="muted">Use an SSH destination or saved alias. Deck uses your existing SSH key and configuration. No Terminal visit is needed for a direct connection.</p>
+        <p className="muted">Use an SSH destination or saved alias. Deck uses your existing SSH key and configuration. If the daemon is missing and a verified download is available for this host, Connect installs it for your SSH account and starts it.</p>
         <label>SSH destination<input value={ssh} disabled={!!busy} onChange={event => setSsh(event.target.value)} placeholder="me@server.example.com or build-box" autoComplete="off" autoCapitalize="off" spellCheck={false} required /></label>
         <label>Name (optional)<input value={name} disabled={!!busy} onChange={event => setName(event.target.value)} maxLength={40} placeholder="Uses the host name" autoComplete="off" /></label>
         <label>Port (optional)<input value={port} disabled={!!busy} onChange={event => setPort(event.target.value)} type="number" min="1" max="65535" step="1" placeholder="SSH configuration or 22" /></label>
-        <details><summary>Advanced</summary><label>Daemon command<input value={command} disabled={!!busy} onChange={event => setCommand(event.target.value)} spellCheck={false} autoCapitalize="off" autoComplete="off" /></label></details>
+        <details><summary>Advanced</summary><label>Daemon command<input value={command} disabled={!!busy} onChange={event => setCommand(event.target.value)} spellCheck={false} autoCapitalize="off" autoComplete="off" /></label><small className="muted">A custom command must already be installed on the host.</small></details>
       </>}
-      {review?.kind === "trust" && <>
+      {review && <>
         <p className="muted">First connection to {ssh}{port ? `:${port}` : ""}. Compare this fingerprint with the machine’s trusted record before continuing. Changed keys stop setup.</p>
         <div className="conn-review"><strong>SSH host key · {review.algorithm}</strong><code className="conn-cmd">{review.fingerprint}</code></div>
-        <p className="muted">Trust saves this public key in Deck’s SSH known hosts. Nothing is installed.</p>
-      </>}
-      {review && review.kind !== "trust" && <>
-        <ol className="conn-steps"><li>SSH sign-in checked</li><li>Machine identity checked</li><li>{review.kind === "ready" ? "Existing Deck installation found" : "Deck installation needed"}</li></ol>
-        <div className="conn-review"><strong>{review.kind === "ready" ? "Use the existing installation" : "Install Deck for this account"}</strong><p>{review.kind === "ready" ? "Connect starts the host service if needed, then verifies the daemon identity before adding this host." : "Deck downloads and checks the Linux release, installs it in ~/.local/bin, starts the host service, then verifies the connection. Installation begins only when you continue."}</p></div>
-        {review.os === "Linux" && <p className="muted">Servers without a persistent user service may stop Deck at sign-out. Closing this window stops setup; installation already started may remain on the server.</p>}
+        <p className="muted">Trust and continue saves this key in Deck’s SSH known hosts and resumes setup.</p>
       </>}
       {busy && <div className="conn-test" role="status"><span className="conn-spin" aria-hidden="true" />{busy}</div>}
       {problem && <p className="conn-test bad" role="alert">{problem}</p>}
       <div className="confirm-actions">
         {page !== "choose" && <button type="button" className="conn-left" disabled={!!busy} onClick={() => reset(review ? "ssh" : "choose")}>Back</button>}
         <button type="button" onClick={onClose}>Cancel</button>
-        {page === "ssh" && <button type="submit" className="primary" disabled={!!busy || !ssh.trim()}>{review?.kind === "trust" ? "Trust and continue" : review?.kind === "install" ? "Install and connect" : review ? "Connect host" : "Check connection"}</button>}
+        {page === "ssh" && <button type="submit" className="primary" disabled={!!busy || !ssh.trim()}>{review ? "Trust and continue" : "Connect"}</button>}
         {page === "pair" && <button type="submit" className="primary" disabled={!!busy || pairActive || !invitation.trim()}>Pair host</button>}
       </div>
     </form>

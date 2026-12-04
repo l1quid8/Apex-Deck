@@ -378,7 +378,7 @@ impl crate::Host {
         check: &(dyn Fn() -> Result<(), String> + Send + Sync),
     ) -> Result<serde_json::Value, String> {
         self.room_client_post_keeping_default(id.into(), text, Some(vec![target]), request_id,
-            false, true, Some(0), None, capability, true, true, check).await
+            false, true, Some(0), None, capability, true, crate::host::ClientTurn::Decision, check).await
     }
 
     /// A button can only send the validated label to the author of the displayed reply.

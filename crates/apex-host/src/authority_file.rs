@@ -206,21 +206,22 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if plain(path) { return plain_write(path, bytes); }
     let (folder, name) = scope(path)?;
     let gate = crate::authority_reads::for_document(&folder.join(&name))?;
-    let _exclusive = gate.write()?;
-    // Protected host ownership holds stable root-owned kernel locks across the
-    // host lifetime. The broker also rejects writes from a stale revision.
-    let mut revisions = REVISIONS
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|_| error("Ledger lock poisoned".into()))?;
-    let revision = *revisions
-        .get(&folder.join(&name))
-        .ok_or_else(|| error("Protected ledger must be read before it is changed".into()))?;
-    let value = serde_json::from_slice(bytes).map_err(|e| error(e.to_string()))?;
-    let result =
-        apex_provenance::io::document(&folder, &name, Some((revision, value))).map_err(error)?;
-    revisions.insert(folder.join(name), result.revision);
-    Ok(())
+    gate.write(|| {
+        // Protected host ownership holds stable root-owned kernel locks across the
+        // host lifetime. The broker also rejects writes from a stale revision.
+        let mut revisions = REVISIONS
+            .get_or_init(Default::default)
+            .lock()
+            .map_err(|_| error("Ledger lock poisoned".into()))?;
+        let revision = *revisions
+            .get(&folder.join(&name))
+            .ok_or_else(|| error("Protected ledger must be read before it is changed".into()))?;
+        let value = serde_json::from_slice(bytes).map_err(|e| error(e.to_string()))?;
+        let result =
+            apex_provenance::io::document(&folder, &name, Some((revision, value))).map_err(error)?;
+        revisions.insert(folder.join(name), result.revision);
+        Ok(())
+    })
 }
 
 #[cfg(test)]

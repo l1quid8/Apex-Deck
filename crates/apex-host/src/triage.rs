@@ -10,10 +10,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
+/// Code Review runs under the host's GitHub sign-in, so it needs the app's
+/// receipt or a paired device. An SSH connection reaches the host as a plain
+/// socket session and can prove neither; the app matches this wording.
+pub const TRIAGE_NEEDS_PAIRING: &str =
+    "Code Review needs this machine paired. This connection cannot prove the Apex Deck app is asking.";
+
 /// Serialize project review decisions before acquiring either checkout or room locks.
 #[derive(Default)]
 pub(crate) struct TriageState {
     rooms: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    #[cfg(test)]
+    github_fixture: std::sync::OnceLock<dispatch_tests::Github>,
 }
 impl TriageState {
     pub(crate) async fn lock_room(&self, room: &str) -> OwnedMutexGuard<()> {
@@ -255,12 +263,16 @@ fn summary(
 }
 
 impl Host {
-    async fn github_output(
+    pub(crate) async fn github_output(
         &self,
         root: &Path,
         args: &[&str],
         limit: usize,
     ) -> Result<(String, bool), String> {
+        #[cfg(test)]
+        if let Some(github) = self.triage.github_fixture.get() {
+            return github.output(args, limit);
+        }
         let mut cmd = crate::project_process::command_in(self.data_dir(), "gh", root)?;
         if let Some(path) = crate::agents::login_path() {
             cmd.env("PATH", path);
@@ -412,16 +424,29 @@ impl Host {
             })
             .map(|room| room.id.as_str());
         let workflows = self.thread_git.for_rooms(room_ids)?;
+        // Older brokers can still serve GitHub triage while awaiting the
+        // broker update that admits the review request document.
+        let mut reviews = self.review_requests.for_project(&root.to_string_lossy(), &repo)
+            .inspect_err(|why| eprintln!("[apex-deck] {why}")).ok();
         let items: Vec<_> = pulls
             .into_iter()
-            .map(|p| summary(p, &repo, response["data"]["repository"]["defaultBranchRef"]["name"].as_str(), &workflows, &requested, &rooms))
+            .map(|p| {
+                let requests = reviews.as_mut().map(|reviews| {
+                    reviews.remove(&(p.number, p.base_ref_oid.clone(), p.head_ref_oid.clone())).unwrap_or_default()
+                });
+                let mut item = summary(p, &repo, response["data"]["repository"]["defaultBranchRef"]["name"].as_str(), &workflows, &requested, &rooms);
+                if let Some(requests) = requests {
+                    item["reviewRequests"] = json!(requests);
+                }
+                item
+            })
             .collect();
         Ok(
             json!({"repository":repo,"items":items,"truncated":connection["pageInfo"]["hasNextPage"]}),
         )
     }
 
-    async fn triage_target(
+    pub(crate) async fn triage_target(
         &self,
         path: &str,
         repo: &str,
@@ -645,6 +670,27 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn socket_session_without_receipt_is_told_to_pair() {
+        use crate::command::{Caller, Command};
+        let data = tempfile::tempdir().unwrap();
+        let host = Host::new(crate::HostPaths { data: data.path().to_owned(), downloads: None }, tokio::runtime::Handle::current());
+        let ssh = || Caller { capability: apex_core::GeneratedUiCapability::Unsupported, session: Some(Arc::from("ssh")), cancel: None };
+        let root = data.path().display().to_string();
+        let commands = [
+            Command::ProjectTriageQueue { root: root.clone() },
+            Command::ProjectTriageReviewers { root: root.clone(), repository: "o/r".into(), number: 1, base_head: "b".repeat(40), head: "a".repeat(40) },
+            Command::ProjectTriageDispatchReview { root: root.clone(), repository: "o/r".into(), number: 1, base_head: "b".repeat(40), head: "a".repeat(40), reviewer: "r".into(), body: "focus".into() },
+            Command::ProjectTriageDiff { root: root.clone(), repository: "o/r".into(), number: 1, base_head: None, head: "a".repeat(40) },
+            Command::from_json(json!({"cmd": "project_triage_review", "args": {"root": root, "repository": "o/r", "number": 1, "head": "a".repeat(40), "event": "COMMENT", "body": "x"}})).unwrap(),
+        ];
+        for command in commands {
+            assert_eq!(host.call_from(command, ssh()).await.unwrap_err(), TRIAGE_NEEDS_PAIRING);
+        }
+        // In-process callers keep the generic receipt refusal.
+        assert!(host.call(Command::ProjectTriageQueue { root: data.path().display().to_string() }).await.unwrap_err().contains("protected provenance receipt"));
+    }
 
     fn pull() -> Pull {
         serde_json::from_value(json!({
@@ -893,3 +939,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "triage_dispatch_tests.rs"]
+mod dispatch_tests;

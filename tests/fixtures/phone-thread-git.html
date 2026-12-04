@@ -31,6 +31,8 @@ const transcript = [
   {seq:0, speaker:{kind:'human'}, text:'Fix the sticky alert.'},
   {seq:1, speaker:{kind:'bot',id:'builder'}, text:'The alert now clears after eight seconds.\nDeck asks: Add diagnostic logging? | Add logging'}
 ];
+const reviewerPicker = params.has('reviewerPicker');
+let reviewRoom = null;
 let reads = 0;
 let failNextRead = false;
 let failNextWrite = false;
@@ -79,7 +81,19 @@ window.WebSocket = class extends EventTarget {
     const {id,cmd,args} = JSON.parse(frame);
     let response = {id,err:'Unsupported fixture command '+cmd};
     if (cmd === 'hello') response = {id,ok:{host_id:'fixture',boot_id:'boot',protocol:1,version:__APP_VERSION__,build_commit:__APP_BUILD__.commit,build_dirty:__APP_BUILD__.dirty,last_seq:0,resumed:false,
-      capabilities:[...(params.has('textOnly') ? [] : ['phone_thread_git_v1']), ...(suggestions ? ['reply_suggestions_v1'] : [])]}};
+      capabilities:[...(reviewerPicker ? ['chat_rooms'] : []), ...(params.has('textOnly') ? [] : ['phone_thread_git_v1']), ...(suggestions ? ['reply_suggestions_v1'] : [])]}};
+    if (reviewerPicker) {
+      const pr = {number:42, head:'a'.repeat(40), baseHead:'b'.repeat(40), title:'Alert fix', base:'main', branch:'fix/alert',
+        checks:'failed', author:'builder', viewerIsAuthor:true, needsAttention:true, additions:1, deletions:1};
+      if (cmd === 'project_triage_queue') response = {id,ok:{repository:'test/repo',items:[pr],truncated:false}};
+      if (cmd === 'project_triage_diff') response = {id,ok:{text:'+alert',truncated:false}};
+      if (cmd === 'project_triage_reviewers') response = {id,ok:{reviewers:[{id:'saved-reviewer',name:'Negron',provider:'Gemini',model:'fixture',access:'full',linked:false,eligible:true,destination:'PR #42 · Negron'}]}};
+      if (cmd === 'project_triage_dispatch_review' && args.reviewer === 'saved-reviewer' && args.head === pr.head) {
+        reviewRoom = {id:'new-review',kind:'work',title:'PR #42 · Negron',titleExplicit:true,cwd:'/fixture',cwdAvailable:true};
+        response = {id,ok:{roomId:reviewRoom.id,reviewerName:'Negron',status:'requested'}};
+      }
+      if (cmd === 'chat_list') response = {id,ok:{rooms:reviewRoom ? [reviewRoom] : []}};
+    }
     if (cmd === 'session_load') response = {id,ok:session};
     if (cmd === 'room_state') response = {id,ok:{active:[],approvals:[],next_steps:suggestions ? {id:'builder',pending:false,steps:[{label:'Add logging',prompt:'Add diagnostic logging.'},{label:'Blue',prompt:'I prefer blue.'},{label:'Red',prompt:'I prefer red.'}]} : null,snapshot:{participants:[],transcript:suggestions ? transcript : [],options:{policy:'mention',max_bot_hops:3}}}};
     if (cmd === 'room_reply_decision' && args.id === 'phone-room') response = {id,ok:currentOffer()};
@@ -218,5 +232,18 @@ async function runSuggestions() {
   await wait(() => !card() && !list());
   if (writes.join(',') !== 'merge_ready,cancel_merge,fix_checks,room_post_to,cancel_merge') throw Error('Unexpected writes '+writes);
 }
-(suggestions ? runSuggestions() : run()).then(() => result.textContent=params.has('preview')?'':'PASS', e => result.textContent='FAIL '+e.message);
+async function runReviewerPicker() {
+  root.render(React.createElement(PhoneApp));
+  const more = () => document.querySelector('button[aria-label^="More"]');
+  await wait(more); more().click();
+  const tile = () => document.querySelector('.ph-more-grid button[aria-label^="Code Review"]');
+  await wait(tile); tile().click();
+  await click('Ask an Agent ▾');
+  await wait(() => document.querySelector('.cr-reviewer-row'));
+  document.querySelector('.cr-reviewer-row').click();
+  await click('Ask Negron');
+  await click('Open thread ↗');
+  await wait(() => document.querySelector('button[aria-label="Back to Threads"]') && document.body.innerText.includes('PR #42 · Negron'));
+}
+(reviewerPicker ? runReviewerPicker() : suggestions ? runSuggestions() : run()).then(() => result.textContent=params.has('preview')?'':'PASS', e => result.textContent='FAIL '+e.message);
 </script>

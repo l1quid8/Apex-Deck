@@ -3,6 +3,25 @@ import type { Backend } from './backend';
 
 export type TriageReviewEvent = 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES';
 
+export interface TriageReviewer {
+  id: string;
+  name: string;
+  provider: string;
+  model: string;
+  access?: 'read' | 'ask' | 'edits' | 'full';
+  linked: boolean;
+  eligible: boolean;
+  reason: string | null;
+  note?: string | null;
+  destination: string;
+}
+
+export interface TriageReviewRequest {
+  roomId: string;
+  reviewerName: string;
+  status: 'requested' | 'passed';
+}
+
 export interface TriagePull {
   number: number;
   title: string;
@@ -20,6 +39,7 @@ export interface TriagePull {
   checks: 'passed' | 'failed' | 'pending' | 'unknown';
   checkDetails?: { total: number; passed: number; failed: number; firstFailedName: string | null } | null;
   review: string;
+  reviewRequests?: TriageReviewRequest[];
   mergeState: string;
   updatedAt: string;
   roomId: string | null;
@@ -42,6 +62,7 @@ export interface TriageDiff {
   truncated: boolean;
 }
 
+type TriageRevision = Pick<TriagePull, 'number' | 'head' | 'baseHead'>;
 type TriageBackend = Pick<Backend, 'call'>;
 
 export function triageQueue(backend: TriageBackend, root: string) {
@@ -62,5 +83,17 @@ export async function triageFeedback(backend: TriageBackend, root: string, repos
   await backend.call<void>('project_triage_feedback', {
     root, repository, number: pr.number, baseHead: pr.baseHead, room: pr.roomId, body,
     expected: { root: checkout, repo, branch, head, generation },
+  });
+}
+
+export function triageReviewers(backend: TriageBackend, root: string, repository: string, pr: TriageRevision) {
+  return backend.call<{ reviewers: TriageReviewer[] }>('project_triage_reviewers', {
+    root, repository, number: pr.number, baseHead: pr.baseHead, head: pr.head,
+  });
+}
+
+export function triageDispatchReview(backend: TriageBackend, root: string, repository: string, pr: TriageRevision, reviewer: string, body = '') {
+  return backend.call<TriageReviewRequest>('project_triage_dispatch_review', {
+    root, repository, number: pr.number, baseHead: pr.baseHead, head: pr.head, reviewer, body,
   });
 }

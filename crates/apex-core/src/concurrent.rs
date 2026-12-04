@@ -68,6 +68,7 @@ impl Drop for ReservedEditor {
 }
 
 struct Ticket {
+    review_profile: Option<crate::ParticipantConfig>,
     grant: Option<GrantedPrint>,
     reserved_editor: Option<ReservedEditor>,
     id: ParticipantId,
@@ -78,6 +79,12 @@ struct Ticket {
     release: Option<oneshot::Sender<()>>,
     origin: Option<(String, Arc<AtomicBool>, bool)>,
     copy_preflight: Option<Result<PathBuf, String>>,
+}
+impl Ticket {
+    /// Copy creation and the room's device grants belong to ordinary room turns.
+    fn uses_room_capabilities(&self) -> bool {
+        self.review_profile.is_none() && self.grant.is_none()
+    }
 }
 impl Drop for Ticket {
     fn drop(&mut self) {
@@ -100,6 +107,9 @@ pub struct TurnBatch {
     limit: Option<usize>,
     pending: Arc<AtomicUsize>,
     generations: HashMap<ParticipantId, u64>,
+    /// Room-wide Stop count when this chain began. An agent added after the
+    /// chain began may still be reached by a hop, unless Stop came between.
+    stop_all: u64,
     write_owner: String,
     retained_owner: bool,
     answers: bool,
@@ -139,6 +149,13 @@ impl TurnBatch {
         self.limit = Some(0);
         self.direct_request = None;
         self
+    }
+    /// Bind the selected reviewer's exact configuration across the FIFO wait.
+    pub fn read_only_review(mut self, profile: crate::ParticipantConfig, instructions: &str) -> Self {
+        for ticket in &mut self.tickets {
+            ticket.review_profile = Some(profile.clone());
+        }
+        self.single_reply().with_runner_context(instructions.into(), false)
     }
     pub fn with_reply_decisions(mut self, enabled: bool) -> Self {
         self.reply_decisions = enabled;
@@ -208,6 +225,8 @@ pub struct ConcurrentRoom {
     retired: Arc<AtomicBool>,
     room: Arc<AsyncMutex<Room>>,
     slots: Arc<Mutex<HashMap<ParticipantId, Arc<Slot>>>>,
+    /// Bumped by a room-wide Stop, under the `slots` lock.
+    stop_all: Arc<AtomicU64>,
     pending: Arc<AtomicUsize>,
     editor: Arc<Mutex<Option<ParticipantId>>>,
     write_gate: Option<crate::CheckoutWriteGate>,
@@ -237,6 +256,7 @@ impl ConcurrentRoom {
         Self {
             room: Arc::new(AsyncMutex::new(room)),
             slots: Arc::default(),
+            stop_all: Arc::default(),
             pending: Arc::default(),
             retired: Arc::default(),
             editor: Arc::default(),
@@ -335,11 +355,6 @@ impl ConcurrentRoom {
         let tail = self.slot(id).tail.lock().unwrap().clone();
         tail.await;
     }
-    fn ticket(&self, id: ParticipantId) -> Ticket {
-        let slot = self.slot(&id);
-        let generation = slot.generation.load(Ordering::SeqCst);
-        Self::reserve(id, slot, generation)
-    }
     fn reserve(id: ParticipantId, slot: Arc<Slot>, generation: u64) -> Ticket {
         let (release, done) = oneshot::channel();
         let finished = async move { let _ = done.await; }.boxed().shared();
@@ -368,6 +383,7 @@ impl ConcurrentRoom {
             origin: None,
             grant: None,
             reserved_editor: None,
+            review_profile: None,
             copy_preflight: None,
         }
     }
@@ -782,6 +798,7 @@ impl ConcurrentRoom {
             limit,
             pending: self.pending.clone(),
             generations,
+            stop_all: self.stop_all.load(Ordering::SeqCst),
             write_owner: self.write_owner.clone().unwrap_or_else(|| format!("manual-{}", NEXT_WRITE_OWNER.fetch_add(1, Ordering::Relaxed))),
             retained_owner: self.write_owner.is_some(),
             answers,
@@ -803,6 +820,7 @@ impl ConcurrentRoom {
             }
         }
         let slots = self.slots.lock().unwrap();
+        if id.is_none() { self.stop_all.fetch_add(1, Ordering::SeqCst); }
         for (by, slot) in slots.iter() {
             if id.is_none() || id == Some(by) {
                 slot.generation.fetch_add(1, Ordering::SeqCst);
@@ -852,7 +870,7 @@ impl ConcurrentRoom {
                     // keep roster order and share this batch's lease, without
                     // competing for the room-local editor reservation.
                     let (writers, readers): (Vec<_>, Vec<_>) = tickets.into_iter().zip(prepared).enumerate()
-                        .partition(|(_, (_, prepared))| prepared.as_ref().is_none_or(|(participant, request, _, _)| {
+                        .partition(|(_, (ticket, prepared))| ticket.review_profile.is_none() && prepared.as_ref().is_none_or(|(participant, request, _, _)| {
                             request.access != Some(Access::Read)
                                 || (request.plan && batch.access_override != Some(Access::Read) && participant.config().access != Access::Read)
                         }));
@@ -864,7 +882,7 @@ impl ConcurrentRoom {
                         let mut admitted = Vec::with_capacity(writers.len());
                         for (index, (mut ticket, prepared)) in writers {
                             let prepared = self.admit_writer(&ticket, &batch, prepared).await;
-                            if ticket.grant.is_none()
+                            if ticket.uses_room_capabilities()
                                 && self.room.lock().await.configs().len() > 1
                                 && prepared.as_ref().is_some_and(|(participant, request, _, _)| {
                                     !request.plan
@@ -911,7 +929,7 @@ impl ConcurrentRoom {
                 } else {
                     let mut scheduled: Vec<_> = tickets.into_iter().zip(prepared).collect();
                     for (ticket, prepared) in &mut scheduled {
-                        if ticket.grant.is_none()
+                        if ticket.uses_room_capabilities()
                             && self.room.lock().await.configs().len() > 1
                             && prepared.as_ref().is_some_and(|(participant, request, _, _)| {
                                 !request.plan
@@ -973,15 +991,27 @@ impl ConcurrentRoom {
             // Keep the caller's scheduling policy for mentioned hops. In
             // particular, Everyone fan-out stays concurrent while RoundRobin
             // and explicit sequential batches retain their ordering.
-            batch.tickets = unique
-                .into_iter()
-                .filter_map(|id| {
-                    let generation = *batch.generations.get(&id)?;
-                    let mut ticket = self.ticket(id);
-                    ticket.generation = generation;
-                    Some(ticket)
-                })
-                .collect();
+            batch.tickets = {
+                let mut slots = self.slots.lock().unwrap();
+                let stopped = self.stop_all.load(Ordering::SeqCst) != batch.stop_all;
+                let mut tickets = Vec::new();
+                for id in unique {
+                    let slot = slots.entry(id.clone()).or_default().clone();
+                    let generation = match batch.generations.get(&id) {
+                        Some(generation) => *generation,
+                        // Joined after this chain began: it starts from its
+                        // current generation, unless the whole room was stopped.
+                        None if !stopped => {
+                            let generation = slot.generation.load(Ordering::SeqCst);
+                            batch.generations.insert(id.clone(), generation);
+                            generation
+                        }
+                        None => continue,
+                    };
+                    tickets.push(Self::reserve(id, slot, generation));
+                }
+                tickets
+            };
         }
         // All source tickets have settled, so no more children may be added.
         // Keep this batch busy until their checkpoints finish. Release the
@@ -1019,7 +1049,7 @@ impl ConcurrentRoom {
             request.access != Some(Access::Read)
                 || (request.plan && batch.access_override != Some(Access::Read) && participant.config().access != Access::Read)
         });
-        if batch.checkout.lock().unwrap().is_some() || !should_admit { return prepared; }
+        if ticket.review_profile.is_some() || batch.checkout.lock().unwrap().is_some() || !should_admit { return prepared; }
         let stop = ticket.origin.as_ref().map(|(_, stop, _)| stop.clone()).unwrap_or_else(|| ticket.slot.stop.clone());
         // Cancellation while queued removes the waiter; never reduce access to Read.
         let acquired = if batch.retained_owner {
@@ -1125,6 +1155,21 @@ impl ConcurrentRoom {
             sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
             return (Vec::new(), Vec::new());
         }
+        if let Some(expected) = &ticket.review_profile {
+            if participant.config() != expected {
+                sink(RoomEvent::Failed { id: ticket.id.clone(), error: "The reviewer changed while this review was queued.".into() });
+                sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
+                return (Vec::new(), Vec::new());
+            }
+            // Plan mode can request an upgrade to the saved profile's access.
+            // The review has a fixed Read ceiling for its entire lifetime.
+            request.access = Some(Access::Read);
+            request.plan = false;
+            request.computer = None;
+            let mut profile = expected.clone();
+            profile.access = Access::Read;
+            request.system = self.room.lock().await.turn_system(&profile, answers, generated_ui, false);
+        }
         if let Some(grant) = &ticket.grant {
             if !grant.matches(participant.config()) || request.plan {
                 sink(RoomEvent::Failed { id: ticket.id.clone(), error: "print_exit:10:Agent profile or Plan mode changed before the print grant could run.".into() });
@@ -1145,7 +1190,7 @@ impl ConcurrentRoom {
             request.system.push_str(context);
             if *read_only { request.access = Some(Access::Read); request.plan = true; }
         }
-        let existing_active_copy = if ticket.grant.is_none() && !request.plan && request.access != Some(Access::Read) {
+        let existing_active_copy = if ticket.uses_room_capabilities() && !request.plan && request.access != Some(Access::Read) {
             if let Some(provider) = &self.copies {
                 provider.active_copy(&ticket.id).await
             } else {
@@ -1161,7 +1206,7 @@ impl ConcurrentRoom {
         let mut copy_refused: Option<String> = None;
         let existing_active_copy = match existing_active_copy {
             Some(grant) => Some(grant),
-            None if ticket.grant.is_none() && !request.plan && request.access != Some(Access::Read) => match &self.copies {
+            None if ticket.uses_room_capabilities() && !request.plan && request.access != Some(Access::Read) => match &self.copies {
                 Some(provider) if self.room.lock().await.configs().len() > 1 => {
                     let copy_result = match ticket.copy_preflight.take() {
                         Some(result) => result,
@@ -1311,7 +1356,7 @@ impl ConcurrentRoom {
             }
         }
         let effective_access = if request.plan { Access::Read } else { request.access.unwrap_or(participant.config().access) };
-        let _turn_lease = if ticket.grant.is_some() { None } else if let Some(hook) = &self.turn_lifecycle {
+        let _turn_lease = if !ticket.uses_room_capabilities() { None } else if let Some(hook) = &self.turn_lifecycle {
             hook.start(&ticket.id, &mut request, effective_access).await
         } else { None };
         if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
@@ -1375,8 +1420,8 @@ impl ConcurrentRoom {
             sink(event);
         };
         let interactive = RoomApprover { desk: &desk, id: &ticket.id, on_event: &approval_events };
-        let unattended = crate::approval::PrintApprover { scope: ticket.grant.as_ref().map(|grant| &grant.scope), stop: &request_stop, action: Mutex::default() };
-        let approver: &dyn crate::Approver = if matches!(ticket.origin, Some((_, _, false))) {
+        let unattended = crate::approval::PrintApprover { review: ticket.review_profile.is_some(), scope: ticket.grant.as_ref().map(|grant| &grant.scope), stop: &request_stop, action: Mutex::default() };
+        let approver: &dyn crate::Approver = if ticket.review_profile.is_some() || matches!(ticket.origin, Some((_, _, false))) {
             &unattended
         } else {
             &interactive
@@ -1438,8 +1483,12 @@ impl ConcurrentRoom {
         let before_len = room.transcript().len();
         let approval = unattended.action.into_inner().unwrap();
         let next = if let Some(action) = approval {
-            room.append_deck_note(format!("Stopped: approval needed, no one to ask\n{}\n{}", action.title, action.detail), sink);
-            sink(RoomEvent::PrintApprovalRequired { action });
+            if ticket.review_profile.is_some() {
+                sink(RoomEvent::Failed { id: ticket.id.clone(), error: format!("Read-only review stopped when the provider requested approval: {}", action.title) });
+            } else {
+                room.append_deck_note(format!("Stopped: approval needed, no one to ask\n{}\n{}", action.title, action.detail), sink);
+                sink(RoomEvent::PrintApprovalRequired { action });
+            }
             Vec::new()
         } else if cancelled {
             desk.reject_for(&ticket.id);
@@ -1523,6 +1572,84 @@ impl Drop for EditorGuard<'_> {
 mod tests {
     use super::*;
     use crate::RoomOptions;
+
+    #[test]
+    fn review_turn_keeps_read_access_and_rejects_a_replaced_reviewer() {
+        futures::executor::block_on(async {
+            let mut profile = crate::testing::ScriptedParticipant::new("reviewer", &["Checked"]).config().clone();
+            profile.access = Access::Full;
+            let bot = Arc::new(crate::testing::ScriptedParticipant::from_config(profile.clone()));
+            let runtime = ConcurrentRoom::new(Room::new(vec![bot.clone()], RoomOptions::default()));
+            runtime.room.lock().await.plan_handle().store(true, Ordering::SeqCst);
+            let batch = runtime.begin_turn(vec![profile.id.clone()], Some(0)).await.unwrap()
+                .read_only_review(profile.clone(), "Only review the patch");
+            runtime.run(batch, &|_| {}).await;
+            let sent = bot.requests();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].access, Some(Access::Read));
+            assert!(!sent[0].plan);
+            assert!(sent[0].system.contains("Only review the patch"));
+            assert_eq!(bot.config().access, Access::Full);
+            assert!(runtime.room.lock().await.plan_handle().load(Ordering::SeqCst));
+
+            let batch = runtime.begin_turn(vec![profile.id.clone()], Some(0)).await.unwrap()
+                .read_only_review(profile.clone(), "Only review the patch");
+            profile.persona = "Changed after selection".into();
+            let replacement = Arc::new(crate::testing::ScriptedParticipant::from_config(profile));
+            assert!(runtime.room.lock().await.replace_participant(replacement.clone()));
+            let failure = AtomicBool::new(false);
+            runtime.run(batch, &|event| {
+                if matches!(event, RoomEvent::Failed { .. }) { failure.store(true, Ordering::SeqCst); }
+            }).await;
+            assert!(failure.load(Ordering::SeqCst));
+            assert!(replacement.requests().is_empty());
+        });
+    }
+
+    #[test]
+    fn review_never_enters_copy_preflight_or_registers_a_device_lease() {
+        struct RoomCapabilities;
+        impl CopyProvider for RoomCapabilities {
+            fn copy_for<'a>(&'a self, _: &'a ParticipantId) -> BoxFuture<'a, Result<PathBuf, String>> {
+                panic!("read-only review requested a writable copy")
+            }
+            fn active_copy<'a>(&'a self, _: &'a ParticipantId) -> BoxFuture<'a, Option<CopyGrant>> {
+                panic!("read-only review inspected writable copies")
+            }
+            fn turn_finished<'a>(&'a self, _: &'a ParticipantId, _: bool, _: Arc<AtomicBool>) -> BoxFuture<'a, ()> {
+                panic!("read-only review finished a writable copy")
+            }
+        }
+        impl TurnLifecycleHook for RoomCapabilities {
+            fn start<'a>(&'a self, _: &'a ParticipantId, _: &'a mut TurnRequest, _: Access) -> BoxFuture<'a, Option<Box<dyn Send>>> {
+                panic!("read-only review entered the device lifecycle")
+            }
+        }
+
+        futures::executor::block_on(async {
+            for (shared_gate, sequential) in [(false, false), (true, false), (true, true)] {
+                let mut profile = crate::testing::ScriptedParticipant::new("reviewer", &["Checked"]).config().clone();
+                profile.access = Access::Full;
+                let bot = Arc::new(crate::testing::ScriptedParticipant::from_config(profile.clone()));
+                let builder = Arc::new(crate::testing::ScriptedParticipant::new("builder", &[]));
+                let room = Room::new(vec![bot.clone(), builder], RoomOptions::default());
+                let mut runtime = ConcurrentRoom::new(room)
+                    .with_copies(Arc::new(RoomCapabilities))
+                    .with_turn_lifecycle(Arc::new(RoomCapabilities));
+                if shared_gate {
+                    runtime = runtime.with_write_gate(crate::CheckoutWriteGate::new(), None);
+                }
+                let mut batch = runtime.begin_turn(vec![profile.id.clone()], Some(0)).await.unwrap()
+                    .read_only_review(profile, "Review the patch");
+                batch.sequential = sequential;
+                runtime.run(batch, &|_| {}).await;
+                let requests = bot.requests();
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].access, Some(Access::Read));
+                assert!(requests[0].computer.is_none());
+            }
+        });
+    }
 
     #[test]
     fn held_post_waits_for_previous_ticket_and_commits_before_notifying() {

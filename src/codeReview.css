@@ -62,8 +62,10 @@
 .code-review.mobile .cr-actions { gap: 8px; }
 .code-review.mobile .cr-note-row { flex: 1 0 100%; align-items: center; padding: 4px 5px 4px 8px; background: #141414; border: 1px solid #292929; border-radius: 18px; }
 .code-review.mobile .cr-note { background: transparent; border: 0; }
-.code-review.mobile .cr-actions button { border-radius: 14px; flex: 1; min-height: 44px; font-size: 14px; font-weight: 600; }
-.code-review.mobile .cr-note-row button { flex: none; background: #1f1f1f; min-height: 36px; }
+.code-review.mobile .cr-actions button { border-radius: 14px; min-height: 44px; font-size: 14px; font-weight: 600; }
+.code-review.mobile .cr-actions > button { flex: 1 0 auto; max-width: 100%; padding: 8px 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.code-review.mobile .cr-actions > .primary { margin-left: 0; }
+.code-review.mobile .cr-note-row button { flex: none; background: #1f1f1f; min-height: 36px; white-space: nowrap; }
 .code-review.mobile .git-primary { background: #80ceca; color: #04211d; }
 .code-review.mobile .git-primary:disabled { background: #232323; border-color: #383838; color: #aaa; opacity: 1; }
 .code-review.mobile .cr-picker { left: 0; width: 100%; box-sizing: border-box; max-height: 60dvh; background: #181818; border-radius: 0 0 20px 20px; padding: 12px 16px; }
@@ -121,3 +123,33 @@
 .code-review.mobile .cr-file .diff-line.same { color: #aaa; }
 .code-review.mobile .cr-expand { display: block; margin: 0; border-radius: 0; width: 100%; min-height: 44px; padding: 8px 13px; text-align: left; border: 0; border-top: 1px solid #292929; background: #171717; color: #ddd; font-size: 13px; }
 .code-review.mobile .cr-expand span { color: #aaa; }
+
+.cr-reviewer-picker {
+  position: fixed; inset: auto; margin: 0; box-sizing: border-box;
+  width: min(360px, calc(100vw - 16px)); max-height: 65dvh; overflow: auto;
+  padding: 16px; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--panel,var(--bg)); color: var(--text); box-shadow: 0 12px 36px #0005;
+}
+.cr-reviewer-picker::backdrop { background: transparent; }
+.cr-reviewer-picker header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.cr-reviewer-picker h2 { margin: 0; font-size: 17px; }
+.cr-reviewer-picker header button { flex: none; font-size: 18px; }
+.cr-reviewer-picker .cr-review-scope, .cr-review-destination { margin: 6px 0 10px; color: var(--muted); font-size: 12px; }
+.cr-reviewer-picker fieldset { margin: 12px 0; padding: 0; border: 0; min-width: 0; }
+.cr-reviewer-picker legend, .cr-reviewer-picker label span { color: var(--muted); font-size: 12px; }
+.cr-reviewer-picker .cr-reviewer-row { width: 100%; display: flex; align-items: center; gap: 10px; text-align: left; margin-top: 4px; }
+.cr-reviewer-row[aria-pressed=true] { border-color: var(--accent); background: color-mix(in srgb,var(--accent) 12%,transparent); }
+.cr-reviewer-row > span:nth-child(2) { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.cr-reviewer-row small { color: var(--muted); }
+.cr-agent-initial { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--line); }
+.cr-reviewer-picker textarea { border-radius: 6px; padding: 6px 8px; font: inherit; }
+.cr-reviewer-picker .cr-review-send { width: 100%; margin-top: 4px; background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.cr-review-receipt { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 6px; font-size: 12px; }
+.cr-review-receipt button { color: var(--accent); border: none; background: transparent; }
+.code-review.mobile .cr-reviewer-picker {
+  inset: auto 0 0; width: 100%; max-width: 100%; max-height: 85dvh;
+  padding: 16px 16px max(16px,env(safe-area-inset-bottom)); border-radius: 18px 18px 0 0;
+}
+.code-review.mobile .cr-reviewer-picker::backdrop { background: #0008; }
+.code-review.mobile .cr-reviewer-picker h2 { font-size: 18px; line-height: 1.25; }
+.code-review.mobile .cr-reviewer-picker header button { flex: none; width: 44px; }

@@ -104,6 +104,7 @@ struct Github {
     fail: AtomicBool,
     pause: AtomicBool,
     required: Option<Vec<String>>,
+    ruleset_required: Option<Vec<String>>,
     /// The builder already opened the pull request.
     listed: bool,
     dispatch: tokio::sync::Notify,
@@ -134,6 +135,29 @@ impl Shell for Github {
                 Ok(serde_json::json!({"number":42,"state":if self.merged.load(Ordering::SeqCst){"MERGED"}else{"OPEN"},"headRefOid":actual.trim(),"headRefName":"task","baseRefName":"main","isCrossRepository":false,"mergeCommit":{"oid":"a".repeat(40)},"mergeStateStatus":"CLEAN","statusCheckRollup":[{"name":"Windows","conclusion":if self.fail.load(Ordering::SeqCst){"FAILURE"}else{"SUCCESS"}}]}).to_string())
             }
             ["api", "graphql"] => {
+                if let Some(contexts) = &self.ruleset_required {
+                    let checks: Vec<_> = contexts
+                        .iter()
+                        .map(|context| serde_json::json!({"context": context}))
+                        .collect();
+                    return Ok(serde_json::json!({
+                        "data": {
+                            "repository": {
+                                "ref": {
+                                    "refUpdateRule": null,
+                                    "rules": {
+                                        "nodes": [{
+                                            "type": "REQUIRED_STATUS_CHECKS",
+                                            "repositoryRuleset": {"enforcement": "ACTIVE"},
+                                            "parameters": {"requiredStatusChecks": checks}
+                                        }]
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .to_string());
+                }
                 let contexts = self
                     .required
                     .clone()
@@ -809,4 +833,19 @@ fn stale_external_observations_cannot_replace_a_newer_workflow() {
     assert!(f.store.workflows().unwrap().is_empty());
     let synced = f.store.get("r").unwrap().unwrap();
     assert_eq!((synced.phase, synced.head, synced.result_oid), (Phase::Syncing, merged_head, Some(oid)));
+}
+
+#[tokio::test]
+async fn active_ruleset_required_check_allows_merge_without_branch_protection() {
+    let f = Fixture::new();
+    let remote = Github {
+        ruleset_required: Some(vec!["Windows".into()]),
+        ..Default::default()
+    };
+    f.store.admit("r", &f.reviewed_key()).unwrap();
+    f.tick(&f.store, &remote).await;
+    f.tick(&f.store, &remote).await;
+    f.tick(&f.store, &remote).await;
+    assert_eq!(f.store.get("r").unwrap().unwrap().phase, Phase::Syncing);
+    assert_eq!(remote.puts.load(Ordering::SeqCst), 1);
 }

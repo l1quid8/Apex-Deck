@@ -94,6 +94,7 @@ pub struct DiffView {
 #[derive(Default)]
 pub struct AppState {
     pub composition: crate::composition::Composition,
+    pub ssh_alias: Option<String>,
     pub launch_folder: std::path::PathBuf,
     pub setup: Option<String>,
     pub agent_wizard: Option<crate::agent_setup::Wizard>,
@@ -116,6 +117,7 @@ pub struct AppState {
     pub drafts: HashMap<String, Editor>,
     pub answering: bool,
     pub connected: bool,
+    pub reconnect_stopped: bool,
     pub busy: bool,
     pub history: std::cell::RefCell<HistoryScroll>,
     pub streams: HashMap<String, String>,

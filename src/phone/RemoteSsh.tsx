@@ -15,14 +15,14 @@ interface Line { id: string; text: string; failed?: boolean }
  * this screen, and coming back shows it again. `setup` is null where the app
  * can't sign in over SSH (a browser); Connect then says so.
  */
-export function RemoteSsh({ setup, onCancel, onDone }: { setup: SetupRuns | null; onCancel?: () => void; onDone(): void }) {
+export function RemoteSsh({ setup, onCancel, onDone, onPairByQr }: { setup: SetupRuns | null; onCancel?: () => void; onDone(): void; onPairByQr(): void }) {
   const [form, setForm] = useState<SshForm>({ label: "", host: "", user: "", port: "22", password: "", key: null, passphrase: "", keep: false });
   const [error, setError] = useState("");
   const [lines, setLines] = useState<Line[] | null>(null);
   const [finishing, setFinishing] = useState(false);
   const [paired, setPaired] = useState(false);
   const [trustAsk, setTrustAsk] = useState<{ message: string } | null>(null);
-  const [end, setEnd] = useState<{ failed: boolean; message: string; trust?: ServerKey } | null>(null);
+  const [end, setEnd] = useState<{ failed: boolean; message: string; trust?: ServerKey; qr?: boolean } | null>(null);
   const picker = useRef<HTMLInputElement>(null);
   const heardRef = useRef<(event: SetupEvent) => void>(() => {});
 
@@ -46,7 +46,7 @@ export function RemoteSsh({ setup, onCancel, onDone }: { setup: SetupRuns | null
     else if (event.kind === "finishing") setFinishing(true);
     else if (event.kind === "paired") setPaired(true);
     else if (event.kind === "trust") setTrustAsk({ message: event.message });
-    else if (event.kind === "done") setEnd({ failed: false, message: event.message });
+    else if (event.kind === "qr" || event.kind === "done") setEnd({ failed: false, message: event.message, qr: event.kind === "qr" });
     else {
       setLines((list) => [...(list ?? []).filter((line) => line.id !== event.id), { id: event.id, text: event.label, failed: true }]);
       setEnd({ failed: true, message: event.message, trust: event.trust });
@@ -102,7 +102,7 @@ export function RemoteSsh({ setup, onCancel, onDone }: { setup: SetupRuns | null
       )}
       <p className={`ph-sheet-text${failed ? " ph-red" : " ph-quiet"}`} role={failed ? "alert" : "status"}>{status}</p>
       {end?.trust && <button type="button" className="ph-plain ph-wide" onClick={() => { setup?.trust(end.trust!); back(); }}>I rebuilt this server. Trust {end.trust.fingerprint}</button>}
-      {failed
+      {end?.qr ? <button type="button" className="primary ph-wide" onClick={() => { setup?.clear(); onPairByQr(); }}>Continue to QR pairing</button> : failed
         ? <button type="button" className="primary ph-wide" onClick={back}>Back</button>
         : <button type="button" className="primary ph-wide" disabled={!paired} onClick={() => { if (end) setup?.clear(); onDone(); }}>Done</button>}
       {!paired && !end && !trustAsk && <button type="button" className="ph-plain ph-wide" disabled={finishing} onClick={() => setup?.cancel()}>{finishing ? "Finishing pairing" : "Stop setup"}</button>}
@@ -110,14 +110,14 @@ export function RemoteSsh({ setup, onCancel, onDone }: { setup: SetupRuns | null
   }
 
   return <form onSubmit={(event) => { event.preventDefault(); connect(); }}>
-    <p className="ph-sheet-text">For a server you can SSH into. Tap Connect and the phone does the rest: installs or updates Deck if needed, pairs, then signs out. Chats use the paired link, not SSH.</p>
+    <p className="ph-sheet-text">Connect over SSH to set up the Deck daemon. On Linux, setup also pairs this phone. On a Mac or Windows PC, finish by approving the phone in Deck.</p>
     <label className="ph-label">Label (optional)<input value={form.label} onChange={(event) => change({ label: event.target.value })} placeholder="My Remote VPS" autoCapitalize="words" /><small>Shown in Chats. Blank uses the machine's own name.</small></label>
     <label className="ph-label">IP or host<input value={form.host} onChange={(event) => change({ host: event.target.value })} placeholder="203.0.113.10 or server.example.com" inputMode="url" autoCapitalize="off" autoCorrect="off" spellCheck={false} />{cleaned && <small>SSH uses the bare host, so this connects to <b>{target.host}</b>{target.fromHost && goodPort(target.port) ? <> on port <b>{target.port}</b></> : null}.</small>}</label>
     <div className="ph-row2">
       <label className="ph-label">User<input value={form.user} onChange={(event) => change({ user: event.target.value })} placeholder="demo" autoCapitalize="off" autoCorrect="off" spellCheck={false} /></label>
       <label className="ph-label ph-port">Port<input value={target.port} disabled={target.fromHost} onChange={(event) => change({ port: event.target.value.replace(/\D/g, "") })} inputMode="numeric" />{target.fromHost && <small>From the address</small>}</label>
     </div>
-    <label className="ph-label">Password (optional)<input type="password" value={form.password} onChange={(event) => change({ password: event.target.value })} autoComplete="off" autoCapitalize="off" autoCorrect="off" spellCheck={false} /><small>For password sign-in, and for admin rights (sudo). Without it, Deck installs just for this user and Codex can't chat there (it needs bubblewrap, which needs sudo). A key is safer for signing in.</small></label>
+    <label className="ph-label">Password (optional)<input type="password" value={form.password} onChange={(event) => change({ password: event.target.value })} autoComplete="off" autoCapitalize="off" autoCorrect="off" spellCheck={false} /><small>For SSH sign-in and Linux admin setup. On Linux, installing bubblewrap for Codex requires admin rights.</small></label>
     <span className="ph-label">Private key</span>
     {form.key
       ? <div className="ph-group ph-srow"><span className="ph-srow-icon">{form.key.locked ? <Lock size={16} /> : <Check size={16} />}</span><span className="ph-grow"><strong>{form.key.name}</strong><small>OpenSSH · {form.key.type} · {form.key.locked ? "locked with a passphrase" : "no passphrase"}</small></span><button type="button" className="ph-plain" onClick={() => change({ key: null, passphrase: "" })}>Remove</button></div>

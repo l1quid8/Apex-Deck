@@ -259,6 +259,7 @@ impl TurnApprover<'_> {
 
 #[async_trait]
 impl Approver for TurnApprover<'_> {
+    fn read_only_review(&self) -> bool { self.inner.read_only_review() }
     fn stop_on_approval(&self) -> bool { self.inner.stop_on_approval() }
     fn print_scope(&self) -> Option<&crate::PrintScope> { self.inner.print_scope() }
     fn stopped(&self) -> bool { self.stop.load(Ordering::SeqCst) || self.inner.stopped() }
@@ -846,6 +847,9 @@ impl Room {
         profiles.retain(|alias, _| self.roster.iter().any(|bot| bot.config().id.as_str() == alias));
         self.import_profiles = profiles;
     }
+
+    /// Machine-owned profile names saved with a chat roster.
+    pub fn import_profiles(&self) -> &HashMap<String, String> { &self.import_profiles }
 
     /// Add a participant. Returns false if that id is already in the room.
     pub fn add_participant(&mut self, participant: Arc<dyn Participant>) -> bool {

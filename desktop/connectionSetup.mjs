@@ -3,92 +3,39 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import { validHost } from './hosts.mjs';
+import { bootstrapInvocation, daemonRelease, installScript, installerPath, probeCommand, startScript } from './sshBootstrap.mjs';
+import { channel } from './channel.mjs';
 
-const quote = text => `'${text.replace(/'/g, `'\\''`)}'`;
-const RELEASES = 'https://github.com/l1quid8/Apex-Deck/releases';
-const PROBE = command => `export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
-printf 'os=%s\narch=%s\nhome=%s\n' "$(uname -s)" "$(uname -m)" "$HOME"
-bin=$(command -v ${command} 2>/dev/null || true)
-printf 'bin=%s\n' "$bin"
-`;
+export { installScript, startScript };
+export const linuxRelease = (arch, signal) => daemonRelease(arch, signal);
 
 export function setupFields(fields = {}) {
   const ssh = typeof fields.ssh === 'string' ? fields.ssh.trim() : '';
-  const host = validHost({ ...fields, ssh, name: fields.name?.trim() || ssh.split('@').at(-1)?.slice(0, 40) }, []);
+  const command = typeof fields.command === 'string' ? fields.command.trim() : fields.command;
+  const pathType = typeof command === 'string' && /^[a-z]:[\\/]/i.test(command) ? 'Windows'
+    : typeof command === 'string' && command.startsWith('/') ? 'Linux' : undefined;
+  const { sshOs: _pathType, ...host } = validHost({
+    ...fields, command, ssh, sshOs: pathType, name: fields.name?.trim() || ssh.split('@').at(-1)?.slice(0, 40),
+  }, []);
   if (fields.port !== undefined && (!Number.isInteger(fields.port) || fields.port < 1 || fields.port > 65535)) throw new Error('Use an SSH port from 1 to 65535.');
   return { ...host, ...(fields.port === undefined ? {} : { port: fields.port }) };
 }
 
-export function runCommand(program, args, { signal, timeout = 30000 } = {}) {
+export function runCommand(program, args, { signal, stdin, timeout = 30000 } = {}) {
   return new Promise((resolve, reject) => {
-    execFile(program, args, { signal, timeout, maxBuffer: 1024 * 1024, windowsHide: true, env: { ...process.env, LC_ALL: 'C' } }, (error, stdout, stderr) => {
+    const child = execFile(program, args, { signal, timeout, maxBuffer: 1024 * 1024, windowsHide: true, env: { ...process.env, LC_ALL: 'C' } }, (error, stdout, stderr) => {
       if (signal?.aborted) return reject(new Error('Setup cancelled.'));
       if (error && (typeof error.code !== 'number' || error.killed)) return reject(new Error(error.killed ? 'SSH timed out. Check the address and try again.' : error.message));
       resolve({ code: error?.code ?? 0, stdout, stderr });
     });
+    if (stdin !== undefined) {
+      child.stdin?.on('error', () => {});
+      child.stdin?.end(stdin, 'utf8');
+    }
   });
 }
 
-export function installScript(asset, target) {
-  return `set -eu
-target=${quote(target)}
-mkdir -p "$(dirname "$target")"
-fresh=$(mktemp "$target.setup-XXXXXX")
-trap 'rm -f "$fresh"' EXIT HUP INT TERM
-if command -v curl >/dev/null 2>&1; then curl -fsSL --max-time 600 -o "$fresh" ${quote(asset.url)}; else wget -qO "$fresh" --timeout=600 ${quote(asset.url)}; fi
-got=$(sha256sum "$fresh" | cut -d' ' -f1)
-[ "$got" = ${quote(asset.sha256)} ] || { echo 'Download checksum did not match.' >&2; exit 3; }
-chmod 0755 "$fresh"
-"$fresh" --version >/dev/null
-mv -f "$fresh" "$target"
-trap - EXIT HUP INT TERM
-`;
-}
-
-/** Keep an existing service; install a user service when the user manager
- * exists, otherwise start a detached process. Never replaces a running host. */
-export function startScript(bin, os) {
-  return `set -eu
-bin=${quote(bin)}
-endpoint=$("$bin" endpoint)
-if [ -S "$endpoint" ]; then exit 0; fi
-${os === 'Linux' ? `: "\${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"; export XDG_RUNTIME_DIR
-if systemctl --user show-environment >/dev/null 2>&1; then
-  mkdir -p "$HOME/.config/systemd/user"
-  if [ ! -f "$HOME/.config/systemd/user/apex-daemon.service" ]; then
-    printf '[Unit]\\nDescription=Apex Deck daemon\\n[Service]\\nExecStart=%s serve\\nRestart=on-failure\\n[Install]\\nWantedBy=default.target\\n' "$bin" > "$HOME/.config/systemd/user/apex-daemon.service"
-  fi
-  systemctl --user daemon-reload
-  systemctl --user enable --now apex-daemon.service >/dev/null
-else
-  mkdir -p "$HOME/.local/state/apex-deck"
-  if command -v setsid >/dev/null 2>&1; then setsid nohup "$bin" serve </dev/null >>"$HOME/.local/state/apex-deck/daemon.log" 2>&1 &
-  else nohup "$bin" serve </dev/null >>"$HOME/.local/state/apex-deck/daemon.log" 2>&1 & fi
-fi` : `nohup "$bin" serve </dev/null >/dev/null 2>&1 &`}
-n=0
-while [ "$n" -lt 50 ]; do
-  [ -S "$endpoint" ] && exit 0
-  n=$((n+1)); sleep 0.2
-done
-echo 'The Deck host service did not start. Check its service log.' >&2
-exit 1
-`;
-}
-
-export async function linuxRelease(arch, signal) {
-  const architecture = { x86_64: 'x86_64', aarch64: 'arm64', arm64: 'arm64' }[arch];
-  if (!architecture) throw new Error(`Automatic install is unavailable for Linux ${arch}.`);
-  const response = await fetch(`${RELEASES}/latest/download/apex-deck-update.json`, { signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]) });
-  if (!response.ok) throw new Error(`Couldn't read the Deck release list (${response.status}).`);
-  const text = await response.text();
-  if (text.length > 1024 * 1024) throw new Error('The release list is too large.');
-  const feed = JSON.parse(text);
-  const asset = Array.isArray(feed?.daemons) ? feed.daemons.find(entry => entry.arch === architecture) : null;
-  if (!/^\d+\.\d+\.\d+$/.test(feed?.version) || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(asset?.name) || !/^[a-f0-9]{64}$/.test(asset?.sha256)) throw new Error('No verified Linux download is available for this machine.');
-  return { url: `${RELEASES}/download/v${feed.version}/${asset.name}`, sha256: asset.sha256 };
-}
-
-export function createConnectionSetup({ run = runCommand, remember, verify, save, release = linuxRelease, sshOptions = [] }) {
+export function createConnectionSetup({ run = runCommand, remember, verify, save, release = daemonRelease, sshOptions = [] }) {
   const tickets = new Map();
   const active = state => {
     if (!tickets.has(state.ticket) || state.controller.signal.aborted) throw new Error('Setup cancelled.');
@@ -107,17 +54,29 @@ export function createConnectionSetup({ run = runCommand, remember, verify, save
     state.controller.abort();
   };
   const args = (state, command) => ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', ...sshOptions, ...(state.host.port ? ['-p', String(state.host.port)] : []), '--', state.host.ssh, command];
-  const exec = (state, command, timeout) => run('ssh', args(state, command), { signal: state.controller.signal, timeout });
+  const exec = (state, command, timeout, stdin) => run('ssh', args(state, command), { signal: state.controller.signal, timeout, stdin });
+  const scriptExec = (state, script, os, timeout) => {
+    const { command, stdin } = bootstrapInvocation(script, os);
+    return exec(state, command, timeout, stdin);
+  };
   const inspect = async state => {
-    const result = await exec(state, PROBE(state.host.command));
+    const system = await exec(state, 'uname -s');
     active(state);
-    if (result.code !== 0) throw new Error(result.stderr?.trim() || 'SSH sign-in failed. Check the username and authorized SSH key.');
-    const info = Object.fromEntries(result.stdout.trim().split('\n').map(line => { const at = line.indexOf('='); return [line.slice(0, at), line.slice(at + 1)]; }));
-    if (!['Linux', 'Darwin'].includes(info.os)) throw new Error('SSH setup supports Linux servers and Macs.');
+    if (system.code === 255) throw new Error(system.stderr?.trim() || 'SSH sign-in failed. Check the username and authorized SSH key.');
+    const posix = system.code === 0 && ['Linux', 'Darwin'].includes(system.stdout.trim());
+    const result = await scriptExec(state, probeCommand(state.host.command, !posix), posix ? system.stdout.trim() : 'Windows');
+    active(state);
+    if (result.code !== 0) throw new Error(result.stderr?.trim() || 'Deck could not check the remote operating system.');
+    const info = Object.fromEntries(result.stdout.trim().split(/\r?\n/).flatMap(line => {
+      const match = /^(os|arch|home|bin)=(.*)$/.exec(line);
+      return match ? [[match[1], match[2]]] : [];
+    }));
+    if (info.os !== (posix ? system.stdout.trim() : 'Windows')) throw new Error('SSH setup supports Linux, macOS and Windows.');
+    state.host.sshOs = info.os;
     if (info.bin) state.host.command = validHost({ ...state.host, command: info.bin }, []).command;
     else if (state.host.command !== 'apex-daemon') throw new Error('The custom daemon command was not found. Check its path in Advanced.');
-    else if (info.os !== 'Linux') throw new Error('Install the Deck desktop app on the other Mac, then check this connection again. Automatic installation is available for Linux.');
-    if (!info.bin && (!info.home?.startsWith('/') || /[\r\n]/.test(info.home))) throw new Error('The server did not report a usable home directory.');
+    else if (channel.nightly && info.os !== 'Linux') throw new Error('Install Deck Nightly on the other machine, then check this connection again.');
+    if (!info.bin) state.installPath = validHost({ ...state.host, command: installerPath(info) }, []).command;
     state.info = info;
     state.phase = info.bin ? 'ready' : 'install';
     return { kind: state.phase, ticket: state.ticket, name: state.host.name, os: info.os };
@@ -166,20 +125,19 @@ export function createConnectionSetup({ run = runCommand, remember, verify, save
       state.phase = 'finishing';
       try {
         if (install) {
-          const asset = await release(state.info.arch, state.controller.signal);
+          const asset = await release(state.info.arch, state.controller.signal, state.info.os);
           active(state);
-          state.host.command = `${state.info.home}/.local/bin/apex-daemon`;
-          // The saved command is used by a remote shell, so reject paths that
-          // the normal host transport cannot safely execute.
-          validHost(state.host, []);
-          const result = await exec(state, installScript(asset, state.host.command), 660000);
+          state.host.command = state.installPath;
+          const script = installScript(asset, state.host.command, state.info.os);
+          const result = await scriptExec(state, script, state.info.os, 660000);
           active(state);
           if (result.code !== 0) throw new Error(result.stderr?.trim() || 'Deck could not be installed. No host was added.');
         }
-        const started = await exec(state, startScript(state.host.command, state.info.os));
+        const script = startScript(state.host.command, state.info.os);
+        const started = await scriptExec(state, script, state.info.os);
         active(state);
         if (started.code !== 0) throw new Error(started.stderr?.trim() || 'The Deck host service did not start. No host was added.');
-        const identity = await verify(state.host);
+        const identity = await verify(state.host, state.controller.signal);
         active(state);
         return await save({ ...state.host, daemonHostId: identity.daemonHostId });
       } finally { cancel(ticket); }

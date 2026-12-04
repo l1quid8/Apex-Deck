@@ -92,7 +92,13 @@ pub async fn execute(
     cmd: &str,
     args: Value,
 ) -> Result<Value, String> {
-    let authorized = crate::authority::authorize(json!({"cmd":cmd,"args":args}), data).await?;
+    let command = json!({"cmd":cmd,"args":args});
+    let authorized = if client.is_ssh() {
+        crate::authority::needs_authority(&command)?;
+        command
+    } else {
+        crate::authority::authorize(command, data).await?
+    };
     client
         .request(
             authorized["cmd"]
@@ -289,8 +295,36 @@ pub async fn dispatch(text: &str, c: &Context) -> Result<Outcome, String> {
         refresh: true,
         ..Outcome::default()
     };
+    if c.client.is_ssh() {
+        match row.handler {
+            HandlerId::Remote | HandlerId::Folder => {
+                return Err("Open Apex on the SSH host to use this command.".into());
+            }
+            HandlerId::Setup if key == "login" => {
+                return Err("Run /login in Apex on the SSH host.".into());
+            }
+            HandlerId::Projects if !arg.is_empty() => {
+                return Err("Manage project folders in Apex on the SSH host.".into());
+            }
+            _ => {}
+        }
+    }
     match row.handler {
+        HandlerId::Remote => return crate::remote::menu_for_host(),
         HandlerId::Projects => {
+            if c.client.is_ssh() {
+                let listed = c.client.request("project_list", json!({})).await?;
+                let choices = listed["projects"].as_array().into_iter().flatten()
+                    .filter_map(|project| {
+                        let path = project["path"].as_str()?;
+                        Some(choice(project["name"].as_str().unwrap_or(path), path, Action::Dismiss))
+                    }).collect::<Vec<_>>();
+                if choices.is_empty() {
+                    out.notice = "No projects on this host.".into();
+                    return Ok(out);
+                }
+                return Ok(menu("Projects on the SSH host", choices));
+            }
             let (verb, rest) = arg.split_once(char::is_whitespace).unwrap_or((&arg,""));
             let cwd = c.state["mounts"].as_array().and_then(|m|m.first()).and_then(|m|m["from"].as_str()).or_else(||c.state["cwd"].as_str()).map(PathBuf::from).unwrap_or(std::env::current_dir().map_err(|e|e.to_string())?);
             match verb {
@@ -414,19 +448,24 @@ pub async fn dispatch(text: &str, c: &Context) -> Result<Outcome, String> {
             ));
         }
         HandlerId::New => {
+            if c.client.is_ssh() && (arg == "work" || arg.starts_with("work ")) {
+                return Err("Create Work threads in Apex on the SSH host.".into());
+            }
             // Anything other than an explicit `work`/`chat` choice opens the picker, so a
             // typed name can't skip past Work. A typed name becomes the Chat title.
             let explicit=arg=="work"||arg.starts_with("work ")||arg=="chat"||arg.starts_with("chat ");
             if !explicit {
-                let here=std::env::current_dir().map(|p|p.display().to_string()).unwrap_or_else(|_|"this terminal's folder".into());
                 let (chat_detail,chat_cmd)=if arg.is_empty(){("Talk only, no folder".to_string(),"/new chat".to_string())}else{(format!("Talk only, named \u{201c}{arg}\u{201d}"),format!("/new chat {arg}"))};
-                // `.` keeps the Work thread in this folder and passes the typed name along.
-                let (work_detail,work_cmd)=if arg.is_empty(){(format!("Agents work in {here}"),"/new work".to_string())}else{(format!("Agents work in {here}, named \u{201c}{arg}\u{201d}"),format!("/new work . {arg}"))};
-                return Ok(menu("New thread",vec![
-                    choice("Work",work_detail,Action::Submit(work_cmd)),
-                    choice("Chat",chat_detail,Action::Submit(chat_cmd)),
-                    choice("Cancel","No thread created",Action::Dismiss),
-                ]));
+                let mut choices = Vec::new();
+                if !c.client.is_ssh() {
+                    let here=std::env::current_dir().map(|p|p.display().to_string()).unwrap_or_else(|_|"this terminal's folder".into());
+                    // `.` keeps Work in the terminal folder and passes the typed name along.
+                    let (work_detail,work_cmd)=if arg.is_empty(){(format!("Agents work in {here}"),"/new work".to_string())}else{(format!("Agents work in {here}, named \u{201c}{arg}\u{201d}"),format!("/new work . {arg}"))};
+                    choices.push(choice("Work",work_detail,Action::Submit(work_cmd)));
+                }
+                choices.push(choice("Chat",chat_detail,Action::Submit(chat_cmd)));
+                choices.push(choice("Cancel","No thread created",Action::Dismiss));
+                return Ok(menu("New thread", choices));
             }
             let arg=if arg=="chat"{String::new()}else{arg.strip_prefix("chat ").map(|t|t.trim().to_string()).unwrap_or(arg)};
             if arg=="work" || arg.starts_with("work ") {
@@ -490,7 +529,7 @@ pub async fn dispatch(text: &str, c: &Context) -> Result<Outcome, String> {
                     continue;
                 }
                 let provider=match p["backend"]["tool"].as_str(){Some("codex")=>Some("codex"),Some("claude_code")=>Some("claude"),_=>None};
-                if let Some(provider)=provider {
+                if let Some(provider)=provider.filter(|_| !c.client.is_ssh()) {
                     if !status.contains_key(provider) {let ready=crate::provider_setup::status(provider,&crate::provider_setup::Store::for_data(&c.data,provider)).await.is_ok_and(|v|v["loggedIn"]==true&&v["method"]=="subscription");status.insert(provider,ready);}
                     if status.get(provider)!=Some(&true){continue;}
                 }
@@ -514,6 +553,9 @@ pub async fn dispatch(text: &str, c: &Context) -> Result<Outcome, String> {
                 ));
             }
             if choices.is_empty() {
+                if c.client.is_ssh() {
+                    return Err("No matching usable saved profile. Manage agents in Apex on the SSH host.".into());
+                }
                 return Err("No matching usable saved profile. Use /login, then /agents create.".into());
             }
             if choices.len() == 1 && !arg.is_empty() {

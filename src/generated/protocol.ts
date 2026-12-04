@@ -2527,6 +2527,26 @@ export type Command = {
   cmd: "project_triage_queue";
 } | {
   args: {
+    baseHead: string;
+    head: string;
+    number: number;
+    repository: string;
+    root: string;
+  };
+  cmd: "project_triage_reviewers";
+} | {
+  args: {
+    baseHead: string;
+    body?: string;
+    head: string;
+    number: number;
+    repository: string;
+    reviewer: string;
+    root: string;
+  };
+  cmd: "project_triage_dispatch_review";
+} | {
+  args: {
     baseHead?: string | null;
     head: string;
     number: number;
@@ -4591,6 +4611,15 @@ export interface Commands {
     repository: string;
     root: string;
   };
+  project_triage_dispatch_review: {
+    baseHead: string;
+    body?: string;
+    head: string;
+    number: number;
+    repository: string;
+    reviewer: string;
+    root: string;
+  };
   project_triage_feedback: {
     baseHead: string;
     body: string;
@@ -4607,6 +4636,13 @@ export interface Commands {
     baseHead?: string | null;
     body: string;
     event: ReviewEvent;
+    head: string;
+    number: number;
+    repository: string;
+    root: string;
+  };
+  project_triage_reviewers: {
+    baseHead: string;
     head: string;
     number: number;
     repository: string;

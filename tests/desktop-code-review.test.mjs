@@ -27,6 +27,8 @@ function installFixture(backend) {
     if (cmd === "project_triage_queue") {
       window.reads.push(args.root);
       if (window.readFailure) throw new Error("Host temporarily unavailable");
+      // A host built before Code Review: serde names every command it knows.
+      if (window.oldHost) throw new Error("unknown variant `project_triage_queue`, expected one of `provenance_execute`, `session_load`");
       if (args.root === projects[2].path) throw new Error("fatal: not a git repository");
       if (args.root === projects[1].path) return { repository: "fixture/empty", items: [], truncated: false };
       const item = { number: 7, updatedAt: window.metadata, title: window.metadata, roomId: "room", head: window.newHead || checkout.head, branch: checkout.branch,
@@ -34,12 +36,25 @@ function installFixture(backend) {
         checkDetails: window.checkDetails ?? { total: 4, passed: 4, failed: 0, firstFailedName: null },
         mergeState: "CLEAN", needsAttention: true,
         additions: 1, deletions: 0, author: "builder", workflow: { ...checkout, phase, pr: 7, detail: "" } };
+      if (window.dedicated === "work") item.title = "Dedicated Work review";
+      if (window.dedicated) item.reviewRequests = [{ roomId: window.dedicated === "work" ? "new-work-review" : "new-review", reviewerName: "Negron", status: "passed" }];
       if (window.reviewRequired) {
         item.mergeState = "BLOCKED";
         item.review = "APPROVED"; // Another reviewer has approved; the viewer may still submit a review.
         item.viewerIsAuthor = false;
       }
       return { repository: checkout.repo, items: [item], truncated: false };
+    }
+    if (cmd === "chat_list" && window.dedicated) return { rooms: [{
+      id: window.dedicated === "work" ? "new-work-review" : "new-review", kind: window.dedicated === "work" ? "work" : "chat", cwd: "/fixture/Deck", title: "Review PR #7", participants: [], updatedAt: Date.now(),
+    }] };
+    if (cmd === "project_triage_reviewers") return { reviewers: [
+      { id: "thread:disabled", name: "Disabled", provider: "Codex", model: "GPT", access: "read", linked: true, eligible: false, reason: "Provider disabled", destination: "Group chat" },
+      { id: "thread:n", name: "Negron", provider: "Claude Code", model: "Sonnet", access: "full", linked: true, eligible: true, destination: "Group chat" },
+    ] };
+    if (cmd === "project_triage_dispatch_review") {
+      window.reviewDispatch = args;
+      return { roomId: "room", reviewerName: "Negron", status: "requested" };
     }
     if (cmd === "project_triage_diff") {
       window.diffReads++;
@@ -108,6 +123,17 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     await run("window.checkState = 'failed'; window.checkDetails = {total:4, passed:3, failed:1, firstFailedName:'menu-pos.test'}; window.finishReviewTurn()");
     await until("document.querySelector('.cr-content h2').textContent === 'updated'");
     assert.equal(await run("document.querySelector('.cr-check').textContent"), "1 check failing · menu-pos.test");
+    await click(".cr-ask-review");
+    await until("document.querySelectorAll('.cr-reviewer-row').length === 2");
+    assert.equal(await run("document.querySelector('.cr-ask-review').textContent"), "Ask an Agent ▾");
+    assert.ok(await run("document.querySelector('.cr-reviewer-row').disabled"));
+    await click(".cr-reviewer-row:not(:disabled)");
+    assert.equal(await run("document.querySelector('.cr-review-destination').textContent"), "Linked thread · Group chat · Full access");
+    await run("document.querySelector('.cr-reviewer-picker textarea').focus()");
+    await win.webContents.insertText("Check the retry");
+    await click(".cr-review-send");
+    await until("document.querySelector('.cr-review-receipt')?.textContent.includes('Negron')");
+    assert.deepEqual(await run("window.reviewDispatch"), {root:'/fixture/Deck',repository:'fixture/deck',number:7,baseHead:'b'.repeat(40),head:'a'.repeat(40),reviewer:'thread:n',body:'Check the retry'});
     await run("window.checkState = 'pending'; window.checkDetails = {total:4, passed:2, failed:0, firstFailedName:null}; window.finishReviewTurn()");
     await until("document.querySelector('.cr-check').textContent === 'Checks pending'");
     assert.equal(await run("window.diffReads"), await run("window.before"));
@@ -128,7 +154,34 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     await run("[...document.querySelectorAll('.ws-name')].find(e=>e.textContent.trim()==='Empty').click()");
     await until("document.querySelector('.cr-empty')?.textContent.includes('fixture/empty')");
     assert.ok(await run("document.querySelector('.rail').getBoundingClientRect().width > 0"));
+    // The host behind an already-loaded empty queue turns out to predate Code Review.
+    await run("window.oldHost = true");
+    await click('[aria-label="Refresh pull requests"]');
+    // LOCAL_HOST_NAME: "This PC" on Windows.
+    const outdated = (process.platform === "win32" ? "This PC" : "This Mac") + " needs an Apex Deck update to use Code Review.";
+    await until("document.querySelector('.code-review [role=alert]')?.textContent === " + JSON.stringify(outdated));
+    assert.equal(await run("!!document.querySelector('.code-review .cr-empty')"), false);
+    await click('[aria-label="More for Empty"]');
+    assert.equal(await run("document.querySelector('[data-key=code-review]').disabled"), true);
+    assert.equal(await run("document.querySelector('[data-key=code-review]').title"), outdated);
+    await dismissMenu();
+    await run("window.oldHost = false");
     await click('[aria-label="Close Code Review"]');
     await until("!document.querySelector('.code-review') && document.querySelector('main.canvas').getBoundingClientRect().width > 0");
+    await run("window.dedicated = true");
+    await click('[aria-label="More for Deck"]');
+    await click(menu);
+    await click('[aria-label="Refresh pull requests"]');
+    await until("document.querySelector('.cr-review-receipt')?.textContent.includes('Review passed')");
+    await click(".cr-review-receipt button");
+    await until("document.querySelector('[data-pane-id=new-review]')?.getAttribute('aria-label') === 'Chat: Review PR #7'");
+    await click('[aria-label="Close Review PR #7"]');
+    await run("window.dedicated = 'work'");
+    await click('[aria-label="More for Deck"]');
+    await click(menu);
+    await click('[aria-label="Refresh pull requests"]');
+    await until("document.querySelector('.cr-content h2')?.textContent === 'Dedicated Work review'");
+    await click(".cr-review-receipt button");
+    await until("document.querySelector('[data-pane-id=new-work-review]') && !document.querySelector('.code-review')");
   `, { plugins: [fixture] });
 });

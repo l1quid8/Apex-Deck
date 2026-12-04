@@ -2,10 +2,79 @@ import UIKit
 import Capacitor
 import ApexRemote
 
+#if DEBUG
+enum DevServerConfig {
+    static let devBundleId = "dev.apexdeck.phone.vpstest"
+
+    /// Validates an optional Tailscale/localhost live-reload URL baked into
+    /// Info.plist (`APEXDevServerURL`) for the separate Dev build only.
+    static func resolvedURL(
+        bundleId: String? = Bundle.main.bundleIdentifier,
+        rawValue: String? = Bundle.main.object(forInfoDictionaryKey: "APEXDevServerURL") as? String
+    ) -> URL? {
+        guard bundleId == devBundleId, let rawValue else { return nil }
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("$("),
+              let components = URLComponents(string: trimmed),
+              components.user == nil, components.password == nil, components.fragment == nil,
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(), !host.isEmpty else {
+            return nil
+        }
+        let isLocal = host == "localhost" || host == "127.0.0.1"
+        let isTailscale = host.hasSuffix(".ts.net") && host.count > ".ts.net".count
+        guard (scheme == "https" && (isTailscale || isLocal)) || (scheme == "http" && isLocal) else {
+            return nil
+        }
+        return components.url
+    }
+}
+
+/// Allows standard OS TLS trust evaluation for the configured Dev HMR host.
+/// Capacitor's default WebViewDelegationHandler responds `.rejectProtectionSpace`
+/// to authentication challenges unless a plugin handles them.
+@objc(ApexDevTrustPlugin)
+final class ApexDevTrustPlugin: CAPPlugin, CAPBridgedPlugin {
+    let identifier = "ApexDevTrustPlugin"
+    let jsName = "ApexDevTrust"
+    let pluginMethods: [CAPPluginMethod] = []
+    private let allowedHost: String
+
+    init(allowedHost: String) {
+        self.allowedHost = allowedHost.lowercased()
+        super.init()
+    }
+
+    override func handleWKWebViewURLAuthenticationChallenge(
+        _ challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) -> Bool {
+        let space = challenge.protectionSpace
+        guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              space.host.lowercased() == allowedHost else {
+            return false
+        }
+        completionHandler(.performDefaultHandling, nil)
+        return true
+    }
+}
+#endif
+
 /// Registers the app's own native plugins, which the Capacitor CLI doesn't
 /// discover because they aren't npm packages.
 class AppBridgeViewController: MainViewController {
     var onFirstAppearance: (() -> Void)?
+
+    #if DEBUG
+    override func instanceDescriptor() -> InstanceDescriptor {
+        let descriptor = super.instanceDescriptor()
+        if let devURL = DevServerConfig.resolvedURL() {
+            descriptor.serverURL = devURL.absoluteString
+            descriptor.errorPath = "index.html"
+        }
+        return descriptor
+    }
+    #endif
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
@@ -16,6 +85,11 @@ class AppBridgeViewController: MainViewController {
 
     override func capacitorDidLoad() {
         super.capacitorDidLoad()
+        #if DEBUG
+        if let devHost = DevServerConfig.resolvedURL()?.host {
+            bridge?.registerPluginInstance(ApexDevTrustPlugin(allowedHost: devHost))
+        }
+        #endif
         bridge?.registerPluginInstance(ApexRemotePlugin())
         bridge?.registerPluginInstance(ApexSshPlugin())
         bridge?.registerPluginInstance(ApexScannerPlugin())

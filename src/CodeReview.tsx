@@ -4,7 +4,8 @@ import { Diff } from "./ApprovalCard";
 import { actOnWorkflow } from "./replyDecision";
 import { ReviewActionButton } from "./ReplyDecisionCard";
 import { refreshAfterReview, refreshReview, useReviewQueue } from "./reviewQueue";
-import { triageDiff, triageFeedback, triageReview, type TriageDiff, type TriagePull } from "./triageApi";
+import { triageDiff, triageFeedback, triageReview, type TriageDiff, type TriagePull, type TriageReviewRequest } from "./triageApi";
+import { TriageReviewerPicker } from "./TriageReviewerPicker";
 import { GitMergeControls } from "./ThreadGitActions";
 import "./codeReview.css";
 
@@ -30,15 +31,17 @@ function ProjectReview({ backend, cwd, mobile, onClose, onSwitchProject, onOpenR
   const touch = useRef(0);
   const items = queue?.items ?? [];
   const pr = items.find(row => row.number === selection) ?? items.find(row => row.needsAttention) ?? items[0];
+  const watchedRooms = [pr?.roomId, ...(pr?.reviewRequests ?? []).map(r => r.roomId)].filter((id): id is string => !!id);
+  const watchedKey = watchedRooms.join("\0");
   useEffect(() => {
-    const room = pr?.roomId;
-    if (!room) return;
+    if (!watchedKey) return;
+    const rooms = new Set(watchedKey.split("\0"));
     let active = true;
     const subscription = backend.onRoomEvent((id, event) => {
-      if (active && id === room && event.type === "idle") void refreshAfterReview(backend, cwd);
+      if (active && rooms.has(id) && event.type === "idle") void refreshAfterReview(backend, cwd);
     }).catch(() => undefined);
     return () => { active = false; void subscription.then(off => off?.()); };
-  }, [backend, cwd, pr?.roomId]);
+  }, [backend, cwd, watchedKey]);
   const index = pr ? items.indexOf(pr) : -1;
   const filtered = items.filter(item => {
     if (filter === "Agent PRs") return !!item.roomId;
@@ -101,9 +104,9 @@ function ProjectReview({ backend, cwd, mobile, onClose, onSwitchProject, onOpenR
         {queue?.truncated && <p>Showing the most recent open pull requests.</p>}
       </div>}
     </header>
-    {error && <p role="alert" className="cr-refresh-error">{queue && "Showing the last loaded queue. "}{error}</p>}
+    {error && <p role="alert" className="cr-refresh-error">{queue && pr && "Showing the last loaded queue. "}{error}</p>}
     {!queue ? !error && <p role="status" className="cr-empty">Loading pull requests…</p>
-      : !pr ? <p className="cr-empty">No open pull requests in {queue.repository}.</p>
+      : !pr ? !error && <p className="cr-empty">No open pull requests in {queue.repository}.</p>
       : <PullReview current={!error} mobile={mobile} key={JSON.stringify([queue.repository, pr.number])} backend={backend} cwd={cwd} repo={queue.repository} pr={pr} onOpenRoom={onOpenRoom} />}
   </section>;
 }
@@ -157,6 +160,10 @@ const FilePatch = memo(function FilePatch({ patch, first, partial, mobile }: { p
   </details>;
 });
 
+function sameReviewer(a: TriageReviewRequest, b: TriageReviewRequest) {
+  return a.roomId === b.roomId && a.reviewerName === b.reviewerName;
+}
+
 function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pick<Props, "backend" | "cwd" | "onOpenRoom" | "mobile"> & { repo: string; pr: TriagePull; current: boolean }) {
   const [loaded, setLoaded] = useState<{ head: string; base: string; diff: TriageDiff } | null>(null);
   const diff = loaded?.head === pr.head && loaded?.base === pr.baseHead ? loaded.diff : null;
@@ -165,6 +172,20 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
   const [mode, edit] = useState<ReviewEvent | "FEEDBACK" | null>(null);
   const [body, setBody] = useState("");
   const [status, setStatus] = useState("");
+  const revisionKey = JSON.stringify([pr.baseHead, pr.head]);
+  const [accepted, setAccepted] = useState<{ revision: string; rows: TriageReviewRequest[] }>({ revision: revisionKey, rows: [] });
+  const requests = pr.reviewRequests ?? [];
+  const optimistic = accepted.revision === revisionKey ? accepted.rows.filter(request =>
+    !requests.some(confirmed => sameReviewer(confirmed, request))) : [];
+  useEffect(() => {
+    const confirmed = pr.reviewRequests;
+    if (!confirmed?.length) return;
+    setAccepted(previous => {
+      if (previous.revision !== revisionKey) return previous;
+      const rows = previous.rows.filter(row => !confirmed.some(request => sameReviewer(row, request)));
+      return rows.length === previous.rows.length ? previous : { revision: revisionKey, rows };
+    });
+  }, [revisionKey, pr.reviewRequests]);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
   const drafts = draftsFor(backend);
@@ -244,7 +265,7 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
         <textarea autoFocus maxLength={16000} value={body} disabled={busy} onChange={e => { setBody(e.target.value); drafts.set(draftKey(mode), e.target.value); }} />
       </label>}
       <div className="cr-actions">
-        {!mode && <div className="cr-note-row"><input className="cr-note" aria-label={`Review note for ${repo} #${pr.number}`} placeholder="Write a review note…" maxLength={16000}
+        {!mode && <div className="cr-note-row"><input className="cr-note" aria-label={`Note or instructions for ${repo} #${pr.number}`} placeholder="Write a note or instructions…" maxLength={16000}
           disabled={busy} value={note} onChange={e => { setNote(e.target.value); drafts.set(noteKey, e.target.value); }} />
           {mobile && <button disabled={busy || !reviewed || !note.trim()} onClick={() => void run(async () => {
             await triageReview(backend, cwd, repo, pr.number, pr.head, "COMMENT", note.trim(), pr.baseHead);
@@ -253,6 +274,17 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
         </div>}
         {mode ? <><button disabled={busy} onClick={() => edit(null)}>Back</button><button className="primary" disabled={busy || !reviewed || !body.trim() || (mode === "FEEDBACK" && (!linked || flow?.fix_requested))} onClick={() => void submit(mode)}>{mode === "COMMENT" ? "Post comment" : mode === "FEEDBACK" ? "Send to agent" : "Request changes"}</button></> : <>
           {!mobile && <button disabled={busy} onClick={() => compose("COMMENT")}>Comment</button>}
+          <TriageReviewerPicker key={revisionKey} backend={backend} cwd={cwd} repository={repo} pr={pr}
+            mobile={mobile} disabled={busy || !reviewed} note={note}
+            onNote={value => { setNote(value); drafts.set(noteKey, value); }}
+            onAccepted={request => {
+              setAccepted(previous => ({
+                revision: revisionKey,
+                rows: [...(previous.revision === revisionKey ? previous.rows.filter(row => !sameReviewer(row, request)) : []), request],
+              }));
+              drafts.delete(noteKey); setNote("");
+              void refreshAfterReview(backend, cwd);
+            }} />
           {!pr.viewerIsAuthor && <button disabled={busy} onClick={() => compose("REQUEST_CHANGES")}>Request changes</button>}
           {linked && !pending && (!failed || pr.base !== "main") && <button disabled={busy || pr.draft || flow!.fix_requested} onClick={() => compose("FEEDBACK")}>{flow!.fix_requested ? "Fix requested" : `Ask ${builderLabel} to fix`}</button>}
           {linked && pr.base === "main" && failed && !pending && <button disabled={busy || !reviewed || flow!.fix_requested} onClick={() => void run(() => actOnWorkflow(backend, pr.roomId!, fixAction, flow!, pr.number))}>
@@ -266,6 +298,10 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
           {!pr.viewerIsAuthor && <ReviewActionButton className={linked && !gitBlocked ? "secondary" : "primary"} disabled={busy || !reviewed} onClick={() => void submit("APPROVE")}>Approve</ReviewActionButton>}
         </>}
       </div>
+      {[...requests, ...optimistic].map((request, index) => <div className="cr-review-receipt" key={index}>
+        <span>{request.status === "passed" ? "Review passed" : "Asked"} · {request.reviewerName}</span>
+        {onOpenRoom && <button onClick={() => onOpenRoom(request.roomId)}>Open thread ↗</button>}
+      </div>)}
       {linked && pr.base !== "main" && <small>Deck’s merge workflow targets main. Open this PR on GitHub to merge into {pr.base}.</small>}
       {!linked && pr.viewerIsAuthor && <small>In-app merge requires a Deck thread linked to this PR revision.</small>}
       {linked && !pending && pr.checks !== "passed" && <small>Merge requires passing checks. Current checks: {pr.checks}.</small>}

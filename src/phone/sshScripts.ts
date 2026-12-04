@@ -15,6 +15,7 @@ export interface ChannelScripts {
   userUnit: string;
   switchUnit: string;
   updaterDir: string;
+  provenanceRoot: string;
   feedName: string;
   defaultFeedPath: string;
 }
@@ -31,6 +32,7 @@ const CHANNELS: Record<HostChannel, ChannelScripts> = {
     userUnit: "apex-daemon.service",
     switchUnit: "apex-deck-switch",
     updaterDir: "/etc/apex-deck-update",
+    provenanceRoot: "/var/lib/apex-deck-provenance",
     feedName: "apex-deck-update.json",
     defaultFeedPath: "latest/download/apex-deck-update.json",
   },
@@ -45,6 +47,7 @@ const CHANNELS: Record<HostChannel, ChannelScripts> = {
     userUnit: "apex-daemon-nightly.service",
     switchUnit: "apex-deck-nightly-switch",
     updaterDir: "/etc/apex-deck-nightly-update",
+    provenanceRoot: "/var/lib/apex-deck-nightly-provenance",
     feedName: "apex-deck-nightly-update-linux.json",
     defaultFeedPath: "download/nightly/apex-deck-nightly-update-linux.json",
   },
@@ -69,7 +72,13 @@ export const loginShell = (script: string): string => `bash -lc ${shellQuote(scr
 export const probeScript = (channel: HostChannel = "stable"): string => {
   const cfg = hostChannelConfig(channel);
   return `${PATHS}
-echo "os=$(uname -s)"
+os=$(uname -s)
+echo "os=$os"
+[ "$os" = Linux ] || exit 0
+if [ -d ${cfg.provenanceRoot} ]; then
+  echo "managed=yes"
+  exit 0
+fi
 echo "arch=$(uname -m)"
 echo "user=$(id -un)"
 echo "uid=$(id -u)"

@@ -282,6 +282,7 @@ export interface HostEntry {
   remote: boolean;
   /** The SSH destination, for a saved host. */
   ssh?: string;
+  sshOs?: SshHostOs;
   port?: number;
   /** The daemon's command there. */
   command?: string;
@@ -348,13 +349,17 @@ export interface RemoteAccessApi {
   set(on: boolean): Promise<RemoteAccessState>;
 }
 
+export type SshHostOs = "Linux" | "Darwin" | "Windows";
 export interface HostConnectionFields { name: string; ssh: string; command?: string; port?: number }
+export type HostConnectionProbe = Omit<HostConnectionFields, "name"> & { sshOs?: SshHostOs };
+export type ConnectionSetupTrust = { kind: "trust"; ticket: string; fingerprint: string; algorithm: string };
+export type ConnectionSetupReady = { kind: "ready" | "install"; ticket: string; name: string; os: SshHostOs };
 export type ConnectionSetupReview =
-  | { kind: "trust"; ticket: string; fingerprint: string; algorithm: string }
-  | { kind: "ready" | "install"; ticket: string; name: string; os: string };
+  | ConnectionSetupTrust
+  | ConnectionSetupReady;
 export interface ConnectionSetupApi {
   check(fields: HostConnectionFields): Promise<ConnectionSetupReview>;
-  trust(ticket: string): Promise<ConnectionSetupReview>;
+  trust(ticket: string): Promise<ConnectionSetupReady>;
   finish(ticket: string): Promise<HostEntry[]>;
   cancel(): Promise<void>;
   pairStart(link: string): Promise<void>;
@@ -375,7 +380,7 @@ export interface HostsApi {
   remove(id: string): Promise<HostEntry[]>;
   references?(hostIds: string[]): Promise<void>;
   /** Which daemon answers at these SSH settings. Only says hello; saves nothing. */
-  check?(fields: { ssh: string; command?: string; port?: number }): Promise<{ daemonHostId: string; version: string | null }>;
+  check?(fields: HostConnectionProbe): Promise<{ daemonHostId: string; version: string | null }>;
   /** Save a server's name, address or command. A new address must reach the same machine. */
   update?(id: string, fields: HostConnectionFields): Promise<HostUpdateResult>;
 }

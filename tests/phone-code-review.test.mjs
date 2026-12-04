@@ -16,7 +16,12 @@ test("phone More filters tiles and opens an attention PR on the selected machine
     import {PhoneCodeReview} from '/src/phone/PhoneCodeReview.tsx';
     import '/src/styles.css'; import '/src/phone/phone.css';
     const projects = ['local', 'server', 'empty', 'notes'].map(hostId => ({id:hostId, hostId, name:'Repo', path:'/repo'}));
-    const hosts = ['local', 'server', 'empty', 'notes'].map(id => ({machine:{id, name:id}, backend:{onRoomEvent:async () => () => {},call:async cmd => {
+    const hosts = ['local', 'server', 'empty', 'notes'].map(id => ({machine:{id, name:id}, backend:{onRoomEvent:async () => () => {},call:async (cmd, args) => {
+      if(cmd === 'project_triage_reviewers') return {reviewers:[{id:'p2',name:'Negron',provider:'Claude Code',model:'Sonnet',access:'full',linked:false,eligible:true,destination:'PR #2 · Negron'}]};
+      if(cmd === 'project_triage_dispatch_review') {
+        window.dispatched = {id,...args};
+        return {roomId:'review-2',reviewerName:'Negron',status:'requested'};
+      }
       if(cmd === 'project_triage_diff') return { text:'diff --git a/a.ts b/a.ts\\nindex 1..2\\n--- a/a.ts\\n+++ b/a.ts\\n@@ -1 +1 @@\\n-before\\n+after'+('\\n unchanged').repeat(6)+'\\n@@ -25 +25 @@'+('\\n unchanged').repeat(5), comments:[{author:'sam',body:'Looks good'}], truncated:false };
       if(cmd !== 'project_triage_queue') throw new Error(cmd);
       if(id==='notes') throw new Error('fatal: not a git repository');
@@ -24,7 +29,7 @@ test("phone More filters tiles and opens an attention PR on the selected machine
       const failing = {checks:'failed', mergeReady:false, checkDetails:{total:4, passed:2, failed:2, firstFailedName:'menu-pos.test'}};
       return {repository:'owner/repo',items:(id==='empty'?[]:[1,2]).map(number => ({
         ...(id==='local' && number===2 ? failing : passing),
-        number, title:id+' PR '+number, needsAttention:number===2, head:'abc', branch:'feature/'+'long-branch-name-'.repeat(8), base:'main',
+        number, title:id+' PR '+number, needsAttention:number===2, head:'abc', baseHead:'def', branch:'feature/'+'long-branch-name-'.repeat(8), base:'main',
         description:'Explain the change.',review:'',mergeState:'CLEAN',roomId:number===1?'room':null,
         workflow:number===1?{head:'abc',branch:'feature/'+'long-branch-name-'.repeat(8),repo:'owner/repo',pr:1,phase:'ready'}:null,builderName:number===1?'Asstra':null,viewerIsAuthor:true,author:'tester',additions:1,deletions:1
       }))};
@@ -33,7 +38,7 @@ test("phone More filters tiles and opens an attention PR on the selected machine
       const [screen, setScreen] = React.useState(location.search ? 'review' : 'more');
       const [single,setSingle] = React.useState(location.search === "?cold-single"); window.single=()=>{setScreen("more");setSingle(true);};
       const props = { hosts:single?hosts.slice(0,1):hosts, workspaces:projects, covered:false };
-      const page=screen==='review' ? React.createElement(PhoneCodeReview,{...props,onClose:()=>setScreen('more'),onOpenRoom(){}})
+      const page=screen==='review' ? React.createElement(PhoneCodeReview,{...props,onClose:()=>setScreen('more'),onOpenRoom:(host,room)=>{window.opened=[host,room]}})
         : React.createElement(PhoneMore,{...props,onOpen:setScreen});
       return React.createElement('div',{className:'ph-app'},React.createElement('div',{className:'phone-frame'},page));
     }
@@ -95,6 +100,19 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           await run(()=>document.querySelector('section[aria-label="server"] button').click());
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='server PR 2');
           assert.ok(await run(()=>document.documentElement.scrollWidth<=innerWidth));
+          await run(()=>document.querySelector('.cr-note').focus());
+          await win.webContents.insertText('Review the locking');
+          await run(()=>document.querySelector('.cr-ask-review').click());
+          await wait(()=>document.querySelector('.cr-reviewer-row'));
+          assert.equal(await run(()=>document.querySelector('dialog textarea').value),'Review the locking');
+          assert.ok(await run(()=>Math.abs(document.querySelector('dialog').getBoundingClientRect().bottom-innerHeight)<2));
+          await run(()=>document.querySelector('.cr-reviewer-row').click());
+          assert.equal(await run(()=>document.querySelector('.cr-review-destination').textContent),'Project thread · PR #2 · Negron · Full access');
+          await run(()=>document.querySelector('.cr-review-send').click());
+          await wait(()=>document.querySelector('.cr-review-receipt button'));
+          assert.deepEqual(await run(()=>window.dispatched),{id:'server',root:'/repo',repository:'owner/repo',number:2,baseHead:'def',head:'abc',reviewer:'p2',body:'Review the locking'});
+          await run(()=>document.querySelector('.cr-review-receipt button').click());
+          assert.deepEqual(await run(()=>window.opened),['server','review-2']);
           await run(()=>document.querySelector('[aria-label="Choose pull request"]').click());
           assert.ok(await run(()=>document.querySelectorAll('.cr-picker section')[1].textContent.includes('server PR 2')));
           await run(()=>Array.from(document.querySelectorAll('.cr-picker button')).find(el=>el.textContent.includes('server PR 1')).click());
@@ -102,6 +120,14 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           assert.equal(await run(()=>document.querySelector('.cr-check').textContent),'Checks 4/4');
           assert.equal(await run(()=>!!document.querySelector('.cr-reference .cr-author')), false);
           assert.ok(await run(()=>document.querySelector('.cr-actions').textContent.includes('Ask @Asstra to fix')));
+          assert.ok(await run(()=>{
+            const buttons=[...document.querySelectorAll('.cr-actions > button')];
+            const dock=document.querySelector('.cr-dock').getBoundingClientRect();
+            return buttons.length===3 && document.documentElement.scrollWidth<=innerWidth && buttons.every(b=>{
+              const rect=b.getBoundingClientRect();
+              return rect.height>=44 && rect.height<=48 && rect.right<=dock.right+1 && b.scrollWidth<=b.clientWidth+1;
+            });
+          }));
           assert.ok(await run(()=>{
             const link=document.querySelector('.cr-reference .cr-thread-link').getBoundingClientRect();
             const pr=document.querySelector('.cr-reference button').getBoundingClientRect();

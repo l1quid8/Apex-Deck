@@ -27,6 +27,19 @@ test('only a persisted accepted welcome unlocks commands',async()=>{
   link.send(JSON.stringify({id:3,cmd:'room_post'}));assert.equal(sent.at(-1).id,3);
 });
 
+test('cancelling verification closes an SSH link that opens later without sending hello', async () => {
+  const controller = new AbortController();
+  let openLink;
+  const verification = mod.probeWelcome(() => new Promise(resolve => { openLink = resolve; }), { signal: controller.signal });
+  await Promise.resolve();
+  controller.abort();
+  await assert.rejects(verification, /cancelled/);
+  let closed = false;
+  openLink({ send() { assert.fail('cancelled verification sent hello'); }, close() { closed = true; } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(closed, true);
+});
+
 const hostsState = () => ({ version: 1, hosts: [
   { id: 'at', name: 'AT', ssh: 'l1@apex-terminal', command: 'apex-daemon', daemonHostId: 'd-at' },
   { id: 'hz', name: 'HZ', ssh: 'root@hz', command: '/root/.cargo/bin/apex-daemon', daemonHostId: 'd-hz' }] });
