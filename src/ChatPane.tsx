@@ -2986,21 +2986,21 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const [ownSending, setOwnSending] = useState(false);
   const sendChecks = useRef({ participants, serverLists, providerModels });
   sendChecks.current = { participants, serverLists, providerModels };
-  const checkSend = (to: string[], servers: string[], pictures: boolean, imageWarning?: string): string | null => {
+  const checkSend = (to: string[], servers: string[], pictures: boolean): string | null => {
     const now = sendChecks.current;
     const images = pictures && imageNoticeFor(to, now.participants, now.providerModels);
-    if (images && (images.blocked || images.text !== imageWarning)) return images.text;
+    if (images && images.blocked) return images.text;
     const unknown = to.length && to.every(id => now.serverLists[id] !== undefined)
       ? resolveServerRequests(servers, to.flatMap(id => now.serverLists[id])).unknown : [];
     if (unknown.length) return `No server, app or plugin called "${unknown[0]}" for ${to.map(id => now.participants.find(p => p.id === id)?.display_name ?? id).join(", ")}`;
     const missing = missingPicture(mediaSendsFor(to, now.participants, now.providerModels, pictures));
     return missing ? `${missing.name} needs a picture: attach one to animate.` : null;
   };
-  finalCheck.current = (to, item) => item.routing === undefined ? null : checkSend(to, item.servers ?? [], (item.parts?.paths ?? []).some(isImage), item.parts?.imageWarning);
+  finalCheck.current = (to, item) => item.routing === undefined ? null : checkSend(to, item.servers ?? [], (item.parts?.paths ?? []).some(isImage));
   const submitDraft = (d: { body: string; routing: string; lead: string; servers: string[]; replies: ReplyQuote[] | null; paths: string[]; files: PendingFile[]; imageWarning?: string; tldr: boolean; to: string[] | null }, keep: boolean) => turnQueue.admit({
     kind: "message", routing: d.routing, servers: d.servers, to: d.to, label: d.body, keep,
     prepare: async to => {
-      const refusal = checkSend(to, d.servers, d.paths.some(isImage) || d.files.some(file => isImage(file.name)), d.imageWarning);
+      const refusal = checkSend(to, d.servers, d.paths.some(isImage) || d.files.some(file => isImage(file.name)));
       if (refusal) throw new Unsent(refusal);
       const hooked = d.body ? await modHost.promptSubmit(pane.id, d.body) : { text: d.body };
       if (hooked.deny) throw new Unsent(hooked.deny);
