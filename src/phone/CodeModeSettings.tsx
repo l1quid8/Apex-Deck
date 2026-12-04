@@ -49,18 +49,20 @@ export function CodeModeSettings({ host }: { host: PhoneHost | null }) {
     } finally { setBusy(false); }
   }
   return (
-    <section className="ph-list" aria-labelledby="machine-code-mode-title">
-      <label className="ph-srow">
-        <span className="ph-grow">
-          <strong id="machine-code-mode-title">Apex Code Mode</strong>
-          <small>Let supported API models, Claude Code and Codex batch tool calls and filter results to reduce context use.</small>
-        </span>
-        <select aria-label="Apex Code Mode" value={mode ?? ""} disabled={!connected || mode === null || busy} onChange={event => void save(event.target.value === "off" ? "off" : "auto")}>
-          {mode === null && <option value="">Unavailable</option>}
-          <option value="auto">Auto</option>
-          <option value="off">Off</option>
-        </select>
-      </label>
+    <section aria-labelledby="machine-code-mode-title">
+      <div className="ph-list">
+        <label className="ph-srow">
+          <span className="ph-grow">
+            <strong id="machine-code-mode-title">Apex Code Mode</strong>
+            <small>Let supported API models, Claude Code and Codex batch tool calls and filter results to reduce context use.</small>
+          </span>
+          <select aria-label="Apex Code Mode" value={mode ?? ""} disabled={!connected || mode === null || busy} onChange={event => void save(event.target.value === "off" ? "off" : "auto")}>
+            {mode === null && <option value="">Unavailable</option>}
+            <option value="auto">Auto</option>
+            <option value="off">Off</option>
+          </select>
+        </label>
+      </div>
       <p className="ph-list-note">Applies to all agents on {host?.machine.name ?? "this machine"}. Off stops active batches and pending batch approvals; completed writes stay in place. Ordinary tools remain available.</p>
       <p className="ph-list-note" role="status">{!host ? "Pair a machine first." : !connected ? `${host.machine.name} is disconnected. Nothing will be queued.` : status || (mode === null ? "Loading machine settings…" : `Saved on ${host.machine.name}, not this phone.`)}</p>
       <button type="button" className="ph-wide" disabled={!host || !connected || busy} onClick={() => setReload(value => value + 1)}>Refresh machine settings</button>

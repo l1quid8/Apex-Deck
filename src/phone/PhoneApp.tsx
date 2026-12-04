@@ -49,6 +49,7 @@ import "../apex-agent-dock.css";
 import { PhoneAssistantEditor, PhoneAssistantRoster, type EditorTarget } from "./PhoneAssistantRoster";
 import { usePersonalAssistants } from "../usePersonalAssistants.ts";
 import { PhoneTasks } from "./PhoneTasks";
+import { formatAppBuildLine, formatDevServerLine } from "./buildSummary";
 import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phonePersonalTaskSources, phoneHandoffTasks, handoffQuestionThread, onAlfredThreadRoute, backReturnsToAlfred, type AlfredThreadRoute } from "./taskFeed.ts";
 import { currentAssistantRegistry, emptyAssistantRegistry, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState, type AssistantVisiblePane } from "../assistantRegistry";
 import { ReasoningSlider } from "../ReasoningSlider";
@@ -3393,6 +3394,8 @@ export function PhoneApp() {
               ? <BackButton label={tabName(machinesReturn.current)} onClick={() => { setOpenId(null); setSheet(null); setTab(machinesReturn.current); }} />
               : tab === "code" && terminalViewing
               ? <BackButton label="Code" onClick={() => setTerminalHomeSignal((n) => n + 1)} />
+              : tab === "agents" || tab === "tasks" || tab === "library" || tab === "code"
+              ? <><BackButton label="More" onClick={() => setTab("more")} /><h1 className="ph-head-title">{tabName(tab)}</h1></>
               : <h1 className="ph-large"><img className="ph-mark" src="/branding/mark.svg" alt="" width="26" height="26" />{tabName(tab)}</h1>}
             <span className="ph-head-actions">
               {tab === "tasks" && <button type="button" className="ph-icon ph-task-alfred" aria-label={`Open ${alfredName}`} onClick={openAlfred}>{alfredAvatar}<span className="ph-ellipsis">{alfredName}</span></button>}
@@ -3708,6 +3711,15 @@ export function PhoneApp() {
               <LockRow />
               <button type="button" className="ph-srow ph-preference" onClick={() => setTab("log")}><span className="ph-grow"><strong>Connection log</strong><small>Leaving and coming back, and thread load times</small></span><ChevronRight size={15} /></button>
             </div>
+            {(() => {
+              const devLine = formatDevServerLine(import.meta.env.DEV, typeof window !== "undefined" ? window.location.href : undefined);
+              return (
+                <p className="ph-foot">
+                  {formatAppBuildLine(__APP_VERSION__, __APP_BUILD__)}
+                  {devLine && <><br />{devLine}</>}
+                </p>
+              );
+            })()}
           </main>
         ) : tab === "machine" && selectedMachine ? (
           <MachinePage
@@ -4947,11 +4959,21 @@ function ThreadView(props: {
     // Its replies are still arriving: this runs again when they do, and until then nothing moves.
     if (place === "wait") return;
     const at = place === "end" ? null : box.querySelector<HTMLElement>(`[data-seq="${place.seq}"]`);
-    if (place !== "end" && at) box.scrollTop = at.offsetTop - place.gap;
+    if (place !== "end" && at) { box.scrollTop = at.offsetTop - place.gap; props.onScrolled(false); }
     // Hand the thread back to following the newest message; the thread scrolls there as it does for new replies.
     else { places.delete(placeKey); props.onScrolled(true); }
     restoredFor.current = placeKey;
   }, [placeKey, props.messages.length]);
+  // Reply decision cards ("Deck asks:") and next-step pills mount asynchronously after the thread
+  // opens; keep the real bottom in view when the reader is still following the end.
+  const decisionKey = decisionCard ? offer?.decision?.key ?? "" : "";
+  const stepsKey = showList && props.steps ? `${props.steps.offer.by}:${props.steps.offer.steps.length}` : "";
+  useLayoutEffect(() => {
+    const box = chatRef.current;
+    if (!box || restoredFor.current !== placeKey) return;
+    if (!decisionKey && !stepsKey) return;
+    resizedRef.current(box);
+  }, [placeKey, decisionKey, stepsKey, props.messages.length]);
   // ---- Jump to the newest message ------------------------------------------------------------------
   // More than a screen from the end, a round ↓ sits over the chat's bottom-right corner. Replies that land
   // while you're up there widen it to say how many. It reads the same distance the thread uses to decide

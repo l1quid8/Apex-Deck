@@ -54,6 +54,7 @@ export function TriageReviewerPicker({ backend, cwd, repository, pr, mobile, dis
       panel.style.bottom = Math.max(8, window.innerHeight - rect.top + 6) + "px";
     };
     panel.showModal();
+    panel.focus({ preventScroll: true });
     place();
     window.addEventListener("resize", place);
     return () => { window.removeEventListener("resize", place); panel.close(); button.focus(); };
@@ -86,9 +87,9 @@ export function TriageReviewerPicker({ backend, cwd, repository, pr, mobile, dis
   }
 
   return <>
-    <button ref={trigger} className="cr-ask-review" aria-haspopup="dialog" aria-expanded={open}
+    <button ref={trigger} type="button" className="cr-ask-review" aria-expanded={open}
       disabled={disabled} onClick={() => setOpen(true)}>Ask an Agent ▾</button>
-    {open && <dialog ref={dialog} className="cr-reviewer-picker" aria-label="Ask an Agent"
+    {open && <dialog ref={dialog} tabIndex={-1} className="cr-reviewer-picker" aria-label="Ask an Agent"
       onCancel={event => { event.preventDefault(); if (!busy) setOpen(false); }}
       onClick={event => {
         if (busy || event.target !== event.currentTarget) return;

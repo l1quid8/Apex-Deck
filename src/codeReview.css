@@ -131,6 +131,7 @@
   background: var(--panel,var(--bg)); color: var(--text); box-shadow: 0 12px 36px #0005;
 }
 .cr-reviewer-picker::backdrop { background: transparent; }
+.cr-reviewer-picker:focus { outline: none; }
 .cr-reviewer-picker header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .cr-reviewer-picker h2 { margin: 0; font-size: 17px; }
 .cr-reviewer-picker header button { flex: none; font-size: 18px; }
@@ -144,6 +145,7 @@
 .cr-agent-initial { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--line); }
 .cr-reviewer-picker textarea { border-radius: 6px; padding: 6px 8px; font: inherit; }
 .cr-reviewer-picker .cr-review-send { width: 100%; margin-top: 4px; background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.cr-reviewer-picker .cr-review-send:disabled { background: var(--panel-2); border-color: var(--line); color: var(--muted); opacity: 1; }
 .cr-review-receipt { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 6px; font-size: 12px; }
 .cr-review-receipt button { color: var(--accent); border: none; background: transparent; }
 .code-review.mobile .cr-reviewer-picker {
@@ -153,3 +155,4 @@
 .code-review.mobile .cr-reviewer-picker::backdrop { background: #0008; }
 .code-review.mobile .cr-reviewer-picker h2 { font-size: 18px; line-height: 1.25; }
 .code-review.mobile .cr-reviewer-picker header button { flex: none; width: 44px; }
+.code-review.mobile .cr-reviewer-picker .cr-review-send:disabled { background: #232323; border-color: #383838; color: #aaa; opacity: 1; }

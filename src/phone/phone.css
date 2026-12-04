@@ -48,12 +48,29 @@
 
 /* Header: brand or back on the left, Settings on the right. Draws under the clock. */
 .ph-head {
+  position: relative;
+  z-index: 2;
   flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   min-height: 52px;
-  padding: env(safe-area-inset-top) 8px 0 20px;
+  padding: env(safe-area-inset-top) 8px 8px 20px;
+  background: var(--bg);
+}
+.ph-head-title {
+  flex: 1;
+  min-width: 0;
+  margin: 0 4px;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.2px;
+  line-height: 1.25;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .ph-large { font-size: 30px; font-weight: 700; letter-spacing: -0.8px; line-height: 1.15; margin: 4px 0 0; display: flex; align-items: center; gap: 10px; }
 .ph-mark { display: block; width: 26px; height: 26px; flex: none; }
@@ -278,10 +295,10 @@
 /* Agents, Code and Settings list the Threads way: plain rows with no box or lines, reaching both sides of the
    screen, with text on the header's 20px edge. Boxed rows read as big buttons. */
 .ph-list { margin: 0 -16px; }
-.ph-list > .ph-srow.ph-srow, .ph-list > .ph-term-row { position: relative; min-height: 56px; gap: 12px; padding: 8px 18px 8px 20px; border: 0; border-radius: 0; }
+.ph-list > .ph-srow.ph-srow, .ph-list > .ph-assistant-row > .ph-srow.ph-srow, .ph-list > .ph-term-row { position: relative; min-height: 56px; gap: 12px; padding: 8px 18px 8px 20px; border: 0; border-radius: 0; }
 .ph-list > .ph-term-row { align-items: flex-start; } /* its age sits on the name's line, as in Threads */
-.ph-list > .ph-srow.ph-srow { padding-right: 14px; } /* its chevron lines up with a Threads project's */
-.ph-list > button:not(:disabled):active { background: var(--panel-2) !important; }
+.ph-list > .ph-srow.ph-srow, .ph-list > .ph-assistant-row > .ph-srow.ph-srow { padding-right: 14px; } /* its chevron lines up with a Threads project's */
+.ph-list > button:not(:disabled):active, .ph-list > .ph-assistant-row > button:not(:disabled):active { background: var(--panel-2) !important; }
 .ph-list .ph-srow strong, .ph-list .ph-term-row-main b { font-size: 17px; font-weight: 400; letter-spacing: -0.35px; line-height: 1.4; }
 .ph-list .ph-srow small, .ph-list .ph-term-row-main small { margin-top: 1px; font-size: 14px; line-height: 1.4; }
 /* A terminal's state dot hangs in the margin, like a thread's. */
@@ -295,7 +312,7 @@
 /* iOS keeps :hover on the last button touched, and the Mac themes fill a hovered button, so a tapped tab, row or
    heading stayed grey. Touch has no hover, so these keep their own background (a press still shows). */
 @media (hover: none) {
-  .ph-app :is(.ph-list > button, .ph-tl-thread, .ph-tl-p, .ph-tl-archived, .ph-back, .ph-head .ph-icon, .ph-nav .ph-icon, .ph-nav-title, .ph-section-action, .ph-list-add, .ph-term-resume, .ph-wt-sheet-list > .ph-srow, .ph-wt-head .ph-icon, .ph-jump, .ph-ai, .ph-ai-link, .ph-call-mic, .ph-dictate-mic, .ph-more-mic, .ph-dictate-error-dismiss, .ph-call-dot-banner-tap):hover:not(:active) { background-color: transparent; }
+  .ph-app :is(.ph-list > button, .ph-assistant-row > button, .ph-group > .ph-srow, .ph-tl-thread, .ph-tl-p, .ph-tl-archived, .ph-back, .ph-head .ph-icon, .ph-nav .ph-icon, .ph-nav-title, .ph-section-action, .ph-list-add, .ph-term-resume, .ph-wt-sheet-list > .ph-srow, .ph-wt-head .ph-icon, .ph-jump, .ph-ai, .ph-ai-link, .ph-call-mic, .ph-dictate-mic, .ph-more-mic, .ph-dictate-error-dismiss, .ph-call-dot-banner-tap):hover:not(:active) { background-color: transparent; }
 }
 
 .ph-empty { padding: 44px 10px; text-align: center; color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 4px; }
@@ -634,6 +651,9 @@
 .ph-srow:last-child { border-bottom: 0; }
 .ph-srow strong { display: flex; align-items: center; font-size: 15px; font-weight: 600; }
 .ph-srow small { display: block; color: var(--muted); font-size: 12px; margin-top: 3px; overflow-wrap: anywhere; }
+.ph-srow small .ph-dot { margin-right: 6px; vertical-align: 1px; }
+.ph-group.ph-padded > .ph-srow.ph-srow { padding: 4px 2px; border-radius: 10px; }
+.ph-group.ph-padded > .ph-srow:not(:disabled):active { background: var(--panel-2); }
 .ph-srow > svg { color: var(--muted); }
 .ph-srow-icon { display: flex; color: var(--mint); width: 24px; justify-content: center; flex: none; }
 .ph-tap { cursor: pointer; min-height: 44px; }
@@ -1604,7 +1624,7 @@
 
 .ph-assistant-row { display: flex; align-items: stretch; }
 .ph-assistant-row > .ph-srow { flex: 1; min-width: 0; }
-.ph-assistant-settings { width: 44px; background: transparent; border: 0; color: inherit; }
+.ph-assistant-settings { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 44px; min-height: 44px; padding: 0; margin-right: 6px; background: transparent; border: 0; border-radius: 12px; color: var(--muted); }
 
 .ph-app .assistant-creation {
   max-height: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 16px);

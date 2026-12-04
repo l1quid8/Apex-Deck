@@ -3,6 +3,7 @@ import type { PhoneHost } from "../phoneBackend";
 import { downLine, isPaired, type LinkView, type Machine, type PairedMachine } from "../phoneRules";
 import type { Route } from "./remotePlugin";
 import { CodeModeSettings } from "./CodeModeSettings";
+import { formatDaemonBuildLine } from "./buildSummary";
 import type { PhoneComputerStatus } from "./ComputerUseSettings";
 import { ChevronRight } from "./icons";
 
@@ -48,6 +49,10 @@ export function MachinePage({
   const [editing, setEditing] = useState(false);
   const [confirmUnpair, setConfirmUnpair] = useState(false);
   const [edit, setEdit] = useState({ name: machine.name, url: paired ? "" : machine.url, token: "", id: machine.kind === "server" ? machine.id : "" });
+  const [, refreshHost] = useState(0);
+  useEffect(() => host?.connection.subscribe(() => refreshHost(n => n + 1)), [host]);
+  const conn = host?.connection.get();
+  const daemonLine = online && conn ? formatDaemonBuildLine(conn.helper, conn.build) : null;
 
   useEffect(() => {
     setEditing(false);
@@ -187,6 +192,7 @@ export function MachinePage({
           <p className="ph-foot">
             {paired ? `${machine.setup ? "Set up over SSH" : "Paired by QR code"} · ${machine.hostEndpointId.slice(0, 12)}…` : machine.url}
             {machine.kind === "server" ? ` · id ${machine.id}` : ""}
+            {daemonLine && <><br />{daemonLine}</>}
           </p>
         </>
       )}
