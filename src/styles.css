@@ -2385,6 +2385,10 @@ button.icon.small { min-width: 26px; min-height: 26px; }
 .composer-menu [role="option"] { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 9px 8px; background: transparent; border: 0; text-align: left; }
 .composer-menu [role="option"][aria-selected="true"] { background: #ffffff12; }
 .composer-menu small { opacity: .65; }
+.composer-menu-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-top: 1px solid var(--line, #333); margin-top: 6px; padding-top: 6px; font-size: 11.5px; }
+.composer-menu-refresh { padding: 3px 8px; border: 1px solid var(--line, #444); border-radius: 6px; background: transparent; color: var(--text); font-size: 11.5px; cursor: pointer; }
+.composer-menu-refresh:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.composer-menu-refresh:disabled { opacity: .5; cursor: default; }
 
 .attachments { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
 /* Attachments sit above the Next-steps form so the form stays flush with the message box. */
@@ -4055,6 +4059,7 @@ button.mod-status:hover { color: var(--text); }
 .proj-picker .pk-row:disabled { opacity: .45; cursor: default; }
 .proj-picker .foot { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 4px; }
 .proj-picker .head, .proj-picker .pop-head { padding: 5px 9px 4px; color: var(--muted); font-size: 11.5px; }
+.proj-picker .pop-meta { margin-top: 2px; font-size: 11px; opacity: .8; }
 .proj-picker .none { padding: 8px 9px; color: var(--muted); font-size: 12px; white-space: normal; }
 .proj-picker .pop-note { display: flex; gap: 7px; align-items: flex-start; padding: 6px 9px 3px; color: var(--muted); font-size: 11px; line-height: 1.45; }
 .file-ico { display: inline-grid; place-items: center; width: 16px; height: 16px; flex: none; }
@@ -4580,6 +4585,14 @@ button.mod-status:hover { color: var(--text); }
 .bot-settings .bot-meters { flex-direction: row; flex-wrap: wrap; gap: 3px 12px; margin-top: 2px; }
 .bot-settings .bot-meter { display: inline-flex; width: auto; gap: 5px; font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 10.5px; }
 .bot-settings .bot-meter-track { width: 28px; height: 3px; }
+/* One row per plan limit: bar, percent, then countdown and clock time of the next reset. */
+.bot-settings .bot-meters.bot-meters-rows { display: grid; grid-template-columns: max-content minmax(24px, 1fr) max-content max-content max-content; gap: 5px 6px; width: 100%; margin-top: 6px; }
+/* Subgrid keeps every bar and time in the same columns, whatever each reset text's width. */
+.bot-settings .bot-meters-rows .bot-meter { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; width: auto; }
+.bot-settings .bot-meters-rows .bot-meter-track { width: 100%; height: 5px; }
+.bot-meter-when { display: none; }
+.bot-settings .bot-meters-rows .bot-meter-when { display: grid; grid-column: 4 / -1; grid-template-columns: subgrid; color: var(--muted); font-size: 10.5px; white-space: nowrap; }
+.bot-settings .bot-meters-rows .bot-meter-when b { font-weight: 500; color: var(--text); }
 .bot-settings fieldset { gap: 8px; padding-top: 6px; }
 .quick-strip { display: flex; flex-wrap: wrap; gap: 2px; margin: 0 -6px; }
 .quick-cell { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 8px 2px 6px; border: 0; border-radius: 6px; background: transparent; color: var(--text); font: inherit; cursor: pointer; transition: background-color 140ms ease, color 140ms ease; }
@@ -4659,3 +4672,10 @@ button.quick-cell:focus-visible { outline: 2px solid var(--accent); outline-offs
 .search-found { animation: search-found 2s ease-out; border-radius: 10px; }
 @keyframes search-found { from { outline: 2px solid var(--accent); outline-offset: 3px; } 70% { outline: 2px solid var(--accent); outline-offset: 3px; } to { outline: 2px solid transparent; outline-offset: 3px; } }
 @media (prefers-reduced-motion: reduce) { .search-found { animation: none; outline: 2px solid var(--accent); outline-offset: 3px; } }
+
+.project-review-canvas { display: flex; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+.body.project-review-open > :is(.canvas, .thread-details, .details-edge, .details-backdrop) { display: none; }
+.project-review-count { white-space: nowrap; flex: none; min-width: 20px; margin-right: 6px; padding: 1px 5px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel-2); color: var(--accent); font-size: 11px; font-variant-numeric: tabular-nums; }
+.ws-row:has(> .project-review-count):is(:hover, :focus-within, .lit) > .row-acts { position: static; transform: none; margin-right: 6px; }
+.body.project-review-open .ws-row.active { border-color: color-mix(in srgb, var(--accent) 40%, transparent); background: color-mix(in srgb, var(--accent) 9%, var(--panel)); }
+.deck-menu [data-key="code-review"] > svg { color: var(--accent); }

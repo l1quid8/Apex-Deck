@@ -154,6 +154,14 @@ fn apply_outcome(s: &mut AppState, out: Outcome) -> bool {
     if let Some((row, agent)) = out.settings {
         crate::settings::open(s, Some(row), agent);
     }
+    if let Some(diff) = out.diff {
+        s.diff = Some(crate::state::DiffView {
+            data: diff,
+            scroll: 0,
+        });
+        s.menu = None;
+        s.settings = None;
+    }
     if let Some(menu) = out.menu {
         s.menu = Some(menu);
     }
@@ -258,7 +266,7 @@ fn submit(s: &mut AppState, client: &Option<Client>, data: &Path, tx: &mpsc::Sen
         }
         return;
     }
-    let independent = matches!(parse_input(&s.editor.text),ParsedInput::Command{key,..} if matches!(key.as_str(),"threads"|"help"|"agents"|"usage"|"stop"|"new"));
+    let independent = matches!(parse_input(&s.editor.text),ParsedInput::Command{key,..} if matches!(key.as_str(),"threads"|"help"|"agents"|"usage"|"stop"|"new"|"diff"));
     if s.busy && !independent {
         s.notice =
             "A submission is still pending. Esc can stop active work; /threads switches threads."
@@ -1090,7 +1098,7 @@ pub async fn run(args: Args) -> Result<(), String> {
                 },
                 Update::Loaded{generation,id,result}=>{
                     if generation!=s.generation{continue;}loading=false;
-                    match result{Ok((rows,state))=>{s.threads=rows;if let (Some(id),Some(state))=(&id,&state){if s.install_snapshot(id,generation,state.clone()){announce_request(&mut s,answer.is_some());}if let Some(client)=client.clone(){let tx=tx.clone();let room=id.clone();tokio::spawn(async move{let result=client.request("room_steps",json!({"room":room})).await;let _=tx.send(Update::SavedProgressIndex{generation,result}).await;});}}else if id.is_some() && s.selected==id {s.selected=None;s.rooms.clear();s.streams.clear();s.menu=None;s.card=None;s.view=0;s.generation+=1;s.notice="Thread removed, archived, or in Trash. /threads lists available threads.".into();}s.connected=client.is_some()&&!s.overflowed;if s.notice=="Connected. Loading authoritative threads…"{s.notice.clear();}},Err(e)=>{
+                    match result{Ok((rows,state))=>{s.threads=rows;if let (Some(id),Some(state))=(&id,&state){if s.install_snapshot(id,generation,state.clone()){announce_request(&mut s,answer.is_some());}if let Some(client)=client.clone(){let tx=tx.clone();let room=id.clone();tokio::spawn(async move{let result=client.request("room_steps",json!({"room":room})).await;let _=tx.send(Update::SavedProgressIndex{generation,result}).await;});}}else if id.is_some() && s.selected==id {s.selected=None;s.rooms.clear();s.streams.clear();s.menu=None;s.card=None;s.diff=None;s.view=0;s.generation+=1;s.notice="Thread removed, archived, or in Trash. /threads lists available threads.".into();}s.connected=client.is_some()&&!s.overflowed;if s.notice=="Connected. Loading authoritative threads…"{s.notice.clear();}},Err(e)=>{
                         s.notice=e;s.connected=client.is_some()&&!s.overflowed;s.threads.clear();
                         if s.selected.is_some(){s.selected=None;s.rooms.clear();s.streams.clear();s.view=0;s.generation+=1;}
                         dirty=false;
@@ -1131,8 +1139,8 @@ pub async fn run(args: Args) -> Result<(), String> {
                 let Some(event)=event else{break;};let event=event.map_err(|e|e.to_string())?;
                 if let Event::Mouse(mouse)=&event {
                     match mouse.kind {
-                        MouseEventKind::ScrollUp=>{s.history.borrow_mut().up(3);continue;},
-                        MouseEventKind::ScrollDown=>{s.history.borrow_mut().down(3);continue;},
+                        MouseEventKind::ScrollUp=>{if let Some(diff)=s.diff.as_mut(){diff.scroll=diff.scroll.saturating_sub(3);}else{s.history.borrow_mut().up(3);}continue;},
+                        MouseEventKind::ScrollDown=>{if let Some(diff)=s.diff.as_mut(){diff.scroll=diff.scroll.saturating_add(3);}else{s.history.borrow_mut().down(3);}continue;},
                         MouseEventKind::Down(MouseButton::Left) if s.menu.is_none()&&s.view==0&&mouse.row>=5&&mouse.row<8=>{
                             if let Some(row)=s.threads.get(usize::from(mouse.row-5)){let id=row.id.clone();run_action(&mut s,Action::Open(id),&client,&args.data,&tx,&mut answer);}continue;
                         },_=>{}
@@ -1142,7 +1150,7 @@ pub async fn run(args: Args) -> Result<(), String> {
                     s.menu.as_mut().and_then(|menu|{let first=menu.selected.saturating_sub(usize::from(menu_rect.height.saturating_sub(4)));let row=usize::from(mouse.row.saturating_sub(menu_rect.y+1))+first;menu.choices.get(row).map(|c|c.action.clone())})},_=>None};
                 if let Some(action)=mouse_action{run_action(&mut s,action,&client,&args.data,&tx,&mut answer);continue;}
                 if let Event::Paste(text)=&event {
-                    if s.card.is_none()&&s.menu.is_none()&&s.settings.is_none()&&!s.answering&&s.agent_wizard.is_none()&&!s.workspace_prompt {
+                    if s.card.is_none()&&s.diff.is_none()&&s.menu.is_none()&&s.settings.is_none()&&!s.answering&&s.agent_wizard.is_none()&&!s.workspace_prompt {
                         if let Some(paths)=crate::attachments::pasted_paths(text,&s.launch_folder) {stage_paths(&mut s,paths);continue;}
                     }
                 }

@@ -14,6 +14,7 @@ pub mod agents;
 pub mod changes;
 pub mod git_changes;
 pub mod thread_git;
+pub mod triage;
 pub mod pr_watch;
 pub mod task_branches;
 mod plain_file;
@@ -23,6 +24,7 @@ pub mod export;
 pub mod images;
 pub mod mods;
 pub mod preview;
+pub mod print_mode;
 pub mod pty;
 pub mod reply_images;
 pub mod storage;
@@ -83,6 +85,7 @@ pub mod private_data;
 pub mod runner;
 pub mod folder_trust;
 pub mod project_process;
+pub mod tool_inventory;
 
 /// True only when this build compiled the in-process test fixtures. Production
 /// builds, and `cargo test -p apex-host-production-check`, must see false.
@@ -93,11 +96,12 @@ pub const TEST_SUPPORT_COMPILED: bool = cfg!(feature = "test-support");
 pub const DEV_HMR_COMPILED: bool = cfg!(feature = "dev-hmr");
 
 pub use storage::LAYOUT_SAVE_CHANGES_PROFILES;
-pub use command::{Caller, Command, attested_on_linux, local_linux_cli_admitted, local_linux_cli_surface};
+pub use command::{Caller, Command, SessionCancel, attested_on_linux, local_linux_cli_admitted, local_linux_cli_surface};
 pub use host::{Host, HostPaths};
 pub use apex_core::{ClientCapabilities, GeneratedUiCapability};
 
 mod next_steps;
+pub(crate) mod thread_titles;
 pub mod reply_suggestions;
 pub mod ship_relay;
 mod step_buffers;

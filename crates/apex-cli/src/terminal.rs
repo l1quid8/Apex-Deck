@@ -68,8 +68,8 @@ pub enum Intent {
 }
 pub fn handle_event(s: &mut AppState, event: Event) -> Intent {
     match event {
-        // Never let a paste land behind the card unseen.
-        Event::Paste(_) if s.card.is_some() => Intent::None,
+        // Never let a paste land behind the card or diff view unseen.
+        Event::Paste(_) if s.card.is_some() || s.diff.is_some() => Intent::None,
         Event::Paste(text) => {
             s.menu = None;
             s.editor.insert(&text);
@@ -88,10 +88,53 @@ pub fn handle_event(s: &mut AppState, event: Event) -> Intent {
                     _ => return Intent::None,
                 }
             }
+            if s.diff.is_some() {
+                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                    return Intent::Quit;
+                }
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        s.diff = None;
+                        return Intent::None;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if let Some(diff) = s.diff.as_mut() {
+                            diff.scroll = diff.scroll.saturating_sub(1);
+                        }
+                        return Intent::None;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if let Some(diff) = s.diff.as_mut() {
+                            diff.scroll = diff.scroll.saturating_add(1);
+                        }
+                        return Intent::None;
+                    }
+                    KeyCode::PageUp => {
+                        if let Some(diff) = s.diff.as_mut() {
+                            diff.scroll = diff.scroll.saturating_sub(10);
+                        }
+                        return Intent::None;
+                    }
+                    KeyCode::PageDown => {
+                        if let Some(diff) = s.diff.as_mut() {
+                            diff.scroll = diff.scroll.saturating_add(10);
+                        }
+                        return Intent::None;
+                    }
+                    KeyCode::Home => {
+                        if let Some(diff) = s.diff.as_mut() {
+                            diff.scroll = 0;
+                        }
+                        return Intent::None;
+                    }
+                    _ => return Intent::None,
+                }
+            }
             // Capture ownership before a settings handler can close itself.
             let composer_context = s.menu.is_none()
                 && s.settings.is_none()
                 && s.card.is_none()
+                && s.diff.is_none()
                 && !s.answering
                 && s.agent_wizard.is_none()
                 && !s.workspace_prompt

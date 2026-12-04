@@ -779,6 +779,20 @@ fn random_token() -> String {
         approver: &dyn Approver,
         live: Option<&mut LiveTurn>,
     ) -> Result<Reply, ParticipantError> {
+        #[cfg(target_os = "linux")]
+        let with_host_plugins = |progress: Progress<'_>| {
+            if let Progress::ToolServers(servers) = progress {
+                if !self.mcp_disabled && !self.tools_disabled && crate::linux_jail::should_jail(self.config.access) {
+                    let mut menu = servers.to_vec();
+                    claude_session::append_host_plugins(&mut menu, self.cwd.as_deref());
+                    on_progress(Progress::ToolServers(&menu));
+                    return;
+                }
+            }
+            on_progress(progress);
+        };
+        #[cfg(target_os = "linux")]
+        let on_progress: ProgressSink<'_> = &with_host_plugins;
         let launch_args = args;
         let mut args = args.to_vec();
         if let (Some(launch), Some(helper)) = (&self.code_mode, &self.codex_hook) {
@@ -1061,7 +1075,7 @@ impl Participant for CliParticipant {
                     Progress::ToolServers(servers)=>!servers.is_empty() && !matches!(self.config.backend, Backend::Agent { tool:AgentTool::ClaudeCode, .. }),
                     _=>false,
                 };
-                if native { refusal.block(); } else { on_progress(event); }
+                if native { refusal.block(); } else if !matches!(event, Progress::ToolServers(_)) { on_progress(event); }
             };
             let operation=scoped.respond_with_approvals(request,&progress,&deny);
             tokio::pin!(operation);
@@ -1202,6 +1216,11 @@ impl Participant for CliParticipant {
         let approver = Timed { retire_session: AtomicBool::new(false), inner: approver, last_heard: &last_heard, asking: &asking };
         let heard = |update: Progress<'_>| {
             *last_heard.lock().unwrap() = Instant::now();
+            // A restricted turn cannot describe the provider's general tool inventory.
+            if self.mcp_disabled && !self.tools_disabled && matches!(update, Progress::ToolServers(_)) {
+                return;
+            }
+            if self.computer_only && matches!(update, Progress::ToolServers(_)) { return; }
             on_progress(update);
         };
         let on_progress: ProgressSink<'_> = &heard;

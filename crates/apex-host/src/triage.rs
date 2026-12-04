@@ -1,0 +1,792 @@
+//! Project-scoped GitHub reads and commit-bound review submissions.
+use crate::git_changes::git;
+use crate::thread_git::{check_state_passed, repository, Phase, Workflow, FAILED_CHECK_STATES};
+use crate::Host;
+use futures::{stream, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
+/// Serialize project review decisions before acquiring either checkout or room locks.
+#[derive(Default)]
+pub(crate) struct TriageState {
+    rooms: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+}
+impl TriageState {
+    pub(crate) async fn lock_room(&self, room: &str) -> OwnedMutexGuard<()> {
+        let gate = {
+            let mut rooms = self.rooms.lock().unwrap();
+            rooms.retain(|_, gate| gate.strong_count() > 0);
+            if let Some(gate) = rooms.get(room).and_then(Weak::upgrade) {
+                gate
+            } else {
+                let gate = Arc::new(AsyncMutex::new(()));
+                rooms.insert(room.to_owned(), Arc::downgrade(&gate));
+                gate
+            }
+        };
+        gate.lock_owned().await
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReviewEvent {
+    Comment,
+    Approve,
+    RequestChanges,
+}
+
+#[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Feedback {
+    root: String,
+    repository: String,
+    number: u64,
+    base_head: String,
+    room: String,
+    expected: crate::thread_git::WorkflowKey,
+    body: String,
+}
+
+const QUERY: &str = r#"query($owner:String!, $name:String!, $requested:String!) {
+  repository(owner:$owner,name:$name) {
+    pullRequests(states:OPEN,first:100,orderBy:{field:UPDATED_AT,direction:DESC}) {
+      pageInfo { hasNextPage }
+      nodes {
+        number title bodyText url headRefName headRefOid baseRefName baseRefOid isCrossRepository
+        author { login } viewerDidAuthor isDraft reviewDecision mergeStateStatus updatedAt
+        comments { totalCount } additions deletions
+        commits(last:1) { nodes { commit { statusCheckRollup {
+          id state
+          contexts(first:100) {
+            totalCount checkRunCountsByState { state count } statusContextCountsByState { state count }
+            pageInfo { hasNextPage endCursor }
+            nodes { ... on CheckRun { name conclusion } ... on StatusContext { context state } }
+          }
+        } } } }
+      }
+    }
+  }
+  search(query:$requested,type:ISSUE,first:100) {
+    nodes { ... on PullRequest { number } }
+  }
+}"#;
+
+const CHECK_PAGE_QUERY: &str = r#"query($id:ID!, $cursor:String!) {
+  node(id:$id) { ... on StatusCheckRollup { contexts(first:100,after:$cursor) {
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on CheckRun { name conclusion } ... on StatusContext { context state } }
+  } } }
+}"#;
+
+// Keep one failure name per page before the CLI's output reaches the host limit.
+const PROJECT_CHECK_PAGE: &str = r#".firstFailedName = (
+    first(.nodes[] | (.conclusion // .state) as $state |
+      select($failed | index($state)) | (.name // .context)) // null
+  ) | del(.nodes)"#;
+
+fn queue_projection() -> String {
+    format!(r#"{failed} as $failed |
+      .data.repository.pullRequests.nodes[] |= (
+        .bodyText |= .[:512] |
+        (.commits.nodes[].commit.statusCheckRollup | select(. != null) | .contexts) |= ({PROJECT_CHECK_PAGE})
+      )"#, failed = json!(FAILED_CHECK_STATES))
+}
+
+fn next_cursor(page: &Value) -> Option<&str> {
+    let info = &page["pageInfo"];
+    if info["hasNextPage"] == true { info["endCursor"].as_str() } else { None }
+}
+
+async fn later_failure_name<F, Fut>(rollup: &Value, mut read_page: F) -> Option<String>
+where
+    F: FnMut(String, String) -> Fut,
+    Fut: std::future::Future<Output = Option<Value>>,
+{
+    let contexts = &rollup["contexts"];
+    let mut cursor = next_cursor(contexts)?.to_owned();
+    if contexts["firstFailedName"].is_string() || check_details(rollup)?["failed"] == 0 {
+        return None;
+    }
+    let id = rollup["id"].as_str()?;
+    // The ID pins every follow-up to the original commit. Limit the scan to
+    // the number of pages in the original reading if runs change meanwhile.
+    for _ in 1..contexts["totalCount"].as_u64()?.div_ceil(100) {
+        let page = read_page(id.to_owned(), cursor).await?;
+        if let Some(name) = page["firstFailedName"].as_str() {
+            return Some(name.to_owned());
+        }
+        cursor = next_cursor(&page)?.to_owned();
+    }
+    None
+}
+
+fn check_details(rollup: &Value) -> Option<Value> {
+    let contexts = &rollup["contexts"];
+    let total = contexts["totalCount"].as_u64()?;
+    // GitHub counts all contexts, including those beyond the sampled names.
+    let check_runs = contexts["checkRunCountsByState"].as_array()?;
+    let statuses = contexts["statusContextCountsByState"].as_array()?;
+    let (mut reported, mut passed, mut failed) = (0, 0, 0);
+    for bucket in check_runs.iter().chain(statuses) {
+        let state = bucket["state"].as_str()?;
+        let count = bucket["count"].as_u64()?;
+        reported += count;
+        if check_state_passed(state) {
+            passed += count;
+        } else if FAILED_CHECK_STATES.contains(&state) {
+            failed += count;
+        }
+    }
+    (reported == total).then(|| json!({
+        "total": total, "passed": passed, "failed": failed,
+        "firstFailedName": contexts["firstFailedName"].as_str(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Pull {
+    number: u64,
+    title: String,
+    body_text: String,
+    url: String,
+    head_ref_name: String,
+    head_ref_oid: String,
+    base_ref_name: String,
+    base_ref_oid: String,
+    is_cross_repository: bool,
+    author: Option<Author>,
+    viewer_did_author: bool,
+    is_draft: bool,
+    review_decision: Option<String>,
+    merge_state_status: String,
+    updated_at: String,
+    comments: Count,
+    additions: u64,
+    deletions: u64,
+    commits: Value,
+}
+
+#[derive(Deserialize)]
+struct Author {
+    login: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Count {
+    total_count: u64,
+}
+
+fn summary(
+    pr: Pull,
+    repo: &str,
+    workflows: &[(String, Workflow)],
+    requested: &HashSet<u64>,
+    rooms: &[crate::storage::ChatListEntry],
+) -> Value {
+    let mut candidates = workflows.iter().filter(|(_, w)| {
+        !pr.is_cross_repository
+            && pr.base_ref_name == "main"
+            && w.repo.eq_ignore_ascii_case(repo)
+            && w.branch == pr.head_ref_name
+            && w.head == pr.head_ref_oid
+            && w.pr.is_none_or(|number| number == pr.number)
+    });
+    let first = candidates.next();
+    let linked = first.filter(|_| candidates.next().is_none());
+    let builder_name = linked.and_then(|(room_id, workflow)| {
+        let room = rooms.iter().find(|room| &room.id == room_id)?;
+        room.participants.iter().find(|p| p.id.as_str() == workflow.builder)
+            .map(|p| p.display_name.as_str())
+    });
+    let rollup = &pr.commits["nodes"][0]["commit"]["statusCheckRollup"];
+    let checks = match rollup["state"].as_str() {
+        Some("SUCCESS") => "passed",
+        Some("FAILURE" | "ERROR") => "failed",
+        Some("PENDING" | "EXPECTED") => "pending",
+        _ => "unknown",
+    };
+    let review = pr.review_decision.as_deref().unwrap_or("");
+    let needs_fix =
+        checks == "failed" || review == "CHANGES_REQUESTED" || pr.merge_state_status == "DIRTY";
+    // A linked workflow already records whether a builder was asked to fix
+    // this commit, or a merge is running. GitHub authorship must not reopen it.
+    let github_ready = !pr.is_draft
+        && checks == "passed"
+        && pr.merge_state_status == "CLEAN"
+        && !matches!(review, "REVIEW_REQUIRED" | "CHANGES_REQUESTED");
+    let workflow_available = linked.is_none_or(|(_, w)| {
+        !w.fix_requested && matches!(
+            w.phase,
+            Phase::Ready | Phase::Cancelled | Phase::Failed | Phase::Blocked
+        )
+    });
+    let merge_ready = github_ready && workflow_available
+        && linked.is_none_or(|(_, w)| !w.local_check_failed);
+    let requested_here = requested.contains(&pr.number);
+    let needs_attention = match linked {
+        Some((_, w)) => {
+            workflow_available
+                && !pr.is_draft
+                && (requested_here
+                    || github_ready
+                    || needs_fix
+                    || (w.phase == Phase::Failed && w.local_check_failed))
+        }
+        None => requested_here || (pr.viewer_did_author && (needs_fix || merge_ready)),
+    };
+    json!({
+        "builderName": builder_name, "description": pr.body_text.trim(), "mergeReady": merge_ready,
+        "number": pr.number, "title": pr.title, "url": pr.url, "branch": pr.head_ref_name,
+        "workflow": linked.map(|(_,w)|w), "baseHead": pr.base_ref_oid, "base": pr.base_ref_name, "head": pr.head_ref_oid, "author": pr.author.map(|a|a.login).unwrap_or_else(||"ghost".to_owned()),
+        "draft": pr.is_draft, "checks": checks, "checkDetails": check_details(rollup),
+        "review": review, "mergeState": pr.merge_state_status,
+        "updatedAt": pr.updated_at, "roomId": linked.map(|(id, _)| id), "additions": pr.additions,
+        "deletions": pr.deletions, "needsAttention": needs_attention, "viewerIsAuthor": pr.viewer_did_author,
+        "commentCount": pr.comments.total_count
+    })
+}
+
+impl Host {
+    async fn github_output(
+        &self,
+        root: &Path,
+        args: &[&str],
+        limit: usize,
+    ) -> Result<(String, bool), String> {
+        let mut cmd = crate::project_process::command_in(self.data_dir(), "gh", root)?;
+        if let Some(path) = crate::agents::login_path() {
+            cmd.env("PATH", path);
+        }
+        cmd.env("GH_PROMPT_DISABLED", "1").args(args);
+        let result = tokio::task::spawn_blocking(move || {
+            cmd.output_bounded(std::time::Duration::from_secs(30), limit, 8192)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("GitHub CLI: {e}"))?;
+        if !result.output.status.success() {
+            return Err(format!(
+                "GitHub CLI: {}",
+                String::from_utf8_lossy(&result.output.stderr).trim()
+            ));
+        }
+        Ok((
+            String::from_utf8_lossy(&result.output.stdout).into_owned(),
+            result.stdout_truncated,
+        ))
+    }
+
+    async fn github(&self, root: &Path, args: &[&str]) -> Result<String, String> {
+        let (text, truncated) = self.github_output(root, args, 1024 * 1024).await?;
+        if truncated {
+            return Err("GitHub response exceeded the size limit.".into());
+        }
+        Ok(text)
+    }
+
+    async fn triage_check_page(&self, root: &Path, id: String, cursor: String) -> Option<Value> {
+        let projection = format!("{} as $failed | .data.node.contexts | {PROJECT_CHECK_PAGE}", json!(FAILED_CHECK_STATES));
+        let page = self.github(root, &[
+            "api", "--hostname", "github.com", "graphql", "-f", &format!("query={CHECK_PAGE_QUERY}"),
+            "-f", &format!("id={id}"), "-f", &format!("cursor={cursor}"), "--jq", &projection,
+        ]).await.ok()?;
+        serde_json::from_str(&page).ok()
+    }
+
+    async fn triage_comments(
+        &self,
+        root: &Path,
+        repo: &str,
+        number: u64,
+    ) -> Result<Vec<Value>, String> {
+        let (owner, name) = repo.split_once('/').ok_or("Invalid repository")?;
+        let query = r#"query($owner:String!, $name:String!, $number:Int!){
+            repository(owner:$owner,name:$name){ pullRequest(number:$number){
+                timelineItems(last:10,itemTypes:[ISSUE_COMMENT,PULL_REQUEST_REVIEW]){ nodes {
+                    ... on IssueComment { body author { login } }
+                    ... on PullRequestReview { body author { login } }
+                } } } } }"#;
+        let output=self.github(root,&["api","--hostname","github.com","graphql","-f",&format!("query={query}"),
+            "-f",&format!("owner={owner}"),"-f",&format!("name={name}"),"-F",&format!("number={number}"),
+            "--jq",r#"[.data.repository.pullRequest.timelineItems.nodes[] | select(.body != null and .body != "") | {author:(.author.login // "ghost"),body:(.body[0:4000])}]"#]).await?;
+        serde_json::from_str(&output).map_err(|e| e.to_string())
+    }
+
+    fn triage_project(
+        &self,
+        path: &str,
+    ) -> Result<(PathBuf, Vec<crate::storage::ChatListEntry>), String> {
+        let root = Path::new(path)
+            .canonicalize()
+            .map_err(|e| format!("Project folder unavailable: {e}"))?;
+        let rooms = self.store.chat_list()?;
+        if !self
+            .store
+            .project_list_with_rooms(&rooms)?
+            .iter()
+            .any(|p| !p.removed && Path::new(&p.path) == root)
+        {
+            return Err("Open this project on its host first.".into());
+        }
+        Ok((root, rooms))
+    }
+
+    async fn triage_repo(&self, root: &Path) -> Result<String, String> {
+        let data = self.data_dir().to_owned();
+        let root = root.to_owned();
+        tokio::task::spawn_blocking(move || {
+            repository(git(&data, &root, None, &["remote", "get-url", "origin"])?.trim())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    pub(crate) async fn triage_queue(&self, path: &str) -> Result<Value, String> {
+        let (root, rooms) = self.triage_project(path)?;
+        let repo = self.triage_repo(&root).await?;
+        let (owner, name) = repo.split_once('/').ok_or("Invalid GitHub repository")?;
+        let result = self
+            .github(
+                &root,
+                &[
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    "graphql",
+                    "-f",
+                    &format!("query={QUERY}"),
+                    "--jq",
+                    &queue_projection(),
+                    "-f",
+                    &format!("owner={owner}"),
+                    "-f",
+                    &format!("name={name}"),
+                    "-f",
+                    &format!(
+                    "requested=repo:{repo} is:open is:pr review-requested:@me sort:updated-desc"
+                ),
+                ],
+            )
+            .await?;
+        let response: Value = serde_json::from_str(&result).map_err(|e| e.to_string())?;
+        let connection = &response["data"]["repository"]["pullRequests"];
+        let mut pulls: Vec<Pull> = serde_json::from_value(connection["nodes"].clone())
+            .map_err(|e| format!("Invalid pull request response: {e}"))?;
+        let checkout = root.as_path();
+        let names = stream::iter(&mut pulls).for_each_concurrent(4, |pr| async move {
+            if let Some(rollup) = pr.commits.pointer_mut("/nodes/0/commit/statusCheckRollup") {
+                if let Some(name) = later_failure_name(rollup, |id, cursor| self.triage_check_page(checkout, id, cursor)).await {
+                    rollup["contexts"]["firstFailedName"] = Value::String(name);
+                }
+            }
+        });
+        // Follow-up failures and slow responses must leave the complete counts available.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(8), names).await;
+        let requested = response["data"]["search"]["nodes"]
+            .as_array()
+            .ok_or("Missing review requests")?
+            .iter()
+            .filter_map(|pr| pr["number"].as_u64())
+            .collect();
+        let room_ids = rooms
+            .iter()
+            .filter(|room| {
+                room.trashed_at.is_none()
+                    && room
+                        .project_cwd
+                        .as_deref()
+                        .or(room.cwd.as_deref())
+                        .is_some_and(|path| {
+                            let project = Path::new(path);
+                            project == root
+                                || project.canonicalize().as_ref().is_ok_and(|p| p == &root)
+                        })
+            })
+            .map(|room| room.id.as_str());
+        let workflows = self.thread_git.for_rooms(room_ids)?;
+        let items: Vec<_> = pulls
+            .into_iter()
+            .map(|p| summary(p, &repo, &workflows, &requested, &rooms))
+            .collect();
+        Ok(
+            json!({"repository":repo,"items":items,"truncated":connection["pageInfo"]["hasNextPage"]}),
+        )
+    }
+
+    async fn triage_target(
+        &self,
+        path: &str,
+        repo: &str,
+        number: u64,
+        base_head: Option<&str>,
+        head: &str,
+    ) -> Result<(PathBuf, String), String> {
+        let (root, _) = self.triage_project(path)?;
+        if number == 0
+            || head.len() != 40
+            || !head.bytes().all(|c| c.is_ascii_hexdigit())
+            || self.triage_repo(&root).await? != repo
+        {
+            return Err("The repository or pull request changed. Refresh Triage Deck.".into());
+        }
+        let endpoint = format!("repos/{repo}/pulls/{number}");
+        let base = self.triage_base(&root, &endpoint, head).await?;
+        if base_head.is_some_and(|shown| shown != base) {
+            return Err("The base commit changed. Refresh Triage Deck.".into());
+        }
+        Ok((root, base))
+    }
+
+    async fn triage_base(&self, root: &Path, endpoint: &str, head: &str) -> Result<String, String> {
+        let output = self
+            .github(
+                root,
+                &[
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    endpoint,
+                    "--jq",
+                    r#"[.state,.head.sha,.base.sha] | @tsv"#,
+                ],
+            )
+            .await?;
+        let fields: Vec<_> = output.trim().split('\t').collect();
+        if let ["open", current, base] = fields.as_slice() {
+            if *current == head && base.len() == 40 && base.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return Ok(base.to_string());
+            }
+        }
+        Err("This pull request changed. Refresh Triage Deck before continuing.".into())
+    }
+
+    pub(crate) async fn triage_diff(
+        &self,
+        path: &str,
+        repo: &str,
+        number: u64,
+        base_head: Option<&str>,
+        head: &str,
+    ) -> Result<Value, String> {
+        let (root, base) = self
+            .triage_target(path, repo, number, base_head, head)
+            .await?;
+        // Compare immutable commits, including the base observed for this PR.
+        let target = format!("repos/{repo}/compare/{base}...{head}");
+        let patch = self
+            .github_output(
+                &root,
+                &[
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    &target,
+                    "-H",
+                    "Accept: application/vnd.github.diff",
+                ],
+                200_000,
+            )
+            .await?;
+        let mut result = json!({"text":patch.0,"truncated":patch.1});
+        if let Ok(comments) = self.triage_comments(&root, repo, number).await {
+            result["comments"] = Value::Array(comments);
+        }
+        Ok(result)
+    }
+
+    pub(crate) async fn triage_feedback(
+        self: &std::sync::Arc<Self>,
+        feedback: Feedback,
+    ) -> Result<(), String> {
+        let Feedback {
+            root,
+            repository,
+            number,
+            base_head,
+            room,
+            expected,
+            body,
+        } = feedback;
+        let body = body.trim();
+        if body.is_empty() || body.len() > 65536 {
+            return Err("Enter feedback of up to 64 KiB.".into());
+        }
+        let changed = "The pull request or builder changed. Refresh Triage Deck.";
+        let _decision = self.triage.lock_room(&room).await;
+        let queue = self.triage_queue(&root).await?;
+        let row = queue["items"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["number"] == number))
+            .ok_or(changed)?;
+        if queue["repository"] != repository
+            || row["roomId"] != room
+            || row["baseHead"] != base_head
+            || row["head"] != expected.head
+            || row["draft"] != false
+        {
+            return Err(changed.into());
+        }
+        let w = self
+            .thread_git
+            .get(&room)?
+            .filter(|w| expected.matches(w))
+            .ok_or(changed)?;
+        let check = || {
+            let current = self.thread_git.get(&room)?.ok_or(changed)?;
+            if expected.matches(&current)
+                && current.builder == w.builder
+                && matches!(
+                    current.phase,
+                    Phase::Ready | Phase::Failed | Phase::Blocked | Phase::Cancelled
+                )
+            {
+                Ok(())
+            } else {
+                Err(changed.to_owned())
+            }
+        };
+        check()?;
+        if w.fix_requested {
+            return Err("The builder has already been asked for a fix at this commit.".into());
+        }
+        let data = self.data_dir().to_owned();
+        let checkout = PathBuf::from(&w.root);
+        let current = tokio::task::spawn_blocking(move || {
+            git(&data, &checkout, None, &["rev-parse", "HEAD"])
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        if current.trim() != expected.head {
+            return Err(changed.into());
+        }
+        // One durable client-message receipt per commit and generation. A retry
+        // after acceptance can finish marking this workflow without a second turn.
+        let key = format!("triage-fix-{}-{}", expected.head, expected.generation);
+        let text = format!(
+            "Please address my review feedback on {repository} PR #{number} at {}:\n{body}",
+            expected.head
+        );
+        self.post_decision_turn(
+            &room,
+            text,
+            apex_core::ParticipantId::new(&w.builder),
+            key,
+            apex_core::GeneratedUiCapability::Unsupported,
+            &check,
+        )
+        .await?;
+        if !self
+            .thread_git
+            .mark_review_feedback(&room, &expected, number, &w.builder)?
+        {
+            return Err(
+                "Feedback reached the builder, but the workflow changed. Refresh Triage Deck."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn triage_review(
+        &self,
+        path: &str,
+        repo: &str,
+        number: u64,
+        base_head: Option<&str>,
+        head: &str,
+        event: ReviewEvent,
+        body: &str,
+    ) -> Result<(), String> {
+        if body.len() > 65536 || (!matches!(event, ReviewEvent::Approve) && body.trim().is_empty())
+        {
+            return Err("Add review feedback of up to 64 KiB.".into());
+        }
+        let (root, _) = self
+            .triage_target(path, repo, number, base_head, head)
+            .await?;
+        let event = match event {
+            ReviewEvent::Comment => "COMMENT",
+            ReviewEvent::Approve => "APPROVE",
+            ReviewEvent::RequestChanges => "REQUEST_CHANGES",
+        };
+        let target = format!("repos/{repo}/pulls/{number}/reviews");
+        self.github(
+            &root,
+            &[
+                "api",
+                "--hostname",
+                "github.com",
+                "--method",
+                "POST",
+                &target,
+                "--silent",
+                "-f",
+                &format!("event={event}"),
+                "-f",
+                &format!("commit_id={head}"),
+                "-f",
+                &format!("body={body}"),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pull() -> Pull {
+        serde_json::from_value(json!({
+            "number":7,"title":"Review","bodyText":" Updated behavior. ","url":"https://github.com/o/r/pull/7",
+            "headRefName":"change","headRefOid":"abcd","baseRefName":"main","baseRefOid":"1234",
+            "isCrossRepository":false,"viewerDidAuthor":true,"isDraft":false,
+            "mergeStateStatus":"CLEAN","updatedAt":"2026-11-30","comments":{"totalCount":2},
+            "additions":1,"deletions":1,"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}
+        })).unwrap()
+    }
+    fn linked() -> (String, Workflow) {
+        let mut w = Workflow::draft(
+            "/task".into(),
+            "change".into(),
+            "o/r".into(),
+            "abcd".into(),
+            "builder".into(),
+        );
+        w.phase = Phase::Ready;
+        ("room".into(), w)
+    }
+
+    #[test]
+    fn linked_workflow_owns_attention_even_when_viewer_authored_the_pr() {
+        let mut link = linked();
+        for (phase, fix, draft, expected) in [
+            (Phase::Ready, false, false, true),
+            (Phase::Failed, false, false, true),
+            (Phase::Failed, true, false, false),
+            (Phase::Checks, false, false, false),
+            (Phase::Ready, false, true, false),
+            (Phase::Submitting, false, false, false),
+            (Phase::Cancelled, false, false, true),
+        ] {
+            let mut pr = pull();
+            pr.is_draft = draft;
+            link.1.phase = phase;
+            link.1.fix_requested = fix;
+            let row = summary(pr, "o/r", std::slice::from_ref(&link), &HashSet::new(), &[]);
+            assert_eq!(
+                row["needsAttention"], expected,
+                "{:?} fix={fix} draft={draft}",
+                link.1.phase
+            );
+            assert_eq!(row["roomId"], "room");
+            assert_eq!(row["description"], "Updated behavior.");
+            assert_eq!(row["mergeReady"], expected);
+        }
+    }
+
+    #[test]
+    fn passing_checks_awaiting_someone_elses_review_do_not_request_attention() {
+        let mut pr = pull();
+        pr.merge_state_status = "BLOCKED".into();
+        pr.review_decision = Some("REVIEW_REQUIRED".into());
+        assert_eq!(
+            summary(pr, "o/r", &[linked()], &HashSet::new(), &[])["needsAttention"],
+            false
+        );
+        let mut pr = pull();
+        pr.merge_state_status = "BLOCKED".into();
+        assert_eq!(
+            summary(pr, "o/r", &[linked()], &HashSet::from([7]), &[])["needsAttention"],
+            true
+        );
+    }
+
+    #[test]
+    fn thread_link_is_unique_and_matches_source_target_and_commit() {
+        let link = linked();
+        let mut fork = pull();
+        fork.is_cross_repository = true;
+        let mut base = pull();
+        base.base_ref_name = "stable".into();
+        let mut moved = pull();
+        moved.head_ref_oid = "def0".into();
+        for pr in [fork, base, moved] {
+            assert!(
+                summary(pr, "o/r", std::slice::from_ref(&link), &HashSet::new(), &[])["roomId"]
+                    .is_null()
+            );
+        }
+        assert!(summary(pull(), "o/r", &[link.clone(), link], &HashSet::new(), &[])["roomId"].is_null());
+    }
+
+    #[test]
+    fn requested_external_review_has_attention_before_and_after_github_refresh() {
+        let mut pr = pull();
+        pr.viewer_did_author = false;
+        assert_eq!(
+            summary(pr, "o/r", &[], &HashSet::from([7]), &[])["needsAttention"],
+            true
+        );
+        let mut reviewed = pull();
+        reviewed.viewer_did_author = false;
+        assert_eq!(
+            summary(reviewed, "o/r", &[], &HashSet::new(), &[])["needsAttention"],
+            false
+        );
+    }
+    #[tokio::test]
+    #[ignore = "requires an authenticated GitHub CLI and a repository with an open pull request"]
+    async fn live_read_only_project_queue_and_commit_bound_patch() {
+        use crate::command::Command;
+        let root = std::env::var("APEX_TRIAGE_TEST_PROJECT")
+            .expect("set APEX_TRIAGE_TEST_PROJECT to the project path");
+        let data = tempfile::tempdir().unwrap();
+        let host = crate::test_support::isolated_host_assuming_verified_ui(
+            crate::HostPaths {
+                data: data.path().to_owned(),
+                downloads: None,
+            },
+            tokio::runtime::Handle::current(),
+        );
+        host.project_change(root.clone(), None, "add").unwrap();
+        let queue = host
+            .call(Command::ProjectTriageQueue { root: root.clone() })
+            .await
+            .unwrap();
+        let pr = &queue["items"][0];
+        assert!(pr["description"].is_string());
+        assert!(pr["mergeReady"].is_boolean());
+        let request = |head: String| Command::ProjectTriageDiff {
+            root: root.clone(),
+            repository: queue["repository"].as_str().unwrap().into(),
+            number: pr["number"].as_u64().unwrap(),
+            base_head: Some(pr["baseHead"].as_str().unwrap().into()),
+            head,
+        };
+        let diff = host
+            .call(request(pr["head"].as_str().unwrap().into()))
+            .await
+            .unwrap();
+        assert!(diff["text"].as_str().unwrap().starts_with("diff --git"));
+        assert!(diff["comments"].is_array());
+        assert!(host
+            .call(request("0".repeat(40)))
+            .await
+            .unwrap_err()
+            .contains("changed"));
+        eprintln!(
+            "{} PRs, patch for #{}: {} bytes, rejected stale head",
+            queue["items"].as_array().unwrap().len(),
+            pr["number"],
+            diff["text"].as_str().unwrap().len()
+        );
+    }
+}

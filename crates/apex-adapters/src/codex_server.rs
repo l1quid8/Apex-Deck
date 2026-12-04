@@ -1543,6 +1543,108 @@ pub async fn list_servers(
     result
 }
 
+/// Passive Codex tool inventory via `codex mcp list --json`. Reads configured
+/// servers without starting `codex app-server`, connecting to MCP servers, or
+/// opening OAuth browsers.
+pub async fn list_servers_passive(
+    cwd: Option<String>,
+    path: Option<String>,
+) -> Result<Vec<apex_core::server_request::ToolServer>, String> {
+    use std::process::Stdio;
+    #[cfg(unix)]
+    if crate::linux_jail::should_jail(apex_core::Access::Read) {
+        let bwrap = crate::gateway_sandbox::find_bwrap(path.as_deref());
+        match crate::linux_jail::state(bwrap.as_deref()) {
+            crate::linux_jail::JailState::Fails(reason) => {
+                return Err(format!("Couldn't list Codex tool servers: {reason}"));
+            }
+            crate::linux_jail::JailState::Works => {}
+        }
+        let _bwrap = bwrap.ok_or_else(|| {
+            format!("Couldn't list Codex tool servers: {}: it isn't installed", crate::linux_jail::probe::NEEDS_ADMIN)
+        })?;
+        #[cfg(target_os = "linux")]
+        {
+            let cwd_path = cwd.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+            let data_dir = home.join(".local/share/apex-deck");
+            let path_os = path.as_ref().map(std::ffi::OsString::from).unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
+            let program = crate::executable::program("codex", path.as_deref());
+            let backend = apex_core::Backend::Agent { tool: apex_core::AgentTool::Codex, model: None };
+            let args = vec!["mcp".to_string(), "list".to_string(), "--json".to_string()];
+
+            let spec = crate::linux_jail::build_spec(
+                std::path::Path::new(&program),
+                &args,
+                &cwd_path,
+                apex_core::Access::Read,
+                Some(&backend),
+                &home,
+                &data_dir,
+                "discovery",
+                "codex",
+                &path_os,
+                &[],
+                &[],
+                &[],
+            ).map_err(|e| format!("Couldn't list Codex tool servers: {e}"))?;
+
+            let registry = Registry::default();
+            let mut jailed = crate::linux_jail::launch::jailed_command(&spec, &_bwrap)
+                .map_err(|e| format!("Couldn't list Codex tool servers: {e}"))?;
+            jailed.command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let (mut child, control) = jailed.spawn(&registry)
+                .map_err(|e| format!("Couldn't list Codex tool servers: {e}"))?;
+            let net = std::sync::Arc::new(crate::linux_jail::proxy::Internet::default());
+            let purposes = std::sync::Arc::new(crate::linux_jail::DaemonPurposes::new(net));
+            tokio::spawn(crate::linux_jail::channel::serve(control, purposes));
+
+            let mut stdout = child.stdout.take().unwrap();
+            let mut stderr = child.stderr.take().unwrap();
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let status = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                let (status, _, _) = tokio::join!(
+                    child.wait(),
+                    tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut out),
+                    tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut err),
+                );
+                status
+            })
+            .await
+            .map_err(|_| "Couldn't list Codex tool servers: timed out".to_string())?
+            .map_err(|e| format!("Couldn't list Codex tool servers: {e}"))?;
+            if !status.success() {
+                return Err("Couldn't list Codex tool servers".into());
+            }
+            return Ok(crate::mcp::codex_mcp_list(&String::from_utf8_lossy(&out)));
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err("Couldn't list Codex tool servers: Linux agent jail is only available on Linux".into());
+    }
+    let mut command = tokio::process::Command::new(crate::executable::program("codex", path.as_deref()));
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
+    command
+        .args(["mcp", "list", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+        .await
+        .map_err(|_| "Couldn't list Codex tool servers: timed out".to_string())?
+        .map_err(|e| format!("Couldn't list Codex tool servers: {e}"))?;
+    if !output.status.success() {
+        return Err("Couldn't list Codex tool servers".into());
+    }
+    Ok(crate::mcp::codex_mcp_list(&String::from_utf8_lossy(&output.stdout)))
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]

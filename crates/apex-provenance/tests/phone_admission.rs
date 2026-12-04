@@ -188,3 +188,16 @@ fn computer_setup_and_action_labels_stay_closed_to_phones() {
         assert!(err.contains("Command cannot acquire phone submission authority"), "{name}: {err}");
     }
 }
+
+#[test]
+fn triage_requires_an_active_phone_grant_and_binds_exact_arguments() {
+    for cmd in ["project_triage_feedback", "project_triage_queue","project_triage_diff","project_triage_review"] {
+        let intent=json!({"cmd":cmd,"args":{"root":"/project","repository":"o/r","number":7,"head":"abc","event":"COMMENT","body":"hello"}});
+        let mut journal=Journal::new();
+        grant(&mut journal,true);
+        assert!(claim(&mut journal,1,intent.clone(),true,false).is_err());
+        grant(&mut journal,false);
+        let ack=claim(&mut journal,1,intent.clone(),true,false).unwrap();
+        assert_eq!(ack["receipt"]["command"]["args"],intent["args"]);
+    }
+}

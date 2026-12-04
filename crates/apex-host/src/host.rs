@@ -128,10 +128,14 @@ pub(crate) struct RoomHandle {
 impl RoomHandle {
     #[cfg(test)]
     pub(crate) fn test_approvals(&self) -> Arc<apex_core::ApprovalDesk> {self.approvals.clone()}
-    async fn lock_checkout(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, String> {
+    pub(crate) async fn lock_checkout(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, String> {
         let guard = self.checkout_action.read().await;
         if self.deleted.load(Ordering::SeqCst) { return Err("The chat folder changed. Reopen the chat.".into()); }
         Ok(guard)
+    }
+    #[cfg(test)]
+    pub(crate) async fn lock_checkout_exclusive(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.checkout_action.write().await
     }
     pub(crate) fn has_open_questions(&self) -> bool { !self.live.lock().unwrap().view.questions.is_empty() }
     pub(crate) fn has_pending_human_waits(&self) -> bool {
@@ -170,11 +174,12 @@ pub struct Host {
     /// Protected primary and saved-chat ownership lasts as long as this host.
     _ownership: Option<apex_provenance::HostOwnership>,
     /// Runs background work (plan usage, chains started by `room_post_to`).
-    runtime: tokio::runtime::Handle,
+    pub(crate) runtime: tokio::runtime::Handle,
     events: Bus,
-    store: Store,
+    pub(crate) store: Store,
     settings_write: Mutex<()>,
     pub(crate) personal_admin: crate::personal_admin::AdminState,
+    pub(crate) triage: crate::triage::TriageState,
     pub(crate) thread_git: crate::thread_git::ThreadGit,
     pr_watch: crate::pr_watch::PrWatch,
     pub(crate) task_branches: Arc<crate::task_branches::TaskBranches>,
@@ -182,13 +187,14 @@ pub struct Host {
     /// post a Deck note once the turn lets go of the thread.
     me: std::sync::OnceLock<std::sync::Weak<Host>>,
     pub(crate) reply_suggestions: crate::reply_suggestions::ReplySuggestions,
+    pub(crate) thread_titles: crate::thread_titles::ThreadTitles,
     pub(crate) ship_relay: crate::ship_relay::ShipRelay,
     pub(crate) search: crate::search::Search,
     snapshots: Arc<checkpoints::Snapshots>,
     quit: QuitGate,
-    tool_servers: Mutex<HashMap<String, Vec<apex_core::server_request::ToolServer>>>,
+    tool_inventory: crate::tool_inventory::ToolInventoryStore,
     ptys: PtyManager,
-    rooms: Mutex<HashMap<String, RoomHandle>>,
+    pub(crate) rooms: Mutex<HashMap<String, RoomHandle>>,
     /// Turn chains running now, counted until they have saved.
     chains: AtomicUsize,
     /// Set by a shell whose command line isn't a list of folders (the daemon).
@@ -349,16 +355,19 @@ impl Host {
         let fold_queue = Arc::new(crate::bot_copies::FoldQueue::new(paths.data.clone()));
         let runner_service = Arc::new(Mutex::new(crate::runner::service::RunnerService::new(paths.data.clone())));
         let computer = crate::computer::Computer::new(&paths.data);
+        let tool_inventory = crate::tool_inventory::ToolInventoryStore::load(&paths.data);
         apply_user_identity(&store.settings().ok().flatten().unwrap_or_default());
         apex_adapters::set_code_mode_enabled(&paths.data,
             store.settings().ok().flatten().as_ref().and_then(|s| s["apexCodeMode"].as_str()) != Some("off"));
         let host = Arc::new(Host {
             maintenance,
+            triage: Default::default(),
             thread_git: crate::thread_git::ThreadGit::new(&paths.data),
             pr_watch: crate::pr_watch::PrWatch::load(&paths.data),
             task_branches: Arc::new(crate::task_branches::TaskBranches::new(&paths.data)),
             me: std::sync::OnceLock::new(),
             reply_suggestions: crate::reply_suggestions::ReplySuggestions::new(&paths.data, crate::reply_suggestions::Mode::from_settings(store.settings().ok().flatten().as_ref())),
+            thread_titles: crate::thread_titles::ThreadTitles::new(),
             ship_relay: Default::default(),
             search: Default::default(),
             paths,
@@ -371,7 +380,7 @@ impl Host {
             personal_admin: Default::default(),
             snapshots,
             quit: QuitGate::default(),
-            tool_servers: Mutex::default(),
+            tool_inventory,
             ptys: PtyManager::default(),
             rooms: Mutex::default(),
             chains: AtomicUsize::new(0),
@@ -858,22 +867,128 @@ impl Host {
         *self.startup.lock().unwrap() = Some(folders);
     }
 
-    /// Passive menu inventory only. Provider discovery can spawn MCP servers
-    /// and open OAuth browsers, so it must never run on a UI lifecycle read.
-    /// Actual turns populate this cache through RoomEvent::ToolServers.
-    pub async fn list_tool_servers(&self, room: String, agent: String) -> Result<Vec<apex_core::server_request::ToolServer>, String> {
+    /// Passive menu inventory with persisted `(provider, folder)` cache.
+    /// Never launches MCP servers or opens OAuth browsers on a UI lifecycle read:
+    /// returns live room inventory, then persisted cache, then passive discovery
+    /// (`codex mcp list --json` / passive Claude config + plugin list).
+    pub async fn tool_inventory(&self, room: String, agent: String) -> Result<crate::tool_inventory::ToolInventorySnapshot, String> {
+        use crate::tool_inventory::{provider_folder_key, ToolInventorySnapshot, ToolInventorySource};
         let handle = self.handle(&room)?;
-        let config = handle.room.lock().await.configs().into_iter().find(|p| p.id.as_str() == agent).ok_or("Unknown participant")?;
+        let config = {
+            let room = handle.room.lock().await;
+            if room.kind().is_chat() {
+                return Err("Provider tools are unavailable in talk-only chats".into());
+            }
+            room.configs().into_iter().find(|p| p.id.as_str() == agent).ok_or("Unknown participant")?
+        };
         let participant = ParticipantId::new(&agent);
-        let cached = self.tool_servers.lock().unwrap().get(&format!("{room}:{agent}")).cloned();
-        if let Some(names) = cached { return Ok(self.computer_tool_menu(&room, &participant, names)); }
-        match config.backend {
-            // Unknown is different from a confirmed empty catalog: clients
-            // must still let an explicit !server request reach the provider.
-            apex_core::Backend::Agent { tool: AgentTool::Codex | AgentTool::ClaudeCode, .. } =>
-                Err("Tool inventory is not loaded yet. Send a message to load tools; use the provider CLI to authenticate explicitly.".into()),
-            _ => Ok(self.computer_tool_menu(&room, &participant, Vec::new())),
+        let tool = match config.backend {
+            apex_core::Backend::Agent { tool: tool @ (AgentTool::Codex | AgentTool::ClaudeCode), .. } => Some(tool),
+            _ => None,
+        };
+        let provider_key = tool.and_then(|t| provider_folder_key(t, handle.context.cwd.as_deref()));
+        if let Some(entry) = self.tool_inventory.lookup(&room, &agent, provider_key.as_deref()) {
+            return Ok(ToolInventorySnapshot {
+                servers: self.computer_tool_menu(&room, &participant, entry.servers),
+                checked_at_ms: Some(entry.checked_at_ms),
+                source: entry.source,
+            });
         }
+        let Some((tool, key)) = tool.zip(provider_key) else {
+            return Ok(ToolInventorySnapshot {
+                servers: self.computer_tool_menu(&room, &participant, Vec::new()),
+                checked_at_ms: None,
+                source: ToolInventorySource::None,
+            });
+        };
+        let lock = self.tool_inventory.probe_lock(&key);
+        let _guard = lock.lock().await;
+        if let Some(entry) = self.tool_inventory.lookup(&room, &agent, Some(&key)) {
+            return Ok(ToolInventorySnapshot {
+                servers: self.computer_tool_menu(&room, &participant, entry.servers),
+                checked_at_ms: Some(entry.checked_at_ms),
+                source: entry.source,
+            });
+        }
+        let cwd = handle.context.cwd.clone().map(|p| p.to_string_lossy().into_owned());
+        let path = handle.context.path.clone();
+        let discovered = match tool {
+            AgentTool::Codex => apex_adapters::codex_passive_tool_servers(cwd, path).await,
+            AgentTool::ClaudeCode => apex_adapters::claude_passive_tool_servers(cwd, path).await,
+            _ => Ok(Vec::new()),
+        };
+        match discovered {
+            Ok(names) => {
+                let entry = self.tool_inventory.record_passive(&key, names);
+                Ok(ToolInventorySnapshot {
+                    servers: self.computer_tool_menu(&room, &participant, entry.servers),
+                    checked_at_ms: Some(entry.checked_at_ms),
+                    source: entry.source,
+                })
+            }
+            Err(_) => Ok(ToolInventorySnapshot {
+                servers: self.computer_tool_menu(&room, &participant, Vec::new()),
+                checked_at_ms: None,
+                source: ToolInventorySource::None,
+            }),
+        }
+    }
+
+    /// Passive menu inventory list (wire-compatible wrapper over `tool_inventory`).
+    pub async fn list_tool_servers(&self, room: String, agent: String) -> Result<Vec<apex_core::server_request::ToolServer>, String> {
+        self.tool_inventory(room, agent).await.map(|snapshot| snapshot.servers)
+    }
+
+    /// Explicit live tool discovery triggered by the user clicking "Refresh tools".
+    /// Runs provider CLI live checks, persists the result, and emits RoomEvent::ToolServers.
+    pub async fn refresh_tool_servers(&self, room: String, agent: String) -> Result<crate::tool_inventory::ToolInventorySnapshot, String> {
+        use crate::tool_inventory::{provider_folder_key, ToolInventorySnapshot};
+        let handle = self.handle(&room)?;
+        let participant = ParticipantId::new(&agent);
+        let target = {
+            let current = handle.room.lock().await;
+            if current.kind().is_chat() {
+                return Err("Provider tools are unavailable in talk-only chats".into());
+            }
+            current.participant(&participant).ok_or("Unknown participant")?
+        };
+        let cwd = handle.context.cwd.clone().map(|p| p.to_string_lossy().into_owned());
+        let path = handle.context.path.clone();
+        let (provider_key, names) = match target.config().backend {
+            apex_core::Backend::Agent { tool: AgentTool::Codex, .. } => {
+                let key = provider_folder_key(AgentTool::Codex, handle.context.cwd.as_deref());
+                let names = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    apex_adapters::codex_tool_servers(cwd, path),
+                ).await.map_err(|_| "Couldn't list tool servers: timed out")??;
+                (key, names)
+            }
+            apex_core::Backend::Agent { tool: AgentTool::ClaudeCode, .. } => {
+                let key = provider_folder_key(AgentTool::ClaudeCode, handle.context.cwd.as_deref());
+                let names = tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    apex_adapters::claude_tool_servers(cwd, path),
+                ).await.map_err(|_| "Couldn't list tool servers: timed out")??;
+                (key, names)
+            }
+            _ => return Err("This participant does not support live tool discovery".into()),
+        };
+        let current = handle.room.lock().await;
+        let _lifecycle = self.room_lifecycle.lock().unwrap();
+        if handle.deleted.load(Ordering::SeqCst)
+            || !Arc::ptr_eq(&handle.room, &self.handle(&room)?.room)
+            || !current.participant(&participant).is_some_and(|p| Arc::ptr_eq(&p, &target))
+        {
+            return Err("The participant changed during tool discovery".into());
+        }
+        let entry = self.tool_inventory.record_live(&room, &agent, provider_key.as_deref(), names);
+        let menu = self.computer_tool_menu(&room, &participant, entry.servers);
+        self.room_event_for(&room, &handle, RoomEvent::ToolServers { id: participant, servers: menu.clone() });
+        Ok(ToolInventorySnapshot {
+            servers: menu,
+            checked_at_ms: Some(entry.checked_at_ms),
+            source: entry.source,
+        })
     }
 
     // ------------------------------------------------------------ terminals
@@ -1137,7 +1252,13 @@ impl Host {
             .unwrap_or(0);
         self.store.update_chat_meta(&id, |meta| {
             if let Some(t) = title.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                meta.title = t.to_string();
+                if !crate::thread_titles::is_placeholder_title(t) {
+                    meta.title = t.to_string();
+                    meta.title_managed = true;
+                    meta.title_auto = false;
+                } else if meta.title.trim().is_empty() {
+                    meta.title = t.to_string();
+                }
             } else if meta.title.trim().is_empty() {
                 meta.title = "New chat".to_string();
             }
@@ -1209,7 +1330,8 @@ impl Host {
             .unwrap_or(0);
         let meta = self.store.update_chat_meta_if(&id, expected, |meta| {
             if let Some(t) = title {
-                meta.title_managed=true;
+                meta.title_managed = true;
+                meta.title_auto = false;
                 let trimmed = t.trim();
                 meta.title = if trimmed.is_empty() { "New chat".to_string() } else { trimmed.to_string() };
             }
@@ -1227,7 +1349,7 @@ impl Host {
     }
 
     /// A read may attach to saved authority, but cannot create a new manifest.
-    fn room_open(self: &Arc<Self>, id: String, participants: Vec<ParticipantConfig>, options: RoomOptions, cwd: Option<String>, saved_only: bool) -> Result<RoomSnapshot, String> {
+    pub(crate) fn room_open(self: &Arc<Self>, id: String, participants: Vec<ParticipantConfig>, options: RoomOptions, cwd: Option<String>, saved_only: bool) -> Result<RoomSnapshot, String> {
         self.room_open_with_kind(id, apex_core::RoomKind::Work, participants, options, cwd, saved_only, false, None)
     }
 
@@ -1392,6 +1514,7 @@ impl Host {
                 runtime = runtime.with_write_gate(self.checkout_gate(cwd), Some(owner));
             }
         }
+        self.tool_inventory.clear_room(&id);
         self.rooms
             .lock()
             .unwrap()
@@ -1506,8 +1629,14 @@ impl Host {
                 }
             }
             if let RoomEvent::ToolServers { id: agent, servers } = &mut event {
+                let provider_key = handle.checkpoint.lock().unwrap().snapshot.participants.iter()
+                    .find(|p| &p.id == agent)
+                    .and_then(|p| match p.backend {
+                        apex_core::Backend::Agent { tool, .. } => crate::tool_inventory::provider_folder_key(tool, handle.context.cwd.as_deref()),
+                        _ => None,
+                    });
+                self.tool_inventory.record_live(id, agent.as_str(), provider_key.as_deref(), servers.clone());
                 *servers = self.computer_tool_menu(id, agent, std::mem::take(servers));
-                self.tool_servers.lock().unwrap().insert(format!("{id}:{}", agent.as_str()), servers.clone());
             }
             if let RoomEvent::TurnStarted { id: bot } = &event {
                 if let Some(config) = handle.checkpoint.lock().unwrap().snapshot.participants.iter().find(|p| &p.id == bot) {
@@ -1692,7 +1821,7 @@ impl Host {
 
     /// A chat that has moved to a Work thread, or is moving now, takes no new
     /// messages: they would land in the old chat, never in the Work thread.
-    fn refuse_moved_chat(&self, id: &str) -> Result<(), String> {
+    pub(crate) fn refuse_moved_chat(&self, id: &str) -> Result<(), String> {
         let Some(meta) = self.store.chat_meta(id)? else { return Ok(()) };
         if meta.trashed_at.is_some() {return Err("Restore this thread from Trash before starting work.".into())}
         if meta.promoting.is_some() { return Err("This chat is moving to a Work thread. Send once the move finishes.".into()); }
@@ -1703,34 +1832,39 @@ impl Host {
         Ok(())
     }
 
-    pub(crate) async fn prepare_post(&self, id: &str, handle: &RoomHandle, text: &str, targets: Option<Vec<ParticipantId>>) -> Result<TurnBatch, String> {
+    pub(crate) async fn prepare_post(self: &Arc<Self>, id: &str, handle: &RoomHandle, text: &str, targets: Option<Vec<ParticipantId>>) -> Result<TurnBatch, String> {
         self.prepare_post_keeping_default(id, handle, text, targets, false).await
     }
 
-    pub(crate) async fn prepare_post_keeping_default(&self, id: &str, handle: &RoomHandle, text: &str, targets: Option<Vec<ParticipantId>>, keep_default: bool) -> Result<TurnBatch, String> {
+    pub(crate) async fn prepare_post_keeping_default(self: &Arc<Self>, id: &str, handle: &RoomHandle, text: &str, targets: Option<Vec<ParticipantId>>, keep_default: bool) -> Result<TurnBatch, String> {
         self.refuse_moved_chat(id)?;
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
-        {
+        let (had_prior_human_prompt, participants) = {
             let room = handle.room.lock().await;
+            let transcript = room.transcript();
+            let had_prior = crate::thread_titles::has_prior_human_prompt(transcript, transcript.len());
+            let configs = room.configs();
             if let Some(cwd) = handle.context.cwd.clone() {
                 // A failed snapshot doesn't stop the turn; Revert then offers only the chat.
-                let (snapshots, thread, seq) = (Arc::clone(&self.snapshots), id.to_string(), room.transcript().len());
+                let (snapshots, thread, seq) = (Arc::clone(&self.snapshots), id.to_string(), transcript.len());
                 let retired = Arc::clone(&handle.deleted);
                 let _ = tokio::task::spawn_blocking(move || snapshots.take_if_live(&thread, &cwd, seq, checkpoints::Kind::Send, None, &retired)).await;
             }
-        }
+            (had_prior, configs)
+        };
         let requested = apex_core::server_request::parse_server_requests(text);
         self.validate_computer_request(&requested)?;
         if !requested.is_empty() {
             let recipients = match &targets { Some(ids) => ids.clone(), None => handle.runtime.targets(text).await };
-            let cache = self.tool_servers.lock().unwrap();
-            let lists: Option<Vec<_>> = recipients.iter().map(|agent| cache.get(&format!("{id}:{}", agent.as_str()))).collect();
+            let lists: Option<Vec<_>> = recipients.iter().map(|agent| self.tool_inventory.lookup_live_for_room(id, agent.as_str())).collect();
             if let Some(lists) = lists {
-                let known = recipients.iter().zip(lists).flat_map(|(agent, list)| self.computer_tool_menu(id, agent, list.clone())).collect::<Vec<_>>();
+                let known = recipients.iter().zip(lists).flat_map(|(agent, list)| self.computer_tool_menu(id, agent, list)).collect::<Vec<_>>();
                 let unknown = apex_core::server_request::resolve(&requested, &known).unknown;
                 if !unknown.is_empty() { return Err(format!("No tool server called \"{}\" for the addressed models", unknown[0])); }
             }
         }
+        let preferred_targets = targets.clone().unwrap_or_default();
+        let added_human: Mutex<Option<apex_core::Message>> = Mutex::new(None);
         // Publish only after the complete snapshot (including routing) is
         // committed. A client refreshing on MessageAdded must not see the new
         // transcript paired with the previous message's responders.
@@ -1742,10 +1876,23 @@ impl Host {
                 // accepted batch because of a redundant second save.
                 if let RoomEvent::MessageAdded { message } = &event {
                     update_chat_message_meta(&self.store, id, handle.checkpoint.lock().unwrap().snapshot.kind.is_chat(), message);
+                    if matches!(message.speaker, apex_core::Speaker::Human) {
+                        *added_human.lock().unwrap() = Some(message.clone());
+                    }
                 }
                 self.room_event(id, event);
             },
         ).await?;
+        if let Some(human_message) = added_human.into_inner().unwrap() {
+            crate::thread_titles::on_human_message(
+                self,
+                id,
+                &human_message,
+                had_prior_human_prompt,
+                participants,
+                preferred_targets,
+            );
+        }
         // Admission is already durable. Journal refresh must not discard the
         // accepted batch if its follow-up save fails.
         if let Err(error) = self.checkpoint_room(handle, id).await {
@@ -1874,7 +2021,7 @@ impl Host {
 
     /// The commit closure runs under the transcript mutex, always before a
     /// human-message event or provider invocation. Claim uses that same mutex.
-    fn commit_client_snapshot(&self, id: &str, handle: &RoomHandle, snapshot: &RoomSnapshot) -> Result<(), String> {
+    pub(crate) fn commit_client_snapshot(&self, id: &str, handle: &RoomHandle, snapshot: &RoomSnapshot) -> Result<(), String> {
         let _boundary = handle.recovery.lock().unwrap();
         let mut checkpoint = handle.checkpoint.lock().unwrap();
         if handle.deleted.load(Ordering::SeqCst) { return Err("This chat was deleted".into()); }
@@ -1906,7 +2053,15 @@ impl Host {
         let _action = handle.lock_checkout().await?;
         check()?;
         // A resend of a message the chat already took still gets its record.
-        let known = handle.checkpoint.lock().unwrap().snapshot.client_messages.contains_key(&request_id);
+        let (known, had_prior_human_prompt, participants) = {
+            let checkpoint = handle.checkpoint.lock().unwrap();
+            let transcript = &checkpoint.snapshot.transcript;
+            (
+                checkpoint.snapshot.client_messages.contains_key(&request_id),
+                crate::thread_titles::has_prior_human_prompt(transcript, transcript.len()),
+                checkpoint.snapshot.participants.clone(),
+            )
+        };
         if !known {
             self.refuse_moved_chat(&id)?;
             if self.runner_service.lock().unwrap().yield_to_human(&id)? {
@@ -1915,16 +2070,35 @@ impl Host {
             }
             self.runner_changed(&id);
         }
+        let preferred_targets = targets.clone().unwrap_or_default();
+        let added_human: Mutex<Option<apex_core::Message>> = Mutex::new(None);
         // Acceptance already committed this event. Publishing it must not do
         // a second fallible save and abandon an accepted batch before launch.
         let (batch, record) = handle.runtime.begin_client_post_keeping_default(&text, targets, request_id.clone(), voice, hops, keep_default, &|snapshot| { check()?; self.commit_client_snapshot(&id, &handle, snapshot) }, &|event| {
-            if let RoomEvent::MessageAdded { message } = &event { update_chat_message_meta(&self.store, &id, handle.checkpoint.lock().unwrap().snapshot.kind.is_chat(), message); }
+            if let RoomEvent::MessageAdded { message } = &event {
+                update_chat_message_meta(&self.store, &id, handle.checkpoint.lock().unwrap().snapshot.kind.is_chat(), message);
+                if matches!(message.speaker, apex_core::Speaker::Human) {
+                    *added_human.lock().unwrap() = Some(message.clone());
+                }
+            }
             self.room_event(&id, event);
         }).await
             // A move to a Work thread closes this handle between the check
             // above and acceptance; say where the chat went, not "reopen".
             .map_err(|why| if known { why } else { self.refuse_moved_chat(&id).err().unwrap_or(why) })?;
         drop(runner_guard);
+        if !known {
+            if let Some(human_message) = added_human.into_inner().unwrap() {
+                crate::thread_titles::on_human_message(
+                    self,
+                    &id,
+                    &human_message,
+                    had_prior_human_prompt,
+                    participants,
+                    preferred_targets,
+                );
+            }
+        }
         if let Some(batch) = batch {
             handle.observation_revision.fetch_add(1, Ordering::SeqCst);
             let batch = if single_reply { batch.single_reply() } else { batch };
@@ -1970,7 +2144,13 @@ impl Host {
                 if meta.updated_at == 0 {
                     meta.updated_at = saved.snapshot.transcript.iter().filter_map(|message| message.at).max().unwrap_or_else(now_millis);
                 }
-                if let Some(title) = &title { meta.title = title.clone(); }
+                if let Some(title) = &title {
+                    meta.title = title.clone();
+                    if !crate::thread_titles::is_placeholder_title(title) {
+                        meta.title_managed = true;
+                        meta.title_auto = false;
+                    }
+                }
                 meta.profiles.retain(|alias, _| saved.snapshot.participants.iter().any(|bot| bot.id.as_str() == alias));
                 for bot in &saved.snapshot.participants {
                     if let Some(profile) = saved.snapshot.import_profiles.get(bot.id.as_str()) {
@@ -2020,7 +2200,12 @@ impl Host {
         self.store.import_room(&id, &saved)?;
         // The room (including moveId) is already durable if metadata fails.
         let meta = self.store.update_chat_meta(&id, |meta| {
-            meta.title = title.unwrap_or_else(|| "New chat".into());
+            let resolved = title.unwrap_or_else(|| "New chat".into());
+            if !crate::thread_titles::is_placeholder_title(&resolved) {
+                meta.title_managed = true;
+                meta.title_auto = false;
+            }
+            meta.title = resolved;
             meta.profiles = saved.snapshot.import_profiles.iter().map(|(id, profile)| (id.clone(), profile.clone())).collect();
             // An imported chat has history, so the list should age it by that rather than call
             // it new: its newest message, or the copy when the history carries no times.
@@ -2548,7 +2733,7 @@ impl Host {
         }
         let built = apex_adapters::participant_for_room(room.kind(), participant, &context);
         if room.add_participant(built) {
-            self.tool_servers.lock().unwrap().remove(&format!("{id}:{name}"));
+            self.tool_inventory.clear_room_agent(&id, name.as_str());
             self.commit_client_snapshot(&id, &handle, &room.snapshot())?;
             self.room_event(&id, RoomEvent::ParticipantsChanged { participants: room.configs() });
             Ok(())
@@ -2590,7 +2775,7 @@ impl Host {
             profiles.extend(room.snapshot().import_profiles);
             profiles.insert(name.as_str().to_owned(), profile.clone());
             room.set_chat_profiles(profiles);
-            self.tool_servers.lock().unwrap().remove(&format!("{id}:{name}"));
+            self.tool_inventory.clear_room_agent(&id, name.as_str());
             self.commit_client_snapshot(&id, &handle, &room.snapshot())?;
             self.room_event(&id, RoomEvent::ParticipantsChanged { participants: room.configs() });
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
@@ -2686,7 +2871,7 @@ impl Host {
             }
 
             // Step 3: Drop that bot's MCP links and clear their cached tool lists.
-            self.tool_servers.lock().unwrap().remove(&format!("{id}:{name}"));
+            self.tool_inventory.clear_room_agent(&id, name.as_str());
         }
         // Step 4: Save the new level.
         // Cancellation above yields; a device revoked or reset while it waits
@@ -2698,7 +2883,7 @@ impl Host {
             }
         } else { room.replace_participant(replacement); }
         self.invalidate_room_runner(&id)?;
-        self.tool_servers.lock().unwrap().remove(&format!("{id}:{name}"));
+        self.tool_inventory.clear_room_agent(&id, name.as_str());
         // Save and broadcast under the same room lock as the merge so concurrent
         // devices cannot emit older settings after newer ones.
         self.commit_client_snapshot(&id, &handle, &room.snapshot())?;
@@ -2737,7 +2922,7 @@ impl Host {
                 return Err("Only the name, model, reasoning, speed and access can change while models are replying".into());
             }
         } else { room.replace_participant(replacement); }
-        self.tool_servers.lock().unwrap().remove(&format!("{id}:{name}"));
+        self.tool_inventory.clear_room_agent(&id, name.as_str());
         self.persist_and_emit(&id, &handle, RoomEvent::ParticipantChanged { participant: next.clone() })?;
         self.read_plans(&id, std::slice::from_ref(&next), &context);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
@@ -2765,7 +2950,7 @@ impl Host {
         let _authority=check()?;
         self.require_idle(&id)?;
         room.remove_participant(&participant);
-        self.tool_servers.lock().unwrap().remove(&format!("{id}:{participant}"));
+        self.tool_inventory.clear_room_agent(&id, participant.as_str());
         self.commit_client_snapshot(&id, &handle, &room.snapshot())?;
         self.room_event(&id, RoomEvent::ParticipantsChanged { participants: room.configs() });
         Ok(())
@@ -2793,7 +2978,7 @@ impl Host {
         profiles.extend(room.snapshot().import_profiles);
         room.set_chat_profiles(profiles);
         room.remove_participant(&participant);
-        self.tool_servers.lock().unwrap().remove(&format!("{id}:{participant}"));
+        self.tool_inventory.clear_room_agent(&id, participant.as_str());
         self.commit_client_snapshot(&id, &handle, &room.snapshot())?;
         self.room_event(&id, RoomEvent::ParticipantsChanged { participants: room.configs() });
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
@@ -3919,6 +4104,12 @@ impl Host {
     }
 
     pub async fn room_thread_git_action(self: &Arc<Self>, id: String, action: crate::thread_git::ThreadGitAction) -> Result<crate::git_changes::Outcome, String> {
+        let _decision = match &action {
+            crate::thread_git::ThreadGitAction::MergeReady { expected: crate::thread_git::Shown::Reviewed { .. } }
+                => Some(self.triage.lock_room(&id).await),
+            _ => None,
+        };
+        if !self.rooms.lock().unwrap().contains_key(&id) { self.open_saved_room(&id)?; }
         self.thread_git_action_for(id, action, None).await
     }
 
@@ -3966,6 +4157,10 @@ impl Host {
             }
             // Card actions name the merge request they showed, which may be in a task folder.
             Action::MergeReady { expected } | Action::FixChecks { expected } | Action::AskFix { expected } => {
+                let selected_pr = match expected {
+                    crate::thread_git::Shown::Reviewed { pr, .. } => Some(*pr),
+                    _ => relay.map(|(pr, _)| pr),
+                };
                 let expected = &expected.key()?;
                 // A second Merge tap on the merge it started shares it (admit_ready checks the generation).
                 let merge = matches!(action, Action::MergeReady { .. });
@@ -3984,9 +4179,9 @@ impl Host {
                         let mut wait = false;
                         if !w.pending() && w.phase != crate::thread_git::Phase::Merged {
                             let mut target = w.clone();
-                            if let Some((pr, _)) = relay { target.pr = Some(pr); }
+                            if let Some(pr) = selected_pr { target.pr = Some(pr); }
                             let ready = crate::thread_git::readiness(data, &target).await;
-                            if relay.is_some_and(|(pr, _)| ready.pr.is_some_and(|number| number != pr)) { return Err("The pull request changed. Refresh the card.".into()); }
+                            if selected_pr.is_some_and(|pr| ready.pr.is_some_and(|number| number != pr)) { return Err("The pull request changed. Refresh the card.".into()); }
                             self.reply_suggestions.observe(&id, &w.head, ready.clone());
                             // Whatever GitHub would refuse is said now, before anything is asked of it.
                             match &ready.blocker {
@@ -3997,7 +4192,7 @@ impl Host {
                             }
                         }
                         // Asked while checks were still running: the merge waits for them.
-                        if let Some(relay) = relay { self.thread_git.admit_relay(&id, expected, !wait, relay)? } else if wait { self.thread_git.admit_waiting(&id, expected)? } else { self.thread_git.admit_ready(&id, expected)? }
+                        if let Some(pr) = selected_pr { self.thread_git.admit_reviewed(&id, expected, !wait, pr, relay.map(|(_, assistant)| assistant))? } else if wait { self.thread_git.admit_waiting(&id, expected)? } else { self.thread_git.admit_ready(&id, expected)? }
                     }
                     Action::FixChecks { .. } => {
                         if w.pending() { return Err("The failed check has changed.".into()); }
@@ -4197,7 +4392,7 @@ impl Host {
         self.rooms.lock().unwrap().remove(&id);
         handle.runtime.stop(None);
         handle.approvals.reject_all();
-        self.tool_servers.lock().unwrap().retain(|key, _| !key.starts_with(&format!("{id}:")));
+        self.tool_inventory.clear_room(&id);
         self.invalidate_room_runner(&id)?;
         // Complete removal before the new room takes any checkpoints.
         self.snapshots.delete(&id);
@@ -4607,28 +4802,9 @@ fn now_millis() -> u64 {
 
 fn update_chat_message_meta(store: &Store, id: &str, chat: bool, message: &apex_core::Message) {
     if chat {
-        let now = message.at.unwrap_or_else(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0)
-        });
+        let now = message.at.unwrap_or_else(now_millis);
         let _ = store.update_chat_meta(id, |meta| {
             meta.updated_at = meta.updated_at.max(now);
-            if (meta.title.trim().is_empty() || meta.title == "New chat")
-                && matches!(message.speaker, apex_core::Speaker::Human)
-            {
-                let first_line = message
-                    .text
-                    .lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty() && !line.starts_with("Attached image: "))
-                    .unwrap_or("");
-                if !first_line.is_empty() {
-                    let snippet: String = first_line.chars().take(60).collect();
-                    meta.title = snippet;
-                }
-            }
         });
     }
 }
@@ -5157,54 +5333,136 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn automatic_tool_inventory_never_starts_providers_and_keeps_turn_inventory() {
+    fn automatic_tool_inventory_uses_passive_discovery_persists_cache_and_refreshes_on_demand() {
         use apex_core::Participant;
         use std::os::unix::fs::PermissionsExt;
         let (mut handle, _, path) = checkpoint_fixture("passive-inventory");
         let bin = path.join("bin");
+        let work = path.join("project");
         std::fs::create_dir_all(&bin).unwrap();
-        // A discovery attempt would run these sentinels instead of a real
-        // provider, so this regression test cannot open an OAuth browser.
-        for name in ["claude", "codex"] {
-            let cli = bin.join(name);
-            std::fs::write(&cli, format!("#!/bin/sh\nprintf started > '{}'\nexit 9\n", path.join("provider-started").display())).unwrap();
-            std::fs::set_permissions(cli, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        std::fs::create_dir_all(&work).unwrap();
+        // Project .mcp.json for passive Claude discovery.
+        std::fs::write(work.join(".mcp.json"), r#"{"mcpServers":{"proj-mcp":{"command":"x"}}}"#).unwrap();
+        let live_marker = path.join("live-discovery-ran");
+        let passive_count = path.join("passive-count");
+        // Sentinel claude CLI: passive plugin list succeeds; live `mcp list` marks live_marker.
+        let claude_cli = bin.join("claude");
+        std::fs::write(&claude_cli, format!(
+            "#!/bin/sh\nif [ \"$1\" = \"plugin\" ] && [ \"$2\" = \"list\" ]; then\n  printf '1' >> '{}'\n  printf '[{{\"id\":\"design@market\",\"scope\":\"user\",\"enabled\":true}}]'\n  exit 0\nfi\nif [ \"$1\" = \"mcp\" ] && [ \"$2\" = \"list\" ]; then\n  printf 'claude' >> '{}'\n  printf 'live-claude: https://example.com - ✔ Connected\\n'\n  exit 0\nfi\nexit 9\n",
+            passive_count.display(), live_marker.display()
+        )).unwrap();
+        std::fs::set_permissions(&claude_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Sentinel codex CLI: passive `mcp list --json` succeeds; live `app-server` marks live_marker.
+        let codex_cli = bin.join("codex");
+        std::fs::write(&codex_cli, format!(
+            "#!/bin/sh\nif [ \"$1\" = \"mcp\" ] && [ \"$2\" = \"list\" ]; then\n  printf '1' >> '{}'\n  printf '[{{\"name\":\"codex-mcp\",\"enabled\":true}},{{\"name\":\"off-mcp\",\"enabled\":false}}]'\n  exit 0\nfi\nprintf 'codex' >> '{}'\nexit 9\n",
+            passive_count.display(), live_marker.display()
+        )).unwrap();
+        std::fs::set_permissions(&codex_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+
         handle.context.path = Some(bin.to_string_lossy().into_owned());
-        let participants = [("claude", AgentTool::ClaudeCode), ("codex", AgentTool::Codex)].into_iter().map(|(id, tool)| {
-            let mut config = apex_core::testing::ScriptedParticipant::new(id, &[]).config().clone();
-            config.backend = apex_core::Backend::Agent { tool, model: None };
-            apex_adapters::build(config, &handle.context)
-        }).collect();
+        handle.context.cwd = Some(work.clone());
+        let make_participants = |ctx: &apex_adapters::BuildContext| {
+            [("claude", AgentTool::ClaudeCode), ("codex", AgentTool::Codex)].into_iter().map(|(id, tool)| {
+                let mut config = apex_core::testing::ScriptedParticipant::new(id, &[]).config().clone();
+                config.backend = apex_core::Backend::Agent { tool, model: None };
+                apex_adapters::build(config, ctx)
+            }).collect::<Vec<_>>()
+        };
+        let participants = make_participants(&handle.context);
+        handle.checkpoint.lock().unwrap().snapshot.participants = participants.iter().map(|p| p.config().clone()).collect();
         handle.runtime = ConcurrentRoom::new(Room::new(participants, RoomOptions::default()));
         handle.room = handle.runtime.room();
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-        let host = Host::new(HostPaths { data: path.join("data"), downloads: None }, runtime.handle().clone());
+        let data_dir = path.join("data");
+        let host = Host::new(HostPaths { data: data_dir.clone(), downloads: None }, runtime.handle().clone());
         host.rooms.lock().unwrap().insert("chat".into(), handle);
         runtime.block_on(async {
-            for agent in ["claude", "codex"] {
-                for _ in 0..2 {
-                    let result = host.list_tool_servers("chat".into(), agent.into()).await;
-                    assert!(!path.join("provider-started").exists(), "automatic discovery must never execute either provider");
-                    assert!(result.unwrap_err().contains("Tool inventory is not loaded yet"));
-                }
-            }
+            // Passive reads populate from config / `codex mcp list --json` without ever starting live discovery.
+            let claude_inv = host.tool_inventory("chat".into(), "claude".into()).await.unwrap();
+            assert_eq!(claude_inv.source, crate::tool_inventory::ToolInventorySource::Passive);
+            assert!(claude_inv.checked_at_ms.is_some());
+            assert!(claude_inv.servers.iter().any(|s| s.token == "proj-mcp"));
+            assert!(claude_inv.servers.iter().any(|s| s.token == "design"));
+
+            let codex_inv = host.tool_inventory("chat".into(), "codex".into()).await.unwrap();
+            assert_eq!(codex_inv.source, crate::tool_inventory::ToolInventorySource::Passive);
+            assert!(codex_inv.servers.iter().any(|s| s.token == "codex-mcp"));
+            assert!(!codex_inv.servers.iter().any(|s| s.token == "off-mcp"));
+
+            assert!(!live_marker.exists(), "passive reads must never invoke live discovery (`claude mcp list` / `codex app-server`)");
+            let calls_after_first = std::fs::read_to_string(&passive_count).unwrap_or_default().len();
+            assert_eq!(calls_after_first, 2);
+
+            // Second read hits cache — zero additional CLI calls.
+            let _ = host.list_tool_servers("chat".into(), "claude".into()).await.unwrap();
+            let _ = host.list_tool_servers("chat".into(), "codex".into()).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&passive_count).unwrap_or_default().len(), calls_after_first);
+
+            // Live turn event overrides passive inventory and persists.
             let handle = host.handle("chat").unwrap();
             let error = Mutex::new(None);
             let sink = host.turn_sink("chat", &handle, &error);
-            let servers = vec!["x-mcp".to_owned().into()];
-            sink(RoomEvent::ToolServers { id: ParticipantId::new("claude"), servers: servers.clone() });
+            let live_servers = vec!["x-mcp".to_owned().into()];
+            sink(RoomEvent::ToolServers { id: ParticipantId::new("claude"), servers: live_servers.clone() });
             assert!(error.lock().unwrap().is_none());
-            assert_eq!(host.list_tool_servers("chat".into(), "claude".into()).await, Ok(servers));
-            sink(RoomEvent::ToolServers { id: ParticipantId::new("claude"), servers: vec![] });
-            assert_eq!(host.list_tool_servers("chat".into(), "claude".into()).await, Ok(vec![]));
+            let after_turn = host.tool_inventory("chat".into(), "claude".into()).await.unwrap();
+            assert_eq!(after_turn.source, crate::tool_inventory::ToolInventorySource::Live);
+            assert!(after_turn.servers.iter().any(|s| s.token == "x-mcp"));
+
+            // Explicit Refresh runs live discovery (`claude mcp list`) and updates cache.
+            let refreshed = host.refresh_tool_servers("chat".into(), "claude".into()).await.unwrap();
+            assert_eq!(refreshed.source, crate::tool_inventory::ToolInventorySource::Live);
+            assert!(refreshed.servers.iter().any(|s| s.token == "live-claude"));
+            assert!(live_marker.exists(), "explicit refresh must run live discovery");
+
             assert!(host.list_tool_servers("chat".into(), "missing".into()).await.is_err());
             assert!(host.list_tool_servers("missing".into(), "claude".into()).await.is_err());
+
+            // Remove the participant while its provider is answering Refresh.
+            std::fs::write(&claude_cli, "#!/bin/sh\nif [ \"$1\" = mcp ]; then\n : > checking\n while [ ! -f resume ]; do /bin/sleep 0.02; done\n echo 'stale: fixture - ✔ Connected'\nelse echo '[]'; fi\n").unwrap();
+            let refresh = host.refresh_tool_servers("chat".into(), "claude".into());
+            let remove = async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while !work.join("checking").exists() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+                }).await.unwrap();
+                handle.room.lock().await.remove_participant(&ParticipantId::new("claude"));
+                host.tool_inventory.clear_room_agent("chat", "claude");
+                std::fs::write(work.join("resume"), "").unwrap();
+            };
+            let (result, ()) = tokio::join!(refresh, remove);
+            assert!(result.unwrap_err().contains("participant changed"));
+            assert!(host.tool_inventory.lookup_live_for_room("chat", "claude").is_none());
         });
-        assert!(!path.join("provider-started").exists(), "automatic discovery must never execute either provider");
         host.shutdown();
         drop(host);
-        std::fs::remove_dir_all(path).unwrap();
+
+        // Fresh Host instance (simulating restart) in a brand-new room for the same folder
+        // serves the persisted cache with zero CLI spawns.
+        let (mut handle2, _, path2) = checkpoint_fixture("passive-inventory-reload");
+        handle2.context.path = Some(bin.to_string_lossy().into_owned());
+        handle2.context.cwd = Some(work.clone());
+        let participants2 = make_participants(&handle2.context);
+        handle2.checkpoint.lock().unwrap().snapshot.participants = participants2.iter().map(|p| p.config().clone()).collect();
+        handle2.runtime = ConcurrentRoom::new(Room::new(participants2, RoomOptions::default()));
+        handle2.room = handle2.runtime.room();
+        let calls_before_reload = std::fs::read_to_string(&passive_count).unwrap_or_default().len();
+        let host2 = Host::new(HostPaths { data: data_dir, downloads: None }, runtime.handle().clone());
+        host2.rooms.lock().unwrap().insert("new-chat".into(), handle2);
+        runtime.block_on(async {
+            let reloaded = host2.tool_inventory("new-chat".into(), "claude".into()).await.unwrap();
+            assert_eq!(reloaded.source, crate::tool_inventory::ToolInventorySource::Cached);
+            assert!(reloaded.servers.iter().any(|s| s.token == "live-claude"));
+            let reloaded_codex = host2.tool_inventory("new-chat".into(), "codex".into()).await.unwrap();
+            assert_eq!(reloaded_codex.source, crate::tool_inventory::ToolInventorySource::Passive);
+            assert!(reloaded_codex.servers.iter().any(|s| s.token == "codex-mcp"));
+            assert!(!reloaded_codex.servers.iter().any(|s| s.token == "off-mcp"));
+        });
+        assert_eq!(std::fs::read_to_string(&passive_count).unwrap_or_default().len(), calls_before_reload);
+        host2.shutdown();
+        drop(host2);
+        let _ = std::fs::remove_dir_all(path);
+        let _ = std::fs::remove_dir_all(path2);
     }
 
     #[cfg(unix)]
@@ -7696,6 +7954,37 @@ done
         assert!(matches!(t.workflow().unwrap().phase, crate::thread_git::Phase::Cancelling | crate::thread_git::Phase::Cancelled));
         t.act(CancelMerge { expected: Shown::Key(key) }).unwrap();
         assert_eq!(t.notes().len(), 1, "a second tap posts nothing");
+        t.finish();
+    }
+
+    #[test]
+    fn reviewed_merge_waits_for_builder_feedback_receipt() {
+        use crate::thread_git::{Checks, Shown, ThreadGitAction::MergeReady};
+        let t = ship_thread("overlapping-triage-actions", &["a"], &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}"])]);
+        t.say("a", "@a build it");
+        crate::thread_git::fake_checks(t.sha("a"), Checks::Passed { pr: 42 });
+        let shown = t.key();
+        t.runtime.block_on(async {
+            let guard=t.host.triage.lock_room("r").await;
+            let expected=Shown::Reviewed { checkout: shown.clone(), pr:42 };
+            let mut merge=Box::pin(t.host.room_thread_git_action("r".into(),MergeReady {expected}));
+            // An invalid project would fail synchronously if feedback skipped the gate.
+            let feedback=serde_json::from_value(serde_json::json!({
+                "root":"/missing-triage-project","repository":"test/repo","number":42,"baseHead":"base",
+                "room":"r","expected":shown,"body":"Please fix this."
+            })).unwrap();
+            let mut competing_feedback=Box::pin(t.host.triage_feedback(feedback));
+            assert!(futures::poll!(&mut competing_feedback).is_pending());
+            assert!(futures::poll!(&mut merge).is_pending());
+            drop(competing_feedback);
+            // The watcher discovered the PR while delivery was underway.
+            t.host.thread_git.set_pr("r",&t.workflow().unwrap(),42).unwrap();
+            assert!(t.host.thread_git.mark_review_feedback("r",&shown,42,"a").unwrap());
+            drop(guard);
+            let error = merge.await.err().expect("a reviewed merge must wait for the builder");
+            assert!(error.contains("addressing feedback"),"{error}");
+            assert!(!t.workflow().unwrap().pending());
+        });
         t.finish();
     }
 

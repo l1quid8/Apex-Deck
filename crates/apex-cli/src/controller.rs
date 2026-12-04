@@ -23,6 +23,8 @@ pub struct Outcome {
     pub refresh: bool,
     /// Open the settings panel on this row, optionally on one agent.
     pub settings: Option<(crate::settings::Row, Option<String>)>,
+    /// Open the read-only scrollable `/diff` view with this `ThreadDiff` payload.
+    pub diff: Option<Value>,
 }
 /// The sign-in choices for one provider. On Linux they sign in Deck's own
 /// login, the one jailed agents use, and Codex leads with the device code
@@ -105,7 +107,7 @@ pub async fn execute(
 /// its first word; anything after that word is the thread name. Without a
 /// name, the thread is named after its folder. Text that names no folder is
 /// refused rather than guessed, so a mistyped folder never lands elsewhere.
-pub fn work_target(rest: &str, here: &Path) -> Result<(std::path::PathBuf, String), String> {
+fn work_target_parts(rest: &str, here: &Path) -> Result<(std::path::PathBuf, Option<String>), String> {
     let rest = rest.trim();
     let (folder, name) = if rest.is_empty() || here.join(rest).is_dir() {
         (rest, "")
@@ -116,11 +118,15 @@ pub fn work_target(rest: &str, here: &Path) -> Result<(std::path::PathBuf, Strin
         }
     };
     let path = here.join(folder).canonicalize().map_err(|e| e.to_string())?;
-    let name = if name.is_empty() {
+    let explicit = (!name.is_empty()).then(|| name.to_string());
+    Ok((path, explicit))
+}
+
+pub fn work_target(rest: &str, here: &Path) -> Result<(std::path::PathBuf, String), String> {
+    let (path, explicit) = work_target_parts(rest, here)?;
+    let name = explicit.unwrap_or_else(|| {
         path.file_name().and_then(|n| n.to_str()).map(str::to_owned).unwrap_or_else(|| path.display().to_string())
-    } else {
-        name.to_string()
-    };
+    });
     Ok((path, name))
 }
 pub async fn threads(client: &Client) -> Result<Vec<Thread>, String> {
@@ -429,14 +435,19 @@ pub async fn dispatch(text: &str, c: &Context) -> Result<Outcome, String> {
             let arg=if arg=="chat"{String::new()}else{arg.strip_prefix("chat ").map(|t|t.trim().to_string()).unwrap_or(arg)};
             if arg=="work" || arg.starts_with("work ") {
                 let here=std::env::current_dir().map_err(|e|format!("Can't read this terminal's folder: {e}"))?;
-                let (path,name)=work_target(arg.strip_prefix("work").unwrap_or(""),&here)?;
+                let (path,explicit_name)=work_target_parts(arg.strip_prefix("work").unwrap_or(""),&here)?;
+                let display_name=explicit_name.clone().unwrap_or_else(||path.file_name().and_then(|n|n.to_str()).map(str::to_owned).unwrap_or_else(||path.display().to_string()));
                 let id=format!("work-{}",uuid::Uuid::new_v4().simple());
                 execute(&c.client,&c.data,"project_add",json!({"path":path})).await?;
                 execute(&c.client,&c.data,"room_create",json!({"id":id,"participants":[],"options":{"policy":"mention","max_bot_hops":0},"cwd":path})).await?;
                 out.open=Some(id.clone());
-                out.notice=match execute(&c.client,&c.data,"chat_update_meta",json!({"id":id,"title":name})).await {
-                    Ok(_)=>format!("Work thread \u{201c}{name}\u{201d} in {}. /add a saved agent; /access reviews permissions.",path.display()),
-                    Err(e)=>format!("Work thread in {}, but naming it failed: {e}. /rename to retry.",path.display()),
+                out.notice=if let Some(name)=explicit_name {
+                    match execute(&c.client,&c.data,"chat_update_meta",json!({"id":id,"title":name})).await {
+                        Ok(_)=>format!("Work thread \u{201c}{name}\u{201d} in {}. /add a saved agent; /access reviews permissions.",path.display()),
+                        Err(e)=>format!("Work thread in {}, but naming it failed: {e}. /rename to retry.",path.display()),
+                    }
+                } else {
+                    format!("Work thread \u{201c}{display_name}\u{201d} in {}. /add a saved agent; /access reviews permissions.",path.display())
                 };
                 return Ok(out);
             }
@@ -626,6 +637,13 @@ pub async fn dispatch(text: &str, c: &Context) -> Result<Outcome, String> {
                 json!({"id":id,"on":c.state["plan"]!=true}),
             )
             .await?;
+        }
+        HandlerId::Diff => {
+            let diff = c.client.request("room_diff", json!({"id": id})).await?;
+            return Ok(Outcome {
+                diff: Some(diff),
+                ..Outcome::default()
+            });
         }
         HandlerId::Goal | HandlerId::Loop => return runner(c, &key, &arg).await,
         _ => return Err("Command unavailable on terminal surface".into()),

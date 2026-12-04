@@ -327,20 +327,33 @@ fn listed(required: &[&str]) -> Github {
     }
 }
 
-#[tokio::test]
-async fn relayed_approval_cannot_follow_a_replacement_pull_after_restart() {
+#[test]
+fn reviewed_card_cannot_merge_after_feedback_on_the_same_head() {
     let f = Fixture::new();
     let key = f.reviewed_key();
-    f.store.admit_relay("r", &key, true, (41, "alfred")).unwrap();
-    let restarted = ThreadGit::new(f.data.path());
-    let remote = listed(&["Windows"]); // This branch and head now identify PR 42.
-    f.tick(&restarted, &remote).await;
-    f.tick(&restarted, &remote).await;
-    let workflow = restarted.get("r").unwrap().unwrap();
-    assert_eq!(workflow.pr, Some(41));
-    assert!(!workflow.pending());
-    assert_eq!(remote.creates.load(Ordering::SeqCst), 0);
-    assert_eq!(remote.puts.load(Ordering::SeqCst), 0);
+    let w = f.store.get("r").unwrap().unwrap();
+    assert!(f.store.mark_fix("r", &w).unwrap());
+    assert!(f.store.admit_reviewed("r", &key, true, 42, None).is_err());
+    assert!(!f.store.get("r").unwrap().unwrap().pending());
+}
+
+#[tokio::test]
+async fn approved_pr_number_cannot_follow_a_replacement_pull_after_restart() {
+    for assistant in [None, Some("alfred")] {
+        let f = Fixture::new();
+        let key = f.reviewed_key();
+        f.store.admit_reviewed("r", &key, true, 41, assistant).unwrap();
+        let restarted = ThreadGit::new(f.data.path());
+        let remote = listed(&["Windows"]); // This branch and head now identify PR 42.
+        f.tick(&restarted, &remote).await;
+        f.tick(&restarted, &remote).await;
+        let workflow = restarted.get("r").unwrap().unwrap();
+        assert_eq!(workflow.relayed_by.as_deref(), assistant);
+        assert_eq!(workflow.pr, Some(41));
+        assert!(!workflow.pending());
+        assert_eq!(remote.creates.load(Ordering::SeqCst), 0);
+        assert_eq!(remote.puts.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test]

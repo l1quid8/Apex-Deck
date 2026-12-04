@@ -30,9 +30,9 @@ test("Copy › copies Markdown, the last reply, the folder with its server, and 
 
 test("a project's menu: Pin, Edit…, then Edit connection… for a server or Reveal in Finder for the Mac", () => {
   const sum = (items) => items.map((i) => `${i.separated ? "| " : ""}${i.label}${i.disabled ? " (off)" : ""}${i.danger ? " (danger)" : ""}`);
-  assert.deepEqual(sum(projectMenuItems({ remote: true, path: "/root/x", threads: 2 })), ["Pin", "Edit…", "| Edit connection…", "| Archive threads", "| Remove project… (danger)"]);
-  assert.deepEqual(sum(projectMenuItems({ remote: false, path: "", threads: 0, pinned: true })), ["Unpin", "Edit…", "| Reveal in Finder (off)", "| Archive threads (off)", "| Remove project… (danger)"]);
-  assert.deepEqual(projectMenuItems({ remote: false, path: "/a", threads: 1 }).map((i) => i.action), ["pin", "edit", "reveal", "archive", "remove"]);
+  assert.deepEqual(sum(projectMenuItems({ remote: true, path: "/root/x", threads: 2 })), ["Pin", "Edit…", "| Code Review", "Edit connection…", "| Archive threads", "| Remove project… (danger)"]);
+  assert.deepEqual(sum(projectMenuItems({ remote: false, path: "", threads: 0, pinned: true })), ["Unpin", "Edit…", "| Code Review (off)", "Reveal in Finder (off)", "| Archive threads (off)", "| Remove project… (danger)"]);
+  assert.deepEqual(projectMenuItems({ remote: false, path: "/a", threads: 1 }).map((i) => i.action), ["pin", "edit", "code-review", "reveal", "archive", "remove"]);
 });
 
 test("a terminal's menu offers Rename, Pin, Start again, Copy folder path, Open in new window, then Close", () => {

@@ -6,7 +6,7 @@
 export const PROTOCOL = 1 as const;
 
 /** What a daemon may list in its welcome; clients gate features on these. */
-export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "chat_delivery_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "assistant_ship_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
+export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "chat_delivery_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "assistant_ship_v1", "tool_inventory_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 /** What a participant is allowed to do to the workspace it runs in. */
@@ -759,6 +759,8 @@ export type ResetCredits = {
   credits: Array<ResetCredit>;
 };
 
+export type ReviewEvent = "COMMENT" | "APPROVE" | "REQUEST_CHANGES";
+
 /** Whether a room is a folder-backed Work thread or a folderless, talk-only chat. */
 export type RoomKind = "work" | "chat";
 
@@ -974,7 +976,10 @@ export type Settings = {
  * What a card action names: the merge request it showed, or (from an
  * iPhone a build behind) the Git state that carried it.
  */
-export type Shown = WorkflowKey | State;
+export type Shown = {
+  checkout: WorkflowKey;
+  pr: number;
+} | WorkflowKey | State;
 
 export type Signed = {
   payload: string;
@@ -2218,6 +2223,18 @@ export type Command = {
   cmd: "list_tool_servers";
 } | {
   args: {
+    agent: string;
+    room: string;
+  };
+  cmd: "tool_inventory";
+} | {
+  args: {
+    agent: string;
+    room: string;
+  };
+  cmd: "refresh_tool_servers";
+} | {
+  args: {
     agent?: string | null;
     cols: number;
     cwd?: string | null;
@@ -2439,6 +2456,42 @@ export type Command = {
 } | {
   args: Record<string, never>;
   cmd: "project_list";
+} | {
+  args: {
+    baseHead: string;
+    body: string;
+    expected: WorkflowKey;
+    number: number;
+    repository: string;
+    room: string;
+    root: string;
+  };
+  cmd: "project_triage_feedback";
+} | {
+  args: {
+    root: string;
+  };
+  cmd: "project_triage_queue";
+} | {
+  args: {
+    baseHead?: string | null;
+    head: string;
+    number: number;
+    repository: string;
+    root: string;
+  };
+  cmd: "project_triage_diff";
+} | {
+  args: {
+    baseHead?: string | null;
+    body: string;
+    event: ReviewEvent;
+    head: string;
+    number: number;
+    repository: string;
+    root: string;
+  };
+  cmd: "project_triage_review";
 } | {
   args: {
     name?: string | null;
@@ -4380,6 +4433,34 @@ export interface Commands {
     revision: number;
     taskId: string;
   };
+  project_triage_diff: {
+    baseHead?: string | null;
+    head: string;
+    number: number;
+    repository: string;
+    root: string;
+  };
+  project_triage_feedback: {
+    baseHead: string;
+    body: string;
+    expected: WorkflowKey;
+    number: number;
+    repository: string;
+    room: string;
+    root: string;
+  };
+  project_triage_queue: {
+    root: string;
+  };
+  project_triage_review: {
+    baseHead?: string | null;
+    body: string;
+    event: ReviewEvent;
+    head: string;
+    number: number;
+    repository: string;
+    root: string;
+  };
   provenance_execute: {
     receipt: Signed;
   };
@@ -4424,6 +4505,10 @@ export interface Commands {
   read_attachment: {
     offset?: number | null;
     path: string;
+  };
+  refresh_tool_servers: {
+    agent: string;
+    room: string;
   };
   remote_advertise: {
     addrs: Array<string>;
@@ -4691,6 +4776,10 @@ export interface Commands {
   };
   task_status: {
     bot: string;
+    room: string;
+  };
+  tool_inventory: {
+    agent: string;
     room: string;
   };
   trust_status: Record<string, never>;

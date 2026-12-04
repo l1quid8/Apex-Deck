@@ -97,9 +97,9 @@ impl Journal {
             | "room_remove_participant"
             | "room_set_options"
             | "room_forget_allowed"
-            | "room_create" | "room_import" | "room_fork" | "chat_promote" | "room_thread_git_action" => {}
+            | "room_create" | "room_import" | "room_fork" | "chat_promote" | "project_triage_feedback" | "project_triage_queue" | "project_triage_diff" | "project_triage_review" | "room_thread_git_action" => {}
             // Search reads every thread; a granted phone has full access.
-            "search_open" => {}
+            "search_open" | "refresh_tool_servers" => {}
             // User decision (2026-11-20): a paired phone may change these two Mac-wide UCU settings.
             "computer_set_enabled" | "computer_set_app_prompts" => {}
             _ if crate::protected(name)

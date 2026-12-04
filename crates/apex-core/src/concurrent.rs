@@ -44,7 +44,7 @@ struct Ticket {
     generation: u64,
     previous: Ready,
     release: Option<oneshot::Sender<()>>,
-    origin: Option<(String, Arc<AtomicBool>)>,
+    origin: Option<(String, Arc<AtomicBool>, bool)>,
 }
 impl Drop for Ticket {
     fn drop(&mut self) {
@@ -72,6 +72,14 @@ pub struct TurnBatch {
     /// A sole human request may get one private follow-up if the reply
     /// explicitly leaves work unfinished. Kept separate from runner context.
     direct_request: Option<(ParticipantId, String, usize)>,
+    /// Per-turn access clamp (used by `apex -p` print mode); never mutates saved participant access.
+    access_override: Option<Access>,
+    /// Upper transcript sequence bound captured when this batch was accepted,
+    /// isolating queued turns from prompts appended after them.
+    input_cutoff: Option<usize>,
+    /// Transcript sequences of bot replies produced by earlier steps/waves in
+    /// this same batch so sequential turns and bot hops still see them.
+    hop_seqs: Vec<usize>,
 }
 impl TurnBatch {
     /// A client capability belongs to this chain, including queued turns and
@@ -79,6 +87,11 @@ impl TurnBatch {
     pub fn with_answer_guidance(mut self, answers: Option<bool>, generated_ui: GeneratedUiCapability) -> Self {
         self.answers = answers.unwrap_or(true);
         self.generated_ui = generated_ui;
+        self
+    }
+    /// Clamp effective access for this batch without touching saved participant config.
+    pub fn with_access_override(mut self, access: Access) -> Self {
+        self.access_override = Some(access);
         self
     }
     /// Honor an explicit one-turn decision, including private continuation attempts.
@@ -148,9 +161,18 @@ pub struct ConcurrentRoom {
     copies: Option<Arc<dyn CopyProvider>>,
     voice_requests: VoiceRequests,
 }
-/// Voice turns waiting to start: who asked, the words, and their stop and
-/// done flags.
-type VoiceRequests = Arc<Mutex<HashMap<String, (ParticipantId, String, Arc<AtomicBool>, Arc<AtomicBool>)>>>;
+/// Request-scoped turns (voice and print mode): who asked, the words, and
+/// their stop, active, and done flags. `active` is true only while this turn
+/// owns the participant slot so cancelling a queued request never revokes an
+/// earlier active turn's lifecycle lease.
+struct RequestEntry {
+    participant: ParticipantId,
+    text: String,
+    stop: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+}
+type VoiceRequests = Arc<Mutex<HashMap<String, RequestEntry>>>;
 
 impl ConcurrentRoom {
     pub fn new(room: Room) -> Self {
@@ -314,13 +336,20 @@ impl ConcurrentRoom {
         let record = room.client_message(&request_id).unwrap().clone();
         let mut batch = self.batch(unique.clone(), !voice && room.options().policy == TurnPolicy::RoundRobin, if voice { Some(0) } else { hops.or(room.options().max_bot_hops) }, room.configs().into_iter().map(|c| c.id).collect(), !voice && room.answers_handle().load(Ordering::SeqCst));
         batch.client_message_id = Some(request_id.clone());
+        batch.input_cutoff = Some(message.seq);
         if room.kind().is_work() && !voice && unique.len() == 1 {
             batch.direct_request = Some((unique[0].clone(), text.to_string(), message.seq));
         }
         if voice {
             let stop = Arc::new(AtomicBool::new(false));
-            self.voice_requests.lock().unwrap().insert(request_id.clone(), (unique[0].clone(), text.into(), stop.clone(), Arc::new(AtomicBool::new(false))));
-            batch.tickets[0].origin = Some((request_id, stop));
+            self.voice_requests.lock().unwrap().insert(request_id.clone(), RequestEntry {
+                participant: unique[0].clone(),
+                text: text.into(),
+                stop: stop.clone(),
+                active: Arc::new(AtomicBool::new(false)),
+                done: Arc::new(AtomicBool::new(false)),
+            });
+            batch.tickets[0].origin = Some((request_id, stop, true));
         }
         sink(RoomEvent::MessageAdded { message });
         Ok((Some(batch), record))
@@ -374,6 +403,7 @@ impl ConcurrentRoom {
             room.configs().into_iter().map(|c| c.id).collect(),
             room.answers_handle().load(Ordering::SeqCst),
         );
+        batch.input_cutoff = Some(human_seq);
         if room.kind().is_work() && is_human && batch.tickets.len() == 1 {
             batch.direct_request = Some((batch.tickets[0].id.clone(), text.to_string(), human_seq));
         }
@@ -387,27 +417,110 @@ impl ConcurrentRoom {
         if !room.has(&id) { return Err("voice recipient no longer exists".into()); }
         if request_id.is_empty() || request_id.len() > 128 || text.trim().is_empty() || text.len() > 32_000 { return Err("invalid voice request".into()); }
         let mut requests = self.voice_requests.lock().unwrap();
-        if let Some((prior_id, prior_text, _, _)) = requests.get(&request_id) {
-            return if prior_id == &id && prior_text == text { Ok(None) } else { Err("voice request ID reused with different content".into()) };
+        if let Some(prior) = requests.get(&request_id) {
+            return if prior.participant == id && prior.text == text { Ok(None) } else { Err("voice request ID reused with different content".into()) };
         }
         // Do not evict an old ID and accidentally allow a replay to execute.
         if requests.len() >= 4096 { return Err("voice request limit reached; restart host before another call".into()); }
         let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
-        requests.insert(request_id.clone(), (id.clone(), text.to_string(), stop.clone(), done));
+        requests.insert(request_id.clone(), RequestEntry {
+            participant: id.clone(),
+            text: text.to_string(),
+            stop: stop.clone(),
+            active,
+            done,
+        });
         room.remember_targets(vec![id.clone()]);
         room.push(Speaker::Human, text.to_string(), sink);
+        let cutoff = room.transcript().last().map(|m| m.seq);
         let mut batch = self.batch(vec![id], false, Some(0), room.configs().into_iter().map(|c| c.id).collect(), false);
-        batch.tickets[0].origin = Some((request_id, stop));
+        batch.tickets[0].origin = Some((request_id, stop, true));
+        batch.input_cutoff = cutoff;
         Ok(Some(batch))
     }
-    /// Only this request's flag changes; a subsequent same-agent turn is safe.
+    /// One print-mode (`apex -p`) turn: commits the human prompt, keeps default
+    /// routing intact, tags events with `request_id` without injecting voice
+    /// instructions, and clamps the turn to `access`.
+    pub async fn begin_print_post(
+        &self,
+        text: &str,
+        id: ParticipantId,
+        request_id: String,
+        access: Access,
+        commit: &(dyn Fn(&crate::RoomSnapshot) -> Result<(), String> + Send + Sync),
+        sink: Sink<'_>,
+    ) -> Result<TurnBatch, String> {
+        let mut room = self.room.lock().await;
+        self.check_open()?;
+        if !room.has(&id) {
+            return Err("print recipient no longer exists".into());
+        }
+        if access == Access::Read {
+            if let Some(cfg) = room.configs().into_iter().find(|c| c.id == id) {
+                if matches!(cfg.backend, crate::Backend::Cli { .. }) {
+                    return Err(format!(
+                        "Agent '{}' uses a custom command and cannot enforce Read access in print mode.",
+                        cfg.display_name
+                    ));
+                }
+            }
+        }
+        if request_id.is_empty() || request_id.len() > 128 || text.trim().is_empty() {
+            return Err("invalid print request".into());
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        {
+            let mut requests = self.voice_requests.lock().unwrap();
+            if requests.contains_key(&request_id) {
+                return Err("print request ID reused".into());
+            }
+            if requests.len() >= 4096 {
+                return Err("print request limit reached; restart host before another run".into());
+            }
+            requests.insert(request_id.clone(), RequestEntry {
+                participant: id.clone(),
+                text: text.to_string(),
+                stop: stop.clone(),
+                active,
+                done,
+            });
+        }
+        let message = room.accept_post(Speaker::Human, text, vec![id.clone()], true, commit)?;
+        let print_seq = message.seq;
+        sink(RoomEvent::MessageAdded { message });
+        let mut batch = self.batch(
+            vec![id],
+            false,
+            Some(0),
+            room.configs().into_iter().map(|c| c.id).collect(),
+            false,
+        );
+        batch.tickets[0].origin = Some((request_id, stop, false));
+        batch.access_override = Some(access);
+        batch.input_cutoff = Some(print_seq);
+        Ok(batch)
+    }
+    /// Only this request's flag changes; a subsequent same-agent turn is safe,
+    /// and cancelling a queued request never revokes an earlier active turn's
+    /// lifecycle lease.
     pub fn stop_request(&self, id: &ParticipantId, request_id: &str) -> &'static str {
         let requests = self.voice_requests.lock().unwrap();
         match requests.get(request_id) {
-            Some((by, _, _, _)) if by != id => "mismatch",
-            Some((_, _, _, done)) if done.load(Ordering::SeqCst) => "already-ended",
-            Some((_, _, stop, _)) => { if let Some(hook)=&self.turn_lifecycle {hook.revoke(Some(id));} stop.store(true, Ordering::SeqCst); "stopped" },
+            Some(entry) if &entry.participant != id => "mismatch",
+            Some(entry) if entry.done.load(Ordering::SeqCst) => "already-ended",
+            Some(entry) => {
+                entry.stop.store(true, Ordering::SeqCst);
+                if entry.active.load(Ordering::SeqCst) {
+                    if let Some(hook) = &self.turn_lifecycle {
+                        hook.revoke(Some(id));
+                    }
+                }
+                "stopped"
+            }
             None => "mismatch",
         }
     }
@@ -431,13 +544,15 @@ impl ConcurrentRoom {
                 unique.push(id);
             }
         }
-        Ok(self.batch(
+        let mut batch = self.batch(
             unique,
             true,
             hops.or(room.options().max_bot_hops),
             room.configs().into_iter().map(|c| c.id).collect(),
             room.answers_handle().load(Ordering::SeqCst),
-        ))
+        );
+        batch.input_cutoff = Some(room.transcript().last().map(|m| m.seq).unwrap_or(0));
+        Ok(batch)
     }
     fn batch(
         &self,
@@ -482,12 +597,17 @@ impl ConcurrentRoom {
             reply_decisions: false,
             runner_context: None,
             direct_request: None,
+            access_override: None,
+            input_cutoff: None,
+            hop_seqs: Vec::new(),
         }
     }
     pub fn stop(&self, id: Option<&ParticipantId>) {
         if let Some(hook)=&self.turn_lifecycle {hook.revoke(id);}
-        for (by, _, stop, done) in self.voice_requests.lock().unwrap().values() {
-            if (id.is_none() || id == Some(by)) && !done.load(Ordering::SeqCst) { stop.store(true, Ordering::SeqCst); }
+        for entry in self.voice_requests.lock().unwrap().values() {
+            if (id.is_none() || id == Some(&entry.participant)) && !entry.done.load(Ordering::SeqCst) {
+                entry.stop.store(true, Ordering::SeqCst);
+            }
         }
         let slots = self.slots.lock().unwrap();
         for (by, slot) in slots.iter() {
@@ -506,7 +626,9 @@ impl ConcurrentRoom {
             if batch.sequential {
                 for ticket in tickets {
                     let prepared = self.admit_writer(&ticket, &batch, &mut write_lease, None).await;
-                    next.extend(self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone()).await);
+                    let (ids, produced) = self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs).await;
+                    next.extend(ids);
+                    batch.hop_seqs.extend(produced);
                 }
             } else {
                 // Freeze idle participants' views before any reply in this
@@ -519,12 +641,13 @@ impl ConcurrentRoom {
                             // A queued bot can change access before its previous turn ends.
                             // Resolve its execution snapshot only after that FIFO wait.
                             ticket.previous.clone().now_or_never()?;
-                            room.request_for_capability(&ticket.id, batch.answers, batch.generated_ui).map(|(p, r)| {
-                                (p, r, room.transcript().len(), room.approvals_handle())
+                            room.request_for_turn(&ticket.id, batch.answers, batch.generated_ui, batch.access_override, batch.input_cutoff, &batch.hop_seqs).map(|(p, r, shown)| {
+                                (p, r, shown, room.approvals_handle())
                             })
                         })
                         .collect()
                 };
+                let mut wave_produced = Vec::new();
                 if self.write_gate.is_some() {
                     // Readers must not wait behind checkout admission. Writers
                     // keep roster order and share this batch's lease, without
@@ -532,39 +655,44 @@ impl ConcurrentRoom {
                     let (writers, readers): (Vec<_>, Vec<_>) = tickets.into_iter().zip(prepared).enumerate()
                         .partition(|(_, (_, prepared))| prepared.as_ref().is_none_or(|(participant, request, _, _)| {
                             request.access != Some(Access::Read)
-                                || (request.plan && participant.config().access != Access::Read)
+                                || (request.plan && batch.access_override != Some(Access::Read) && participant.config().access != Access::Read)
                         }));
                     let write_turns = async {
                         let mut ids = Vec::new();
                         for (index, (ticket, prepared)) in writers {
                             let prepared = self.admit_writer(&ticket, &batch, &mut write_lease, prepared).await;
-                            ids.push((index, self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone()).await));
+                            ids.push((index, self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs).await));
                         }
                         ids
                     };
                     let read_turns = futures::future::join_all(readers.into_iter().map(|(index, (ticket, prepared))| {
                         let batch = &batch;
                         async move {
-                            (index, self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone()).await)
+                            (index, self.run_one(ticket, prepared, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs).await)
                         }
                     }));
                     let (mut results, readers) = futures::join!(write_turns, read_turns);
                     results.extend(readers);
                     // Preserve roster order when scheduling subsequent bot hops.
                     results.sort_by_key(|(index, _)| *index);
-                    for (_, ids) in results { next.extend(ids); }
+                    for (_, (ids, produced)) in results {
+                        next.extend(ids);
+                        wave_produced.extend(produced);
+                    }
                 } else {
-                    for ids in futures::future::join_all(
+                    for (ids, produced) in futures::future::join_all(
                         tickets
                             .into_iter()
                             .zip(prepared)
-                            .map(|(t, p)| self.run_one(t, p, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone())),
+                            .map(|(t, p)| self.run_one(t, p, sink, batch.retain_write_lease.clone(), batch.write_owner.clone(), batch.retained_owner, batch.answers, batch.generated_ui, batch.reply_decisions, batch.runner_context.as_ref(), batch.direct_request.as_ref(), batch.client_message_id.clone(), batch.access_override, batch.input_cutoff, &batch.hop_seqs)),
                     )
                     .await
                     {
                         next.extend(ids);
+                        wave_produced.extend(produced);
                     }
                 }
+                batch.hop_seqs.extend(wave_produced);
             }
             batch.direct_request = None;
             let mut unique = Vec::new();
@@ -609,7 +737,7 @@ impl ConcurrentRoom {
         ticket.previous.clone().await;
         {
             let _slots = self.slots.lock().unwrap();
-            if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) || ticket.origin.as_ref().is_some_and(|(_, stop)| stop.load(Ordering::SeqCst)) { return prepared; }
+            if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) || ticket.origin.as_ref().is_some_and(|(_, stop, _)| stop.load(Ordering::SeqCst)) { return prepared; }
             ticket.slot.stop.store(false, Ordering::SeqCst);
         }
         // Admission and execution must use the same participant/access snapshot.
@@ -618,16 +746,16 @@ impl ConcurrentRoom {
             Some(prepared) => Some(prepared),
             None => {
                 let room = self.room.lock().await;
-                room.request_for_capability(&ticket.id, batch.answers, batch.generated_ui)
-                    .map(|(p, r)| (p, r, room.transcript().len(), room.approvals_handle()))
+                room.request_for_turn(&ticket.id, batch.answers, batch.generated_ui, batch.access_override, batch.input_cutoff, &batch.hop_seqs)
+                    .map(|(p, r, shown)| (p, r, shown, room.approvals_handle()))
             }
         };
         let should_admit = prepared.as_ref().is_some_and(|(participant, request, _, _)| {
             request.access != Some(Access::Read)
-                || (request.plan && participant.config().access != Access::Read)
+                || (request.plan && batch.access_override != Some(Access::Read) && participant.config().access != Access::Read)
         });
         if lease.is_some() || !should_admit { return prepared; }
-        let stop = ticket.origin.as_ref().map(|(_,stop)| stop.clone()).unwrap_or_else(|| ticket.slot.stop.clone());
+        let stop = ticket.origin.as_ref().map(|(_, stop, _)| stop.clone()).unwrap_or_else(|| ticket.slot.stop.clone());
         // Cancellation while queued removes the waiter; never reduce access to Read.
         let acquired = if batch.retained_owner {
             gate.acquire_retained(batch.write_owner.clone(), stop).await
@@ -658,18 +786,36 @@ impl ConcurrentRoom {
         runner_context: Option<&(String, bool)>,
         direct_request: Option<&(ParticipantId, String, usize)>,
         client_message_id: Option<String>,
-    ) -> Vec<ParticipantId> {
-        let request_stop = ticket.origin.as_ref().map(|(_, stop)| stop.clone()).unwrap_or_else(|| ticket.slot.stop.clone());
+        access_override: Option<Access>,
+        input_cutoff: Option<usize>,
+        hop_seqs: &[usize],
+    ) -> (Vec<ParticipantId>, Vec<usize>) {
+        let request_stop = ticket.origin.as_ref().map(|(_, stop, _)| stop.clone()).unwrap_or_else(|| ticket.slot.stop.clone());
         let tagged = |event: RoomEvent| {
             sink(event.clone());
-            if let Some((request_id, _)) = &ticket.origin {
+            if let Some((request_id, _, _)) = &ticket.origin {
                 sink(RoomEvent::VoiceEvent { client_turn_id: request_id.clone(), id: ticket.id.clone(), event: Box::new(event) });
             }
         };
         let sink: Sink<'_> = &tagged;
-        struct Completed(Option<Arc<AtomicBool>>);
-        impl Drop for Completed { fn drop(&mut self) { if let Some(done) = &self.0 { done.store(true, Ordering::SeqCst); } } }
-        let _completed = Completed(ticket.origin.as_ref().and_then(|(key, _)| self.voice_requests.lock().unwrap().get(key).map(|(_,_,_,done)| done.clone())));
+        struct Completed(Option<(Arc<AtomicBool>, Arc<AtomicBool>)>);
+        impl Drop for Completed {
+            fn drop(&mut self) {
+                if let Some((active, done)) = &self.0 {
+                    active.store(false, Ordering::SeqCst);
+                    done.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        let request_flags = ticket.origin.as_ref().and_then(|(key, _, _)| {
+            self.voice_requests
+                .lock()
+                .unwrap()
+                .get(key)
+                .map(|entry| (entry.active.clone(), entry.done.clone()))
+        });
+        let request_active = request_flags.as_ref().map(|(active, _)| active.clone());
+        let _completed = Completed(request_flags);
         let ready = ticket.previous.clone().now_or_never().is_some();
         let prepared = if ready {
             prepared
@@ -691,26 +837,39 @@ impl ConcurrentRoom {
         if cancelled {
             // Notify outside the slot lock, while this ticket still owns FIFO.
             sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let (participant, mut request, shown, desk) = if let Some(prepared) = prepared {
             prepared
         } else {
             let room = self.room.lock().await;
-            let Some((participant, request)) = room.request_for_capability(&ticket.id, answers, generated_ui) else {
+            let Some((participant, request, shown)) = room.request_for_turn(&ticket.id, answers, generated_ui, access_override, input_cutoff, hop_seqs) else {
                 // Even a canceled/removed turn owns a recipient reservation.
                 // Release it before dropping the ticket, so clients can safely
                 // dispatch the next turn without relying on unversioned Idle.
                 sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             };
             (
                 participant,
                 request,
-                room.transcript().len(),
+                shown,
                 room.approvals_handle(),
             )
         };
+        if access_override == Some(Access::Read)
+            && matches!(participant.config().backend, crate::Backend::Cli { .. })
+        {
+            sink(RoomEvent::Failed {
+                id: ticket.id.clone(),
+                error: format!(
+                    "Agent '{}' uses a custom command and cannot enforce Read access in print mode.",
+                    participant.config().display_name
+                ),
+            });
+            sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
+            return (Vec::new(), Vec::new());
+        }
         if let Some((context, read_only)) = runner_context {
             request.system.push_str("\n\n");
             request.system.push_str(context);
@@ -842,21 +1001,33 @@ impl ConcurrentRoom {
         if let Some(hook) = &self.turn_start {
             hook.before_turn(&ticket.id).await;
             // Stopped while the host worked: the turn never starts.
-            if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) {
+            if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
+                || (ticket.origin.is_some() && request_stop.load(Ordering::SeqCst))
+            {
                 drop(editor);
                 sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
-                return Vec::new();
+                return (Vec::new(), Vec::new());
+            }
+        }
+        if let Some(active) = &request_active {
+            active.store(true, Ordering::SeqCst);
+            if request_stop.load(Ordering::SeqCst) {
+                drop(editor);
+                sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
+                return (Vec::new(), Vec::new());
             }
         }
         let effective_access = if request.plan { Access::Read } else { request.access.unwrap_or(participant.config().access) };
         let _turn_lease = if let Some(hook) = &self.turn_lifecycle {
             hook.start(&ticket.id, &mut request, effective_access).await
         } else { None };
-        if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) {
+        if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
+            || (ticket.origin.is_some() && request_stop.load(Ordering::SeqCst))
+        {
             sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
-        if ticket.origin.is_some() { request.system.push_str("\nThis is a voice call. Begin with a concise speakable sentence. End with a short plain-language result. Keep code in the thread.\n"); }
+        if ticket.origin.as_ref().is_some_and(|(_, _, is_voice)| *is_voice) { request.system.push_str("\nThis is a voice call. Begin with a concise speakable sentence. End with a short plain-language result. Keep code in the thread.\n"); }
         if reply_decisions && ticket.origin.is_none() && runner_context.is_none() {
             request.system.push('\n');
             request.system.push_str(if effective_access == Access::Full {
@@ -961,6 +1132,7 @@ impl ConcurrentRoom {
         desk.reject_for(&ticket.id);
         room.record_changes(changes.into_inner().unwrap());
         room.set_reply_client_message(client_message_id);
+        let before_len = room.transcript().len();
         let next = if cancelled {
             desk.reject_for(&ticket.id);
             if let Ok(reply) = outcome {
@@ -972,12 +1144,13 @@ impl ConcurrentRoom {
         } else {
             room.settle(&ticket.id, shown, outcome, sink)
         };
+        let produced = room.transcript()[before_len..].iter().map(|m| m.seq).collect();
         room.set_reply_client_message(None);
         drop(editor);
         sink(RoomEvent::ParticipantIdle {
             id: ticket.id.clone(),
         });
-        next
+        (next, produced)
     }
 }
 

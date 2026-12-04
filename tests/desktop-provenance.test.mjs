@@ -218,6 +218,10 @@ test('remote device management reaches the host while local Mac grants require a
   // Search Deck: this Mac signs for its own daemon; a remote machine checks the connection itself.
   assert.equal(mod.needsAttestation('search_open', false), true);
   assert.equal(mod.needsAttestation('search_open', true), false);
+  for (const cmd of ['project_triage_queue','project_triage_diff','project_triage_review','project_triage_feedback']) {
+    assert.equal(mod.needsAttestation(cmd, false), true);
+    assert.equal(mod.needsAttestation(cmd, true), false);
+  }
   // The grant is the connection, so the searches themselves carry no receipt anywhere.
   for (const cmd of ['search', 'search_cancel']) for (const remote of [false, true]) assert.equal(mod.needsAttestation(cmd, remote), false, cmd);
   assert.equal(mod.needsAttestation('room_create', true), false);

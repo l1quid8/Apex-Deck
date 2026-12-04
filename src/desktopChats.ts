@@ -18,6 +18,7 @@ import { DESKTOP_PROMOTES_KEY, parseAbandon, promoteHolds, promoteKey, promoteRe
 import { createChatDeliveryRpc } from "./phone/phoneChatDelivery.ts";
 import { watchChatDelivery } from "./phone/chatDeliveryWatch.ts";
 import { LOCAL_HOST_NAME } from "./hostFacts.ts";
+import { splitTldr } from "./tldr.ts";
 
 export const DESKTOP_CHAT_DELIVERY_KEY = "apex-deck.desktop-chat-delivery";
 export const OPEN_CHAT_KEY = "apex-deck.desktop-open-chat";
@@ -364,8 +365,12 @@ export function useDesktopChats({ machines, backendOf, connectionOf, onError, st
       // A new human Send is explicit permission to leave this room's Trash hold.
       deliveryRef.current?.holds?.resume(row.hostId,row.id);
       const messageId = delivery.enqueue(id, text, []);
-      // A new chat takes its name from its first message, as a Work thread does.
-      if (row.title === "New chat" && online(row.hostId)) api.updateMeta(row, { title: chatTitle(text) }).catch(() => {});
+      // Optimistically preview a local title while the host commits the instant
+      // title and upgrades it to an AI short title via thread-catalog-changed.
+      if (row.title === "New chat" && !row.titleExplicit) {
+        const preview = chatTitle(splitTldr(text).text);
+        if (preview !== "New chat") upsert(row.hostId, null, { ...row, title: preview });
+      }
       delivery.send(id, messageId).catch((error) => live.current.onError(words(error)));
     },
     retry(row, messageId) {

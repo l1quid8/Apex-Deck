@@ -119,6 +119,8 @@ pub struct ChatRoomMeta {
     #[serde(default)]
     pub title_managed: bool,
     #[serde(default)]
+    pub title_auto: bool,
+    #[serde(default)]
     pub archive_managed: bool,
     #[serde(default)]
     pub title: String,
@@ -1269,8 +1271,11 @@ impl Store {
         chat.promote_request = intent.request.clone();
         chat.abandoned_promotes.clear();
         chat.updated_at = chat.updated_at.max(now);
+        let promoted_titled = !crate::thread_titles::is_placeholder_title(&intent.title);
         let work_meta = ChatRoomMeta {
             title: intent.title.clone(),
+            title_managed: promoted_titled && (chat.title_managed || !chat.title_auto),
+            title_auto: promoted_titled && !chat.title_managed && chat.title_auto,
             updated_at: now,
             promoted_from: Some(source.to_owned()),
             profiles,
@@ -1407,6 +1412,33 @@ impl Store {
         self.update_chat_meta_checked(id, expected, None, f)
     }
 
+    /// Conditionally mutate a room's catalog metadata under the store write lock.
+    /// Returns `Ok(None)` without bumping `metadata_revision` or writing disk when
+    /// the room does not exist or `f` reports no change.
+    pub(crate) fn try_update_chat_meta(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut ChatRoomMeta) -> bool,
+    ) -> Result<Option<ChatRoomMeta>, String> {
+        let _guard = self.writes.lock().unwrap();
+        self.require_room_not_deleted(id)?;
+        if self.room(id)?.is_none() {
+            return Ok(None);
+        }
+        let mut metas = self.chat_metas_held()?;
+        let mut meta = metas.get(id).cloned().unwrap_or_default();
+        if !f(&mut meta) {
+            return Ok(None);
+        }
+        meta.metadata_revision = meta
+            .metadata_revision
+            .checked_add(1)
+            .ok_or("Thread metadata revision exhausted.")?;
+        metas.insert(id.into(), meta.clone());
+        self.write_held(&self.root.join("chat-meta-v1.json"), &metas)?;
+        Ok(Some(meta))
+    }
+
     pub(crate) fn update_chat_meta_checked(
         &self, id: &str, expected: Option<u64>, expected_created_room: Option<&str>, f: impl FnOnce(&mut ChatRoomMeta),
     ) -> Result<ChatRoomMeta, String> {
@@ -1479,7 +1511,7 @@ impl Store {
                 .max()
                 .unwrap_or(0);
             let updated_at = meta.updated_at.max(last_msg_at);
-            let title_explicit=meta.title_managed&&!meta.title.trim().is_empty();
+            let title_explicit = (meta.title_managed || meta.title_auto) && !meta.title.trim().is_empty();
             let title = if meta.title.trim().is_empty() {
                 "New chat".to_string()
             } else {

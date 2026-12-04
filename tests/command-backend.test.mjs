@@ -37,6 +37,30 @@ test('backend capability checks follow the current host without sending probe co
   assert.equal(commandBackend(recording(), stubShell()).supports('assistant_workspace_v4'), false);
 });
 
+test('mixed-version host returns its cached tools and explains an unsupported live refresh', async () => {
+  const transport = recording();
+  const calls = [];
+  const servers = [{ token: 'calendar', label: 'Calendar', aliases: [] }];
+  transport.call = async cmd => {
+    calls.push(cmd);
+    if (cmd === 'list_tool_servers') return servers;
+    throw new Error(`unknown variant \`${cmd}\`, expected one of \`session_load\`, \`room_post\``);
+  };
+  const backend = commandBackend(transport, stubShell());
+  assert.deepEqual(await backend.toolInventory('r', 'a'), { servers, checked_at_ms: null, source: 'none' });
+  await assert.rejects(backend.refreshToolServers('r', 'a'), {
+    message: 'Update the Apex Deck service on this host to refresh tools.'
+  });
+  assert.deepEqual(calls, ['tool_inventory', 'list_tool_servers', 'refresh_tool_servers']);
+  transport.call = async () => { throw new Error('Tool inventory is not loaded yet. Send a message to load tools.'); };
+  assert.deepEqual(await commandBackend(transport, stubShell()).listToolServers('r', 'a'), []);
+  const failure = new Error('Provider timed out');
+  transport.call = async () => { throw failure; };
+  const offline = commandBackend(transport, stubShell());
+  await assert.rejects(offline.toolInventory('r', 'a'), error => error === failure);
+  await assert.rejects(offline.refreshToolServers('r', 'a'), error => error === failure);
+});
+
 const options = { policy: 'mention', max_bot_hops: 3 };
 const participant = { id: 'p', display_name: 'P', backend: { kind: 'scripted', lines: [] } };
 const rule = { kind: 'command', command: 'ls' };
@@ -63,6 +87,8 @@ const COMMANDS = [
   ['roomPostTo', ['r','hello',['p'],false,{client_turn_id:'v1',max_bot_hops:0}], 'room_post_to', {id:'r',text:'hello',targets:['p'],interactive_answers:false,client_turn_id:'v1',max_bot_hops:0}],
   ['roomState', ['r'], 'room_state', { id: 'r' }],
   ['listToolServers', ['r', 'a'], 'list_tool_servers', { room: 'r', agent: 'a' }],
+  ['toolInventory', ['r', 'a'], 'tool_inventory', { room: 'r', agent: 'a' }],
+  ['refreshToolServers', ['r', 'a'], 'refresh_tool_servers', { room: 'r', agent: 'a' }],
   ['detectAgents', [], 'agents_detect', undefined],
   ['sessionLoad', [], 'session_load', undefined],
   ['sessionSave', [{ version: 1 }], 'session_save', { session: { version: 1 } }],

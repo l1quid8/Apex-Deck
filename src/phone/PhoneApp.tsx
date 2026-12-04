@@ -27,6 +27,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { botChangeGate, botSendGate } from "../phoneBots";
 import { AppearanceSettings } from "../AppearanceSettings";
 import { MachinePage } from "./MachinePage";
+import { PhoneCodeReview, PhoneMore } from "./PhoneCodeReview";
 import { PhoneAppPermissionsScreen, PhoneComputerUseScreen, usePhoneComputerStatus } from "./ComputerUseSettings";
 import { defaultAppearanceSettings, type AppearanceSettings as AppearanceState } from "../themes";
 import { applyPhoneTheme, loadPhoneAppearance, savePhoneAppearance, loadPhoneChipStyle, savePhoneChipStyle } from "./appearance";
@@ -183,7 +184,7 @@ const CREW_KEY = "apex-deck.phone.crew.v1";
 const OPEN_KEY = "apex-deck.phone.openThreads.v1";
 const NEW_THREAD: RoomOptions = { policy: "mention", max_bot_hops: null };
 
-type Tab = "tasks" | "threads" | "agents" | "code" | "library" | "machines" | "machine" | "computer" | "app-permissions" | "settings" | "appearance" | "log";
+type Tab = "more" | "review" | "tasks" | "threads" | "agents" | "code" | "library" | "machines" | "machine" | "computer" | "app-permissions" | "settings" | "appearance" | "log";
 type Draft = { text: string; files: ComposerAttachment[] };
 /** A message on its way, as it was in the box: its text and files, and the quotes with their Send to. */
 type QueuedDraft = { draft: Draft; quotes: ReplyQuote[]; inBox: boolean; imageWarning?: string; failed?: boolean };
@@ -259,7 +260,7 @@ type Browse = {
 
 const emptyDraft = (): Draft => ({ text: "", files: [] });
 const words = (error: unknown) => String(error).replace(/^Error: /, "");
-const tabName = (tab: Tab) => tab[0].toUpperCase() + tab.slice(1);
+const tabName = (tab: Tab) => tab === "review" ? "Code Review" : tab[0].toUpperCase() + tab.slice(1);
 /** ageWords says "now" for under a minute, which takes no "ago". */
 const activeWords = (age: string) => age === "now" ? "Active now" : `Active ${age} ago`;
 const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
@@ -1142,6 +1143,28 @@ export function PhoneApp() {
   // Each machine is asked for its list when it comes online and whenever the person is back on the list.
   // Any paired level may list; a phone limited to some threads gets only those from the machine.
   const chatHostsKey = hosts.filter((host) => rightsOf(host.machine.id).list && linkOf(host.machine.id)?.status === "online").map((host) => host.machine.id).join("\n");
+  // Always subscribe to host thread-catalog-changed events (even while a thread is open)
+  // so host auto-titles, AI title upgrades, and renames from other devices appear live.
+  useEffect(() => {
+    const ids = chatHostsKey ? chatHostsKey.split("\n") : [];
+    if (ids.length === 0) return;
+    let live = true;
+    const timers = new Map<string, number>();
+    const soon = (hostId: string) => {
+      if (!live || timers.has(hostId)) return;
+      timers.set(hostId, window.setTimeout(() => { timers.delete(hostId); if (live) refreshChats(hostId).catch(() => {}); }, 150));
+    };
+    const stops: (() => void)[] = [];
+    for (const hostId of ids) {
+      const host = phoneHost(hostId);
+      if (!host?.backend.onThreadCatalogChanged) continue;
+      void host.backend.onThreadCatalogChanged(() => { soon(hostId); })
+        .then((stop) => { if (live) stops.push(stop); else stop(); })
+        .catch(() => {});
+    }
+    return () => { live = false; timers.forEach((id) => clearTimeout(id)); stops.forEach((stop) => stop()); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatHostsKey]);
   useEffect(() => {
     if (openId !== null) return;
     const ids = chatHostsKey ? chatHostsKey.split("\n") : [];
@@ -1532,6 +1555,35 @@ export function PhoneApp() {
   /** Change one saved thread on the Mac. */
   function patchPane(id: string, change: (pane: Pane) => Pane) {
     saveSession((current) => ({ ...current, panes: current.panes.map((item) => item.id === id ? change(item) : item) })).catch((error) => setNotice(words(error)));
+  }
+
+  /** Rename a Work thread on both its owning host (marking the title manual) and the Mac session. */
+  async function renameWorkPane(pane: Pane, title: string) {
+    const workspace = workspaces.find((item) => item.id === pane.workspaceId) ?? null;
+    const hostId = (pane as Pane & { hostId?: string }).hostId ?? (workspace ? workspaceHost(workspace) : "local");
+    const host = phoneHost(hostId);
+    const applyLocal = (updater: (item: Pane) => Pane) => {
+      const current = sessionRef.current;
+      if (!current) return;
+      const next = { ...current, panes: current.panes.map((item) => item.id === pane.id ? updater(item) : item) };
+      sessionRef.current = next;
+      setSession(next);
+      try { localStorage.setItem(SESSION_KEY, JSON.stringify(next)); } catch { /* memory still updates */ }
+    };
+    applyLocal((item) => ({ ...item, title, hostTitlePending: title }));
+    try {
+      if (host && host.supports("chat_rooms") && toLink(host.connection.get().status) === "online") {
+        await host.backend.call("chat_update_meta", { id: pane.id, title });
+        await refreshChats(hostId).catch(() => {});
+      }
+      await saveSession((current) => ({
+        ...current,
+        panes: current.panes.map((item) => item.id === pane.id ? { ...item, title, hostTitlePending: undefined } : item),
+      }));
+    } catch (error) {
+      applyLocal((item) => ({ ...item, title: pane.title, hostTitlePending: undefined }));
+      setNotice(words(error));
+    }
   }
 
   // ---- Agents: created and changed from the Agents tab, saved to the same list the Mac's Agents page reads.
@@ -2791,7 +2843,8 @@ export function PhoneApp() {
   // Settings and Machines sit above a tab, so the tab they were opened from stays lit.
   const inMachinesFlow = tab === "machines" || tab === "machine" || tab === "computer" || tab === "app-permissions";
   const shownTab = inMachinesFlow ? machinesReturn.current : tab;
-  const litTab = shownTab === "settings" || shownTab === "appearance" || shownTab === "log" ? settingsReturn.current : shownTab;
+  const returnTab = shownTab === "settings" || shownTab === "appearance" || shownTab === "log" ? settingsReturn.current : shownTab;
+  const litTab = returnTab === "library" || returnTab === "review" ? "more" : returnTab;
   const selectedMachine = selectedMachineId ? machines.find((item) => item.id === selectedMachineId) ?? null : null;
   const selectedHost = selectedMachine ? phoneHost(selectedMachine.id) : null;
   const selectedLink = selectedMachine ? linkOf(selectedMachine.id) : null;
@@ -2929,8 +2982,14 @@ export function PhoneApp() {
     setDrafts((all) => ({ ...all, [id]: { text: (all[id]?.text ?? "") === sent.text ? "" : all[id]?.text ?? "", files: [] } }));
     if (sentQuotes.length) setQuotes((all) => ({ ...all, [id]: (all[id] ?? []).filter((quote) => !sentQuotes.includes(quote)) }));
     setNotice("");
-    // A new chat takes its name from its first message, as a Work thread does.
-    if (row.title === "New chat" && chatOnline) updateChatMeta(row, { title: chatTitle(sent.text) }).catch(() => {});
+    // Optimistically preview a local title while the host commits the instant
+    // title and upgrades it to an AI short title via thread-catalog-changed.
+    if (row.title === "New chat" && !row.titleExplicit) {
+      const preview = chatTitle(sent.text);
+      if (preview !== "New chat") {
+        setCatalog((current) => withRoom(current, row.hostId, chatMachine(row.hostId).name, { ...row, title: preview }));
+      }
+    }
     delivery.send(chatId, messageId).catch((error) => setNotice(words(error)));
   }
   return (
@@ -2950,6 +3009,8 @@ export function PhoneApp() {
               ? <BackButton label={tabName(settingsReturn.current)} onClick={() => setTab(settingsReturn.current)} />
               : tab === "machines"
               ? <BackButton label={tabName(machinesReturn.current)} onClick={() => { setOpenId(null); setSheet(null); setTab(machinesReturn.current); }} />
+              : tab === "library" || tab === "review"
+              ? <BackButton label="More" onClick={() => setTab("more")} />
               : tab === "code" && terminalViewing
               ? <BackButton label="Code" onClick={() => setTerminalHomeSignal((n) => n + 1)} />
               : <h1 className="ph-large"><img className="ph-mark" src="/branding/mark.svg" alt="" width="26" height="26" />{tabName(tab)}</h1>}
@@ -3149,6 +3210,16 @@ export function PhoneApp() {
             }).catch(error => setNotice(words(error))); }}
             onOpenProject={(row, project) => { const target = assistantProjects.find(item => item.workspace.id === project.workspaceId && item.workspace.path === project.cwd && workspaceHost(item.workspace) === row.routeHostId); if (target) setAssistantWorkspaceId(target.workspace.id); }}
             onCreateWorkerThread={(row, project, profile) => { if (!row.assistant) return Promise.reject(new Error('This task has no assistant owner.')); return createPhoneTaskWorker(project, profile, row.assistant); }} onOpenThread={(row, id) => { setOpenHost(row.routeHostId); setOpenId(id); setTab("threads"); }} />
+        ) : tab === "more" ? (
+          <PhoneMore hosts={hosts.filter(host => linkOf(host.machine.id)?.status === "online")} workspaces={workspaces} covered={covered} onOpen={setTab} />
+        ) : tab === "review" ? (
+          <PhoneCodeReview hosts={hosts.filter(host => linkOf(host.machine.id)?.status === "online")} workspaces={workspaces} covered={covered}
+            onClose={() => setTab("more")} onOpenRoom={(hostId, roomId) => {
+              setOpenHost(hostId);
+              setOpenId(roomId);
+              setTab("threads");
+              void refreshChats(hostId).catch(error => setNotice(words(error)));
+            }} />
         ) : tab === "settings" ? (
           <main className="ph-content" inert={covered}>
             <h2>Settings</h2>
@@ -3303,8 +3374,8 @@ export function PhoneApp() {
         )}
         <PhoneCallBar who={callWho} last={inChat} hidden={inChat && phoneVoice.controller.getState().scope?.roomId===openPane?.id} voice={phoneVoice} onOpen={(host,room)=>{setTab("threads");setOpenHost(host);setOpenId(room);}} />
         {!inChat && <nav className="ph-tabs" aria-label="Sections" inert={covered}>
-          {([[Command, "Agents", "agents"], [Terminal, "Code", "code"], [MessageSquare, "Threads", "threads"], [CheckCircle, "Tasks", "tasks"], [Folder, "Library", "library"]] as const).map(([Icon, label, item]) => (
-            <button key={item} type="button" className={litTab === item ? "on" : ""} aria-current={tab === item ? "page" : undefined} aria-label={item === "code" ? "Code. Hold to switch terminals." : undefined} onPointerDown={item === "code" ? () => { codeHeld.current = false; if (codeHoldTimer.current) clearTimeout(codeHoldTimer.current); codeHoldTimer.current = setTimeout(() => { codeHeld.current = true; setTab("code"); setOpenId(null); setTerminalSwitcherOpen(true); }, 500); } : undefined} onPointerUp={item === "code" ? () => { if (codeHoldTimer.current) clearTimeout(codeHoldTimer.current); codeHoldTimer.current = null; } : undefined} onPointerLeave={item === "code" ? () => { if (codeHoldTimer.current) clearTimeout(codeHoldTimer.current); codeHoldTimer.current = null; } : undefined} onClick={() => { if (item === "code") { if (codeHeld.current) { codeHeld.current = false; return; } if (tab === "code") setTerminalResumeSignal((n) => n + 1); } setTab(item); if (item === "threads") { setOpenId(null); } }}>
+          {([[Command, "Agents", "agents"], [Terminal, "Code", "code"], [MessageSquare, "Threads", "threads"], [CheckCircle, "Tasks", "tasks"], [More, "More", "more"]] as const).map(([Icon, label, item]) => (
+            <button key={item} type="button" className={litTab === item ? "on" : ""} aria-current={litTab === item ? "page" : undefined} aria-label={item === "code" ? "Code. Hold to switch terminals." : undefined} onPointerDown={item === "code" ? () => { codeHeld.current = false; if (codeHoldTimer.current) clearTimeout(codeHoldTimer.current); codeHoldTimer.current = setTimeout(() => { codeHeld.current = true; setTab("code"); setOpenId(null); setTerminalSwitcherOpen(true); }, 500); } : undefined} onPointerUp={item === "code" ? () => { if (codeHoldTimer.current) clearTimeout(codeHoldTimer.current); codeHoldTimer.current = null; } : undefined} onPointerLeave={item === "code" ? () => { if (codeHoldTimer.current) clearTimeout(codeHoldTimer.current); codeHoldTimer.current = null; } : undefined} onClick={() => { if (item === "code") { if (codeHeld.current) { codeHeld.current = false; return; } if (tab === "code") setTerminalResumeSignal((n) => n + 1); } setTab(item); if (item === "threads") { setOpenId(null); } }}>
               <Icon size={21} />{label}{item === "tasks" && taskAttention && <i className="ph-tabs-amber-dot" aria-label="Tasks need you" />}{item === "code" && terminalNeedsAnswer && <i className="ph-tabs-amber-dot" />}
             </button>
           ))}
@@ -3626,7 +3697,7 @@ export function PhoneApp() {
         })()}
         {menu?.kind === "rename" && menuPane && (
           <Sheet title="Rename thread" onClose={() => setMenu(null)}>
-            <form onSubmit={(event) => { event.preventDefault(); const title = menu.text.trim(); if (!title) return; patchPane(menu.id, (item) => ({ ...item, title })); setMenu(null); }}>
+            <form onSubmit={(event) => { event.preventDefault(); const title = menu.text.trim(); if (!title) return; void renameWorkPane(menuPane, title); setMenu(null); }}>
               <label className="ph-label">Thread title<input value={menu.text} autoFocus onChange={(event) => setMenu({ ...menu, text: event.target.value })} /></label>
               <button type="submit" className="primary ph-wide" disabled={!menu.text.trim()}>Save</button>
               <button type="button" className="ph-plain ph-wide" onClick={() => setMenu(null)}>Cancel</button>

@@ -38,7 +38,7 @@ import { pinSource, pinText, pinsBefore, pinsAfterClear } from "./messagePins";
 import { CURATE_WORKING, curateNotice, failedNotice, isCurating, isSealed, noteLines, noteTitle, undoNotice, withCurationNotes } from "./curationNotes";
 import { REPLY_POLICIES } from "./ReplyPolicyPicker";
 import { BotSettings } from "./BotSettings";
-import type { AllowedRule, Curation, NextStep, PlanRun, PlanWindow, RevertPlan, Speaker, ThreadStatus, ToolServer } from "./types";
+import type { AllowedRule, Curation, NextStep, PlanRun, PlanWindow, RevertPlan, Speaker, ThreadStatus, ToolInventorySource, ToolServer } from "./types";
 import { resolveMessage, type MessageTarget } from "./globalSearch.ts";
 import { QuickResets } from "./PlanResets";
 import { ArtifactButton, type CodeChoice } from "./ArtifactButton";
@@ -85,7 +85,7 @@ import { ProviderLogo } from "./providerLogos";
 import { DeckIcon } from "./DeckIcon";
 import { ReadAloudAction } from "./ReadAloudAction.tsx";
 import { Avatar, type Refills } from "./Avatar";
-import { contextLevel, resetTooltip, contextLine, isLow, liveWindows, percent, planLevel, planLine, shortCount, spendLine, tokenLine, windowLabel, type Levels } from "./battery";
+import { contextLevel, countdown, resetLabel, resetTooltip, contextLine, isLow, liveWindows, percent, planLevel, planLine, shortCount, spendLine, tokenLine, windowLabel, type Levels } from "./battery";
 import { CompactIcon, TokenIcon, UsageRing } from "./QuickControls";
 import { AGENT_LABEL, chipDescription, foldedFor, levelsShown, saveFolded, type ChipParts } from "./botChip";
 import { planOf, usePlans } from "./plans";
@@ -173,6 +173,7 @@ export interface PlanFeed {
 
 import { composeWire } from "./wireText";
 import { Unsent } from "./turnQueue";
+import { ParticipantPause, QueueRowResume } from "./QueueResumeControls";
 import type { PendingFile, QueueRef, ThreadSendApi } from "./threadSendApi";
 
 interface Props {
@@ -1194,7 +1195,14 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       activity.current(pane.id);
       const heardId = heardFrom(event);
       if (heardId) heard.current.set(heardId, Date.now());
-      if (event.type === "tool_servers") { setServerErrors(errors => { const next = {...errors}; delete next[event.id]; return next; }); setServerLists(lists => ({...lists, [event.id]: event.servers})); return; }
+      if (event.type === "tool_servers") {
+        inventoryVersions.current.set(event.id, (inventoryVersions.current.get(event.id) ?? 0) + 1);
+        setServerErrors(errors => { const next = {...errors}; delete next[event.id]; return next; });
+        setServerLists(lists => ({...lists, [event.id]: event.servers}));
+        setServerCheckedAt(times => ({...times, [event.id]: Date.now()}));
+        setServerSources(sources => ({...sources, [event.id]: "live"}));
+        return;
+      }
       switch (event.type) {
         case "participants_changed":
           setParticipants(event.participants);
@@ -1910,17 +1918,23 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const steerQueued = (item: ParticipantMessage) => void turnQueue.steerQueued(item.id);
   /** Steer, asking first unless this thread or Settings says not to. */
   const askToSteer = (item: ParticipantMessage) => {
+    if (!turnQueue.canSteerQueued(item)) return;
     if (steerAsks(confirmSteer, steerChoice)) setSteerAsking(item.id);
     else steerQueued(item);
   };
   const answerSteer = (item: ParticipantMessage, answer: SteerAnswer) => {
-    const result = steerAnswer(answer);
     setSteerAsking(null);
+    if (!turnQueue.canSteerQueued(item)) return;
+    const result = steerAnswer(answer);
     if (result.thread) chooseSteer(result.thread);
     if (result.confirmSteer !== undefined) onConfirmSteer?.(result.confirmSteer);
     if (result.steer) steerQueued(item);
   };
-  useEffect(() => { if (steerAsking !== null && !queued.some((item) => item.id === steerAsking)) setSteerAsking(null); }, [queued, steerAsking]);
+  useEffect(() => {
+    if (steerAsking !== null && !queued.some(item => item.id === steerAsking && turnQueue.canSteerQueued(item))) {
+      setSteerAsking(null);
+    }
+  }, [queued, steerAsking, turnQueue]);
   /** The queued message being edited in the transcript. */
   const [editingQueued, setEditingQueued] = useState<number | null>(null);
   /** When the round button last flipped between Send and Stop; clicks right after are ignored. */
@@ -2752,6 +2766,10 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   }, [headSlot, countsSlot]);
 
   const [serverLists, setServerLists] = useState<Record<string, ToolServer[]>>({});
+  const [serverCheckedAt, setServerCheckedAt] = useState<Record<string, number | null>>({});
+  const [serverSources, setServerSources] = useState<Record<string, ToolInventorySource>>({});
+  const inventoryVersions = useRef(new Map<string, number>());
+  const [serverRefreshing, setServerRefreshing] = useState(false);
   const [serverErrors, setServerErrors] = useState<Record<string, string>>({});
   const outgoing = replies.length ? replyText(text, replies, participants) : text;
   const routeRequest = useMemo(() => ({ backend, room: pane.id, outgoing, sticky: stickyFor(outgoing, queued) }),
@@ -2777,16 +2795,60 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     policy: options.policy,
   });
   const copy = composerCopy(busy, participants.length === 0, { quoting: replies.length > 0, to: recipient, tldr, plan: planOn });
-  const serverMenuOpen = findTrigger(text, caret)?.kind === "server";
+  const inventoryAvailable = backend.demo || backend.supports?.("tool_inventory_v1") === true;
   useEffect(() => {
     if (!ready || talkOnly) return;
-    let live = true;
-    setServerLists({}); setServerErrors({});
-    for (const p of participants) backend.listToolServers(pane.id, p.id).then(names => {
-      if (live) setServerLists(lists => ({...lists, [p.id]: names}));
-    }).catch(error => { if (live) setServerErrors(errors => ({...errors, [p.id]: String(error)})); });
-    return () => { live = false; };
-  }, [backend, pane.id, ready, participants, serverMenuOpen]);
+    const versions = new Map<string, number>();
+    inventoryVersions.current = versions;
+    setServerLists({});
+    setServerCheckedAt({});
+    setServerSources({});
+    setServerErrors({});
+    setServerRefreshing(false);
+    for (const p of participants) {
+      const fetchInventory = inventoryAvailable && backend.toolInventory
+        ? backend.toolInventory(pane.id, p.id)
+        : backend.listToolServers(pane.id, p.id).then(servers => ({servers, checked_at_ms: null, source: "none" as const}));
+      const current = () => inventoryVersions.current === versions && !versions.has(p.id);
+      fetchInventory.then(inv => {
+        if (!current()) return;
+        setServerLists(lists => ({...lists, [p.id]: inv.servers}));
+        setServerCheckedAt(times => ({...times, [p.id]: inv.checked_at_ms}));
+        setServerSources(sources => ({...sources, [p.id]: inv.source}));
+      }).catch(error => { if (current()) setServerErrors(errors => ({...errors, [p.id]: String(error)})); });
+    }
+    return () => { inventoryVersions.current = new Map(); };
+  }, [backend, pane.id, ready, talkOnly, participants, inventoryAvailable]);
+  const refreshTargets = participants.filter(p => p.backend.kind === "agent" &&
+    (p.backend.tool === "claude_code" || p.backend.tool === "codex"));
+  const canRefreshTools = inventoryAvailable && !!backend.refreshToolServers && refreshTargets.length > 0;
+  const refreshTools = () => {
+    if (!canRefreshTools || serverRefreshing) return;
+    const versions = inventoryVersions.current;
+    setServerRefreshing(true);
+    setServerErrors({});
+    void Promise.allSettled(refreshTargets.map(async p => {
+      const version = (versions.get(p.id) ?? 0) + 1;
+      versions.set(p.id, version);
+      const current = () => inventoryVersions.current === versions && versions.get(p.id) === version;
+      try {
+        const inv = await backend.refreshToolServers!(pane.id, p.id);
+        if (!current()) return;
+        setServerLists(lists => ({...lists, [p.id]: inv.servers}));
+        setServerCheckedAt(times => ({...times, [p.id]: inv.checked_at_ms}));
+        setServerSources(sources => ({...sources, [p.id]: inv.source}));
+      } catch (error) {
+        if (current()) setServerErrors(errors => ({...errors, [p.id]: String(error)}));
+      }
+    })).finally(() => { if (inventoryVersions.current === versions) setServerRefreshing(false); });
+  };
+  const checkedTimes = Object.values(serverCheckedAt).filter((t): t is number => t !== null && t > 0);
+  const toolsLastChecked = checkedTimes.length
+    ? `Last checked ${new Date(Math.max(...checkedTimes)).toLocaleString()}`
+    : null;
+  const toolsUpdateNotice = !inventoryAvailable && refreshTargets.length ? "Update the Apex Deck service on this host to refresh tools." : "";
+  const toolsError = participants.filter(p => serverErrors[p.id])
+    .map(p => `${p.display_name}: ${serverErrors[p.id]}`).join(" · ") || toolsUpdateNotice;
   // Tools in the Work bar: every bot's servers, apps and plugins here, once each.
   const workTools: WorkTool[] = [];
   for (const p of participants) for (const server of serverLists[p.id] ?? []) {
@@ -2798,7 +2860,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     wantedCaret.current = 'end';
   };
   const requestedServers = parseServerRequests(text).map(s => s.name);
-  const unknownServers = serverTargets.length && serverTargets.every(id => serverLists[id] !== undefined)
+  const unknownServers = serverTargets.length && serverTargets.every(id => serverLists[id] !== undefined && serverSources[id] === "live")
     ? resolveServerRequests(requestedServers, serverTargets.flatMap(id => serverLists[id])).unknown : [];
   // Picture and video bots: each provider's model list, so the composer knows what a message will cost.
   const [providerCatalog, setProviderCatalog] = useState<{ host: typeof backend; lists: Record<string, ApiModel[]> } | null>(null);
@@ -3197,7 +3259,8 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   };
   const stopBots = (id?: string) => {
     const warning = chargeWarning(id ? [id] : Object.keys(working));
-    void turnQueue.halt(id);
+    if (id && !talkOnly && !profileMode) void turnQueue.haltParticipant(id);
+    else void turnQueue.halt(id);
     if (warning) notify(`Stopped. ${warning}`, "info");
   };
   /** The plan a bot shows: its own model's group when the provider reads one
@@ -3928,7 +3991,9 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         const chipAccess = talkOnly ? "Talk only" : { read: 'Read-only', ask: 'Ask', edits: 'Edit', full: 'Full' }[p.access];
         const hasAccess = p.backend.kind === 'agent' || p.backend.kind === 'open_ai_compatible';
         const accessSummary = hasAccess ? ` · Access: ${chipAccess}${pendingSettings[p.id] ? ' · after this reply' : ''}` : '';
-        const phase: string = working[p.id] ? working[p.id].phase : "idle";
+        const paused = turnQueue.isParticipantHalted(p.id);
+        const turn = working[p.id];
+        const phase = paused ? "paused" : turn ? turn.phase : "idle";
         const stateLabel = `${p.display_name}: ${phase}${isLow(levels.context) ? ", context low" : ""}${isLow(levels.plan) ? ", plan low" : ""}${queueCount ? `, ${queueCount} queued` : ""}${editor === p.id ? ", editing" : ""}${lit.has(p.id) ? ", gets your message" : ""}`;
         return (
         <span
@@ -3947,13 +4012,13 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                   setQuickSettings(quickSettings?.id === p.id ? null : { id: p.id, anchor: event.currentTarget });
                 } else mention(p);
               }} title={`${stateLabel}${accessSummary} · ${chipDescription(p, chipParts)}`}>
-                <Avatar seed={appearance(p.id).seed} color={color(p.id)} size="sm" working={Boolean(working[p.id]) && !asks[p.id]?.length} levels={levels} refills={refillsFor(p.id)} />
-                <span className={`participant-status ${working[p.id]?.phase ?? "idle"}`} aria-label={`${p.display_name}: ${working[p.id]?.phase ?? "idle"}`} />
+                <Avatar seed={appearance(p.id).seed} color={color(p.id)} size="sm" working={!paused && Boolean(working[p.id]) && !asks[p.id]?.length} levels={levels} refills={refillsFor(p.id)} />
+                <span className={`participant-status ${phase}`} aria-hidden="true" />
                 {(chipParts.style === "stack" || chipParts.style === "tiles") && (isLow(levels.context) || isLow(levels.plan)) && <span className="chip-low" title="Usage running low">low</span>}
                 <span className="chip-copy">
                 <span className="chip-label">{p.display_name}</span>
                 <span className="chip-details">
-                {(chipParts.style === "ledger" || chipParts.style === "two-line") && <span className="chip-phase">{phase === "idle" ? "Idle" : "Working"}</span>}
+                {!paused && (chipParts.style === "ledger" || chipParts.style === "two-line") && <span className="chip-phase">{phase === "idle" ? "Idle" : "Working"}</span>}
                 {pendingSettings[p.id] && <span className="settings-pending" role="status" aria-label="Settings pending for next reply" title="Settings apply to the next reply" />}
                 {queueCount > 0 && <span className="chip-meta chip-queued" title="Messages waiting for this agent">{queueCount}<span className="chip-queued-word"> queued</span></span>}
                 {editor === p.id && <span className="editor-badge">editing</span>}
@@ -3972,6 +4037,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                 </span>
                 </span>
               </button>
+              {paused && <ParticipantPause id={p.id} name={p.display_name} queue={turnQueue} disabled={!ready || chatReadOnly} />}
               {!profileMode && <button type="button" className="chip-kick" disabled={!ready} aria-label={`Kick ${p.display_name}`} title={`Kick ${p.display_name}`} onPointerDown={(event) => event.preventDefault()} onClick={() => kick(p)}>×</button>}
             </span>
         {card === p.id && !quickSettings && createPortal(usageCard(p, cardAt), document.body)}
@@ -4021,7 +4087,8 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         setAccessFrom(({ [id]: _applied, ...rest }) => rest);
         setPendingSettings(({ [id]: _applied, ...rest }) => rest);
         void backend.roomApplyAccess(pane.id, id).catch((error) => notify(`Could not apply access now: ${String(error)}`, "error"));
-      }} key={quickSettings.id} roomId={pane.id} config={participants.find(p => p.id === quickSettings.id)!} anchor={quickSettings.anchor} backend={backend} close={closeQuickSettings} resets={resetsFor(configOf(quickSettings.id))} avatar={<Avatar seed={appearance(quickSettings.id).seed} color={color(quickSettings.id)} working={Boolean(working[quickSettings.id]) && !asks[quickSettings.id]?.length} levels={levelsFor(quickSettings.id)} refills={refillsFor(quickSettings.id)} />} meters={(() => { const levels = levelsFor(quickSettings.id); const now = Date.now() / 1000; const row = (name: string, level: number | null, title: string, resetsAt?: number | null, used = false) => { const shown = level === null ? null : used ? 1 - level : level; return <span key={title} className="bot-meter" title={shown === null ? `${title}: Not reported` : resetsAt != null ? `${title} · ${resetTooltip(resetsAt, now)}` : title}>{name}<span className="bot-meter-track" aria-hidden="true">{shown !== null && <span style={{ width: `${percent(shown)}%` }} className={isLow(level!) ? "low" : undefined} />}</span>{shown === null ? "—" : `${percent(shown)}%`}</span>; }; const windows = liveWindows(planStateOf(configOf(quickSettings.id))?.windows ?? [], now); return <span className="bot-meters">{!makesMedia(configOf(quickSettings.id)) && row("ctx", levels.context, "Context used", null, true)}{windows.length ? windows.map(w => row(w.window_minutes === 10_080 ? "wk" : w.window_minutes === 300 ? "5h" : windowLabel(w), 1 - Math.min(100, w.used_percent) / 100, `${windowLabel(w)} limit left`, w.resets_at)) : moneyRow(configOf(quickSettings.id)) ?? (accountOf(configOf(quickSettings.id)) ? null : row("plan", levels.plan, "Plan left"))}</span>; })()} save={async (config, base) => {
+      }} key={quickSettings.id} roomId={pane.id} config={participants.find(p => p.id === quickSettings.id)!} anchor={quickSettings.anchor} backend={backend} close={closeQuickSettings} resets={resetsFor(configOf(quickSettings.id))} avatar={<Avatar seed={appearance(quickSettings.id).seed} color={color(quickSettings.id)} working={Boolean(working[quickSettings.id]) && !asks[quickSettings.id]?.length} levels={levelsFor(quickSettings.id)} refills={refillsFor(quickSettings.id)} />} meters={(() => { const levels = levelsFor(quickSettings.id); const now = Date.now() / 1000; const row = (name: string, level: number | null, title: string, resetsAt?: number | null, used = false) => { const shown = level === null ? null : used ? 1 - level : level; return <span key={title} className="bot-meter" title={shown === null ? `${title}: Not reported` : resetsAt != null ? `${title} · ${resetTooltip(resetsAt, now)}` : title}>{name}<span className="bot-meter-track" aria-hidden="true">{shown !== null && <span style={{ width: `${percent(shown)}%` }} className={isLow(level!) ? "low" : undefined} />}</span>{shown === null ? "—" : `${percent(shown)}%`}<span className="bot-meter-when">{resetsAt != null && <><span>in <b>{countdown(resetsAt, now)}</b></span><span>· {resetLabel(resetsAt, new Date(now * 1000))}</span></>}</span></span>; }; const windows = liveWindows(planStateOf(configOf(quickSettings.id))?.windows ?? [], now)
+          .sort((a, b) => (a.window_minutes ?? Infinity) - (b.window_minutes ?? Infinity)); return <span className={windows.length ? "bot-meters bot-meters-rows" : "bot-meters"}>{!makesMedia(configOf(quickSettings.id)) && row("ctx", levels.context, "Context used", null, true)}{windows.length ? windows.map(w => row(w.window_minutes === 10_080 ? "wk" : w.window_minutes === 300 ? "5h" : windowLabel(w), 1 - Math.min(100, w.used_percent) / 100, `${windowLabel(w)} limit left`, w.resets_at)) : moneyRow(configOf(quickSettings.id)) ?? (accountOf(configOf(quickSettings.id)) ? null : row("plan", levels.plan, "Plan left"))}</span>; })()} save={async (config, base) => {
         const before = participants.find(p => p.id === config.id)?.access;
         const saved = await backend.roomUpdateParticipant(pane.id, config, base, cwd);
         // Attach mode never creates the room: a popped view edits only while the owner has it open.
@@ -4253,8 +4320,9 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         {transcriptMounted.current && planChipRun && <PlanChip key={planChipRun.request} run={planChipRun} onOpen={() => onOpenPlan?.(pane.id, planChipRun.request)} />}
         {queued.map((item) => {
           const who = item.to.map((id) => agentName(id)).join(", ");
-          const steerable = !item.failed && item.kind === "message" && item.to.some((id) => working[id]);
+          const steerable = turnQueue.canSteerQueued(item) && item.kind === "message" && item.to.some((id) => working[id]);
           const hold = item.failed ? null : turnQueue.holdOf(item);
+          const sharedHold = item.to.length > 1 && (hold === "stopped" || hold === "failed");
           return <div key={`q${item.id}`} className="queued-inline">
             {editingQueued === item.id
               ? <textarea className="q-edit" aria-label={`Edit queued message ${item.id}`} autoFocus rows={2} defaultValue={item.parts?.typed ?? item.text}
@@ -4279,13 +4347,13 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
             {item.parts && (item.parts.paths.length > 0 || item.parts.tldr) && <span className="q-added">{[item.parts.paths.length ? `+ ${item.parts.paths.length} attachment${item.parts.paths.length === 1 ? "" : "s"}` : "", item.parts.tldr ? "TL;DR" : ""].filter(Boolean).join(" · ")}</span>}
             {(item.unmade || item.refused) && <span className="q-why">{item.refused ?? (turnQueue.status(item.id) === "preparing" ? "Preparing…" : item.failure ?? "Not sent")}</span>}
             <div className="q-meta">
-              <span className="q-for">{item.unmade || item.refused ? "Not sent for" : item.failed ? "Send unconfirmed for" : hold === "connection" ? "Waiting for the connection for" : hold ? "Paused for" : "Queued for"} {item.to.slice(0, 1).map((id) => <Avatar key={id} seed={appearance(id).seed} color={color(id)} size="sm" />)}<span>{who}</span>{hold && hold !== "connection" && <span className="q-why"> · {HOLD_REASON[hold]}</span>}</span>
-              {hold && hold !== "behind" && <><i className="q-sep" /><button type="button" onClick={() => turnQueue.resume()}>Resume</button></>}
+              <span className="q-for">{item.unmade || item.refused ? "Not sent for" : item.failed ? "Send unconfirmed for" : hold === "connection" ? "Waiting for the connection for" : hold && !sharedHold ? "Paused for" : "Queued for"} {item.to.slice(0, 1).map((id) => <Avatar key={id} seed={appearance(id).seed} color={color(id)} size="sm" />)}<span>{who}</span>{hold && hold !== "connection" && !sharedHold && <span className="q-why"> · {HOLD_REASON[hold]}</span>}</span>
+              <QueueRowResume queue={turnQueue} item={item} hold={hold} nameOf={agentName} disabled={!ready || chatReadOnly} />
               {steerable && <><i className="q-sep" /><button type="button" title={`Send to ${who} now, mid-turn (⌘↵)`} onClick={() => askToSteer(item)}>Steer <SteerArrow /></button></>}
               <i className="q-sep" />
               {item.failed && <button type="button" title={item.unmade || item.refused ? "Try sending again" : "The host may already have received this message. Check the chat before retrying."} onClick={() => turnQueue.retry(item.id)}>Retry send</button>}
               <button type="button" className="q-trash" aria-label="Remove queued message" title="Remove" onClick={() => turnQueue.remove(item.id)}><TrashIcon /></button>
-              {steerAsking === item.id && <div className="steer-pop" role="dialog" aria-label="Steer now?"
+              {steerable && steerAsking === item.id && <div className="steer-pop" role="dialog" aria-label="Steer now?"
                 onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); answerSteer(item, "cancel"); } }}>
                 <strong>Steer interrupts {who} mid-turn.</strong>
                 <p>It may leave work half-done. Change this later in Thread details or Settings.</p>
@@ -4404,7 +4472,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
             onAction={(action,limits)=>{if(!runner)return;void runnerAction(backend,pane.id,runner,action,limits,runnerClear.current).then(next=>{runnerClear.current=false;setRunner(next);}).catch(error=>notify(String(error),'error'));}}
             onReviewChanges={()=>{setTurnPaths(runner?.changedPaths??[]);setFocusPath(null);details?.show("changes");loadDiff();}}/>
           {runnerMode&&!runnerUnfinished&&<RunnerSetup config={runnerConfig} onConfig={setRunnerConfig} participants={participants.map(p=>({id:p.id,name:p.display_name}))} kind={runnerMode} interval={runnerInterval} onInterval={setRunnerInterval} limits={runnerLimits} onLimits={setRunnerLimits} onCancel={()=>setRunnerMode(null)}/>}
-          <ComposerMenu threadItems={threadItems} threadNotice={threadBlock && <div role="status" className="muted">{threadBlock}{multiWaiting && !multiBlocked && <button type="button" onPointerDown={event => event.preventDefault()} onClick={onOpenMulti}>Open it</button>}</div>} talkOnly={talkOnly} disabled={chatReadOnly} ref={composerMenu} planOn={planOn} disabledCommands={runnerUnfinished?{goal:`A ${runner!.kind} is unfinished here. End it first.`,loop:`A ${runner!.kind} is unfinished here. End it first.`}:planOn?{goal:'Turn off Plan first',loop:'Turn off Plan first'}:backend.supports?.('room_runner_v1')===false?{goal:'Update this host to use goals and loops',loop:'Update this host to use goals and loops'}:{}} participants={participants} mods={modHost.allCommands()} servers={serverTargets.flatMap(agent => (serverLists[agent] ?? []).map(entry => ({agent, ...entry})))} serverStatus={serverTargets.map(id => serverErrors[id] ?? (serverLists[id] ? "" : `Loading ${agentName(id)}’s servers, apps and plugins…`)).filter(Boolean).join(" · ")} trigger={threadTrigger} choose={(item, trigger) => {
+          <ComposerMenu threadItems={threadItems} threadNotice={threadBlock && <div role="status" className="muted">{threadBlock}{multiWaiting && !multiBlocked && <button type="button" onPointerDown={event => event.preventDefault()} onClick={onOpenMulti}>Open it</button>}</div>} talkOnly={talkOnly} disabled={chatReadOnly} ref={composerMenu} planOn={planOn} disabledCommands={runnerUnfinished?{goal:`A ${runner!.kind} is unfinished here. End it first.`,loop:`A ${runner!.kind} is unfinished here. End it first.`}:planOn?{goal:'Turn off Plan first',loop:'Turn off Plan first'}:backend.supports?.('room_runner_v1')===false?{goal:'Update this host to use goals and loops',loop:'Update this host to use goals and loops'}:{}} participants={participants} mods={modHost.allCommands()} servers={serverTargets.flatMap(agent => (serverLists[agent] ?? []).map(entry => ({agent, ...entry})))} serverStatus={serverTargets.map(id => serverErrors[id] ?? (serverLists[id] ? "" : `Loading ${agentName(id)}’s servers, apps and plugins…`)).filter(Boolean).join(" · ")} serverMeta={[toolsLastChecked, toolsError].filter(Boolean).join(" · ")} refreshingServers={serverRefreshing} onRefreshServers={canRefreshTools ? refreshTools : undefined} trigger={threadTrigger} choose={(item, trigger) => {
             if (item.kind === "thread") {
               if (!trigger || threadBlock || item.disabledReason || !onTagThread) return;
               onTagThread(pane.id, { paneId: item.paneId, hostId: item.hostId }, { text, tldr }, trigger.start, trigger.end);
@@ -4462,7 +4530,8 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           {roundButton.send && pricePill && <span className="media-price-pill" title="What this message is expected to cost">Send · {pricePill}</span>}
           {roundButton.send && <button type="button" className="round-send" aria-label="Send" title={ownSending ? "Sending…" : "Send (↵)"} onClick={() => { if (Date.now() - flippedAt.current > 600) void send(); }} disabled={ownSending || draftImageNotice?.blocked || chatReadOnly || !!chatBlocked || !ready || (!text.trim() && !sendable.length) || saving || participants.length === 0}><SendArrow /></button>}
           {work && !work.started && <WorkBar work={askPicker ? { ...work, pickerRequest: (work.pickerRequest ?? 0) + askPicker } : work} attachedCount={attached.length} files={recent} tools={workTools}
-            toolsWhere={`on ${backend.host?.name ?? LOCAL_HOST_NAME}`} canCopyFolder={!backend.host || backend.host.id === "local"}
+            toolsWhere={`on ${backend.host?.name ?? LOCAL_HOST_NAME}`} toolsLastChecked={toolsLastChecked} toolsError={toolsError} refreshingTools={serverRefreshing} onRefreshTools={canRefreshTools ? refreshTools : undefined}
+            canCopyFolder={!backend.host || backend.host.id === "local"}
             onAttach={attachPath} onTool={useTool}
             onCopyFolder={() => void backend.pickFolder().then((path) => path && track(`${pathBase(path)}/`, undefined, () => backend.copyAttachment(pane.id, path)))} />}
         </ThreadComposerBox>

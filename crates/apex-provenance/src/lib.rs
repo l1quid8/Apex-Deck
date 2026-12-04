@@ -808,7 +808,7 @@ pub fn protected(name: &str) -> bool {
             | "room_remove_participant"
             | "room_set_options"
             | "room_forget_allowed"
-            | "room_thread_git_action" | "room_runner_start" | "room_runner_action" | "room_set_plan"
+            | "project_triage_feedback" | "project_triage_queue" | "project_triage_diff" | "project_triage_review" | "room_thread_git_action" | "room_runner_start" | "room_runner_action" | "room_set_plan"
             | "room_mount"
             | "personal_memory_add"
             | "personal_memory_correct"
@@ -824,7 +824,7 @@ pub fn protected(name: &str) -> bool {
             // Marks one daemon connection as allowed to search. The receipt is
             // one-use and bound to a fresh delivery id; the host ties the
             // grant to the connection that executes it.
-            | "search_open"
+            | "search_open" | "refresh_tool_servers"
             // Open on the Mac; on Linux the local window proves them with a
             // receipt because they can raise access (apex-host
             // `attested_on_linux`). Keyed by a fresh delivery id like rooms.

@@ -10,6 +10,7 @@ import { workspaceHost } from "./hostSession.ts";
 import type { HostConnectionStore } from "./hostConnections";
 import { ageWords, hostTints, projectGroups, sidebarSections, twinPath, type ProjectBlock } from "./sidebarModel.ts";
 import { DOT_WORDS, dotState, LOCAL_HOST_NAME } from "./hostFacts.ts";
+import { useReviewAttention } from "./reviewQueue";
 import { MenuList, type MenuAnchor, type MenuEntry } from "./Menu";
 import { HoverCard, ProjectCard, ThreadCard, useHoverCard } from "./HoverCards";
 import { Glyph, ProjectFolder } from "./SidebarIcons";
@@ -50,6 +51,8 @@ export interface ProjectSidebarProps {
   paneRename: Record<string, number>;
   workspaceRename: Record<string, number>;
   paneMenu(pane: Pane): MenuEntry[];
+  reviewBackend?(workspace: Workspace): Backend | null;
+  onReview?(workspace: Workspace): void;
   projectMenu(workspace: Workspace): MenuEntry[];
   onOpenPane(pane: Pane): void;
   onTogglePin(pane: Pane): void;
@@ -102,6 +105,13 @@ function marquee(row: HTMLElement) {
 }
 
 const menuKey = (event: ReactKeyboardEvent) => event.key === "ContextMenu" || (event.shiftKey && event.key === "F10");
+
+function ProjectReviewBadge({ backend, workspace, onOpen }: { backend: Backend | null; workspace: Workspace; onOpen(): void }) {
+  const count = useReviewAttention(backend, workspace.path);
+  if (!count) return null;
+  const label = `${count} pull request${count === 1 ? "" : "s"} need${count === 1 ? "s" : ""} your attention in ${workspace.name}`;
+  return <button type="button" className="project-review-count" title={label} aria-label={label} onClick={onOpen}>{count} {count === 1 ? "needs" : "need"} you</button>;
+}
 
 export function ProjectSidebar(props: ProjectSidebarProps) {
   const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
@@ -275,6 +285,7 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
             {remote && <HostTag store={storeOf(hostId)} name={hostName(hostId)} />}
             {flag && <span className={`flag-count ${flag.worst ?? ""}`} title={flag.title} aria-label={flag.title}>{flag.text}</span>}
           </div>
+          {workspace.path && props.onReview && <ProjectReviewBadge workspace={workspace} backend={props.reviewBackend?.(workspace) ?? null} onOpen={() => props.onReview?.(workspace)} />}
           <span className="row-acts">
             <button className="act project-more" aria-label={`More for ${workspace.name}`} aria-haspopup="menu" aria-expanded={lit} title="More"
               onClick={(event) => toggle("project", workspace.id, event.currentTarget)}><Glyph name="dots" size={15} /></button>

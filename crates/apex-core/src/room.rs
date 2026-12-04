@@ -1418,6 +1418,19 @@ impl Room {
     }
 
     pub(crate) fn request_for_capability(&self, id: &ParticipantId, answers: bool, capability: GeneratedUiCapability) -> Option<(Arc<dyn Participant>, TurnRequest)> {
+        self.request_for_turn(id, answers, capability, None, None, &[])
+            .map(|(participant, request, _)| (participant, request))
+    }
+
+    pub(crate) fn request_for_turn(
+        &self,
+        id: &ParticipantId,
+        answers: bool,
+        capability: GeneratedUiCapability,
+        access_override: Option<crate::Access>,
+        input_cutoff: Option<usize>,
+        hop_seqs: &[usize],
+    ) -> Option<(Arc<dyn Participant>, TurnRequest, usize)> {
         let participant = self.roster.iter().find(|p| &p.config().id == id)?.clone();
         let configs = self.configs();
         let plan = self.plan.load(Ordering::SeqCst);
@@ -1425,29 +1438,53 @@ impl Room {
         let start = self.compacted_upto();
         let seen = self.cursors.get(id).copied().unwrap_or(0).max(start).min(self.transcript.len());
         let hidden = self.hidden_ranges();
+        let visible = |m: &Message| match input_cutoff {
+            Some(cutoff) => m.seq <= cutoff || hop_seqs.contains(&m.seq),
+            None => true,
+        };
+        let shown = match input_cutoff {
+            Some(cutoff) => self.transcript.iter().take_while(|m| m.seq <= cutoff).count(),
+            None => self.transcript.len(),
+        };
         let unseen = self.transcript[seen..]
             .iter()
-            .filter(|m| m.speaker != Speaker::Bot(id.clone()) && !curation::contains(&hidden, m.seq))
+            .filter(|m| visible(m) && m.speaker != Speaker::Bot(id.clone()) && !curation::contains(&hidden, m.seq))
             .cloned()
             .collect();
-        let mut request = TurnRequest {
+        let effective_access = if plan {
+            crate::Access::Read
+        } else {
+            access_override.unwrap_or(participant.config().access)
+        };
+        let mut system_config = participant.config().clone();
+        if let Some(override_access) = access_override {
+            system_config.access = override_access;
+        }
+        let turns = if input_cutoff.is_some() {
+            let visible_view: Vec<Message> = self.transcript[start..]
+                .iter()
+                .filter(|m| visible(m))
+                .cloned()
+                .collect();
+            render_view_hiding(self.summary(), &visible_view, &hidden, id, &configs)
+        } else {
+            render_view_hiding(self.summary(), &self.transcript[start..], &hidden, id, &configs)
+        };
+        let request = TurnRequest {
             admin:None,
             computer: None,
             effort_override: None,
-            access: Some(participant.config().access),
-            notes: self.transcript.iter().rev().find(|m| m.speaker == Speaker::Human)
+            access: Some(effective_access),
+            notes: self.transcript.iter().rev().find(|m| visible(m) && m.speaker == Speaker::Human)
                 .map(|m| crate::server_request::prompt_section(&m.text)).unwrap_or_default(),
             room_reply: true,
-            system: self.turn_system(participant.config(), answers, capability, plan),
-            turns: render_view_hiding(self.summary(), &self.transcript[start..], &hidden, id, &configs),
+            system: self.turn_system(&system_config, answers, capability, plan),
+            turns,
             unseen,
             plan,
             cwd: None,
         };
-        if plan {
-            request.access = Some(crate::Access::Read);
-        }
-        Some((participant, request))
+        Some((participant, request, shown))
     }
 
     /// What to send `id` for suggested next prompts after its latest reply:
@@ -1497,7 +1534,11 @@ impl Room {
         outcome: Result<Reply, ParticipantError>,
         on_event: EventSink<'_>,
     ) -> Vec<ParticipantId> {
-        self.cursors.insert(id.clone(), shown);
+        let bounded = shown.min(self.transcript.len());
+        self.cursors
+            .entry(id.clone())
+            .and_modify(|cursor| *cursor = (*cursor).max(bounded).min(self.transcript.len()))
+            .or_insert(bounded);
         match outcome {
             Err(error) => {
                 on_event(RoomEvent::Failed { id: id.clone(), error: error.to_string() });

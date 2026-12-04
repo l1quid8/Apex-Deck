@@ -773,8 +773,115 @@ fn progress_step_lines(lines: &mut Vec<Line<'static>>, detail: &serde_json::Valu
     } }
 }
 
+fn draw_diff(f: &mut Frame, s: &AppState, diff: &crate::state::DiffView, area: Rect) {
+    let files = diff.data["files"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let note = diff.data["note"]
+        .as_str()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    let total_added: usize = files
+        .iter()
+        .map(|file| file["added"].as_u64().unwrap_or(0) as usize)
+        .sum();
+    let total_removed: usize = files
+        .iter()
+        .map(|file| file["removed"].as_u64().unwrap_or(0) as usize)
+        .sum();
+    let header_text = if files.is_empty() {
+        " Diff · No changes · Esc/q close".to_string()
+    } else {
+        let count = files.len();
+        let noun = if count == 1 { "file" } else { "files" };
+        format!(
+            " Diff · {count} {noun} · +{total_added} −{total_removed} · ↑/↓/PgUp/PgDn scroll · Esc/q close"
+        )
+    };
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(area);
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate(&header_text, usize::from(rows[0].width)),
+            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+        ))),
+        rows[0],
+    );
+
+    let width = usize::from(rows[1].width).max(10);
+    let mut lines: Vec<Line<'static>> = vec![Line::from("")];
+    if let Some(note) = note {
+        let clean_note = safe(note);
+        for (i, row) in crate::approval_card::wrap(&clean_note, width.saturating_sub(8))
+            .into_iter()
+            .enumerate()
+        {
+            let prefix = if i == 0 { " Note: " } else { "       " };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    prefix,
+                    Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(row, Style::default().fg(GRAY)),
+            ]));
+        }
+        lines.push(Line::from(""));
+    }
+    if files.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " No changes",
+            Style::default().fg(GRAY).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            " No file changes have been recorded for this thread.",
+            Style::default().fg(DIM_GRAY),
+        )));
+    } else {
+        for file in files {
+            let path = safe(file["path"].as_str().unwrap_or("(unknown file)"));
+            let added = file["added"].as_u64().unwrap_or(0);
+            let removed = file["removed"].as_u64().unwrap_or(0);
+            let mut title = vec![
+                Span::styled(
+                    format!(" {path}"),
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  +{added}"), Style::default().fg(MINT)),
+                Span::styled(format!(" −{removed}"), Style::default().fg(RED)),
+            ];
+            if let Some(by) = file["by"].as_array().filter(|by| !by.is_empty()) {
+                let authors = by
+                    .iter()
+                    .map(|id| safe(&crate::approval_card::agent_name(s, id)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                title.push(Span::styled(
+                    format!("  ·  {authors}"),
+                    Style::default().fg(DIM_GRAY),
+                ));
+            }
+            lines.push(Line::from(title));
+            let patch = file["patch"].as_str().unwrap_or("");
+            if patch.trim().is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "   (No patch available)",
+                    Style::default().fg(DIM_GRAY),
+                )));
+            } else {
+                let (_, _, rendered) = crate::approval_card::render_diff_lines(patch, width);
+                lines.extend(rendered);
+            }
+            lines.push(Line::from(""));
+        }
+    }
+    let max_scroll = lines.len().saturating_sub(usize::from(rows[1].height));
+    let offset = usize::from(diff.scroll).min(max_scroll) as u16;
+    f.render_widget(Paragraph::new(lines).scroll((offset, 0)), rows[1]);
+}
+
 pub fn draw(f: &mut Frame, s: &AppState, welcome_index: usize) -> Rect {
     let area = f.area();
+    if let Some(diff) = &s.diff {
+        draw_diff(f, s, diff, area);
+        return area;
+    }
     if s.progress_open {
         let help=if s.progress_detail.is_some(){" Turn progress · Enter expand/collapse tool details · PgUp/PgDn scroll · Esc composer"}else{" Turn progress · ↑/↓ select · Enter details · Esc composer"};
         let mut lines = vec![Line::from(Span::styled(help, Style::default().fg(CYAN)))];

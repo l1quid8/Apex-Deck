@@ -41,7 +41,7 @@ pub const PROTOCOL: u64 = 1;
 /// Full configuration is the sole grant, so a separate revoke would be misleading.
 /// `voice_server_v1` is added at
 /// runtime where the platform supports local voice (see `OPTIONAL_CAPABILITIES`).
-pub const CAPABILITIES: &[&str] = &["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "chat_delivery_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "assistant_ship_v1"];
+pub const CAPABILITIES: &[&str] = &["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "chat_delivery_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "assistant_ship_v1", "tool_inventory_v1"];
 /// Capabilities a daemon lists only when it has them.
 pub const OPTIONAL_CAPABILITIES: &[&str] = &["voice_server_v1", "maintenance_v1", "phone_thread_git_v1"];
 
@@ -445,9 +445,10 @@ where
     // This connection's id. It is made here and handed to the host with every
     // command; nothing a client sends can name it, or another connection's.
     let session: Arc<str> = Arc::from(crate::identity::random_hex(16));
+    let session_cancel = apex_host::SessionCancel::new();
     // However this function returns (closed, refused, revoked, a resync), the
-    // connection's search grant goes with it and its scans are cancelled.
-    let _search = SearchSession { host: Arc::clone(&daemon.host), session: Arc::clone(&session) };
+    // connection's search grant goes with it and its scans / print turns are cancelled.
+    let _search = SearchSession { host: Arc::clone(&daemon.host), session: Arc::clone(&session), cancel: Arc::clone(&session_cancel) };
     // A device hears of revokes from before its registry check, so one that
     // lands between the check and `hello` is caught by one or the other.
     let mut guard = match &trust {
@@ -621,6 +622,7 @@ where
                         // Treat this local relay frame exactly like input EOF:
                         // stop reading and drain replies already in flight.
                         daemon.host.search().close_session(&session);
+                        session_cancel.cancel();
                         voice.close_all("connection closed");
                         reading = false;
                         drained.as_mut().reset(tokio::time::Instant::now() + DRAIN_GRACE);
@@ -869,7 +871,7 @@ where
                                     let frame: Value = serde_json::from_str(&text).expect("request already parsed");
                                     (g.id.clone(), session.to_string(), json!({"cmd":frame["cmd"],"args":frame.get("args").cloned().unwrap_or(json!({}))}))
                                 });
-                                let caller = apex_host::Caller { capability: hello.client_capability, session: Some(Arc::clone(&session)) };
+                                let caller = apex_host::Caller { capability: hello.client_capability, session: Some(Arc::clone(&session)), cancel: Some(Arc::clone(&session_cancel)) };
                                 run(Arc::clone(&daemon), id, *command, context, replies_tx.clone(), caller, device_intent, local_linux_cli);
                             }
                             Err(why) => {
@@ -892,6 +894,7 @@ where
                 }
                 None => {
                     daemon.host.search().close_session(&session);
+                    session_cancel.cancel();
                     voice.close_all("connection closed");
                     reading = false;
                     drained.as_mut().reset(tokio::time::Instant::now() + DRAIN_GRACE);
@@ -990,15 +993,17 @@ where
     Ended::Closed
 }
 
-/// Ends a connection's search grant when `serve` returns, whichever way.
+/// Ends a connection's search grant and cancels in-flight print turns when `serve` returns, whichever way.
 struct SearchSession {
     host: Arc<Host>,
     session: Arc<str>,
+    cancel: Arc<apex_host::SessionCancel>,
 }
 
 impl Drop for SearchSession {
     fn drop(&mut self) {
         self.host.search().close_session(&self.session);
+        self.cancel.cancel();
     }
 }
 
