@@ -62,7 +62,12 @@ function installFixture(backend) {
           mergeState: "CLEAN", mergeReady: false, needsAttention: true, review: "", reviewRequested: false,
           reviewRequests: [{ roomId: "review-10", reviewerName: "Jigga", status: "passed" }],
           canMerge: true, viewerIsAuthor: true, author: "builder", additions: 1, deletions: 1 };
-        return { repository: checkout.repo, items: [unlinked, needsReview, passedNotReady, item], truncated: false };
+        const conflicting = { number: 11, updatedAt: "2026-12-03", title: "Conflicting green PR", roomId: null, workflow: null,
+          head: "1".repeat(40), branch: "feat/conflict", base: "main", baseHead: "e".repeat(40),
+          checks: "passed", checkDetails: { total: 4, passed: 4, failed: 0, firstFailedName: null },
+          mergeState: "DIRTY", mergeReady: false, needsAttention: true, review: "", reviewRequested: false,
+          canMerge: true, viewerIsAuthor: true, author: "builder", additions: 2, deletions: 2 };
+        return { repository: checkout.repo, items: [unlinked, needsReview, passedNotReady, item, conflicting], truncated: false };
       }
       return { repository: checkout.repo, items: [item], truncated: false };
     }
@@ -215,7 +220,7 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     await click('[aria-label="More for Deck"]');
     await click(menu);
     await click('[aria-label="Refresh pull requests"]');
-    await until("document.querySelector('[aria-label=\"Choose pull request\"]')?.textContent.includes('of 4')");
+    await until("document.querySelector('[aria-label=\"Choose pull request\"]')?.textContent.includes('of 5')");
     await click('[aria-label="Choose pull request"]');
     await until("document.querySelector('.cr-picker section strong')?.textContent === 'Ready to merge · 2'");
     await run("[...document.querySelectorAll('.cr-pick-card')].find(el => el.textContent.includes('Unlinked green PR')).click()");
@@ -227,6 +232,19 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     await click('[aria-label="Next pull request"]');
     await until("document.querySelector('.cr-content h2')?.textContent === 'Reviewed failing PR'");
     assert.equal(await run("document.querySelector('.cr-state').textContent"), "Review passed");
+    // A PR that conflicts with main says so in the picker and on its status pill, not only under Merge.
+    await click('[aria-label="Choose pull request"]');
+    const conflictRow = "[...document.querySelectorAll('.cr-pick-card')].find(el => el.textContent.includes('Conflicting green PR'))";
+    assert.match(await run(conflictRow + ".querySelector('small').textContent"), /· Merge conflicts$/);
+    assert.doesNotMatch(await run("[...document.querySelectorAll('.cr-pick-card')].find(el => el.textContent.includes('Unlinked green PR')).textContent"), /Merge conflicts/);
+    await run(conflictRow + '.click()');
+    await until("document.querySelector('.cr-content h2')?.textContent === 'Conflicting green PR'");
+    assert.equal(await run("document.querySelector('.cr-state').textContent"), "Merge conflicts");
+    assert.equal(await run("document.querySelector('.cr-state').classList.contains('cr-state-conflict')"), true);
+    assert.equal(await run("[...document.querySelectorAll('.code-review small')].some(el => el.textContent === 'Resolve merge conflicts before merging.')"), true);
+    await click('[aria-label="Choose pull request"]');
+    await run("[...document.querySelectorAll('.cr-pick-card')].find(el => el.textContent.includes('Reviewed failing PR')).click()");
+    await until("document.querySelector('.cr-content h2')?.textContent === 'Reviewed failing PR'");
     await click('[aria-label="Previous pull request"]');
     await click('[aria-label="Previous pull request"]');
     await until("document.querySelector('.cr-content h2')?.textContent === 'Unlinked green PR'");

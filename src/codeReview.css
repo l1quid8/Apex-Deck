@@ -81,6 +81,8 @@
 .cr-file .diff-line.meta { color: #7dd3fc; background: #38bdf814; }
 .cr-state { margin-left: auto; border-radius: 999px; padding: 3px 8px; background: #26222e; color: #ded2f9; font: 11px system-ui; }
 .cr-state-ready { background: #102a24; color: #80ceca; }
+.cr-state-conflict { background: #33201a; color: #f0b28f; }
+.cr-pick-conflict { color: #f0b28f; }
 .cr-check-pending { color: #f7b74f; }
 .cr-check-unknown { color: #b2b2b2; }
 .cr-dot, .cr-check::before { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
