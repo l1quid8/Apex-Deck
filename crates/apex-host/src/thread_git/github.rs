@@ -151,6 +151,53 @@ enum Required {
     Waiting(String),
     Passed,
 }
+fn required_contexts(policy: &serde_json::Value) -> Result<Vec<String>, String> {
+    let mut contexts = Vec::new();
+    let mut push = |name: &str| {
+        if !name.trim().is_empty() && !contexts.iter().any(|existing| existing == name) {
+            contexts.push(name.to_owned());
+        }
+    };
+    if let Some(classic) = policy
+        .pointer("/data/repository/ref/refUpdateRule/requiredStatusCheckContexts")
+        .and_then(|value| value.as_array())
+    {
+        for context in classic {
+            push(context.as_str().ok_or("Invalid required check name.")?);
+        }
+    }
+    if let Some(rules) = policy
+        .pointer("/data/repository/ref/rules/nodes")
+        .and_then(|value| value.as_array())
+    {
+        for rule in rules {
+            if rule["type"].as_str() != Some("REQUIRED_STATUS_CHECKS") {
+                continue;
+            }
+            if let Some(enforcement) = rule
+                .pointer("/repositoryRuleset/enforcement")
+                .and_then(|value| value.as_str())
+            {
+                if enforcement != "ACTIVE" {
+                    continue;
+                }
+            }
+            if let Some(checks) = rule
+                .pointer("/parameters/requiredStatusChecks")
+                .and_then(|value| value.as_array())
+            {
+                for check in checks {
+                    push(
+                        check["context"]
+                            .as_str()
+                            .ok_or("Invalid required check name.")?,
+                    );
+                }
+            }
+        }
+    }
+    Ok(contexts)
+}
 /// Whether every check main requires has succeeded on this pull request.
 async fn required(
     shell: &impl Shell,
@@ -160,7 +207,7 @@ async fn required(
     root: &Path,
 ) -> Result<Required, String> {
     let (owner, repo) = w.repo.split_once('/').ok_or("Invalid repository.")?;
-    let query = "query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){ref(qualifiedName:\"refs/heads/main\"){refUpdateRule{requiredStatusCheckContexts}}}}";
+    let query = "query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){ref(qualifiedName:\"refs/heads/main\"){refUpdateRule{requiredStatusCheckContexts}rules(first:100){nodes{type repositoryRuleset{enforcement}parameters{... on RequiredStatusChecksParameters{requiredStatusChecks{context}}}}}}}}";
     let raw = shell
         .run(
             data,
@@ -181,19 +228,16 @@ async fn required(
         )
         .await?;
     let policy: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    let contexts = policy
-        .pointer("/data/repository/ref/refUpdateRule/requiredStatusCheckContexts")
-        .and_then(|contexts| contexts.as_array());
-    let Some(contexts) = contexts.filter(|contexts| !contexts.is_empty()) else {
+    let contexts = required_contexts(&policy)?;
+    if contexts.is_empty() {
         return Ok(Required::None);
-    };
-    for context in contexts {
-        let name = context.as_str().ok_or("Invalid required check name.")?;
+    }
+    for name in contexts {
         if !pr.status_check_rollup.iter().any(|check| {
             (check["name"] == name && check["conclusion"] == "SUCCESS")
                 || (check["context"] == name && check["state"] == "SUCCESS")
         }) {
-            return Ok(Required::Waiting(name.into()));
+            return Ok(Required::Waiting(name));
         }
     }
     Ok(Required::Passed)

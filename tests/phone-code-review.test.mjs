@@ -121,6 +121,14 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           assert.equal(await run(()=>!!document.querySelector('.cr-reference .cr-author')), false);
           assert.ok(await run(()=>document.querySelector('.cr-actions').textContent.includes('Ask @Asstra to fix')));
           assert.ok(await run(()=>{
+            const buttons=[...document.querySelectorAll('.cr-actions > button')];
+            const dock=document.querySelector('.cr-dock').getBoundingClientRect();
+            return buttons.length===3 && document.documentElement.scrollWidth<=innerWidth && buttons.every(b=>{
+              const rect=b.getBoundingClientRect();
+              return rect.height>=44 && rect.height<=48 && rect.right<=dock.right+1 && b.scrollWidth<=b.clientWidth+1;
+            });
+          }));
+          assert.ok(await run(()=>{
             const link=document.querySelector('.cr-reference .cr-thread-link').getBoundingClientRect();
             const pr=document.querySelector('.cr-reference button').getBoundingClientRect();
             return link.top<pr.bottom && pr.top<link.bottom;

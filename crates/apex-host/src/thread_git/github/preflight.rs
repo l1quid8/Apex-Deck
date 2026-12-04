@@ -206,7 +206,7 @@ mod tests {
     /// GitHub's answers for one pull request and for main's protection.
     struct Github {
         pull: serde_json::Value,
-        required: Vec<&'static str>,
+        policy: serde_json::Value,
         /// Whether the branch has an open pull request to list.
         listed: bool,
         asked: std::sync::Mutex<Vec<String>>,
@@ -218,7 +218,7 @@ mod tests {
             match &args[..2] {
                 ["pr", "list"] => Ok(if self.listed { "84".into() } else { String::new() }),
                 ["pr", "view"] => Ok(self.pull.to_string()),
-                ["api", "graphql"] => Ok(json!({"data":{"repository":{"ref":{"refUpdateRule":{"requiredStatusCheckContexts":self.required}}}}}).to_string()),
+                ["api", "graphql"] => Ok(self.policy.to_string()),
                 _ => panic!("a reading changes nothing on GitHub: {args:?}"),
             }
         }
@@ -237,9 +237,15 @@ mod tests {
         change(&mut pull);
         pull
     }
-    async fn reading(pull: serde_json::Value, required: &[&'static str]) -> Readiness {
-        let github = Github { pull, required: required.to_vec(), listed: true, asked: Default::default() };
+    fn branch_protection(required: &[&str]) -> serde_json::Value {
+        json!({"data":{"repository":{"ref":{"refUpdateRule":{"requiredStatusCheckContexts":required}}}}})
+    }
+    async fn reading_with_policy(pull: serde_json::Value, policy: serde_json::Value) -> Readiness {
+        let github = Github { pull, policy, listed: true, asked: Default::default() };
         read(&github, &workflow(), Path::new("/data")).await.unwrap()
+    }
+    async fn reading(pull: serde_json::Value, required: &[&'static str]) -> Readiness {
+        reading_with_policy(pull, branch_protection(required)).await
     }
     fn row<'a>(ready: &'a Readiness, label: &str) -> (&'a str, Light) {
         let line = ready.lines.iter().find(|line| line.label == label).unwrap_or_else(|| panic!("no {label} row in {:?}", ready.lines));
@@ -317,7 +323,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_branch_without_a_pull_request_or_with_a_newer_commit_has_no_card() {
-        let none = Github { pull: pull(|_| {}), required: vec!["test"], listed: false, asked: Default::default() };
+        let none = Github { pull: pull(|_| {}), policy: branch_protection(&["test"]), listed: false, asked: Default::default() };
         let ready = read(&none, &workflow(), Path::new("/data")).await.unwrap();
         assert_eq!((ready.pr, ready.blocker.as_deref()), (None, Some("This branch has no open pull request.")));
         assert_eq!(*none.asked.lock().unwrap(), vec!["pr list"], "nothing else is asked");
@@ -325,6 +331,67 @@ mod tests {
         let moved = reading(pull(|pull| pull["headRefOid"] = json!("b".repeat(40))), &["test"]).await;
         assert_eq!(moved.checks, Checks::Unknown("The pull request changed. Review the new commit.".into()));
         assert!(!moved.ready() && !moved.waiting);
+    }
+
+    #[tokio::test]
+    async fn active_rulesets_supply_required_checks_without_classic_branch_protection() {
+        let ruleset = |enforcement: &str, checks: &[&str]| {
+            json!({
+                "data": {
+                    "repository": {
+                        "ref": {
+                            "refUpdateRule": null,
+                            "rules": {
+                                "nodes": [
+                                    {"type": "PULL_REQUEST", "repositoryRuleset": {"enforcement": "ACTIVE"}, "parameters": {}},
+                                    {
+                                        "type": "REQUIRED_STATUS_CHECKS",
+                                        "repositoryRuleset": {"enforcement": enforcement},
+                                        "parameters": {
+                                            "requiredStatusChecks": checks.iter().map(|context| json!({"context": context})).collect::<Vec<_>>()
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            })
+        };
+        let ready = reading_with_policy(pull(|_| {}), ruleset("ACTIVE", &["all-checks-passed"])).await;
+        assert!(ready.ready());
+        assert_eq!(ready.checks, Checks::Passed { pr: 84 });
+        assert_eq!(row(&ready, "Required checks"), ("passed", Light::Ok));
+
+        let missing = reading_with_policy(pull(|_| {}), ruleset("ACTIVE", &["all-checks-passed", "deploy-preview"])).await;
+        assert!(!missing.ready());
+        assert_eq!(missing.blocker.as_deref(), Some("Required check deploy-preview never reported"));
+
+        // Evaluate-only rulesets do not enforce checks on GitHub.
+        let evaluate = reading_with_policy(pull(|_| {}), ruleset("EVALUATE", &["all-checks-passed"])).await;
+        assert!(!evaluate.ready());
+        assert_eq!(evaluate.blocker.as_deref(), Some("main has no required checks on GitHub"));
+
+        // Combined classic branch protection and active ruleset enforce checks from both.
+        let combined = json!({
+            "data": {
+                "repository": {
+                    "ref": {
+                        "refUpdateRule": {"requiredStatusCheckContexts": ["all-checks-passed"]},
+                        "rules": {
+                            "nodes": [{
+                                "type": "REQUIRED_STATUS_CHECKS",
+                                "repositoryRuleset": {"enforcement": "ACTIVE"},
+                                "parameters": {"requiredStatusChecks": [{"context": "all-checks-passed"}, {"context": "test"}]}
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let both = reading_with_policy(pull(|_| {}), combined).await;
+        assert!(both.ready());
+        assert_eq!(row(&both, "Required checks"), ("passed", Light::Ok));
     }
 
     #[tokio::test]
