@@ -2094,6 +2094,26 @@ impl Host {
         self.commit_room_snapshot(id, handle, snapshot, Store::save_room)
     }
 
+    /// Save a roster edit without replacing the rest of the checkpoint, so a
+    /// turn that is still running keeps its recorded changes and usage.
+    fn commit_roster(&self, id: &str, handle: &RoomHandle, room: &Room) -> Result<(), String> {
+        let mut seq = handle.recovery.lock().unwrap();
+        let participants = room.configs();
+        {
+            let mut checkpoint = handle.checkpoint.lock().unwrap();
+            if handle.deleted.load(Ordering::SeqCst) { return Err("This chat was deleted".into()); }
+            let mut saved = checkpoint.clone();
+            saved.snapshot.participants = participants.clone();
+            saved.snapshot.untagged_responders = room.untagged_responders();
+            saved.snapshot.import_profiles = room.import_profiles().clone();
+            self.store.save_room(id, &saved)?;
+            *checkpoint = saved;
+        }
+        *seq += 1;
+        self.emit_room_event(id, RoomEvent::ParticipantsChanged { participants }, Some(handle), Some(*seq));
+        Ok(())
+    }
+
     fn commit_room_snapshot(&self, id: &str, handle: &RoomHandle, snapshot: &RoomSnapshot, persist: impl FnOnce(&Store, &str, &SavedRoom) -> Result<(), String>) -> Result<(), String> {
         let _boundary = handle.recovery.lock().unwrap();
         let mut checkpoint = handle.checkpoint.lock().unwrap();
@@ -2758,27 +2778,30 @@ impl Host {
             return Err("Use chat_add_participant for talk-only chat rooms.".into());
         }
         let _action = handle.lock_checkout().await?;
-        handle.observation_revision.fetch_add(1, Ordering::SeqCst);
-        self.require_idle(&id)?;
+        // Adding never interrupts a running turn, so this is allowed mid-turn.
+        self.require_not_trashed(&id)?;
         let name = participant.id.clone();
         let context = self.room_context(&id)?;
-        self.read_plans(&id, std::slice::from_ref(&participant), &context);
         let room = self.room(&id)?;
         let mut room = room.lock().await;
         let _authority=check()?;
-        self.require_idle(&id)?;
+        self.require_not_trashed(&id)?;
         if let Some(why) = apex_core::mention_clash(&participant, &room.configs()) {
             return Err(why);
         }
+        let plans = participant.clone();
         let built = apex_adapters::participant_for_room(room.kind(), participant, &context);
-        if room.add_participant(built) {
-            self.tool_inventory.clear_room_agent(&id, name.as_str());
-            self.commit_client_snapshot(&id, &handle, &room.snapshot())?;
-            self.room_event(&id, RoomEvent::ParticipantsChanged { participants: room.configs() });
-            Ok(())
-        } else {
-            Err(format!("a participant with the id `{name}` is already in this chat"))
+        if !room.add_participant(built) {
+            return Err(format!("a participant with the id `{name}` is already in this chat"));
         }
+        if let Err(why) = self.commit_roster(&id, &handle, &room) {
+            room.remove_participant(&name);
+            return Err(why);
+        }
+        handle.observation_revision.fetch_add(1, Ordering::SeqCst);
+        self.tool_inventory.clear_room_agent(&id, name.as_str());
+        self.read_plans(&id, std::slice::from_ref(&plans), &context);
+        Ok(())
     }
 
     pub async fn chat_add_participant(self: &Arc<Self>, id: String, bot: crate::chat_bots::ChatBotRequest) -> Result<(), String> {
@@ -2795,28 +2818,34 @@ impl Host {
             return Err("This thread is a project room; use room_add_participant.".into());
         }
         let _action = handle.lock_checkout().await?;
-        handle.observation_revision.fetch_add(1, Ordering::SeqCst);
-        self.require_idle(&id)?;
+        // Adding never interrupts a running turn, so this is allowed mid-turn.
+        self.require_not_trashed(&id)?;
         let context = self.room_context(&id)?;
         apex_adapters::chat_profile_ok(&participant, context.path.as_deref())?;
         let name = participant.id.clone();
-        self.read_plans(&id, std::slice::from_ref(&participant), &context);
         let room = self.room(&id)?;
         let mut room = room.lock().await;
         let _authority=check()?;
-        self.require_idle(&id)?;
+        self.require_not_trashed(&id)?;
         if let Some(why) = apex_core::mention_clash(&participant, &room.configs()) {
             return Err(why);
         }
+        let plans = participant.clone();
         let built = apex_adapters::participant_for_room(apex_core::RoomKind::Chat, participant, &context);
         if room.add_participant(built) {
+            let before = room.import_profiles().clone();
             let mut profiles: HashMap<_, _> = self.store.chat_meta(&id).ok().flatten().unwrap_or_default().profiles.into_iter().collect();
-            profiles.extend(room.snapshot().import_profiles);
+            profiles.extend(before.clone());
             profiles.insert(name.as_str().to_owned(), profile.clone());
             room.set_chat_profiles(profiles);
+            if let Err(why) = self.commit_roster(&id, &handle, &room) {
+                room.remove_participant(&name);
+                room.set_chat_profiles(before);
+                return Err(why);
+            }
+            handle.observation_revision.fetch_add(1, Ordering::SeqCst);
             self.tool_inventory.clear_room_agent(&id, name.as_str());
-            self.commit_client_snapshot(&id, &handle, &room.snapshot())?;
-            self.room_event(&id, RoomEvent::ParticipantsChanged { participants: room.configs() });
+            self.read_plans(&id, std::slice::from_ref(&plans), &context);
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
             self.store.update_chat_meta(&id, |meta| {
                 meta.updated_at = meta.updated_at.max(now);
@@ -6158,6 +6187,54 @@ mod host_tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
+    #[test]
+    fn adding_an_agent_mid_turn_keeps_the_running_turn_and_its_saved_changes() {
+        let (host, runtime, data) = host("add-mid-turn");
+        let config = |name| apex_core::testing::ScriptedParticipant::new(name, &[]).config().clone();
+        let (jigga, cast) = (ParticipantId::new("jigga"), ParticipantId::new("cast"));
+        host.room_create("r".into(), vec![config("jigga")], RoomOptions::default(), None).unwrap();
+        runtime.block_on(async {
+            let handle = host.handle("r").unwrap();
+            let turn = handle.runtime.begin_turn(vec![jigga.clone()], Some(0)).await.unwrap();
+            assert!(handle.runtime.busy());
+            // An edit the running turn already reported, saved before the turn settles.
+            host.persist_and_emit("r", &handle, RoomEvent::Changed { id: jigga.clone(), change: apex_core::FileChange::new("a.txt", "+one\n") }).unwrap();
+            let revision = handle.observation_revision.load(Ordering::SeqCst);
+            assert!(host.room_add_participant("r".into(), config("jigga")).await.is_err());
+            assert_eq!(handle.observation_revision.load(Ordering::SeqCst), revision, "a refused add changes nothing");
+
+            let mut events = host.events().subscribe();
+            host.room_add_participant("r".into(), config("cast")).await.unwrap();
+            assert!(handle.runtime.busy(), "the running turn keeps going");
+            assert_eq!(handle.observation_revision.load(Ordering::SeqCst), revision + 1);
+            let mut announced = false;
+            while let Ok(envelope) = events.try_recv() {
+                if let HostEvent::Room { event: RoomEvent::ParticipantsChanged { participants }, recovery_seq, .. } = envelope.event {
+                    assert_eq!(participants.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["jigga", "cast"]);
+                    assert!(recovery_seq.is_some());
+                    announced = true;
+                }
+            }
+            assert!(announced, "other devices see the new agent at once");
+            let state = host.room_state("r".into()).unwrap();
+            assert_eq!(state["snapshot"]["participants"].as_array().unwrap().len(), 2);
+            assert_eq!(state["snapshot"]["changes"].as_array().unwrap().len(), 1, "the running turn's change is kept");
+            let saved = host.store.room("r").unwrap().unwrap();
+            assert_eq!(saved.snapshot.participants.len(), 2);
+            assert_eq!(saved.snapshot.changes.len(), 1);
+            // The new agent can be addressed and is free while jigga works.
+            assert_eq!(handle.runtime.targets("@cast hello").await, vec![cast.clone()]);
+            assert!(!handle.runtime.participant_slot_busy(&cast));
+            assert!(handle.runtime.participant_slot_busy(&jigga));
+            drop(turn);
+        });
+        host.room_set_trashed("r".into(), true).unwrap();
+        let refused = runtime.block_on(host.room_add_participant("r".into(), config("atlas"))).unwrap_err();
+        assert!(refused.contains("Trash"), "{refused}");
+        host.shutdown(); drop(host);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
     fn host(name: &str) -> (Arc<Host>, tokio::runtime::Runtime, PathBuf) {
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         let data = std::env::temp_dir().join(format!("apex-host-{name}-{}", std::process::id()));
@@ -9054,7 +9131,15 @@ done
         assert!(host.store.save_room("11111111-1111-1111-1111-111111111111", &forged).is_err());
 
         // chat_add_participant, chat_update_participant, chat_remove_participant clamp/refuse non-read access
+        // A talk-only chat takes a new bot while another one is mid-turn.
+        let chat = host.handle("11111111-1111-1111-1111-111111111111").unwrap();
+        let first = host.store.room("11111111-1111-1111-1111-111111111111").unwrap().unwrap().snapshot.participants[0].id.clone();
+        let turn = runtime.block_on(chat.runtime.begin_turn(vec![first], Some(0))).unwrap();
+        assert!(chat.runtime.busy());
         runtime.block_on(host.chat_add_participant("11111111-1111-1111-1111-111111111111".into(), ask("bot2", None))).unwrap();
+        assert!(chat.runtime.busy());
+        assert_eq!(host.store.room("11111111-1111-1111-1111-111111111111").unwrap().unwrap().snapshot.import_profiles.get("bot2").map(String::as_str), Some("bot2"));
+        drop(turn);
         let after_add = host.store.room("11111111-1111-1111-1111-111111111111").unwrap().unwrap();
         assert_eq!(after_add.snapshot.participants.len(), 2);
         assert!(after_add.snapshot.participants.iter().all(|p| p.access == Access::Read && p.media.is_none()));

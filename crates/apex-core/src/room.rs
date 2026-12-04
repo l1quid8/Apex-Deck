@@ -848,6 +848,9 @@ impl Room {
         self.import_profiles = profiles;
     }
 
+    /// Machine-owned profile names saved with a chat roster.
+    pub fn import_profiles(&self) -> &HashMap<String, String> { &self.import_profiles }
+
     /// Add a participant. Returns false if that id is already in the room.
     pub fn add_participant(&mut self, participant: Arc<dyn Participant>) -> bool {
         if self.has(&participant.config().id) {

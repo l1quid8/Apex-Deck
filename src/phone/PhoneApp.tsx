@@ -2187,8 +2187,9 @@ export function PhoneApp() {
       });
     }, typed ? 150 : 0);
     return () => { live = false; window.clearTimeout(ask); };
+    // The roster key re-asks when an agent joins or leaves, even mid-turn.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [room?.id, room?.hostId, room?.messages.length, openLink?.status, openHostId, typed, queued[room ? queueKey(room.hostId, room.id) : ""]?.items]);
+  }, [room?.id, room?.hostId, room?.messages.length, room?.participants.map((p) => p.id).join(","), openLink?.status, openHostId, typed, queued[room ? queueKey(room.hostId, room.id) : ""]?.items]);
 
   // A bot's details belong to the thread they were opened in.
   useEffect(() => { setBotPanel(null); setSteerAsk(null); setGoingBack(null); }, [openId, openHostId]);

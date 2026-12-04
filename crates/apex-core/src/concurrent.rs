@@ -100,6 +100,9 @@ pub struct TurnBatch {
     limit: Option<usize>,
     pending: Arc<AtomicUsize>,
     generations: HashMap<ParticipantId, u64>,
+    /// Room-wide Stop count when this chain began. An agent added after the
+    /// chain began may still be reached by a hop, unless Stop came between.
+    stop_all: u64,
     write_owner: String,
     retained_owner: bool,
     retain_write_lease: Arc<AtomicBool>,
@@ -202,6 +205,8 @@ pub struct ConcurrentRoom {
     retired: Arc<AtomicBool>,
     room: Arc<AsyncMutex<Room>>,
     slots: Arc<Mutex<HashMap<ParticipantId, Arc<Slot>>>>,
+    /// Bumped by a room-wide Stop, under the `slots` lock.
+    stop_all: Arc<AtomicU64>,
     pending: Arc<AtomicUsize>,
     editor: Arc<Mutex<Option<ParticipantId>>>,
     write_gate: Option<crate::CheckoutWriteGate>,
@@ -230,6 +235,7 @@ impl ConcurrentRoom {
         Self {
             room: Arc::new(AsyncMutex::new(room)),
             slots: Arc::default(),
+            stop_all: Arc::default(),
             pending: Arc::default(),
             retired: Arc::default(),
             editor: Arc::default(),
@@ -323,11 +329,6 @@ impl ConcurrentRoom {
     pub async fn wait_for_participant_slot(&self, id: &ParticipantId) {
         let tail = self.slot(id).tail.lock().unwrap().clone();
         tail.await;
-    }
-    fn ticket(&self, id: ParticipantId) -> Ticket {
-        let slot = self.slot(&id);
-        let generation = slot.generation.load(Ordering::SeqCst);
-        Self::reserve(id, slot, generation)
     }
     fn reserve(id: ParticipantId, slot: Arc<Slot>, generation: u64) -> Ticket {
         let (release, done) = oneshot::channel();
@@ -764,6 +765,7 @@ impl ConcurrentRoom {
             limit,
             pending: self.pending.clone(),
             generations,
+            stop_all: self.stop_all.load(Ordering::SeqCst),
             write_owner: self.write_owner.clone().unwrap_or_else(|| format!("manual-{}", NEXT_WRITE_OWNER.fetch_add(1, Ordering::Relaxed))),
             retained_owner: self.write_owner.is_some(),
             retain_write_lease: Arc::default(),
@@ -785,6 +787,7 @@ impl ConcurrentRoom {
             }
         }
         let slots = self.slots.lock().unwrap();
+        if id.is_none() { self.stop_all.fetch_add(1, Ordering::SeqCst); }
         for (by, slot) in slots.iter() {
             if id.is_none() || id == Some(by) {
                 slot.generation.fetch_add(1, Ordering::SeqCst);
@@ -952,15 +955,27 @@ impl ConcurrentRoom {
             // Keep the caller's scheduling policy for mentioned hops. In
             // particular, Everyone fan-out stays concurrent while RoundRobin
             // and explicit sequential batches retain their ordering.
-            batch.tickets = unique
-                .into_iter()
-                .filter_map(|id| {
-                    let generation = *batch.generations.get(&id)?;
-                    let mut ticket = self.ticket(id);
-                    ticket.generation = generation;
-                    Some(ticket)
-                })
-                .collect();
+            batch.tickets = {
+                let mut slots = self.slots.lock().unwrap();
+                let stopped = self.stop_all.load(Ordering::SeqCst) != batch.stop_all;
+                let mut tickets = Vec::new();
+                for id in unique {
+                    let slot = slots.entry(id.clone()).or_default().clone();
+                    let generation = match batch.generations.get(&id) {
+                        Some(generation) => *generation,
+                        // Joined after this chain began: it starts from its
+                        // current generation, unless the whole room was stopped.
+                        None if !stopped => {
+                            let generation = slot.generation.load(Ordering::SeqCst);
+                            batch.generations.insert(id.clone(), generation);
+                            generation
+                        }
+                        None => continue,
+                    };
+                    tickets.push(Self::reserve(id, slot, generation));
+                }
+                tickets
+            };
         }
         let _room = self.room.lock().await;
         if batch.retain_write_lease.load(Ordering::SeqCst) {
