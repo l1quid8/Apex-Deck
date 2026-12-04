@@ -82,7 +82,12 @@ async fn serve_reviewer(
             let (kind, body) = if post {
                 let mut bytes = vec![0; length];
                 reader.read_exact(&mut bytes).await.unwrap();
-                sent.send(serde_json::from_slice(&bytes).unwrap()).unwrap();
+                let request: Value = serde_json::from_slice(&bytes).unwrap();
+                // A fresh linked room may get an automatic title request;
+                // answer it, but only review turns are under test.
+                if !request.to_string().contains("You write concise thread titles") {
+                    sent.send(request).unwrap();
+                }
                 let delta = json!({"choices":[{"delta":{"content":format!("Checked the patch.\nDeck review passed {head}")}}]});
                 (
                     "text/event-stream",

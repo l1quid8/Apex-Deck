@@ -358,10 +358,23 @@ impl Host {
         };
         check_cancelled()?;
 
+        let had_prior_human_prompt = {
+            let checkpoint = handle.checkpoint.lock().unwrap();
+            let transcript = &checkpoint.snapshot.transcript;
+            crate::thread_titles::has_prior_human_prompt(transcript, transcript.len())
+        };
+        let added_human = std::sync::Mutex::new(None);
         let commit = |snapshot: &apex_core::RoomSnapshot| {
             self.commit_client_snapshot(&thread_id, &handle, snapshot)
         };
-        let sink = |event: RoomEvent| self.room_event(&thread_id, event);
+        let sink = |event: RoomEvent| {
+            if let RoomEvent::MessageAdded { message } = &event {
+                if matches!(message.speaker, apex_core::Speaker::Human) {
+                    *added_human.lock().unwrap() = Some(message.clone());
+                }
+            }
+            self.room_event(&thread_id, event);
+        };
         let map_begin_err = |e: String| {
             if e.contains("cannot enforce Read access") || e.contains("cannot enforce the print grant") {
                 exit_error(EXIT_ACCESS_REFUSED, e)
@@ -398,6 +411,9 @@ impl Host {
         } else {
             begin.await
         }.map_err(map_begin_err)?;
+        if let Some(human_message) = added_human.into_inner().unwrap() {
+            crate::thread_titles::apply_instant_title(self, &thread_id, &human_message, had_prior_human_prompt);
+        }
         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             handle.runtime.stop_request(&participant_id, &run_id);
             handle.runtime.finish_print_request(&run_id);

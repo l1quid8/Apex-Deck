@@ -1350,6 +1350,28 @@ export function PhoneApp() {
   // Each machine is asked for its list when it comes online and whenever the person is back on the list.
   // Any paired level may list; a phone limited to some threads gets only those from the machine.
   const chatHostsKey = hosts.filter((host) => rightsOf(host.machine.id).list && linkOf(host.machine.id)?.status === "online").map((host) => host.machine.id).join("\n");
+  // Always follow each machine's thread-catalog-changed events, even while a thread is open,
+  // so host auto-titles, AI title upgrades, and renames from other devices appear live.
+  useEffect(() => {
+    const ids = chatHostsKey ? chatHostsKey.split("\n") : [];
+    if (ids.length === 0) return;
+    let live = true;
+    const timers = new Map<string, number>();
+    const soon = (hostId: string) => {
+      if (!live || timers.has(hostId)) return;
+      timers.set(hostId, window.setTimeout(() => { timers.delete(hostId); if (live) refreshChats(hostId).catch(() => {}); }, 150));
+    };
+    const stops: (() => void)[] = [];
+    for (const hostId of ids) {
+      const host = phoneHost(hostId);
+      if (!host?.backend.onThreadCatalogChanged) continue;
+      void host.backend.onThreadCatalogChanged(() => { soon(hostId); })
+        .then((stop) => { if (live) stops.push(stop); else stop(); })
+        .catch(() => {});
+    }
+    return () => { live = false; timers.forEach((id) => clearTimeout(id)); stops.forEach((stop) => stop()); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatHostsKey]);
   useEffect(() => {
     if (openId !== null) return;
     const ids = chatHostsKey ? chatHostsKey.split("\n") : [];
@@ -1805,6 +1827,13 @@ export function PhoneApp() {
         setWorkFlags(all);
         return;
       }
+    }
+    // A rename marks the host's title manual so a later auto-title never replaces it,
+    // and so the Mac shows this name instead of the host's automatic one.
+    if (patch.title !== undefined && row?.kind === "work" && host?.machine.kind !== "server"
+      && host?.supports("chat_rooms") && linkOf(hostId)?.status === "online") {
+      await host.backend.call("chat_update_meta", { id: pane.id, title: patch.title });
+      await refreshChats(hostId).catch(() => {});
     }
     await saveSession(current => {
       if (!current.panes.some(item => item.id === pane.id)) throw new Error("This thread is no longer in the saved thread list.");
@@ -3335,8 +3364,14 @@ export function PhoneApp() {
     setDrafts((all) => ({ ...all, [id]: { text: (all[id]?.text ?? "") === sent.text ? "" : all[id]?.text ?? "", files: [] } }));
     if (sentQuotes.length) setQuotes((all) => ({ ...all, [id]: (all[id] ?? []).filter((quote) => !sentQuotes.includes(quote)) }));
     setNotice("");
-    // A new chat takes its name from its first message, as a Work thread does.
-    if (row.title === "New chat" && chatOnline) updateChatMeta(row, { title: chatTitle(sent.text) }).catch(() => {});
+    // Optimistically preview a local title while the host commits the instant
+    // title and upgrades it to an AI short title via thread-catalog-changed.
+    if (row.title === "New chat" && !row.titleExplicit) {
+      const preview = chatTitle(sent.text);
+      if (preview !== "New chat") {
+        setCatalog((current) => withRoom(current, row.hostId, chatMachine(row.hostId).name, { ...row, title: preview }));
+      }
+    }
     delivery.send(chatId, messageId).catch((error) => setNotice(words(error)));
   }
   return (

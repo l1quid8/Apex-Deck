@@ -2538,7 +2538,6 @@ export function App() {
       const id=newId('pane');
       await route.roomCreate(id,[],settings.newThread,target.project.cwd);
       if(!bound())throw new Error('The machine changed after thread creation. Refresh its thread list before trying again.');
-      await route.call('chat_update_meta',{id,title:'New thread'});
       await chats.refresh(target.routeHostId);
       if(!bound())throw new Error('The thread was created, but its machine is no longer connected.');
       const next={followedThreadIds:[...new Set([...choice.followedThreadIds,id])].slice(-64),activeThreadId:id};
