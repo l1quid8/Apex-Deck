@@ -93,5 +93,5 @@ export async function actOnWorkflow(backend: Backend, id: string,
 // Hide the protocol line from completed reply prose, keeping a trailing Git receipt.
 export function visibleReply(text: string): string {
   if (!text.includes("Deck asks: ")) return text;
-  return text.replace(/(?:^|\n)Deck asks: [^\n|`]{7,159}\? \| [^\n|`]{2,40}(?=\s*(?:\nDeck (?:built|ship|review passed) [0-9a-f]{40}\s*)?$)/u, "").trimEnd();
+  return text.replace(/(?:^|\n)Deck asks: (?=[^\n|`]*\?)[^\n|`]{8,160} \| [^\n|`]{2,40}(?=\s*(?:\nDeck (?:built|ship|review passed) [0-9a-f]{40}\s*)?$)/u, "").trimEnd();
 }
