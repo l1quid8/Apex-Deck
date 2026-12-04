@@ -82,7 +82,6 @@
 .cr-state { margin-left: auto; border-radius: 999px; padding: 3px 8px; background: #26222e; color: #ded2f9; font: 11px system-ui; }
 .cr-state-ready { background: #102a24; color: #80ceca; }
 .cr-state-conflict { background: #33201a; color: #f0b28f; }
-.cr-pick-conflict { color: #f0b28f; }
 .cr-check-pending { color: #f7b74f; }
 .cr-check-unknown { color: #b2b2b2; }
 .cr-dot, .cr-check::before { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
@@ -91,6 +90,8 @@
 .cr-picker .cr-pick-card { display: flex; gap: 10px; border: 1px solid var(--line); border-radius: 16px; padding: 11px 13px; margin-bottom: 6px; }
 .cr-picker .cr-pick-card[aria-current=true] { border-color: #715799; background: #211b2c; color: white; }
 .cr-picker .cr-pick-card span { margin: 0; color: inherit; }
+.cr-picker .cr-pick-card .cr-pick-conflict { color: #f0b28f; }
+:root[data-deck-light="true"] .cr-picker .cr-pick-card:not([aria-current="true"]) .cr-pick-conflict { color: #9a3412; }
 .cr-pick-body { display: grid; gap: 4px; min-width: 0; flex: 1; }
 .cr-picker .cr-pick-head { display: flex; gap: 6px; justify-content: space-between; color: #c4b5fd; font: 12px ui-monospace, monospace; }
 .cr-pick-body small { color: var(--muted); }

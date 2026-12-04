@@ -236,6 +236,8 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     await click('[aria-label="Choose pull request"]');
     const conflictRow = "[...document.querySelectorAll('.cr-pick-card')].find(el => el.textContent.includes('Conflicting green PR'))";
     assert.match(await run(conflictRow + ".querySelector('small').textContent"), /· Merge conflicts$/);
+    // The warm colour must beat the picker's generic span colour rule.
+    assert.notEqual(await run(conflictRow + ".querySelector('.cr-pick-conflict') && getComputedStyle(" + conflictRow + ".querySelector('.cr-pick-conflict')).color"), await run("getComputedStyle(" + conflictRow + ".querySelector('small')).color"));
     assert.doesNotMatch(await run("[...document.querySelectorAll('.cr-pick-card')].find(el => el.textContent.includes('Unlinked green PR')).textContent"), /Merge conflicts/);
     await run(conflictRow + '.click()');
     await until("document.querySelector('.cr-content h2')?.textContent === 'Conflicting green PR'");
