@@ -2513,6 +2513,7 @@ impl Host {
             if !meta.title_managed && (meta.title.trim().is_empty() || meta.title == "New chat") {
                 meta.title = title.clone();
                 meta.title_managed = true;
+                meta.title_auto = false;
             }
         }).map(|_| ())
     }

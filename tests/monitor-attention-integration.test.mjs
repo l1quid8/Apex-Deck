@@ -998,10 +998,9 @@ test('actual App New thread creates a zero-bot native room on the exact active p
     h.chatCollection.catalog=withListedRooms(h.chatCollection.catalog,'route-a','Owner',parseChatList('route-a',{rooms:[...rows,created]}),2);
   };
   const result=await h.floatOptions().onNewThread();let tree=h.render();await tick();tree=h.render();
-  assert.ok(result.id.startsWith('pane-'));assert.deepEqual(calls.map(call=>call.command),['room_create','chat_update_meta','refresh']);
+  assert.ok(result.id.startsWith('pane-'));assert.deepEqual(calls.map(call=>call.command),['room_create','refresh'],'a new thread stays unnamed so the host can auto-title it from the first message');
   assert.deepEqual(calls[0].args,{id:result.id,participants:[],options:settingsOptions,cwd:project.path});
   assert.equal(typedCreates,1,'App uses the existing typed native roomCreate route');
-  assert.deepEqual(calls[1].args,{id:result.id,title:'New thread'});
   assert.equal(h.floatOptions().threadContext.activeThreadId,result.id);assert.ok(h.floatOptions().threadContext.followedThreadIds.includes(result.id));
   const createdPane=child(tree,'ProjectSidebar').props.panes.find(p=>p.id===result.id);assert.ok(createdPane);assert.equal(createdPane.workspaceId,project.id);assert.equal(Boolean(createdPane.closed),false);
   assert.equal(child(tree,'ProjectSidebar').props.focusedPane,result.id);

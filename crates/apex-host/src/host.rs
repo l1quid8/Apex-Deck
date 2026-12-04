@@ -198,6 +198,7 @@ pub struct Host {
     /// post a Deck note once the turn lets go of the thread.
     me: std::sync::OnceLock<std::sync::Weak<Host>>,
     pub(crate) reply_suggestions: crate::reply_suggestions::ReplySuggestions,
+    pub(crate) thread_titles: crate::thread_titles::ThreadTitles,
     pub(crate) ship_relay: crate::ship_relay::ShipRelay,
     pub(crate) search: crate::search::Search,
     snapshots: Arc<checkpoints::Snapshots>,
@@ -379,6 +380,7 @@ impl Host {
             task_branches: Arc::new(crate::task_branches::TaskBranches::new(&paths.data)),
             me: std::sync::OnceLock::new(),
             reply_suggestions: crate::reply_suggestions::ReplySuggestions::new(&paths.data, crate::reply_suggestions::Mode::from_settings(store.settings().ok().flatten().as_ref())),
+            thread_titles: crate::thread_titles::ThreadTitles::new(),
             ship_relay: Default::default(),
             search: Default::default(),
             paths,
@@ -1271,7 +1273,13 @@ impl Host {
             .unwrap_or(0);
         self.store.update_chat_meta(&id, |meta| {
             if let Some(t) = title.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                meta.title = t.to_string();
+                if !crate::thread_titles::is_placeholder_title(t) {
+                    meta.title = t.to_string();
+                    meta.title_managed = true;
+                    meta.title_auto = false;
+                } else if meta.title.trim().is_empty() {
+                    meta.title = t.to_string();
+                }
             } else if meta.title.trim().is_empty() {
                 meta.title = "New chat".to_string();
             }
@@ -1343,7 +1351,8 @@ impl Host {
             .unwrap_or(0);
         let meta = self.store.update_chat_meta_if(&id, expected, |meta| {
             if let Some(t) = title {
-                meta.title_managed=true;
+                meta.title_managed = true;
+                meta.title_auto = false;
                 let trimmed = t.trim();
                 meta.title = if trimmed.is_empty() { "New chat".to_string() } else { trimmed.to_string() };
             }
@@ -1856,22 +1865,39 @@ impl Host {
         Ok(())
     }
 
-    pub(crate) async fn prepare_post(&self, id: &str, handle: &RoomHandle, text: &str, targets: Option<Vec<ParticipantId>>) -> Result<TurnBatch, String> {
+    pub(crate) async fn prepare_post(self: &Arc<Self>, id: &str, handle: &RoomHandle, text: &str, targets: Option<Vec<ParticipantId>>) -> Result<TurnBatch, String> {
         self.prepare_post_keeping_default(id, handle, text, targets, false).await
     }
 
-    pub(crate) async fn prepare_post_keeping_default(&self, id: &str, handle: &RoomHandle, text: &str, targets: Option<Vec<ParticipantId>>, keep_default: bool) -> Result<TurnBatch, String> {
+    pub(crate) async fn prepare_post_keeping_default(self: &Arc<Self>, id: &str, handle: &RoomHandle, text: &str, targets: Option<Vec<ParticipantId>>, keep_default: bool) -> Result<TurnBatch, String> {
         self.refuse_moved_chat(id)?;
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
         self.prepare_post_context(id, handle, text, targets.as_deref()).await?;
+        let (had_prior_human_prompt, participants) = {
+            let room = handle.room.lock().await;
+            let transcript = room.transcript();
+            (crate::thread_titles::has_prior_human_prompt(transcript, transcript.len()), room.configs())
+        };
+        let preferred_targets = targets.clone().unwrap_or_default();
+        let added_human: Mutex<Option<apex_core::Message>> = Mutex::new(None);
         // Publish only after the complete snapshot (including routing) is
         // committed. A client refreshing on MessageAdded must not see the new
         // transcript paired with the previous message's responders.
         let batch = handle.runtime.begin_post_with_commit_keeping_default(
             apex_core::Speaker::Human, text, targets, keep_default,
             &|snapshot| self.commit_client_snapshot(id, handle, snapshot),
-            &|event| self.publish_committed_post(id, handle, event),
+            &|event| {
+                if let RoomEvent::MessageAdded { message } = &event {
+                    if matches!(message.speaker, apex_core::Speaker::Human) {
+                        *added_human.lock().unwrap() = Some(message.clone());
+                    }
+                }
+                self.publish_committed_post(id, handle, event)
+            },
         ).await?;
+        if let Some(human_message) = added_human.into_inner().unwrap() {
+            crate::thread_titles::on_human_message(self, id, &human_message, had_prior_human_prompt, participants, preferred_targets);
+        }
         // Admission is already durable. Journal refresh must not discard the
         // accepted batch if its follow-up save fails.
         if let Err(error) = self.checkpoint_room(handle, id).await {
@@ -2163,7 +2189,15 @@ impl Host {
         let _action = handle.lock_checkout().await?;
         check()?;
         // A resend of a message the chat already took still gets its record.
-        let known = handle.checkpoint.lock().unwrap().snapshot.client_messages.contains_key(&request_id);
+        let (known, had_prior_human_prompt, participants) = {
+            let checkpoint = handle.checkpoint.lock().unwrap();
+            let transcript = &checkpoint.snapshot.transcript;
+            (
+                checkpoint.snapshot.client_messages.contains_key(&request_id),
+                crate::thread_titles::has_prior_human_prompt(transcript, transcript.len()),
+                checkpoint.snapshot.participants.clone(),
+            )
+        };
         if !known {
             self.refuse_moved_chat(&id)?;
             if self.runner_service.lock().unwrap().yield_to_human(&id)? {
@@ -2172,16 +2206,28 @@ impl Host {
             }
             self.runner_changed(&id);
         }
+        let preferred_targets = targets.clone().unwrap_or_default();
+        let added_human: Mutex<Option<apex_core::Message>> = Mutex::new(None);
         // Acceptance already committed this event. Publishing it must not do
         // a second fallible save and abandon an accepted batch before launch.
         let (batch, record) = handle.runtime.begin_client_post_keeping_default(&text, targets, request_id.clone(), voice, hops, keep_default, &|snapshot| { check()?; self.commit_client_snapshot(&id, &handle, snapshot) }, &|event| {
-            if let RoomEvent::MessageAdded { message } = &event { update_chat_message_meta(&self.store, &id, handle.checkpoint.lock().unwrap().snapshot.kind.is_chat(), message); }
+            if let RoomEvent::MessageAdded { message } = &event {
+                update_chat_message_meta(&self.store, &id, handle.checkpoint.lock().unwrap().snapshot.kind.is_chat(), message);
+                if matches!(message.speaker, apex_core::Speaker::Human) {
+                    *added_human.lock().unwrap() = Some(message.clone());
+                }
+            }
             self.room_event(&id, event);
         }).await
             // A move to a Work thread closes this handle between the check
             // above and acceptance; say where the chat went, not "reopen".
             .map_err(|why| if known { why } else { self.refuse_moved_chat(&id).err().unwrap_or(why) })?;
         drop(runner_guard);
+        if !known {
+            if let Some(human_message) = added_human.into_inner().unwrap() {
+                crate::thread_titles::on_human_message(self, &id, &human_message, had_prior_human_prompt, participants, preferred_targets);
+            }
+        }
         if let Some(batch) = batch {
             handle.observation_revision.fetch_add(1, Ordering::SeqCst);
             let batch = match mode {
@@ -2230,7 +2276,13 @@ impl Host {
                 if meta.updated_at == 0 {
                     meta.updated_at = saved.snapshot.transcript.iter().filter_map(|message| message.at).max().unwrap_or_else(now_millis);
                 }
-                if let Some(title) = &title { meta.title = title.clone(); }
+                if let Some(title) = &title {
+                    meta.title = title.clone();
+                    if !crate::thread_titles::is_placeholder_title(title) {
+                        meta.title_managed = true;
+                        meta.title_auto = false;
+                    }
+                }
                 meta.profiles.retain(|alias, _| saved.snapshot.participants.iter().any(|bot| bot.id.as_str() == alias));
                 for bot in &saved.snapshot.participants {
                     if let Some(profile) = saved.snapshot.import_profiles.get(bot.id.as_str()) {
@@ -2280,7 +2332,12 @@ impl Host {
         self.store.import_room(&id, &saved)?;
         // The room (including moveId) is already durable if metadata fails.
         let meta = self.store.update_chat_meta(&id, |meta| {
-            meta.title = title.unwrap_or_else(|| "New chat".into());
+            let resolved = title.unwrap_or_else(|| "New chat".into());
+            if !crate::thread_titles::is_placeholder_title(&resolved) {
+                meta.title_managed = true;
+                meta.title_auto = false;
+            }
+            meta.title = resolved;
             meta.profiles = saved.snapshot.import_profiles.iter().map(|(id, profile)| (id.clone(), profile.clone())).collect();
             // An imported chat has history, so the list should age it by that rather than call
             // it new: its newest message, or the copy when the history carries no times.
@@ -4926,28 +4983,9 @@ fn now_millis() -> u64 {
 
 fn update_chat_message_meta(store: &Store, id: &str, chat: bool, message: &apex_core::Message) {
     if chat {
-        let now = message.at.unwrap_or_else(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0)
-        });
+        let now = message.at.unwrap_or_else(now_millis);
         let _ = store.update_chat_meta(id, |meta| {
             meta.updated_at = meta.updated_at.max(now);
-            if (meta.title.trim().is_empty() || meta.title == "New chat")
-                && matches!(message.speaker, apex_core::Speaker::Human)
-            {
-                let first_line = message
-                    .text
-                    .lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty() && !line.starts_with("Attached image: "))
-                    .unwrap_or("");
-                if !first_line.is_empty() {
-                    let snippet: String = first_line.chars().take(60).collect();
-                    meta.title = snippet;
-                }
-            }
         });
     }
 }

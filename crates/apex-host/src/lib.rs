@@ -105,6 +105,7 @@ pub use host::{Host, HostPaths};
 pub use apex_core::{ClientCapabilities, GeneratedUiCapability};
 
 mod next_steps;
+pub(crate) mod thread_titles;
 pub mod reply_suggestions;
 pub mod ship_relay;
 mod step_buffers;
