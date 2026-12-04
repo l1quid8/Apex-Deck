@@ -22,6 +22,10 @@ test("phone More filters tiles and opens an attention PR on the selected machine
         window.dispatched = {id,...args};
         return {roomId:'review-2',reviewerName:'Negron',status:'requested'};
       }
+      if(cmd === 'project_triage_merge') {
+        window.merged = {id,...args};
+        return {number:args.number,base:'main',sha:'12345678'.repeat(5),message:'Merged PR #'+args.number+' into main at 12345678.'};
+      }
       if(cmd === 'project_triage_diff') return { text:'diff --git a/a.ts b/a.ts\\nindex 1..2\\n--- a/a.ts\\n+++ b/a.ts\\n@@ -1 +1 @@\\n-before\\n+after'+('\\n unchanged').repeat(6)+'\\n@@ -25 +25 @@'+('\\n unchanged').repeat(5), comments:[{author:'sam',body:'Looks good'}], truncated:false };
       if(cmd !== 'project_triage_queue') throw new Error(cmd);
       if(id==='notes') throw new Error('fatal: not a git repository');
@@ -71,6 +75,7 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           await wait(()=>document.querySelectorAll('.ph-more-grid button').length===1);
           await run(()=>document.querySelector('.ph-more-grid button').click());
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='local PR 2');
+          assert.equal(await run(()=>document.querySelector('.cr-state').textContent),'Open');
           assert.equal(await run(()=>document.querySelector('.cr-check').textContent),'2 checks failing');
           assert.equal(await run(()=>getComputedStyle(document.querySelector('.cr-content h2')).fontSize),'18px');
           await wait(()=>document.querySelector('.cr-file .diff')?.textContent.startsWith('@@'));
@@ -99,7 +104,12 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           await wait(()=>document.querySelector('section[aria-label="notes"] button')?.disabled);
           await run(()=>document.querySelector('section[aria-label="server"] button').click());
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='server PR 2');
+          assert.equal(await run(()=>document.querySelector('.cr-state').textContent),'Ready to merge');
           assert.ok(await run(()=>document.documentElement.scrollWidth<=innerWidth));
+          await wait(()=>document.querySelector('.cr-actions .git-primary:not(:disabled)')?.textContent==='Merge to main');
+          await run(()=>document.querySelector('.cr-actions .git-primary').click());
+          await wait(()=>window.merged?.number===2 && document.querySelector('.cr-notice')?.textContent.includes('Merged PR #2 into main at 12345678.'));
+          assert.deepEqual(await run(()=>window.merged),{id:'server',root:'/repo',repository:'owner/repo',number:2,baseHead:'def',head:'abc'});
           await run(()=>document.querySelector('.cr-note').focus());
           await win.webContents.insertText('Review the locking');
           await run(()=>document.querySelector('.cr-ask-review').click());
@@ -114,7 +124,8 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           await run(()=>document.querySelector('.cr-review-receipt button').click());
           assert.deepEqual(await run(()=>window.opened),['server','review-2']);
           await run(()=>document.querySelector('[aria-label="Choose pull request"]').click());
-          assert.ok(await run(()=>document.querySelectorAll('.cr-picker section')[1].textContent.includes('server PR 2')));
+          assert.equal(await run(()=>document.querySelector('.cr-picker section strong').textContent),'Ready to merge · 2');
+          assert.ok(await run(()=>document.querySelector('.cr-picker section').textContent.includes('server PR 2')));
           await run(()=>Array.from(document.querySelectorAll('.cr-picker button')).find(el=>el.textContent.includes('server PR 1')).click());
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='server PR 1');
           assert.equal(await run(()=>document.querySelector('.cr-check').textContent),'Checks 4/4');
