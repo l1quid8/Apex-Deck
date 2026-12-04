@@ -126,6 +126,10 @@ NATIVE_REGIONS = (
         "bf5082af8a56b85512f25a8933e8a892260477cdc0323cf2c8e91d00e1d7288e",
         # Both reviewer commands share the same unauthenticated socket refusal.
         "86e3eb575b399a9d4eb3b487b7d92b10b1f6d9ee8b562d28b26b35cd86d2f083",
+        # ProjectTriageMerge joins that same unauthenticated socket refusal.
+        # Refusal only; it is PROTECTED like its siblings, so the receipt gate
+        # and paired-device admission are unchanged.
+        "45aa405b5a9ffb173a5398f4e2b8bbc47c6bdbb7fb52e9d7dd5ec179394fdbb4",
     }),
 )
 

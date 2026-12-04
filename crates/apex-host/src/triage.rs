@@ -20,23 +20,34 @@ pub const TRIAGE_NEEDS_PAIRING: &str =
 #[derive(Default)]
 pub(crate) struct TriageState {
     rooms: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    merges: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     #[cfg(test)]
     github_fixture: std::sync::OnceLock<dispatch_tests::Github>,
 }
 impl TriageState {
-    pub(crate) async fn lock_room(&self, room: &str) -> OwnedMutexGuard<()> {
+    async fn lock_map(
+        map: &Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+        key: &str,
+    ) -> OwnedMutexGuard<()> {
         let gate = {
-            let mut rooms = self.rooms.lock().unwrap();
-            rooms.retain(|_, gate| gate.strong_count() > 0);
-            if let Some(gate) = rooms.get(room).and_then(Weak::upgrade) {
+            let mut entries = map.lock().unwrap();
+            entries.retain(|_, gate| gate.strong_count() > 0);
+            if let Some(gate) = entries.get(key).and_then(Weak::upgrade) {
                 gate
             } else {
                 let gate = Arc::new(AsyncMutex::new(()));
-                rooms.insert(room.to_owned(), Arc::downgrade(&gate));
+                entries.insert(key.to_owned(), Arc::downgrade(&gate));
                 gate
             }
         };
         gate.lock_owned().await
+    }
+    pub(crate) async fn lock_room(&self, room: &str) -> OwnedMutexGuard<()> {
+        Self::lock_map(&self.rooms, room).await
+    }
+    pub(crate) async fn lock_merge(&self, repo: &str, number: u64) -> OwnedMutexGuard<()> {
+        let key = format!("{}#{number}", repo.to_ascii_lowercase());
+        Self::lock_map(&self.merges, &key).await
     }
 }
 
@@ -63,6 +74,7 @@ pub struct Feedback {
 const QUERY: &str = r#"query($owner:String!, $name:String!, $requested:String!) {
   repository(owner:$owner,name:$name) {
     defaultBranchRef { name }
+    viewerPermission
     pullRequests(states:OPEN,first:100,orderBy:{field:UPDATED_AT,direction:DESC}) {
       pageInfo { hasNextPage }
       nodes {
@@ -195,6 +207,7 @@ fn summary(
     pr: Pull,
     repo: &str,
     default_branch: Option<&str>,
+    viewer_permission: Option<&str>,
     workflows: &[(String, Workflow)],
     requested: &HashSet<u64>,
     rooms: &[crate::storage::ChatListEntry],
@@ -250,12 +263,16 @@ fn summary(
         }
         None => requested_here || (pr.viewer_did_author && (needs_fix || merge_ready)),
     };
+    let can_merge = match viewer_permission {
+        Some(perm) => matches!(perm, "ADMIN" | "MAINTAIN" | "WRITE"),
+        None => pr.viewer_did_author,
+    };
     json!({
         "builderName": builder_name, "description": pr.body_text.trim(), "mergeReady": merge_ready,
         "number": pr.number, "title": pr.title, "url": pr.url, "branch": pr.head_ref_name,
         "workflow": linked.map(|(_,w)|w), "baseHead": pr.base_ref_oid, "base": pr.base_ref_name, "head": pr.head_ref_oid, "author": pr.author.map(|a|a.login).unwrap_or_else(||"ghost".to_owned()),
         "draft": pr.is_draft, "checks": checks, "checkDetails": check_details(rollup),
-        "review": review, "mergeState": pr.merge_state_status,
+        "review": review, "reviewRequested": requested_here, "canMerge": can_merge, "mergeState": pr.merge_state_status,
         "updatedAt": pr.updated_at, "roomId": linked.map(|(id, _)| id), "additions": pr.additions,
         "deletions": pr.deletions, "needsAttention": needs_attention, "viewerIsAuthor": pr.viewer_did_author,
         "commentCount": pr.comments.total_count
@@ -428,13 +445,15 @@ impl Host {
         // broker update that admits the review request document.
         let mut reviews = self.review_requests.for_project(&root.to_string_lossy(), &repo)
             .inspect_err(|why| eprintln!("[apex-deck] {why}")).ok();
+        let default_branch = response["data"]["repository"]["defaultBranchRef"]["name"].as_str();
+        let viewer_permission = response["data"]["repository"]["viewerPermission"].as_str();
         let items: Vec<_> = pulls
             .into_iter()
             .map(|p| {
                 let requests = reviews.as_mut().map(|reviews| {
                     reviews.remove(&(p.number, p.base_ref_oid.clone(), p.head_ref_oid.clone())).unwrap_or_default()
                 });
-                let mut item = summary(p, &repo, response["data"]["repository"]["defaultBranchRef"]["name"].as_str(), &workflows, &requested, &rooms);
+                let mut item = summary(p, &repo, default_branch, viewer_permission, &workflows, &requested, &rooms);
                 if let Some(requests) = requests {
                     item["reviewRequests"] = json!(requests);
                 }
@@ -665,6 +684,190 @@ impl Host {
         .await?;
         Ok(())
     }
+
+    pub(crate) async fn triage_merge(
+        &self,
+        path: &str,
+        repo: &str,
+        number: u64,
+        base_head: &str,
+        head: &str,
+    ) -> Result<Value, String> {
+        let (root, rooms) = self.triage_project(path)?;
+        let valid_oid = |oid: &str| oid.len() == 40 && oid.bytes().all(|c| c.is_ascii_hexdigit());
+        let origin_repo = self.triage_repo(&root).await?;
+        if number == 0
+            || !valid_oid(head)
+            || !valid_oid(base_head)
+            || !origin_repo.eq_ignore_ascii_case(repo)
+        {
+            return Err("The repository or pull request changed. Refresh Code Review.".into());
+        }
+        let _guard = self.triage.lock_merge(&origin_repo, number).await;
+        let room_ids = rooms
+            .iter()
+            .filter(|room| {
+                room.trashed_at.is_none()
+                    && room
+                        .project_cwd
+                        .as_deref()
+                        .or(room.cwd.as_deref())
+                        .is_some_and(|folder| {
+                            let project = Path::new(folder);
+                            project == root
+                                || project.canonicalize().as_ref().is_ok_and(|p| p == &root)
+                        })
+            })
+            .map(|room| room.id.as_str());
+        if self.thread_git.for_rooms(room_ids)?.iter().any(|(_, w)| {
+            w.repo.eq_ignore_ascii_case(&origin_repo)
+                && w.pr == Some(number)
+                && matches!(
+                    w.phase,
+                    Phase::Preparing | Phase::Checks | Phase::Submitting | Phase::Syncing
+                )
+        }) {
+            return Err("A merge is already in progress for this pull request.".into());
+        }
+        let (owner, name) = origin_repo.split_once('/').ok_or("Invalid GitHub repository")?;
+        const MERGE_QUERY: &str = r#"query($owner:String!, $name:String!, $number:Int!) {
+          repository(owner:$owner, name:$name) {
+            viewerPermission
+            mergeCommitAllowed
+            squashMergeAllowed
+            rebaseMergeAllowed
+            pullRequest(number:$number) {
+              number state isDraft headRefOid baseRefName baseRefOid
+              mergeable mergeStateStatus reviewDecision
+              commits(last:1) { nodes { commit { statusCheckRollup { state } } } }
+            }
+          }
+        }"#;
+        let raw = self
+            .github(
+                &root,
+                &[
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    "graphql",
+                    "-f",
+                    &format!("query={MERGE_QUERY}"),
+                    "-f",
+                    &format!("owner={owner}"),
+                    "-f",
+                    &format!("name={name}"),
+                    "-F",
+                    &format!("number={number}"),
+                ],
+            )
+            .await?;
+        let response: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let repo_node = &response["data"]["repository"];
+        if let Some(perm) = repo_node["viewerPermission"].as_str() {
+            if !matches!(perm, "ADMIN" | "MAINTAIN" | "WRITE") {
+                return Err("Your GitHub account does not have permission to merge in this repository.".into());
+            }
+        }
+        let pr = &repo_node["pullRequest"];
+        if pr.is_null() {
+            return Err("Pull request not found. Refresh Code Review.".into());
+        }
+        match pr["state"].as_str() {
+            Some("MERGED") => return Err(format!("PR #{number} is already merged.")),
+            Some("CLOSED") => return Err(format!("PR #{number} is closed.")),
+            Some("OPEN") => {}
+            _ => return Err("This pull request changed. Refresh Code Review before merging.".into()),
+        }
+        if pr["headRefOid"].as_str() != Some(head) {
+            return Err("This pull request changed. Refresh Code Review before merging.".into());
+        }
+        if pr["baseRefOid"].as_str() != Some(base_head) {
+            return Err("The base commit changed. Refresh Code Review before merging.".into());
+        }
+        if pr["isDraft"].as_bool() == Some(true) {
+            return Err("Draft pull requests cannot be merged.".into());
+        }
+        let mergeable = pr["mergeable"].as_str().unwrap_or("");
+        let merge_state = pr["mergeStateStatus"].as_str().unwrap_or("");
+        if mergeable == "CONFLICTING" || merge_state == "DIRTY" {
+            return Err("This pull request has merge conflicts.".into());
+        }
+        match pr["reviewDecision"].as_str() {
+            Some("CHANGES_REQUESTED") => {
+                return Err("A review requested changes on this pull request.".into());
+            }
+            Some("REVIEW_REQUIRED") => {
+                return Err("GitHub requires an approving review before merging.".into());
+            }
+            _ => {}
+        }
+        let rollup_state = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str();
+        match rollup_state {
+            Some("SUCCESS") => {}
+            Some("PENDING" | "EXPECTED") => return Err("Checks are still running.".into()),
+            _ => return Err("Merge requires passing checks.".into()),
+        }
+        let base_ref = pr["baseRefName"].as_str().unwrap_or("main");
+        match merge_state {
+            "CLEAN" => {}
+            "BEHIND" => {
+                return Err(format!("This branch is behind {base_ref}. Update it before merging."));
+            }
+            "UNKNOWN" => {
+                return Err("GitHub is still checking mergeability. Try again in a moment.".into());
+            }
+            _ => return Err("GitHub is blocking this merge.".into()),
+        }
+        let method = if repo_node["mergeCommitAllowed"].as_bool() != Some(false) {
+            "merge"
+        } else if repo_node["squashMergeAllowed"].as_bool() == Some(true) {
+            "squash"
+        } else if repo_node["rebaseMergeAllowed"].as_bool() == Some(true) {
+            "rebase"
+        } else {
+            return Err("This repository has no allowed merge method.".into());
+        };
+        let endpoint = format!("repos/{origin_repo}/pulls/{number}/merge");
+        let merged_raw = self
+            .github(
+                &root,
+                &[
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    "--method",
+                    "PUT",
+                    &endpoint,
+                    "-f",
+                    &format!("sha={head}"),
+                    "-f",
+                    &format!("merge_method={method}"),
+                ],
+            )
+            .await?;
+        let merged: Value = serde_json::from_str(&merged_raw).unwrap_or_else(|_| json!({}));
+        if merged["merged"].as_bool() == Some(false) {
+            let reason = merged["message"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("GitHub refused to merge this pull request.");
+            return Err(reason.to_owned());
+        }
+        let sha = merged["sha"].as_str().unwrap_or("");
+        let short = sha.get(..8).unwrap_or(sha);
+        let message = if short.is_empty() {
+            format!("Merged PR #{number} into {base_ref}.")
+        } else {
+            format!("Merged PR #{number} into {base_ref} at {short}.")
+        };
+        Ok(json!({
+            "number": number,
+            "base": base_ref,
+            "sha": sha,
+            "message": message,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -683,6 +886,7 @@ mod tests {
             Command::ProjectTriageReviewers { root: root.clone(), repository: "o/r".into(), number: 1, base_head: "b".repeat(40), head: "a".repeat(40) },
             Command::ProjectTriageDispatchReview { root: root.clone(), repository: "o/r".into(), number: 1, base_head: "b".repeat(40), head: "a".repeat(40), reviewer: "r".into(), body: "focus".into() },
             Command::ProjectTriageDiff { root: root.clone(), repository: "o/r".into(), number: 1, base_head: None, head: "a".repeat(40) },
+            Command::ProjectTriageMerge { root: root.clone(), repository: "o/r".into(), number: 1, base_head: "b".repeat(40), head: "a".repeat(40) },
             Command::from_json(json!({"cmd": "project_triage_review", "args": {"root": root, "repository": "o/r", "number": 1, "head": "a".repeat(40), "event": "COMMENT", "body": "x"}})).unwrap(),
         ];
         for command in commands {
@@ -733,7 +937,7 @@ mod tests {
                 "firstFailedName": "menu-pos.test"
             }
         });
-        let row = summary(pr, "o/r", Some("main"), &[], &HashSet::new(), &[]);
+        let row = summary(pr, "o/r", Some("main"), Some("ADMIN"), &[], &HashSet::new(), &[]);
         assert_eq!(row["checks"], "failed");
         assert_eq!(row["checkDetails"], json!({
             "total":110, "passed":104, "failed":2, "firstFailedName":"menu-pos.test"
@@ -794,7 +998,7 @@ mod tests {
         other_room.participants[1].display_name = "Other builder".into();
         let mut rooms = [other_room, room];
         let queue_row = |rooms: &[crate::storage::ChatListEntry]| {
-            summary(pull(), "o/r", Some("main"), &[linked()], &HashSet::new(), rooms)
+            summary(pull(), "o/r", Some("main"), Some("ADMIN"), &[linked()], &HashSet::new(), rooms)
         };
         assert_eq!(queue_row(&rooms)["builderName"], "Asstra");
         rooms[1].participants.retain(|p| p.id.as_str() != "builder");
@@ -819,7 +1023,7 @@ mod tests {
             pr.is_draft = draft;
             link.1.phase = phase;
             link.1.fix_requested = fix;
-            let row = summary(pr, "o/r", Some("main"), std::slice::from_ref(&link), &HashSet::new(), &[]);
+            let row = summary(pr, "o/r", Some("main"), Some("ADMIN"), std::slice::from_ref(&link), &HashSet::new(), &[]);
             assert_eq!(
                 row["needsAttention"], expected,
                 "{:?} fix={fix} draft={draft}",
@@ -837,13 +1041,13 @@ mod tests {
         pr.merge_state_status = "BLOCKED".into();
         pr.review_decision = Some("REVIEW_REQUIRED".into());
         assert_eq!(
-            summary(pr, "o/r", Some("main"), &[linked()], &HashSet::new(), &[])["needsAttention"],
+            summary(pr, "o/r", Some("main"), Some("ADMIN"), &[linked()], &HashSet::new(), &[])["needsAttention"],
             false
         );
         let mut pr = pull();
         pr.merge_state_status = "BLOCKED".into();
         assert_eq!(
-            summary(pr, "o/r", Some("main"), &[linked()], &HashSet::from([7]), &[])["needsAttention"],
+            summary(pr, "o/r", Some("main"), Some("ADMIN"), &[linked()], &HashSet::from([7]), &[])["needsAttention"],
             true
         );
     }
@@ -857,32 +1061,32 @@ mod tests {
         base.base_ref_name = "stable".into();
         let mut default_target = pull();
         default_target.base_ref_name = "stable".into();
-        assert_eq!(summary(default_target, "o/r", Some("stable"), std::slice::from_ref(&link), &HashSet::new(), &[])["roomId"], "room");
+        assert_eq!(summary(default_target, "o/r", Some("stable"), Some("ADMIN"), std::slice::from_ref(&link), &HashSet::new(), &[])["roomId"], "room");
         let mut moved = pull();
         moved.head_ref_oid = "def0".into();
         for pr in [fork, base, moved] {
             assert!(
-                summary(pr, "o/r", Some("main"), std::slice::from_ref(&link), &HashSet::new(), &[])["roomId"]
+                summary(pr, "o/r", Some("main"), Some("ADMIN"), std::slice::from_ref(&link), &HashSet::new(), &[])["roomId"]
                     .is_null()
             );
         }
-        assert!(summary(pull(), "o/r", Some("main"), &[link.clone(), link], &HashSet::new(), &[])["roomId"].is_null());
+        assert!(summary(pull(), "o/r", Some("main"), Some("ADMIN"), &[link.clone(), link], &HashSet::new(), &[])["roomId"].is_null());
     }
 
     #[test]
     fn requested_external_review_has_attention_before_and_after_github_refresh() {
         let mut pr = pull();
         pr.viewer_did_author = false;
-        assert_eq!(
-            summary(pr, "o/r", Some("main"), &[], &HashSet::from([7]), &[])["needsAttention"],
-            true
-        );
+        let requested = summary(pr, "o/r", Some("main"), Some("READ"), &[], &HashSet::from([7]), &[]);
+        assert_eq!(requested["needsAttention"], true);
+        assert_eq!(requested["reviewRequested"], true);
+        assert_eq!(requested["canMerge"], false);
         let mut reviewed = pull();
         reviewed.viewer_did_author = false;
-        assert_eq!(
-            summary(reviewed, "o/r", Some("main"), &[], &HashSet::new(), &[])["needsAttention"],
-            false
-        );
+        let idle = summary(reviewed, "o/r", Some("main"), Some("WRITE"), &[], &HashSet::new(), &[]);
+        assert_eq!(idle["needsAttention"], false);
+        assert_eq!(idle["reviewRequested"], false);
+        assert_eq!(idle["canMerge"], true);
     }
     #[tokio::test]
     #[ignore = "requires an authenticated GitHub CLI and a repository with an open pull request"]

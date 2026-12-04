@@ -4,7 +4,7 @@ import { Diff } from "./ApprovalCard";
 import { actOnWorkflow } from "./replyDecision";
 import { ReviewActionButton } from "./ReplyDecisionCard";
 import { refreshAfterReview, refreshReview, useReviewQueue } from "./reviewQueue";
-import { triageDiff, triageFeedback, triageReview, type TriageDiff, type TriagePull, type TriageReviewRequest } from "./triageApi";
+import { triageDiff, triageFeedback, triageMerge, triageReview, type TriageDiff, type TriagePull, type TriageReviewRequest } from "./triageApi";
 import { TriageReviewerPicker } from "./TriageReviewerPicker";
 import { GitMergeControls } from "./ThreadGitActions";
 import "./codeReview.css";
@@ -24,6 +24,7 @@ export function CodeReview(props: Props) {
 function ProjectReview({ backend, cwd, mobile, onClose, onSwitchProject, onOpenRoom }: Props) {
   const { queue, error } = useReviewQueue(backend, cwd, 15000);
   const [selection, select] = useState<number | null>(null);
+  const [notice, setNotice] = useState("");
   const [picker, setPicker] = useState(false);
   const [filter, setFilter] = useState("All open");
   const trigger = useRef<HTMLButtonElement>(null);
@@ -65,16 +66,17 @@ function ProjectReview({ backend, cwd, mobile, onClose, onSwitchProject, onOpenR
     document.addEventListener("pointerdown", away);
     return () => { window.removeEventListener("keydown", key, true); document.removeEventListener("pointerdown", away); };
   }, [picker]);
-  const pick = (number: number) => { select(number); setPicker(false); trigger.current?.focus(); };
+  const choose = (number: number) => { setNotice(""); select(number); };
+  const pick = (number: number) => { choose(number); setPicker(false); trigger.current?.focus(); };
   return <section className={'code-review' + (mobile ? ' mobile' : '')} aria-label="Code Review">
     <header className="cr-header" ref={header}
       onTouchStart={e => { touch.current = e.touches[0].clientY; }}
       onTouchEnd={e => { if (mobile && pr && e.changedTouches[0].clientY - touch.current > 40) setPicker(true); }}>
       {mobile ? <button type="button" className="cr-back" aria-label="Close Code Review" onClick={onClose}>‹ More</button> : <strong>Code Review</strong>}
       {pr && <div className="cr-step">
-        <button type="button" aria-label="Previous pull request" disabled={index === 0} onClick={() => select(items[index - 1].number)}>‹</button>
+        <button type="button" aria-label="Previous pull request" disabled={index === 0} onClick={() => choose(items[index - 1].number)}>‹</button>
         <button type="button" ref={trigger} aria-label="Choose pull request" aria-expanded={picker} onClick={() => setPicker(!picker)}>{index + 1} of {items.length}{queue?.truncated ? "+" : ""} ▾</button>
-        <button type="button" aria-label="Next pull request" disabled={index === items.length - 1} onClick={() => select(items[index + 1].number)}>›</button>
+        <button type="button" aria-label="Next pull request" disabled={index === items.length - 1} onClick={() => choose(items[index + 1].number)}>›</button>
       </div>}
       {(!mobile || !pr) && <button type="button" className="cr-refresh" aria-label="Refresh pull requests" onClick={() => void refreshReview(backend, cwd)}>↻</button>}
       {!mobile && <button type="button" aria-label="Close Code Review" onClick={onClose}>×</button>}
@@ -90,7 +92,7 @@ function ProjectReview({ backend, cwd, mobile, onClose, onSwitchProject, onOpenR
         </div>
         {!filtered.length && <p>No matching pull requests.</p>}
         {[true, false].map(ready => {
-          const rows = filtered.filter(item => (item.mergeReady === true && !!item.roomId && item.base === "main") === ready);
+          const rows = filtered.filter(item => isReadyToMerge(item) === ready);
           return rows.length > 0 && <section key={String(ready)}><strong>{ready ? "Ready to merge" : "Other open PRs"} · {rows.length}</strong>
             {rows.map(item => <button type="button" className="cr-pick-card" key={item.number} aria-current={item.number === pr.number} onClick={() => pick(item.number)}>
               <i className={`cr-dot cr-check-${item.checks}`} aria-label={`Checks ${item.checks}`} />
@@ -105,10 +107,40 @@ function ProjectReview({ backend, cwd, mobile, onClose, onSwitchProject, onOpenR
       </div>}
     </header>
     {error && <p role="alert" className="cr-refresh-error">{queue && pr && "Showing the last loaded queue. "}{error}</p>}
+    {notice && <p role="status" className="cr-notice">{notice}</p>}
     {!queue ? !error && <p role="status" className="cr-empty">Loading pull requests…</p>
       : !pr ? !error && <p className="cr-empty">No open pull requests in {queue.repository}.</p>
-      : <PullReview current={!error} mobile={mobile} key={JSON.stringify([queue.repository, pr.number])} backend={backend} cwd={cwd} repo={queue.repository} pr={pr} onOpenRoom={onOpenRoom} />}
+      : <PullReview current={!error} mobile={mobile} key={JSON.stringify([queue.repository, pr.number])} backend={backend} cwd={cwd} repo={queue.repository} pr={pr} onOpenRoom={onOpenRoom} onNotice={setNotice} />}
   </section>;
+}
+
+function isReadyToMerge(item: TriagePull) {
+  if (item.mergeReady !== true) return false;
+  if (item.reviewRequested && !item.viewerIsAuthor) return false;
+  return item.roomId ? item.base === "main" : (item.canMerge ?? item.viewerIsAuthor);
+}
+
+function pullState(pr: TriagePull): { label: string; ready?: boolean } {
+  if (pr.draft) return { label: "Draft" };
+  if (pr.workflow?.fix_requested) return { label: "Fix requested" };
+  if (pr.review === "CHANGES_REQUESTED") return { label: "Changes requested" };
+  if (pr.review === "REVIEW_REQUIRED" || (pr.reviewRequested && !pr.viewerIsAuthor)) {
+    return { label: "Needs review" };
+  }
+  if (pr.mergeReady === true) return { label: "Ready to merge", ready: true };
+  if (pr.review === "APPROVED") return { label: "Approved" };
+  if (pr.reviewRequests?.some(request => request.status === "passed")) return { label: "Review passed" };
+  return { label: "Open" };
+}
+
+function directMergeReason(pr: TriagePull) {
+  if (pr.draft) return "Draft pull requests cannot be merged.";
+  if (pr.mergeState === "DIRTY") return "Resolve merge conflicts before merging.";
+  if (pr.review === "CHANGES_REQUESTED") return "GitHub requires requested changes to be resolved before merging.";
+  if (pr.review === "REVIEW_REQUIRED") return "GitHub requires an approving review before merging.";
+  if (pr.mergeState === "BEHIND") return `Update the branch with ${pr.base} before merging.`;
+  if (pr.mergeState !== "CLEAN") return "GitHub is blocking this merge.";
+  return "";
 }
 
 function updateAge(date: string) {
@@ -164,7 +196,7 @@ function sameReviewer(a: TriageReviewRequest, b: TriageReviewRequest) {
   return a.roomId === b.roomId && a.reviewerName === b.reviewerName;
 }
 
-function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pick<Props, "backend" | "cwd" | "onOpenRoom" | "mobile"> & { repo: string; pr: TriagePull; current: boolean }) {
+function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, onNotice, current }: Pick<Props, "backend" | "cwd" | "onOpenRoom" | "mobile"> & { repo: string; pr: TriagePull; current: boolean; onNotice?(message: string): void }) {
   const [loaded, setLoaded] = useState<{ head: string; base: string; diff: TriageDiff } | null>(null);
   const diff = loaded?.head === pr.head && loaded?.base === pr.baseHead ? loaded.diff : null;
   const [readError, setReadError] = useState("");
@@ -187,6 +219,7 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
     });
   }, [revisionKey, pr.reviewRequests]);
   const [busy, setBusy] = useState(false);
+  const [merging, setMerging] = useState(false);
   const lock = useRef(false);
   const drafts = draftsFor(backend);
   const draftKey = (event: ReviewEvent | "FEEDBACK") => JSON.stringify([cwd, repo, pr.number, event]);
@@ -233,6 +266,13 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
   const gitBlocked = pending ? ["syncing","cancelling"].includes(flow!.phase)
     : failed ? flow?.fix_requested : flow?.fix_requested || pr.draft || pr.checks !== "passed" || !["ready","cancelled","blocked","failed"].includes(flow?.phase ?? "") || pr.mergeState !== "CLEAN" || ["REVIEW_REQUIRED","CHANGES_REQUESTED"].includes(pr.review);
   const reviewed = current && !!diff && !readError;
+  const canDirectMerge = !linked && (pr.canMerge ?? pr.viewerIsAuthor);
+  const directBlocked = pr.draft || pr.checks !== "passed" || pr.mergeState !== "CLEAN" || ["REVIEW_REQUIRED", "CHANGES_REQUESTED"].includes(pr.review);
+  const mergeDisabled = linked
+    ? pr.base !== "main" || busy || failed || !!gitBlocked || !reviewed
+    : !canDirectMerge || busy || failed || directBlocked || !reviewed;
+  const canMergeNow = (linked && pr.base === "main" && !gitBlocked) || (canDirectMerge && !directBlocked);
+  const state = pullState(pr);
   const patches = useMemo(() => diff?.text ? diff.text.split(/\n(?=diff --git )/) : [], [diff?.text]);
   const submit = (event: ReviewEvent | "FEEDBACK") => run(async () => {
     if (event === "FEEDBACK") {
@@ -246,7 +286,7 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
   });
   return <>
     <div className="cr-content" role="region" aria-label="Pull request diff">
-      <div className="cr-meta cr-reference"><span className="cr-repo" title={repo}>{repo}</span> · <button title="Open pull request on GitHub" onClick={() => void backend.openTarget(`https://github.com/${repo}/pull/${pr.number}`, null, false).catch(reason => setStatus(String(reason)))}>#{pr.number} ↗</button> {showAuthor && <span className="cr-author" title={pr.author}>· @{pr.author}</span>}{mobile && threadLink}<span className="cr-state">{pr.draft ? "Draft" : pr.workflow?.fix_requested ? "Fix requested" : pr.review === "APPROVED" ? "Approved" : pr.review === "CHANGES_REQUESTED" ? "Changes requested" : pr.review === "REVIEW_REQUIRED" || pr.needsAttention ? "Needs review" : "Open"}</span></div>
+      <div className="cr-meta cr-reference"><span className="cr-repo" title={repo}>{repo}</span> · <button title="Open pull request on GitHub" onClick={() => void backend.openTarget(`https://github.com/${repo}/pull/${pr.number}`, null, false).catch(reason => setStatus(String(reason)))}>#{pr.number} ↗</button> {showAuthor && <span className="cr-author" title={pr.author}>· @{pr.author}</span>}{mobile && threadLink}<span className={state.ready ? "cr-state cr-state-ready" : "cr-state"}>{state.label}</span></div>
       <h2>{pr.title}</h2>
       {pr.description && <p className="cr-description">{pr.description}</p>}
       <div className="cr-meta cr-revision"><span className={`cr-check cr-check-${pr.checks}`}>{checkLabel(pr, !!mobile)}</span> <code title={`${pr.branch} → ${pr.base}`}>{pr.branch} → {pr.base}</code> <Stats added={pr.additions} deleted={pr.deletions} />
@@ -290,12 +330,22 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
           {linked && pr.base === "main" && failed && !pending && <button disabled={busy || !reviewed || flow!.fix_requested} onClick={() => void run(() => actOnWorkflow(backend, pr.roomId!, fixAction, flow!, pr.number))}>
             {flow!.fix_requested ? "Fix requested" : `Ask ${builderLabel} to fix`}
           </button>}
-          {(linked || pr.viewerIsAuthor) && <GitMergeControls phase={linked ? flow!.phase : undefined}
-            label={pr.base === "main" ? "Merge to main" : "Merge to " + pr.base}
-            mergeDisabled={pr.base !== "main" || !linked || busy || failed || !!gitBlocked || !reviewed} cancelDisabled={busy || !current}
-            onMerge={() => void run(() => actOnWorkflow(backend, pr.roomId!, "merge_ready", flow!, pr.number))}
+          {(linked || canDirectMerge) && <GitMergeControls phase={linked ? flow!.phase : undefined}
+            label={merging ? "Merging…" : pr.base === "main" ? "Merge to main" : "Merge to " + pr.base}
+            mergeDisabled={mergeDisabled} cancelDisabled={busy || !current}
+            onMerge={() => void run(async () => {
+              if (linked) return actOnWorkflow(backend, pr.roomId!, "merge_ready", flow!, pr.number);
+              setMerging(true);
+              try {
+                const result = await triageMerge(backend, cwd, repo, pr);
+                onNotice?.(result.message);
+                return result.message;
+              } finally {
+                setMerging(false);
+              }
+            })}
             onCancel={() => void run(() => actOnWorkflow(backend, pr.roomId!, "cancel_merge", flow!, pr.number))} />}
-          {!pr.viewerIsAuthor && <ReviewActionButton className={linked && !gitBlocked ? "secondary" : "primary"} disabled={busy || !reviewed} onClick={() => void submit("APPROVE")}>Approve</ReviewActionButton>}
+          {!pr.viewerIsAuthor && <ReviewActionButton className={canMergeNow ? "secondary" : "primary"} disabled={busy || !reviewed} onClick={() => void submit("APPROVE")}>Approve</ReviewActionButton>}
         </>}
       </div>
       {[...requests, ...optimistic].map((request, index) => <div className="cr-review-receipt" key={index}>
@@ -303,8 +353,8 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, current }: Pic
         {onOpenRoom && <button onClick={() => onOpenRoom(request.roomId)}>Open thread ↗</button>}
       </div>)}
       {linked && pr.base !== "main" && <small>Deck’s merge workflow targets main. Open this PR on GitHub to merge into {pr.base}.</small>}
-      {!linked && pr.viewerIsAuthor && <small>In-app merge requires a Deck thread linked to this PR revision.</small>}
-      {linked && !pending && pr.checks !== "passed" && <small>Merge requires passing checks. Current checks: {pr.checks}.</small>}
+      {(linked || canDirectMerge) && !pending && pr.checks !== "passed" && <small>Merge requires passing checks. Current checks: {pr.checks}.</small>}
+      {canDirectMerge && pr.checks === "passed" && directBlocked && <small>{directMergeReason(pr)}</small>}
       {linked && failed && flow!.detail && <details><summary>Show workflow details</summary><pre>{flow!.detail}</pre></details>}
       {pending && <small>{flow?.detail.split("\n")[0]}</small>}
       <div role="status">{status}</div>

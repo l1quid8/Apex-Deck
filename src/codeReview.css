@@ -34,6 +34,7 @@
 .cr-note { flex:1 1 160px; min-width:0; padding:6px 10px; color:var(--text); background:var(--bg); border:1px solid var(--line); border-radius:7px; }
 .cr-dock details pre { max-height:18vh; overflow:auto; white-space:pre-wrap; }
 .cr-refresh-error { margin:0; padding:6px 12px; color:var(--amber); overflow-wrap:anywhere; font-size:12px; }
+.cr-notice { margin:0; padding:6px 12px; color:#6ee7a8; overflow-wrap:anywhere; font-size:12px; border-bottom:1px solid var(--line); }
 
 .cr-note-row { display: flex; flex: 1 1 160px; min-width: 0; }
 .ph-review-projects { padding-top: max(12px, env(safe-area-inset-top)); }
@@ -79,6 +80,7 @@
 .cr-file summary { display: flow-root list-item; }
 .cr-file .diff-line.meta { color: #7dd3fc; background: #38bdf814; }
 .cr-state { margin-left: auto; border-radius: 999px; padding: 3px 8px; background: #26222e; color: #ded2f9; font: 11px system-ui; }
+.cr-state-ready { background: #102a24; color: #80ceca; }
 .cr-check-pending { color: #f7b74f; }
 .cr-check-unknown { color: #b2b2b2; }
 .cr-dot, .cr-check::before { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }

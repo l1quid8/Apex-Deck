@@ -34,14 +34,35 @@ function installFixture(backend) {
       const item = { number: 7, updatedAt: window.metadata, title: window.metadata, roomId: "room", head: window.newHead || checkout.head, branch: checkout.branch,
         base: "main", baseHead: "b".repeat(40), checks: window.checkState ?? "passed",
         checkDetails: window.checkDetails ?? { total: 4, passed: 4, failed: 0, firstFailedName: null },
-        mergeState: "CLEAN", needsAttention: true,
+        mergeState: "CLEAN", mergeReady: (window.checkState ?? "passed") === "passed" && !window.reviewRequired && phase !== "checks",
+        needsAttention: true, viewerIsAuthor: true, reviewRequested: false, canMerge: true,
         additions: 1, deletions: 0, author: "builder", workflow: { ...checkout, phase, pr: 7, detail: "" } };
       if (window.dedicated === "work") item.title = "Dedicated Work review";
       if (window.dedicated) item.reviewRequests = [{ roomId: window.dedicated === "work" ? "new-work-review" : "new-review", reviewerName: "Negron", status: "passed" }];
       if (window.reviewRequired) {
         item.mergeState = "BLOCKED";
+        item.mergeReady = false;
         item.review = "APPROVED"; // Another reviewer has approved; the viewer may still submit a review.
         item.viewerIsAuthor = false;
+      }
+      if (window.unlinkedPr && !window.unlinkedMerged) {
+        const unlinked = { number: 8, updatedAt: "2026-12-03", title: "Unlinked green PR", roomId: null, workflow: null,
+          head: "d".repeat(40), branch: "feat/unlinked", base: "main", baseHead: "e".repeat(40),
+          checks: "passed", checkDetails: { total: 4, passed: 4, failed: 0, firstFailedName: null },
+          mergeState: "CLEAN", mergeReady: true, needsAttention: true, review: "", reviewRequested: false,
+          canMerge: true, viewerIsAuthor: true, author: "builder", additions: 3, deletions: 1 };
+        const needsReview = { number: 9, updatedAt: "2026-12-03", title: "Collaborator review PR", roomId: null, workflow: null,
+          head: "f".repeat(40), branch: "feat/collab", base: "main", baseHead: "e".repeat(40),
+          checks: "passed", checkDetails: { total: 4, passed: 4, failed: 0, firstFailedName: null },
+          mergeState: "CLEAN", mergeReady: true, needsAttention: true, review: "", reviewRequested: true,
+          canMerge: true, viewerIsAuthor: false, author: "teammate", additions: 2, deletions: 0 };
+        const passedNotReady = { number: 10, updatedAt: "2026-12-03", title: "Reviewed failing PR", roomId: null, workflow: null,
+          head: "0".repeat(40), branch: "feat/failing", base: "main", baseHead: "e".repeat(40),
+          checks: "failed", checkDetails: { total: 4, passed: 3, failed: 1, firstFailedName: "ci" },
+          mergeState: "CLEAN", mergeReady: false, needsAttention: true, review: "", reviewRequested: false,
+          reviewRequests: [{ roomId: "review-10", reviewerName: "Jigga", status: "passed" }],
+          canMerge: true, viewerIsAuthor: true, author: "builder", additions: 1, deletions: 1 };
+        return { repository: checkout.repo, items: [unlinked, needsReview, passedNotReady, item], truncated: false };
       }
       return { repository: checkout.repo, items: [item], truncated: false };
     }
@@ -63,6 +84,11 @@ function installFixture(backend) {
     if (cmd === "project_triage_review") {
       window.approval = args;
       return;
+    }
+    if (cmd === "project_triage_merge") {
+      window.directMerge = args;
+      window.unlinkedMerged = true;
+      return { number: args.number, base: "main", sha: "99999999aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", message: `Merged PR #${args.number} into main at 99999999.` };
     }
     if (cmd === "room_thread_git_action") {
       window.writes.push(args);
@@ -102,6 +128,7 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     await click(menu);
     const action = ".cr-actions .primary";
     await until("document.querySelector('.cr-actions .primary:not(:disabled)')?.textContent === 'Merge to main'");
+    assert.equal(await run("document.querySelector('.cr-state').textContent"), "Ready to merge");
     assert.equal(await run("document.querySelector('.cr-check').textContent"), "Checks 4/4");
     await click(action);
     await until("document.querySelector('.cr-actions .git-primary:disabled')?.textContent === 'Waiting for checks…'");
@@ -183,5 +210,29 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     await until("document.querySelector('.cr-content h2')?.textContent === 'Dedicated Work review'");
     await click(".cr-review-receipt button");
     await until("document.querySelector('[data-pane-id=new-work-review]') && !document.querySelector('.code-review')");
+    // Unlinked green PR shows Ready to merge (not Needs review) and merges directly without a Deck review.
+    await run("window.dedicated = false; window.reviewRequired = false; window.checkState = 'passed'; window.unlinkedPr = true");
+    await click('[aria-label="More for Deck"]');
+    await click(menu);
+    await click('[aria-label="Refresh pull requests"]');
+    await until("document.querySelector('[aria-label=\"Choose pull request\"]')?.textContent.includes('of 4')");
+    await click('[aria-label="Choose pull request"]');
+    await until("document.querySelector('.cr-picker section strong')?.textContent === 'Ready to merge · 2'");
+    await run("[...document.querySelectorAll('.cr-pick-card')].find(el => el.textContent.includes('Unlinked green PR')).click()");
+    await until("document.querySelector('.cr-content h2')?.textContent === 'Unlinked green PR'");
+    assert.equal(await run("document.querySelector('.cr-state').textContent"), "Ready to merge");
+    await click('[aria-label="Next pull request"]');
+    await until("document.querySelector('.cr-content h2')?.textContent === 'Collaborator review PR'");
+    assert.equal(await run("document.querySelector('.cr-state').textContent"), "Needs review");
+    await click('[aria-label="Next pull request"]');
+    await until("document.querySelector('.cr-content h2')?.textContent === 'Reviewed failing PR'");
+    assert.equal(await run("document.querySelector('.cr-state').textContent"), "Review passed");
+    await click('[aria-label="Previous pull request"]');
+    await click('[aria-label="Previous pull request"]');
+    await until("document.querySelector('.cr-content h2')?.textContent === 'Unlinked green PR'");
+    await until("document.querySelector('.cr-actions .git-primary:not(:disabled)')?.textContent === 'Merge to main'");
+    await click('.cr-actions .git-primary');
+    await until("window.directMerge?.number === 8 && document.querySelector('.cr-notice')?.textContent.includes('Merged PR #8 into main at 99999999.')");
+    assert.deepEqual(await run("window.directMerge"), { root: '/fixture/Deck', repository: 'fixture/deck', number: 8, baseHead: 'e'.repeat(40), head: 'd'.repeat(40) });
   `, { plugins: [fixture] });
 });
