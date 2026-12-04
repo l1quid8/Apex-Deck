@@ -26,7 +26,9 @@
     "desktop:linux": "node scripts/package-linux.mjs",
     "desktop:smoke:multi-host": "cargo build -p apex-daemon --features remote && vite build && node --experimental-strip-types desktop/run-multi-host-smoke.mjs",
     "iphone:sync": "node scripts/build-phone.mjs && scripts/build-iroh-mobile.sh && cap sync ios",
-    "iphone:open": "npm run iphone:sync && cap open ios"
+    "iphone:open": "npm run iphone:sync && cap open ios",
+    "iphone:hmr": "node scripts/iphone-dev-hmr.mjs serve",
+    "iphone:hmr:url": "node scripts/iphone-dev-hmr.mjs url"
   },
   "dependencies": {
     "@capacitor/app": "^8.1.2",
