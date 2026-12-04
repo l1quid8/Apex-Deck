@@ -165,6 +165,7 @@ pub enum Command {
     /// An agent's `"$APEX_DECK_BIN" task start`: its work onto its own branch.
     TaskStart { room: String, bot: String, branch: String },
     TaskStatus { room: String, bot: String },
+    TaskDelegate { room: String, bot: String, turn: String, target: String, assignment: String },
     MonitorAssign { workspace_id: String, cwd: String, host_id: String, text: String, #[serde(default)] files: Vec<String>, #[serde(default)] threads: Vec<String>, profile: apex_core::ParticipantConfig, #[serde(default)] only_if_absent: bool },
     MonitorSourcesUpdate { workspace_id: String, cwd: String, host_id: String, conversation_id: String, #[serde(default)] files: Vec<String>, #[serde(default)] threads: Vec<String>, mode: String },
     MonitorProfileUpdate { workspace_id: String, cwd: String, host_id: String, conversation_id: String, revision: u64, profile: ParticipantConfig },
@@ -508,7 +509,7 @@ impl Command {
             PhoneStatus { .. } | PhoneStart { .. } | PhoneStop { .. } | PhoneView { .. } | PhoneHuman { .. } | PhoneDevices { .. } | PhoneControl { .. }
             | PhoneGiveBack { .. } | PhoneBot { .. } | PhoneChatQueued { .. } => Policy::OPEN,
             // Task branches: an agent's own command line, like the phone's
-            TaskStart { .. } | TaskStatus { .. } => Policy::OPEN,
+            TaskStart { .. } | TaskStatus { .. } | TaskDelegate { .. } => Policy::OPEN,
             // Local
             PreviewProbe { .. } | TrustStatus { .. } | OpenTarget { .. } => Policy::OPEN,
             // Api
@@ -1029,6 +1030,9 @@ impl Host {
             }
             TaskStart { room, bot, branch } => reply(Arc::clone(self).task_start(room, bot, branch).await?),
             TaskStatus { room, bot } => reply(self.task_status(room, bot)?),
+            TaskDelegate { room, bot, turn, target, assignment } => {
+                reply(self.task_delegate(room, bot, turn, target, assignment).await?)
+            }
             MonitorSuggestSources { cwd } => reply(serde_json::json!({ "files": self.monitor_suggest_sources(&cwd)? })),
             MonitorAssign { workspace_id, cwd, host_id, text, files, threads, profile, only_if_absent } => {
                 let host = Arc::clone(self);
@@ -1642,9 +1646,10 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 279);
+        assert_eq!(names.len(), 280);
         for name in [
             "project_triage_feedback",
+            "task_delegate",
             "project_triage_queue",
             "project_triage_diff",
             "project_triage_review",

@@ -1,13 +1,12 @@
 //! Gives Claude Code and Codex agents Deck's command line: environment
 //! variables so `"$APEX_DECK_BIN" task <verb>` (every platform) and
 //! `"$APEX_DECK_BIN" phone <verb>` (where Deck's simulator runs) can reach the
-//! daemon, and one prompt line that says the phone is there. Other agents get
-//! neither.
+//! daemon, with prompt instructions for the commands available on this turn.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use apex_core::{Access, AgentTool, Backend, ParticipantConfig};
+use apex_core::{Access, AgentTool, Backend, ParticipantConfig, TurnRequest};
 
 /// Where an agent finds Deck: the daemon's own program, the socket the
 /// daemon listens on, the thread the agent is in, and whether this machine
@@ -61,6 +60,21 @@ pub fn with_hint(system: &str, deck: Option<&DeckEnv>, config: &ParticipantConfi
         format!("{system}\n{PHONE_HINT}")
     } else {
         system.to_string()
+    }
+}
+
+/// The active turn ID belongs in the turn's notes so an already-running
+/// Claude or Codex worker receives the current command on a follow-up.
+pub(crate) fn add_delegation_hint(request: &mut TurnRequest, deck: Option<&DeckEnv>, config: &ParticipantConfig) {
+    let Some(turn) = request.delegation_turn.as_deref() else { return };
+    if deck.is_none() || !config.has_deck_cli() || config.access != Access::Full || request.plan {
+        return;
+    }
+    request.notes.push_str(&format!(
+        "\nFor independent tasks that should start while you keep working, run \"$APEX_DECK_BIN\" task delegate --turn {turn} '@handle' 'complete assignment' once for each idle teammate. Use their handle from this thread and give them the full instructions. For a review of unpublished edits, include a commit the teammate can access. Once Deck accepts the assignment, continue your own work. The ID expires when this turn ends. Keep it out of chat replies.\n"
+    ));
+    if cfg!(windows) {
+        request.notes.push_str("In PowerShell, invoke the executable with & $env:APEX_DECK_BIN.\n");
     }
 }
 
@@ -126,5 +140,23 @@ mod tests {
         let lower_flags = codex_shell_flags(Some(&env(true)), &bot(AgentTool::Codex, Access::Ask));
         assert_eq!(lower_flags.len(), 8);
         assert!(!lower_flags.iter().any(|f| f.contains("APEX_DECK_PHONE_SOCKET")));
+    }
+
+    #[test]
+    fn delegation_hint_requires_a_granted_turn_with_full_deck_cli_access() {
+        let deck = env(false);
+        for (tool, access, deck, plan, grant) in [
+            (AgentTool::Codex, Access::Read, Some(&deck), false, Some("turn-1")),
+            (AgentTool::ClaudeCode, Access::Ask, Some(&deck), false, Some("turn-1")),
+            (AgentTool::Codex, Access::Edits, Some(&deck), false, Some("turn-1")),
+            (AgentTool::Codex, Access::Full, None, false, Some("turn-1")),
+            (AgentTool::Gemini, Access::Full, Some(&deck), false, Some("turn-1")),
+            (AgentTool::ClaudeCode, Access::Full, Some(&deck), true, Some("turn-1")),
+            (AgentTool::ClaudeCode, Access::Full, Some(&deck), false, None),
+        ] {
+            let mut request = TurnRequest { notes: "existing".into(), delegation_turn: grant.map(str::to_owned), plan, ..Default::default() };
+            add_delegation_hint(&mut request, deck, &bot(tool, access));
+            assert_eq!(request.notes, "existing");
+        }
     }
 }

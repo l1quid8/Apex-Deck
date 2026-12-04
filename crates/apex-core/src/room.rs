@@ -1272,7 +1272,7 @@ impl Room {
         self.roster.iter().filter(|p| p.named_only()).map(|p| p.config().id.to_string()).collect()
     }
 
-    fn named_only(&self, id: &ParticipantId) -> bool {
+    pub(crate) fn named_only(&self, id: &ParticipantId) -> bool {
         self.roster.iter().any(|p| &p.config().id == id && p.named_only())
     }
 
@@ -1574,18 +1574,16 @@ impl Room {
     }
 
     pub(crate) fn request_for_capability(&self, id: &ParticipantId, answers: bool, capability: GeneratedUiCapability) -> Option<(Arc<dyn Participant>, TurnRequest)> {
-        self.request_for_turn(id, answers, capability, None, None, &[])
+        self.request_for_turn(id, answers, capability, None, None, &[], false)
             .map(|(participant, request, _)| (participant, request))
     }
 
+    /// An assignment sees its source turn and its own note, including when a sibling
+    /// assignment or a new human request lands before the worker actually starts.
     pub(crate) fn request_for_turn(
-        &self,
-        id: &ParticipantId,
-        answers: bool,
-        capability: GeneratedUiCapability,
-        access_override: Option<crate::Access>,
-        input_cutoff: Option<usize>,
-        hop_seqs: &[usize],
+        &self, id: &ParticipantId, answers: bool, capability: GeneratedUiCapability,
+        access_override: Option<crate::Access>, input_cutoff: Option<usize>,
+        hop_seqs: &[usize], assignment: bool,
     ) -> Option<(Arc<dyn Participant>, TurnRequest, usize)> {
         let participant = self.roster.iter().find(|p| &p.config().id == id)?.clone();
         let configs = self.configs();
@@ -1596,7 +1594,7 @@ impl Room {
         let seen = self.cursors.get(id).copied().unwrap_or(0).max(start).min(self.transcript.len());
         let hidden = self.hidden_ranges();
         let visible = |m: &Message| (print || !m.from_print_run()) && match input_cutoff {
-            Some(cutoff) => m.seq <= cutoff || hop_seqs.contains(&m.seq) || (matches!(m.speaker, Speaker::Bot(_)) && !m.from_print_run()),
+            Some(cutoff) => m.seq <= cutoff || hop_seqs.contains(&m.seq) || (!assignment && matches!(m.speaker, Speaker::Bot(_)) && !m.from_print_run()),
             None => true,
         };
         let shown = match input_cutoff {
@@ -1621,6 +1619,7 @@ impl Room {
         let turns = render_view_hiding(summary, &visible_view, &hidden, id, &configs);
         let request = TurnRequest {
             admin:None,
+            delegation_turn: None,
             computer: None,
             effort_override: None,
             access: Some(effective_access),

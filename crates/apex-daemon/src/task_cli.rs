@@ -1,17 +1,17 @@
-//! `apex-daemon task <verb>`: how Claude Code and Codex agents move their work
-//! onto its own branch. Like `phone`, it reads the turn's identity from the
-//! environment, asks the running daemon over its local socket, and prints the
-//! answer. An error exits non-zero.
+//! Deck task commands for Claude Code and Codex. Read the room and agent
+//! identity from the environment and print the local daemon's answer.
 
 use serde_json::{json, Value};
 
-const USAGE: &str = "Use: \"$APEX_DECK_BIN\" task start <type>/<name> (for example fix/paste-images), or \"$APEX_DECK_BIN\" task status";
+const USAGE: &str = "Use \"$APEX_DECK_BIN\" task start <type>/<name>, task status, or task delegate --turn <turn-id> @handle 'complete assignment'.";
 const MISSING_NAME: &str = "Name the branch: \"$APEX_DECK_BIN\" task start <type>/<name>, for example fix/paste-images.";
+const DELEGATE_USAGE: &str = "Use the current turn's delegation command with one teammate and a quoted assignment: task delegate --turn <turn-id> @handle 'complete assignment'.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Parsed {
     Start { branch: String },
     Status,
+    Delegate { turn: String, target: String, assignment: String },
 }
 
 const NOT_IN_A_TURN: &str = "This command only works inside an Apex Deck agent turn, at Full access.";
@@ -23,6 +23,11 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
         [verb] if verb == "start" => Err(MISSING_NAME.into()),
         [verb, branch] if verb == "start" => Ok(Parsed::Start { branch: branch.clone() }),
         [verb] if verb == "status" => Ok(Parsed::Status),
+        [verb, flag, turn, target, assignment]
+            if verb == "delegate" && flag == "--turn" && !turn.trim().is_empty()
+                && target.starts_with('@') && target.len() > 1 && !assignment.trim().is_empty() =>
+            Ok(Parsed::Delegate { turn: turn.clone(), target: target.clone(), assignment: assignment.clone() }),
+        [verb, ..] if verb == "delegate" => Err(DELEGATE_USAGE.into()),
         _ => Err(USAGE.into()),
     }
 }
@@ -32,6 +37,9 @@ pub(crate) fn call(parsed: &Parsed, room: &str, bot: &str) -> Value {
     match parsed {
         Parsed::Start { branch } => json!({ "cmd": "task_start", "args": { "room": room, "bot": bot, "branch": branch } }),
         Parsed::Status => json!({ "cmd": "task_status", "args": { "room": room, "bot": bot } }),
+        Parsed::Delegate { turn, target, assignment } => json!({
+            "cmd": "task_delegate", "args": { "room": room, "bot": bot, "turn": turn, "target": target, "assignment": assignment }
+        }),
     }
 }
 
@@ -107,5 +115,25 @@ mod tests {
             json!({ "cmd": "task_start", "args": { "room": "pane-1", "bot": "jigga", "branch": "fix/paste-images" } })
         );
         assert_eq!(call(&Parsed::Status, "pane-1", "jigga"), json!({ "cmd": "task_status", "args": { "room": "pane-1", "bot": "jigga" } }));
+    }
+
+    #[test]
+    fn delegate_preserves_the_assignment_and_current_turn_in_the_daemon_request() {
+        let assignment = "Check the staged changes in `src/main.rs`.\nReport the exact command and output.";
+        let parsed = parse(&args(&["delegate", "--turn", "turn-7", "@null", assignment])).unwrap();
+        assert_eq!(call(&parsed, "pane-1", "jigga"), json!({
+            "cmd": "task_delegate",
+            "args": {"room":"pane-1", "bot":"jigga", "turn":"turn-7", "target":"@null", "assignment":assignment}
+        }));
+        for invalid in [
+            &["delegate", "@null", "check"][..],
+            &["delegate", "--turn", "", "@null", "check"],
+            &["delegate", "--turn", "turn-7", "@", "check"],
+            &["delegate", "--turn", "turn-7", "null", "check"],
+            &["delegate", "--turn", "turn-7", "@null", "  "],
+            &["delegate", "--turn", "turn-7", "@null", "two", "arguments"],
+        ] {
+            assert_eq!(parse(&args(invalid)), Err(DELEGATE_USAGE.into()));
+        }
     }
 }

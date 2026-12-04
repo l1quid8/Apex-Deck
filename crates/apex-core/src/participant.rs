@@ -20,6 +20,8 @@ pub struct TurnRequest {
     /// Host-issued capability for this turn only. Never serialized or included
     /// in a prompt. Its helper control connection owns the actual authority.
     pub computer: Option<ComputerTurn>,
+    /// Opaque authority to assign one-turn work to peers during this live room turn.
+    pub delegation_turn: Option<String>,
     /// Host-local progress listener for this assistant conversation.
     pub admin: Option<AdminTurn>,
     /// Effective workspace access for this turn, enforced by coding adapters.

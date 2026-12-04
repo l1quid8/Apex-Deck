@@ -2104,6 +2104,15 @@ export type Command = {
   cmd: "task_status";
 } | {
   args: {
+    assignment: string;
+    bot: string;
+    room: string;
+    target: string;
+    turn: string;
+  };
+  cmd: "task_delegate";
+} | {
+  args: {
     cwd: string;
     files?: Array<string>;
     hostId: string;
@@ -4978,6 +4987,13 @@ export interface Commands {
     settings: unknown;
   };
   startup_folders: Record<string, never>;
+  task_delegate: {
+    assignment: string;
+    bot: string;
+    room: string;
+    target: string;
+    turn: string;
+  };
   task_start: {
     bot: string;
     branch: string;

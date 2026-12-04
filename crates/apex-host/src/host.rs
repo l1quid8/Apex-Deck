@@ -1944,10 +1944,21 @@ impl Host {
         Ok(accepted)
     }
 
-    pub(crate) async fn run_batch(self: &Arc<Self>, id: &str, handle: &RoomHandle, batch: TurnBatch) -> Result<(), String> {
+    pub(crate) async fn run_batch(self: &Arc<Self>, id: &str, handle: &RoomHandle, mut batch: TurnBatch) -> Result<(), String> {
+        // The originating post owns its receipt through the last worker's save.
+        let completion = batch.take_delegation_completion();
+        let result = self.run_and_checkpoint_batch(id, handle, batch).await;
+        if let Some(completion) = completion {
+            let _ = completion.send(result.clone());
+        }
+        result
+    }
+
+    async fn run_and_checkpoint_batch(self: &Arc<Self>, id: &str, handle: &RoomHandle, batch: TurnBatch) -> Result<(), String> {
         let _maintenance = self.maintenance.enter()?;
         let _chain = Chain::start(&self.chains);
         let client_message_id = batch.client_message_id().map(str::to_owned);
+        let delegated = batch.is_delegated();
         let error = Mutex::new(None);
         let batch = batch.with_reply_decisions(self.reply_suggestions.mode() != crate::reply_suggestions::Mode::Off);
         // Unattended Read turns may emit ordinary text only. The saved profile
@@ -1956,7 +1967,12 @@ impl Host {
             && !client_message_id.as_deref().is_some_and(|key| key.starts_with("triage-review-"));
         // Foreground commands can wait for several turns in one task. Keep the
         // scheduler's per-turn future off the command caller's stack.
-        Box::pin(handle.runtime.run(batch, &self.turn_sink_with_receipts(id, handle, &error, allow_receipts))).await;
+        let descendants = Box::pin(handle.runtime.run_with_delegations(
+            batch, &self.turn_sink_with_receipts(id, handle, &error, allow_receipts),
+        )).await;
+        if let Err(why) = descendants {
+            error.lock().unwrap().get_or_insert(why);
+        }
         if let Some(request_id) = client_message_id.as_deref() {
             // A failed provider-progress save leaves the durable ID owned but
             // interrupted; it can never dispatch again under the same ID.
@@ -1977,6 +1993,7 @@ impl Host {
                 eprintln!("[apex-deck] could not apply linked review to the Git workflow in {id}: {why}");
             }
         }
+        if delegated { return Ok(()); }
         if !handle.runtime.busy() && !handle.deleted.load(Ordering::SeqCst) {
             if let Some(cwd) = handle.context.cwd.clone() {
                 let (snapshots, thread, seq) = (Arc::clone(&self.snapshots), id.to_string(), handle.checkpoint.lock().unwrap().snapshot.transcript.len());
@@ -1999,10 +2016,11 @@ impl Host {
         // only worked out for replies nothing has overtaken.
         let revision = handle.observation_revision.load(Ordering::SeqCst);
         let answers = batch.answers();
+        let delegated = batch.is_delegated();
         self.runtime.spawn(async move {
             match host.run_batch(&id, &handle, batch).await {
                 Err(error) => host.room_event(&id, RoomEvent::Failed { id: ParticipantId::new("storage"), error }),
-                Ok(()) if !handle.busy() => crate::next_steps::suggest(Arc::clone(&host), id, handle, revision, answers),
+                Ok(()) if !delegated && !handle.busy() => crate::next_steps::suggest(Arc::clone(&host), id, handle, revision, answers),
                 Ok(()) => {}
             }
         });
@@ -4140,6 +4158,38 @@ impl Host {
             text.push_str(&format!(" Deck couldn't put your copy back to its base ({}), so its changes may also fold back into the main folder when this turn ends.", why.trim_end_matches('.')));
         }
         Ok(text)
+    }
+
+    /// Admit one assignment while its sender is still running. The scheduler
+    /// owns the turn capability and target reservation. Return as soon as the
+    /// assignment is saved and the worker is scheduled.
+    pub(crate) async fn task_delegate(
+        self: &Arc<Self>, room: String, bot: String, turn: String, target: String, assignment: String,
+    ) -> Result<String, String> {
+        let handle = self.handle(&room)?;
+        let gate = self.runner_gate(&room);
+        let _runner = gate.lock().await;
+        let _action = handle.lock_checkout().await?;
+        self.refuse_moved_chat(&room)?;
+        if self.assistant_tasks.execution(&room).map_err(|e| e.to_string())?.is_some() {
+            return Err("Task execution owns this conversation".into());
+        }
+        if self.runner_service.lock().unwrap().state(&room)?.is_some_and(|state| matches!(
+            state.phase, crate::runner::RunnerPhase::Running | crate::runner::RunnerPhase::Waiting | crate::runner::RunnerPhase::Scheduled
+        )) {
+            return Err("A runner owns this thread".into());
+        }
+        let batch = handle.runtime.begin_delegation(
+            &ParticipantId::new(bot), &turn, &target, &assignment,
+            &|snapshot| self.commit_client_snapshot(&room, &handle, snapshot),
+            &|event| self.publish_committed_post(&room, &handle, event),
+        ).await?;
+        if let Some(batch) = batch {
+            self.run_batch_in_background(room, handle.clone(), batch);
+            Ok(format!("Assignment accepted for {target}. You can continue your work."))
+        } else {
+            Ok(format!("This assignment was already accepted for {target}."))
+        }
     }
 
     /// `"$APEX_DECK_BIN" task status`: the agent's task branch in this thread,

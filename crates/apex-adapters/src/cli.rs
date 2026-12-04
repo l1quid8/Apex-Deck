@@ -1281,6 +1281,8 @@ impl Participant for CliParticipant {
             }
         }
         let program = program.as_str();
+        let mut request = request;
+        phone_env::add_delegation_hint(&mut request, self.deck.as_ref().filter(|_| !self.tools_disabled && !self.mcp_disabled), &self.config);
         let loaded = crate::attachments::for_request(&request, &self.attachment_roots)?;
         let mut system = phone_env::with_hint(&request.system_with_notes(), self.deck.as_ref().filter(|_| !self.tools_disabled), &self.config);
         if format == OutputFormat::AntigravityStream && !self.tools_disabled {

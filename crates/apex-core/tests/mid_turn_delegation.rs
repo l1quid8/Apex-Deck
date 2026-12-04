@@ -1,0 +1,366 @@
+use apex_core::testing::ScriptedParticipant;
+use apex_core::{
+    Access, AgentTool, Backend, CheckoutWriteGate, ConcurrentRoom, CopyProvider, DeltaSink, Participant,
+    ParticipantConfig, ParticipantError, ParticipantId, Reply, Room, RoomOptions, RoomSnapshot, Speaker,
+    TurnBatch, TurnPolicy, TurnRequest,
+};
+use async_trait::async_trait;
+use futures::{
+    channel::oneshot,
+    executor::LocalPool,
+    future::{select, BoxFuture, Either},
+    task::LocalSpawnExt,
+    FutureExt,
+};
+use std::{
+    path::PathBuf,
+    sync::{atomic::AtomicBool, Arc, Mutex},
+    time::Duration,
+};
+
+struct HeldAgent {
+    config: ParticipantConfig,
+    started: Mutex<Option<oneshot::Sender<TurnRequest>>>,
+    request: Mutex<oneshot::Receiver<TurnRequest>>,
+    reply: Mutex<Option<oneshot::Receiver<String>>>,
+}
+
+impl HeldAgent {
+    fn new(id: &str) -> (Arc<Self>, oneshot::Sender<String>) {
+        let mut config = ScriptedParticipant::new(id, &[]).config().clone();
+        config.access = Access::Full;
+        config.backend = Backend::Agent { tool: AgentTool::Codex, model: None };
+        let (release, reply) = oneshot::channel();
+        let (started, request) = oneshot::channel();
+        (
+            Arc::new(Self {
+                config,
+                started: Mutex::new(Some(started)),
+                request: Mutex::new(request),
+                reply: Mutex::new(Some(reply)),
+            }),
+            release,
+        )
+    }
+
+    fn started_request(&self, pool: &mut LocalPool) -> TurnRequest {
+        let deadline = futures_timer::Delay::new(Duration::from_secs(2));
+        match pool.run_until(select(&mut *self.request.lock().unwrap(), deadline)) {
+            Either::Left((request, _)) => request.unwrap(),
+            Either::Right(_) => panic!("{} has not entered its provider call", self.config.id),
+        }
+    }
+}
+
+#[async_trait]
+impl Participant for HeldAgent {
+    fn config(&self) -> &ParticipantConfig {
+        &self.config
+    }
+
+    async fn respond(&self, request: TurnRequest, _: DeltaSink<'_>) -> Result<Reply, ParticipantError> {
+        let started = self.started.lock().unwrap().take().expect("participant ran more than once");
+        assert!(started.send(request).is_ok());
+        let reply = self.reply.lock().unwrap().take().unwrap();
+        Ok(Reply::text(reply.await.unwrap()))
+    }
+}
+
+#[derive(Default)]
+struct SeparateCopies {
+    unavailable: &'static [&'static str],
+}
+
+impl SeparateCopies {
+    fn path(id: &ParticipantId) -> PathBuf {
+        std::env::temp_dir().join("delegation-test-copies").join(id.as_str())
+    }
+}
+
+impl CopyProvider for SeparateCopies {
+    fn copy_for<'a>(&'a self, id: &'a ParticipantId) -> BoxFuture<'a, Result<PathBuf, String>> {
+        Box::pin(async move {
+            if self.unavailable.contains(&id.as_str()) {
+                Err("Copy unavailable".into())
+            } else {
+                Ok(Self::path(id))
+            }
+        })
+    }
+
+    fn turn_finished<'a>(&'a self, _: &'a ParticipantId, _: bool, _: Arc<AtomicBool>) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+fn room(roster: Vec<Arc<dyn Participant>>, policy: TurnPolicy, gate: &CheckoutWriteGate) -> ConcurrentRoom {
+    ConcurrentRoom::new(Room::new(roster, RoomOptions { policy, max_bot_hops: Some(1) }))
+        .with_write_gate(gate.clone(), None)
+        .with_copies(Arc::new(SeparateCopies::default()))
+}
+
+// Stop at pending I/O instead of waiting for a turn that may be deadlocked.
+fn start(pool: &mut LocalPool, runtime: &ConcurrentRoom, batch: TurnBatch) {
+    let runtime = runtime.clone();
+    pool.spawner().spawn_local(async move { runtime.run(batch, &|_| {}).await }).unwrap();
+    pool.run_until_stalled();
+}
+
+fn start_lead(pool: &mut LocalPool, runtime: &ConcurrentRoom) {
+    let batch = runtime.begin_post("@lead split the work", None, &|_| {}).now_or_never().unwrap().unwrap();
+    start(pool, runtime, batch);
+}
+
+fn delegate(
+    runtime: &ConcurrentRoom,
+    lead: &HeldAgent,
+    turn: &str,
+    target: &str,
+    assignment: &str,
+    commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
+) -> Result<Option<TurnBatch>, String> {
+    runtime
+        .begin_delegation(&lead.config.id, turn, target, assignment, commit, &|_| {})
+        .now_or_never()
+        .expect("admission waited for an active provider call")
+}
+
+fn check_assignment(pool: &mut LocalPool, worker: &HeldAgent, assigned: &str, sibling: &str) {
+    let request = worker.started_request(pool);
+    let full: Vec<_> = request.turns.iter().map(|turn| turn.content.as_str()).collect();
+    let resumed: Vec<_> = request.unseen.iter().map(|message| message.text.as_str()).collect();
+    for view in [full, resumed] {
+        assert!(view.iter().any(|text| text.contains(assigned)), "missing assignment in {view:?}");
+        assert!(view.iter().all(|text| !text.contains(sibling)), "sibling assignment in {view:?}");
+    }
+    assert_eq!(request.access, Some(Access::Full));
+    assert_eq!(request.cwd, Some(SeparateCopies::path(&worker.config.id)));
+    assert!(request.delegation_turn.is_none(), "a worker cannot start another delegation wave");
+}
+
+#[test]
+fn distinct_assignments_start_both_workers_before_the_orchestrator_returns() {
+    let (lead, release_lead) = HeldAgent::new("lead");
+    let (builder, release_builder) = HeldAgent::new("builder");
+    let (reviewer, release_reviewer) = HeldAgent::new("reviewer");
+    let gate = CheckoutWriteGate::new();
+    let runtime = room(vec![lead.clone(), builder.clone(), reviewer.clone()], TurnPolicy::Mention, &gate);
+    let mut pool = LocalPool::new();
+    start_lead(&mut pool, &runtime);
+    let request = lead.started_request(&mut pool);
+    assert_eq!(request.cwd, Some(SeparateCopies::path(&lead.config.id)));
+    let turn = request.delegation_turn.unwrap();
+    let build = "Compile the parser fixture";
+    let review = "Review the color settings";
+    let notes = Mutex::new(Vec::new());
+    let save = |snapshot: &RoomSnapshot| {
+        notes.lock().unwrap().push(snapshot.transcript.last().unwrap().clone());
+        Ok(())
+    };
+    let first = delegate(&runtime, &lead, &turn, "@builder", build, &save).unwrap().unwrap();
+    let second = delegate(&runtime, &lead, &turn, "@reviewer", review, &save).unwrap().unwrap();
+    assert!(delegate(&runtime, &lead, &turn, "@builder", build, &save).unwrap().is_none());
+    {
+        let notes = notes.lock().unwrap();
+        assert_eq!(notes.len(), 2);
+        for (note, target, assignment) in [(&notes[0], "@builder", build), (&notes[1], "@reviewer", review)] {
+            assert_eq!(note.speaker, Speaker::Bot(ParticipantId::new("deck")));
+            assert!(
+                note.text.contains("lead") && note.text.contains(target) && note.text.contains(assignment)
+            );
+        }
+    }
+    start(&mut pool, &runtime, first);
+    start(&mut pool, &runtime, second);
+    check_assignment(&mut pool, &builder, build, review);
+    check_assignment(&mut pool, &reviewer, review, build);
+    assert!(runtime.participant_slot_busy(&lead.config.id));
+
+    let mut outside = Box::pin(gate.acquire("another room", Default::default()));
+    assert!(outside.as_mut().now_or_never().is_none());
+    // Echoes in the final reply must not launch either assignment again.
+    release_lead.send("I assigned the work to @builder and @reviewer.".into()).unwrap();
+    pool.run_until_stalled();
+    assert!(delegate(&runtime, &lead, &turn, "@builder", build, &save).is_err());
+    assert!(outside.as_mut().now_or_never().is_none(), "workers still own the checkout");
+    release_builder.send("The parser fixture compiled, @reviewer.".into()).unwrap();
+    pool.run_until_stalled();
+    assert!(outside.as_mut().now_or_never().is_none(), "the reviewer still owns the checkout");
+    release_reviewer.send("The color settings passed review.".into()).unwrap();
+    pool.run_until_stalled();
+    assert!(!runtime.busy());
+    assert_eq!(outside.now_or_never().unwrap().unwrap().owner(), "another room");
+}
+
+#[test]
+fn a_receipted_post_keeps_its_workers_replies_and_finishes_with_the_last_worker() {
+    check_receipted_post(Ok(()));
+}
+
+#[test]
+fn a_failed_delegated_checkpoint_reaches_the_original_post() {
+    check_receipted_post(Err("reviewer checkpoint failed".into()));
+}
+
+fn check_receipted_post(reviewer_checkpoint: Result<(), String>) {
+    const RECEIPT: &str = "mobile-work-1";
+    let (lead, release_lead) = HeldAgent::new("lead");
+    let (builder, release_builder) = HeldAgent::new("builder");
+    let (reviewer, release_reviewer) = HeldAgent::new("reviewer");
+    let other = Arc::new(ScriptedParticipant::new("other", &[]));
+    let runtime =
+        room(vec![lead.clone(), builder, reviewer, other], TurnPolicy::Mention, &CheckoutWriteGate::new());
+    let mut pool = LocalPool::new();
+    let (root, record) = pool
+        .run_until(runtime.begin_client_post(
+            "@lead split the work",
+            None,
+            RECEIPT.into(),
+            false,
+            None,
+            &|_| Ok(()),
+            &|_| {},
+        ))
+        .unwrap();
+    assert_eq!(record.state, apex_core::ClientMessageState::Running);
+    let unrelated = pool.run_until(runtime.begin_turn(vec![ParticipantId::new("other")], Some(0))).unwrap();
+    let (finish, mut finished) = oneshot::channel();
+    let room = runtime.clone();
+    pool.spawner()
+        .spawn_local(async move {
+            let outcome = room.run_with_delegations(root.unwrap(), &|_| {}).await;
+            finish.send(outcome).unwrap();
+        })
+        .unwrap();
+    let turn = lead.started_request(&mut pool).delegation_turn.unwrap();
+    let mut start_child = |target, assignment| {
+        let mut child = delegate(&runtime, &lead, &turn, target, assignment, &|_| Ok(())).unwrap().unwrap();
+        assert_eq!(child.client_message_id(), None, "only the root batch may finalize the receipt");
+        let checkpoint = child.take_delegation_completion().unwrap();
+        start(&mut pool, &runtime, child);
+        checkpoint
+    };
+    let builder_saved = start_child("@builder", "Compile the parser");
+    let reviewer_saved = start_child("@reviewer", "Review the settings");
+    release_lead.send("Work assigned.".into()).unwrap();
+    pool.run_until_stalled();
+    assert!(finished.try_recv().unwrap().is_none(), "both workers are still running");
+    release_builder.send("Parser compiled.".into()).unwrap();
+    pool.run_until_stalled();
+    builder_saved.send(Ok(())).unwrap();
+    pool.run_until_stalled();
+    assert!(finished.try_recv().unwrap().is_none(), "the reviewer is still running");
+    release_reviewer.send("Settings reviewed.".into()).unwrap();
+    pool.run_until_stalled();
+    assert!(finished.try_recv().unwrap().is_none(), "the reviewer's checkpoint is still pending");
+    reviewer_saved.send(reviewer_checkpoint.clone()).unwrap();
+    pool.run_until_stalled();
+    let result = finished.try_recv().unwrap().expect("an unrelated turn cannot hold the receipt");
+    assert_eq!(result, reviewer_checkpoint);
+    drop(unrelated);
+
+    let snapshot = runtime.room().try_lock().unwrap().snapshot();
+    let record = &snapshot.client_messages[RECEIPT];
+    for (speaker, text) in
+        [("lead", "Work assigned."), ("builder", "Parser compiled."), ("reviewer", "Settings reviewed.")]
+    {
+        let reply = snapshot
+            .transcript
+            .iter()
+            .find(|m| m.speaker == Speaker::Bot(ParticipantId::new(speaker)) && m.text == text)
+            .unwrap();
+        assert_eq!(reply.reply_to_client_message_id.as_deref(), Some(RECEIPT));
+        assert!(record.reply_seqs.contains(&reply.seq), "{speaker}'s reply is missing from the receipt");
+    }
+}
+
+#[test]
+fn rejected_delegations_do_not_persist_or_reserve_a_recipient() {
+    let (lead, release_lead) = HeldAgent::new("lead");
+    let (worker, release_worker) = HeldAgent::new("worker");
+    let runtime = room(vec![lead.clone(), worker.clone()], TurnPolicy::Everyone, &CheckoutWriteGate::new());
+    let mut pool = LocalPool::new();
+    start_lead(&mut pool, &runtime);
+    let turn = lead.started_request(&mut pool).delegation_turn.unwrap();
+    let never_save = |_: &RoomSnapshot| panic!("invalid assignment must fail before commit");
+    for (sender, nonce, target) in [
+        (&*worker, turn.as_str(), "@lead"),
+        (&*lead, "an expired turn", "@worker"),
+        (&*lead, turn.as_str(), "@lead"),
+        (&*lead, turn.as_str(), "@missing"),
+    ] {
+        assert!(delegate(&runtime, sender, nonce, target, "Check the logs", &never_save).is_err());
+    }
+    let failed =
+        delegate(&runtime, &lead, &turn, "@worker", "Check the logs", &|_| Err("save failed".into()));
+    assert!(matches!(failed, Err(message) if message.contains("save failed")));
+    assert_eq!(runtime.room().try_lock().unwrap().transcript().len(), 1);
+    assert!(!runtime.participant_slot_busy(&worker.config.id));
+    let batch = delegate(&runtime, &lead, &turn, "@worker", "Check the logs", &|_| Ok(())).unwrap().unwrap();
+    start(&mut pool, &runtime, batch);
+    assert!(delegate(&runtime, &lead, &turn, "@worker", "Overwrite the logs", &never_save).is_err());
+    runtime.stop(Some(&lead.config.id));
+    assert!(delegate(&runtime, &lead, &turn, "@worker", "Check the logs", &never_save).is_err());
+    release_worker.send("The logs are clean.".into()).unwrap();
+    release_lead.send("Done.".into()).unwrap();
+    pool.run_until_stalled();
+    assert!(!runtime.busy());
+}
+
+#[test]
+fn delegated_writers_without_copies_take_turns_in_the_shared_checkout() {
+    let (lead, release_lead) = HeldAgent::new("lead");
+    let (worker, release_worker) = HeldAgent::new("worker");
+    let (peer, release_peer) = HeldAgent::new("peer");
+    let gate = CheckoutWriteGate::new();
+    let runtime = room(vec![lead.clone(), worker.clone(), peer.clone()], TurnPolicy::Mention, &gate)
+        .with_copies(Arc::new(SeparateCopies { unavailable: &["worker", "peer"] }));
+    let mut pool = LocalPool::new();
+    start_lead(&mut pool, &runtime);
+    let turn = lead.started_request(&mut pool).delegation_turn.unwrap();
+    let batch =
+        delegate(&runtime, &lead, &turn, "@worker", "Inspect the parser", &|_| Ok(())).unwrap().unwrap();
+    let peer_batch =
+        delegate(&runtime, &lead, &turn, "@peer", "Inspect the tests", &|_| Ok(())).unwrap().unwrap();
+    start(&mut pool, &runtime, batch);
+    assert!(worker.started.lock().unwrap().is_some(), "the shared checkout is still reserved");
+    release_lead.send("The assignment is ready.".into()).unwrap();
+    pool.run_until_stalled();
+    let request = worker.started_request(&mut pool);
+    assert_eq!(request.access, Some(Access::Full));
+    assert_eq!(request.cwd, None, "the provider uses the room's shared folder");
+    assert_eq!(runtime.editor_handle().lock().unwrap().as_ref(), Some(&worker.config.id));
+    assert!(gate.owner().is_some());
+    start(&mut pool, &runtime, peer_batch);
+    assert!(peer.started.lock().unwrap().is_some(), "the first worker still owns the shared folder");
+    release_worker.send("The parser passed.".into()).unwrap();
+    let peer_request = peer.started_request(&mut pool);
+    assert_eq!(peer_request.access, Some(Access::Full));
+    assert_eq!(runtime.editor_handle().lock().unwrap().as_ref(), Some(&peer.config.id));
+    release_peer.send("The tests passed.".into()).unwrap();
+    pool.run_until_stalled();
+    assert!(!runtime.busy());
+    assert_eq!(gate.owner(), None);
+}
+
+#[test]
+fn round_robin_preserves_its_sequential_turns() {
+    let (lead, release_lead) = HeldAgent::new("lead");
+    let (worker, release_worker) = HeldAgent::new("worker");
+    let runtime = room(vec![lead.clone(), worker.clone()], TurnPolicy::RoundRobin, &CheckoutWriteGate::new());
+    let mut pool = LocalPool::new();
+    start_lead(&mut pool, &runtime);
+    assert!(lead.started_request(&mut pool).delegation_turn.is_none());
+    let rejected = delegate(&runtime, &lead, "unissued turn", "@worker", "Start early", &|_| {
+        panic!("RoundRobin cannot commit a mid-turn assignment")
+    });
+    assert!(rejected.is_err());
+    assert!(!runtime.participant_slot_busy(&worker.config.id));
+    release_lead.send("@worker check the result".into()).unwrap();
+    pool.run_until_stalled();
+    let request = worker.started_request(&mut pool);
+    assert!(request.turns.iter().any(|turn| turn.content.contains("check the result")));
+    release_worker.send("The result passed.".into()).unwrap();
+    pool.run_until_stalled();
+    assert!(!runtime.busy());
+}
