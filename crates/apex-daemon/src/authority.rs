@@ -25,7 +25,7 @@ pub fn command_needs(command: &Command) -> Need {
         VoiceCapabilities {} | PostCapabilities {} => Need::Paired,
         SessionLoad {} => Need::Paired,
         ProjectList {} | ProjectTriageFeedback { .. } | ProjectTriageQueue { .. } | ProjectTriageDiff { .. } | ProjectTriageReview { .. }
-            | ProjectTriageReviewers { .. } | ProjectTriageDispatchReview { .. } => Need::Paired,
+            | ProjectTriageReviewers { .. } | ProjectTriageDispatchReview { .. } | ProjectTriageMerge { .. } => Need::Paired,
         ProjectAdd { .. } | ProjectRename { .. } | ProjectRemove { .. } => Need::Paired,
         MonitorList {} | MonitorGet { .. } => Need::Paired,
         AssistantTasksList { .. } => Need::Paired,
@@ -436,7 +436,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         BackendStop { .. } => None,
         ChatList {} => None,
         ProjectList {} | ProjectTriageFeedback { .. } | ProjectTriageQueue { .. } | ProjectTriageDiff { .. } | ProjectTriageReview { .. }
-            | ProjectTriageReviewers { .. } | ProjectTriageDispatchReview { .. } | ProjectAdd { .. } | ProjectRename { .. } | ProjectRemove { .. } => None,
+            | ProjectTriageReviewers { .. } | ProjectTriageDispatchReview { .. } | ProjectTriageMerge { .. } | ProjectAdd { .. } | ProjectRename { .. } | ProjectRemove { .. } => None,
         ChatUpdateMeta { .. } => None,
         ChatRemoveParticipant { .. } => None,
         ChatMessageClaim { .. } => None,
@@ -659,6 +659,7 @@ pub(crate) mod tests {
             ("project_triage_dispatch_review", true, json!({"root":"/p","repository":"o/r","number":1,"baseHead":"base","head":"abc","reviewer":"r","body":"Review the migration"})),
             ("project_triage_diff", true, json!({"root":"/p","repository":"o/r","number":1,"head":"abc"})),
             ("project_triage_review", true, json!({"root":"/p","repository":"o/r","number":1,"head":"abc","event":"COMMENT","body":"Looks good"})),
+            ("project_triage_merge", true, json!({"root":"/p","repository":"o/r","number":1,"baseHead":"base","head":"abc"})),
             ("project_list", true, json!({})),
             ("project_add", true, json!({"path":"/repo"})),
             ("project_rename", true, json!({"path":"/repo","name":"Renamed"})),

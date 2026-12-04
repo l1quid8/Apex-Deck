@@ -245,6 +245,7 @@ pub enum Command {
     },
     ProjectTriageDiff { root: String, repository: String, number: u64, base_head: Option<String>, head: String },
     ProjectTriageReview { root: String, repository: String, number: u64, base_head: Option<String>, head: String, event: crate::triage::ReviewEvent, body: String },
+    ProjectTriageMerge { root: String, repository: String, number: u64, base_head: String, head: String },
     ProjectAdd { path: String, #[serde(default)] name: Option<String> },
     ProjectRename { path: String, name: String },
     ProjectRemove { path: String },
@@ -463,7 +464,7 @@ impl Command {
             // surface: a same-user socket peer on Linux (SSH, the terminal
             // app, a Full-access agent) cannot open it; a paired device can.
             ProjectTriageFeedback { .. } | ProjectTriageQueue { .. } | ProjectTriageDiff { .. } | ProjectTriageReview { .. }
-            | ProjectTriageReviewers { .. } | ProjectTriageDispatchReview { .. } | SearchOpen { .. } | RefreshToolServers { .. } => Policy::PROTECTED,
+            | ProjectTriageReviewers { .. } | ProjectTriageDispatchReview { .. } | ProjectTriageMerge { .. } | SearchOpen { .. } | RefreshToolServers { .. } => Policy::PROTECTED,
             // Open at this gate, and useless without a grant: the search
             // module refuses both before any store is read.
             Search { .. } | SearchCancel { .. } => Policy::OPEN,
@@ -726,7 +727,7 @@ impl Host {
             // the WebSocket token, the local socket) is told what would work.
             SearchOpen {} => return Err(if caller.session.is_some() { crate::search::SEARCH_NEEDS_PAIRING } else { crate::search::SEARCH_REFUSED }.into()),
             ProjectTriageFeedback { .. } | ProjectTriageQueue { .. } | ProjectTriageDiff { .. } | ProjectTriageReview { .. }
-            | ProjectTriageReviewers { .. } | ProjectTriageDispatchReview { .. } if caller.session.is_some() => {
+            | ProjectTriageReviewers { .. } | ProjectTriageDispatchReview { .. } | ProjectTriageMerge { .. } if caller.session.is_some() => {
                 return Err(crate::triage::TRIAGE_NEEDS_PAIRING.into())
             }
             command if needs_receipt(&command)? => return Err("A protected provenance receipt from the installed Apex UI is required; local socket and CLI access do not establish human origin.".into()),
@@ -1154,6 +1155,7 @@ impl Host {
                 reply(self.triage_dispatch_review(&root, &repository, number, &base_head, &head, &reviewer, &body).await?),
             ProjectTriageDiff { root, repository, number, base_head, head } => reply(self.triage_diff(&root, &repository, number, base_head.as_deref(), &head).await?),
             ProjectTriageReview { root, repository, number, base_head, head, event, body } => reply(self.triage_review(&root, &repository, number, base_head.as_deref(), &head, event, &body).await?),
+            ProjectTriageMerge { root, repository, number, base_head, head } => reply(self.triage_merge(&root, &repository, number, &base_head, &head).await?),
             ProjectAdd { path, name } => reply(self.project_change(path, name, "add")?),
             ProjectRename { path, name } => reply(self.project_change(path, Some(name), "rename")?),
             ProjectRemove { path } => reply(self.project_change(path, None, "remove")?),
@@ -1642,7 +1644,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 279);
+        assert_eq!(names.len(), 280);
         for name in [
             "project_triage_feedback",
             "project_triage_queue",
@@ -1650,6 +1652,7 @@ mod tests {
             "project_triage_review",
             "project_triage_reviewers",
             "project_triage_dispatch_review",
+            "project_triage_merge",
             "print_grant_create",
             "print_grant_revoke",
             "print_grant_list",

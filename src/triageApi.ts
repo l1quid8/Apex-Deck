@@ -37,6 +37,8 @@ export interface TriagePull {
   checks: 'passed' | 'failed' | 'pending' | 'unknown';
   checkDetails?: { total: number; passed: number; failed: number; firstFailedName: string | null } | null;
   review: string;
+  reviewRequested?: boolean;
+  canMerge?: boolean;
   reviewRequests?: TriageReviewRequest[];
   mergeState: string;
   updatedAt: string;
@@ -58,6 +60,13 @@ export interface TriageDiff {
   text: string;
   comments?: { author: string; body: string }[];
   truncated: boolean;
+}
+
+export interface TriageMergeResult {
+  number: number;
+  base: string;
+  sha: string;
+  message: string;
 }
 
 type TriageRevision = Pick<TriagePull, 'number' | 'head' | 'baseHead'>;
@@ -93,5 +102,11 @@ export function triageReviewers(backend: TriageBackend, root: string, repository
 export function triageDispatchReview(backend: TriageBackend, root: string, repository: string, pr: TriageRevision, reviewer: string, body = '') {
   return backend.call<TriageReviewRequest>('project_triage_dispatch_review', {
     root, repository, number: pr.number, baseHead: pr.baseHead, head: pr.head, reviewer, body,
+  });
+}
+
+export function triageMerge(backend: TriageBackend, root: string, repository: string, pr: TriageRevision) {
+  return backend.call<TriageMergeResult>('project_triage_merge', {
+    root, repository, number: pr.number, baseHead: pr.baseHead, head: pr.head,
   });
 }

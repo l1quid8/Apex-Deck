@@ -7,12 +7,20 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const PATCH: &str = "diff --git a/shared.txt b/shared.txt\n--- a/shared.txt\n+++ b/shared.txt\n@@ -1 +1 @@\n-a\n+review fixture\n";
 
+#[derive(Debug, Default)]
+struct MergeFixture {
+    graphql: Option<Value>,
+    merge_calls: Vec<Vec<String>>,
+    merge_reply: Option<Value>,
+}
+
 /// The GitHub CLI projection after --jq. Unknown calls fail so a request cannot
 /// silently switch from the immutable comparison to a moving branch or PR.
 #[derive(Debug)]
 pub(super) struct Github {
     base: String,
     head: String,
+    merge: Mutex<MergeFixture>,
 }
 
 impl Github {
@@ -30,6 +38,28 @@ impl Github {
                 "nodes":rows,"pageInfo":{"hasNextPage":false}
             }},"search":{"nodes":[]}}})
             .to_string()
+        } else if args.contains(&"graphql")
+            && args.iter().any(|a| a.contains("mergeCommitAllowed"))
+        {
+            self.merge
+                .lock()
+                .unwrap()
+                .graphql
+                .clone()
+                .ok_or_else(|| format!("Unexpected merge query: {args:?}"))?
+                .to_string()
+        } else if args.contains(&"PUT")
+            && args.iter().any(|a| a.ends_with("/merge"))
+        {
+            let mut state = self.merge.lock().unwrap();
+            state
+                .merge_calls
+                .push(args.iter().map(|s| (*s).to_owned()).collect());
+            state
+                .merge_reply
+                .clone()
+                .unwrap_or_else(|| json!({"sha": "99999999aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merged": true, "message": "Merged"}))
+                .to_string()
         } else if args.contains(&"graphql")
             && args.iter().any(|a| a.contains("timelineItems(last:10"))
         {
@@ -138,6 +168,7 @@ fn review_project() -> (Repo, Arc<Host>, String, String) {
         .set(Github {
             base: base.clone(),
             head: head.clone(),
+            merge: Mutex::new(MergeFixture::default()),
         })
         .unwrap();
     host.project_change(root.into(), None, "add").unwrap();
@@ -571,5 +602,112 @@ printf '%s\n' '{reply}'
         !home.join("native-launches").exists(),
         "stale Work selection switched executables"
     );
+    host.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn triage_merge_lands_green_unlinked_pr_without_deck_review_and_enforces_commit_and_github_gates() {
+    let (repo, host, base, head) = review_project();
+    let root = repo.root().to_str().unwrap();
+    let fixture = host.triage.github_fixture.get().unwrap();
+
+    let pr_response = |mutate: &dyn Fn(&mut Value)| {
+        let mut response = json!({
+            "data": {
+                "repository": {
+                    "viewerPermission": "ADMIN",
+                    "mergeCommitAllowed": true,
+                    "squashMergeAllowed": true,
+                    "rebaseMergeAllowed": true,
+                    "pullRequest": {
+                        "number": 8,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "headRefOid": head,
+                        "baseRefName": "main",
+                        "baseRefOid": base,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "reviewDecision": null,
+                        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]}
+                    }
+                }
+            }
+        });
+        mutate(&mut response);
+        response
+    };
+
+    let merge_args = json!({
+        "root": root,
+        "repository": "test/repo",
+        "number": 8,
+        "baseHead": base,
+        "head": head,
+    });
+
+    // Reject stale commits, drafts, failing/pending checks, conflicts, required reviews, read-only permissions, and already-merged PRs without issuing PUT /merge.
+    let blocked_cases: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+        ("already merged", Box::new(|v| v["data"]["repository"]["pullRequest"]["state"] = json!("MERGED"))),
+        ("is closed", Box::new(|v| v["data"]["repository"]["pullRequest"]["state"] = json!("CLOSED"))),
+        ("pull request changed", Box::new(|v| v["data"]["repository"]["pullRequest"]["headRefOid"] = json!("1".repeat(40)))),
+        ("base commit changed", Box::new(|v| v["data"]["repository"]["pullRequest"]["baseRefOid"] = json!("2".repeat(40)))),
+        ("Draft pull requests", Box::new(|v| v["data"]["repository"]["pullRequest"]["isDraft"] = json!(true))),
+        ("merge conflicts", Box::new(|v| v["data"]["repository"]["pullRequest"]["mergeStateStatus"] = json!("DIRTY"))),
+        ("requested changes", Box::new(|v| v["data"]["repository"]["pullRequest"]["reviewDecision"] = json!("CHANGES_REQUESTED"))),
+        ("approving review", Box::new(|v| v["data"]["repository"]["pullRequest"]["reviewDecision"] = json!("REVIEW_REQUIRED"))),
+        ("still running", Box::new(|v| v["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"] = json!("PENDING"))),
+        ("passing checks", Box::new(|v| v["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"] = json!("FAILURE"))),
+        ("behind main", Box::new(|v| v["data"]["repository"]["pullRequest"]["mergeStateStatus"] = json!("BEHIND"))),
+        ("permission to merge", Box::new(|v| v["data"]["repository"]["viewerPermission"] = json!("READ"))),
+    ];
+    for (expected_err, mutate) in blocked_cases {
+        fixture.merge.lock().unwrap().graphql = Some(pr_response(&*mutate));
+        let err = wire(&host, "project_triage_merge", merge_args.clone())
+            .await
+            .unwrap_err();
+        assert!(err.contains(expected_err), "expected '{expected_err}', got '{err}'");
+    }
+    assert!(fixture.merge.lock().unwrap().merge_calls.is_empty());
+
+    // Active linked ThreadGit merge blocks duplicate direct merge.
+    let mut active = Workflow::draft(root.into(), "external".into(), "test/repo".into(), head.clone(), "builder".into());
+    active.pr = Some(8);
+    active.phase = Phase::Checks;
+    host.thread_git.put("active-room", active).unwrap();
+    let room_opts = RoomOptions::default();
+    host.room_create("active-room".into(), vec![], room_opts, Some(root.into())).unwrap();
+    fixture.merge.lock().unwrap().graphql = Some(pr_response(&|_| {}));
+    let busy_err = wire(&host, "project_triage_merge", merge_args.clone())
+        .await
+        .unwrap_err();
+    assert!(busy_err.contains("already in progress"), "got: {busy_err}");
+    assert!(fixture.merge.lock().unwrap().merge_calls.is_empty());
+    host.room_set_trashed("active-room".into(), true).unwrap();
+
+    // Clean unlinked green PR merges directly without any Deck agent review, pinned to exact head SHA.
+    fixture.merge.lock().unwrap().graphql = Some(pr_response(&|_| {}));
+    let merged = wire(&host, "project_triage_merge", merge_args.clone())
+        .await
+        .unwrap();
+    assert_eq!(merged["number"], 8);
+    assert_eq!(merged["base"], "main");
+    assert_eq!(merged["sha"], "99999999aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert_eq!(merged["message"], "Merged PR #8 into main at 99999999.");
+    let calls = fixture.merge.lock().unwrap().merge_calls.clone();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].contains(&"repos/test/repo/pulls/8/merge".to_owned()));
+    assert!(calls[0].contains(&format!("sha={head}")));
+    assert!(calls[0].contains(&"merge_method=merge".to_owned()));
+
+    // Falls back to squash when merge commits are disabled on the repository.
+    fixture.merge.lock().unwrap().graphql = Some(pr_response(&|v| {
+        v["data"]["repository"]["mergeCommitAllowed"] = json!(false);
+    }));
+    wire(&host, "project_triage_merge", merge_args).await.unwrap();
+    let calls = fixture.merge.lock().unwrap().merge_calls.clone();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].contains(&"merge_method=squash".to_owned()));
+
     host.shutdown();
 }
