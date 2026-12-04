@@ -1696,7 +1696,7 @@ export function PhoneApp() {
             setApiOffered(all => ({ ...all, [account]: { ...all[account], models: list ?? [] } }));
           }));
           const check = imageInputNotice(to, configs, b => models.get(apiAccountKey(hostId, b))?.find(m => m.id === b.model));
-          if (check && (check.blocked || check.text !== queuedDrafts.current.get(key)?.imageWarning)) throw new Error(check.text);
+          if (check?.blocked) throw new Error(check.text);
         }
         if (item?.hostMessageId) {
           item.hostWireText ??= text;
