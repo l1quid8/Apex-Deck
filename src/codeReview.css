@@ -91,7 +91,7 @@
 .cr-picker .cr-pick-card[aria-current=true] { border-color: #715799; background: #211b2c; color: white; }
 .cr-picker .cr-pick-card span { margin: 0; color: inherit; }
 .cr-picker .cr-pick-card .cr-pick-conflict { color: #f0b28f; }
-:root[data-deck-light="true"] .cr-picker .cr-pick-card:not([aria-current="true"]) .cr-pick-conflict { color: #9a3412; }
+:root[data-deck-light="true"] .code-review:not(.mobile) .cr-picker .cr-pick-card:not([aria-current="true"]) .cr-pick-conflict { color: #9a3412; }
 .cr-pick-body { display: grid; gap: 4px; min-width: 0; flex: 1; }
 .cr-picker .cr-pick-head { display: flex; gap: 6px; justify-content: space-between; color: #c4b5fd; font: 12px ui-monospace, monospace; }
 .cr-pick-body small { color: var(--muted); }
