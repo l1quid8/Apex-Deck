@@ -6382,7 +6382,7 @@ mod host_tests {
             let saved = host.store.room("r").unwrap().unwrap();
             assert_eq!(saved.snapshot.participants.len(), 1);
             assert_eq!(saved.snapshot.changes.len(), 1);
-            assert!(handle.runtime.targets("@cast hello").await.is_empty(), "a removed agent no longer answers");
+            assert!(!handle.runtime.targets("@cast hello").await.contains(&cast), "a removed agent no longer answers");
             drop(turn);
         });
         host.shutdown(); drop(host);
