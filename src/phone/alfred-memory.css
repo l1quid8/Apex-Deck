@@ -140,3 +140,65 @@
 .alfred-memory-permissions > section > h4:first-child {
   display: none;
 }
+
+/* Single-section phone screens (Scheduled, Costs, Rules, Connections). Plain rows, no boxes. */
+.alfred-panel-screen .personal-panels-body {
+  overflow-y: auto;
+}
+
+.alfred-costs-totals {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 4px 0 16px;
+}
+
+.alfred-costs-total {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.alfred-costs-total strong {
+  font-size: 26px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.alfred-costs-day h3 {
+  margin: 12px 0 4px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.alfred-costs-day ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.alfred-costs-day li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.alfred-costs-what {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+
+.alfred-costs-what small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.alfred-costs-amount {
+  font-variant-numeric: tabular-nums;
+}

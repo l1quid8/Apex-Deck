@@ -280,11 +280,17 @@ async function scenario(url) {
       document.documentElement.removeAttribute('data-keyboard');
       document.documentElement.style.removeProperty('--ph-height');
     });
+    // Memory lives in the avatar menu; the ☰ menu keeps only Tasks, Notifications, Scheduled and Costs.
     await run(() => {
-      const menu = document.querySelector('.alfred-dot-header .apex-agent-more');
-      menu.open = true;
-      [...menu.querySelectorAll('button')].find(button => button.textContent === 'Memory').click();
+      document.querySelector('.alfred-dot-header .apex-agent-more').open = true;
     });
+    assert.deepEqual(await run(() => [...document.querySelectorAll('.alfred-dot-header .apex-agent-more [role="menuitem"]')].map(button => button.querySelector('span')?.textContent)), ['Tasks', 'Notifications', 'Scheduled', 'Costs']);
+    await run(() => {
+      document.querySelector('.alfred-dot-header .apex-agent-more').open = false;
+      document.querySelector('.alfred-avatar-trigger').click();
+    });
+    await wait(() => document.querySelector('.alfred-avatar-menu:not([hidden])'));
+    await run(() => [...document.querySelectorAll('.alfred-avatar-menu button')].find(button => button.textContent.endsWith('memory')).click());
     await wait(() => document.querySelector('dialog[open] [aria-label="Search notes"]'));
     assert.equal(await run(() => document.querySelector('dialog .assistant-memory-text').textContent), 'Review the release notes first.');
     assert.equal(await run(() => document.querySelector('dialog [aria-selected="true"]').textContent), 'What he remembers');
@@ -295,6 +301,18 @@ async function scenario(url) {
     await wait(() => Boolean(document.querySelector('.alfred-memory-permissions[open] [aria-label="Read conversations permission"]')));
     await run(() => document.querySelector('dialog [aria-label="Back to Alfred"]').click());
     await wait(() => !document.querySelector('dialog[open]'));
+    assert.equal(await run(() => document.querySelector('[aria-label="Message Alfred"]').value), 'Keep this draft');
+
+    // ☰ → Tasks opens the one Tasks list across assistants; Back returns to Alfred with the unsent draft.
+    await run(() => {
+      const menu = document.querySelector('.alfred-dot-header .apex-agent-more');
+      menu.open = true;
+      [...menu.querySelectorAll('[role="menuitem"]')].find(button => button.querySelector('span')?.textContent === 'Tasks').click();
+    });
+    await wait(() => document.querySelector('.ph-head h1')?.textContent === 'Tasks');
+    assert.ok(await run(() => !!document.querySelector('.ph-tasks .workspace-tasks')), 'the shared phone Tasks list opens');
+    await run(() => document.querySelector('.ph-back[aria-label="Back to Alfred"]').click());
+    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel === 'Alfred');
     assert.equal(await run(() => document.querySelector('[aria-label="Message Alfred"]').value), 'Keep this draft');
 
     await openFromMore('Agents');
@@ -308,6 +326,7 @@ async function scenario(url) {
 
     await openFromMore('Tasks');
     await wait(() => document.querySelector('[aria-label="Open Alfred"]'));
+    assert.ok(await run(() => !!document.querySelector('.ph-back[aria-label="Back to More"]')), 'Tasks opened from More goes back to More');
     await run(() => document.querySelector('[aria-label="Open Alfred"]').click());
     await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel === 'Alfred');
 

@@ -7,6 +7,7 @@ import { PersonalBrowser } from './PersonalBrowser.tsx';
 import { pathBase } from './paths.ts';
 import { LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE } from './hostFacts.ts';
 import { ProjectMemoryPanel } from './ProjectMemoryPanel.tsx';
+import { costDays, costProvider, costPurpose } from './phone/alfredCosts.ts';
 import { CLASS_LABEL, MODE_LABEL, TASK_STATUS, type ActionMode, type ConnectorState, type CostEntry, type PersonalAssistantRecord, type PersonalLane, type PersonalSettings, type PersonalTask, type ToolClass } from './personalAssistant.ts';
 
 export type PanelName = 'activity' | 'scheduled' | 'memory' | 'rules' | 'settings' | 'costs' | 'notices' | 'connections';
@@ -15,6 +16,10 @@ const TABS: { id: PanelName; label: string }[] = [
   { id: 'activity', label: 'Activity' }, { id: 'scheduled', label: 'Scheduled' }, { id: 'memory', label: 'Memory' },
   { id: 'rules', label: 'Rules' }, { id: 'settings', label: 'Settings' }, { id: 'costs', label: 'Costs' }, { id: 'notices', label: 'Notices' }, { id: 'connections', label: 'Connections' },
 ];
+/** Titles for a single section opened as its own phone screen. */
+export const PHONE_SECTION_TITLE: Record<PanelName, string> = {
+  activity: 'Activity', scheduled: 'Scheduled', memory: 'Memory', rules: 'Rules', settings: 'Assistant settings', costs: 'Costs', notices: 'Notifications', connections: 'Connections',
+};
 const MEMORY_TABS = [
   { id: 'memory', label: 'What he remembers' },
   { id: 'rules', label: 'How he handles work' },
@@ -107,11 +112,11 @@ function settingsPatch(a: PersonalAssistantRecord, d: Draft): Partial<PersonalSe
 }
 
 /** One panel for the personal assistant: tabs on top, one scrollable view below. */
-export type PersonalPanelsProps = { lane: PersonalLane; initial?: PanelName; initialProject?: ProjectRef; delegatedTasks?: AssistantTask[]; onClose: () => void; embedded?: boolean; phoneMemory?: boolean; onOpenBrowser?: () => void; pickLocalFolder?: () => Promise<string | null> };
+export type PersonalPanelsProps = { lane: PersonalLane; initial?: PanelName; initialProject?: ProjectRef; delegatedTasks?: AssistantTask[]; onClose: () => void; embedded?: boolean; phoneMemory?: boolean; /** One section as a phone screen: a back arrow and a title, no tab strip. */ phoneSection?: PanelName; onOpenBrowser?: () => void; pickLocalFolder?: () => Promise<string | null> };
 
-export function PersonalPanels({ lane, initial = 'activity', initialProject, delegatedTasks = [], onClose, embedded = false, phoneMemory = false, onOpenBrowser, pickLocalFolder }: PersonalPanelsProps) {
+export function PersonalPanels({ lane, initial = 'activity', initialProject, delegatedTasks = [], onClose, embedded = false, phoneMemory = false, phoneSection, onOpenBrowser, pickLocalFolder }: PersonalPanelsProps) {
   const ownerKey = JSON.stringify([lane.ref?.hostId ?? lane.assistant?.hostId, lane.ref?.assistantId ?? lane.assistant?.id]);
-  const [panel, setPanel] = useState<PanelName>(initial);
+  const [panel, setPanel] = useState<PanelName>(phoneSection ?? initial);
   const memoryId = useId();
   const detailedMemory = embedded || phoneMemory;
   const [notebooks, setNotebooks] = useState<Record<string, string>>(initialProject ? { [ownerKey]: JSON.stringify([initialProject.hostId, initialProject.workspaceId, initialProject.cwd]) } : {});
@@ -440,7 +445,35 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
     );
   };
 
+  const phoneCostsView = (rec: PersonalAssistantRecord) => {
+    const costs = rec.costs ?? [];
+    const windows: [string, number][] = [['Today', new Date(now).setHours(0, 0, 0, 0)], ['Last 7 days', now - 7 * DAY]];
+    const days = costDays(costs);
+    return <>
+      <div className="alfred-costs-totals">{windows.map(([label, since]) => {
+        const sum = totals(costs, since);
+        return <div key={label} className="alfred-costs-total">
+          <span className="personal-panels-muted">{label}</span>
+          <strong>{usd(sum.reported)}</strong>
+          <small className="personal-panels-muted">{[sum.estimated ? roughUsd(sum.estimated) : '', sum.unknown ? `${replies(sum.unknown)} not priced` : '', `${kb(sum.bytes)} sent`].filter(Boolean).join(' · ')}</small>
+        </div>;
+      })}</div>
+      {!costs.length && <p className="personal-panels-muted">No model calls yet.</p>}
+      {days.map(day => <section key={day.key} className="alfred-costs-day" aria-label={dayOf(day.at)}>
+        <h3>{new Date(day.at).toDateString() === new Date(now).toDateString() ? 'Today' : new Date(day.at).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}</h3>
+        <ul>
+          {day.priced.map((entry, index) => <li key={`${entry.at}-${index}`}>
+            <span className="alfred-costs-what"><span>{costPurpose(entry)} · {clock(entry.at)}</span><small className="personal-panels-muted">{costProvider(entry.endpoint)}{entry.kind !== 'text' ? ` · ${entry.kind}` : ''}</small></span>
+            <span className="alfred-costs-amount">{costOf(entry)}</span>
+          </li>)}
+          {day.unknown > 0 && <li className="alfred-costs-unknown personal-panels-muted">{replies(day.unknown)}, cost not reported</li>}
+        </ul>
+      </section>)}
+    </>;
+  };
+
   const costsView = (rec: PersonalAssistantRecord) => {
+    if (phoneSection === 'costs') return phoneCostsView(rec);
     const costs = rec.costs ?? [];
     const windows: [string, number][] = [['Today', new Date(now).setHours(0, 0, 0, 0)], ['Last 7 days', now - 7 * DAY]];
     const newest = [...costs].sort((x, y) => y.at - x.at).slice(0, 30);
@@ -602,7 +635,11 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
   };
 
   return (
-    <div className={`personal-panels${embedded ? " personal-panels-embedded" : ""}`} data-panel={panel}>
+    <div className={`personal-panels${embedded ? " personal-panels-embedded" : ""}${phoneSection ? " personal-panels-phone" : ""}`} data-panel={panel}>
+      {phoneSection && <header className="alfred-memory-header">
+        <button type="button" className="alfred-memory-back" aria-label={`Back to ${lane.name}`} onClick={onClose}><ArrowLeft size={20} /></button>
+        <h1>{PHONE_SECTION_TITLE[phoneSection]}</h1>
+      </header>}
       {phoneMemory && <>
         <header className="alfred-memory-header">
           <button type="button" className="alfred-memory-back" aria-label={`Back to ${lane.name}`} onClick={onClose}><ArrowLeft size={20} /></button>
@@ -618,12 +655,12 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
           {MEMORY_TABS.map(({ id, label }) => <button key={id} id={`${memoryId}-${id}`} type="button" role="tab" data-memory-tab={id} aria-selected={panel === id} aria-controls={`${memoryId}-body`} tabIndex={panel === id ? 0 : -1} onClick={() => setPanel(id)}>{label}</button>)}
         </div>
       </>}
-      {!embedded && !phoneMemory && <div className="personal-panels-head">
+      {!embedded && !phoneMemory && !phoneSection && <div className="personal-panels-head">
         <strong>{lane.name}</strong>
         <span className="personal-panels-muted">{lane.hostName}</span>
         <button type="button" className="personal-panels-close" onClick={onClose}>Close</button>
       </div>}
-      {!embedded && !phoneMemory && <div className="personal-panels-tabs" role="tablist" aria-label="Assistant panels">
+      {!embedded && !phoneMemory && !phoneSection && <div className="personal-panels-tabs" role="tablist" aria-label="Assistant panels">
         {TABS.map((tab) => (
           <button key={tab.id} type="button" role="tab" aria-selected={panel === tab.id} onClick={() => setPanel(tab.id)}>{tab.label}</button>
         ))}

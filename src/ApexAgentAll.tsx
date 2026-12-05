@@ -1,7 +1,7 @@
 import { AlfredAvatarMenu, AlfredBrowserDialog, type AlfredAvatarActions } from './phone/AlfredAvatarMenu';
 import { AssistantWorkingTurn } from './phone/AssistantWorkingTurn';
 import { MAX_STEPS } from './phoneWorking';
-import { ArrowLeft, ArrowUp, CompactMenu, PhoneHandset } from './phone/icons';
+import { ArrowLeft, ArrowUp, Bell, Clock, Coins, CompactMenu, PhoneHandset, Plan } from './phone/icons';
 import './phone/voice-call.css';
 import './phone/alfred-dot.css';
 import { ShipOfferCard, useShipOffers } from './ShipOfferCard';
@@ -42,7 +42,7 @@ import { TaskViewContext, personalTaskGroup, personalTaskKey, projectTaskKey, ty
 import type { PersonalLane, PersonalMessage, PersonalTask } from './personalAssistant.ts';
 import { PersonalPanels, type PanelName } from './PersonalPanels.tsx';
 import { getSpeech, mergeDictatedDraft } from './personalSpeech';
-import { AlfredMemory } from './phone/AlfredMemory';
+import { AlfredMemory, AlfredPanelScreen } from './phone/AlfredMemory';
 import './personal-panels.css';
 import { PersonalCall } from './PersonalCall.tsx';
 import './personal-call.css';
@@ -114,7 +114,9 @@ function AlfredSingleStep({ load, offline }: { load: () => Promise<ReplySteps | 
 }
 
 /** One conversation across every watched project. Replies go to the project they name, or the last one discussed. */
-export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, phoneCovered = false, phoneVoiceBusy = false, assistantAvatar, alfredAvatarActions, subscribeToAssistantSteps, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, onOpenProjectTask, onOpenQuestion, onDelegateTask, onAdminTarget, delegatedTasks=[] }: {
+export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, phoneCovered = false, phoneVoiceBusy = false, assistantAvatar, alfredAvatarActions, subscribeToAssistantSteps, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, onOpenProjectTask, onOpenQuestion, onDelegateTask, onAdminTarget, delegatedTasks=[], phoneTasks }: {
+  /** The phone's one Tasks list across every assistant: ☰ → Tasks opens it and shows its count. */
+  phoneTasks?: { count: number; onOpen: () => void };
   /** The personal assistant on its durable host, shown as one more lane in this conversation. */
   delegatedTasks?: AssistantTask[];
   onVoiceFocus?: () => void;
@@ -794,6 +796,9 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
 
   const allRows = [...Object.values(reported).flat(), ...personalRows];
   const needsCount = allRows.filter((row) => row.group === 'needsYou').length;
+  // The phone reads the same count as its Tasks list and the More tile.
+  const phoneTaskCount = phoneTasks?.count ?? needsCount;
+  const scheduledCount = (assistant?.schedules ?? []).filter((item) => item.status !== 'cancelled').length;
   const projectNeeds = Object.values(reported).flat().filter((row) => row.group === 'needsYou' && (!filterWorkspaceId || row.workspaceId === filterWorkspaceId));
   const visiblePersonalWaiting = filterWorkspaceId ? 0 : personalWaiting;
   const visibleSchedules = filterWorkspaceId ? [] : proposedSchedules;
@@ -992,14 +997,19 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   };
   return <TaskViewContext.Provider value={taskContextValue}><section className={`apex-agent ${embedded ? 'assistant-conversation thread-chat' : 'widget'} apex-agent-all${phoneTab ? ' apex-agent-dot' : ''}${phoneTab && phoneCall?.live ? ' is-in-call' : ''}`} role="region" aria-label={conversationName} data-alfred-view={phoneTab ? view : undefined} onKeyDown={onEscape}>
     {phoneTab ? <header className="alfred-dot-header">
-      {view === 'chat' ? <details ref={dotMenu} className="apex-agent-more" onClick={(event) => {
+      {view === 'chat' ? <details ref={dotMenu} className="apex-agent-more alfred-dot-menu" onClick={(event) => {
         if ((event.target as HTMLElement).closest('button:not(:disabled)')) event.currentTarget.open = false;
       }}>
-        <summary aria-label={`${conversationName} menu`}><CompactMenu size={20}/></summary>
+        <summary aria-label={phoneTaskCount > 0 ? `${conversationName} menu, ${phoneTaskCount} ${phoneTaskCount === 1 ? 'task needs' : 'tasks need'} you` : `${conversationName} menu`}><CompactMenu size={20}/>{phoneTaskCount > 0 && <i className="alfred-dot-menu-dot" aria-hidden="true"/>}</summary>
         <div role="menu">
-          <button type="button" role="menuitem" onClick={() => switchView('tasks')}>Tasks{needsCount > 0 && ` · ${needsCount}`}</button>
-          <button type="button" role="menuitem" onClick={() => switchView('notifications')}>Notifications{notificationCount > 0 && ` · ${notificationCount}`}</button>
-          {assistantMenuItems}
+          <button type="button" role="menuitem" onClick={() => phoneTasks ? phoneTasks.onOpen() : switchView('tasks')}><Plan size={20}/><span>Tasks</span>{phoneTaskCount > 0 && <small className="alfred-dot-menu-count is-attention">{phoneTaskCount} {phoneTaskCount === 1 ? 'needs' : 'need'} you</small>}</button>
+          <button type="button" role="menuitem" onClick={() => switchView('notifications')}><Bell size={20}/><span>Notifications</span>{notificationCount > 0 && <small className="alfred-dot-menu-count">{notificationCount}</small>}</button>
+          {assistant && <>
+            <hr/>
+            <button type="button" role="menuitem" onClick={(event) => openPanel('scheduled', event)}><Clock size={20}/><span>Scheduled</span>{scheduledCount > 0 && <small className="alfred-dot-menu-count">{scheduledCount}</small>}</button>
+            <button type="button" role="menuitem" onClick={(event) => openPanel('costs', event)}><Coins size={20}/><span>Costs</span></button>
+          </>}
+          {personal?.setUp && <><hr/><button type="button" role="menuitem" disabled={busy || personal.offline} onClick={() => void run(personal.setUp!)}><span>Set up assistant on {personal.hostName}</span></button></>}
         </div>
       </details> : <button className="alfred-dot-control" type="button" aria-label={selectedKey ? 'Back to tasks' : 'Back to chat'} onClick={() => selectedKey ? closeDetail() : switchView('chat')}><ArrowLeft size={20}/></button>}
       {view === 'chat' && assistant && personal && alfredAvatarActions
@@ -1224,8 +1234,11 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       <div ref={bottom} />
     </div></div>
     {/* Over the whole popup, not inside the scrolling transcript. */}
-    {panelOpen && personal && (phoneTab && panelOpen === 'memory'
-      ? <AlfredMemory lane={personal} onClose={() => setPanelOpen(null)} />
+    {panelOpen && personal && (phoneTab
+      // The phone never shows the desktop panel: its tab strip and Close sit under the status bar.
+      ? panelOpen === 'memory'
+        ? <AlfredMemory lane={personal} onClose={() => setPanelOpen(null)} />
+        : <AlfredPanelScreen key={panelOpen} lane={personal} section={panelOpen} onClose={() => setPanelOpen(null)} onOpenBrowser={onOpenBrowser ? () => { setPanelOpen(null); onOpenBrowser(); } : undefined} />
       : <div className="apex-agent-panels-sheet">
       <PersonalPanels onOpenBrowser={onOpenBrowser ? () => { setPanelOpen(null); onOpenBrowser(); } : undefined} key={panelOpen} lane={personal} initial={panelOpen} onClose={() => setPanelOpen(null)} />
     </div>)}

@@ -554,6 +554,8 @@ export function PhoneApp() {
   const [alfredCallVisible, setAlfredCallVisible] = useState(false);
   const [alfredCallReturn, setAlfredCallReturn] = useState<string | null>(null);
   const alfredReturn = useRef<Tab>("threads");
+  // Tasks opens from More or from Alfred's ☰; Back returns to whichever one opened it.
+  const tasksReturn = useRef<"more" | "alfred">("more");
   const [questionLink, setQuestionLink] = useState<AlfredQuestionLink | null>(null);
   const [handoffDetailKey, setHandoffDetailKey] = useState<string | null>(null);
   // A thread opened from one of Alfred's handoffs goes Back to Alfred, not to the thread list.
@@ -1176,6 +1178,8 @@ export function PhoneApp() {
   const taskRows = collectPhoneTasks({ assistants: personalCollection.assistants, registry: assistantRegistry, projects: assistantProjects, hosts, problems: assistantRegistryErrors });
   const phoneTaskSources = phonePersonalTaskSources(personalCollection.assistants, hosts);
   const taskAttention = phoneTasksNeedAttention(taskRows);
+  // One count for every Tasks door: the More tile, Alfred's ☰ row and its dot.
+  const waitingTaskCount = taskRows.filter(row => row.group === "waiting").length;
   const handoffTasks = phoneHandoffTasks(taskRows, visibleAssistantRegistry, personal?.assistant ? {hostId:personal.assistant.hostId,assistantId:personal.assistant.id} : null);
   const handoffDetail = tab === "alfred" ? taskRows.find(row => row.key === handoffDetailKey) : undefined;
   const linkedWorkerHost = questionLink && personal?.assistant && !personal.offline && personalRef
@@ -3412,7 +3416,9 @@ export function PhoneApp() {
               ? <BackButton label={tabName(machinesReturn.current)} onClick={() => { setOpenId(null); setSheet(null); setTab(machinesReturn.current); }} />
               : tab === "code" && terminalViewing
               ? <BackButton label="Code" onClick={() => setTerminalHomeSignal((n) => n + 1)} />
-              : tab === "agents" || tab === "tasks" || tab === "library" || tab === "code"
+              : tab === "tasks"
+              ? <><BackButton label={tasksReturn.current === "alfred" ? alfredName : "More"} onClick={() => setTab(tasksReturn.current)} /><h1 className="ph-head-title">{tabName(tab)}</h1></>
+              : tab === "agents" || tab === "library" || tab === "code"
               ? <><BackButton label="More" onClick={() => setTab("more")} /><h1 className="ph-head-title">{tabName(tab)}</h1></>
               : <h1 className="ph-large"><img className="ph-mark" src="/branding/mark.svg" alt="" width="26" height="26" />{tabName(tab)}</h1>}
             <span className="ph-head-actions">
@@ -3446,6 +3452,7 @@ export function PhoneApp() {
                   machine={alfredHost.machine.name} link={alfredHost.voice} canSetUp disabled={disabled} Sheet={Sheet} button={button} header={header} banner={banner} inHeaderBanner/>,
               } : undefined}
               workspaces={workspaces} delegatedTasks={handoffTasks} onOpenProjectTask={openHandoffTask}
+              phoneTasks={{ count: waitingTaskCount, onOpen: () => { tasksReturn.current = "alfred"; setOpenId(null); setTab("tasks"); } }}
               onOpenQuestion={personalRef ? target => setQuestionLink({ ...target, assistant: personalRef }) : undefined}
               offlineWorkspaceIds={assistantProjects.filter(project => project.link?.status !== 'online' || !project.allowed || !!assistantRegistryErrors[project.workspace.id]).map(project => project.workspace.id)}
               monitors={[]} personal={personal}
@@ -3688,8 +3695,8 @@ export function PhoneApp() {
             onArchived={() => setMenu({ kind: "archived" })}
           />
         ) : tab === "more" ? (
-          <PhoneMore voiceBusy={Boolean(activeCall)} hosts={hosts} workspaces={workspaces} agentCount={session?.profiles.length} taskCount={taskRows.filter(row => row.group === "waiting").length} onOpenSearchHit={openSearchHit} covered={covered} taskAttention={taskAttention} terminalNeedsAnswer={terminalNeedsAnswer}
-            onOpen={(item) => { setTab(item); setOpenId(null); }}
+          <PhoneMore voiceBusy={Boolean(activeCall)} hosts={hosts} workspaces={workspaces} agentCount={session?.profiles.length} taskCount={waitingTaskCount} onOpenSearchHit={openSearchHit} covered={covered} taskAttention={taskAttention} terminalNeedsAnswer={terminalNeedsAnswer}
+            onOpen={(item) => { if (item === "tasks") tasksReturn.current = "more"; setTab(item); setOpenId(null); }}
             onCodeHold={() => { setTab("code"); setOpenId(null); setTerminalSwitcherOpen(true); }} />
         ) : tab === "tasks" ? (
           <PhoneTasks delegationTargets={personalCollection.assistants.flatMap(summary => (personalCollection.lane(summary.ref)?.assistant?.projects ?? []).filter(binding => binding.tools !== 'off').map(binding => ({assistant:summary.ref,project:binding.project,name:assistantProjects.find(item => item.workspace.id === binding.project.workspaceId)?.workspace.name ?? binding.project.cwd})))} onCreateTaskWorkerThread={createPhoneTaskWorker} personalSources={phoneTaskSources} rows={taskRows} problems={Object.values(assistantRegistryErrors)} covered={covered} backendForRow={taskBackend} profiles={session?.profiles ?? []} panes={panes}
