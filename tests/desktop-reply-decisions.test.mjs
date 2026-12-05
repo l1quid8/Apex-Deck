@@ -86,9 +86,14 @@ test('Next steps preferences round trip and Tab fills the draft through the sugg
 test('a Deck asks line is hidden while a trailing ship or built receipt stays', () => {
   const sha = 'e'.repeat(40);
   const asks = 'Done.\nDeck asks: Show the setting on the phone too? | Show it on the phone';
+  const withContext = 'Done.\nDeck asks: Stop the old Claude session? It still loads the trading keys. | Stop session';
+  const noQuestionMark = 'Done.\nDeck asks: No question mark here | Yes';
   assert.equal(visibleReply(`${asks}\nDeck ship ${sha}`), `Done.\nDeck ship ${sha}`);
   assert.equal(visibleReply(`${asks}\nDeck built ${sha}`), `Done.\nDeck built ${sha}`);
   assert.equal(visibleReply(asks), 'Done.');
+  assert.equal(visibleReply(withContext), 'Done.');
+  assert.equal(visibleReply(`${withContext}\nDeck built ${sha}`), `Done.\nDeck built ${sha}`);
+  assert.equal(visibleReply(noQuestionMark), noQuestionMark);
 });
 
 test('the Git card under a reply follows a Deck ship receipt as well as Deck built', () => {

@@ -530,20 +530,27 @@ mod tests {
         let _ = run_check_with_timeout(&temp.data(), temp.path(), "echo warm", Duration::from_secs(1)).await;
         let _ = run_check_with_timeout(&temp.data(), temp.path(), "sleep 5", Duration::from_millis(50)).await;
 
-        let initial_fds = count_fds();
+        // /dev/fd counts the whole test process, and ~1,500 other tests open
+        // and close files concurrently, so one before/after delta is noisy.
+        // A real leak climbs by at least one FD per check in *every* round;
+        // unrelated churn does not. Fail only when the smallest round climb
+        // still shows a leak.
+        let mut climbs = Vec::new();
+        for _ in 0..3 {
+            let before = count_fds();
+            for _ in 0..25 {
+                let res = run_check_with_timeout(&temp.data(), temp.path(), "echo pass", Duration::from_secs(1)).await;
+                assert_eq!(res, CheckResult::Pass);
 
-        for _ in 0..25 {
-            let res = run_check_with_timeout(&temp.data(), temp.path(), "echo pass", Duration::from_secs(1)).await;
-            assert_eq!(res, CheckResult::Pass);
-
-            let res = run_check_with_timeout(&temp.data(), temp.path(), "sleep 5", Duration::from_millis(50)).await;
-            assert_eq!(res, CheckResult::TimedOut);
+                let res = run_check_with_timeout(&temp.data(), temp.path(), "sleep 5", Duration::from_millis(50)).await;
+                assert_eq!(res, CheckResult::TimedOut);
+            }
+            climbs.push(count_fds().saturating_sub(before));
         }
-
-        let final_fds = count_fds();
+        let smallest = *climbs.iter().min().unwrap();
         assert!(
-            final_fds <= initial_fds + 10,
-            "FDs climbed from {initial_fds} to {final_fds}"
+            smallest <= 10,
+            "FDs climbed in every round of 50 checks: {climbs:?}"
         );
     }
 }

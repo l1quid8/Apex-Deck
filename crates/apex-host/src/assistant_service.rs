@@ -3664,9 +3664,15 @@ mod tests {
     ) -> std::future::Ready<Result<String, String>> {
         std::future::ready(Ok(json!({"kind":"handoff","message":"I can take this on.","brief":"Fix the requested issue.","threadId":"model-invented","workers":["another-worker"],"reviewCriteria":["inspect the change"]}).to_string()))
     }
+    /// Budget for a stub-provider task to settle. Generous because the
+    /// Windows runner under full-suite load has taken over 15 seconds for an
+    /// isolated task; passing tests return as soon as the task settles.
+    const TASK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
     fn wait_for(f: &Fixture, id: &str) -> AssistantTask {
         f.runtime.block_on(async {
-            for _ in 0..1500 {
+            let deadline = std::time::Instant::now() + TASK_WAIT;
+            while std::time::Instant::now() < deadline {
                 let task = f.host.assistant_tasks.get(id).unwrap().unwrap();
                 if matches!(
                     task.status,
@@ -3682,8 +3688,8 @@ mod tests {
             }
             let task = f.host.assistant_tasks.get(id).unwrap().unwrap();
             panic!(
-                "assistant task did not finish within 15 seconds: status={:?}, result={:?}",
-                task.status, task.result
+                "assistant task did not finish within {:?}: status={:?}, result={:?}",
+                TASK_WAIT, task.status, task.result
             )
         })
     }
@@ -4160,8 +4166,9 @@ mod tests {
         assert!(still_queued.attempts.is_empty());
         restarted.redispatch_recovered_queued().unwrap();
         let finished = restarted_runtime.block_on(async {
-            // Same 15-second budget as wait_for; 3 seconds flaked under full-suite load.
-            for _ in 0..1500 {
+            // Same budget as wait_for; 3 seconds flaked under full-suite load.
+            let deadline = std::time::Instant::now() + TASK_WAIT;
+            while std::time::Instant::now() < deadline {
                 let task = restarted.assistant_tasks.get(&still_queued.id).unwrap().unwrap();
                 if matches!(
                     task.status,
@@ -4171,7 +4178,7 @@ mod tests {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            panic!("explicit retry did not finish within 15 seconds")
+            panic!("explicit retry did not finish within {TASK_WAIT:?}")
         });
         assert_eq!(
             finished.status,
