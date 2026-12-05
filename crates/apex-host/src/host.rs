@@ -857,6 +857,23 @@ impl Host {
         if self.handle(id)?.runtime.busy() { Err("wait for the models to finish first".into()) } else { Ok(()) }
     }
 
+    /// Removing an agent waits only for that agent: other agents may keep
+    /// replying. Call under the room lock, so no new turn for it can prepare
+    /// in between; a hop queued later finds it gone and is dropped.
+    fn require_removable(&self, id: &str, handle: &RoomHandle, participant: &ParticipantId) -> Result<(), String> {
+        self.require_not_trashed(id)?;
+        if !handle.runtime.busy() { return Ok(()); }
+        if handle.runtime.participant_slot_busy(participant) {
+            return Err("wait for this agent to finish its reply first".into());
+        }
+        // A run's worker is part of its configuration; changing it pauses the
+        // run, which would stop the other agents' turns too.
+        if self.runner_uses_worker(id, participant.as_str())? {
+            return Err("this agent is working on a run; pause the run first".into());
+        }
+        Ok(())
+    }
+
     fn room(&self, id: &str) -> Result<Arc<futures::lock::Mutex<Room>>, String> {
         self.rooms
             .lock()
@@ -2137,6 +2154,16 @@ impl Host {
         self.commit_room_snapshot(id, handle, snapshot, Store::save_room)
     }
 
+    /// Save a removal. Between turns the whole room is saved, which also drops
+    /// the agent's cursor and checklist; mid-turn only the roster is, so the
+    /// running turns keep their recorded changes and usage until they save.
+    fn commit_removal(&self, id: &str, handle: &RoomHandle, room: &Room) -> Result<(), String> {
+        if handle.runtime.busy() { return self.commit_roster(id, handle, room); }
+        self.commit_client_snapshot(id, handle, &room.snapshot())?;
+        self.room_event(id, RoomEvent::ParticipantsChanged { participants: room.configs() });
+        Ok(())
+    }
+
     /// Save a roster edit without replacing the rest of the checkpoint, so a
     /// turn that is still running keeps its recorded changes and usage.
     fn commit_roster(&self, id: &str, handle: &RoomHandle, room: &Room) -> Result<(), String> {
@@ -3076,27 +3103,28 @@ impl Host {
     }
     pub(crate) async fn room_remove_participant_checked(&self, id:String, participant:ParticipantId, check: &(dyn Fn()->Result<Option<std::sync::MutexGuard<'static,()>>,String> + Send + Sync))->Result<(),String> {
         drop(check()?);
-        self.computer.revoke(Some(&id),Some(participant.as_str()));
-        // Worker removal pauses runner
-        self.invalidate_room_runner(&id)?;
         let handle = self.handle(&id)?;
         if handle.checkpoint.lock().unwrap().snapshot.kind.is_chat() {
             return Err("Use chat_remove_participant for talk-only chat rooms.".into());
         }
         let _action = handle.lock_checkout().await?;
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
-        self.require_idle(&id)?;
+        // Other agents may be replying; only this agent has to be idle.
+        self.require_removable(&id, &handle, &participant)?;
+        // Worker removal pauses runner. Mid-turn, require_removable has
+        // already refused a run's worker, so pausing would only stop others.
+        if !handle.runtime.busy() { self.invalidate_room_runner(&id)?; }
         let room = self.room(&id)?;
         let mut room = room.lock().await;
         let _authority=check()?;
-        self.require_idle(&id)?;
+        self.require_removable(&id, &handle, &participant)?;
         if room.participant_holds().get(&participant).is_some_and(|hold| !hold.queue.is_empty()) {
             return Err("Deliver or remove this participant's held messages before removing them.".into());
         }
+        self.computer.revoke(Some(&id),Some(participant.as_str()));
         room.remove_participant(&participant);
         self.tool_inventory.clear_room_agent(&id, participant.as_str());
-        self.commit_client_snapshot(&id, &handle, &room.snapshot())?;
-        self.room_event(&id, RoomEvent::ParticipantsChanged { participants: room.configs() });
+        self.commit_removal(&id, &handle, &room)?;
         Ok(())
     }
 
@@ -3113,18 +3141,17 @@ impl Host {
         }
         let _action = handle.lock_checkout().await?;
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
-        self.require_idle(&id)?;
+        self.require_removable(&id, &handle, &participant)?;
         let room = self.room(&id)?;
         let mut room = room.lock().await;
         let _authority=check()?;
-        self.require_idle(&id)?;
+        self.require_removable(&id, &handle, &participant)?;
         let mut profiles: HashMap<_, _> = self.store.chat_meta(&id).ok().flatten().unwrap_or_default().profiles.into_iter().collect();
         profiles.extend(room.snapshot().import_profiles);
         room.set_chat_profiles(profiles);
         room.remove_participant(&participant);
         self.tool_inventory.clear_room_agent(&id, participant.as_str());
-        self.commit_client_snapshot(&id, &handle, &room.snapshot())?;
-        self.room_event(&id, RoomEvent::ParticipantsChanged { participants: room.configs() });
+        self.commit_removal(&id, &handle, &room)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         self.store.update_chat_meta(&id, |meta| {
             meta.updated_at = meta.updated_at.max(now);
@@ -6314,6 +6341,50 @@ mod host_tests {
         host.room_set_trashed("r".into(), true).unwrap();
         let refused = runtime.block_on(host.room_add_participant("r".into(), config("atlas"))).unwrap_err();
         assert!(refused.contains("Trash"), "{refused}");
+        host.shutdown(); drop(host);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn removing_an_idle_agent_mid_turn_keeps_the_running_turn_and_its_saved_changes() {
+        let (host, runtime, data) = host("remove-mid-turn");
+        let config = |name| apex_core::testing::ScriptedParticipant::new(name, &[]).config().clone();
+        let (jigga, cast) = (ParticipantId::new("jigga"), ParticipantId::new("cast"));
+        host.room_create("r".into(), vec![config("jigga"), config("cast")], RoomOptions::default(), None).unwrap();
+        runtime.block_on(async {
+            let handle = host.handle("r").unwrap();
+            let turn = handle.runtime.begin_turn(vec![jigga.clone()], Some(0)).await.unwrap();
+            assert!(handle.runtime.busy());
+            host.persist_and_emit("r", &handle, RoomEvent::Changed { id: jigga.clone(), change: apex_core::FileChange::new("a.txt", "+one\n") }).unwrap();
+
+            // The agent that is replying cannot be removed, and nothing changes.
+            let refused = host.room_remove_participant("r".into(), jigga.clone()).await.unwrap_err();
+            assert!(refused.contains("this agent"), "{refused}");
+            assert!(handle.runtime.busy(), "a refused removal does not stop the turn");
+            assert_eq!(host.room_state("r".into()).unwrap()["snapshot"]["participants"].as_array().unwrap().len(), 2);
+
+            // The idle one can be, while jigga keeps working.
+            let mut events = host.events().subscribe();
+            host.room_remove_participant("r".into(), cast.clone()).await.unwrap();
+            assert!(handle.runtime.busy(), "the running turn keeps going");
+            assert!(handle.runtime.participant_slot_busy(&jigga));
+            let mut announced = false;
+            while let Ok(envelope) = events.try_recv() {
+                if let HostEvent::Room { event: RoomEvent::ParticipantsChanged { participants }, .. } = envelope.event {
+                    assert_eq!(participants.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["jigga"]);
+                    announced = true;
+                }
+            }
+            assert!(announced, "other devices see the removal at once");
+            let state = host.room_state("r".into()).unwrap();
+            assert_eq!(state["snapshot"]["participants"].as_array().unwrap().len(), 1);
+            assert_eq!(state["snapshot"]["changes"].as_array().unwrap().len(), 1, "the running turn's change is kept");
+            let saved = host.store.room("r").unwrap().unwrap();
+            assert_eq!(saved.snapshot.participants.len(), 1);
+            assert_eq!(saved.snapshot.changes.len(), 1);
+            assert!(!handle.runtime.targets("@cast hello").await.contains(&cast), "a removed agent no longer answers");
+            drop(turn);
+        });
         host.shutdown(); drop(host);
         std::fs::remove_dir_all(data).unwrap();
     }
