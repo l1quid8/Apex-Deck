@@ -24,6 +24,13 @@ impl Host {
         drop(service);self.runner_changed(room);Ok(())
     }
 
+    /// True when an unfinished runner lists this agent as one of its workers.
+    pub(crate) fn runner_uses_worker(&self,room:&str,participant:&str)->Result<bool,String>{
+        let service=self.runner_service.lock().unwrap();
+        if !service.is_available() { return Ok(false); }
+        Ok(service.state(room)?.is_some_and(|s|!s.is_terminal()&&s.workers.iter().any(|w|w==participant)))
+    }
+
     pub(crate) fn runner_gate(&self, room: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.runner_gates.lock().unwrap().entry(room.into()).or_default().clone()
     }
