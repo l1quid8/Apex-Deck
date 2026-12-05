@@ -298,3 +298,54 @@
   color: var(--muted);
   font-size: 13px;
 }
+
+/* The ☰ menu: four items, styled like the avatar menu, opening below the name pill. */
+.ph-app .apex-agent-dot .alfred-dot-menu > summary { position: relative; }
+.ph-app .apex-agent-dot .alfred-dot-menu-dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--amber, #f7b74f);
+  box-shadow: 0 0 0 2px var(--bg);
+}
+.ph-app .apex-agent-dot .alfred-dot-header .alfred-dot-menu > div {
+  top: 70px;
+  width: min(248px, calc(100vw - 32px));
+  min-width: 0;
+  max-height: max(132px, calc(var(--ph-height, 100dvh) - var(--alfred-dot-header-height, 96px) - 52px));
+  box-sizing: border-box;
+  padding: 6px 0;
+  border-radius: 26px;
+  background: color-mix(in srgb, var(--panel, var(--bg)) 97%, transparent);
+  -webkit-backdrop-filter: blur(30px) saturate(1.6);
+  backdrop-filter: blur(30px) saturate(1.6);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, .55);
+}
+:root[data-phone-solid] .ph-app .apex-agent-dot .alfred-dot-header .alfred-dot-menu > div { background: var(--panel, var(--bg)); }
+.ph-app .apex-agent-dot .alfred-dot-menu > div button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 4px 16px;
+  border-radius: 0;
+  font-size: 16px;
+}
+.ph-app .apex-agent-dot .alfred-dot-menu > div button > svg { flex: none; }
+.ph-app .apex-agent-dot .alfred-dot-menu > div button > span { flex: 1; min-width: 0; }
+.ph-app .apex-agent-dot .alfred-dot-menu > div button > small.alfred-dot-menu-count {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.ph-app .apex-agent-dot .alfred-dot-menu > div button > small.is-attention { color: var(--amber, #f7b74f); }
+.ph-app .apex-agent-dot .alfred-dot-menu > div hr {
+  width: auto;
+  margin: 4px 16px;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
