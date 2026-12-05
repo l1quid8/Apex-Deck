@@ -404,3 +404,141 @@ export function highlightParts(snippet: string, ranges: [number, number][]): { t
   if (at < chars.length) parts.push({ text: chars.slice(at).join(""), hit: false });
   return parts;
 }
+
+/** Strips inline Markdown syntax from a search snippet while preserving character-level match highlights. */
+export function plainSnippetParts(snippet: string, ranges: [number, number][]): { text: string; hit: boolean }[] {
+  const chars = [...snippet];
+  const hitAt = new Array<boolean>(chars.length).fill(false);
+  for (const [from, to] of ranges) {
+    if (from < 0 || to <= from || from >= chars.length) continue;
+    const end = Math.min(to, chars.length);
+    for (let i = from; i < end; i++) hitAt[i] = true;
+  }
+  let cells = chars.map((ch, i) => ({ ch, hit: hitAt[i] }));
+
+  // 1. Replace inline Markdown links/images [label](url) / ![label](url) with label text.
+  {
+    const next: typeof cells = [];
+    for (let i = 0; i < cells.length; ) {
+      const start = cells[i].ch === "!" && cells[i + 1]?.ch === "[" ? i + 1 : cells[i].ch === "[" ? i : -1;
+      if (start !== -1) {
+        let closeBracket = -1;
+        for (let j = start + 1; j < cells.length; j++) {
+          if (cells[j].ch === "]") { closeBracket = j; break; }
+          if (cells[j].ch === "\n") break;
+        }
+        if (closeBracket > start + 1 && cells[closeBracket + 1]?.ch === "(") {
+          let closeParen = -1;
+          for (let j = closeBracket + 2; j < cells.length; j++) {
+            if (cells[j].ch === ")") { closeParen = j; break; }
+            if (/\s/.test(cells[j].ch)) break;
+          }
+          if (closeParen > closeBracket + 2) {
+            const label = cells.slice(start + 1, closeBracket);
+            const urlHit = cells.slice(closeBracket + 2, closeParen).some((cell) => cell.hit);
+            const labelHit = label.some((cell) => cell.hit);
+            for (const cell of label) next.push(urlHit && !labelHit ? { ...cell, hit: true } : cell);
+            i = closeParen + 1;
+            continue;
+          }
+        }
+      }
+      next.push(cells[i]);
+      i++;
+    }
+    cells = next;
+  }
+
+  // 2. Strip code backticks (` and ```), bold (**), and strikethrough (~~) markers, including truncated edges.
+  {
+    const next: typeof cells = [];
+    for (let i = 0; i < cells.length; ) {
+      if (cells[i].ch === "`") { i++; continue; }
+      if ((cells[i].ch === "*" && cells[i + 1]?.ch === "*") || (cells[i].ch === "~" && cells[i + 1]?.ch === "~")) {
+        i += 2;
+        continue;
+      }
+      if (cells[i].ch === "_" && cells[i + 1]?.ch === "_") {
+        const before = next[next.length - 1]?.ch ?? "";
+        const after = cells[i + 2]?.ch ?? "";
+        if (!/\w/.test(before) || !/\w/.test(after)) { i += 2; continue; }
+      }
+      next.push(cells[i]);
+      i++;
+    }
+    cells = next;
+  }
+
+  // 3. Strip paired single-delimiter emphasis (*italic* and _italic_) without touching snake_case or math.
+  const dropPaired = (delim: "*" | "_") => {
+    const keep = new Array<boolean>(cells.length).fill(true);
+    let open = -1;
+    for (let i = 0; i < cells.length; i++) {
+      if (cells[i].ch !== delim) continue;
+      const before = i > 0 ? cells[i - 1].ch : "";
+      const after = i + 1 < cells.length ? cells[i + 1].ch : "";
+      if (open === -1) {
+        const validBefore = delim === "_" ? !/\w/.test(before) : true;
+        if (validBefore && after && !/\s/.test(after) && after !== delim) open = i;
+      } else {
+        const validAfter = delim === "_" ? !/\w/.test(after) : true;
+        if (validAfter && before && !/\s/.test(before) && i > open + 1) {
+          keep[open] = false;
+          keep[i] = false;
+          open = -1;
+        } else if (delim === "*" && after && !/\s/.test(after)) {
+          open = i;
+        } else {
+          open = -1;
+        }
+      }
+    }
+    cells = cells.filter((_, idx) => keep[idx]);
+  };
+  dropPaired("*");
+  dropPaired("_");
+
+  // 4. Strip Markdown heading (### ) and blockquote (> ) prefixes at line/snippet boundaries and collapse whitespace.
+  {
+    const next: typeof cells = [];
+    let atBoundary = true;
+    for (let i = 0; i < cells.length; ) {
+      if (atBoundary) {
+        if (cells[i].ch === "#") {
+          let j = i;
+          while (j < cells.length && cells[j].ch === "#" && j - i < 6) j++;
+          if (j < cells.length && cells[j].ch === " ") { i = j + 1; continue; }
+        }
+        if (cells[i].ch === ">" && cells[i + 1]?.ch === " ") { i += 2; continue; }
+      }
+      const ch = cells[i].ch;
+      if (/\s/.test(ch)) {
+        const isLineBreak = ch === "\n" || ch === "\r";
+        let anyHit = cells[i].hit;
+        let sawBreak = isLineBreak;
+        i++;
+        while (i < cells.length && /\s/.test(cells[i].ch)) {
+          if (cells[i].hit) anyHit = true;
+          if (cells[i].ch === "\n" || cells[i].ch === "\r") sawBreak = true;
+          i++;
+        }
+        if (next.length > 0) next.push({ ch: " ", hit: anyHit && next[next.length - 1].hit });
+        atBoundary = sawBreak;
+        continue;
+      }
+      next.push(cells[i]);
+      atBoundary = ch === "…";
+      i++;
+    }
+    while (next.length > 0 && next[next.length - 1].ch === " ") next.pop();
+    cells = next;
+  }
+
+  const parts: { text: string; hit: boolean }[] = [];
+  for (const cell of cells) {
+    const last = parts[parts.length - 1];
+    if (last && last.hit === cell.hit) last.text += cell.ch;
+    else parts.push({ text: cell.ch, hit: cell.hit });
+  }
+  return parts;
+}

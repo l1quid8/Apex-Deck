@@ -123,7 +123,8 @@ export function WorkSteps({ turn, live, initiallyOpen, maxShown = MAX_STEPS_SHOW
     if (entry.kind === "text") return <div className="work-steps-timeline-text" key={`text-${index}`}>{renderText ? renderText(entry.text) : entry.text}</div>;
     const nodesForActivity = entry.keys.map((key) => nodes.find((node) => node.step.key === key)).filter((node): node is StepNode => !!node);
     if (!nodesForActivity.length) return null;
-    return <details className="work-steps-activity" key={`activity-${index}`}><summary>{activitySummary(entry.keys)}</summary><ul className="work-steps-list">{nodesForActivity.map(renderNode)}</ul></details>;
+    const label = activitySummary(entry.keys);
+    return <details className="work-steps-activity" key={`activity-${index}`}><summary aria-label={label}><span aria-hidden="true">{label}</span></summary><ul className="work-steps-list">{nodesForActivity.map(renderNode)}</ul></details>;
   };
 
   return (
@@ -133,7 +134,10 @@ export function WorkSteps({ turn, live, initiallyOpen, maxShown = MAX_STEPS_SHOW
       {turn.timeline ? (
         <div className="work-steps-timeline" aria-label="Reply progress">
           {turn.timeline.map(renderTimelineEntry)}
-          {unreferenced.length > 0 && <details className="work-steps-activity"><summary>Additional activity · {stepsCountLabel(unreferenced.length)}</summary><ul className="work-steps-list">{unreferenced.map(renderNode)}</ul></details>}
+          {unreferenced.length > 0 && (() => {
+            const extraLabel = `Additional activity · ${stepsCountLabel(unreferenced.length)}`;
+            return <details className="work-steps-activity"><summary aria-label={extraLabel}><span aria-hidden="true">{extraLabel}</span></summary><ul className="work-steps-list">{unreferenced.map(renderNode)}</ul></details>;
+          })()}
         </div>
       ) : null}
       {turn.todo.length > 0 && (
@@ -233,5 +237,6 @@ export function InterruptedSteps({ turn, name, renderText }: { turn: TurnSteps; 
   if (!turn.outcome || (!turn.todo.length && !turn.steps.length && !turn.timeline?.length)) return null;
   const completed = turn.todo.filter(item => item.status === 'completed').length;
   const status = turn.outcome === 'failed' ? 'Failed' : turn.outcome === 'passed' ? 'No reply' : 'Stopped';
-  return <details className="work-steps-interrupted"><summary>{name} · {status}{turn.todo.length ? ` · ${completed} of ${turn.todo.length} steps completed` : ''}</summary><WorkSteps turn={turn} live={false} renderText={renderText} /></details>;
+  const label = `${name} · ${status}${turn.todo.length ? ` · ${completed} of ${turn.todo.length} steps completed` : ''}`;
+  return <details className="work-steps-interrupted"><summary aria-label={label}><span aria-hidden="true">{label}</span></summary><WorkSteps turn={turn} live={false} renderText={renderText} /></details>;
 }

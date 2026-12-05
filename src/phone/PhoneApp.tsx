@@ -49,6 +49,7 @@ import "../apex-agent-dock.css";
 import { PhoneAssistantEditor, PhoneAssistantRoster, type EditorTarget } from "./PhoneAssistantRoster";
 import { usePersonalAssistants } from "../usePersonalAssistants.ts";
 import { PhoneTasks } from "./PhoneTasks";
+import { formatAppBuildLine, formatDevServerLine } from "./buildSummary";
 import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phonePersonalTaskSources, phoneHandoffTasks, handoffQuestionThread, onAlfredThreadRoute, backReturnsToAlfred, type AlfredThreadRoute } from "./taskFeed.ts";
 import { currentAssistantRegistry, emptyAssistantRegistry, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState, type AssistantVisiblePane } from "../assistantRegistry";
 import { ReasoningSlider } from "../ReasoningSlider";
@@ -3129,6 +3130,12 @@ export function PhoneApp() {
   // still showing while another machine's thread loads can never be acted on as the new one — and a fast
   // swipe can never show one thread's messages under another thread's title.
   const openRoom = roomFits(room, openPane?.id ?? null, openHostId) ? room : null;
+  const searchHighlightTimer = useRef<number | null>(null);
+  const searchHighlightNode = useRef<HTMLElement | null>(null);
+  useEffect(() => () => {
+    if (searchHighlightTimer.current !== null) window.clearTimeout(searchHighlightTimer.current);
+    searchHighlightNode.current?.classList.remove("search-found");
+  }, []);
   useEffect(() => {
     const jump = searchJump.current;
     if (!jump) return;
@@ -3144,6 +3151,18 @@ export function PhoneApp() {
     if (element) {
       stick(false);
       element.scrollIntoView({ block: "center" });
+      if (searchHighlightTimer.current !== null) window.clearTimeout(searchHighlightTimer.current);
+      searchHighlightNode.current?.classList.remove("search-found");
+      const mark = element.querySelector<HTMLElement>(":scope > .ph-msg") ?? element;
+      mark.classList.remove("search-found");
+      void mark.offsetWidth;
+      mark.classList.add("search-found");
+      searchHighlightNode.current = mark;
+      searchHighlightTimer.current = window.setTimeout(() => {
+        mark.classList.remove("search-found");
+        if (searchHighlightNode.current === mark) searchHighlightNode.current = null;
+        searchHighlightTimer.current = null;
+      }, 2400);
     } else setNotice("The original message is no longer available at this location.");
   }, [tab, openId, openHost, openRoom]);
   /** Pin, Retry, Revert and Fork wait for the fresh thread: the copy on screen may be behind the machine. */
@@ -3263,7 +3282,7 @@ export function PhoneApp() {
     rows: promotedWork(chatView, hostId)
       .filter(row => !panes.some(pane => pane.id === row.id && sessionHost(pane) === hostId))
       .map((row) => (
-      <button key={row.id} type="button" className="ph-tl-thread" aria-haspopup="menu" onClick={() => openChatRow(row)}
+      <button key={row.id} type="button" className="ph-tl-thread" onClick={() => openChatRow(row)}
         onContextMenu={(event) => { event.preventDefault(); setChatSheet({ kind: "work-menu", hostId: row.hostId, id: row.id }); }}>
         <span className="ph-tl-l1"><span className="ph-tl-name">{row.title}</span><span className="ph-tl-age">{row.updatedAt ? ageWords(Date.now() - row.updatedAt) : "New"}</span></span>
         <span className="ph-tl-l2"><span className="ph-tl-where">{row.promotedFrom ? "From a chat · " : "Work · "}{row.folderName ?? row.cwd}</span></span>
@@ -3393,6 +3412,8 @@ export function PhoneApp() {
               ? <BackButton label={tabName(machinesReturn.current)} onClick={() => { setOpenId(null); setSheet(null); setTab(machinesReturn.current); }} />
               : tab === "code" && terminalViewing
               ? <BackButton label="Code" onClick={() => setTerminalHomeSignal((n) => n + 1)} />
+              : tab === "agents" || tab === "tasks" || tab === "library" || tab === "code"
+              ? <><BackButton label="More" onClick={() => setTab("more")} /><h1 className="ph-head-title">{tabName(tab)}</h1></>
               : <h1 className="ph-large"><img className="ph-mark" src="/branding/mark.svg" alt="" width="26" height="26" />{tabName(tab)}</h1>}
             <span className="ph-head-actions">
               {tab === "tasks" && <button type="button" className="ph-icon ph-task-alfred" aria-label={`Open ${alfredName}`} onClick={openAlfred}>{alfredAvatar}<span className="ph-ellipsis">{alfredName}</span></button>}
@@ -3708,6 +3729,15 @@ export function PhoneApp() {
               <LockRow />
               <button type="button" className="ph-srow ph-preference" onClick={() => setTab("log")}><span className="ph-grow"><strong>Connection log</strong><small>Leaving and coming back, and thread load times</small></span><ChevronRight size={15} /></button>
             </div>
+            {(() => {
+              const devLine = formatDevServerLine(import.meta.env.DEV, typeof window !== "undefined" ? window.location.href : undefined);
+              return (
+                <p className="ph-foot">
+                  {formatAppBuildLine(__APP_VERSION__, __APP_BUILD__)}
+                  {devLine && <><br />{devLine}</>}
+                </p>
+              );
+            })()}
           </main>
         ) : tab === "machine" && selectedMachine ? (
           <MachinePage
@@ -4612,7 +4642,7 @@ function BotSheet(props: {
         <div className="ph-section">Model and reasoning</div>
         <fieldset className="ph-group ph-turn" disabled={Boolean(props.offline) || applying === "…"} aria-busy={result.saving}>
           {choices ? (
-            <button type="button" className="ph-srow" aria-haspopup="menu" onClick={() => setView("models")}>
+            <button type="button" className="ph-srow" onClick={() => setView("models")}>
               <span className="ph-grow"><strong>Model</strong></span>
               <span className="ph-srow-value">{modelName(model)}</span>
               <ChevronRight size={16} />
@@ -4947,11 +4977,21 @@ function ThreadView(props: {
     // Its replies are still arriving: this runs again when they do, and until then nothing moves.
     if (place === "wait") return;
     const at = place === "end" ? null : box.querySelector<HTMLElement>(`[data-seq="${place.seq}"]`);
-    if (place !== "end" && at) box.scrollTop = at.offsetTop - place.gap;
+    if (place !== "end" && at) { box.scrollTop = at.offsetTop - place.gap; props.onScrolled(false); }
     // Hand the thread back to following the newest message; the thread scrolls there as it does for new replies.
     else { places.delete(placeKey); props.onScrolled(true); }
     restoredFor.current = placeKey;
   }, [placeKey, props.messages.length]);
+  // Reply decision cards ("Deck asks:") and next-step pills mount asynchronously after the thread
+  // opens; keep the real bottom in view when the reader is still following the end.
+  const decisionKey = decisionCard ? offer?.decision?.key ?? "" : "";
+  const stepsKey = showList && props.steps ? `${props.steps.offer.by}:${props.steps.offer.steps.length}` : "";
+  useLayoutEffect(() => {
+    const box = chatRef.current;
+    if (!box || restoredFor.current !== placeKey) return;
+    if (!decisionKey && !stepsKey) return;
+    resizedRef.current(box);
+  }, [placeKey, decisionKey, stepsKey, props.messages.length]);
   // ---- Jump to the newest message ------------------------------------------------------------------
   // More than a screen from the end, a round ↓ sits over the chat's bottom-right corner. Replies that land
   // while you're up there widen it to say how many. It reads the same distance the thread uses to decide
@@ -5149,7 +5189,7 @@ function ThreadView(props: {
               return (
                 <button key={participant.id} type="button" className={`ph-crew-pill${next ? " to" : ""}${asking(participant.id) ? " asking" : ""}`} style={{ "--who": participant.look.color } as CSSProperties}
                   aria-label={`${participant.display_name}${asking(participant.id) ? ", waiting on you" : live ? ", working" : next ? ", answers your next message" : ""}${left !== null ? `, ${percent(left)}% context left` : ""}${meter?.planLow ? ", plan nearly used up" : ""}. Tap to tag. Hold or pull down for details and settings`}
-                  aria-haspopup="dialog" aria-expanded={props.botOpen === participant.id}
+                  aria-expanded={props.botOpen === participant.id}
                   {...pill.bind(participant.id, (placement) => props.onBot(participant.id, placement), () => tag(participant.id))}>
                   <span className={`ph-crew-chip chip chip-name${next ? " to" : ""}`}>
                     <span className="ph-crew-face">
@@ -5415,7 +5455,7 @@ function ThreadView(props: {
               <span className="quote-head-actions">
                 <span className="pane-menu-wrap hand-off">
                   {/* These keep the keyboard as it is: the box keeps focus while you pick. */}
-                  <button type="button" className="ghost small" aria-haspopup="menu" aria-expanded={handOffOpen} onPointerDown={(event) => event.preventDefault()} onClick={() => setHandOffOpen((open) => !open)}>
+                  <button type="button" className="ghost small" aria-expanded={handOffOpen} onPointerDown={(event) => event.preventDefault()} onClick={() => setHandOffOpen((open) => !open)}>
                     {handOffLabel(quoteTo, (id) => person(id).display_name)} ▾
                   </button>
                   {handOffOpen && <span className="pane-menu hand-off-menu" role="menu">

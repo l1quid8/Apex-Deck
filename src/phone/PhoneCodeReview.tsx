@@ -21,8 +21,8 @@ export function reviewProjects(hosts: PhoneHost[], workspaces: Workspace[]): Rev
   return projects;
 }
 
-export function ReviewAttentionSubscription({ project, changed }: { project: ReviewProject; changed(): void }) {
-  const snapshot = useReviewQueue(project.host.backend, project.workspace.path);
+export function ReviewAttentionSubscription({ project, changed, interval }: { project: ReviewProject; changed(): void; interval?: number }) {
+  const snapshot = useReviewQueue(project.host.backend, project.workspace.path, interval);
   useEffect(changed, [snapshot, changed]);
   return null;
 }
@@ -32,9 +32,12 @@ export function ReviewAttentionWatch({ hosts, workspaces, onAttention }: {
 }) {
   const [tick, changed] = useReducer(value => value + 1, 0);
   const projects = reviewProjects(hosts, workspaces);
-  const needsAttention = projects.some(({ host, workspace }) => (getReviewAttention(host.backend, workspace.path) ?? 0) > 0);
+  const needsAttention = projects.some(({ host, workspace }) => {
+    const queue = getCachedReviewQueue(host.backend, workspace.path);
+    return queue ? queue.items.some(pr => pr.needsAttention) : (getReviewAttention(host.backend, workspace.path) ?? 0) > 0;
+  });
   useEffect(() => { onAttention(needsAttention); }, [needsAttention, onAttention, tick]);
-  return <>{projects.map(project => <ReviewAttentionSubscription key={project.key} project={project} changed={changed} />)}</>;
+  return <>{projects.map(project => <ReviewAttentionSubscription key={project.key} project={project} changed={changed} interval={30000} />)}</>;
 }
 
 function ProjectRow({ project, onOpen }: { project: ReviewProject; onOpen(): void }) {

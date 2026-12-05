@@ -32,6 +32,7 @@ async function read(backend: Backend, cwd: string, item: Entry) {
   else active++;
   try {
     if (!item.listeners.size) return;
+    item.lastRead = Date.now();
     const queue = await triageQueue(backend, cwd);
     item.snapshot = { queue };
   } catch (error) {
@@ -57,9 +58,15 @@ export function reviewSnapshot(backend: Backend, cwd: string): Snapshot {
 export function refreshReview(backend: Backend, cwd: string) {
   const item = entry(backend, cwd);
   if (item.pending) return item.pending;
-  item.lastRead = Date.now();
   item.pending = read(backend, cwd, item).finally(() => { item.pending = undefined; });
   return item.pending;
+}
+/** Refresh when the cached queue is older than `maxAgeMs`, deduplicating any read already in flight. */
+export function refreshReviewIfStale(backend: Backend, cwd: string, maxAgeMs: number) {
+  const item = entry(backend, cwd);
+  if (typeof document !== "undefined" && document.hidden) return;
+  if (Date.now() - item.lastRead < maxAgeMs) return;
+  return refreshReview(backend, cwd);
 }
 /** A read already in flight may have sampled GitHub before the action completed. */
 export async function refreshAfterReview(backend: Backend, cwd: string) {
@@ -78,7 +85,8 @@ export function useReviewQueue(backend: Backend | null, cwd: string, interval = 
     fetch();
     const timer = window.setInterval(fetch, interval);
     document.addEventListener("visibilitychange", fetch);
-    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", fetch); };
+    window.addEventListener("focus", fetch);
+    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", fetch); window.removeEventListener("focus", fetch); };
   }, [backend, cwd, interval, item]);
   return snapshot;
 }

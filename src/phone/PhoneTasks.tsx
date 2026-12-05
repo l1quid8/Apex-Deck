@@ -22,7 +22,7 @@ export function PhoneTasks({ rows, problems, covered, backendForRow, profiles, p
   onCreateWorkerThread?: (row: WorkspaceTaskRow, project: ProjectRef, profile: ParticipantConfig) => Promise<string>;
 }) {
   return <main className="ph-content ph-tasks" inert={covered}>
-    <WorkspaceTasks profiles={profiles} delegationTargets={delegationTargets} onCreateWorkerThread={onCreateTaskWorkerThread} personalSources={personalSources} rows={rows} problems={problems} backendForRow={backendForRow} renderDetail={row => <>
+    <WorkspaceTasks hideTitle profiles={profiles} delegationTargets={delegationTargets} onCreateWorkerThread={onCreateTaskWorkerThread} personalSources={personalSources} rows={rows} problems={problems} backendForRow={backendForRow} renderDetail={row => <>
       {!backendForRow(row) && <p role="status">Saved task · Reconnect its machine with Full access for current details and actions.</p>}
       <WorkspaceTaskDetails row={row} backend={backendForRow(row)} profiles={profiles} panes={panes} onOpenThread={id => onOpenThread(row, id)} onOpenProject={onOpenProject ? project => onOpenProject(row, project) : undefined} onOpenNotebook={onOpenNotebook ? project => onOpenNotebook(row, project) : undefined} onKeepThread={onKeepThread ? (project, id) => onKeepThread(row, project, id) : undefined} onCreateWorkerThread={onCreateWorkerThread ? (project, profile) => onCreateWorkerThread(row, project, profile) : undefined} />
     </>} />

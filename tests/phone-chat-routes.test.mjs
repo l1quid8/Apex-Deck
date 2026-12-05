@@ -225,6 +225,11 @@ test('equal room ids on two machines: the open thread, its draft key and its kep
   assert.equal(pickOpenPane(session, chats, 'shared', null, hostOf), session[0]);
   assert.equal(pickOpenPane(session, chats, 'shared', 'local', hostOf), session[0]);
   assert.equal(pickOpenPane(session, chats, 'shared', 'elsewhere', hostOf), null);
+  // When both session and chats know a thread on the same host (e.g. opened from Search), session's live title wins.
+  const staleLocalChat = { id: 'shared', workspaceId: 'work:local:/repo', hostId: 'local', title: 'New chat' };
+  const freshSession = [{ id: 'shared', workspaceId: 'mac-project', title: 'Group chat' }];
+  assert.equal(pickOpenPane(freshSession, [staleLocalChat, ...chats], 'shared', 'local', hostOf), freshSession[0]);
+  assert.equal(pickOpenPane(freshSession, [staleLocalChat, ...chats], 'shared', B.id, hostOf), chats[1]);
   // Draft, quotes and TL;DR are kept apart by machine, a chat and a Work thread alike.
   assert.notEqual(threadKey(chats[0], A.id), threadKey(chats[1], B.id));
   assert.equal(threadKey(chats[0], 'elsewhere'), threadKey(chats[0], A.id), 'a chat names its own machine');
