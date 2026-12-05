@@ -3987,7 +3987,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
             <button role="menuitem" disabled={busy} aria-label={`Change settings for ${p.display_name}`} onClick={() => { setBotMenu(null); details?.show("form"); startEditing(p); }}>Edit</button>
             <button role="menuitem" disabled={busy} aria-label={`Save ${p.display_name} to Agents`} onClick={() => { setBotMenu(null); const saved = savedToAgents(profiles, p); if ("error" in saved) notify(saved.error, "error"); else onProfilesChange(saved.profiles); }}>Save to Agents</button>
             <span className="pane-menu-sep" role="separator" />
-            <button role="menuitem" className="danger-text" disabled={busy} aria-label={`Remove ${p.display_name}`} onClick={() => { setBotMenu(null); removeParticipant(p.id); }}>Remove</button>
+            <button role="menuitem" className="danger-text" disabled={Boolean(working[p.id])} title={working[p.id] ? `${p.display_name} is replying. Remove it when it finishes.` : undefined} aria-label={`Remove ${p.display_name}`} onClick={() => { setBotMenu(null); removeParticipant(p.id); }}>Remove</button>
           </span>}
         </span>
       </div>
