@@ -99,7 +99,7 @@ function ProjectReview({ backend, cwd, mobile, onClose, onSwitchProject, onOpenR
               <span className="cr-pick-body">
                 <span className="cr-pick-head">{queue?.repository} #{item.number}<Stats added={item.additions} deleted={item.deletions} /></span>
                 <span className="cr-pick-title">{item.title}</span>
-                <small>@{item.author} {updateAge(item.updatedAt)} · {item.roomId ? "Agent" : item.viewerIsAuthor ? "Your PR" : "Collaborator"}</small>
+                <small>@{item.author} {updateAge(item.updatedAt)} · {item.roomId ? "Agent" : item.viewerIsAuthor ? "Your PR" : "Collaborator"}{item.mergeState === "DIRTY" && <span className="cr-pick-conflict"> · Merge conflicts</span>}</small>
               </span>
             </button>)}</section>;
         })}
@@ -120,8 +120,9 @@ function isReadyToMerge(item: TriagePull) {
   return item.roomId ? item.base === "main" : (item.canMerge ?? item.viewerIsAuthor);
 }
 
-function pullState(pr: TriagePull): { label: string; ready?: boolean } {
+function pullState(pr: TriagePull): { label: string; ready?: boolean; conflict?: boolean } {
   if (pr.draft) return { label: "Draft" };
+  if (pr.mergeState === "DIRTY") return { label: "Merge conflicts", conflict: true };
   if (pr.workflow?.fix_requested) return { label: "Fix requested" };
   if (pr.review === "CHANGES_REQUESTED") return { label: "Changes requested" };
   if (pr.review === "REVIEW_REQUIRED" || (pr.reviewRequested && !pr.viewerIsAuthor)) {
@@ -286,7 +287,7 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, onNotice, curr
   });
   return <>
     <div className="cr-content" role="region" aria-label="Pull request diff">
-      <div className="cr-meta cr-reference"><span className="cr-repo" title={repo}>{repo}</span> · <button title="Open pull request on GitHub" onClick={() => void backend.openTarget(`https://github.com/${repo}/pull/${pr.number}`, null, false).catch(reason => setStatus(String(reason)))}>#{pr.number} ↗</button> {showAuthor && <span className="cr-author" title={pr.author}>· @{pr.author}</span>}{mobile && threadLink}<span className={state.ready ? "cr-state cr-state-ready" : "cr-state"}>{state.label}</span></div>
+      <div className="cr-meta cr-reference"><span className="cr-repo" title={repo}>{repo}</span> · <button title="Open pull request on GitHub" onClick={() => void backend.openTarget(`https://github.com/${repo}/pull/${pr.number}`, null, false).catch(reason => setStatus(String(reason)))}>#{pr.number} ↗</button> {showAuthor && <span className="cr-author" title={pr.author}>· @{pr.author}</span>}{mobile && threadLink}<span className={state.ready ? "cr-state cr-state-ready" : state.conflict ? "cr-state cr-state-conflict" : "cr-state"}>{state.label}</span></div>
       <h2>{pr.title}</h2>
       {pr.description && <p className="cr-description">{pr.description}</p>}
       <div className="cr-meta cr-revision"><span className={`cr-check cr-check-${pr.checks}`}>{checkLabel(pr, !!mobile)}</span> <code title={`${pr.branch} → ${pr.base}`}>{pr.branch} → {pr.base}</code> <Stats added={pr.additions} deleted={pr.deletions} />
