@@ -529,7 +529,7 @@ pub(crate) fn access_only_oauth_document(input:&[u8],now:u64,provider:&str)->Res
                     let expiry=object.get("expires_at").or_else(||object.get("expiry_date")).and_then(crate::grok_usage::expiry_unix);
                     let access=object.get("access_token").or_else(||object.get("key")).and_then(|value|value.as_str()).is_some_and(|token|!token.is_empty());
                     if require_fresh&&(!access||!expiry.and_then(|expiry|expiry.checked_sub(now)).is_some_and(|remaining|remaining>20*60)) {
-                        return Err(failed(&format!("{provider}’s connection needs refreshing. Refresh its existing sign-in, then retry. Apex Deck has not changed the login.")));
+                        return Err(failed(&format!("{provider}’s connection needs refreshing. Send {provider} a message at Full access, or open it in a terminal, so it renews its sign-in, then try again (for /compact, run /compact again). Apex Deck has not changed the login.")));
                     }
                     for key in refresh_keys {object.insert(key.into(),serde_json::Value::String(String::new()));}
                 }
@@ -555,7 +555,7 @@ pub(crate) fn access_only_oauth_document(input:&[u8],now:u64,provider:&str)->Res
 /// must outlive our 300s turn, Codex's 5min proactive-refresh window and startup.
 pub(crate) fn codex_auth_document(input:&[u8],now:u64)->Result<Vec<u8>,ParticipantError> {
     use base64::Engine;
-    let refresh=||failed("Codex’s connection needs refreshing. Refresh its sign-in in Codex, then retry. Apex Deck has not changed the existing login.");
+    let refresh=||failed("Codex’s connection needs refreshing. Send Codex a message at Full access, or open it in a terminal, so it renews its sign-in, then try again (for /compact, run /compact again). Apex Deck has not changed the existing login.");
     let source:serde_json::Value=serde_json::from_slice(input).map_err(|_|refresh())?;
     let document=if let Some(key)=source["OPENAI_API_KEY"].as_str().filter(|key|!key.is_empty()&&matches!(source["auth_mode"].as_str(),None|Some("apikey"|"api_key"|"apiKey"))) {
         serde_json::json!({"OPENAI_API_KEY":key})

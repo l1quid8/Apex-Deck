@@ -228,16 +228,33 @@ pub fn participant_for_room(
     }
 }
 
-/// The participant that writes a `/compact` summary. It runs tool-free and
-/// signs in with the person's own provider login, as on a Mac, so a Linux
-/// host needs no separate Deck login for it. Profiles without a verified
-/// tool-free mode (a custom command, Gemini without the `gemini` CLI) keep
-/// the read-only build and its usual sandbox.
-pub fn summarizer(config: ParticipantConfig, context: &BuildContext) -> Arc<dyn Participant> {
-    if curator_profile_ok(&config, context.path.as_deref()).is_ok() {
+/// The participant that writes a `/compact` summary. Where a read-only turn
+/// would run in the Linux jail, which signs in only with Deck's own logins,
+/// the summary instead runs tool-free with the person's own provider login,
+/// as on a Mac. Everywhere else, and for profiles without a verified
+/// tool-free mode (a custom command, Gemini without the `gemini` CLI, a media
+/// profile), it keeps the previous build: talk-only for a chat room, the
+/// read-only build without tools for a work room.
+pub fn summarizer(config: ParticipantConfig, context: &BuildContext, chat_room: bool) -> Arc<dyn Participant> {
+    if summarizer_uses_own_login(&config, context.path.as_deref()) {
         tool_free(config, context, false, true)
+    } else if chat_room {
+        participant_for_room(RoomKind::Chat, config, context)
     } else {
         build_without_tools(config, context)
+    }
+}
+
+/// Whether `summarizer` takes the own-login route on this host.
+fn summarizer_uses_own_login(config: &ParticipantConfig, path: Option<&str>) -> bool {
+    #[cfg(unix)]
+    {
+        linux_jail::should_jail(Access::Read) && curator_profile_ok(config, path).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (config, path);
+        false
     }
 }
 
@@ -547,6 +564,47 @@ mod curator_preflight_tests {
             assert_eq!(curator_profile_ok(&config, Some(path)), chat_profile_ok(&config, Some(path)));
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod summarizer_route_tests {
+    use super::*;
+    #[test]
+    fn only_a_jailed_host_moves_compact_to_the_own_login() {
+        let _held = linux_jail::TEST_LOCK.lock().unwrap();
+        struct Reset;
+        impl Drop for Reset { fn drop(&mut self) { linux_jail::set_forced_for_test(false); } }
+        let _reset = Reset;
+        let empty = std::env::temp_dir().join(format!("summarizer-route-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        let path = empty.to_str().unwrap();
+        let profile = |backend: serde_json::Value| -> ParticipantConfig {
+            serde_json::from_value(serde_json::json!({"id":"s","display_name":"S","backend":backend,"access":"read"})).unwrap()
+        };
+        let claude = profile(serde_json::json!({"kind":"agent","tool":"claude_code"}));
+        let codex = profile(serde_json::json!({"kind":"agent","tool":"codex"}));
+        let gemini = profile(serde_json::json!({"kind":"agent","tool":"gemini"}));
+        let mut media = claude.clone();
+        media.media = Some(apex_core::MediaSettings::default());
+        // A Mac, Windows or unjailed Linux host keeps the previous build,
+        // whose own CLI login renews itself.
+        linux_jail::set_forced_for_test(false);
+        if !linux_jail::should_jail(Access::Read) {
+            assert!(!summarizer_uses_own_login(&claude, Some(path)));
+            assert!(!summarizer_uses_own_login(&codex, None));
+        }
+        // Where the jail applies, the summary uses the person's own login.
+        linux_jail::set_forced_for_test(true);
+        assert!(summarizer_uses_own_login(&claude, Some(path)));
+        // Codex takes the isolated sandbox route wherever bubblewrap is installed.
+        if gateway_sandbox::isolation_available(None).is_ok() {
+            assert!(summarizer_uses_own_login(&codex, None));
+        }
+        // Without a verified tool-free mode, it stays on the jailed build.
+        assert!(!summarizer_uses_own_login(&gemini, Some(path)), "agy-only Gemini");
+        assert!(!summarizer_uses_own_login(&media, Some(path)), "media profile");
+        std::fs::remove_dir_all(empty).unwrap();
     }
 }
 

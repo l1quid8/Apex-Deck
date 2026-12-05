@@ -3260,11 +3260,12 @@ impl Host {
             let mut room = room.lock().await;
             self.require_idle(&id)?;
             let mut config = room.summarizer().ok_or("add a participant before compacting")?;
-            // Writing a summary needs no tools, so it runs tool-free with the
-            // person's own provider login, as on a Mac. Without this, a Linux
-            // host jails the read-only turn with Deck's separate login.
+            // Writing a summary needs no edits or commands. Talk-only chat
+            // rooms still run inside their isolated empty directory. Where
+            // Linux would jail this read-only turn with Deck's separate login,
+            // it runs tool-free with the person's own login, as on a Mac.
             config.access = Access::Read;
-            let summarizer = apex_adapters::summarizer(config, &context);
+            let summarizer = apex_adapters::summarizer(config, &context, room.kind().is_chat());
             room.compact(summarizer.as_ref(), &|event| self.room_event(&id, event)).await?;
         }
         self.save_room(&id).await
