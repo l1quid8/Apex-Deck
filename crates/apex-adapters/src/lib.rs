@@ -219,39 +219,56 @@ pub fn curator_profile_ok(config: &ParticipantConfig, path: Option<&str>) -> Res
 /// `Chat` rooms are built with tools disabled, no `cwd`, no `media_dir`, no attachment roots, and `Access::Read`.
 pub fn participant_for_room(
     kind: RoomKind,
-    mut config: ParticipantConfig,
+    config: ParticipantConfig,
     context: &BuildContext,
 ) -> Arc<dyn Participant> {
     match kind {
         RoomKind::Work => build(config, context),
-        RoomKind::Chat => {
-            config.access = Access::Read;
-            config.media = None;
-            let chat_context = BuildContext {
-                live_sessions: context.live_sessions,
-                watchdog_managed: false,
-                codex_hook: None,
-                cwd: None,
-                path: context.path.clone(),
-                temp: context.temp.clone(),
-                process_registry: context.process_registry.clone(),
-                cargo_target_dir: None,
-                media_dir: None,
-                attachment_roots: Vec::new(),
-                deck: None,
-                data_dir: context.data_dir.clone(),
-                observed_addrs: context.observed_addrs.clone(),
-            };
-            match &config.backend {
-                Backend::OpenAiCompatible { .. } => Arc::new(OpenAiCompatParticipant::new(config)),
-                Backend::Cli { .. } | Backend::Agent { .. } => Arc::new(
-                    CliParticipant::new(config)
-                        .with_context(&chat_context)
-                        .with_tools_disabled(),
-                ),
-                Backend::Scripted { .. } => Arc::new(ScriptedParticipant::from_config(config)),
-            }
-        }
+        RoomKind::Chat => tool_free(config, context, context.live_sessions, false),
+    }
+}
+
+/// The participant that writes a `/compact` summary. It runs tool-free and
+/// signs in with the person's own provider login, as on a Mac, so a Linux
+/// host needs no separate Deck login for it. Profiles without a verified
+/// tool-free mode (a custom command, Gemini without the `gemini` CLI) keep
+/// the read-only build and its usual sandbox.
+pub fn summarizer(config: ParticipantConfig, context: &BuildContext) -> Arc<dyn Participant> {
+    if curator_profile_ok(&config, context.path.as_deref()).is_ok() {
+        tool_free(config, context, false, true)
+    } else {
+        build_without_tools(config, context)
+    }
+}
+
+fn tool_free(mut config: ParticipantConfig, context: &BuildContext, live_sessions: bool, own_login: bool) -> Arc<dyn Participant> {
+    config.access = Access::Read;
+    config.media = None;
+    let chat_context = BuildContext {
+        live_sessions,
+        watchdog_managed: false,
+        codex_hook: None,
+        cwd: None,
+        path: context.path.clone(),
+        temp: context.temp.clone(),
+        process_registry: context.process_registry.clone(),
+        cargo_target_dir: None,
+        media_dir: None,
+        attachment_roots: Vec::new(),
+        deck: None,
+        data_dir: context.data_dir.clone(),
+        observed_addrs: context.observed_addrs.clone(),
+    };
+    match &config.backend {
+        Backend::OpenAiCompatible { .. } => Arc::new(OpenAiCompatParticipant::new(config)),
+        Backend::Cli { .. } | Backend::Agent { .. } => Arc::new(
+            if own_login {
+                CliParticipant::new(config).with_context(&chat_context).with_own_login()
+            } else {
+                CliParticipant::new(config).with_context(&chat_context).with_tools_disabled()
+            },
+        ),
+        Backend::Scripted { .. } => Arc::new(ScriptedParticipant::from_config(config)),
     }
 }
 
