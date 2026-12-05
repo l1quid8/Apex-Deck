@@ -132,13 +132,16 @@ pub struct CliParticipant {
     computer: Option<apex_core::ComputerTurn>,
     /// A tool-free turn may still carry the host-issued computer server, and nothing else.
     computer_only: bool,
+    /// A tool-free turn that signs in with the person's own provider login,
+    /// as on a Mac, instead of the Linux jail's separate Deck login.
+    own_login: bool,
     code_mode: Option<crate::code_mode_mcp::Launch>,
     code_mode_cancel: std::sync::Arc<crate::code_mode_mcp::Cancellation>,
 }
 
 impl CliParticipant {
     pub fn new(config: ParticipantConfig) -> Self {
-        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, review_scoped: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, code_mode: None, code_mode_cancel: Default::default() }
+        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, review_scoped: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, own_login: false, code_mode: None, code_mode_cancel: Default::default() }
     }
 
     /// Start a conversation turn with tools disabled at both the CLI and
@@ -150,6 +153,32 @@ impl CliParticipant {
         self.deck = None;
         self.codex_hook = None;
         self
+    }
+
+    /// A tool-free turn that uses the person's own provider login on Linux,
+    /// as every turn does on a Mac. Claude skips the jail, relying on the same
+    /// protocol-level tool refusal as on a Mac; the other agents already run
+    /// tool-free turns in the isolated sandbox with a copy of the own login.
+    pub fn with_own_login(mut self) -> Self {
+        self = self.with_tools_disabled();
+        self.own_login = true;
+        self
+    }
+
+    /// Whether this turn runs in the Linux jail with Deck's own logins.
+    #[cfg(unix)]
+    fn jailed(&self) -> bool {
+        self.isolation.is_none() && !(self.own_login && self.tools_disabled) && crate::linux_jail::should_jail(self.config.access)
+    }
+
+    /// `sign_in_hint`, naming Deck's own login when the jail used it.
+    fn sign_in_hint(&self, program: &str, summary: &str) -> Option<&'static str> {
+        let hint = sign_in_hint(program, summary)?;
+        #[cfg(unix)]
+        if self.jailed() {
+            return Some("To fix: this agent runs below Full access, so it signs in with Deck's own login, not your terminal one. Run `apex`, type /login, sign in to this provider, then send your message again.");
+        }
+        Some(hint)
     }
 
     /// A tool-free turn that also accepts `TurnRequest::computer`: the one
@@ -342,7 +371,7 @@ impl CliParticipant {
         hook: Option<&codex_hook::Hook>,
     ) -> Result<OwnedChild, ParticipantError> {
         #[cfg(unix)]
-        if self.isolation.is_none() && crate::linux_jail::should_jail(self.config.access) {
+        if self.jailed() {
             let bwrap = crate::gateway_sandbox::find_bwrap(self.path.as_deref());
             match crate::linux_jail::state(bwrap.as_deref()) {
                 crate::linux_jail::JailState::Fails(reason) => return Err(ParticipantError::Failed(reason)),
@@ -557,7 +586,7 @@ fn random_token() -> String {
         // has gone would make Codex run every tool unasked, so check first.
         let hook = self.codex_hook.as_deref().filter(|helper| !self.mcp_disabled && helper.is_file()).and_then(|helper| {
             #[cfg(unix)]
-            if self.isolation.is_none() && crate::linux_jail::should_jail(self.config.access) {
+            if self.jailed() {
                 let token = Self::random_token();
                 let helper_path = Path::new(crate::linux_jail::INIT_PATH);
                 return Some(codex_hook::Hook::bind_jailed(helper_path, token));
@@ -572,7 +601,7 @@ fn random_token() -> String {
             }
         }
         #[cfg(unix)]
-        if self.isolation.is_none() && crate::linux_jail::should_jail(self.config.access) {
+        if self.jailed() {
             if let Some(data_dir) = &self.data_dir {
                 let program_path = crate::executable::program("codex", self.path.as_deref());
                 let path_os = self.path.as_ref().map(|p| std::ffi::OsString::from(p)).unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
@@ -655,7 +684,7 @@ fn random_token() -> String {
                 let why=if self.computer.is_some() {"Computer tool session failed; private content hidden".into()} else {why};
                 eprintln!("[apex-deck] `{program}` turn failed: {why}");
                 let summary = last_lines(&why).unwrap_or(why);
-                let hint = sign_in_hint(program, &summary).map(|h| format!(" {h}")).unwrap_or_default();
+                let hint = self.sign_in_hint(program, &summary).map(|h| format!(" {h}")).unwrap_or_default();
                 Err(ParticipantError::Failed(format!("`{program}` reported an error: {summary}{hint}")))
             }
             Err(TurnError::CleanupIncomplete(why)) => Err(ParticipantError::CleanupIncomplete(why)),
@@ -690,7 +719,7 @@ fn random_token() -> String {
             Err(muse_server::TurnError::Unavailable(why) | muse_server::TurnError::Failed(why)) => {
                 eprintln!("[apex-deck] `{program}` turn failed: {why}");
                 let summary = last_lines(&why).unwrap_or(why);
-                let hint = sign_in_hint(program, &summary).map(|h| format!(" {h}")).unwrap_or_default();
+                let hint = self.sign_in_hint(program, &summary).map(|h| format!(" {h}")).unwrap_or_default();
                 Err(ParticipantError::Failed(format!("`{program}` reported an error: {summary}{hint}")))
             }
             Err(muse_server::TurnError::CleanupIncomplete(why)) => Err(ParticipantError::CleanupIncomplete(why)),
@@ -799,7 +828,7 @@ fn random_token() -> String {
                 .as_deref()
                 .and_then(last_lines)
                 .unwrap_or_else(|| failure_summary(&detail, &shown)));
-            let hint = sign_in_hint(program, &summary).map(|h| format!(" {h}")).unwrap_or_default();
+            let hint = self.sign_in_hint(program, &summary).map(|h| format!(" {h}")).unwrap_or_default();
             let how = if success { "reported an error".to_string() } else { format!("exited with {status}") };
             return Err(ParticipantError::Failed(format!("`{program}` {how}: {summary}{hint}")));
         }
@@ -1269,7 +1298,7 @@ impl Participant for CliParticipant {
         }
 
         #[cfg(unix)]
-        if self.isolation.is_none() && crate::linux_jail::should_jail(self.config.access) {
+        if self.jailed() {
             if let Some(data_dir) = &self.data_dir {
                 if let Backend::Agent { tool, .. } = &self.config.backend {
                     let program_path = crate::executable::program(&program, self.path.as_deref());
@@ -2039,6 +2068,28 @@ mod auto_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod gateway_linux_regression {
     use super::*;
+    #[test]
+    fn compact_summary_uses_the_own_login_and_other_read_turns_stay_jailed() {
+        let _held = crate::linux_jail::TEST_LOCK.lock().unwrap();
+        struct Reset;
+        impl Drop for Reset { fn drop(&mut self) { crate::linux_jail::set_forced_for_test(false); } }
+        let _reset = Reset;
+        crate::linux_jail::set_forced_for_test(true);
+        let claude: ParticipantConfig = serde_json::from_value(serde_json::json!({"id":"c","display_name":"C","backend":{"kind":"agent","tool":"claude_code"},"access":"read"})).unwrap();
+        // A read-only worker and a talk-only chat turn keep Deck's jailed login.
+        assert!(CliParticipant::new(claude.clone()).jailed());
+        assert!(CliParticipant::new(claude.clone()).with_tools_disabled().jailed());
+        // The /compact summarizer signs in like a Mac turn.
+        let summarizer = CliParticipant::new(claude.clone()).with_own_login();
+        assert!(!summarizer.jailed());
+        assert!(summarizer.tools_disabled && summarizer.mcp_disabled);
+        assert_eq!(summarizer.config.access, Access::Read);
+        // A jailed sign-in failure names Deck's login, not the terminal one.
+        let jailed = CliParticipant::new(claude);
+        let hint = jailed.sign_in_hint("/usr/bin/codex", "401 Unauthorized: Missing bearer").unwrap();
+        assert!(hint.contains("apex") && hint.contains("/login") && !hint.contains("codex login"), "{hint}");
+        assert!(summarizer.sign_in_hint("codex", "401 Unauthorized").unwrap().contains("codex login"));
+    }
     #[tokio::test]
     #[ignore = "explicit Linux sandbox acceptance; requires working bubblewrap"]
     async fn private_gateway_turn_does_not_enter_the_workspace_jail() {
