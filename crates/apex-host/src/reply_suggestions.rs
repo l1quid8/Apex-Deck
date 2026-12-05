@@ -282,7 +282,7 @@ pub fn ask(text: &str) -> Option<Ask> {
         .split(|c: char| !c.is_alphanumeric())
         .any(|word| HOST_ACTIONS.iter().any(|action| word.starts_with(action)));
     ((8..=160).contains(&question.chars().count())
-        && question.ends_with('?')
+        && question.contains('?')
         && (2..=40).contains(&label.chars().count())
         && plain(question)
         && plain(label)
@@ -651,6 +651,14 @@ mod tests {
     fn an_agents_line_is_validated_and_cannot_name_a_git_action() {
         let ok = ask("Text.\nDeck asks: Add diagnostic logging to the reopen path? | Yes, add logging").unwrap();
         assert_eq!(ok, Ask { question: "Add diagnostic logging to the reopen path?".into(), label: "Yes, add logging".into() });
+        let with_context = ask("Text.\nDeck asks: Stop the old Claude session? It still loads the trading keys. | Stop session").unwrap();
+        assert_eq!(
+            with_context,
+            Ask {
+                question: "Stop the old Claude session? It still loads the trading keys.".into(),
+                label: "Stop session".into(),
+            }
+        );
         let sha = "c".repeat(40);
         assert!(ask(&format!("Deck asks: Run the slow test suite as well? | Run it\nDeck built {sha}")).is_some(), "before a receipt line");
         for bad in [
