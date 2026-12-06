@@ -117,8 +117,11 @@ test('the Git card goes on the reply the host accepted, never a newer one', () =
   assert.equal(gitCardReply([human, {...accepted, files:false}, newer], 1), 1, 'the accepted reply needs no changed files');
   assert.equal(gitCardReply([human, newer], 1), null, 'an accepted reply not shown gives the standalone card');
   assert.equal(gitCardReply([{seq:1, bot:false, files:false}], 1), null, 'only an agent reply');
-  assert.equal(gitCardReply([human, accepted, newer, {seq:3, bot:true, files:false}], null), 2, 'without a receipt: newest reply with files');
-  assert.equal(gitCardReply([human], null), null);
+  assert.equal(gitCardReply([human, accepted, newer], null), null, 'no accepted receipt: a rejected reply with changed files does not take the card');
+  assert.equal(gitCardBranchActions(2, gitCardReply([human, accepted, newer], null)), false, 'so its changed-files strip offers no Push');
+  assert.equal(gitCardReply([human, accepted, newer, {seq:3, bot:true, files:false}], undefined), 2, 'an older host without receipts: newest reply with files');
+  assert.equal(gitCardReply([human], undefined), null);
+  assert.match(fs.readFileSync('src/GitChangesMenu.tsx', 'utf8'), /const receiptSeq = state\?\.workflow \? state\.workflow\.receipt_seq : null;/);
   const source = fs.readFileSync('src/ChatPane.tsx', 'utf8');
   assert.match(source, /const latestGitSeq = gitCardReply\(/);
   assert.match(source, /onReceipt=\{setReceiptSeq\}/);
@@ -139,6 +142,7 @@ test('the decision card sits under the accepted reply on desktop and phone', () 
   assert.deepEqual(decisionPlace({replySeq:2, decisionSeq:1}, replies), {fresh:true, at:1}, 'a newer rejected reply does not take the merge card');
   assert.deepEqual(decisionPlace({replySeq:2, decisionSeq:2}, replies), {fresh:true, at:2});
   assert.deepEqual(decisionPlace({replySeq:2}, replies), {fresh:true, at:2}, 'an older host places it under the newest reply');
+  assert.deepEqual(decisionPlace({replySeq:2, decisionSeq:null}, replies), {fresh:true, at:null}, 'no accepted receipt: standalone, never the newest rejected reply');
   assert.deepEqual(decisionPlace({replySeq:1, decisionSeq:1}, replies), {fresh:false, at:1}, 'an offer for an older newest reply is stale');
   assert.deepEqual(decisionPlace({replySeq:2, decisionSeq:9}, replies), {fresh:true, at:null}, 'accepted reply not shown: after the thread');
   assert.deepEqual(decisionPlace(null, replies), {fresh:false, at:null});

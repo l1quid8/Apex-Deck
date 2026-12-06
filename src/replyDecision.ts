@@ -47,7 +47,7 @@ export function mentionsPullRequest(texts: string[]): boolean {
 export interface ReplyOffer {
   mode: SuggestionsMode;
   replySeq: number | null;
-  /** The reply the decision sits under: for a Git card, the one whose receipt Deck accepted. Older hosts omit it. */
+  /** The reply the decision sits under: for a Git card, the one whose receipt Deck accepted, or null to stand alone after the thread. Older hosts omit it. */
   decisionSeq?: number | null;
   checkout: Pick<ThreadWorkflow, "generation" | "root" | "branch" | "repo"> | null;
   decision: ReplyDecision | null;
@@ -62,7 +62,8 @@ export interface ReplyOffer {
 export function decisionPlace(offer: Pick<ReplyOffer, "replySeq" | "decisionSeq"> | null, replies: readonly { seq: number; bot: boolean }[]): { fresh: boolean; at: number | null } {
   const last = replies.at(-1);
   const fresh = Boolean(offer && last?.bot && offer.replySeq === last.seq);
-  const want = offer ? offer.decisionSeq ?? offer.replySeq : null;
+  // Only an omitted decisionSeq (an older host) falls back to the newest reply; null means standalone.
+  const want = offer ? (offer.decisionSeq === undefined ? offer.replySeq : offer.decisionSeq) : null;
   const at = want !== null && replies.some(reply => reply.bot && reply.seq === want) ? want : null;
   return { fresh, at };
 }

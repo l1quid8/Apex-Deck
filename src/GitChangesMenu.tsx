@@ -11,7 +11,8 @@ interface Props {
   backend: Backend; room: string; cwd: string; active: boolean; ready: boolean; revision: number;
   request: GitMenuRequest | null; target: HTMLElement | null; canOpen: boolean; onOpen: () => void; onClose: () => void; onReview: () => void; onChanged: () => void;
   /** The reply whose receipt the host accepted for this thread's merge request, or null. */
-  onReceipt?: (seq: number | null) => void;
+  /** The accepted receipt's reply; null with none; undefined when an older host has a workflow but doesn't report receipts. */
+  onReceipt?: (seq: number | null | undefined) => void;
   /** Push and other branch actions; off when a newer reply's changed files opened the card. */
   branchActions?: boolean;
 }
@@ -34,7 +35,7 @@ export function GitChangesMenu({ backend, room, cwd, active, ready, revision, re
   const serial = useRef(0);
   const reading = useRef(false);
   const [showUnselected, setShowUnselected] = useState(false);
-  const receiptSeq = state?.workflow?.receipt_seq ?? null;
+  const receiptSeq = state?.workflow ? state.workflow.receipt_seq : null;
   useEffect(() => { onReceipt?.(receiptSeq); }, [receiptSeq, onReceipt]);
   const refresh = useCallback(async () => {
     if (reading.current) return;

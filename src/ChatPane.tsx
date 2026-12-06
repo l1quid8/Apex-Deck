@@ -770,7 +770,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const [gitCardTarget, setGitCardTarget] = useState<HTMLDivElement | null>(null);
   const closeGitCard = useCallback(() => { setGitMenuRequest(null); setGitCardSeq(null); }, []);
   /** The reply whose receipt the host accepted for the thread's merge request; its Git card goes there. */
-  const [receiptSeq, setReceiptSeq] = useState<number | null>(null);
+  const [receiptSeq, setReceiptSeq] = useState<number | null | undefined>(null);
   // A later reply's own changed files still open their own diff from its strip.
   const latestGitSeq = gitCardReply(entries.flatMap(entry => entry.kind === "message" ? [{ seq: entry.message.seq, bot: entry.message.speaker.kind === "bot", files: Boolean(turnFiles.get(entry.message.seq)?.length) }] : []), receiptSeq);
   const openGitCard = (seq: number, paths: string[] | null) => {
