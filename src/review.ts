@@ -20,10 +20,18 @@ export function reviewScope(files: DiffFile[]): string {
 }
 
 /** The patches Changes shows, in its order, each ending in a newline. Files
- *  Changes lists without a patch (only the models' reported edit is known)
- *  are left out. */
+ *  Changes lists without a patch (only the models' reported edit is known,
+ *  or the diff was too large to send) are left out. */
 export function reviewPatches(files: DiffFile[]): string[] {
-  return files.filter((f) => f.patch.trim() !== "").map((f) => (f.patch.endsWith("\n") ? f.patch : `${f.patch}\n`));
+  return files.filter((f) => !f.patchOmitted && f.patch.trim() !== "").map((f) => (f.patch.endsWith("\n") ? f.patch : `${f.patch}\n`));
+}
+
+/** The menu's warning that the patch is missing files whose diff was too
+ *  large to send, or null when it has them all. */
+export function leftOutLine(files: DiffFile[]): string | null {
+  const left = files.filter((f) => f.patchOmitted);
+  if (left.length === 0) return null;
+  return left.length === 1 ? `Not in the patch: ${left[0].path} is too large to send.` : `Not in the patch: ${left.length} files are too large to send.`;
 }
 
 /** Every patch joined into one file, or null when there is no patch to send. */

@@ -11,7 +11,27 @@ use serde::Serialize;
 #[derive(Debug, Serialize, PartialEq)]
 pub struct ThreadDiff { pub files: Vec<DiffFile>, pub note: Option<String> }
 #[derive(Debug, Serialize, PartialEq)]
-pub struct DiffFile { pub path: String, pub added: usize, pub removed: usize, pub patch: String, pub by: Vec<ParticipantId> }
+pub struct DiffFile {
+    pub path: String, pub added: usize, pub removed: usize, pub patch: String, pub by: Vec<ParticipantId>,
+    /// The diff was too large to send, so `patch` holds only its header.
+    #[serde(rename = "patchOmitted", skip_serializing_if = "std::ops::Not::not")]
+    pub patch_omitted: bool,
+}
+
+/// One entry per file in `patch`, without the diffs that would make the
+/// reply too large to send. A paired device reads replies of 8 MiB at most.
+/// The line counts stay, and so does each diff's header, which says whether
+/// the file was added or deleted.
+fn diff_files(cwd: &Path, patch: &str, records: &[ChangeRecord]) -> Vec<DiffFile> {
+    let mut left = crate::git_changes::PATCHES_MAX;
+    split_patch(patch).into_iter().map(|(path, mut patch)| {
+        let counted = FileChange::new(path.clone(), patch.clone());
+        let patch_omitted = patch.len() > crate::git_changes::PATCH_MAX.min(left);
+        if patch_omitted { patch.truncate(patch.find("\n@@").map_or(0, |at| at + 1)); }
+        left = left.saturating_sub(patch.len());
+        DiffFile { by: who_changed(cwd, &path, records), added: counted.added, removed: counted.removed, path, patch, patch_omitted }
+    }).collect()
+}
 
 
 fn git(project_data: &Path, cwd: &Path, index: Option<&Path>, args: &[&str]) -> Result<String, String> {
@@ -128,7 +148,7 @@ fn reported(records: &[ChangeRecord], note: &str) -> ThreadDiff {
     for r in records {
         match files.iter_mut().find(|f| f.path == r.path) {
             Some(f) => { f.added += r.added; f.removed += r.removed; if !f.by.contains(&r.by) { f.by.push(r.by.clone()); } }
-            None => files.push(DiffFile { path: r.path.clone(), added: r.added, removed: r.removed, patch: String::new(), by: vec![r.by.clone()] }),
+            None => files.push(DiffFile { path: r.path.clone(), added: r.added, removed: r.removed, patch: String::new(), by: vec![r.by.clone()], patch_omitted: false }),
         }
     }
     ThreadDiff { files, note: Some(note.to_string()) }
@@ -138,11 +158,7 @@ pub fn thread_diff_note(records: &[ChangeRecord], note: &str) -> ThreadDiff { re
 
 /// The diff panel from a patch made in Deck's own snapshot store.
 pub fn from_patch(cwd: &Path, patch: &str, records: &[ChangeRecord]) -> ThreadDiff {
-    let files = split_patch(patch).into_iter().map(|(path, patch)| {
-        let counted = FileChange::new(path.clone(), patch.clone());
-        DiffFile { by: who_changed(cwd, &path, records), added: counted.added, removed: counted.removed, path, patch }
-    }).collect();
-    ThreadDiff { files, note: None }
+    ThreadDiff { files: diff_files(cwd, patch, records), note: None }
 }
 
 pub fn thread_diff(project_data: &Path, cwd: &Path, baseline: Option<&str>, records: &[ChangeRecord]) -> ThreadDiff {
@@ -159,11 +175,7 @@ pub fn thread_diff(project_data: &Path, cwd: &Path, baseline: Option<&str>, reco
         Ok(patch) => patch,
         Err(error) => return reported(records, &format!("git could not compare the folder ({error}), so this lists only the edits the models reported.")),
     };
-    let files = split_patch(&patch).into_iter().map(|(path, patch)| {
-        let counted = FileChange::new(path.clone(), patch.clone());
-        DiffFile { by: who_changed(cwd, &path, records), added: counted.added, removed: counted.removed, path, patch }
-    }).collect();
-    ThreadDiff { files, note: None }
+    ThreadDiff { files: diff_files(cwd, &patch, records), note: None }
 }
 
 #[cfg(test)]
@@ -359,6 +371,27 @@ mod tests {
         let diff = thread_diff(project_data.path(), &dir, None, &[]);
         assert!(diff.note.unwrap().contains("next message"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_diff_too_large_to_send_keeps_its_header_and_line_counts() {
+        let patch = |path: &str, lines: usize| format!("diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{lines} @@\n{}", "+0123456789abcdef\n".repeat(lines));
+        // One file over the per-file limit, then enough smaller ones to pass the total.
+        let huge = crate::git_changes::PATCH_MAX / 18 + 1;
+        let many = crate::git_changes::PATCHES_MAX / (200 * 1024) + 1;
+        let all: String = std::iter::once(patch("a-small.txt", 1)).chain([patch("b-huge.txt", huge)]).chain((0..many).map(|n| patch(&format!("c-{n:02}.txt"), 200 * 1024 / 18))).collect();
+        let diff = from_patch(Path::new("/work"), &all, &[]);
+        let file = |path: &str| diff.files.iter().find(|f| f.path == path).unwrap();
+        assert!(file("a-small.txt").patch.ends_with("+0123456789abcdef\n") && !file("a-small.txt").patch_omitted);
+        assert!(file("b-huge.txt").patch_omitted);
+        assert_eq!(file("b-huge.txt").patch, "diff --git a/b-huge.txt b/b-huge.txt\nnew file mode 100644\n--- /dev/null\n+++ b/b-huge.txt\n");
+        assert_eq!((file("b-huge.txt").added, file("b-huge.txt").removed), (huge, 0));
+        assert!(!file("c-00.txt").patch_omitted && file(&format!("c-{:02}.txt", many - 1)).patch_omitted);
+        let sent = serde_json::to_string(&diff).unwrap();
+        assert!(sent.len() < 3 * 1024 * 1024, "the reply is {} bytes", sent.len());
+        // Only an omitted diff carries the mark.
+        assert_eq!(sent.matches("\"patchOmitted\":true").count(), diff.files.iter().filter(|f| f.patch_omitted).count());
+        assert!(!serde_json::to_string(file("a-small.txt")).unwrap().contains("patchOmitted"));
     }
 
     #[test]

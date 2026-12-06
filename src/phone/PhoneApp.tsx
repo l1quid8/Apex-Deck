@@ -3988,7 +3988,7 @@ export function PhoneApp() {
             }} />
           </Sheet>
         )}
-        {runnerDiff&&<div className="ph-runner-review-backdrop"><section className="ph-runner-review" role="dialog" aria-label="Review runner changes"><button type="button" onClick={()=>setRunnerDiff(null)}>Close changes</button><p>{runnerDiff.note||'Changes in this thread folder. Review attribution before applying or reverting anything.'}</p>{runnerDiff.files.map(file=><details key={file.path}><summary>{file.path} (+{file.added} −{file.removed})</summary><pre>{file.patch}</pre></details>)}</section></div>}
+        {runnerDiff&&<div className="ph-runner-review-backdrop"><section className="ph-runner-review" role="dialog" aria-label="Review runner changes"><button type="button" onClick={()=>setRunnerDiff(null)}>Close changes</button><p>{runnerDiff.note||'Changes in this thread folder. Review attribution before applying or reverting anything.'}</p>{runnerDiff.files.map(file=><details key={file.path}><summary>{file.path} (+{file.added} −{file.removed})</summary><pre>{file.patchOmitted?'This change is too large to show here.':file.patch}</pre></details>)}</section></div>}
         {composerOpen && openWorkspace && openLink && <ComposerPanel
           onClose={() => setComposerOpen(false)}
           onPaste={typeof navigator.clipboard?.read === "function" ? () => readAttachments(openKey ?? openId, readClipboardFiles) : undefined}
