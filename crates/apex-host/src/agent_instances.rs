@@ -410,15 +410,17 @@ mod tests {
         assert_eq!(lane, vec![ParticipantId::new("jigga")], "a new copy's mention names its original's lane, not the fallback");
         let held = |id: &str, text: &str| apex_core::HeldMessage { id: id.into(), text: text.into(), interactive_answers: None, keep_default: false };
         let receipt = runtime.block_on(host.room_hold_post("r".into(), ParticipantId::new("jigga"), held("m1", text), apex_core::GeneratedUiCapability::Unsupported)).unwrap();
-        let copy = host.handle("r").unwrap().checkpoint.lock().unwrap().snapshot.agent_copies.keys().next().cloned().expect("copy started");
-        assert_eq!(receipt["recipients"], serde_json::json!([copy.as_str()]), "the receipt names who really got it: {receipt}");
+        // The scripted copy answers at once and the sweep may already have
+        // removed it, so the receipt, not the live roster, names the copy.
+        let copy = receipt["recipients"][0].as_str().unwrap_or_default().to_owned();
+        assert!(copy.starts_with("jigga-copy2-") && receipt["recipients"].as_array().unwrap().len() == 1, "the receipt names who really got it: {receipt}");
         // A retry of the same message gets the same receipt and starts nothing.
         let again = runtime.block_on(host.room_hold_post("r".into(), ParticipantId::new("jigga"), held("m1", text), apex_core::GeneratedUiCapability::Unsupported)).unwrap();
         assert_eq!(again["recipients"], receipt["recipients"]);
         // A lane the text doesn't name is the sender's explicit choice: no copy.
         let other = runtime.block_on(host.room_hold_post("r".into(), ParticipantId::new("null"), held("m2", "@jigga-3 look"), apex_core::GeneratedUiCapability::Unsupported)).unwrap();
         assert_eq!(other["recipients"], serde_json::json!(["null"]));
-        assert_eq!(host.handle("r").unwrap().checkpoint.lock().unwrap().snapshot.agent_copies.len(), 1);
+        assert!(host.handle("r").unwrap().checkpoint.lock().unwrap().snapshot.agent_copies.keys().all(|id| id.as_str() == copy), "no second copy");
         host.shutdown(); drop(host); drop(runtime);
         let _ = std::fs::remove_dir_all(data);
     }
@@ -436,8 +438,8 @@ mod tests {
         assert!(host.handle("r").unwrap().checkpoint.lock().unwrap().snapshot.agent_copies.is_empty(), "no copy for a refused message");
         // Only the copy: it starts and answers while the original stays paused.
         let receipt = post("m2", "@jigga-2 look").unwrap();
-        let copy = host.handle("r").unwrap().checkpoint.lock().unwrap().snapshot.agent_copies.keys().next().cloned().expect("copy started");
-        assert_eq!(receipt["recipients"], serde_json::json!([copy.as_str()]), "{receipt}");
+        let copy = receipt["recipients"][0].as_str().unwrap_or_default();
+        assert!(copy.starts_with("jigga-copy2-") && receipt["recipients"].as_array().unwrap().len() == 1, "{receipt}");
         // A retry of an accepted message under an unrelated agent is a reused id.
         let reused = runtime.block_on(host.room_hold_post("r".into(), ParticipantId::new("null"), held("m2", "@jigga-2 look"), apex_core::GeneratedUiCapability::Unsupported)).unwrap_err();
         assert!(reused.contains("reused"), "{reused}");
