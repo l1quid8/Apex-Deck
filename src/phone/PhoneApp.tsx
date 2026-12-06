@@ -1,4 +1,5 @@
 import { MAX_STEPS_SHOWN, PhoneActivitySteps, PhoneWorkingTurn } from './PhoneWorkingTurn';
+import { LinkedMedia } from '../media/LinkedMedia';
 import { PhoneComposerRow } from '../ThreadComposer';
 import { WorkspaceTaskDetails } from '../WorkspaceTaskDetails';
 import { projectTaskKey } from '../apexAgentTaskView.ts';
@@ -5290,7 +5291,7 @@ function ThreadView(props: {
         {props.messages.flatMap((message,index)=>{
           const renderMessage=(message:Message)=>message.speaker.kind === "human" ? (
           <section key={message.seq} className="ph-said mine" data-seq={message.seq}>
-            <div className="ph-msg human"><p>{splitTldr(message.text).text}</p><PhonePictures paths={attachedImages(message.text)} read={readPicture(null)} blocked={props.pictures.blocked} /></div>
+            <div className="ph-msg human"><p>{splitTldr(message.text).text}</p><PhonePictures paths={attachedImages(message.text)} read={readPicture(null)} blocked={props.pictures.blocked} /><LinkedMedia text={splitTldr(message.text).text} onOpenLink={(url) => { if (/^https?:/i.test(url)) window.open(url, "_blank", "noopener"); }} /></div>
             {props.interrupted?.[message.seq] && <PhoneInterruptedWorkReply key={JSON.stringify([props.link.id, props.paneId, message.seq])}
               name={person(props.interrupted[message.seq].participant).display_name} disabled={paused || !!props.stale || !!props.load}
               retry={() => props.onRetryInterrupted(message)} />}
@@ -5318,6 +5319,7 @@ function ThreadView(props: {
                 return saved ? <SavedSteps key={`${props.link.id}:${props.paneId}:${message.seq}`} count={saved.count} todoCount={saved.todo_count} todoCompleted={saved.todo_completed} cached={props.loadedSteps.get(message.seq) ?? null} load={() => props.loadSteps(message.seq)} finalText={visibleReply(message.text)} renderText={renderText} renderFinalText={generatedCandidate?.seq === message.seq ? text => renderText(text, true) : undefined} /> : renderText(visibleReply(message.text), true);
               })()}
               <PhonePictures paths={replyImages(message.text)} read={readPicture(person(message.speaker.id).display_name)} blocked={props.pictures.blocked} />
+              <LinkedMedia text={visibleReply(message.text)} onOpenLink={(url) => { if (/^https?:/i.test(url)) window.open(url, "_blank", "noopener"); }} />
               {!foldedDecision && message.seq === decisionSeq && decisionCard}
               {gitAt === message.seq && props.gitActions}
               {showList && props.steps && message.speaker.kind === "bot" && props.steps.offer.by === message.speaker.id && newestReply.get(message.speaker.id) === message.seq &&

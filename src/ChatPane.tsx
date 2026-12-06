@@ -141,6 +141,7 @@ import { ModelMetricPills } from "./ModelMetricPills";
 import { METRICS_CAPABILITY, metricsRequest } from "./modelMetrics.ts";
 import { botGroups, reasoningLevels } from "./phoneRules";
 import { AttachedImages, AttachedVideos } from "./AttachedImages";
+import { LinkedMedia } from "./media/LinkedMedia";
 import { saveTldr, splitTldr, tldrFor, wiggle, withTldr } from "./tldr";
 import { cardsOutOfView, firstUnseen, isAtBottom, newPill, owners, seenList, seenMark, unseenCount, waitingLine, type CardBox } from "./transcriptPlace";
 import { exampleRows, recipientName, pickLead, namedIn, keptNames, hasMention } from "./recipients";
@@ -4255,6 +4256,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                   onError={error => notify(String(error), "error")} />}
                 <AttachedImages paths={attachedImages(entry.message.text)} read={backend.readAttachment} onOpen={(path) => openTarget(path, true)} onLoad={() => settle.current()} />
                 <AttachedVideos paths={attachedVideos(entry.message.text)} read={backend.readAttachment} onOpen={(path) => openTarget(path, true)} onLoad={() => settle.current()} />
+                <LinkedMedia text={splitTldr(entry.message.text).text} onOpenLink={(url) => openTarget(url)} onLoad={() => settle.current()} />
               </div>
             </div>
           ) : (
@@ -4286,6 +4288,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                 })()}
                 <AttachedImages paths={replyImages(entry.message.text)} read={readReplyImage(agentName(entry.message.speaker.id))} onOpen={(path) => openTarget(path, true)} onLoad={() => settle.current()} />
                 <AttachedVideos paths={replyVideos(entry.message.text)} read={readReplyImage(agentName(entry.message.speaker.id))} onOpen={(path) => openTarget(path, true)} onLoad={() => settle.current()} />
+                <LinkedMedia text={visibleReply(entry.message.text)} onOpenLink={(url) => openTarget(url)} onLoad={() => settle.current()} />
                 {(() => {
                   const files = turnFiles.get(entry.message.seq);
                   const slot = gitCardSeq === entry.message.seq && <div className="git-changes-slot" ref={setGitCardTarget} />;
