@@ -3191,7 +3191,6 @@ impl Host {
             return Err("Use chat_remove_participant for talk-only chat rooms.".into());
         }
         let _action = handle.lock_checkout().await?;
-        handle.observation_revision.fetch_add(1, Ordering::SeqCst);
         // Other agents may be replying; only this agent has to be idle.
         self.require_removable(&id, &handle, &participant)?;
         // Worker removal pauses runner. Mid-turn, require_removable has
@@ -3205,6 +3204,9 @@ impl Host {
             return Err("Deliver or remove this participant's held messages before removing them.".into());
         }
         let copies = self.copies_leaving_with(&handle, &room, &participant)?;
+        // Bump only once every refusal has passed: a refused removal must not
+        // move the revision clients send back as expected_room_revision.
+        handle.observation_revision.fetch_add(1, Ordering::SeqCst);
         for gone in copies.iter().chain(std::iter::once(&participant)) {
             self.computer.revoke(Some(&id),Some(gone.as_str()));
             room.remove_participant(gone);
@@ -3226,12 +3228,13 @@ impl Host {
             return Err("This thread is a project room; use room_remove_participant.".into());
         }
         let _action = handle.lock_checkout().await?;
-        handle.observation_revision.fetch_add(1, Ordering::SeqCst);
         self.require_removable(&id, &handle, &participant)?;
         let room = self.room(&id)?;
         let mut room = room.lock().await;
         let _authority=check()?;
         self.require_removable(&id, &handle, &participant)?;
+        // Bump only after the refusals, as in room_remove_participant_checked.
+        handle.observation_revision.fetch_add(1, Ordering::SeqCst);
         let mut profiles: HashMap<_, _> = self.store.chat_meta(&id).ok().flatten().unwrap_or_default().profiles.into_iter().collect();
         profiles.extend(room.snapshot().import_profiles);
         room.set_chat_profiles(profiles);
@@ -5577,6 +5580,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_runs_checker_counts_as_in_use_like_its_workers() {
+        use crate::runner::{model::*, service::*};
+        let (_, _, path) = checkpoint_fixture("runner-checker-in-use");
+        let host = Host::new(HostPaths { data: path.join("data"), downloads: None }, tokio::runtime::Handle::current());
+        host.room_create("r".into(), vec![], RoomOptions::default(), None).unwrap();
+        host.runner_service.lock().unwrap().start(RunnerStartInput { id: "r".into(), request_id: "start".into(), expected_room_revision: None, runner: RunnerStartPayload {
+            schema_version: 1, kind: RunnerKind::Goal, objective: Some("Check the result".into()), prompt: None, interval_seconds: None, workers: vec!["w".into()], checker: Some("c".into()), limits: RunnerLimits::default_limits(), checks: vec![],
+        }}, 1000).unwrap();
+        assert!(host.runner_uses_worker("r", "w").unwrap());
+        assert!(host.runner_uses_worker("r", "c").unwrap(), "removing the checker mid-run would break verification");
+        assert!(!host.runner_uses_worker("r", "other").unwrap());
+        host.shutdown();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
     async fn runner_yields_to_client_delivery_once_without_replaying_on_retry() {
         use crate::runner::{model::*, service::*, scheduler::*};
         let (_, _, path) = checkpoint_fixture("runner-client-delivery");
@@ -6462,14 +6481,17 @@ mod host_tests {
             host.persist_and_emit("r", &handle, RoomEvent::Changed { id: jigga.clone(), change: apex_core::FileChange::new("a.txt", "+one\n") }).unwrap();
 
             // The agent that is replying cannot be removed, and nothing changes.
+            let revision = handle.observation_revision.load(Ordering::SeqCst);
             let refused = host.room_remove_participant("r".into(), jigga.clone()).await.unwrap_err();
             assert!(refused.contains("this agent"), "{refused}");
+            assert_eq!(handle.observation_revision.load(Ordering::SeqCst), revision, "a refused removal leaves the revision alone");
             assert!(handle.runtime.busy(), "a refused removal does not stop the turn");
             assert_eq!(host.room_state("r".into()).unwrap()["snapshot"]["participants"].as_array().unwrap().len(), 2);
 
             // The idle one can be, while jigga keeps working.
             let mut events = host.events().subscribe();
             host.room_remove_participant("r".into(), cast.clone()).await.unwrap();
+            assert_eq!(handle.observation_revision.load(Ordering::SeqCst), revision + 1);
             assert!(handle.runtime.busy(), "the running turn keeps going");
             assert!(handle.runtime.participant_slot_busy(&jigga));
             let mut announced = false;
