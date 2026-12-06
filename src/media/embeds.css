@@ -1,0 +1,157 @@
+/* Quiet click-to-load cards for direct media links and allowlisted embeds. */
+.linked-media {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  width: min(420px, 100%);
+  max-width: 100%;
+}
+
+.linked-media .media-view {
+  width: 100%;
+  border-radius: var(--radius, 6px);
+}
+
+.media-embed-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  min-width: 0;
+  background: var(--panel);
+}
+
+.media-embed-trigger {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  min-height: 28px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.25;
+  text-align: left;
+  cursor: pointer;
+}
+
+.media-embed-trigger:hover .media-embed-title {
+  text-decoration: underline;
+}
+
+.media-embed-site {
+  flex: 0 1 auto;
+  max-width: 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.media-embed-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.media-embed-cue {
+  flex: none;
+  color: var(--muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.media-embed-loaded {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+}
+
+.media-embed-frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: var(--bg);
+}
+
+.media-embed-video .media-embed-frame {
+  aspect-ratio: 16 / 9;
+  background: #000;
+}
+
+.media-embed-compact .media-embed-frame {
+  height: 152px;
+}
+
+.media-embed-compact[data-provider="spotify"] .media-embed-frame,
+.media-embed-tall[data-provider="spotify"] .media-embed-frame {
+  border-radius: 12px;
+  background: transparent;
+}
+
+.media-embed-compact[data-provider="soundcloud"] .media-embed-frame {
+  height: 166px;
+}
+
+.media-embed-compact[data-provider="apple-music"] .media-embed-frame {
+  height: 175px;
+}
+
+.media-embed-tall .media-embed-frame {
+  height: 352px;
+}
+
+.media-embed-note {
+  margin: 0;
+  padding: 0 8px 6px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+/* Phone lists use plain rows: no boxed cards and no one-sided coloured borders. */
+.ph-msg .linked-media {
+  width: 100%;
+  gap: 0;
+  margin-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.ph-msg .linked-media .media-view {
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+}
+
+.ph-msg .media-embed-card {
+  padding: 6px 0;
+  background: transparent;
+  align-items: center;
+}
+
+.ph-msg .media-embed-trigger,
+.ph-msg .media-action {
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  line-height: 1.25;
+}
+
+.ph-msg .media-bar {
+  padding: 6px 0;
+}
+
+.ph-msg .media-embed-note {
+  padding: 0 0 6px;
+}

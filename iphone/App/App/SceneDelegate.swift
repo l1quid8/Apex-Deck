@@ -1,4 +1,5 @@
 import UIKit
+import WebKit
 import Capacitor
 import ApexRemote
 
@@ -60,10 +61,117 @@ final class ApexDevTrustPlugin: CAPPlugin, CAPBridgedPlugin {
 }
 #endif
 
+/// Allows standard OS TLS trust evaluation for HTTPS media and allowlisted
+/// embed frames, and blocks unsafe subframe navigations and subframe popups.
+@objc(ApexMediaEmbedsPlugin)
+final class ApexMediaEmbedsPlugin: CAPPlugin, CAPBridgedPlugin {
+    let identifier = "ApexMediaEmbedsPlugin"
+    let jsName = "ApexMediaEmbeds"
+    let pluginMethods: [CAPPluginMethod] = []
+
+    override func handleWKWebViewURLAuthenticationChallenge(
+        _ challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) -> Bool {
+        let space = challenge.protectionSpace
+        guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              space.protocol == NSURLProtectionSpaceHTTPS else {
+            return false
+        }
+        completionHandler(.performDefaultHandling, nil)
+        return true
+    }
+
+    override func shouldOverrideLoad(_ navigationAction: WKNavigationAction) -> NSNumber? {
+        // Block popups opened from third-party iframes; external links open via Deck's Open action.
+        if navigationAction.targetFrame == nil, !navigationAction.sourceFrame.isMainFrame {
+            return NSNumber(value: true)
+        }
+        // Subframe navigations may load about: (artifacts), the app origin, or https only.
+        if let target = navigationAction.targetFrame, !target.isMainFrame,
+           let url = navigationAction.request.url {
+            let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "https" || scheme == "about" || scheme == "capacitor" {
+                return nil
+            }
+            return NSNumber(value: true)
+        }
+        return nil
+    }
+}
+
+/// Denies media/sensor permission requests and popups originating from child iframes
+/// while forwarding all main-frame UI delegate callbacks to Capacitor's handler.
+final class ApexFrameGuardUIDelegate: NSObject, WKUIDelegate {
+    private weak var upstream: WKUIDelegate?
+
+    init(upstream: WKUIDelegate?) {
+        self.upstream = upstream
+        super.init()
+    }
+
+    override func responds(to aSelector: Selector!) -> Bool {
+        if super.responds(to: aSelector) { return true }
+        return upstream?.responds(to: aSelector) ?? false
+    }
+
+    override func forwardingTarget(for aSelector: Selector!) -> Any? {
+        return upstream
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        guard navigationAction.sourceFrame.isMainFrame else { return nil }
+        return upstream?.webView?(webView, createWebViewWith: configuration, for: navigationAction, windowFeatures: windowFeatures)
+    }
+
+    @available(iOS 15.0, *)
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        guard frame.isMainFrame else {
+            decisionHandler(.deny)
+            return
+        }
+        if let upstream, upstream.responds(to: #selector(WKUIDelegate.webView(_:requestMediaCapturePermissionFor:initiatedByFrame:type:decisionHandler:))) {
+            upstream.webView?(webView, requestMediaCapturePermissionFor: origin, initiatedByFrame: frame, type: type, decisionHandler: decisionHandler)
+        } else {
+            decisionHandler(.prompt)
+        }
+    }
+
+    @available(iOS 15.0, *)
+    func webView(
+        _ webView: WKWebView,
+        requestDeviceOrientationAndMotionPermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        guard frame.isMainFrame else {
+            decisionHandler(.deny)
+            return
+        }
+        if let upstream, upstream.responds(to: #selector(WKUIDelegate.webView(_:requestDeviceOrientationAndMotionPermissionFor:initiatedByFrame:decisionHandler:))) {
+            upstream.webView?(webView, requestDeviceOrientationAndMotionPermissionFor: origin, initiatedByFrame: frame, decisionHandler: decisionHandler)
+        } else {
+            decisionHandler(.deny)
+        }
+    }
+}
+
 /// Registers the app's own native plugins, which the Capacitor CLI doesn't
 /// discover because they aren't npm packages.
 class AppBridgeViewController: MainViewController {
     var onFirstAppearance: (() -> Void)?
+    private var frameGuardUIDelegate: ApexFrameGuardUIDelegate?
 
     #if DEBUG
     override func instanceDescriptor() -> InstanceDescriptor {
@@ -90,6 +198,7 @@ class AppBridgeViewController: MainViewController {
             bridge?.registerPluginInstance(ApexDevTrustPlugin(allowedHost: devHost))
         }
         #endif
+        bridge?.registerPluginInstance(ApexMediaEmbedsPlugin())
         bridge?.registerPluginInstance(ApexRemotePlugin())
         bridge?.registerPluginInstance(ApexSshPlugin())
         bridge?.registerPluginInstance(ApexScannerPlugin())
@@ -97,6 +206,11 @@ class AppBridgeViewController: MainViewController {
         bridge?.registerPluginInstance(ApexAppInfoPlugin())
         bridge?.registerPluginInstance(AppLockPlugin())
         bridge?.registerPluginInstance(ApexGeneratedCardsPlugin())
+        if let webView {
+            let guardDelegate = ApexFrameGuardUIDelegate(upstream: webView.uiDelegate)
+            frameGuardUIDelegate = guardDelegate
+            webView.uiDelegate = guardDelegate
+        }
         if let bridge { AlfredQuestionNotifications.shared.attach(to: bridge.notificationRouter) }
     }
 }

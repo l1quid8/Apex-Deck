@@ -41,6 +41,7 @@ import { PopoutLayoutStore, fitPopoutBounds, trackPopoutWindow } from './popoutL
 import { createConnectionSetup } from './connectionSetup.mjs';
 import { createHostPairing, pairedHost } from './hostPairing.mjs';
 import { desktopKey, remotePipe, pairedLink } from './pairedLink.mjs';
+import { allowMainNavigationExternal, allowPermissionCheck, allowWindowOpenExternal, decideFrameNavigation, isTrustedUiPermissionRequest, originOf, youtubeEmbedReferer } from './embedSecurity.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..');
@@ -52,15 +53,6 @@ const smoke = env.APEX_DECK_SMOKE === '1';
 const devUrl = env.APEX_DECK_DEV_URL || '';
 /** Set for tests and the smoke run: the host's data folder. */
 let dataDir = env.APEX_DECK_DATA_DIR || undefined;
-/** `scheme://host`; URL's own `origin` is "null" for schemes it doesn't know, like app:. */
-const originOf = (url) => {
-  try {
-    const parsed = new URL(url);
-    return `${parsed.protocol}//${parsed.host}`;
-  } catch {
-    return '';
-  }
-};
 const UI_ORIGINS = new Set(['app://deck', devUrl && originOf(devUrl)].filter(Boolean));
 
 app.setName(channel.PRODUCT);
@@ -492,16 +484,43 @@ app.whenReady().then(() => {
     for (const {win} of windows.values()) win.webContents.send('voice:suspend');
     void localVoice.shutdown();
   });
+  const isDeckContents = (contents) => [...windows.values(), ...popoutWindows.values()].some(e => e.win.webContents === contents);
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
-    const entry=[...windows.values(), ...popoutWindows.values()].find(e=>e.win.webContents===contents);
-    const trusted=entry && [originOf(devUrl), 'app://deck'].includes(originOf(contents.getURL()));
+    const trusted = isTrustedUiPermissionRequest({
+      isDeckWindow: isDeckContents(contents),
+      contentsUrl: contents.getURL(),
+      details,
+      uiOrigins: UI_ORIGINS,
+    });
     // Copy buttons (worktree paths, thread Copy ›) write through navigator.clipboard, which asks here.
-    if(trusted&&permission==='clipboard-sanitized-write'){callback(true);return;}
-    const audioOnly=permission==='media' && details.mediaTypes?.includes('audio') && !details.mediaTypes?.includes('video');
-    if(!trusted||!audioOnly){callback(false);return;}
-    if(process.platform==='darwin') void systemPreferences.askForMediaAccess('microphone').then(callback).catch(()=>callback(false));
+    if (trusted && permission === 'clipboard-sanitized-write') { callback(true); return; }
+    const audioOnly = permission === 'media' && details.mediaTypes?.includes('audio') && !details.mediaTypes?.includes('video');
+    if (!trusted || !audioOnly) { callback(false); return; }
+    if (process.platform === 'darwin') void systemPreferences.askForMediaAccess('microphone').then(callback).catch(() => callback(false));
     else callback(true);
   });
+  session.defaultSession.setPermissionCheckHandler((contents, permission, requestingOrigin, details) => allowPermissionCheck({
+    isDeckWindow: Boolean(contents && isDeckContents(contents)),
+    contentsUrl: contents?.getURL?.() ?? '',
+    permission,
+    requestingOrigin,
+    details,
+    uiOrigins: UI_ORIGINS,
+  }));
+  session.defaultSession.webRequest.onBeforeSendHeaders(
+    { urls: ['https://www.youtube-nocookie.com/embed/*', 'https://www.youtube.com/embed/*'] },
+    (details, callback) => {
+      const current = details.requestHeaders.Referer ?? details.requestHeaders.referer ?? '';
+      const referer = youtubeEmbedReferer(details.url, current, UI_ORIGINS);
+      if (referer) {
+        const requestHeaders = { ...details.requestHeaders, Referer: referer };
+        delete requestHeaders.referer;
+        callback({ requestHeaders });
+        return;
+      }
+      callback({ requestHeaders: details.requestHeaders });
+    },
+  );
 });
 
 // The real clipboard, so a copy never depends on the page's clipboard permission. Smoke runs keep their stand-in.
@@ -1023,6 +1042,35 @@ function openExternally(url) {
   }
 }
 
+/** Guard a Deck window's navigation, child frames, webviews and popups. */
+function guardDeckWebContents(contents) {
+  contents.on('will-attach-webview', (event) => event.preventDefault());
+  // The UI never navigates away from itself; links from Deck open in the browser.
+  contents.on('will-navigate', (event, url) => {
+    if (UI_ORIGINS.has(originOf(url))) return;
+    event.preventDefault();
+    if (allowMainNavigationExternal({ url, initiator: event.initiator, mainFrame: contents.mainFrame, uiOrigins: UI_ORIGINS })) {
+      openExternally(url);
+    }
+  });
+  contents.on('will-frame-navigate', (details) => {
+    if (details.isMainFrame) return;
+    const decision = decideFrameNavigation({
+      url: details.url,
+      isMainFrame: false,
+      isTopLevelSubframe: details.frame?.parent === contents.mainFrame,
+      uiOrigins: UI_ORIGINS,
+    });
+    if (decision !== 'allow') details.preventDefault();
+  });
+  contents.setWindowOpenHandler((details) => {
+    if (allowWindowOpenExternal({ url: details.url, referrerUrl: details.referrer?.url, uiOrigins: UI_ORIGINS })) {
+      openExternally(details.url);
+    }
+    return { action: 'deny' };
+  });
+}
+
 /** A Deck window on host `host`, a step down and right of `beside` when given. */
 function createWindow(host, beside) {
   const near = beside && !beside.win.isDestroyed() ? beside.win.getBounds() : null;
@@ -1041,20 +1089,12 @@ function createWindow(host, beside) {
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
+      nodeIntegrationInSubFrames: false,
     },
   });
   // Keep the window's own name rather than the page's.
   win.on('page-title-updated', (event) => event.preventDefault());
-  // The UI never navigates away from itself; links open in the browser.
-  win.webContents.on('will-navigate', (event, url) => {
-    if (UI_ORIGINS.has(originOf(url))) return;
-    event.preventDefault();
-    openExternally(url);
-  });
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    openExternally(url);
-    return { action: 'deny' };
-  });
+  guardDeckWebContents(win.webContents);
   const browser = dockedBrowser({
     memory: sites(),
     win,
@@ -1172,18 +1212,11 @@ function createPopout(ownerEntry, snapshot, bounds) {
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
+      nodeIntegrationInSubFrames: false,
     },
   });
   win.on('page-title-updated', (event) => event.preventDefault());
-  win.webContents.on('will-navigate', (event, url) => {
-    if (UI_ORIGINS.has(originOf(url))) return;
-    event.preventDefault();
-    openExternally(url);
-  });
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    openExternally(url);
-    return { action: 'deny' };
-  });
+  guardDeckWebContents(win.webContents);
   const browser = dockedBrowser({
     memory: sites(),
     win,

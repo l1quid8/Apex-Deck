@@ -144,6 +144,7 @@ import { METRICS_CAPABILITY, metricsRequest } from "./modelMetrics.ts";
 import { botGroups, reasoningLevels } from "./phoneRules";
 import { AttachedMedia } from "./AttachedImages";
 import type { MediaRead } from "./media/useMediaUrl";
+import { LinkedMedia } from "./media/LinkedMedia";
 import { saveTldr, splitTldr, tldrFor, wiggle, withTldr } from "./tldr";
 import { cardsOutOfView, firstUnseen, isAtBottom, newPill, owners, seenList, seenMark, unseenCount, waitingLine, type CardBox } from "./transcriptPlace";
 import { exampleRows, recipientName, pickLead, namedIn, keptNames, hasMention } from "./recipients";
@@ -4260,6 +4261,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                   }}
                   onError={error => notify(String(error), "error")} />}
                 <AttachedMedia images={attachedImages(entry.message.text)} videos={attachedVideos(entry.message.text)} audio={attachedAudio(entry.message.text)} read={backend.readAttachment} onOpen={(path) => openTarget(path, true)} onLoad={() => settle.current()} />
+                <LinkedMedia text={splitTldr(entry.message.text).text} onOpenLink={(url) => openTarget(url)} onLoad={() => settle.current()} />
               </div>
             </div>
           ) : (
@@ -4290,6 +4292,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                   return <SavedSteps key={`${pane.id}:${seq}`} count={saved.count} todoCount={saved.todo_count} todoCompleted={saved.todo_completed} cached={loadedSteps.current.get(seq) ?? null} load={load} finalText={replyText} renderText={renderText} />;
                 })()}
                 <AttachedMedia images={replyImages(entry.message.text)} videos={replyVideos(entry.message.text)} audio={replyAudio(entry.message.text)} by={agentName(entry.message.speaker.id)} read={readReplyImage(agentName(entry.message.speaker.id))} onOpen={(path) => openTarget(path, true)} onLoad={() => settle.current()} />
+                <LinkedMedia text={visibleReply(entry.message.text)} onOpenLink={(url) => openTarget(url)} onLoad={() => settle.current()} />
                 {(() => {
                   const files = turnFiles.get(entry.message.seq);
                   const slot = gitCardSeq === entry.message.seq && <div className="git-changes-slot" ref={setGitCardTarget} />;
