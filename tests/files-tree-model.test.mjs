@@ -56,3 +56,12 @@ test('storage parser repairs malformed preferences and keeps at most twenty root
   assert.equal(parseFilesPrefs('{"/a":{"treeWidth":9999}}')['/a'].treeWidth, 600);
   assert.equal(parseFilesPrefs('{"/a":{"treeWidth":5}}')['/a'].treeWidth, 180);
 });
+
+test('a diff too large to send still marks its file added or deleted from the header', () => {
+  const marks = changeMarks({ files: [
+    { path: 'new.html', patch: 'diff --git a/new.html b/new.html\nnew file mode 100644\n--- /dev/null\n+++ b/new.html\n', patchOmitted: true },
+    { path: 'gone.html', patch: 'diff --git a/gone.html b/gone.html\ndeleted file mode 100644\n--- a/gone.html\n+++ /dev/null\n', patchOmitted: true },
+  ] }, '/r');
+  assert.equal(marks.get('/r/new.html'), 'A');
+  assert.equal(marks.get('/r/gone.html'), 'D');
+});

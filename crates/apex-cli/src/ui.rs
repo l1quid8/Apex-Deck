@@ -880,7 +880,12 @@ fn diff_body(s: &AppState, diff: &crate::state::DiffView, width: usize) -> Vec<L
             }
             lines.extend(wrapped(title, width));
             let patch = file["patch"].as_str().unwrap_or("");
-            if patch.trim().is_empty() {
+            if file["patchOmitted"] == true {
+                lines.push(Line::from(Span::styled(
+                    "   (This change is too large to show here)",
+                    Style::default().fg(DIM_GRAY),
+                )));
+            } else if patch.trim().is_empty() {
                 lines.push(Line::from(Span::styled(
                     "   (No patch available)",
                     Style::default().fg(DIM_GRAY),

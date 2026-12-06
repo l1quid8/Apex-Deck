@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  LARGE_REVIEW_LINES, filesLine, nextReviewNumber, offersSplit, patchLines, reviewDraft, reviewFileNames,
+  LARGE_REVIEW_LINES, filesLine, leftOutLine, nextReviewNumber, offersSplit, patchLines, reviewDraft, reviewFileNames,
   reviewPatch, reviewPatches, reviewScope, reviewerRows, sizeLine,
 } from "../src/review.ts";
 
@@ -68,4 +68,14 @@ test("read-only bots come first, and each row says what the bot can do", () => {
     ["Jigga", "Claude Code", "Can edit files"],
     ["Null", "Codex", "Can edit files"],
   ]);
+});
+
+test("a diff too large to send stays out of the patch, and the menu says so", () => {
+  const header = "diff --git a/big.html b/big.html\nnew file mode 100644\n--- /dev/null\n+++ b/big.html\n";
+  const files = [file("a.ts", "diff --git a/a.ts b/a.ts\n+a\n"), { ...file("big.html", header, 9000), patchOmitted: true }];
+  assert.equal(reviewPatch(files), "diff --git a/a.ts b/a.ts\n+a\n");
+  assert.equal(leftOutLine(files), "Not in the patch: big.html is too large to send.");
+  assert.equal(leftOutLine([...files, { ...file("c.html", header), patchOmitted: true }]), "Not in the patch: 2 files are too large to send.");
+  assert.equal(leftOutLine([files[0]]), null);
+  assert.equal(reviewPatch([files[1]]), null);
 });
