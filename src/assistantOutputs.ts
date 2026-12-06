@@ -9,8 +9,8 @@
 //     .json, .csv, .pdf, a config file. Only paths with a known deliverable
 //     extension appear; anything else, source code included, is left alone.
 
-import { fromReply, newestFirst, readArtifacts, type Artifact, type ArtifactFile, type ArtifactKind } from './artifacts';
-import { splitPathName } from './paths';
+import { fromReply, isMediaKind, newestFirst, readArtifacts, type Artifact, type ArtifactFile, type CodeArtifactKind } from './artifacts.ts';
+import { splitPathName } from './paths.ts';
 import type { DiffFile } from './types';
 
 /**
@@ -79,7 +79,7 @@ const KIND_BY_EXTENSION: Record<string, OutputKind> = {
   html: 'view', htm: 'view', svg: 'view',
 };
 
-const KIND_BY_ARTIFACT: Record<ArtifactKind, OutputKind> = { markdown: 'doc', html: 'view', svg: 'view', design: 'view' };
+const KIND_BY_ARTIFACT: Record<CodeArtifactKind, OutputKind> = { markdown: 'doc', html: 'view', svg: 'view', design: 'view' };
 
 export const OUTPUT_MARK: Record<OutputKind, string> = { doc: '▤', data: '{}', view: '◇' };
 export const OUTPUT_LABEL: Record<OutputKind, string> = { doc: 'Document', data: 'Data', view: 'View' };
@@ -104,11 +104,16 @@ export function previewSource(artifact: Artifact): string {
   return source.length > MAX_PREVIEW ? `${source.slice(0, MAX_PREVIEW)}\n…` : source;
 }
 
-/** Every artifact, newest first. */
+/**
+ * Every code artifact, newest first. Pinned media is left out: a pin is a
+ * view of something already in the thread, not a deliverable, and its
+ * "source" is only a path.
+ */
 export function outputsFromArtifacts(file: ArtifactFile, threadId: string, cwd?: string, taskId?: string): AssistantOutput[] {
-  return newestFirst(file).map((artifact): AssistantOutput => {
+  return newestFirst(file).flatMap((artifact): AssistantOutput[] => {
+    if (isMediaKind(artifact.kind)) return [];
     const where = artifact.path ? outputName(artifact.path) : null;
-    return {
+    return [{
       id: `artifact:${artifact.id}`,
       name: where ? where.name : artifact.title,
       kind: KIND_BY_ARTIFACT[artifact.kind],
@@ -119,7 +124,7 @@ export function outputsFromArtifacts(file: ArtifactFile, threadId: string, cwd?:
       threadId,
       at: lastAt(artifact),
       artifact,
-    };
+    }];
   });
 }
 

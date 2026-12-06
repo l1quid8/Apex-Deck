@@ -1,22 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import { createRequire } from 'node:module';
-import { fromReply, newestFirst, readArtifacts } from '../src/artifacts.ts';
-
-// assistantOutputs.ts imports './artifacts' without an extension, which the node
-// runner cannot resolve; it is stripped and the real artifact helpers are bound
-// in instead. The logic under test is the file's own.
-const require = createRequire(import.meta.url);
-const { transform } = require('sucrase');
-const source = fs.readFileSync(new URL('../src/assistantOutputs.ts', import.meta.url), 'utf8').replace(/^import .*;\n/gm, '');
-const code = transform(source.replace(/^export /gm, ''), { transforms: ['typescript'], jsxRuntime: 'classic' }).code;
-const api = new Function(
-  'newestFirst',
-  'readArtifacts',
-  'fromReply',
-  `${code}\nreturn {kindOfOutputPath,outputName,outputsFromArtifacts,outputsFromChanges,mergeOutputs,outputsLine,previewSource,loadOutputs,OUTPUT_MARK,MAX_PREVIEW,MAX_OUTPUT_THREADS,assistantRoomId,promoteReply};`,
-)(newestFirst, readArtifacts, fromReply);
+import * as api from '../src/assistantOutputs.ts';
 
 const art = (id, kind, at, path, source = 'body') => ({
   id,

@@ -51,6 +51,8 @@ import { parseBlocks } from "./markdownText";
 import { ModDock, useMods } from "./ModView";
 import { modHost } from "./mods/host";
 import { ArtifactsPanel, DEFAULT_VIEW, type ArtifactsHost, type PanelView } from "./ArtifactsPanel";
+import { MediaPinContext } from "./media/MediaView";
+import { useArtifactPins } from "./media/artifactPins";
 import { EMPTY_ARTIFACTS, MAX_SOURCE, addArtifact, addVersion, codeChoices, kindForPath, kindOf, pickVersion, opensItself, readArtifacts, artifactAutoOpen, upsertFromFile, fromReply, type ArtifactFile } from "./artifacts";
 import { parseServerRequests, resolveServerRequests } from "./serverRequests";
 import { findServerUrls, isLocalHost, normalizeAddress } from "./previewAddress";
@@ -2585,6 +2587,8 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     setPanel((view) => ({ ...(view ?? DEFAULT_VIEW), artifactId, n, list: false }));
     artifactsHost?.show();
   };
+  // Pin on media in the transcript puts it in Artifacts (src/media/artifactPins.ts).
+  const mediaPins = useArtifactPins({ enabled: !talkOnly && !followArtifacts, current: () => latestArtifacts.current, change: changeArtifacts, show: showVersion, readAttachment: backend.readAttachment, readReply: readReplyImage });
   const toggleArtifacts = () => {
     if (!artifactsHost) { setPanel((view) => (view ? null : DEFAULT_VIEW)); return; }
     artifactsHost.show();
@@ -4178,6 +4182,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       </div>}
 
       {!profileMode && <div className="chat-body" ref={chatBody}>
+      <MediaPinContext.Provider value={mediaPins.pin}>
       <div className="transcript" ref={scroller} onScroll={() => { setPicked(null); onTranscriptScroll(); }}
         onMouseUp={() => requestAnimationFrame(pickSelection)} onKeyUp={(e) => e.shiftKey && pickSelection()}
         onMouseDown={(e) => { if (!(e.target as Element).closest(".selection-actions")) setPicked(null); }}>
@@ -4439,6 +4444,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         })}
         {gitCardSeq === -1 && <div className="git-changes-slot git-changes-slot-standalone" ref={setGitCardTarget} />}
       </div>
+      </MediaPinContext.Provider>
       {!profileMode && (unread > 0 || cardsAway.length > 0) && <div className="transcript-pills">
         {cardsAway.length > 0 && <button type="button" className="transcript-pill" onClick={() => showCard(cardsAway[0].request)}>
           <span className="pill-dot" aria-hidden="true" />
@@ -4460,6 +4466,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           backend={backend}
           problem={artifactProblem}
           onOpenDesign={openTurnDesign}
+          media={mediaPins.media}
         />
       )}
       {!profileMode && !talkOnly && artifactsHost && dockedHere && artifactsHost.slot && createPortal(
@@ -4480,6 +4487,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           backend={backend}
           problem={artifactProblem}
           onOpenDesign={openTurnDesign}
+          media={mediaPins.media}
         />, artifactsHost.slot)}
       {!profileMode && !talkOnly && !(panel && !artifactsHost) && modDock.length > 0 && <ModDock panes={modDock} overlay={narrow} />}
       </div>}
