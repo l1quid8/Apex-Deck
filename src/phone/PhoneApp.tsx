@@ -3494,7 +3494,7 @@ export function PhoneApp() {
             suggestionHost={supportsSuggestions && !viewingPending ? suggestionHost : null}
             onDecisionResult={setNotice}
             gitActions={!supportsSuggestions && gitHost && openPane && openLink.status === "online" && gitHost.supports("phone_thread_git_v1") &&
-              <PhoneThreadGit key={queueKey(openHostId, openPane.id)} backend={gitHost.backend} room={openPane.id} onReceipt={seq => { const key = queueKey(openHostId, openPane.id); setGitReceipt(old => old?.key === key && old.seq === seq ? old : seq === null ? null : {key, seq}); }} />}
+              <PhoneThreadGit key={queueKey(openHostId, openPane.id)} cacheKey={queueKey(openHostId, openPane.id)} backend={gitHost.backend} room={openPane.id} onReceipt={seq => { const key = queueKey(openHostId, openPane.id); setGitReceipt(old => old?.key === key && old.seq === seq ? old : seq === null ? null : {key, seq}); }} />}
             gitReceiptSeq={openPane && gitReceipt?.key === queueKey(openHostId, openPane.id) ? gitReceipt.seq : null}
             callSlot={callSlot}
             callStrip={openPane ? <PhoneCallStrip voice={phoneVoice} hostId={openHostId} roomId={openPane.id} who={callWho} /> : null}

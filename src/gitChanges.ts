@@ -60,4 +60,3 @@ export function gitCardReply(replies: readonly { seq: number; bot: boolean; file
 export function gitCardBranchActions(cardSeq: number | null, cardReply: number | null): boolean {
   return cardSeq === -1 || (cardSeq !== null && cardSeq === cardReply);
 }
-

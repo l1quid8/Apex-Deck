@@ -1,0 +1,45 @@
+<!doctype html>
+<div id="root"></div>
+<output id="result"></output>
+<script type="module">
+import React from 'react';
+import {createRoot} from 'react-dom/client';
+import {flushSync} from 'react-dom';
+import {PhoneThreadGit} from '/src/phone/PhoneThreadGit.tsx';
+
+// Two hosts share the room id "shared-room". Host A accepted reply 1's receipt;
+// host B's status request is still pending when its thread opens.
+const room = 'shared-room';
+const flow = seq => ({generation:1, root:'/fixture', branch:'fix/a', repo:'test/repo', head:'abc', phase:'ready', detail:'Reviewed abc', pushed:false, ...(seq === null ? {} : {receipt_seq:seq})});
+const status = seq => ({root:'/fixture', branch:'fix/a', originRepo:'test/repo', head:'abc', ahead:1, files:[], workflow:flow(seq)});
+const hostA = {async call(cmd, {id}) { if (cmd !== 'room_git_status' || id !== room) throw Error('Wrong call'); return status(1); }};
+let releaseB;
+const pendingB = new Promise(resolve => { releaseB = resolve; });
+let bReads = 0;
+const hostB = {async call(cmd, {id}) { if (cmd !== 'room_git_status' || id !== room) throw Error('Wrong call'); bReads++; return pendingB; }};
+
+const reports = [];
+const root = createRoot(document.querySelector('#root'));
+const mount = (host, backend, tag) => flushSync(() => root.render(
+  React.createElement(PhoneThreadGit, {key:host+'|'+room, cacheKey:host+'|'+room, backend, room, onReceipt:seq => reports.push([tag, seq])})));
+const until = async (check, what) => { for (let i = 0; i < 200; i++) { if (check()) return; await new Promise(r => setTimeout(r, 20)); } throw Error('Timed out: '+what); };
+
+async function run() {
+  mount('host-a', hostA, 'a');
+  await until(() => reports.some(([t, s]) => t === 'a' && s === 1), 'host A reports reply 1');
+  mount('host-b', hostB, 'b');
+  await until(() => bReads > 0, 'host B status request starts');
+  await new Promise(r => setTimeout(r, 200));
+  if (reports.some(([t]) => t === 'b')) throw Error('Host B reported a receipt before its status arrived: '+JSON.stringify(reports));
+  if (document.querySelector('.ph-thread-git')?.textContent.includes('Reviewed abc')) throw Error('Host B shows host A\'s Git state');
+  releaseB(status(null));
+  await until(() => reports.some(([t]) => t === 'b'), 'host B reports');
+  const b = reports.filter(([t]) => t === 'b').map(([, s]) => s);
+  if (b.some(s => s !== null)) throw Error('Host B reported another host\'s reply: '+JSON.stringify(b));
+  // Going back to host A still shows its own cached state at once.
+  const before = reports.length;
+  mount('host-a', hostA, 'a2');
+  await until(() => reports.slice(before).some(([t, s]) => t === 'a2' && s === 1), 'host A cache');
+}
+run().then(() => document.querySelector('#result').textContent = 'PASS', e => document.querySelector('#result').textContent = 'FAIL '+e.message);
+</script>
