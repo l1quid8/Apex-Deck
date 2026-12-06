@@ -8077,6 +8077,20 @@ done
             .filter(|m| m["speaker"]["id"] == who).map(|m| m["text"].as_str().unwrap().to_owned()).collect()
     }
 
+    /// Wait out the delivery attempt Deck starts when the command exits and
+    /// hold the slot, so no attempt runs while the test changes the thread.
+    #[cfg(unix)]
+    fn hold_delivery<'a>(t: &'a ShipThread, id: &str) -> crate::command_wake::Claim<'a> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(claim) = t.host.command_wake.claim(id) {
+                return claim;
+            }
+            assert!(std::time::Instant::now() < deadline, "a delivery attempt never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn run_in_background(t: &ShipThread, script: &str) -> String {
         let argv = vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()];
         let _enter = t.runtime.enter();
@@ -8161,8 +8175,10 @@ done
         let id = t.host.command_wake.pending()[0].id.clone();
         t.runtime.block_on(t.host.deliver_command_result(&id));
         assert!(t.notes().is_empty(), "held while the thread is busy");
+        let hold = hold_delivery(&t, &id);
         t.host.room_stop("r".into(), Some(ParticipantId::new("a")));
         drop(busy);
+        drop(hold);
         t.runtime.block_on(t.host.deliver_command_result(&id));
         let notes = t.notes();
         assert_eq!(notes.len(), 1, "{notes:?}");
@@ -8183,12 +8199,14 @@ done
             t.until(|| t.host.command_wake.pending().len() == 1);
             let id = t.host.command_wake.pending()[0].id.clone();
             t.runtime.block_on(t.host.deliver_command_result(&id));
+            let hold = hold_delivery(&t, &id);
             drop(busy);
             if trash {
                 t.host.room_set_trashed("r".into(), true).unwrap();
             } else {
                 t.host.chat_update_meta("r".into(), None, Some(true), None).unwrap();
             }
+            drop(hold);
             t.runtime.block_on(t.host.deliver_command_result(&id));
             assert!(t.notes().is_empty(), "trash={trash}: {:?}", t.notes());
             assert!(replies_from(&t, "a").is_empty());
