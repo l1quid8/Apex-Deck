@@ -95,8 +95,12 @@ export function decideFrameNavigation({ url, isMainFrame, isTopLevelSubframe, ui
 
 /** Whether `will-navigate` on a Deck main frame should open the target URL in
  *  the external browser after blocking in-window navigation. Never forwards
- *  navigation attempts initiated by a cross-origin child frame. */
-export function allowMainNavigationExternal({ url, initiator, uiOrigins }) {
+ *  navigation attempts initiated by a cross-origin or child frame.
+ *
+ *  In Electron, `event.initiator` is `WebFrameMain | null | undefined`, not a
+ *  string; verify both frame identity (`mainFrame`, `parent === null`) and the
+ *  initiating frame's URL origin. */
+export function allowMainNavigationExternal({ url, initiator, mainFrame, uiOrigins }) {
   if (uiOrigins.has(originOf(url))) return false;
   try {
     const parsed = new URL(url);
@@ -104,10 +108,16 @@ export function allowMainNavigationExternal({ url, initiator, uiOrigins }) {
   } catch {
     return false;
   }
-  if (typeof initiator === 'string' && initiator.length > 0) {
-    return uiOrigins.has(originOf(initiator));
+  if (initiator == null) return true;
+  if (typeof initiator === 'string') {
+    return initiator.length === 0 || uiOrigins.has(originOf(initiator));
   }
-  return true;
+  if (typeof initiator === 'object') {
+    if (mainFrame != null && initiator !== mainFrame) return false;
+    if (initiator.parent != null) return false;
+    return typeof initiator.url === 'string' && uiOrigins.has(originOf(initiator.url));
+  }
+  return false;
 }
 
 /** Return the Referer header value to inject when Electron's app:// origin

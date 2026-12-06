@@ -1049,14 +1049,15 @@ function guardDeckWebContents(contents) {
   contents.on('will-navigate', (event, url) => {
     if (UI_ORIGINS.has(originOf(url))) return;
     event.preventDefault();
-    if (allowMainNavigationExternal({ url, initiator: event.initiator, uiOrigins: UI_ORIGINS })) {
+    if (allowMainNavigationExternal({ url, initiator: event.initiator, mainFrame: contents.mainFrame, uiOrigins: UI_ORIGINS })) {
       openExternally(url);
     }
   });
   contents.on('will-frame-navigate', (details) => {
+    if (details.isMainFrame) return;
     const decision = decideFrameNavigation({
       url: details.url,
-      isMainFrame: details.isMainFrame,
+      isMainFrame: false,
       isTopLevelSubframe: details.frame?.parent === contents.mainFrame,
       uiOrigins: UI_ORIGINS,
     });

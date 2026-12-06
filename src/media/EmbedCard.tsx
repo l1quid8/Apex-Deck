@@ -24,9 +24,14 @@ export function EmbedCard({
   const contextTitle = useContext(EmbedTitleContext);
   const [loaded, setLoaded] = useState(false);
   const embed = resolveProvider(url);
-  const playable = useRef({ pause() {} });
+  const playable = useRef({
+    pause() {
+      setLoaded(false);
+    },
+  });
 
   useEffect(() => {
+    releasePlayback(playable.current);
     setLoaded(false);
   }, [url]);
 

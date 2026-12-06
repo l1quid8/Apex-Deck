@@ -38,10 +38,12 @@ function makeHarness() {
   const linkedCode = compileTsx('../src/media/LinkedMedia.tsx');
   const states = [];
   const refs = [];
-  const cleanups = [];
+  const effectDeps = [];
+  const effectCleanups = [];
   const contextValues = new Map();
   let stateCursor = 0;
   let refCursor = 0;
+  let effectCursor = 0;
 
   const createContext = (defaultValue) => ({
     defaultValue,
@@ -61,9 +63,15 @@ function makeHarness() {
     if (!(idx in refs)) refs[idx] = { current: initial };
     return refs[idx];
   };
-  const useEffect = (fn) => {
-    const cleanup = fn();
-    if (typeof cleanup === 'function') cleanups.push(cleanup);
+  const useEffect = (fn, deps) => {
+    const idx = effectCursor++;
+    const prev = effectDeps[idx];
+    const changed = !deps || !prev || deps.length !== prev.length || deps.some((d, i) => !Object.is(d, prev[i]));
+    if (changed) {
+      if (typeof effectCleanups[idx] === 'function') effectCleanups[idx]();
+      effectDeps[idx] = deps;
+      effectCleanups[idx] = fn();
+    }
   };
   const useMemo = (fn) => fn();
   const useContext = (ctx) => (contextValues.has(ctx) ? contextValues.get(ctx) : ctx.defaultValue);
@@ -80,8 +88,13 @@ function makeHarness() {
     `${linkedCode}\nreturn { LinkedMedia };`,
   )(React, useContext, useMemo, useState, EmbedTitleContext, mediaKey, messageMediaLinks, MediaPinContext, MediaView);
 
-  const resetCursors = () => { stateCursor = 0; refCursor = 0; };
-  const unmount = () => { while (cleanups.length) cleanups.pop()(); };
+  const resetCursors = () => { stateCursor = 0; refCursor = 0; effectCursor = 0; };
+  const unmount = () => {
+    for (let i = 0; i < effectCleanups.length; i++) {
+      if (typeof effectCleanups[i] === 'function') effectCleanups[i]();
+      effectCleanups[i] = undefined;
+    }
+  };
   return { EmbedCard, EmbedTitleContext, LinkedMedia, MediaPinContext, contextValues, resetCursors, unmount };
 }
 
@@ -128,6 +141,33 @@ test('EmbedCard is click-to-load, pauses other playback, uses strict sandbox and
 
     const openAfter = findAll(expanded, (n) => n.type === 'button' && n.children.includes('Open'))[0];
     assert.ok(openAfter, 'Open action stays available after loading');
+
+    // Starting another player (e.g. an mp3 or host video) unloads the embed frame
+    const nextPaused = [];
+    const nextPlayer = { pause: () => nextPaused.push('next') };
+    claimPlayback(nextPlayer);
+
+    h.resetCursors();
+    const afterOtherStarted = h.EmbedCard({
+      url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      title: 'Demo video',
+      onOpenLink: (u) => opened.push(u),
+    });
+    assert.equal(findAll(afterOtherStarted, (n) => n.type === 'iframe').length, 0, 'embed unloads when another player claims playback');
+
+    // Tapping Play again pauses the other player and reloads the iframe
+    const reTrigger = findAll(afterOtherStarted, (n) => n.type === 'button' && n.props.className === 'media-embed-trigger')[0];
+    assert.ok(reTrigger);
+    reTrigger.props.onClick();
+    assert.deepEqual(nextPaused, ['next'], 're-loading embed pauses the other active player');
+
+    h.resetCursors();
+    const reloaded = h.EmbedCard({
+      url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      title: 'Demo video',
+      onOpenLink: (u) => opened.push(u),
+    });
+    assert.equal(findAll(reloaded, (n) => n.type === 'iframe').length, 1, 'embed reloads after tapping Play again');
   } finally {
     h.unmount();
     releasePlayback(prior);

@@ -109,8 +109,22 @@ test('Electron frame navigation and window-open policies lock down top-level and
   assert.equal(allowWindowOpenExternal({ url: 'https://example.com', referrerUrl: '', uiOrigins: UI_ORIGINS }), true);
   assert.equal(allowWindowOpenExternal({ url: 'file:///etc/passwd', referrerUrl: 'app://deck/', uiOrigins: UI_ORIGINS }), false);
 
+  const mainFrame = { url: 'app://deck/', parent: null };
+  const spotifyFrame = { url: 'https://open.spotify.com/embed/track/4cOdK2wGLETKBW3PvgPWqT', parent: mainFrame };
+  const srcdocChild = { url: '', parent: mainFrame };
+  const foreignFrame = { url: 'https://open.spotify.com/embed/track/4cOdK2wGLETKBW3PvgPWqT', parent: null };
+  const otherFrameWithUiUrl = { url: 'app://deck/', parent: null };
+
+  assert.equal(allowMainNavigationExternal({ url: 'https://evil.example', initiator: spotifyFrame, mainFrame, uiOrigins: UI_ORIGINS }), false);
+  assert.equal(allowMainNavigationExternal({ url: 'https://evil.example', initiator: srcdocChild, mainFrame, uiOrigins: UI_ORIGINS }), false);
+  assert.equal(allowMainNavigationExternal({ url: 'https://evil.example', initiator: foreignFrame, uiOrigins: UI_ORIGINS }), false);
+  assert.equal(allowMainNavigationExternal({ url: 'https://evil.example', initiator: otherFrameWithUiUrl, mainFrame, uiOrigins: UI_ORIGINS }), false);
+  assert.equal(allowMainNavigationExternal({ url: 'https://example.com', initiator: mainFrame, mainFrame, uiOrigins: UI_ORIGINS }), true);
+  assert.equal(allowMainNavigationExternal({ url: 'https://example.com', initiator: null, mainFrame, uiOrigins: UI_ORIGINS }), true);
   assert.equal(allowMainNavigationExternal({ url: 'https://evil.example', initiator: 'https://open.spotify.com', uiOrigins: UI_ORIGINS }), false);
   assert.equal(allowMainNavigationExternal({ url: 'https://example.com', initiator: 'app://deck', uiOrigins: UI_ORIGINS }), true);
+  assert.equal(allowMainNavigationExternal({ url: 'file:///etc/passwd', initiator: mainFrame, mainFrame, uiOrigins: UI_ORIGINS }), false);
+  assert.equal(allowMainNavigationExternal({ url: 'app://deck/other', initiator: mainFrame, mainFrame, uiOrigins: UI_ORIGINS }), false);
 });
 
 test('YouTube embed referer helper supplies an HTTPS referer only for app:// or empty referer on embed paths', () => {
@@ -132,6 +146,10 @@ test('HTML CSP, main process wiring, iOS guard and artifact frame policy stay al
     }
   }
 
+  const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  assert.match(indexHtml, /frame-src[^;]*http:\/\/localhost:\*/);
+  assert.match(indexHtml, /frame-src[^;]*http:\/\/127\.0\.0\.1:\*/);
+
   // Existing artifact frame policy in shared/artifactFrame.mjs must remain offline and untouched
   assert.match(FRAME_POLICY, /default-src 'none'/);
   assert.doesNotMatch(FRAME_POLICY, /https?:|\*/);
@@ -142,6 +160,7 @@ test('HTML CSP, main process wiring, iOS guard and artifact frame policy stay al
   assert.match(mainJs, /will-attach-webview/);
   assert.match(mainJs, /setPermissionCheckHandler/);
   assert.match(mainJs, /isTrustedUiPermissionRequest/);
+  assert.match(mainJs, /allowMainNavigationExternal\(\{\s*url,\s*initiator:\s*event\.initiator,\s*mainFrame:\s*contents\.mainFrame/);
 
   const sceneSwift = fs.readFileSync(path.join(ROOT, 'iphone/App/App/SceneDelegate.swift'), 'utf8');
   assert.match(sceneSwift, /ApexMediaEmbedsPlugin/);
@@ -170,6 +189,7 @@ test('Electron runtime isolates sandboxed provider iframe from preload bridge, t
     import http from 'node:http';
     import path from 'node:path';
     import {
+      allowMainNavigationExternal,
       allowPermissionCheck,
       allowWindowOpenExternal,
       decideFrameNavigation,
@@ -186,10 +206,21 @@ test('Electron runtime isolates sandboxed provider iframe from preload bridge, t
             sandbox="allow-scripts allow-same-origin allow-presentation"
             referrerpolicy="strict-origin-when-cross-origin"
             src="http://127.0.0.1:\${providerPort}/embed"></iframe>
+          <iframe id="top-nav-probe"
+            sandbox="allow-scripts allow-same-origin allow-top-navigation"
+            src="http://127.0.0.1:\${providerPort}/top-nav-probe"></iframe>
         </body></html>\`);
       });
-      const providerServer = http.createServer((_req, res) => {
+      const providerServer = http.createServer((req, res) => {
         res.setHeader('Content-Type', 'text/html');
+        if (req.url === '/top-nav-probe') {
+          res.end(\`<!doctype html><html><body><script>
+            window.__triggerTopNav = () => {
+              window.top.location = 'https://evil.example/from-child';
+            };
+          </script></body></html>\`);
+          return;
+        }
         res.end(\`<!doctype html><html><body><script>
           window.__probe = (async () => {
             const hasBridge = typeof window.apexDeck !== 'undefined';
@@ -216,6 +247,7 @@ test('Electron runtime isolates sandboxed provider iframe from preload bridge, t
       const uiOrigins = new Set(['http://127.0.0.1:' + uiPort]);
 
       const permissionRequests = [];
+      const willNavigateLog = [];
       let externalOpens = 0;
       let win;
 
@@ -249,10 +281,28 @@ test('Electron runtime isolates sandboxed provider iframe from preload bridge, t
         },
       });
       win.webContents.on('will-navigate', (event, url) => {
-        if (!uiOrigins.has(originOf(url))) event.preventDefault();
+        if (uiOrigins.has(originOf(url))) return;
+        event.preventDefault();
+        const allowed = allowMainNavigationExternal({
+          url,
+          initiator: event.initiator,
+          mainFrame: win.webContents.mainFrame,
+          uiOrigins,
+        });
+        willNavigateLog.push({
+          url,
+          initiatorType: event.initiator === null ? 'null' : typeof event.initiator,
+          initiatorUrl: event.initiator?.url ?? null,
+          isMainFrame: event.initiator === win.webContents.mainFrame,
+          allowed,
+        });
+        if (allowed) externalOpens++;
       });
       win.webContents.on('will-frame-navigate', (details) => {
-        if (details.isMainFrame && decideFrameNavigation({ url: details.url, isMainFrame: true, isTopLevelSubframe: false, uiOrigins }) !== 'allow') {
+        if (details.isMainFrame) return;
+        if (originOf(details.url) === 'http://127.0.0.1:' + providerPort) return;
+        const isTopLevelSubframe = details.frame?.parent === win.webContents.mainFrame;
+        if (decideFrameNavigation({ url: details.url, isMainFrame: false, isTopLevelSubframe, uiOrigins }) !== 'allow') {
           details.preventDefault();
         }
       });
@@ -266,20 +316,42 @@ test('Electron runtime isolates sandboxed provider iframe from preload bridge, t
         await win.loadURL('http://127.0.0.1:' + uiPort + '/');
         await new Promise((r) => setTimeout(r, 400));
         const mainHasBridge = await win.webContents.executeJavaScript('window.apexDeck?.secret === "deck-only"');
-        const child = win.webContents.mainFrame.frames[0];
-        if (!child) throw new Error('Expected child frame');
+        const frames = win.webContents.mainFrame.frames;
+        const child = frames.find((f) => f.url.endsWith('/embed'));
+        const topNavChild = frames.find((f) => f.url.endsWith('/top-nav-probe'));
+        if (!child || !topNavChild) throw new Error('Expected both child frames');
         const probe = await child.executeJavaScript('window.__probe');
+
+        // Exercise the second-layer will-navigate initiator guard from a frame that CAN initiate top nav
+        await topNavChild.executeJavaScript('window.__triggerTopNav()');
+        await new Promise((r) => setTimeout(r, 200));
+        const opensAfterChildNav = externalOpens;
+
+        // Exercise a main-frame external navigation (should be prevented in-window, allowed to open externally)
+        await win.webContents.executeJavaScript('window.location.href = "https://example.com/from-main"');
+        await new Promise((r) => setTimeout(r, 200));
+        const opensAfterMainNav = externalOpens;
+
         const finalUrl = win.webContents.getURL();
+        const childNavEvent = willNavigateLog.find((e) => e.url === 'https://evil.example/from-child');
+        const mainNavEvent = willNavigateLog.find((e) => e.url === 'https://example.com/from-main');
         const ok = mainHasBridge
           && probe.hasBridge === false
           && probe.topNavBlocked === true
           && probe.popupNull === true
           && probe.mediaDenied === true
           && probe.parentDomBlocked === true
-          && externalOpens === 0
+          && Boolean(childNavEvent)
+          && childNavEvent.initiatorType === 'object'
+          && childNavEvent.isMainFrame === false
+          && childNavEvent.allowed === false
+          && opensAfterChildNav === 0
+          && Boolean(mainNavEvent)
+          && mainNavEvent.allowed === true
+          && opensAfterMainNav === 1
           && finalUrl === 'http://127.0.0.1:' + uiPort + '/'
           && permissionRequests.every((r) => r.trusted === false);
-        console.log(JSON.stringify({ ok, mainHasBridge, probe, externalOpens, finalUrl, permissionRequests }));
+        console.log(JSON.stringify({ ok, mainHasBridge, probe, opensAfterChildNav, opensAfterMainNav, willNavigateLog, finalUrl, permissionRequests }));
         exitCode = ok ? 0 : 1;
       } catch (error) {
         console.error(error.stack || error);
