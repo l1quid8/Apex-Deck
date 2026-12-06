@@ -545,6 +545,10 @@ pub struct RoomSnapshot {
     #[serde(default, skip_serializing_if = "RoomKind::is_work")]
     pub kind: RoomKind,
     pub participants: Vec<ParticipantConfig>,
+    /// Temporary agent copies in this thread: copy id to the original's id.
+    /// Older builds ignore it and show a copy as an ordinary agent.
+    #[serde(default, rename = "agentCopies", skip_serializing_if = "HashMap::is_empty")]
+    pub agent_copies: HashMap<ParticipantId, ParticipantId>,
     pub transcript: Vec<Message>,
     pub options: RoomOptions,
     #[serde(default)]
@@ -624,11 +628,13 @@ impl RoomSnapshot {
             import_skipped: Vec::new(),
             import_profiles: HashMap::new(),
             kind: self.kind,
-            participants: self.participants.clone(),
+            // Copies belong to the source thread's turns, folders and branches.
+            participants: self.participants.iter().filter(|p| !self.agent_copies.contains_key(&p.id)).cloned().collect(),
+            agent_copies: HashMap::new(),
             transcript: self.transcript[..upto].to_vec(),
             options: self.options,
-            cursors: self.cursors.iter().map(|(id, &seen)| (id.clone(), seen.min(upto))).collect(),
-            last_targets: if upto == self.transcript.len() { self.last_targets.clone() } else { Vec::new() },
+            cursors: self.cursors.iter().filter(|(id, _)| !self.agent_copies.contains_key(*id)).map(|(id, &seen)| (id.clone(), seen.min(upto))).collect(),
+            last_targets: if upto == self.transcript.len() { self.last_targets.iter().filter(|id| !self.agent_copies.contains_key(*id)).cloned().collect() } else { Vec::new() },
             compaction: self.compaction.clone().filter(|c| c.upto <= upto),
             curations: curation::keep_valid(self.curations.clone(), upto),
             pins: self.pins.clone(),
@@ -656,6 +662,8 @@ pub struct Room {
     kind: RoomKind,
     checklists: Checklists,
     roster: Vec<Arc<dyn Participant>>,
+    /// Copy id to original id; see `crate::agent_copies`.
+    agent_copies: HashMap<ParticipantId, ParticipantId>,
     transcript: Vec<Message>,
     /// For each participant, how much of the transcript it has been shown.
     cursors: HashMap<ParticipantId, usize>,
@@ -711,6 +719,7 @@ impl Room {
             import_profiles: self.import_profiles.clone(),
             kind: self.kind,
             participants: self.configs(),
+            agent_copies: self.agent_copies.clone(),
             transcript: self.transcript.clone(),
             options: self.options,
             cursors: self.cursors.clone(),
@@ -745,6 +754,11 @@ impl Room {
             import_profiles: snapshot.import_profiles,
             reply_client_message_id: None,
             kind: snapshot.kind,
+            agent_copies: {
+                let mut copies = snapshot.agent_copies;
+                copies.retain(|copy, _| roster.iter().any(|p| &p.config().id == copy));
+                copies
+            },
             roster,
             curations: curation::keep_valid(snapshot.curations, snapshot.transcript.len()),
             curate_from: 0,
@@ -779,6 +793,7 @@ impl Room {
             reply_client_message_id: None,
             kind: RoomKind::Work,
             roster,
+            agent_copies: HashMap::new(),
             transcript: Vec::new(),
             checklists: Arc::new(Mutex::new(HashMap::new())),
             cursors: HashMap::new(),
@@ -860,6 +875,31 @@ impl Room {
         true
     }
 
+    /// Add a temporary copy of `original` (see `crate::agent_copies`).
+    /// Returns false if the id is taken or the original is not here.
+    pub fn add_agent_copy(&mut self, participant: Arc<dyn Participant>, original: &ParticipantId) -> bool {
+        let id = participant.config().id.clone();
+        if !self.has(original) || self.agent_copies.contains_key(original) || !self.add_participant(participant) {
+            return false;
+        }
+        self.agent_copies.insert(id, original.clone());
+        true
+    }
+
+    /// The original a copy was made from; `None` for an ordinary agent.
+    pub fn copy_of(&self, id: &ParticipantId) -> Option<&ParticipantId> {
+        self.agent_copies.get(id)
+    }
+
+    pub fn is_agent_copy(&self, id: &ParticipantId) -> bool {
+        self.agent_copies.contains_key(id)
+    }
+
+    /// Every copy in this thread: copy id to original id.
+    pub fn agent_copies(&self) -> &HashMap<ParticipantId, ParticipantId> {
+        &self.agent_copies
+    }
+
     /// Find a participant in the room by id.
     pub fn participant(&self, id: &ParticipantId) -> Option<Arc<dyn Participant>> {
         self.roster.iter().find(|p| p.config().id == *id).cloned()
@@ -903,6 +943,7 @@ impl Room {
         let before = self.roster.len();
         self.roster.retain(|p| &p.config().id != id);
         self.import_profiles.remove(id.as_str());
+        self.agent_copies.remove(id);
         self.participant_holds.remove_participant(id);
         self.cursors.remove(id);
         self.checklists.lock().unwrap().remove(id);
@@ -1257,14 +1298,10 @@ impl Room {
         self.roster.iter().any(|p| &p.config().id == id)
     }
 
-    fn all_ids(&self) -> Vec<ParticipantId> {
-        self.roster.iter().map(|p| p.config().id.clone()).collect()
-    }
-
     /// Everyone a message can reach without naming them: all but the bots
     /// that answer only when named.
     fn unnamed_ids(&self) -> Vec<ParticipantId> {
-        self.roster.iter().filter(|p| !p.named_only()).map(|p| p.config().id.clone()).collect()
+        self.roster.iter().filter(|p| !p.named_only() && !self.agent_copies.contains_key(&p.config().id)).map(|p| p.config().id.clone()).collect()
     }
 
     /// Runtime exclusions used by assistant routing; these cannot be inferred from a saved profile.
@@ -1524,7 +1561,7 @@ impl Room {
         let configs = self.configs();
         // A bot that answers only when named is reached only by its handle.
         match parse_mentions(text, &configs) {
-            MentionTarget::Everyone => configs.iter().filter(|c| !self.named_only(&c.id) || crate::names(text, c)).map(|c| c.id.clone()).collect(),
+            MentionTarget::Everyone => configs.iter().filter(|c| !(self.named_only(&c.id) || self.is_agent_copy(&c.id)) || crate::names(text, c)).map(|c| c.id.clone()).collect(),
             MentionTarget::Some(ids) => ids,
             MentionTarget::None => self.untagged_responders(),
         }
@@ -1539,7 +1576,7 @@ impl Room {
             TurnPolicy::Everyone | TurnPolicy::RoundRobin => self.unnamed_ids(),
             TurnPolicy::Mention => {
                 let sticky: Vec<ParticipantId> =
-                    self.last_targets.iter().filter(|id| self.has(id) && !self.named_only(id)).cloned().collect();
+                    self.last_targets.iter().filter(|id| self.has(id) && !self.named_only(id) && !self.is_agent_copy(id)).cloned().collect();
                 if sticky.is_empty() {
                     self.unnamed_ids().into_iter().take(1).collect()
                 } else {
@@ -1700,8 +1737,10 @@ impl Room {
                     on_event(RoomEvent::Passed { id: id.clone() });
                     return Vec::new();
                 }
-                let addressed = match parse_mentions(text, &self.configs()) {
-                    MentionTarget::Everyone => self.all_ids(),
+                let configs = self.configs();
+                let addressed = match parse_mentions(text, &configs) {
+                    // A copy answers only when named, never to @all.
+                    MentionTarget::Everyone => configs.iter().filter(|c| !self.is_agent_copy(&c.id) || crate::names(text, c)).map(|c| c.id.clone()).collect(),
                     MentionTarget::Some(ids) => ids,
                     MentionTarget::None => Vec::new(),
                 };

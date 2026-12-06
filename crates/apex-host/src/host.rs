@@ -173,6 +173,9 @@ pub(crate) mod participant_holds;
 mod pr_watch_runtime;
 mod command_wake_runtime;
 
+#[path = "agent_instances.rs"]
+mod agent_instances;
+
 pub(crate) enum ClientTurn {
     Normal,
     Decision,
@@ -235,6 +238,8 @@ pub struct Host {
     pub(crate) computer: Arc<crate::computer::Computer>,
     pub(crate) fold_queue: Arc<crate::bot_copies::FoldQueue>,
     runner_workers: Mutex<std::collections::HashSet<String>>,
+    /// Copies started for a message that isn't admitted yet; the sweep leaves them.
+    pub(crate) agent_instances: agent_instances::AgentInstances,
     runner_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) runner_service: Arc<Mutex<crate::runner::service::RunnerService>>,
 }
@@ -419,7 +424,7 @@ impl Host {
             steps: Default::default(),
             phone,
             fold_queue,
-            runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(),
+            runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(), agent_instances: Default::default(),
         });
 
         let _ = host.me.set(Arc::downgrade(&host));
@@ -1575,6 +1580,11 @@ impl Host {
         for run in settled_plan_runs {
             self.emit(HostEvent::Room { room: id.clone(), event: RoomEvent::PlanRun { run }, recovery_seq: None });
         }
+        // After a restart, copies with no open work left go.
+        if !snapshot.agent_copies.is_empty() {
+            let (host, room) = (Arc::clone(self), id.clone());
+            self.runtime.spawn(async move { host.sweep_agent_copies(&room).await });
+        }
         Ok(snapshot)
     }
 
@@ -1777,6 +1787,14 @@ impl Host {
             return;
         };
         let sha = receipt.head.clone();
+        // A copy never passes review for its own original or a sibling copy.
+        if kind == Marker::ReviewPassed {
+            let builder = self.thread_git.get(id).ok().flatten().filter(|w| w.head == sha).map(|w| w.builder);
+            if builder.is_some_and(|b| b != by.id.as_str() && Self::agent_family(handle, &b) == Self::agent_family(handle, by.id.as_str())) {
+                self.deck_note_later(id, format!("{}'s review receipt for commit {short} wasn't counted: an agent and its copies can't pass review on each other's work.", by.display_name));
+                return;
+            }
+        }
         // A merge the person approved for one commit, branch and folder doesn't carry over to another.
         let approved = self.thread_git.get(id).ok().flatten().filter(|w| w.pending() && w.relayed_by.is_some());
         let outcome = self.thread_git.record_commit(id, &self.paths.data, by, &receipt, seq);
@@ -1890,6 +1908,8 @@ impl Host {
         if let Err(why) = self.deck_note(room, note).await {
             eprintln!("[apex-deck] could not post the merge note in {room}: {why}");
         }
+        // A copy kept only for its open branch can go now.
+        self.sweep_agent_copies(room).await;
     }
 
     /// Whether `w` merges from its builder's task folder rather than the thread's own.
@@ -1938,6 +1958,7 @@ impl Host {
         self.refuse_moved_chat(id)?;
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
         self.prepare_post_context(id, handle, text, targets.as_deref()).await?;
+        let (targets, copies) = self.recipients_with_copies(id, handle, text, targets, false).await?;
         let (had_prior_human_prompt, participants) = {
             let room = handle.room.lock().await;
             let transcript = room.transcript();
@@ -1959,7 +1980,12 @@ impl Host {
                 }
                 self.publish_committed_post(id, handle, event)
             },
-        ).await?;
+        ).await;
+        let batch = match batch {
+            Ok(batch) => batch,
+            Err(why) => { self.forget_agent_copies(id, handle, copies).await; return Err(why); }
+        };
+        drop(copies);
         if let Some(human_message) = added_human.into_inner().unwrap() {
             crate::thread_titles::on_human_message(self, id, &human_message, had_prior_human_prompt, participants, preferred_targets);
         }
@@ -2042,6 +2068,7 @@ impl Host {
         if let Some(completion) = completion {
             let _ = completion.send(result.clone());
         }
+        self.sweep_agent_copies(id).await;
         result
     }
 
@@ -2222,6 +2249,7 @@ impl Host {
             if handle.deleted.load(Ordering::SeqCst) { return Err("This chat was deleted".into()); }
             let mut saved = checkpoint.clone();
             saved.snapshot.participants = participants.clone();
+            saved.snapshot.agent_copies = room.agent_copies().clone();
             saved.snapshot.untagged_responders = room.untagged_responders();
             saved.snapshot.import_profiles = room.import_profiles().clone();
             self.store.save_room(id, &saved)?;
@@ -2281,11 +2309,12 @@ impl Host {
             }
             self.runner_changed(&id);
         }
+        let (targets, copies) = if known { (targets, Default::default()) } else { self.recipients_with_copies(&id, &handle, &text, targets, voice).await? };
         let preferred_targets = targets.clone().unwrap_or_default();
         let added_human: Mutex<Option<apex_core::Message>> = Mutex::new(None);
         // Acceptance already committed this event. Publishing it must not do
         // a second fallible save and abandon an accepted batch before launch.
-        let (batch, record) = handle.runtime.begin_client_post_keeping_default(&text, targets, request_id.clone(), voice, hops, keep_default, &|snapshot| { check()?; self.commit_client_snapshot(&id, &handle, snapshot) }, &|event| {
+        let admitted = handle.runtime.begin_client_post_keeping_default(&text, targets, request_id.clone(), voice, hops, keep_default, &|snapshot| { check()?; self.commit_client_snapshot(&id, &handle, snapshot) }, &|event| {
             if let RoomEvent::MessageAdded { message } = &event {
                 update_chat_message_meta(&self.store, &id, handle.checkpoint.lock().unwrap().snapshot.kind.is_chat(), message);
                 if matches!(message.speaker, apex_core::Speaker::Human) {
@@ -2296,7 +2325,12 @@ impl Host {
         }).await
             // A move to a Work thread closes this handle between the check
             // above and acceptance; say where the chat went, not "reopen".
-            .map_err(|why| if known { why } else { self.refuse_moved_chat(&id).err().unwrap_or(why) })?;
+            .map_err(|why| if known { why } else { self.refuse_moved_chat(&id).err().unwrap_or(why) });
+        let (batch, record) = match admitted {
+            Ok(admitted) => admitted,
+            Err(why) => { self.forget_agent_copies(&id, &handle, copies).await; return Err(why); }
+        };
+        drop(copies);
         drop(runner_guard);
         if !known {
             if let Some(human_message) = added_human.into_inner().unwrap() {
@@ -3169,12 +3203,15 @@ impl Host {
         if room.participant_holds().get(&participant).is_some_and(|hold| !hold.queue.is_empty()) {
             return Err("Deliver or remove this participant's held messages before removing them.".into());
         }
+        let copies = self.copies_leaving_with(&handle, &room, &participant)?;
         // Bump only once every refusal has passed: a refused removal must not
         // move the revision clients send back as expected_room_revision.
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
-        self.computer.revoke(Some(&id),Some(participant.as_str()));
-        room.remove_participant(&participant);
-        self.tool_inventory.clear_room_agent(&id, participant.as_str());
+        for gone in copies.iter().chain(std::iter::once(&participant)) {
+            self.computer.revoke(Some(&id),Some(gone.as_str()));
+            room.remove_participant(gone);
+            self.tool_inventory.clear_room_agent(&id, gone.as_str());
+        }
         self.commit_removal(&id, &handle, &room)?;
         Ok(())
     }
@@ -4314,14 +4351,27 @@ impl Host {
         )) {
             return Err("A runner owns this thread".into());
         }
-        let batch = handle.runtime.begin_delegation(
+        let kind = handle.checkpoint.lock().unwrap().snapshot.kind;
+        let here = handle.checkpoint.lock().unwrap().snapshot.agent_copies.len();
+        let make_copy = |config: ParticipantConfig| self.build_agent_copy(&room, kind, &handle.context, here, config);
+        let batch = handle.runtime.begin_delegation_with_copies(
             &ParticipantId::new(bot), &turn, &target, &assignment,
             &|snapshot| self.commit_client_snapshot(&room, &handle, snapshot),
             &|event| self.publish_committed_post(&room, &handle, event),
+            Some(&make_copy),
         ).await?;
         if let Some(batch) = batch {
+            // Name the copy that took the job when the target was busy.
+            let snapshot = handle.checkpoint.lock().unwrap().snapshot.clone();
+            let taken = batch.recipients().into_iter().next()
+                .filter(|id| snapshot.agent_copies.contains_key(id))
+                .and_then(|id| {
+                    let copy = snapshot.participants.iter().find(|p| p.id == id)?;
+                    let original = snapshot.participants.iter().find(|p| Some(&p.id) == snapshot.agent_copies.get(&id))?;
+                    Some(format!("@{} (a copy of {})", apex_core::mention_for(copy), original.display_name))
+                });
             self.run_batch_in_background(room, handle.clone(), batch);
-            Ok(format!("Assignment accepted for {target}. You can continue your work."))
+            Ok(format!("Assignment accepted for {}. You can continue your work.", taken.unwrap_or(target)))
         } else {
             Ok(format!("This assignment was already accepted for {target}."))
         }
@@ -8027,6 +8077,20 @@ done
             .filter(|m| m["speaker"]["id"] == who).map(|m| m["text"].as_str().unwrap().to_owned()).collect()
     }
 
+    /// Wait out the delivery attempt Deck starts when the command exits and
+    /// hold the slot, so no attempt runs while the test changes the thread.
+    #[cfg(unix)]
+    fn hold_delivery<'a>(t: &'a ShipThread, id: &str) -> crate::command_wake::Claim<'a> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(claim) = t.host.command_wake.claim(id) {
+                return claim;
+            }
+            assert!(std::time::Instant::now() < deadline, "a delivery attempt never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn run_in_background(t: &ShipThread, script: &str) -> String {
         let argv = vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()];
         let _enter = t.runtime.enter();
@@ -8111,8 +8175,10 @@ done
         let id = t.host.command_wake.pending()[0].id.clone();
         t.runtime.block_on(t.host.deliver_command_result(&id));
         assert!(t.notes().is_empty(), "held while the thread is busy");
+        let hold = hold_delivery(&t, &id);
         t.host.room_stop("r".into(), Some(ParticipantId::new("a")));
         drop(busy);
+        drop(hold);
         t.runtime.block_on(t.host.deliver_command_result(&id));
         let notes = t.notes();
         assert_eq!(notes.len(), 1, "{notes:?}");
@@ -8133,12 +8199,14 @@ done
             t.until(|| t.host.command_wake.pending().len() == 1);
             let id = t.host.command_wake.pending()[0].id.clone();
             t.runtime.block_on(t.host.deliver_command_result(&id));
+            let hold = hold_delivery(&t, &id);
             drop(busy);
             if trash {
                 t.host.room_set_trashed("r".into(), true).unwrap();
             } else {
                 t.host.chat_update_meta("r".into(), None, Some(true), None).unwrap();
             }
+            drop(hold);
             t.runtime.block_on(t.host.deliver_command_result(&id));
             assert!(t.notes().is_empty(), "trash={trash}: {:?}", t.notes());
             assert!(replies_from(&t, "a").is_empty());

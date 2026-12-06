@@ -4,6 +4,7 @@ mod command_turns;
 mod delegation;
 use command_turns::CommandTurns;
 use delegation::{AssignedWorkers, DelegatedAssignment, Delegations};
+pub use delegation::MakeCopy;
 use crate::room::{progress_event, RoomApprover};
 use crate::{
     Access, ApprovalDesk, ChangeRecord, Participant, ParticipantId, Progress, Room, RoomEvent, Speaker,
@@ -178,6 +179,8 @@ impl TurnBatch {
         if self.is_delegated() { None } else { self.client_message_id.as_deref() }
     }
     pub fn is_delegated(&self) -> bool { self.assignment.is_some() }
+    /// Who this batch runs, in order (one id for an assignment).
+    pub fn recipients(&self) -> Vec<ParticipantId> { self.tickets.iter().map(|t| t.id.clone()).collect() }
     /// Host takes this acknowledgment before running a child and sends its
     /// persistence result. Direct core callers acknowledge on provider settlement.
     pub fn take_delegation_completion(&mut self) -> Option<oneshot::Sender<Result<(), String>>> {
