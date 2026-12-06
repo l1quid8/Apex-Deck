@@ -11,6 +11,7 @@ import {PhoneApp} from '/src/phone/PhoneApp.tsx';
 
 const root = createRoot(document.querySelector('#root'));
 const params = new URLSearchParams(location.search);
+const receipt = params.has('receipt');
 const suggestions = params.has('suggestions');
 const writes = [];
 let mode = 'decision_card';
@@ -25,18 +26,25 @@ const decisions = {
 function currentOffer() {
   const card = decisions[decisionKind];
   const visible = card && (mode !== 'off' || decisionKind === 'merging');
-  return {mode, checkout, replySeq:1, decision:visible ? {...card, kind:decisionKind, head:'abc', key:'phone-room/1/'+decisionKind} : null};
+  // With receipts, reply 2 is newest but Deck accepted reply 1's receipt.
+  return {mode, checkout, replySeq:receipt ? 2 : 1, ...(receipt ? {decisionSeq:1} : {}), decision:visible ? {...card, kind:decisionKind, head:'abc', key:'phone-room/1/'+decisionKind} : null};
 }
 const transcript = [
   {seq:0, speaker:{kind:'human'}, text:'Fix the sticky alert.'},
   {seq:1, speaker:{kind:'bot',id:'builder'}, text:'The alert now clears after eight seconds.\nDeck asks: Add diagnostic logging? | Add logging'}
 ];
 const reviewerPicker = params.has('reviewerPicker');
+// Deck accepted the first reply's receipt; the newer reply's short id matched nothing.
+const receiptTranscript = [
+  {seq:0, speaker:{kind:'human'}, text:'Fix the sticky alert.'},
+  {seq:1, speaker:{kind:'bot',id:'builder'}, text:'The alert now clears after eight seconds.\nDeck built 45e28cc.'},
+  {seq:2, speaker:{kind:'bot',id:'builder'}, text:'And the old one.\nDeck built 0000000'},
+];
 let reviewRoom = null;
 let reads = 0;
 let failNextRead = false;
 let failNextWrite = false;
-let workflow = {head:'abc', reviewer:'reviewer', phase:'ready', detail:'Reviewed abc', pushed:false};
+let workflow = {head:'abc', reviewer:'reviewer', phase:'ready', detail:'Reviewed abc', pushed:false, ...(receipt ? {receipt_seq:1} : {})};
 const state = () => ({root:'/fixture', branch:'fix/alert', originRepo:'test/repo', head:'abc', ahead:1, files:[], workflow:{...checkout,...workflow}});
 const backend = {async call(cmd, {id, action}) {
   if (id !== 'phone-room') throw Error('Wrong thread');
@@ -95,7 +103,7 @@ window.WebSocket = class extends EventTarget {
       if (cmd === 'chat_list') response = {id,ok:{rooms:reviewRoom ? [reviewRoom] : []}};
     }
     if (cmd === 'session_load') response = {id,ok:session};
-    if (cmd === 'room_state') response = {id,ok:{active:[],approvals:[],next_steps:suggestions ? {id:'builder',pending:false,steps:[{label:'Add logging',prompt:'Add diagnostic logging.'},{label:'Blue',prompt:'I prefer blue.'},{label:'Red',prompt:'I prefer red.'}]} : null,snapshot:{participants:[],transcript:suggestions ? transcript : [],options:{policy:'mention',max_bot_hops:3}}}};
+    if (cmd === 'room_state') response = {id,ok:{active:[],approvals:[],next_steps:suggestions ? {id:'builder',pending:false,steps:[{label:'Add logging',prompt:'Add diagnostic logging.'},{label:'Blue',prompt:'I prefer blue.'},{label:'Red',prompt:'I prefer red.'}]} : null,snapshot:{participants:[],transcript:receipt ? receiptTranscript : suggestions ? transcript : [],options:{policy:'mention',max_bot_hops:3}}}};
     if (cmd === 'room_reply_decision' && args.id === 'phone-room') response = {id,ok:currentOffer()};
     if (cmd === 'room_reply_decision_dismiss' && args.key === currentOffer().decision?.key) {
       decisionKind = null;
@@ -232,6 +240,38 @@ async function runSuggestions() {
   await wait(() => !card() && !list());
   if (writes.join(',') !== 'merge_ready,cancel_merge,fix_checks,room_post_to,cancel_merge') throw Error('Unexpected writes '+writes);
 }
+async function runReceipt() {
+  root.render(React.createElement(PhoneApp));
+  await mount();
+  const actions = () => document.querySelector('.ph-thread-git');
+  await wait(() => actions()?.closest('[data-seq="1"]') && button('Push'));
+  if (document.querySelector('[data-seq="2"] .ph-thread-git')) throw Error('A rejected newer reply took the Git actions');
+  for (const seq of ['1', '2']) {
+    const text = document.querySelector(`[data-seq="${seq}"] .ph-md`)?.innerText ?? '';
+    if (text.includes('Deck built')) throw Error('Receipt line shown on reply ' + seq);
+  }
+  // With no accepted receipt, the actions sit after the thread as before.
+  delete workflow.receipt_seq;
+  await leave(); await mount();
+  await wait(() => actions() && !actions().closest('[data-seq]'));
+}
+async function runReceiptSuggestions() {
+  // Current daemons: reply suggestions on, so the merge card (not the legacy panel) carries Git actions.
+  root.render(React.createElement(PhoneApp));
+  await mount();
+  const card = () => document.querySelector('.reply-decision');
+  await wait(() => card() && button('Merge to main'));
+  if (!card().closest('[data-seq="1"]')) throw Error('The merge card is not under the accepted reply');
+  if (document.querySelector('[data-seq="2"] .reply-decision')) throw Error('A rejected newer reply took the merge card');
+  if (document.querySelectorAll('.reply-decision').length !== 1 || document.querySelector('.ph-thread-git')) throw Error('Expected only the merge card');
+  for (const seq of ['1', '2']) {
+    const text = document.querySelector(`[data-seq="${seq}"] .ph-md`)?.innerText ?? '';
+    if (text.includes('Deck built')) throw Error('Receipt line shown on reply ' + seq);
+  }
+  await click('Merge to main');
+  await wait(() => card()?.closest('[data-seq="1"]') && button('Cancel'));
+  if (writes.join(',') !== 'merge_ready') throw Error('Unexpected writes ' + writes);
+}
 async function runReviewerPicker() {
   root.render(React.createElement(PhoneApp));
   const more = () => document.querySelector('button[aria-label^="More"]');
@@ -245,5 +285,5 @@ async function runReviewerPicker() {
   await click('Open thread ↗');
   await wait(() => document.querySelector('button[aria-label="Back to Threads"]') && document.body.innerText.includes('PR #42 · Negron'));
 }
-(reviewerPicker ? runReviewerPicker() : suggestions ? runSuggestions() : run()).then(() => result.textContent=params.has('preview')?'':'PASS', e => result.textContent='FAIL '+e.message);
+(reviewerPicker ? runReviewerPicker() : receipt && suggestions ? runReceiptSuggestions() : receipt ? runReceipt() : suggestions ? runSuggestions() : run()).then(() => result.textContent=params.has('preview')?'':'PASS', e => result.textContent='FAIL '+e.message);
 </script>

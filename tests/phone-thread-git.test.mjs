@@ -7,17 +7,20 @@ import electron from 'electron';
 import {createServer} from 'vite';
 import {runElectronScenario} from './helpers/electron-test.mjs';
 
-for (const [name, query] of [
+for (const [name, query, page = 'phone-thread-git.html'] of [
   ['phone opens a newly dispatched dedicated Work review from More', '?reviewerPicker'],
   ['phone Git controls recover a pending wait on reopen, cancel, and request a fix once', ''],
   ['phone reply suggestions share the Host setting, decisions, and active merge across modes', '?suggestions'],
   ['phone agent suggestions work on connections without native Git actions', '?suggestions&textOnly'],
+  ['phone Git actions sit under the reply whose receipt Deck accepted', '?receipt'],
+  ['phone merge card sits under the accepted reply with reply suggestions and Git on', '?receipt&suggestions'],
+  ['phone Git state is not shared between two hosts with the same room id', '', 'phone-thread-git-hosts.html'],
 ]) test(name, {timeout:90000}, async () => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'phone-thread-git-'));
   const server = await createServer({cacheDir:path.join(temp,'cache'), server:{port:0}, logLevel:'error'});
   try {
     await server.listen();
-    const url = new URL('/tests/fixtures/phone-thread-git.html'+query, server.resolvedUrls.local[0]);
+    const url = new URL('/tests/fixtures/'+page+query, server.resolvedUrls.local[0]);
     const main = path.join(temp, 'main.cjs');
     await fs.writeFile(main, `
       const {app, BrowserWindow} = require('electron');

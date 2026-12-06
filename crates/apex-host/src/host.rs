@@ -1711,7 +1711,7 @@ impl Host {
                 return;
             }
             if let (true, Some((by, plan, message)), Some(cwd)) = (allow_receipts, receipt, &handle.context.cwd) {
-                self.receive_receipt(id, handle, cwd, &by, plan, &message.text);
+                self.receive_receipt(id, handle, cwd, &by, plan, &message.text, Some(message.seq as u64));
             }
         }
     }
@@ -1733,25 +1733,62 @@ impl Host {
 
     /// A `Deck built`, `Deck ship` or `Deck review passed` line ending `by`'s
     /// reply. `plan_at_start`: Plan was on when the turn began.
-    fn receive_receipt(&self, id: &str, handle: &RoomHandle, cwd: &Path, by: &ParticipantConfig, plan_at_start: bool, text: &str) {
-        use crate::thread_git::{Marker, RecordOutcome};
-        let Some((kind, sha)) = crate::thread_git::marker(text) else { return };
-        // A merge the person approved for one commit doesn't carry over to the next.
-        let approved = self.thread_git.get(id).ok().flatten().filter(|w| w.pending() && w.relayed_by.is_some() && w.head != sha);
-        let mut outcome = Ok(RecordOutcome::Ignored);
+    #[allow(clippy::too_many_arguments)]
+    fn receive_receipt(&self, id: &str, handle: &RoomHandle, cwd: &Path, by: &ParticipantConfig, plan_at_start: bool, text: &str, seq: Option<u64>) {
+        use crate::thread_git::{Marker, RecordOutcome, WorkflowKey};
+        let Some((kind, written)) = crate::thread_git::marker(text) else { return };
+        let short = written.get(..8).unwrap_or(written).to_ascii_lowercase();
+        // Resolve the written id in every folder first. It must name exactly
+        // one task-branch checkout's HEAD; otherwise nothing is recorded.
+        let mut found: Vec<crate::thread_git::ReceiptCommit> = Vec::new();
+        let mut unreadable = None;
         for folder in self.receipt_folders(id, &by.id, cwd) {
-            outcome = self.thread_git.record(id, &self.paths.data, &folder, by, text);
-            if !matches!(outcome, Ok(RecordOutcome::Ignored)) { break; }
+            match crate::thread_git::resolve_receipt(&self.paths.data, &folder, text) {
+                Ok(Some(receipt)) => if !found.contains(&receipt) { found.push(receipt) },
+                Ok(None) => {}
+                Err(why) => { unreadable.get_or_insert(why); }
+            }
         }
-        if let Some(old) = approved.filter(|old| self.thread_git.get(id).ok().flatten().is_some_and(|now| now.head != old.head)) {
+        let on_main = found.iter().any(|r| r.branch == "main" || r.branch == "master");
+        found.retain(|r| r.branch != "main" && r.branch != "master");
+        if found.len() > 1 {
+            let branches = found.iter().map(|r| r.branch.as_str()).collect::<Vec<_>>().join(" and ");
+            self.deck_note_later(id, format!("Deck didn't accept {}'s receipt for commit {short}: it matches the newest commit in more than one folder ({branches}). Nothing changed; write the full commit id from the folder you mean.", by.display_name));
+            return;
+        }
+        let Some(receipt) = found.pop() else {
+            let why = match unreadable {
+                Some(why) => format!("Git couldn't read the folder ({}).", why.trim().trim_end_matches('.')),
+                None if on_main => "that commit is on main, not a task branch.".to_string(),
+                None => format!("it isn't the newest commit in {}'s folder.", by.display_name),
+            };
+            self.deck_note_later(id, format!("Deck didn't accept {}'s receipt for commit {short}: {why} Nothing changed.", by.display_name));
+            return;
+        };
+        let sha = receipt.head.clone();
+        // A merge the person approved for one commit, branch and folder doesn't carry over to another.
+        let approved = self.thread_git.get(id).ok().flatten().filter(|w| w.pending() && w.relayed_by.is_some());
+        let outcome = self.thread_git.record_commit(id, &self.paths.data, by, &receipt, seq);
+        if let Some(old) = approved.filter(|old| self.thread_git.get(id).ok().flatten().is_some_and(|now| !WorkflowKey::of(old).names_commit(&now))) {
             let what = old.pr.map(|pr| format!("PR #{pr}")).unwrap_or_else(|| old.branch.clone());
             let note = format!("{what} has a new commit, so your go-ahead for {} no longer applies. Nothing was merged.", old.head.get(..8).unwrap_or(&old.head));
             self.ship_report(&old, &note);
             self.deck_note_later(id, note);
         }
         match outcome {
-            Err(why) => eprintln!("[apex-deck] thread Git receipt: {why}"),
-            Ok(RecordOutcome::Ignored) => {}
+            Err(why) => {
+                eprintln!("[apex-deck] thread Git receipt: {why}");
+                self.deck_note_later(id, format!("Deck didn't accept {}'s receipt for commit {short}: {} Nothing changed.", by.display_name, why.trim().trim_end_matches('.').to_owned() + "."));
+            }
+            Ok(RecordOutcome::Ignored) => {
+                self.deck_note_later(id, format!("Deck didn't accept {}'s receipt for commit {short}: that commit is on main, not a task branch. Nothing changed.", by.display_name));
+            }
+            Ok(RecordOutcome::Moved) => {
+                self.deck_note_later(id, format!("Deck didn't accept {}'s receipt for commit {short}: the folder changed while Deck was reading it. Nothing changed; end a reply with the receipt again.", by.display_name));
+            }
+            Ok(RecordOutcome::ReviewUnmatched) => {
+                self.deck_note_later(id, format!("{}'s review receipt for commit {short} doesn't match the commit waiting to merge, so it wasn't counted.", by.display_name));
+            }
             Ok(RecordOutcome::BusyOther { other }) => {
                 let name = |id: &str| handle.checkpoint.lock().unwrap().snapshot.participants.iter().find(|p| p.id.as_str() == id).map(|p| p.display_name.clone()).unwrap_or_else(|| id.to_owned());
                 self.deck_note_later(id, format!("Deck merges one pull request per thread at a time, and {}'s is in progress. {}, end a reply with your Deck ship or Deck built line again after it lands.", name(&other), by.display_name));
@@ -1769,7 +1806,7 @@ impl Host {
                 };
                 if !armed {
                     self.deck_note_later(id, crate::thread_git::ship::NOT_SAID.into());
-                } else if let Err(why) = self.thread_git.ship(id, by.id.as_str(), sha) {
+                } else if let Err(why) = self.thread_git.ship(id, by.id.as_str(), &sha) {
                     eprintln!("[apex-deck] Deck ship: {why}");
                 }
             }
@@ -4458,7 +4495,10 @@ impl Host {
         let checkout = workflow.as_ref().map(|w| serde_json::json!({
             "repo": w.repo, "branch": w.branch, "root": w.root, "generation": w.generation,
         }));
-        Ok(serde_json::json!({ "mode": mode, "replySeq": last.as_ref().map(|(seq, _, _)| seq),
+        let newest = last.as_ref().map(|(seq, _, _)| *seq as u64);
+        // Freshness is checked against replySeq; placement uses decisionSeq.
+        let at = crate::reply_suggestions::decision_seq(decision.as_ref(), workflow.as_ref(), newest);
+        Ok(serde_json::json!({ "mode": mode, "replySeq": newest, "decisionSeq": at,
             "checkout": checkout, "decision": decision }))
     }
 
@@ -7846,7 +7886,7 @@ done
             git(&folder, &["commit", "--allow-empty", "-qm", &format!("{name}: {owner}'s fix")]);
             shas.insert(owner.to_string(), git(&folder, &["rev-parse", "HEAD"]));
         }
-        let fill = |line: &str| shas.iter().fold(line.to_string(), |line, (who, sha)| line.replace(&if who == "base" { "{base}".to_string() } else { format!("{{sha:{who}}}") }, sha));
+        let fill = |line: &str| shas.iter().fold(line.to_string(), |line, (who, sha)| line.replace(&if who == "base" { "{base}".to_string() } else { format!("{{sha:{who}}}") }, sha).replace(&format!("{{short:{who}}}"), &sha[..7].to_ascii_uppercase()));
         let configs = agents.iter().map(|(id, access, lines)| {
             let lines: Vec<String> = lines.iter().map(|l| fill(l)).collect();
             let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
@@ -8086,6 +8126,76 @@ done
         t.finish();
     }
 
+    /// The seq of the reply whose text begins `start`.
+    fn reply_seq(t: &ShipThread, start: &str) -> u64 {
+        let state = t.host.room_state("r".into()).unwrap();
+        state["snapshot"]["transcript"].as_array().unwrap().iter()
+            .find(|m| m["text"].as_str().is_some_and(|text| text.starts_with(start)))
+            .and_then(|m| m["seq"].as_u64()).expect(start)
+    }
+
+    #[test]
+    fn a_short_receipt_names_the_full_commit_and_its_reply_gets_the_card() {
+        let t = ship_thread("receipt-short", &["a"], &[("a", apex_core::Access::Full, &["Fixed it.\nDeck built {short:a}.", "Old one.\nDeck built 0000000"])]);
+        t.say("a", "@a fix the alert");
+        let w = t.workflow().expect("the short receipt is recorded");
+        assert_eq!(w.head, t.sha("a"), "the full commit id is saved");
+        let fixed = reply_seq(&t, "Fixed it.");
+        assert_eq!(w.receipt_seq, Some(fixed));
+        assert!(t.notes().is_empty(), "{:?}", t.notes());
+        // A receipt Deck can't match says why, and the card stays on the reply it accepted.
+        t.say("a", "@a and the old commit?");
+        t.until(|| t.notes() == vec!["Deck didn't accept a's receipt for commit 0000000: it isn't the newest commit in a's folder. Nothing changed.".to_string()]);
+        let after = t.workflow().unwrap();
+        assert_eq!((after.head.as_str(), after.receipt_seq), (t.sha("a"), Some(fixed)));
+        t.finish();
+    }
+
+    #[test]
+    fn a_short_receipt_for_the_approved_commit_keeps_the_go_ahead() {
+        use crate::thread_git::Phase;
+        let t = ship_thread("receipt-short-approved", &["a"], &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}", "Again.\nDeck built {short:a}"])]);
+        t.say("a", "@a fix the alert");
+        let mut approved = t.workflow().unwrap();
+        approved.phase = Phase::Checks;
+        approved.pr = Some(9006);
+        approved.relayed_by = Some("alfred".into());
+        t.host.thread_git.put("r", approved.clone()).unwrap();
+        t.say("a", "@a say it again");
+        assert!(t.notes().is_empty(), "{:?}", t.notes());
+        // The merge worker may move the approved merge along meanwhile; the receipt changes none of this.
+        let now = t.workflow().unwrap();
+        assert_eq!((now.head.as_str(), now.branch.as_str(), now.root.as_str(), now.relayed_by.as_deref(), now.receipt_seq, now.generation),
+            (approved.head.as_str(), approved.branch.as_str(), approved.root.as_str(), Some("alfred"), approved.receipt_seq, approved.generation));
+        t.finish();
+    }
+
+    #[test]
+    fn a_short_ship_receipt_merges_the_full_commit() {
+        let t = ship_thread("ship-short", &["a"], &[("a", apex_core::Access::Full, &["Shipped.\nDeck ship {short:a}."])]);
+        t.say("a", "@a fix it, ship it");
+        let w = t.workflow().expect("the short receipt is recorded");
+        assert_eq!((w.head.as_str(), w.phase), (t.sha("a"), crate::thread_git::Phase::Preparing), "ship asks for the full commit");
+        assert!(t.notes().is_empty(), "{:?}", t.notes());
+        t.finish();
+    }
+
+    #[test]
+    fn a_receipt_two_task_checkouts_share_records_nothing() {
+        use crate::task_branches::fixture::git;
+        let t = ship_thread("receipt-twins", &["a"], &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}"])]);
+        // The thread's own folder sits on another task branch at the same commit.
+        git(t.repo.root(), &["checkout", "-q", "-b", "fix/twin", t.sha("a")]);
+        t.say("a", "@a fix the alert");
+        assert_eq!(t.workflow(), None, "folder order doesn't pick one");
+        let short = &t.sha("a")[..8];
+        t.until(|| t.notes().len() == 1);
+        let note = &t.notes()[0];
+        assert!(note.starts_with(&format!("Deck didn't accept a's receipt for commit {short}: it matches the newest commit in more than one folder")), "{note}");
+        assert!(note.contains("fix/a") && note.contains("fix/twin"), "{note}");
+        t.finish();
+    }
+
     #[test]
     fn ship_needs_the_persons_words() {
         let shipped = "Fixed it.\nDeck ship {sha:a}";
@@ -8273,7 +8383,9 @@ done
         let t = ship_thread("ship-stale", &["a"], &[("a", apex_core::Access::Full, &["Shipped.\nDeck ship {base}"])]);
         t.say("a", "@a ship it");
         assert_eq!(t.workflow(), None);
-        assert!(t.notes().is_empty());
+        // The receipt line is hidden on screen, so Deck says why nothing happened.
+        let short = &t.sha("base")[..8];
+        t.until(|| t.notes() == vec![format!("Deck didn't accept a's receipt for commit {short}: that commit is on main, not a task branch. Nothing changed.")]);
         t.finish();
     }
 

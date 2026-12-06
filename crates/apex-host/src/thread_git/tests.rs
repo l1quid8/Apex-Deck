@@ -646,8 +646,69 @@ fn the_marker_reads_built_ship_and_review_lines() {
     assert_eq!(marker(&format!("Done.\nDeck built {sha}")), Some((Marker::Built, sha.as_str())));
     assert_eq!(marker(&format!("Done.\nDeck ship {sha}\n")), Some((Marker::Ship, sha.as_str())));
     assert_eq!(marker(&format!("Deck review passed {sha}")), Some((Marker::ReviewPassed, sha.as_str())));
-    assert_eq!(marker(&format!("Deck ship {}", &sha[..39])), None);
     assert_eq!(marker(&format!("Deck ship {sha}\nmore")), None, "only the last line");
+    // Short and uppercase ids, and a closing period, as agents sometimes write them.
+    assert_eq!(marker("Deck built 45e28cc."), Some((Marker::Built, "45e28cc")));
+    assert_eq!(marker("Done.\nDeck ship 45E28CC  \n"), Some((Marker::Ship, "45E28CC")));
+    assert_eq!(marker(&format!("Deck ship {}", &sha[..39])), Some((Marker::Ship, &sha[..39])));
+    for refused in ["Deck built 45e28c", "Deck built 45e28cg", "Deck built 45e28cc..", &format!("Deck built {sha}d")] {
+        assert_eq!(marker(refused), None, "{refused}");
+    }
+}
+
+#[test]
+fn a_short_receipt_must_name_head_and_records_the_full_id() {
+    let f = Fixture::new();
+    let first = f.git(&["rev-parse", "HEAD"]);
+    f.git(&["commit", "--allow-empty", "-qm", "second"]);
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let by = serde_json::from_value(serde_json::json!({"id":"builder","display_name":"builder","backend":{"kind":"agent","tool":"claude_code","model":null}})).unwrap();
+    let record = |text: &str, seq| match resolve_receipt(f.data.path(), f.checkout.path(), text).unwrap() {
+        Some(receipt) => f.store.record_commit("r", f.data.path(), &by, &receipt, seq).unwrap(),
+        None => RecordOutcome::Ignored,
+    };
+    assert_eq!(record(&format!("Deck built {}", &first[..7]), Some(3)), RecordOutcome::Ignored, "not the newest commit");
+    assert_eq!(f.store.get("r").unwrap(), None);
+    // A receipt resolved before the folder moved on records nothing.
+    let stale = resolve_receipt(f.data.path(), f.checkout.path(), &format!("Deck built {}", &head[..7])).unwrap().unwrap();
+    assert_eq!(stale.head, head);
+    f.git(&["commit", "--allow-empty", "-qm", "third"]);
+    assert_eq!(f.store.record_commit("r", f.data.path(), &by, &stale, Some(4)).unwrap(), RecordOutcome::Moved);
+    assert_eq!(f.store.get("r").unwrap(), None);
+    f.git(&["reset", "-q", "--hard", &head]);
+    assert_eq!(record(&format!("Deck built {}.", head[..9].to_ascii_uppercase()), Some(5)), RecordOutcome::Recorded);
+    let w = f.store.get("r").unwrap().unwrap();
+    assert_eq!((w.head.as_str(), w.receipt_seq), (head.as_str(), Some(5)));
+    // Repeating the receipt later moves the card to the newer reply.
+    assert_eq!(record(&format!("Deck built {head}"), Some(8)), RecordOutcome::Recorded);
+    assert_eq!(f.store.get("r").unwrap().unwrap().receipt_seq, Some(8));
+}
+
+#[test]
+fn a_review_receipt_for_another_commit_is_reported() {
+    let f = Fixture::new();
+    f.mark("builder", "model-a", true);
+    let by = serde_json::from_value(serde_json::json!({"id":"reviewer","display_name":"reviewer","backend":{"kind":"agent","tool":"claude_code","model":null}})).unwrap();
+    f.git(&["commit", "--allow-empty", "-qm", "unreviewed"]);
+    let text = format!("Deck review passed {}", f.git(&["rev-parse", "HEAD"]));
+    assert_eq!(f.store.record("r", f.data.path(), f.checkout.path(), &by, &text).unwrap(), RecordOutcome::ReviewUnmatched);
+    assert!(f.store.get("r").unwrap().unwrap().reviewer.is_none());
+}
+
+#[test]
+fn a_short_id_two_commits_share_names_neither() {
+    let f = Fixture::new();
+    // Enough commits that two share their first four hex digits.
+    let mut seen = std::collections::HashMap::new();
+    let (prefix, other) = (0..4000).find_map(|i| {
+        f.git(&["commit", "--allow-empty", "-qm", &format!("c{i}")]);
+        let sha = f.git(&["rev-parse", "HEAD"]);
+        seen.insert(sha[..4].to_owned(), sha.clone()).filter(|old| old != &sha).map(|old| (sha[..4].to_owned(), old))
+    }).expect("a shared four-digit prefix");
+    let head = f.git(&["rev-parse", "HEAD"]);
+    assert_ne!(head, other);
+    assert_eq!(receipt_head(f.data.path(), f.checkout.path(), &prefix).unwrap(), None, "ambiguous");
+    assert_eq!(receipt_head(f.data.path(), f.checkout.path(), &head[..12]).unwrap(), Some(head.clone()));
 }
 
 /// The Mac's main folder on `main`, whose `origin` fetches from a bare

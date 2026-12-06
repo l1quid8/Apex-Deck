@@ -162,7 +162,7 @@ import type { ProjectMonitor } from "../apexAgentModel";
 import { folderCopyText } from "../threadCopy";
 import { ReplyDecisionCard, useReplyOffer } from "../ReplyDecisionCard";
 import { ReplySuggestionsSetting } from "../ReplySuggestionsSetting";
-import { visibleReply } from "../replyDecision";
+import { decisionPlace, visibleReply } from "../replyDecision";
 import { PhoneThreadGit } from "./PhoneThreadGit";
 import { WorktreesPane, copyNeedsYou, useWorktrees } from "./WorktreesPane";
 import { newBelow } from "./worktrees";
@@ -451,6 +451,8 @@ export function PhoneApp() {
     catch { setChipSaveError(true); }
   };
   // Chats: each machine lists its own, and this phone keeps the merged list so it shows with a machine off.
+  /** The reply whose receipt the host accepted, for the open thread's phone Git actions. */
+  const [gitReceipt, setGitReceipt] = useState<{ key: string; seq: number } | null>(null);
   const [catalog, setCatalog] = useState<ChatCatalog>(() => { try { return readCatalog(localStorage.getItem(CHAT_CATALOG_KEY)); } catch { return readCatalog(null); } });
   useEffect(() => { try { localStorage.setItem(CHAT_CATALOG_KEY, JSON.stringify(catalog)); } catch { /* the list still shows from memory */ } }, [catalog]);
   const [chatsFolded, setChatsFolded] = useState(false);
@@ -3492,7 +3494,8 @@ export function PhoneApp() {
             suggestionHost={supportsSuggestions && !viewingPending ? suggestionHost : null}
             onDecisionResult={setNotice}
             gitActions={!supportsSuggestions && gitHost && openPane && openLink.status === "online" && gitHost.supports("phone_thread_git_v1") &&
-              <PhoneThreadGit key={queueKey(openHostId, openPane.id)} backend={gitHost.backend} room={openPane.id} />}
+              <PhoneThreadGit key={queueKey(openHostId, openPane.id)} cacheKey={queueKey(openHostId, openPane.id)} backend={gitHost.backend} room={openPane.id} onReceipt={seq => { const key = queueKey(openHostId, openPane.id); setGitReceipt(old => old?.key === key && old.seq === seq ? old : seq === null ? null : {key, seq}); }} />}
+            gitReceiptSeq={openPane && gitReceipt?.key === queueKey(openHostId, openPane.id) ? gitReceipt.seq : null}
             callSlot={callSlot}
             callStrip={openPane ? <PhoneCallStrip voice={phoneVoice} hostId={openHostId} roomId={openPane.id} who={callWho} /> : null}
             callCapsule={openPane ? <PhoneCallCapsule voice={phoneVoice} hostId={openHostId} roomId={openPane.id} who={callWho} /> : null}
@@ -4731,6 +4734,8 @@ interface SwipeRow { id: string; hostId: string; title: string; where: string; w
 
 function ThreadView(props: {
   gitActions?: ReactNode;
+  /** The reply whose receipt the host accepted: the Git actions sit under it when it's shown. */
+  gitReceiptSeq?: number | null;
   suggestionHost: PhoneHost | null;
   onDecisionResult(message: string): void;
   /** The mic beside Send and the call's sheet; `button` is false while the box shows Send in its place. */
@@ -4820,14 +4825,17 @@ function ThreadView(props: {
   const latest = props.messages.at(-1);
   const busy = Object.keys(props.working).length > 0;
   const { offer, refresh } = useReplyOffer(decisionBackend, props.paneId, !paused && !props.stale, latest?.seq ?? null, busy);
-  const decisionSeq = latest?.speaker.kind === "bot" && latest.seq === offer?.replySeq ? latest.seq : null;
+  // A Git card sits under the reply whose receipt Deck accepted, never a newer one.
+  const decisionAt = decisionPlace(offer, props.messages.map(m => ({ seq: m.seq, bot: m.speaker.kind === "bot" })));
+  const decisionSeq = decisionAt.at;
+  const gitAt = props.gitActions && props.gitReceiptSeq != null && props.messages.some(m => m.seq === props.gitReceiptSeq && m.speaker.kind === "bot") ? props.gitReceiptSeq : null;
   const pendingMerge = offer?.decision?.kind === "merging";
   // Runner replies are folded into a closed disclosure. Keep their decision reachable.
   const foldedDecision = decisionSeq !== null && props.runner?.replySeqs?.includes(decisionSeq);
   // Older transports and some platforms cannot admit phone Git writes.
   const canShowDecision = offer?.decision?.kind === "question" ||
     props.suggestionHost?.supports("phone_thread_git_v1");
-  const decisionCard = decisionBackend && offer?.decision && canShowDecision && (pendingMerge || (!busy && decisionSeq !== null)) &&
+  const decisionCard = decisionBackend && offer?.decision && canShowDecision && (pendingMerge || (!busy && decisionAt.fresh)) &&
     <ReplyDecisionCard key={offer.decision.key} backend={decisionBackend} room={props.paneId}
       offer={offer} refresh={refresh} focused={false} report={props.onDecisionResult} />;
   const showList = !props.suggestionHost || (offer && offer.mode !== "off" && !offer.decision);
@@ -5311,10 +5319,11 @@ function ThreadView(props: {
               })()}
               <PhonePictures paths={replyImages(message.text)} read={readPicture(person(message.speaker.id).display_name)} blocked={props.pictures.blocked} />
               {!foldedDecision && message.seq === decisionSeq && decisionCard}
+              {gitAt === message.seq && props.gitActions}
               {showList && props.steps && message.speaker.kind === "bot" && props.steps.offer.by === message.speaker.id && newestReply.get(message.speaker.id) === message.seq &&
                 <ReplyNextSteps key={`${props.link.id}:${props.paneId}:${message.seq}:${JSON.stringify(props.steps.offer.steps)}`} limit={offer?.mode === "next_steps" ? 3 : 1} offer={props.steps.offer} onStep={fillStep} />}
             </div>
-            {actionsFor(message, message.text)}
+            {actionsFor(message, visibleReply(message.text))}
           </section>
         );
           const cutIn=props.compaction&&index===props.compaction.upto?[compactedLine(props.compaction)]:[];
@@ -5368,8 +5377,8 @@ function ThreadView(props: {
             </PhoneWorkingTurn>
           );
         })}
-        {(foldedDecision || (pendingMerge && decisionSeq === null)) && decisionCard}
-        {props.gitActions}
+        {(foldedDecision || decisionSeq === null) && decisionCard}
+        {gitAt === null && props.gitActions}
         {props.approvals.map((card) => (
           <div key={card.request} className="ph-approval">
             <ApprovalCard action={card.action.kind === "tool" ? { ...card.action, title: toolLine(card.action.title) } : card.action} request={card.request} by={card.id} name={person(card.id).display_name} hostName={approvalWhere(props.machine, props.path, props.kind)} disabled={paused} onDecide={(approve, always) => props.onDecide(card.request, approve, always)} />

@@ -26,3 +26,8 @@ test("a thread's status names who is in it", () => {
   const s = threadStatusOf([{ id: "a", display_name: "Jigga" }, { id: "b", display_name: "Codex" }], [], []);
   assert.deepEqual(s.who, ["Jigga", "Codex"]);
 });
+
+test("Copy › last reply leaves out the Git receipt, as the screen does", () => {
+  const t = [msg(1, { kind: "bot", id: "a" }, "Fixed.\nDeck built 45e28cc.")];
+  assert.equal(lastReply(t), "Fixed.");
+});

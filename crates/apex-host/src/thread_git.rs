@@ -83,6 +83,21 @@ pub enum RecordOutcome {
     Ignored,
     /// Another builder's merge is in flight; nothing changed.
     BusyOther { other: String },
+    /// A review receipt for a commit other than the one waiting to merge.
+    ReviewUnmatched,
+    /// The folder's commit or branch changed after the receipt was resolved.
+    Moved,
+}
+
+/// A receipt line resolved in one checkout: the full commit it names there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiptCommit {
+    pub kind: Marker,
+    /// HEAD's full 40-character id.
+    pub head: String,
+    /// The checkout's top folder.
+    pub root: String,
+    pub branch: String,
 }
 
 /// Why the Mac's main folder wasn't fast-forwarded after a merge.
@@ -170,6 +185,9 @@ pub struct Workflow {
     /// the merge now asked for. Its conversation hears how the merge ended.
     #[serde(default)]
     pub relayed_by: Option<String>,
+    /// The reply whose receipt Deck accepted for this commit: its Git card goes there.
+    #[serde(default)]
+    pub receipt_seq: Option<u64>,
 }
 
 /// What GitHub says about the reviewed commit before any merge is asked for.
@@ -205,6 +223,7 @@ impl Workflow {
             ready_only: false,
             kept_edits: 0,
             relayed_by: None,
+            receipt_seq: None,
         }
     }
     pub(crate) fn fix_turn_id(&self) -> String {
@@ -390,24 +409,39 @@ impl ThreadGit {
         by: &ParticipantConfig,
         text: &str,
     ) -> Result<RecordOutcome, String> {
-        let Some((kind, sha)) = marker(text) else {
-            return Ok(RecordOutcome::Ignored);
-        };
-        let builder = kind != Marker::ReviewPassed;
+        match resolve_receipt(data, cwd, text)? {
+            Some(receipt) => self.record_commit(room, data, by, &receipt, None),
+            None => Ok(RecordOutcome::Ignored),
+        }
+    }
+    /// Record a receipt already resolved to one checkout's full commit, noting
+    /// which reply (`seq`) carried it. The checkout must still be on exactly
+    /// that commit and branch; otherwise nothing is recorded.
+    pub fn record_commit(
+        &self,
+        room: &str,
+        data: &Path,
+        by: &ParticipantConfig,
+        receipt: &ReceiptCommit,
+        seq: Option<u64>,
+    ) -> Result<RecordOutcome, String> {
+        let builder = receipt.kind != Marker::ReviewPassed;
         // The tool's default model has no name; models are compared only when both have one.
         let model = match &by.backend {
             Backend::Agent { model: Some(m), .. } | Backend::OpenAiCompatible { model: m, .. } => m.trim().to_ascii_lowercase(),
             _ => String::new(),
         };
+        let cwd = Path::new(&receipt.root);
         let read = |args: &[&str]| git(data, cwd, None, args).map(|s| s.trim().to_owned());
-        if read(&["rev-parse", "HEAD"])? != sha {
+        if receipt.branch == "main" || receipt.branch == "master" {
             return Ok(RecordOutcome::Ignored);
         }
-        let branch = read(&["symbolic-ref", "--short", "HEAD"])?;
-        if branch == "main" || branch == "master" {
-            return Ok(RecordOutcome::Ignored);
+        // The folder may have moved on since the receipt was resolved.
+        if read(&["rev-parse", "HEAD"])? != receipt.head || read(&["symbolic-ref", "--short", "HEAD"])? != receipt.branch {
+            return Ok(RecordOutcome::Moved);
         }
-        let root = read(&["rev-parse", "--show-toplevel"])?;
+        let (sha, branch) = (receipt.head.as_str(), receipt.branch.clone());
+        let root = receipt.root.clone();
         let repo = repository(&read(&["remote", "get-url", "--push", "origin"])?)?;
         self.edit(|r| {
             let current = r.get(room);
@@ -424,6 +458,10 @@ impl ThreadGit {
                         return Ok(RecordOutcome::BusyOther { other: w.builder.clone() });
                     }
                     if same {
+                        // A repeated receipt moves the card to the newest reply, unless a merge is under way.
+                        if !w.pending() && seq.is_some() && w.receipt_seq != seq {
+                            r.get_mut(room).unwrap().receipt_seq = seq;
+                        }
                         return Ok(RecordOutcome::Recorded);
                     }
                     // While GitHub confirms a merge or a cancel, nothing replaces it.
@@ -454,6 +492,7 @@ impl ThreadGit {
                         ready_only: false,
                         kept_edits: 0,
                         relayed_by: None,
+                        receipt_seq: seq,
                     },
                 );
             } else if same {
@@ -463,6 +502,8 @@ impl ThreadGit {
                     w.reviewer = Some(by.id.to_string());
                     w.detail = format!("Review passed for {}.", &sha[..8]);
                 }
+            } else {
+                return Ok(RecordOutcome::ReviewUnmatched);
             }
             Ok(RecordOutcome::Recorded)
         })
@@ -606,12 +647,42 @@ impl ThreadGit {
         self.update(room, w, |j| j.fix_requested = true)
     }
 }
+/// The receipt ending a reply: its kind and commit id, 7 to 40 hex digits in
+/// either case, with an optional closing period. The desktop and phone hide the
+/// same line (`src/replyDecision.ts`, `RECEIPT_LINE`).
 pub fn marker(text: &str) -> Option<(Marker, &str)> {
-    let line = text.trim_end().lines().last()?;
+    let line = text.trim_end().lines().last()?.trim_end();
     let (kind, sha) = [("Deck built ", Marker::Built), ("Deck ship ", Marker::Ship), ("Deck review passed ", Marker::ReviewPassed)]
         .into_iter()
         .find_map(|(prefix, kind)| line.strip_prefix(prefix).map(|sha| (kind, sha)))?;
-    (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some((kind, sha))
+    let sha = sha.strip_suffix('.').unwrap_or(sha);
+    ((7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some((kind, sha))
+}
+/// The full id of `cwd`'s HEAD when receipt id `id` names it: a prefix of HEAD
+/// (any case) that Git resolves to no other commit in that repository.
+pub(crate) fn receipt_head(data: &Path, cwd: &Path, id: &str) -> Result<Option<String>, String> {
+    let head = git(data, cwd, None, &["rev-parse", "HEAD"])?.trim().to_owned();
+    let id = id.to_ascii_lowercase();
+    if head.len() != 40 || !head.starts_with(&id) {
+        return Ok(None);
+    }
+    if id.len() == 40 {
+        return Ok(Some(head));
+    }
+    // Git refuses an id that two commits share.
+    let unique = git(data, cwd, None, &["rev-parse", "--verify", "--quiet", &format!("{id}^{{commit}}")])
+        .is_ok_and(|full| full.trim() == head);
+    Ok(unique.then_some(head))
+}
+/// The commit receipt line `text` names in `cwd`: None when `text` isn't a
+/// receipt or its id isn't `cwd`'s HEAD.
+pub fn resolve_receipt(data: &Path, cwd: &Path, text: &str) -> Result<Option<ReceiptCommit>, String> {
+    let Some((kind, id)) = marker(text) else { return Ok(None) };
+    let Some(head) = receipt_head(data, cwd, id)? else { return Ok(None) };
+    let read = |args: &[&str]| git(data, cwd, None, args).map(|s| s.trim().to_owned());
+    let branch = read(&["symbolic-ref", "--short", "HEAD"])?;
+    let root = read(&["rev-parse", "--show-toplevel"])?;
+    Ok(Some(ReceiptCommit { kind, head, root, branch }))
 }
 pub(crate) fn repository(url: &str) -> Result<String, String> {
     let slug = url

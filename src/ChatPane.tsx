@@ -96,7 +96,8 @@ import { ApprovalCard, type MadeChange } from "./ApprovalCard";
 import { QuestionForm } from "./QuestionForm";
 import { ReplyDecisionCard, useReplyOffer } from "./ReplyDecisionCard";
 import { ReplyNextSteps } from "./ReplyNextSteps";
-import { visibleReply } from "./replyDecision";
+import { decisionPlace, visibleReply } from "./replyDecision";
+import { gitCardBranchActions, gitCardReply } from "./gitChanges";
 import { CLEAR_BUSY, CLEARED, commandRefusal, imageLabel, imageMessage, unknownCommand } from "./commandRules";
 import { answerText, dismissSteps, formKey, formView, forgetQuestions, questionSignal, questionSnapshot, recordQuestion, restoreRoomQuestions, subscribeQuestions, suggestionHint, type FormView } from "./questions";
 import { recordApproval, approvalSignal, approvalSnapshot, cardsByBot, deadlineNote, forgetRoom, openCards, subscribeApprovals } from "./approvals";
@@ -768,8 +769,10 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const [gitCardSeq, setGitCardSeq] = useState<number | null>(null);
   const [gitCardTarget, setGitCardTarget] = useState<HTMLDivElement | null>(null);
   const closeGitCard = useCallback(() => { setGitMenuRequest(null); setGitCardSeq(null); }, []);
-  const latestGitReply = [...entries].reverse().find(entry => entry.kind === "message" && entry.message.speaker.kind === "bot" && (turnFiles.get(entry.message.seq)?.length || /(?:^|\n)Deck (?:built|ship) [0-9a-f]{40}\s*$/.test(entry.message.text)));
-  const latestGitSeq = latestGitReply?.kind === "message" ? latestGitReply.message.seq : null;
+  /** The reply whose receipt the host accepted for the thread's merge request; its Git card goes there. */
+  const [receiptSeq, setReceiptSeq] = useState<number | null | undefined>(null);
+  // A later reply's own changed files still open their own diff from its strip.
+  const latestGitSeq = gitCardReply(entries.flatMap(entry => entry.kind === "message" ? [{ seq: entry.message.seq, bot: entry.message.speaker.kind === "bot", files: Boolean(turnFiles.get(entry.message.seq)?.length) }] : []), receiptSeq);
   const openGitCard = (seq: number, paths: string[] | null) => {
     setGitCardSeq(seq);
     setGitMenuRequest(previous => ({ paths, nonce: (previous?.nonce ?? 0) + 1 }));
@@ -1057,8 +1060,10 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const lastMessage = useMemo(() => messagesOf(entries).at(-1), [entries]);
   const { offer, refresh: refreshDecision } = useReplyOffer(backend, pane.id, visible && ready && !profileMode && !chatReadOnly && !chatBlocked, lastMessage?.seq ?? null, busy);
   const pendingMerge = offer?.decision?.kind === "merging";
-  const decisionSeq = lastMessage?.speaker.kind === "bot" && offer?.replySeq === lastMessage.seq ? lastMessage.seq : null;
-  const decisionCard = offer?.decision && (pendingMerge || (!busy && decisionSeq !== null)) ?
+  // A Git card sits under the reply whose receipt Deck accepted, never a newer one.
+  const decisionAt = decisionPlace(offer, messagesOf(entries).map(m => ({ seq: m.seq, bot: m.speaker.kind === "bot" })));
+  const decisionSeq = decisionAt.at;
+  const decisionCard = offer?.decision && (pendingMerge || (!busy && decisionAt.fresh)) ?
     <ReplyDecisionCard key={offer.decision.key} offer={offer} backend={backend} room={pane.id} refresh={refreshDecision}
       focused={focused} report={(message, error) => notify(message, error ? "error" : "info")} /> : null;
   const inline = offer?.mode === "next_steps";
@@ -2031,7 +2036,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   useEffect(() => () => clearTimeout(copiedTimer.current), []);
   /** Put a message on the clipboard as it reads on screen. */
   const copyMessage = async (message: Message) => {
-    if (!await copyText(plainCopy(message.text))) return notify("Could not copy. Select the text and copy it by hand.", "error");
+    if (!await copyText(plainCopy(message.speaker.kind === "bot" ? visibleReply(message.text) : message.text))) return notify("Could not copy. Select the text and copy it by hand.", "error");
     setCopied(message.seq);
     clearTimeout(copiedTimer.current);
     copiedTimer.current = setTimeout(() => setCopied(null), COPIED_MS);
@@ -4020,7 +4025,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       {artifacts.artifacts.length > 0 && <button key={artifactGlow || undefined} className={`ghost small${liveView ? " on" : ""}${artifactGlow ? " artifact-glow" : ""}`} aria-pressed={liveView !== null} aria-label={`Artifacts · ${artifacts.artifacts.length}${newArtifacts ? `, ${unseenArtifacts} new` : ""}`} title="Artifacts" onClick={toggleArtifacts}>
         <ArtifactsIcon /><span className="count-label">Artifacts · </span>{artifacts.artifacts.length}{newArtifacts && <span className="new-dot" aria-hidden="true" />}
       </button>}
-      {!profileMode && cwd && <GitChangesMenu key={`${pane.id}:${cwd}:${backend.host?.id ?? "local"}`} backend={backend} room={pane.id} cwd={cwd} active={focused} ready={ready} revision={changes.length + entries.length} request={gitMenuRequest} target={gitCardTarget} canOpen={true} onOpen={() => { if (latestGitSeq !== null && turnFiles.get(latestGitSeq)?.length) openGitCard(latestGitSeq, null); else openStandaloneGitCard(); }} onClose={closeGitCard} onWorktrees={onWorktrees} onChanged={() => { if (showChangesRef.current) loadDiff(); }} onReview={() => { setTurnPaths(null); setFocusPath(null); details?.show("changes"); loadDiff(); }} />}
+      {!profileMode && cwd && <GitChangesMenu key={`${pane.id}:${cwd}:${backend.host?.id ?? "local"}`} backend={backend} room={pane.id} cwd={cwd} active={focused} ready={ready} revision={changes.length + entries.length} request={gitMenuRequest} target={gitCardTarget} canOpen={true} onOpen={() => { if (latestGitSeq !== null) openGitCard(latestGitSeq, null); else openStandaloneGitCard(); }} onClose={closeGitCard} onWorktrees={onWorktrees} onChanged={() => { if (showChangesRef.current) loadDiff(); }} onReceipt={setReceiptSeq} branchActions={gitCardBranchActions(gitCardSeq, latestGitSeq)} onReview={() => { setTurnPaths(null); setFocusPath(null); details?.show("changes"); loadDiff(); }} />}
     </div>
   );
   // The bots sit in their own row under the message box.
@@ -4283,9 +4288,10 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                 <AttachedVideos paths={replyVideos(entry.message.text)} read={readReplyImage(agentName(entry.message.speaker.id))} onOpen={(path) => openTarget(path, true)} onLoad={() => settle.current()} />
                 {(() => {
                   const files = turnFiles.get(entry.message.seq);
-                  if (!files?.length) return null;
+                  const slot = gitCardSeq === entry.message.seq && <div className="git-changes-slot" ref={setGitCardTarget} />;
+                  if (!files?.length) return slot || null;
                   const designs = onOpenDesign ? files.filter((file) => kindForPath(file.path) === "design") : [];
-                  return <>{designs.map((design) => <DesignChip key={design.path} path={design.path} onOpen={path => openTurnDesign!(path, entry.message.seq)} />)}<ChangedFilesStrip files={files} expanded={Boolean(gitMenuRequest && gitCardSeq === entry.message.seq)} onOpenTurn={() => openTurnDiff(entry.message.seq)} />{gitCardSeq === entry.message.seq && <div className="git-changes-slot" ref={setGitCardTarget} />}</>;
+                  return <>{designs.map((design) => <DesignChip key={design.path} path={design.path} onOpen={path => openTurnDesign!(path, entry.message.seq)} />)}<ChangedFilesStrip files={files} expanded={Boolean(gitMenuRequest && gitCardSeq === entry.message.seq)} onOpenTurn={() => openTurnDiff(entry.message.seq)} />{slot}</>;
                 })()}
                 {entry.message.seq === decisionSeq && decisionCard}
                 {inlineSteps && !busy && lastMessage?.seq === entry.message.seq && inlineSteps.by === entry.message.speaker.id &&
@@ -4310,7 +4316,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
             ? [<div key={`u${entry.message.seq}`} className="unseen-divider" role="separator" aria-label="New since you looked"><span>New since you looked</span></div>, item, ...after]
             : [item, ...after];
         })}
-        {pendingMerge && decisionSeq === null && decisionCard}
+        {decisionSeq === null && decisionCard}
         {Object.entries(turnProgress).filter(([, turn]) => turn.outcome).map(([id, turn]) => <InterruptedSteps key={`ended-${id}`} name={agentName(id)} turn={turn} renderText={(text) => <Markdown text={text} onOpen={openTarget} />} />)}
         {transcriptMounted.current && Object.entries(drafts).map(([id, partial]) => {
           const turn = working[id];

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { suggestionsMode, visibleReply } from '../src/replyDecision.ts';
+import { decisionPlace, suggestionsMode, visibleReply } from '../src/replyDecision.ts';
+import { gitCardBranchActions, gitCardReply } from '../src/gitChanges.ts';
 import { withAppearanceApp } from './helpers/appearance-app.mjs';
 
 const fixture = {
@@ -44,7 +45,7 @@ const backend = {...await getBackend(),demo:false,
   call:async(cmd,args)=>{
     if(cmd==='settings_load') return {replySuggestions:mode};
     if(cmd==='settings_reply_suggestions_set'){mode=args.mode;changed();return {mode};}
-    if(cmd==='room_reply_decision') return {mode,replySeq:1,checkout,decision:cards[kind] && (mode!=='off'||kind==='merging') ?
+    if(cmd==='room_reply_decision') return {mode,replySeq:1,...(window.acceptedSeq!==undefined?{decisionSeq:window.acceptedSeq}:{}),checkout,decision:cards[kind] && (mode!=='off'||kind==='merging') ?
       {kind,key:kind+'-1',head,turns:['question','fix_checks'].includes(kind)?1:0,dismissible:kind!=='merging',cancellable:false,...cards[kind]} : null};
     if(cmd==='room_git_status') return {head,files:[],workflow:{head,...checkout}};
     if(cmd==='room_thread_git_action'){window.actions.push(args.action.kind);window.expected.push(args.action.expected);kind=args.action.kind==='merge_ready'?'merging':'none';return {message:'Action recorded'};}
@@ -83,25 +84,78 @@ test('Next steps preferences round trip and Tab fills the draft through the sugg
   assert.match(source, /act\.act === "fill" && form\.kind === "steps"\) fillStep\(/);
 });
 
-test('a Deck asks line is hidden while a trailing ship or built receipt stays', () => {
+test('Deck asks and the trailing Git receipt are both hidden', () => {
   const sha = 'e'.repeat(40);
   const asks = 'Done.\nDeck asks: Show the setting on the phone too? | Show it on the phone';
   const withContext = 'Done.\nDeck asks: Stop the old Claude session? It still loads the trading keys. | Stop session';
   const noQuestionMark = 'Done.\nDeck asks: No question mark here | Yes';
-  assert.equal(visibleReply(`${asks}\nDeck ship ${sha}`), `Done.\nDeck ship ${sha}`);
-  assert.equal(visibleReply(`${asks}\nDeck built ${sha}`), `Done.\nDeck built ${sha}`);
+  assert.equal(visibleReply(`${asks}\nDeck ship ${sha}`), 'Done.');
+  assert.equal(visibleReply(`${asks}\nDeck built ${sha}`), 'Done.');
   assert.equal(visibleReply(asks), 'Done.');
   assert.equal(visibleReply(withContext), 'Done.');
-  assert.equal(visibleReply(`${withContext}\nDeck built ${sha}`), `Done.\nDeck built ${sha}`);
+  assert.equal(visibleReply(`${withContext}\nDeck built ${sha}`), 'Done.');
   assert.equal(visibleReply(noQuestionMark), noQuestionMark);
+  assert.equal(visibleReply(`${noQuestionMark}\nDeck built ${sha}`), noQuestionMark);
 });
 
-test('the Git card under a reply follows a Deck ship receipt as well as Deck built', () => {
+test('receipts with a short or uppercase id or a closing period are hidden, others stay', () => {
+  assert.equal(visibleReply('why do apex deck say this? Deck built 45e28cc.'), 'why do apex deck say this? Deck built 45e28cc.', 'not on its own line');
+  assert.equal(visibleReply('Fixed it.\nDeck built 45e28cc.'), 'Fixed it.');
+  assert.equal(visibleReply('Fixed it.\nDeck built 45E28CC\n'), 'Fixed it.');
+  assert.equal(visibleReply(`Reviewed.\nDeck review passed ${'a'.repeat(40)}`), 'Reviewed.');
+  assert.equal(visibleReply(`Deck ship ${'b'.repeat(12)}`), '');
+  for (const kept of ['Fixed.\nDeck built 45e28c', 'Fixed.\nDeck built 45e28cg', `Fixed.\nDeck built ${'a'.repeat(41)}`, 'Deck built 45e28cc\nThen more text.'])
+    assert.equal(visibleReply(kept), kept, kept);
+  assert.equal(visibleReply('No receipt here.'), 'No receipt here.');
+});
+
+test('the Git card goes on the reply the host accepted, never a newer one', () => {
+  const human = {seq:0, bot:false, files:false};
+  const accepted = {seq:1, bot:true, files:true};
+  const newer = {seq:2, bot:true, files:true}; // its own changes, or a rejected receipt
+  assert.equal(gitCardReply([human, accepted, newer], 1), 1, 'a newer reply with files does not take the card');
+  assert.equal(gitCardReply([human, {...accepted, files:false}, newer], 1), 1, 'the accepted reply needs no changed files');
+  assert.equal(gitCardReply([human, newer], 1), null, 'an accepted reply not shown gives the standalone card');
+  assert.equal(gitCardReply([{seq:1, bot:false, files:false}], 1), null, 'only an agent reply');
+  assert.equal(gitCardReply([human, accepted, newer], null), null, 'no accepted receipt: a rejected reply with changed files does not take the card');
+  assert.equal(gitCardBranchActions(2, gitCardReply([human, accepted, newer], null)), false, 'so its changed-files strip offers no Push');
+  assert.equal(gitCardReply([human, accepted, newer, {seq:3, bot:true, files:false}], undefined), 2, 'an older host without receipts: newest reply with files');
+  assert.equal(gitCardReply([human], undefined), null);
+  assert.match(fs.readFileSync('src/GitChangesMenu.tsx', 'utf8'), /const receiptSeq = state\?\.workflow \? state\.workflow\.receipt_seq : null;/);
   const source = fs.readFileSync('src/ChatPane.tsx', 'utf8');
-  const line = source.split('\n').find(text => text.includes('const latestGitReply ='));
-  assert.ok(line, 'latestGitReply is defined');
-  const pattern = new RegExp(line.match(/\/\(\?:\^\|\\n\)(.+?)\/\.test/)[1]);
-  assert.ok(pattern.test(`Fixed.\nDeck ship ${'f'.repeat(40)}`) && pattern.test(`Fixed.\nDeck built ${'f'.repeat(40)}`));
+  assert.match(source, /const latestGitSeq = gitCardReply\(/);
+  assert.match(source, /onReceipt=\{setReceiptSeq\}/);
+});
+
+test('a newer reply\'s changed files open its diff without branch actions', () => {
+  assert.equal(gitCardBranchActions(1, 1), true, 'the accepted reply\'s card offers Push');
+  assert.equal(gitCardBranchActions(-1, 1), true, 'the standalone card offers Push');
+  assert.equal(gitCardBranchActions(2, 1), false, 'a newer reply\'s strip does not');
+  assert.equal(gitCardBranchActions(2, null), false, 'nor any reply when the accepted one is not shown');
+  assert.equal(gitCardBranchActions(null, 1), false);
+  assert.match(fs.readFileSync('src/ChatPane.tsx', 'utf8'), /branchActions=\{gitCardBranchActions\(gitCardSeq, latestGitSeq\)\}/);
+  assert.match(fs.readFileSync('src/GitChangesMenu.tsx', 'utf8'), /\{branchActions && state\.branch && /);
+});
+
+test('the decision card sits under the accepted reply on desktop and phone', () => {
+  const replies = [{seq:0, bot:false}, {seq:1, bot:true}, {seq:2, bot:true}];
+  assert.deepEqual(decisionPlace({replySeq:2, decisionSeq:1}, replies), {fresh:true, at:1}, 'a newer rejected reply does not take the merge card');
+  assert.deepEqual(decisionPlace({replySeq:2, decisionSeq:2}, replies), {fresh:true, at:2});
+  assert.deepEqual(decisionPlace({replySeq:2}, replies), {fresh:true, at:2}, 'an older host places it under the newest reply');
+  assert.deepEqual(decisionPlace({replySeq:2, decisionSeq:null}, replies), {fresh:true, at:null}, 'no accepted receipt: standalone, never the newest rejected reply');
+  assert.deepEqual(decisionPlace({replySeq:1, decisionSeq:1}, replies), {fresh:false, at:1}, 'an offer for an older newest reply is stale');
+  assert.deepEqual(decisionPlace({replySeq:2, decisionSeq:9}, replies), {fresh:true, at:null}, 'accepted reply not shown: after the thread');
+  assert.deepEqual(decisionPlace(null, replies), {fresh:false, at:null});
+  for (const file of ['src/ChatPane.tsx', 'src/phone/PhoneApp.tsx']) {
+    const source = fs.readFileSync(file, 'utf8');
+    assert.match(source, /const decisionAt = decisionPlace\(offer, /, file);
+    assert.match(source, /\(!busy && decisionAt\.fresh\)/, file);
+  }
+});
+
+test('Copy matches the reply on screen, on desktop and phone', () => {
+  assert.match(fs.readFileSync('src/ChatPane.tsx', 'utf8'), /copyText\(plainCopy\(message\.speaker\.kind === "bot" \? visibleReply\(message\.text\)/);
+  assert.match(fs.readFileSync('src/phone/PhoneApp.tsx', 'utf8'), /actionsFor\(message, visibleReply\(message\.text\)\)/);
 });
 
 test('desktop switches suggestion modes, dispatches once and keeps Cancel accessible', { timeout: 150000 }, async () => {
@@ -189,6 +243,11 @@ test('desktop switches suggestion modes, dispatches once and keeps Cancel access
     await run('window.scene("question")');await until('!!document.querySelector(".reply-decision .dismiss")');
     await click(card+' .dismiss');await until('!document.querySelector(".reply-decision")');
     assert.equal(await run('window.actions.at(-1)'),'question-1');
+    // Deck accepted reply 0's receipt; the newer reply 1 never takes the merge card.
+    await run('window.acceptedSeq=0;window.scene("merge")');
+    await until('!!document.querySelector(\'.bubble.bot.completed[data-seq="0"] .reply-decision\')');
+    assert.equal(await run('document.querySelectorAll(".reply-decision").length'),1);
+    assert.equal(await run('!!document.querySelector('+JSON.stringify(card)+')'),false,'the newer reply has no merge card');
   `, { plugins: [fixture] });
 });
 
