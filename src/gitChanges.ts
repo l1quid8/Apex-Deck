@@ -1,5 +1,5 @@
 import { normalizeDiffPath } from './diffPaths.ts';
-export interface GitFile { path: string; added: number; removed: number; patch: string; stagedOnly: boolean }
+export interface GitFile { path: string; added: number; removed: number; patch: string; stagedOnly: boolean; patchOmitted?: boolean }
 export interface ThreadWorkflow {
   head: string; branch: string; root: string; repo: string; builder: string; builder_model: string;
   reviewer: string | null; result_oid?: string | null; phase: 'syncing' | 'ready' | 'preparing' | 'checks' | 'submitting' | 'cancelling' | 'cancelled' | 'failed' | 'blocked' | 'merged';

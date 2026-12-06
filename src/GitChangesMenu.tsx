@@ -116,7 +116,7 @@ export function GitChangesMenu({ backend, room, cwd, active, ready, revision, re
               {request?.paths && selectTurnFiles([file], request.paths, state.root, cwd).length > 0 && <span className="git-turn-mark" title="Changed in this turn" aria-label="Changed in this turn" />}
               <span className="git-file-stat" title={file.stagedOnly ? 'Staged only' : undefined}><span className="plus">+{file.added}</span> <span className="minus">−{file.removed}</span>{file.stagedOnly ? ' *' : ''}</span>
             </div>
-            {expanded === file.path && <div className="git-file-patch"><Diff text={file.patch} /></div>}
+            {expanded === file.path && (file.patchOmitted ? <p className="git-empty">This change is too large to show here.</p> : <div className="git-file-patch"><Diff text={file.patch} /></div>)}
           </div>)}
           {unselectedFiles.length > 0 && <div className="git-unselected-group">
             <button type="button" className="git-unselected-toggle" aria-expanded={showUnselected} aria-label={`${showUnselected ? 'Hide' : 'Show'} ${unselectedFiles.length} unselected file${unselectedFiles.length === 1 ? '' : 's'}`} onClick={() => setShowUnselected(v => !v)}>{showUnselected ? '▼' : '▶'} {unselectedFiles.length} unselected file{unselectedFiles.length === 1 ? '' : 's'}</button>
@@ -125,7 +125,7 @@ export function GitChangesMenu({ backend, room, cwd, active, ready, revision, re
                 <button type="button" className="git-file-name" title={file.stagedOnly ? `${file.path} · staged changes differ from working copy; resolve staging in Git first` : file.path} aria-expanded={expanded === file.path} onClick={() => setExpanded(v => v === file.path ? null : file.path)}>{file.path}</button>
                 <span className="git-file-stat" title={file.stagedOnly ? 'Staged only' : undefined}><span className="plus">+{file.added}</span> <span className="minus">−{file.removed}</span>{file.stagedOnly ? ' *' : ''}</span>
               </div>
-              {expanded === file.path && <div className="git-file-patch"><Diff text={file.patch} /></div>}
+              {expanded === file.path && (file.patchOmitted ? <p className="git-empty">This change is too large to show here.</p> : <div className="git-file-patch"><Diff text={file.patch} /></div>)}
             </div>)}
           </div>}
         </div>

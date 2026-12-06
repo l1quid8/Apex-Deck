@@ -44,6 +44,20 @@ test('a turn can show a scoped diff, with Commit removed and direct Push',async(
   h.unmount();
 });
 
+test('a file whose diff was left out says so instead of showing an empty diff',async()=>{
+  const live={...state(),files:[{path:'a.ts',added:9000,removed:0,patch:'',stagedOnly:false,patchOmitted:true},{path:'b.ts',added:1,removed:0,patch:'+b',stagedOnly:false,patchOmitted:false}]};
+  const h=harness({call:async()=>live});
+  await loaded(h);h.setProps({request:{paths:null,nonce:1}});let tree=await loaded(h);
+  const name=path=>find(tree,n=>n.props.className==='git-file-name'&&text(n)===path);
+  name('a.ts').props.onClick();tree=h.render();
+  assert.equal(text(find(tree,n=>n.props.className==='git-empty')),'This change is too large to show here.');
+  assert.equal(find(tree,n=>n.props.className==='git-file-patch'),undefined);
+  name('b.ts').props.onClick();tree=h.render();
+  assert.notEqual(find(tree,n=>n.props.className==='git-file-patch'),undefined);
+  assert.equal(find(tree,n=>n.props.className==='git-empty'),undefined);
+  h.unmount();
+});
+
 test('slow status polls are coalesced and still populate the open menu', async()=>{
   const pending=[];let calls=0;
   const h=harness({call:()=>{calls++;return new Promise(resolve=>pending.push(resolve));}});
