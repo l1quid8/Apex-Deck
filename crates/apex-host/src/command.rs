@@ -166,6 +166,8 @@ pub enum Command {
     TaskStart { room: String, bot: String, branch: String },
     TaskStatus { room: String, bot: String },
     TaskDelegate { room: String, bot: String, turn: String, target: String, assignment: String },
+    /// An agent's `task run`: Deck runs a long command and wakes the agent with its result.
+    TaskRun { room: String, bot: String, turn: String, cwd: String, argv: Vec<String>, #[serde(default)] env: Vec<(String, String)> },
     MonitorAssign { workspace_id: String, cwd: String, host_id: String, text: String, #[serde(default)] files: Vec<String>, #[serde(default)] threads: Vec<String>, profile: apex_core::ParticipantConfig, #[serde(default)] only_if_absent: bool },
     MonitorSourcesUpdate { workspace_id: String, cwd: String, host_id: String, conversation_id: String, #[serde(default)] files: Vec<String>, #[serde(default)] threads: Vec<String>, mode: String },
     MonitorProfileUpdate { workspace_id: String, cwd: String, host_id: String, conversation_id: String, revision: u64, profile: ParticipantConfig },
@@ -510,7 +512,7 @@ impl Command {
             PhoneStatus { .. } | PhoneStart { .. } | PhoneStop { .. } | PhoneView { .. } | PhoneHuman { .. } | PhoneDevices { .. } | PhoneControl { .. }
             | PhoneGiveBack { .. } | PhoneBot { .. } | PhoneChatQueued { .. } => Policy::OPEN,
             // Task branches: an agent's own command line, like the phone's
-            TaskStart { .. } | TaskStatus { .. } | TaskDelegate { .. } => Policy::OPEN,
+            TaskStart { .. } | TaskStatus { .. } | TaskDelegate { .. } | TaskRun { .. } => Policy::OPEN,
             // Local
             PreviewProbe { .. } | TrustStatus { .. } | OpenTarget { .. } => Policy::OPEN,
             // Api
@@ -1034,6 +1036,7 @@ impl Host {
             TaskDelegate { room, bot, turn, target, assignment } => {
                 reply(self.task_delegate(room, bot, turn, target, assignment).await?)
             }
+            TaskRun { room, bot, turn, cwd, argv, env } => reply(self.task_run(room, bot, turn, cwd, argv, env).await?),
             MonitorSuggestSources { cwd } => reply(serde_json::json!({ "files": self.monitor_suggest_sources(&cwd)? })),
             MonitorAssign { workspace_id, cwd, host_id, text, files, threads, profile, only_if_absent } => {
                 let host = Arc::clone(self);
@@ -1648,10 +1651,11 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 281);
+        assert_eq!(names.len(), 282);
         for name in [
             "project_triage_feedback",
             "task_delegate",
+            "task_run",
             "project_triage_queue",
             "project_triage_diff",
             "project_triage_review",

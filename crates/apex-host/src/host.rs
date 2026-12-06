@@ -171,6 +171,7 @@ mod runner_runtime;
 pub(crate) mod participant_holds;
 
 mod pr_watch_runtime;
+mod command_wake_runtime;
 
 pub(crate) enum ClientTurn {
     Normal,
@@ -192,6 +193,8 @@ pub struct Host {
     pub(crate) review_requests: crate::triage_review_ledger::ReviewLedger,
     pub(crate) thread_git: crate::thread_git::ThreadGit,
     pr_watch: crate::pr_watch::PrWatch,
+    /// Background commands agents handed Deck with `task run`.
+    pub(crate) command_wake: Arc<crate::command_wake::CommandWake>,
     pub(crate) print_grants: crate::print_grants::PrintGrants,
     pub(crate) task_branches: Arc<crate::task_branches::TaskBranches>,
     /// This host, for work that has only `&self` (a turn's events) but must
@@ -376,6 +379,7 @@ impl Host {
             review_requests: crate::triage_review_ledger::ReviewLedger::new(&paths.data),
             thread_git: crate::thread_git::ThreadGit::new(&paths.data),
             pr_watch: crate::pr_watch::PrWatch::load(&paths.data),
+            command_wake: Arc::new(crate::command_wake::CommandWake::load(&paths.data)),
             print_grants: crate::print_grants::PrintGrants::new(&paths.data),
             task_branches: Arc::new(crate::task_branches::TaskBranches::new(&paths.data)),
             me: std::sync::OnceLock::new(),
@@ -548,6 +552,7 @@ impl Host {
             host.start_thread_git_worker();
             host.start_pr_watcher();
         }
+        host.start_command_wake();
         Ok(host)
     }
 
@@ -1341,6 +1346,9 @@ impl Host {
         if handle.as_ref().is_some_and(|h|h.runtime.busy() || h.has_pending_human_waits()) {return Err("Stop work and resolve outstanding requests before moving this thread to Trash.".into())}
         let meta = self.store.update_chat_meta_checked(&id,expected,created_room,|meta| {if trashed {meta.trashed_at=Some(meta.trashed_at.unwrap_or_else(now_millis));} else {meta.trashed_at=None;}meta.updated_at=meta.updated_at.max(now_millis());})?;
         if trashed { if let Some(handle) = &handle { handle.context.retire_sessions(None); } }
+        if trashed {
+            self.command_wake.cancel(&id, None);
+        }
         self.emit(HostEvent::ThreadCatalogChanged {});
         Ok(meta)
     }
@@ -1382,6 +1390,9 @@ impl Host {
             }
             meta.updated_at = meta.updated_at.max(now);
         })?;
+        if archived == Some(true) {
+            self.command_wake.cancel(&id, None);
+        }
         self.emit(HostEvent::ThreadCatalogChanged {});
         Ok(meta)
     }
@@ -2681,6 +2692,7 @@ impl Host {
     }
 
     pub fn room_stop(&self, id: String, participant: Option<ParticipantId>) {
+        self.command_wake.cancel(&id, participant.as_ref().map(ParticipantId::as_str));
         self.computer.revoke(Some(&id),participant.as_ref().map(ParticipantId::as_str));
         // Runner: Stop during countdown also pauses
         let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
@@ -3923,6 +3935,7 @@ impl Host {
 
     pub fn room_delete(&self, id: String) -> Result<(), String> {
         self.computer.revoke(Some(&id),None);
+        self.command_wake.forget_room(&id);
         self.invalidate_room_runner(&id)?;
         self.runner_service.lock().unwrap().remove(&id)?;
         let _lifecycle = self.room_lifecycle.lock().unwrap();
@@ -7982,6 +7995,99 @@ done
         t.runtime.block_on(t.host.wake_agent("r", &ParticipantId::new("a"), "@a fix the check".into())).unwrap();
         t.until(|| !t.host.handle("r").unwrap().busy());
         assert_eq!(t.notes(), vec!["@a fix the check"]);
+        t.finish();
+    }
+
+    fn replies_from(t: &ShipThread, who: &str) -> Vec<String> {
+        let state = t.host.room_state("r".into()).unwrap();
+        state["snapshot"]["transcript"].as_array().unwrap().iter()
+            .filter(|m| m["speaker"]["id"] == who).map(|m| m["text"].as_str().unwrap().to_owned()).collect()
+    }
+
+    fn run_in_background(t: &ShipThread, script: &str) -> String {
+        let argv = vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()];
+        let _enter = t.runtime.enter();
+        t.host.run_command("r".into(), "a".into(), t.repo.root().canonicalize().unwrap(), argv, vec![]).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_command_wakes_its_agent_with_the_exit_code_and_last_lines() {
+        let t = ship_thread("command-wake", &[], &[("a", Access::Full, &["Fixing the build."])]);
+        let started = run_in_background(&t, "echo compiling; echo 'error: missing semicolon'; exit 1");
+        assert!(started.contains("End your turn now"), "{started}");
+        t.until(|| !replies_from(&t, "a").is_empty());
+        let notes = t.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("Your background command failed: exit 1"), "{}", notes[0]);
+        assert!(notes[0].contains("compiling\nerror: missing semicolon") && notes[0].ends_with("Carry on from here."), "{}", notes[0]);
+        assert_eq!(replies_from(&t, "a"), vec!["Fixing the build."]);
+        t.until(|| t.host.command_wake.pending().is_empty());
+        t.finish();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_thread_defers_the_wake_until_it_is_free() {
+        let t = ship_thread("command-wake-busy", &[], &[("a", Access::Full, &["On it."])]);
+        let handle = t.host.handle("r").unwrap();
+        let busy = handle.checkout_action.clone().try_read_owned().unwrap();
+        run_in_background(&t, "echo done");
+        t.until(|| t.host.command_wake.pending().len() == 1);
+        let id = t.host.command_wake.pending()[0].id.clone();
+        t.runtime.block_on(t.host.deliver_command_result(&id));
+        assert!(t.notes().is_empty(), "nothing is posted while the thread is busy");
+        assert_eq!(t.host.command_wake.pending().len(), 1);
+        drop(busy);
+        t.runtime.block_on(t.host.deliver_command_result(&id));
+        t.until(|| !replies_from(&t, "a").is_empty());
+        assert!(t.notes()[0].starts_with("Your background command finished: exit 0"));
+        assert!(t.host.command_wake.pending().is_empty());
+        t.finish();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_mode_turns_the_wake_into_a_plain_note() {
+        let t = ship_thread("command-wake-plan", &[], &[("a", Access::Full, &["Should not run."])]);
+        t.host.room_set_plan("r".into(), true).unwrap();
+        run_in_background(&t, "echo done");
+        t.until(|| t.host.command_wake.pending().is_empty());
+        let notes = t.notes();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("Your background command finished: exit 0") && !notes[0].contains("Carry on"), "{}", notes[0]);
+        assert!(replies_from(&t, "a").is_empty(), "the agent is not woken in Plan mode");
+        t.finish();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_cancels_the_command_and_does_not_wake_the_agent() {
+        let t = ship_thread("command-wake-stop", &[], &[("a", Access::Full, &["Should not run."])]);
+        run_in_background(&t, "echo started; sleep 60");
+        t.until(|| t.host.command_wake.running_for("r", "a").is_some());
+        t.host.room_stop("r".into(), Some(ParticipantId::new("someone-else")));
+        assert!(t.host.command_wake.running_for("r", "a").is_some(), "Stop on another agent leaves it running");
+        t.host.room_stop("r".into(), Some(ParticipantId::new("a")));
+        t.until(|| t.host.command_wake.running_for("r", "a").is_none() && t.host.command_wake.pending().is_empty());
+        let notes = t.notes();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("Your background command was stopped"), "{}", notes[0]);
+        assert!(replies_from(&t, "a").is_empty());
+        t.finish();
+    }
+
+    #[test]
+    fn commands_refuse_temporary_copies_and_deck_data() {
+        let t = ship_thread("command-wake-folder", &[], &[("a", Access::Full, &[])]);
+        let copy = t.repo.root().parent().unwrap().join("repo-worktrees").join("agent-a-r");
+        std::fs::create_dir_all(copy.join("src")).unwrap();
+        let refused = t.host.command_folder(&copy.join("src").display().to_string()).unwrap_err();
+        assert!(refused.contains("task start"), "{refused}");
+        assert!(t.host.command_folder(&t.data.display().to_string()).is_err());
+        assert!(t.host.command_folder("relative/path").is_err());
+        assert_eq!(t.host.command_folder(&t.repo.root().display().to_string()).unwrap(), t.repo.root().canonicalize().unwrap());
+        let _ = std::fs::remove_dir_all(copy.parent().unwrap());
         t.finish();
     }
 

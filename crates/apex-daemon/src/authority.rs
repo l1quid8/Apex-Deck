@@ -151,7 +151,7 @@ pub fn command_needs(command: &Command) -> Need {
         // The phone is this Mac's simulator; paired devices can't drive it.
         PhoneDevices {} | PhoneControl { .. } | PhoneStatus {} | PhoneStart {} | PhoneStop {} | PhoneView { .. } | PhoneHuman { .. } | PhoneGiveBack {} | PhoneBot { .. } | PhoneChatQueued { .. } => Need::Never,
         // An agent's own command line on this machine; a paired device has no turn.
-        TaskStart { .. } | TaskStatus { .. } | TaskDelegate { .. } => Need::Never,
+        TaskStart { .. } | TaskStatus { .. } | TaskDelegate { .. } | TaskRun { .. } => Need::Never,
         ModRead { .. } | ModInstall { .. } | ModProcessRun { .. } | ModHttpFetch { .. } | ModFsWrite { .. } | ModFsStat { .. } | ModEnvGet { .. } => Need::Never,
         // Legacy migration reads every old ledger and transcript on this Mac, and
         // its apply is a UI-attested intent issued only for this Mac.
@@ -380,7 +380,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         PhoneBot { .. } => None,
         PhoneChatQueued { .. } => None,
         TaskStart { .. } => None,
-        TaskStatus { .. } | TaskDelegate { .. } => None,
+        TaskStatus { .. } | TaskDelegate { .. } | TaskRun { .. } => None,
         MonitorAssign { .. } => None,
         // Connecting/stopping a coordinator does not create or change a bot.
         MonitorConnect { .. } => None,
@@ -811,6 +811,7 @@ pub(crate) mod tests {
             ("task_start", false, json!({ "room": "mine", "bot": "a", "branch": "fix/paste-images" })),
             ("task_status", false, json!({ "room": "mine", "bot": "a" })),
             ("task_delegate", false, json!({ "room": "mine", "bot": "a", "turn": "t", "target": "@b", "assignment": "Check the test" })),
+            ("task_run", false, json!({ "room": "mine", "bot": "a", "turn": "t", "cwd": "/tmp/p", "argv": ["npm", "test"] })),
             ("legacy_import_preview", false, json!({})),
             ("legacy_import_apply", false, json!({ "snapshot": "20261022-101501", "sources": {} })),
             ("legacy_import_history", false, json!({ "snapshot": "20261022-101501", "requestId": "r" })),

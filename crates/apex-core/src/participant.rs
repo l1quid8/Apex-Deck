@@ -22,6 +22,8 @@ pub struct TurnRequest {
     pub computer: Option<ComputerTurn>,
     /// Opaque authority to assign one-turn work to peers during this live room turn.
     pub delegation_turn: Option<String>,
+    /// Opaque authority to hand Deck one background command during this turn.
+    pub command_turn: Option<String>,
     /// Host-local progress listener for this assistant conversation.
     pub admin: Option<AdminTurn>,
     /// Effective workspace access for this turn, enforced by coding adapters.

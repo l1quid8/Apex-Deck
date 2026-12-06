@@ -78,6 +78,19 @@ pub(crate) fn add_delegation_hint(request: &mut TurnRequest, deck: Option<&DeckE
     }
 }
 
+/// The live `task run` command for this turn, so an agent hands Deck a long
+/// build instead of promising to carry on after its reply ends.
+pub(crate) fn add_command_hint(request: &mut TurnRequest, deck: Option<&DeckEnv>, config: &ParticipantConfig) {
+    let Some(turn) = request.command_turn.as_deref() else { return };
+    if deck.is_none() || !config.has_deck_cli() || config.access != Access::Full || request.plan {
+        return;
+    }
+    let wrap = if cfg!(windows) { "cmd /C \"...\"" } else { "sh -c '...'" };
+    request.notes.push_str(&format!(
+        "\nFor a command that takes more than about 2 minutes (a build, a full test run), run \"$APEX_DECK_BIN\" task run --turn {turn} -- <command> <args> from your task branch folder, then end your turn. Deck keeps it running after your reply ends and wakes you in this thread with the exit code and the last 40 lines. Wrap pipes or && in {wrap}. Never write that you will carry on when something finishes unless Deck is running it this way. The ID expires when this turn ends. Keep it out of chat replies.\n"
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,6 +153,19 @@ mod tests {
         let lower_flags = codex_shell_flags(Some(&env(true)), &bot(AgentTool::Codex, Access::Ask));
         assert_eq!(lower_flags.len(), 8);
         assert!(!lower_flags.iter().any(|f| f.contains("APEX_DECK_PHONE_SOCKET")));
+    }
+
+    #[test]
+    fn command_hint_needs_a_full_turn_outside_plan() {
+        let deck = env(false);
+        let mut request = TurnRequest { command_turn: Some("cmd-1".into()), ..Default::default() };
+        add_command_hint(&mut request, Some(&deck), &bot(AgentTool::ClaudeCode, Access::Full));
+        assert!(request.notes.contains("task run --turn cmd-1 -- <command>"), "{}", request.notes);
+        for (access, plan, grant) in [(Access::Edits, false, Some("cmd-1")), (Access::Full, true, Some("cmd-1")), (Access::Full, false, None)] {
+            let mut request = TurnRequest { command_turn: grant.map(str::to_owned), plan, ..Default::default() };
+            add_command_hint(&mut request, Some(&deck), &bot(AgentTool::Codex, access));
+            assert!(request.notes.is_empty(), "{access:?} {plan}");
+        }
     }
 
     #[test]
