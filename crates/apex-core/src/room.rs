@@ -1620,6 +1620,7 @@ impl Room {
         let request = TurnRequest {
             admin:None,
             delegation_turn: None,
+            command_turn: None,
             computer: None,
             effort_override: None,
             access: Some(effective_access),

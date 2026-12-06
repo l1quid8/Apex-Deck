@@ -2115,6 +2115,16 @@ export type Command = {
   cmd: "task_delegate";
 } | {
   args: {
+    argv: Array<string>;
+    bot: string;
+    cwd: string;
+    env?: Array<[string, string]>;
+    room: string;
+    turn: string;
+  };
+  cmd: "task_run";
+} | {
+  args: {
     cwd: string;
     files?: Array<string>;
     hostId: string;
@@ -5010,6 +5020,14 @@ export interface Commands {
     bot: string;
     room: string;
     target: string;
+    turn: string;
+  };
+  task_run: {
+    argv: Array<string>;
+    bot: string;
+    cwd: string;
+    env?: Array<[string, string]>;
+    room: string;
     turn: string;
   };
   task_start: {

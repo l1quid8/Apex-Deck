@@ -23,7 +23,7 @@ impl Host {
         });
     }
 
-    fn active_runner(&self, room: &str) -> Result<bool, String> {
+    pub(super) fn active_runner(&self, room: &str) -> Result<bool, String> {
         Ok(self
             .runner_service
             .lock()
