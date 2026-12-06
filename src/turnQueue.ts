@@ -170,7 +170,10 @@ interface Making {
 interface HostWorkDelivery {
   enabled(): boolean;
   shouldRetain?(error: unknown): boolean;
-  post(item: ParticipantMessage, messageId: string): Promise<{ state: string }>;
+  /** `recipients`: who the host gave the message to, which can be a new copy instead of the lane's agent. */
+  post(item: ParticipantMessage, messageId: string): Promise<{ state: string; recipients?: string[] }>;
+  /** Whether the item only asks for a new copy of its lane's agent ("@thadious-2 …" without "@thadious"). The host starts the copy, so it needn't wait for the original. */
+  newCopyOnly?(item: ParticipantMessage): boolean;
 }
 
 /** A recipient FIFO, shared by thread composers, slices, phone and voice. */
@@ -864,7 +867,9 @@ export class ParticipantQueues {
           continue;
         }
         const hostTyped = item.kind === "message" && !item.voice && (item.hostMessageId || this.hostDelivery?.enabled());
-        const transferring = hostTyped && item.to.length === 1 && this.hostHolds.has(item.to[0]);
+        // A message that only starts a new copy of the lane's agent neither waits for that agent nor takes its turn.
+        const copyOnly = !!hostTyped && item.to.length === 1 && !!this.hostDelivery?.newCopyOnly?.(item);
+        const transferring = hostTyped && item.to.length === 1 && (copyOnly || this.hostHolds.has(item.to[0]));
         const multiRefusal = this.multiHoldRefusal(item.kind, item.to);
         if (multiRefusal && !item.failed) {
           item.refused = multiRefusal;
@@ -872,11 +877,12 @@ export class ParticipantQueues {
           this.setState(id, "failed", new Unsent(multiRefusal));
           this.publish();
         }
+        if (copyOnly && item.failed) continue;
         if (
           item.failed ||
           item.to.some(
             (t) =>
-              blocked.has(t) ||
+              (!copyOnly && blocked.has(t)) ||
               (!transferring && (this.paused.has(t) || this.state[t] === "working")),
           ) ||
           (wholeRoom(item.kind) && this.active)
@@ -885,7 +891,7 @@ export class ParticipantQueues {
           item.to.forEach((t) => blocked.add(t));
           continue;
         }
-        if (waitForResume(item)) continue;
+        if (!copyOnly && waitForResume(item)) continue;
         if (!transferring && !item.hostMessageId && !item.pinned && !item.resumedRecipients && this.ask) {
           const epoch = this.availabilityEpoch;
           let fresh: string[] | null = null,
@@ -972,7 +978,11 @@ export class ParticipantQueues {
             const receipt = await deliver.post(item, item.hostMessageId);
             // An idle/start event may already describe a newer turn than this reply.
             if (revision === this.activityRevision.get(participant)) {
-              this.state[participant] = receipt.state === "running" ? "working" : previousActivity;
+              // A message naming a new copy ("@thadious-2") queues in the original's lane, but the host
+              // gives it to the copy. The lane must not wait on a turn that never runs; the copy's own
+              // turn events mark it busy.
+              const got = receipt.recipients?.length ? receipt.recipients : [participant];
+              this.state[participant] = receipt.state === "running" && got.includes(participant) ? "working" : previousActivity;
               this.publish();
             }
           } else await this.post(
@@ -992,7 +1002,7 @@ export class ParticipantQueues {
         } catch (error) {
           item.to.forEach((t) => {
             if (!transferring) this.state[t] = "idle";
-            this.paused.add(t);
+            if (!copyOnly) this.paused.add(t);
           });
           if (this.closed) {
             this.setState(id, "unknown", error);

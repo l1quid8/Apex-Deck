@@ -75,6 +75,40 @@ pub fn requested_copy(room: &Room, word: &str) -> Option<(ParticipantId, usize)>
     Some((original.id.clone(), number))
 }
 
+/// The originals whose new copies `text` asks for, in mention order, each once.
+pub fn requested_originals(room: &Room, text: &str) -> Vec<ParticipantId> {
+    if !room.kind().is_work() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for word in crate::mentioned_words(text) {
+        if let Some((original, _)) = requested_copy(room, &word) {
+            if !found.contains(&original) { found.push(original); }
+        }
+    }
+    found
+}
+
+/// Who a person's message goes to, before the copies it asks for exist.
+/// `@thadious-2` while only Thadious is here counts as naming Thadious's
+/// lane: the message never falls back to whoever was tagged last. Clients
+/// queue and show the message under these ids; the host then starts the copy
+/// and the copy answers.
+pub fn preview_targets(room: &Room, text: &str) -> Vec<ParticipantId> {
+    let originals = requested_originals(room, text);
+    if originals.is_empty() {
+        return room.resolve_targets(text);
+    }
+    let mut targets = match crate::parse_mentions(text, &room.configs()) {
+        crate::MentionTarget::None => Vec::new(),
+        _ => room.resolve_targets(text),
+    };
+    for original in originals {
+        if !targets.contains(&original) { targets.push(original); }
+    }
+    targets
+}
+
 /// The original a copy's id names (`thadious-copy2-a1b2c3` → `thadious`).
 /// The room forgets a copy once it leaves, but its commits and reviews
 /// outlive it; this keeps an agent and its copies one family for review.
@@ -124,6 +158,24 @@ mod tests {
         assert_eq!(mention_for(&copy), "thadious-3");
         assert_eq!(requested_copy(&r, "thadious-2"), None, "a real agent answers to it");
         assert_eq!(requested_copy(&r, "thadious-3"), Some((ParticipantId::new("thadious"), 3)));
+    }
+
+    #[test]
+    fn a_new_copy_mention_names_its_originals_lane_not_the_fallback() {
+        let r = room(&["negron", "opussy"]);
+        let ids = |v: &[&str]| v.iter().map(|s| ParticipantId::new(*s)).collect::<Vec<_>>();
+        assert_eq!(preview_targets(&r, "@negron-2 sleep 45"), ids(&["negron"]));
+        assert_eq!(preview_targets(&r, "@opussy and @negron-2 look"), ids(&["opussy", "negron"]));
+        assert_eq!(preview_targets(&r, "no tag"), r.resolve_targets("no tag"));
+        assert_eq!(preview_targets(&r, "@negron-02 hi"), r.resolve_targets("@negron-02 hi"), "not a copy request");
+        assert_eq!(requested_originals(&r, "@negron-2 @negron-3 @opussy-2"), ids(&["negron", "opussy"]));
+    }
+
+    #[test]
+    fn copy_mentions_preview_nothing_special_outside_work_threads() {
+        let r = room(&["negron", "opussy"]).with_kind(crate::RoomKind::Chat);
+        assert!(requested_originals(&r, "@negron-2 hi").is_empty());
+        assert_eq!(preview_targets(&r, "@negron-2 hi"), r.resolve_targets("@negron-2 hi"));
     }
 
     #[test]

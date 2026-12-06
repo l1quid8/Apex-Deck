@@ -148,7 +148,7 @@ import type { MediaRead } from "./media/useMediaUrl";
 import { LinkedMedia } from "./media/LinkedMedia";
 import { saveTldr, splitTldr, tldrFor, wiggle, withTldr } from "./tldr";
 import { cardsOutOfView, firstUnseen, isAtBottom, newPill, owners, seenList, seenMark, unseenCount, waitingLine, type CardBox } from "./transcriptPlace";
-import { exampleRows, recipientName, pickLead, namedIn, keptNames, hasMention } from "./recipients";
+import { exampleRows, recipientName, pickLead, namedIn, keptNames, hasMention, asksOnlyNewCopyOf } from "./recipients";
 import { askerOf, hopNotice, letLabel, liveActions, retryFor, stillHere, type NoticeAction } from "./noticeActions";
 import { parseComposer, parseQueueEdit, postable, type Command } from "./commands";
 import type {
@@ -1905,11 +1905,14 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       enabled: () => canHold.current,
       post: (item, messageId) => {
         const people = routing.current.people;
-        const named = namedIn(item.parts?.typed ?? item.text, people);
-        const lead = item.oneOff ? pickLead(item.to.filter(id => !named.includes(id)), people) : "";
+        const typed = item.parts?.typed ?? item.text;
+        const named = namedIn(typed, people);
+        // A picked agent whose new copy the text asks for ("@thadious-2 …") isn't tagged too: the copy answers.
+        const lead = item.oneOff ? pickLead(item.to.filter(id => !named.includes(id) && !asksOnlyNewCopyOf(typed, people, id)), people) : "";
         item.hostWireText ??= lead + item.text;
         return current.current.roomHoldPost!(pane.id, item.to[0], messageId, item.hostWireText, item.hostOptions?.interactiveAnswers, item.oneOff || item.hostOptions?.keepDefault);
       },
+      newCopyOnly: item => asksOnlyNewCopyOf(item.parts?.typed ?? item.text, routing.current.people, item.to[0]),
     },
   ));
   useEffect(() => () => turnQueue.close(), [turnQueue]);

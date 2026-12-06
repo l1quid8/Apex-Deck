@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { TurnQueue, ParticipantQueues } from '../src/turnQueue.ts';
+import { TurnQueue, ParticipantQueues, queuedSticky } from '../src/turnQueue.ts';
 const tick = () => new Promise(r => setTimeout(r, 0));
 test('queued messages wait, can be edited or removed, and run in order', async () => {
   let release; const sent = []; const snapshots = [];
@@ -561,4 +561,11 @@ test('coming back on line lets a merely waiting message go, but never a failed s
   online = false; q.availabilityChanged(); online = true; q.availabilityChanged(); await tick();
   assert.equal(sent.filter(text => text === 'unconfirmed').length, 1);
   assert.equal(q.items[0].failed, true);
+});
+
+test('a new copy mention does not follow the queued message to someone else', () => {
+  const people = [{ id: 'negron', display_name: 'negron' }, { id: 'opussy', display_name: 'opussy' }];
+  const queued = [{ kind: 'message', to: ['opussy'] }];
+  assert.equal(queuedSticky('@negron-2 sleep 45', people, 'mention', queued), null, 'the host decides');
+  assert.deepEqual(queuedSticky('sleep 45', people, 'mention', queued), ['opussy']);
 });

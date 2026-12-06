@@ -65,11 +65,12 @@ impl Host {
     /// (`targets` is `None` or what the text resolves to), never on a voice
     /// turn, and never when a caller chose other recipients explicitly. When
     /// copies start, text-derived recipients are resolved again so the
-    /// untagged fallback doesn't also get the message.
+    /// original whose lane the client queued it in (see `preview_targets`)
+    /// doesn't also get the message.
     pub(crate) async fn recipients_with_copies(&self, id: &str, handle: &RoomHandle, text: &str, targets: Option<Vec<ParticipantId>>, voice: bool) -> Result<(Option<Vec<ParticipantId>>, NewCopies), String> {
         if voice { return Ok((targets, NewCopies::default())); }
         if let Some(explicit) = &targets {
-            let from_text = handle.runtime.targets(text).await;
+            let from_text = apex_core::agent_copies::preview_targets(&*handle.room.lock().await, text);
             let same = |a: &[ParticipantId], b: &[ParticipantId]| a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x));
             if !same(explicit, &from_text) { return Ok((targets, NewCopies::default())); }
         }
@@ -395,6 +396,53 @@ mod tests {
         assert!(copies.ids.is_empty());
         assert_eq!(roster(&host, "r"), vec!["jigga", "null", "jigga 2"]);
         drop(handle);
+        host.shutdown(); drop(host); drop(runtime);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn a_single_agent_send_naming_a_new_copy_goes_to_the_copy() {
+        let (host, runtime, data) = host("hold-post");
+        // Null answers untagged messages, so a fallback would reach Null.
+        host.room_create("r".into(), vec![scripted("null", &["from null"]), scripted("jigga", &["from jigga"])], RoomOptions::default(), None).unwrap();
+        let text = "@jigga-2 take this";
+        let lane = runtime.block_on(host.room_targets("r".into(), text.into())).unwrap();
+        assert_eq!(lane, vec![ParticipantId::new("jigga")], "a new copy's mention names its original's lane, not the fallback");
+        let held = |id: &str, text: &str| apex_core::HeldMessage { id: id.into(), text: text.into(), interactive_answers: None, keep_default: false };
+        let receipt = runtime.block_on(host.room_hold_post("r".into(), ParticipantId::new("jigga"), held("m1", text), apex_core::GeneratedUiCapability::Unsupported)).unwrap();
+        let copy = host.handle("r").unwrap().checkpoint.lock().unwrap().snapshot.agent_copies.keys().next().cloned().expect("copy started");
+        assert_eq!(receipt["recipients"], serde_json::json!([copy.as_str()]), "the receipt names who really got it: {receipt}");
+        // A retry of the same message gets the same receipt and starts nothing.
+        let again = runtime.block_on(host.room_hold_post("r".into(), ParticipantId::new("jigga"), held("m1", text), apex_core::GeneratedUiCapability::Unsupported)).unwrap();
+        assert_eq!(again["recipients"], receipt["recipients"]);
+        // A lane the text doesn't name is the sender's explicit choice: no copy.
+        let other = runtime.block_on(host.room_hold_post("r".into(), ParticipantId::new("null"), held("m2", "@jigga-3 look"), apex_core::GeneratedUiCapability::Unsupported)).unwrap();
+        assert_eq!(other["recipients"], serde_json::json!(["null"]));
+        assert_eq!(host.handle("r").unwrap().checkpoint.lock().unwrap().snapshot.agent_copies.len(), 1);
+        host.shutdown(); drop(host); drop(runtime);
+        let _ = std::fs::remove_dir_all(data);
+    }
+    #[test]
+    fn a_paused_original_stays_paused_when_its_copy_is_asked_for() {
+        let (host, runtime, data) = host("hold-paused");
+        host.room_create("r".into(), vec![scripted("null", &["from null"]), scripted("jigga", &["from jigga"])], RoomOptions::default(), None).unwrap();
+        let jigga = ParticipantId::new("jigga");
+        runtime.block_on(host.room_hold_pause("r".into(), jigga.clone())).unwrap();
+        let held = |id: &str, text: &str| apex_core::HeldMessage { id: id.into(), text: text.into(), interactive_answers: None, keep_default: false };
+        let post = |id: &str, text: &str| runtime.block_on(host.room_hold_post("r".into(), jigga.clone(), held(id, text), apex_core::GeneratedUiCapability::Unsupported));
+        // Naming the paused original and a new copy can't run the original.
+        let both = post("m1", "@jigga @jigga-2 look").unwrap_err();
+        assert!(both.contains("paused"), "{both}");
+        assert!(host.handle("r").unwrap().checkpoint.lock().unwrap().snapshot.agent_copies.is_empty(), "no copy for a refused message");
+        // Only the copy: it starts and answers while the original stays paused.
+        let receipt = post("m2", "@jigga-2 look").unwrap();
+        let copy = host.handle("r").unwrap().checkpoint.lock().unwrap().snapshot.agent_copies.keys().next().cloned().expect("copy started");
+        assert_eq!(receipt["recipients"], serde_json::json!([copy.as_str()]), "{receipt}");
+        // A retry of an accepted message under an unrelated agent is a reused id.
+        let reused = runtime.block_on(host.room_hold_post("r".into(), ParticipantId::new("null"), held("m2", "@jigga-2 look"), apex_core::GeneratedUiCapability::Unsupported)).unwrap_err();
+        assert!(reused.contains("reused"), "{reused}");
+        // The original's own message still waits in its hold.
+        assert_eq!(post("m3", "@jigga later").unwrap()["state"], "held");
         host.shutdown(); drop(host); drop(runtime);
         let _ = std::fs::remove_dir_all(data);
     }

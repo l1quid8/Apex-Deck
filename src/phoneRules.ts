@@ -4,7 +4,7 @@
 
 import { contextLevel, countdown, isLow, liveWindows, percent, planLevel, shortCount, windowLabel } from "./battery.ts";
 import { findTrigger, insertAt, menuItems, type Trigger } from "./composerMenu.ts";
-import { mentionTarget } from "./recipients.ts";
+import { namedIn } from "./recipients.ts";
 import { mentionFor, type Mentionable } from "./slug.ts";
 import { AGENT_EFFORTS, API_EFFORTS, apiModelGroups, effortLabel, effortsFor, findModel, modelGroups, type ModelGroup } from "./models.ts";
 import { mediaKind } from "./media.ts";
@@ -319,8 +319,8 @@ export function pickMention(text: string, caret: number, trigger: Trigger | null
 /** Tapping a bot in the thread's bar: its @mention goes in front of what's typed, unless the text already names that bot or it has left. */
 export function tagFromBar(text: string, who: Mentionable | undefined, people: readonly Mentionable[]): string {
   if (!who) return text;
-  const named = mentionTarget(text, people);
-  if (named !== "everyone" && named.includes(who.id)) return text;
+  // Only the agent itself: "@negron-2" in the box asks for a new copy, and tapping Negron still tags Negron.
+  if (namedIn(text, people).includes(who.id)) return text;
   return `@${mentionFor(who)} ${text.replace(/^\s+/, "")}`;
 }
 
