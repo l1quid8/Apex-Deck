@@ -90,7 +90,8 @@ pub fn main(args: &[String]) -> i32 {
     let vars: Vec<(String, String)> = if matches!(parsed, Parsed::Run { .. }) {
         std::env::vars_os()
             .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-            .filter(|(name, _)| name != "APEX_DECK_PHONE_SOCKET")
+            // Windows variable names ignore case.
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("APEX_DECK_PHONE_SOCKET"))
             .collect()
     } else {
         Vec::new()

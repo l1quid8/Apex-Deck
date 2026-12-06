@@ -53,6 +53,10 @@ pub struct Finished {
     pub tail: String,
     #[serde(default)]
     pub attempts: u32,
+    /// Stop was pressed after the command ended but before its result was
+    /// delivered: post it as a plain note and don't wake the agent.
+    #[serde(default)]
+    pub silenced: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +181,7 @@ impl CommandWake {
                     duration_ms: now_ms().saturating_sub(record.started_ms),
                     tail: tail(&record.log),
                     attempts: 0,
+                    silenced: false,
                 });
                 let _ = this.save(&record);
             }
@@ -234,22 +239,37 @@ impl CommandWake {
     }
 
     /// Stop `bot`'s command in `room`, or every command there when `bot` is
-    /// `None`. Returns how many were asked to stop.
+    /// `None`. A result that already came in but hasn't been delivered is
+    /// silenced, so it can't wake the agent after Stop. Returns how many
+    /// commands or results were affected.
     pub fn cancel(&self, room: &str, bot: Option<&str>) -> usize {
+        // Same lock order as `finish`: a command is either still running here
+        // or already has its result in `records`.
         let running = self.running.lock().unwrap();
+        let mut records = self.records.lock().unwrap();
+        let mine = |r: &str, b: &str| r == room && bot.is_none_or(|bot| b == bot);
         let mut count = 0;
-        for run in running.values().filter(|r| r.room == room && bot.is_none_or(|bot| r.bot == bot)) {
+        for run in running.values().filter(|r| mine(&r.room, &r.bot)) {
             run.stop.store(true, Ordering::SeqCst);
             run.wake.notify_one();
             count += 1;
         }
+        for record in records.values_mut().filter(|r| mine(&r.room, &r.bot)) {
+            let Some(finished) = record.finished.as_mut() else { continue };
+            if !finished.silenced {
+                finished.silenced = true;
+                let _ = self.save(record);
+                count += 1;
+            }
+        }
         count
     }
 
-    /// The thread is gone: stop its commands and drop results nobody can read.
+    /// The thread is gone: stop its commands and drop every record for it,
+    /// running or finished, so nothing is posted there afterwards.
     pub fn forget_room(&self, room: &str) {
         self.cancel(room, None);
-        let ids: Vec<String> = self.records.lock().unwrap().values().filter(|r| r.room == room && r.finished.is_some()).map(|r| r.id.clone()).collect();
+        let ids: Vec<String> = self.records.lock().unwrap().values().filter(|r| r.room == room).map(|r| r.id.clone()).collect();
         for id in ids {
             self.delivered(&id);
         }
@@ -290,7 +310,8 @@ impl CommandWake {
         cmd.args(&argv[1..]).current_dir(&cwd).stdin(std::process::Stdio::null()).stdout(file).stderr(err_file).kill_on_drop(true);
         // The agent's environment when it sent one, else Deck's; never the socket.
         let env: Vec<(String, String)> = if env.is_empty() { std::env::vars().collect() } else { env };
-        cmd.envs(env.iter().filter(|(k, _)| k != SOCKET_VAR).map(|(k, v)| (k, v)));
+        // Windows variable names ignore case.
+        cmd.envs(env.iter().filter(|(k, _)| !k.eq_ignore_ascii_case(SOCKET_VAR)).map(|(k, v)| (k, v)));
         let child = match self.registry.spawn_cleared(&mut cmd) {
             Ok(child) => child,
             Err(why) => {
@@ -331,10 +352,14 @@ impl CommandWake {
     }
 
     fn finish(&self, id: &str, outcome: Outcome, elapsed: Duration) {
-        self.running.lock().unwrap().remove(id);
+        let mut running = self.running.lock().unwrap();
+        // Stop pressed as the command exited on its own still counts as Stop.
+        let silenced = running.remove(id).is_some_and(|run| run.stop.load(Ordering::SeqCst));
         let mut records = self.records.lock().unwrap();
+        drop(running);
+        // Forgotten with its thread: nothing to record.
         let Some(record) = records.get_mut(id) else { return };
-        record.finished = Some(Finished { outcome, duration_ms: elapsed.as_millis() as u64, tail: tail(&record.log), attempts: 0 });
+        record.finished = Some(Finished { outcome, duration_ms: elapsed.as_millis() as u64, tail: tail(&record.log), attempts: 0, silenced });
         let record = record.clone();
         drop(records);
         if let Err(why) = self.save(&record) {
@@ -469,6 +494,35 @@ mod tests {
         let finished = wake.get(&record.id).unwrap().finished.unwrap();
         assert_eq!(finished.outcome, Outcome::TimedOut);
         assert_eq!(finished.tail, "begun");
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_silences_a_result_that_is_waiting_to_be_delivered() {
+        let data = temp();
+        let wake = Arc::new(CommandWake::load(&data));
+        let (record, done) = run(&wake, "r", sh("echo built"), vec![]).await;
+        done.await.unwrap();
+        assert!(!wake.get(&record.id).unwrap().finished.unwrap().silenced);
+        assert_eq!(wake.cancel("r", Some("someone-else")), 0);
+        assert_eq!(wake.cancel("r", Some("jig")), 1);
+        assert!(wake.get(&record.id).unwrap().finished.unwrap().silenced);
+        assert!(CommandWake::load(&data).get(&record.id).unwrap().finished.unwrap().silenced, "kept across a restart");
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forgetting_a_room_drops_running_commands_too() {
+        let data = temp();
+        let wake = Arc::new(CommandWake::load(&data));
+        let (record, done) = run(&wake, "r", sh("sleep 30"), vec![]).await;
+        wake.forget_room("r");
+        assert!(wake.get(&record.id).is_none());
+        tokio::time::timeout(Duration::from_secs(10), done).await.unwrap().unwrap();
+        assert!(wake.get(&record.id).is_none(), "finish records nothing for a forgotten room");
+        assert!(wake.pending().is_empty());
         let _ = std::fs::remove_dir_all(data);
     }
 

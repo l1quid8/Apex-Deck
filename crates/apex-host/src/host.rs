@@ -3935,7 +3935,6 @@ impl Host {
 
     pub fn room_delete(&self, id: String) -> Result<(), String> {
         self.computer.revoke(Some(&id),None);
-        self.command_wake.forget_room(&id);
         self.invalidate_room_runner(&id)?;
         self.runner_service.lock().unwrap().remove(&id)?;
         let _lifecycle = self.room_lifecycle.lock().unwrap();
@@ -3945,6 +3944,8 @@ impl Host {
             if handle.as_ref().is_some_and(|h|h.busy()) { return Err("Stop this task and wait for its worker cleanup before deleting its chat.".into()); }
             self.assistant_tasks.tombstone_execution(&id).map_err(|e|e.to_string())?;
         }
+        // Only once deletion can no longer be refused.
+        self.command_wake.forget_room(&id);
         self.forget_snapshots(&id);
         if let Some(handle) = &handle { handle.context.retire_sessions(None); handle.runtime.stop(None); handle.stop.store(true, Ordering::SeqCst); handle.approvals.reject_all(); }
         self.rooms.lock().unwrap().remove(&id);
@@ -8075,6 +8076,53 @@ done
         assert!(notes[0].starts_with("Your background command was stopped"), "{}", notes[0]);
         assert!(replies_from(&t, "a").is_empty());
         t.finish();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_after_the_command_ended_still_keeps_the_agent_asleep() {
+        let t = ship_thread("command-wake-stop-pending", &[], &[("a", Access::Full, &["Should not run."])]);
+        let handle = t.host.handle("r").unwrap();
+        let busy = handle.checkout_action.clone().try_read_owned().unwrap();
+        run_in_background(&t, "echo done");
+        t.until(|| t.host.command_wake.pending().len() == 1);
+        let id = t.host.command_wake.pending()[0].id.clone();
+        t.runtime.block_on(t.host.deliver_command_result(&id));
+        assert!(t.notes().is_empty(), "held while the thread is busy");
+        t.host.room_stop("r".into(), Some(ParticipantId::new("a")));
+        drop(busy);
+        t.runtime.block_on(t.host.deliver_command_result(&id));
+        let notes = t.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("Your background command finished: exit 0") && !notes[0].contains("Carry on"), "{}", notes[0]);
+        assert!(replies_from(&t, "a").is_empty(), "Stop keeps the agent asleep");
+        assert!(t.host.command_wake.pending().is_empty());
+        t.finish();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archived_and_trashed_threads_get_no_command_result() {
+        for trash in [false, true] {
+            let t = ship_thread(if trash { "command-wake-trash" } else { "command-wake-archive" }, &[], &[("a", Access::Full, &["Should not run."])]);
+            let handle = t.host.handle("r").unwrap();
+            let busy = handle.checkout_action.clone().try_read_owned().unwrap();
+            run_in_background(&t, "echo done");
+            t.until(|| t.host.command_wake.pending().len() == 1);
+            let id = t.host.command_wake.pending()[0].id.clone();
+            t.runtime.block_on(t.host.deliver_command_result(&id));
+            drop(busy);
+            if trash {
+                t.host.room_set_trashed("r".into(), true).unwrap();
+            } else {
+                t.host.chat_update_meta("r".into(), None, Some(true), None).unwrap();
+            }
+            t.runtime.block_on(t.host.deliver_command_result(&id));
+            assert!(t.notes().is_empty(), "trash={trash}: {:?}", t.notes());
+            assert!(replies_from(&t, "a").is_empty());
+            assert!(t.host.command_wake.pending().is_empty(), "trash={trash}: the result is dropped, not retried");
+            t.finish();
+        }
     }
 
     #[test]

@@ -32,6 +32,9 @@ impl Host {
         self: &Arc<Self>, room: String, bot: String, turn: String, cwd: String, argv: Vec<String>, env: Vec<(String, String)>,
     ) -> Result<String, String> {
         self.refuse_moved_chat(&room)?;
+        if self.assistant_tasks.execution(&room).map_err(|e| e.to_string())?.is_some() {
+            return Err("Background commands aren't available in a task's own thread; the task runs its steps itself.".into());
+        }
         let handle = self.handle(&room)?;
         handle.runtime.admit_command_turn(&ParticipantId::new(&bot), &turn).await?;
         let cwd = self.command_folder(&cwd)?;
@@ -75,7 +78,9 @@ impl Host {
         if path.ancestors().any(crate::bot_copies::is_copy_work_path) {
             return Err("This is your temporary copy, and Deck removes it when your turn ends. Run \"$APEX_DECK_BIN\" task start <type>/<name> first, then run the command from the folder it prints.".into());
         }
-        Ok(path)
+        // Windows canonical paths are verbatim (\\?\C:\...), which cmd.exe
+        // refuses as its working folder. The checks above used the canonical form.
+        Ok(crate::assistant_git::external_path(&path).into_owned())
     }
 
     /// Wake the agent with one finished result, or keep it for the next pass.
@@ -86,7 +91,13 @@ impl Host {
             self.command_wake.delivered(id);
             return;
         }
-        let stopped = record.finished.as_ref().is_some_and(|f| f.outcome == Outcome::Stopped);
+        // Archived, trashed or moved: nobody is working there, and a note would
+        // reopen it. Drop the result; the log stays on disk.
+        if self.store.chat_meta(&record.room).ok().flatten().is_some_and(|m| m.archived || m.trashed_at.is_some() || m.promoted_to.is_some() || m.moved_to.is_some()) {
+            self.command_wake.delivered(id);
+            return;
+        }
+        let stopped = record.finished.as_ref().is_some_and(|f| f.outcome == Outcome::Stopped || f.silenced);
         let result = if stopped {
             // The person pressed Stop; waking the agent would undo that.
             Err(Retry::Never(command_wake::note(&record, false)))
