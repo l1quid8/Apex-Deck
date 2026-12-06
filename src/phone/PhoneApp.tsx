@@ -185,7 +185,8 @@ import { PhoneResets } from "./PhoneResets";
 import { resolveMessage, type MergedHit, type MessageTarget } from "../globalSearch";
 import { PhoneMore } from "./PhoneMore";
 import { placeToRestore, type ReadingPlace } from "./readingPlace";
-import { agentLabel } from "../copyNames";
+import { agentLabel, copiesUnderOriginals, copyOriginalId, withNewCopyPicks } from "../copyNames";
+import { useCopyPolicy } from "../useCopyPolicy";
 
 const NO_ASKS: ThreadAsks = { questions: [], offer: null };
 /** Pictures shown lately, across threads, so swiping back doesn't fetch them again. */
@@ -1129,6 +1130,9 @@ export function PhoneApp() {
   const openKey = openPane ? threadKey(openPane, openHostId) : openId;
   const openPath = openPane?.executionPath ?? openPane?.mount ?? openWorkspace?.path ?? "";
   const openLink = linkOf(openHostId) ?? hostOf(openWorkspace);
+  // The open thread's machine decides whether the @ list offers new agent copies. Asked again each time
+  // it comes online, so a cold open or reconnect picks up the real setting.
+  const openCopies = useCopyPolicy(openLink?.status === "online" ? (phoneHost(openHostId)?.backend ?? null) : null);
   const cardHost = phoneHost(openHostId);
   const cardConnection = cardHost?.connection.get();
   const cardSession = cardConnection?.status.kind === "connected"
@@ -2594,7 +2598,7 @@ export function PhoneApp() {
           if (command.name === "compact") { await host.backend.roomCompact(pane.id); setNotice("Compacted. The agents now see a summary; you still see every message."); }
           else if (command.name === "curate") {
             const reply = await host.backend.roomCurate(pane.id);
-            const name = shown?.participants.find((who) => who.id === reply.by)?.display_name ?? agentLabel(reply.by, shown?.participants ?? []);
+            const name = agentLabel(reply.by, shown?.participants ?? []);
             setNotice(curateNotice({ ...reply, by: name })?.text ?? "Done. Old messages are hidden from the agents.");
           } else setNotice(undoNotice(await host.backend.roomCurateUndo(pane.id)).text);
         } catch (error) { setNotice(failedNotice(typed, error)); }
@@ -2889,7 +2893,7 @@ export function PhoneApp() {
     return ok;
   }
 
-  const nameIn = (id: string) => roomRef.current?.participants.find((p) => p.id === id)?.display_name ?? agentLabel(id, roomRef.current?.participants ?? []);
+  const nameIn = (id: string) => agentLabel(id, roomRef.current?.participants ?? []);
 
   /** Quote a message in the box, or the `part` of it picked for Add to chat. A TL;DR instruction rides on a sent message but never shows, so the quote leaves it out.
    *  `key` is the open thread's box (`openKey`), which names a chat's machine as well as its id. */
@@ -3068,7 +3072,7 @@ export function PhoneApp() {
     const state = threadState({
       down: machineNote(linkOf(hostId) ?? null).down,
       waiting: (waiting[at]?.length ?? 0) > 0,
-      working: (busy[at] ?? []).map((id) => session?.profiles.find((profile) => profile.id === id)?.display_name ?? id),
+      working: (busy[at] ?? []).map((id) => agentLabel(id, session?.profiles ?? [])),
       unread: Boolean((pane as Pane).unread),
     });
     return {
@@ -3540,6 +3544,7 @@ export function PhoneApp() {
             compaction={openRoom ? openRoom.compaction : null}
             approvals={openRoom ? openRoom.approvals : []}
             participants={viewingPending ? pendingAgents.map(toPerson) : openRoom ? openRoom.participants : []}
+            mentionPeople={!viewingPending && !openChat && openRoom ? withNewCopyPicks(openRoom.participants, openCopies, true) : undefined}
             toIds={openRoom && answerers?.paneId === openRoom.id ? answerers.ids : null}
             crewShut={viewingPending ? false : crewShut}
             chipStyle={chipStyle}
@@ -4189,12 +4194,17 @@ export function PhoneApp() {
           const host = workspaces.find((item) => item.id === menuPane.workspaceId) ? phoneHost(workspaceHost(workspaces.find((item) => item.id === menuPane.workspaceId)!)) : null;
           const full = !!host;
           const absent = (session?.profiles ?? []).filter((profile) => !room.configs.some((config) => config.id === profile.id));
+          const working = (id: string) => (busy[queueKey(room.hostId, room.id)] ?? []).includes(id);
+          // A copy under its original: its ✕ stops it if working and dismisses it. Its branch and folder stay.
+          const copyOf = (config: ParticipantConfig) => { const original = copyOriginalId(config.id); return original && room.configs.some((item) => item.id === original) ? original : null; };
           const change = async (config: ParticipantConfig, remove: boolean) => {
-            if (!host || botChangeLock.current || botChangeGate(full, remove && (busy[queueKey(room.hostId, room.id)] ?? []).includes(config.id), false)) return;
+            const dismiss = remove && copyOf(config) !== null;
+            if (!host || botChangeLock.current || botChangeGate(full, remove && !dismiss && working(config.id), false)) return;
             botChangeLock.current = true;
             setBotChange({ roomId: room.id, botId: config.id, pending: true, error: "" });
             try {
-              if (remove) await host.backend.roomRemoveParticipant(room.id, config.id);
+              if (dismiss) await host.backend.call("room_dismiss_agent_copy", { id: room.id, participant: config.id });
+              else if (remove) await host.backend.roomRemoveParticipant(room.id, config.id);
               else await host.backend.roomAddParticipant(room.id, config);
               setRoom((current) => current && current.id === room.id ? {
                 ...current,
@@ -4209,7 +4219,20 @@ export function PhoneApp() {
           const row = (config: ParticipantConfig, member: boolean) => {
             const who = toPerson(config);
             const state = botChange?.roomId === room.id && botChange.botId === config.id ? botChange : null;
-            const reason = botChangeGate(full, member && (busy[queueKey(room.hostId, room.id)] ?? []).includes(config.id), botChangeLock.current);
+            const original = member ? copyOf(config) : null;
+            const reason = botChangeGate(full, member && !original && working(config.id), botChangeLock.current);
+            if (original) return <div className="ph-bot-entry ph-bot-copy" key={config.id}>
+              <div className="ph-bot-row">
+                <button type="button" className="ph-bot-info" onClick={() => { setMenu(null); setBotPanel({ id: config.id }); }}>
+                  <Avatar seed={who.look.seed} color={who.look.color} size="sm" />
+                  <span className="ph-bot-label"><strong>{config.display_name}</strong><small>{working(config.id) ? "working" : "idle"} · @{mentionFor(config)}</small></span>
+                </button>
+                <button type="button" className="ph-bot-action remove" aria-label={`Dismiss ${config.display_name}`} disabled={!!reason} title={reason} onClick={() => void change(config, true)}>
+                  {state?.pending ? <span className="ph-bot-spinner" aria-label="Saving" /> : <span aria-hidden="true">✕</span>}
+                </button>
+              </div>
+              {state?.error && <p className="ph-bot-error" role="alert">{state.error} <button type="button" disabled={!!reason} onClick={() => void change(config, true)}>Retry</button></p>}
+            </div>;
             return <div className="ph-bot-entry" key={config.id}>
               <div className="ph-bot-row">
                 <button type="button" className="ph-bot-info" disabled={!member} onClick={() => { setMenu(null); setBotPanel({ id: config.id }); }}>
@@ -4228,7 +4251,7 @@ export function PhoneApp() {
             <Sheet title="Agents" onClose={() => setMenu(null)}>
               {!full && <p className="ph-sheet-text">{botChangeGate(false, false, false)}</p>}
               <div className="ph-section">In this thread</div>
-              {room.configs.length === 0 ? <div className="ph-card"><strong>No agents yet</strong><p className="ph-meta">Add an agent below to send a message.</p></div> : <div className="ph-bot-list">{room.configs.map((config) => row(config, true))}</div>}
+              {room.configs.length === 0 ? <div className="ph-card"><strong>No agents yet</strong><p className="ph-meta">Add an agent below to send a message.</p></div> : <div className="ph-bot-list">{copiesUnderOriginals(room.configs).map((config) => row(config, true))}</div>}
               <div className="ph-section">Add an agent</div>
               <div className="ph-bot-list">{absent.map((profile) => row(profile, false))}</div>
               {absent.length === 0 && <p className="ph-meta">Every saved agent is already here. Make new ones on the Mac.</p>}
@@ -4778,6 +4801,8 @@ function ThreadView(props: {
   onRetryLoad?(): void;
   /** Where /compact cut in, drawn as a line the person can open to read the summary. */
   compaction: Room["compaction"];
+  /** Who the @ list offers, with any new-copy entries; the participants when absent. */
+  mentionPeople?: ReadonlyArray<{ id: string; display_name: string; mention?: string }>;
   participants: Person[]; working: PhoneWorking; progress?: TurnProgress; cut: PhoneCuts;
   paneId: string; stepsIndex: import("../types").StepsIndex | null; loadedSteps: Map<number, import("../types").ReplySteps>; loadSteps(seq: number): Promise<import("../types").ReplySteps | null>; draft: Draft; imageNotice?: string; gate: { enabled: boolean; reason: string };
   /** Who a message without an @name goes to: "Null", "everyone"; null while unknown. */
@@ -4969,7 +4994,7 @@ function ThreadView(props: {
   const everyone = props.participants.length > 1 && props.toIds !== null && props.participants.every((p) => props.toIds!.includes(p.id));
   // Typing @ offers the thread's bots above the box; only while the box has the keyboard.
   const [caret, setCaret] = useState<number | null>(null);
-  const picking = caret !== null && !paused && props.participants.length > 0 ? mentionPicks(props.draft.text, caret, props.participants) : null;
+  const picking = caret !== null && !paused && props.participants.length > 0 ? mentionPicks(props.draft.text, caret, props.mentionPeople ?? props.participants) : null;
   const choose = (handle: string) => {
     const next = pickMention(props.draft.text, caret ?? props.draft.text.length, picking?.trigger ?? null, handle);
     composerHistory.setText(next.text);

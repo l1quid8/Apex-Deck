@@ -46,6 +46,8 @@ pub enum Command {
     SettingsSave { settings: Value },
     SettingsCodeModeSet { enabled: bool },
     SettingsReplySuggestionsSet { mode: crate::reply_suggestions::Mode },
+    /// Agent copies on this machine: on or off, and 1 to 4 per agent per thread.
+    SettingsAgentCopiesSet { enabled: bool, max_per_agent: usize },
     ArtifactsLoad { room: String },
     ArtifactsSave { room: String, artifacts: Value },
     AnswersLoad { room: String },
@@ -349,6 +351,9 @@ pub enum Command {
         #[serde(default)] folder: Option<String>,
     },
     RoomRemoveParticipant { id: String, participant: ParticipantId },
+    /// Stop an agent copy if it is working and take it out of the thread.
+    /// Its branch, pull request and folders stay. Copies only.
+    RoomDismissAgentCopy { id: String, participant: ParticipantId },
     RoomClear { id: String },
     RoomRewind { id: String, upto: usize },
     RoomRevertPlan { id: String, at: usize, bot: Option<ParticipantId> },
@@ -476,7 +481,7 @@ impl Command {
             // Provenance
             ProvenanceExecute { .. } => Policy::OPEN,
             // Session
-            SessionLoad { .. } | SessionSave { .. } | SessionSaveLayout { .. } | SettingsLoad { .. } | SettingsSave { .. } | SettingsCodeModeSet { .. } | SettingsReplySuggestionsSet { .. } => Policy::OPEN,
+            SessionLoad { .. } | SessionSave { .. } | SessionSaveLayout { .. } | SettingsLoad { .. } | SettingsSave { .. } | SettingsCodeModeSet { .. } | SettingsReplySuggestionsSet { .. } | SettingsAgentCopiesSet { .. } => Policy::OPEN,
             // Agent
             AgentProfileList { .. } | AgentsDetect { .. } | PersonaDraft { .. } | ModelMetrics { .. } | AgentModels { .. } | AgentBotModels { .. } => Policy::OPEN,
             // Artifacts
@@ -487,7 +492,7 @@ impl Command {
             | RoomHoldPause { .. } | RoomHoldPost { .. } | RoomHoldResume { .. } | RoomHoldEdit { .. } | RoomHoldRemove { .. }
             | RoomStopRequest { .. } | RoomTurn { .. } | RoomStop { .. } | RoomClear { .. } | RoomRewind { .. } | RoomRevertPlan { .. } | RoomRevert { .. }
             | RoomPin { .. } | RoomUnpin { .. } | RoomCompact { .. } | RoomCurate { .. } | RoomCurateUndo { .. } | RoomClose { .. } | RoomBotModels { .. }
-            | RoomBotBalance { .. } | RoomPlanReset { .. } | RoomRunnerState { .. } => Policy::OPEN,
+            | RoomBotBalance { .. } | RoomPlanReset { .. } | RoomRunnerState { .. } | RoomDismissAgentCopy { .. } => Policy::OPEN,
             // Monitor
             MonitorList { .. } | MonitorGet { .. } | MonitorSuggestSources { .. } | MonitorAssign { .. } | MonitorSourcesUpdate { .. }
             | MonitorProfileUpdate { .. } | MonitorMessage { .. } | MonitorReact { .. } | MonitorConnect { .. } | MonitorWatchSave { .. } | MonitorWatchStop { .. }
@@ -565,7 +570,7 @@ impl Command {
 /// never a substitute for one of the PROTECTED commands' own checks.
 pub fn attested_on_linux(command: &Command) -> bool {
     matches!(command, Command::SessionSave { .. } | Command::SettingsSave { .. } | Command::FolderAccept { .. }
-        | Command::SettingsCodeModeSet { .. } | Command::MonitorWatchSave { .. })
+        | Command::SettingsCodeModeSet { .. } | Command::SettingsAgentCopiesSet { .. } | Command::MonitorWatchSave { .. })
 }
 
 /// What a consumed broker receipt may carry: the protected surface, the
@@ -885,6 +890,7 @@ impl Host {
             SettingsSave { settings } => reply(self.settings_save(settings)?),
             SettingsCodeModeSet { enabled } => reply(self.settings_code_mode_set(enabled)?),
             SettingsReplySuggestionsSet { mode } => reply(self.settings_reply_suggestions_set(mode)?),
+            SettingsAgentCopiesSet { enabled, max_per_agent } => reply(self.settings_agent_copies_set(enabled, max_per_agent)?),
             ArtifactsLoad { room } => reply(self.artifacts_load(room)?),
             ArtifactsSave { room, artifacts } => reply(self.artifacts_save(room, artifacts)?),
             AnswersLoad { room } => reply(self.answers_load(room)?),
@@ -1245,6 +1251,7 @@ impl Host {
             RoomAddParticipant { id, participant } => reply(self.room_add_participant(id, participant).await?),
             RoomUpdateParticipant { id, participant, base, .. } => reply(self.room_update_participant_from(id, participant, base).await?),
             RoomRemoveParticipant { id, participant } => reply(self.room_remove_participant(id, participant).await?),
+            RoomDismissAgentCopy { id, participant } => reply(self.room_dismiss_agent_copy(id, participant).await?),
             RoomClear { id } => reply(self.room_clear(id).await?),
             RoomRewind { id, upto } => reply(self.room_rewind(id, upto).await?),
             RoomRevertPlan { id, at, bot } => reply(self.room_revert_plan(id, at, bot).await?),
@@ -1651,7 +1658,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 282);
+        assert_eq!(names.len(), 284);
         for name in [
             "project_triage_feedback",
             "task_delegate",
@@ -1957,6 +1964,7 @@ mod linux_attested_saves {
             ("session_save", json!({"session": {}})),
             ("settings_save", json!({"settings": {}})),
             ("settings_code_mode_set", json!({"enabled": true})),
+            ("settings_agent_copies_set", json!({"enabled": true, "maxPerAgent": 4})),
         ] {
             let command = cmd(name, args);
             assert!(attested_on_linux(&command) && receipt_admits(&command), "{name}");

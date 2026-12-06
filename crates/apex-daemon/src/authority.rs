@@ -81,6 +81,7 @@ pub fn command_needs(command: &Command) -> Need {
         RoomTurn { .. } => Need::Paired,
         RoomStopRequest { .. } => Need::Paired,
         RoomStop { .. } => Need::Paired,
+        RoomDismissAgentCopy { .. } => Need::Paired,
         RoomHoldPause { .. } | RoomHoldPost { .. } | RoomHoldResume { .. } | RoomHoldEdit { .. } | RoomHoldRemove { .. } => Need::Paired,
         RoomDecide { .. } => Need::Paired,
         RoomAnswer { .. } => Need::Paired,
@@ -125,7 +126,7 @@ pub fn command_needs(command: &Command) -> Need {
         MonitorProfileUpdate { .. } | MonitorAssign { .. } | MonitorConnect { .. } | MonitorWatchSave { .. } | MonitorWatchStop { .. } | MonitorSourcesUpdate { .. } | MonitorSuggestSources { .. } | MonitorMessage { .. } | MonitorReact { .. } | MonitorPause { .. } | MonitorCheckNow { .. } | MonitorResolve { .. } => Need::Paired,
         SettingsLoad {} => Need::Paired,
         SettingsSave { .. } => Need::Paired,
-        SettingsCodeModeSet { .. } | SettingsReplySuggestionsSet { .. } => Need::Paired,
+        SettingsCodeModeSet { .. } | SettingsReplySuggestionsSet { .. } | SettingsAgentCopiesSet { .. } => Need::Paired,
         ReadAttachment { .. } => Need::Paired,
         CopyAttachment { .. } => Need::Paired,
         ImportReplyImage { .. } => Need::Paired,
@@ -258,6 +259,8 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         AgentProfileSave { .. } => Raises,
         SettingsSave { .. } => Raises,
         SettingsCodeModeSet { .. } => Raises,
+        // Whether more agents with the originals' access may start: a user control.
+        SettingsAgentCopiesSet { .. } => Raises,
         // Watch settings carry a provider profile, including its access field.
         MonitorWatchSave { .. } => Raises,
         // Proven NOT to raise (see comments above)
@@ -455,6 +458,8 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         RoomStopRequest { .. } => None,
         RoomTurn { .. } => None,
         RoomStop { .. } => None,
+        // Stops one copy and removes it from the roster; it can only take away.
+        RoomDismissAgentCopy { .. } => None,
         RoomHoldPause { .. } | RoomHoldPost { .. } | RoomHoldResume { .. } | RoomHoldEdit { .. } | RoomHoldRemove { .. } => None,
         RoomSetPlan { .. } => None,
         RoomAnswer { .. } => None,
@@ -687,6 +692,7 @@ pub(crate) mod tests {
             ("room_turn", true, json!({ "id": "mine", "participants": [] })),
             ("room_stop_request", true, json!({ "id": "mine", "participant":"a", "client_turn_id":"v1" })),
             ("room_stop", true, json!({ "id": "mine" })),
+            ("room_dismiss_agent_copy", true, json!({ "id": "mine", "participant": "null-copy2-a1b2c3" })),
             ("room_hold_pause", true, json!({"id": "mine", "participant": "sam"})),
             ("room_hold_post", true, json!({"id": "mine", "participant": "sam", "messageId": "one", "text": "hi"})),
             ("room_hold_resume", true, json!({"id": "mine", "participant": "sam", "pauseId": "pause"})),
@@ -758,6 +764,7 @@ pub(crate) mod tests {
             ("settings_save", true, json!({ "settings": {} })),
             ("settings_code_mode_set", true, json!({ "enabled": false })),
             ("settings_reply_suggestions_set", true, json!({ "mode": "off" })),
+            ("settings_agent_copies_set", true, json!({ "enabled": false, "maxPerAgent": 2 })),
             ("read_attachment", true, json!({ "path": "/etc/passwd" })),
             ("copy_attachment", true, json!({ "room": "mine", "path": "/etc/passwd" })),
             ("import_reply_image", true, json!({ "room": "mine", "path": "/x.png" })),
@@ -888,6 +895,7 @@ pub(crate) mod tests {
             ("session_save_layout", AccessEffect::None, "store refuses it under the write lock when profiles would change"),
             ("settings_save", AccessEffect::Raises, "settings could carry defaults affecting access"),
             ("settings_code_mode_set", AccessEffect::Raises, "global Code Mode is a user control"),
+            ("settings_agent_copies_set", AccessEffect::Raises, "lets more agents with the originals' access start"),
             ("computer_set_enabled", AccessEffect::Raises, "enables desktop computer use for agents"),
             ("computer_set_app_prompts", AccessEffect::Raises, "controls whether Full-access agents skip Mac app prompts"),
             ("monitor_watch_save", AccessEffect::Raises, "watch settings persist a provider profile with an access field"),

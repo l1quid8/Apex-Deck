@@ -3,6 +3,7 @@ import { artifactAutoOpen, setArtifactAutoOpen } from "./artifacts";
 import { AppearanceStudio } from "./AppearanceStudio";
 import { ReplySuggestionsSetting } from "./ReplySuggestionsSetting";
 import { CodeModeControl } from "./CodeModeControl";
+import { AgentCopiesControl, COPIES_HINT } from "./AgentCopiesControl";
 import type { AppearanceStudioState } from "./useAppearanceDraft";
 import { useSystemDark } from "./useAppearance";
 import { CATALOG_SECTIONS, CATALOG_ENTRIES, groupSections, searchSettings as catalogSearch, resolveSectionId, type SettingsSectionId, type CatalogEntry } from "./settingsCatalog";
@@ -478,6 +479,9 @@ function General({ settings, onChange, backend: _backend, updates: _updates, onR
     <div className="settings-card">
       <Row id="apex-code-mode" label="Apex Code Mode" note="Let supported API models, Claude Code and Codex batch tool calls and filter results to reduce context use. Off stops active batches and pending batch approvals; completed writes stay in place. Ordinary tools remain available.">
         <CodeModeControl backend={_backend} />
+      </Row>
+      <Row id="agent-copies" label="Agent copies" note={`${COPIES_HINT} Off stops new copies only; copies already working finish or can be dismissed.`}>
+        <AgentCopiesControl backend={_backend} />
       </Row>
     </div>
     {isWindows && <div className="settings-card">
