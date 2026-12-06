@@ -417,6 +417,8 @@ export type FactKind = "preference" | "fact" | "decision" | "commitment";
 export type File = {
   added: number;
   patch: string;
+  /** The diff was too large to send with the status, so `patch` is empty. */
+  patchOmitted?: boolean;
   path: string;
   removed: number;
   stagedOnly: boolean;

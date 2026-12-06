@@ -36,6 +36,27 @@ pub struct File {
     pub removed: usize,
     pub patch: String,
     pub staged_only: bool,
+    /// The diff was too large to send with the status, so `patch` is empty.
+    #[serde(default)]
+    pub patch_omitted: bool,
+}
+/// The longest diff one file sends with the status.
+pub(crate) const PATCH_MAX: usize = 256 * 1024;
+/// The most diff text one status sends. A paired device reads replies of
+/// 8 MiB at most, and sends the whole state back with each action.
+pub(crate) const PATCHES_MAX: usize = 2 * 1024 * 1024;
+
+/// Leave out the diffs that would make the status too large to send. The
+/// paths and line counts stay, and Git actions compare trees, not this text.
+fn fit_patches(files: &mut [File]) {
+    let mut left = PATCHES_MAX;
+    for file in files {
+        if file.patch.len() > PATCH_MAX.min(left) {
+            file.patch = String::new();
+            file.patch_omitted = true;
+        }
+        left -= file.patch.len();
+    }
 }
 #[derive(schemars::JsonSchema, Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -243,6 +264,7 @@ pub fn status(project_data: &Path, cwd: &Path) -> Result<State, String> {
             removed: parts[1].parse().unwrap_or(0),
             patch,
             staged_only: false,
+            patch_omitted: false,
         });
     }
     let staged = git(project_data,
@@ -284,9 +306,11 @@ pub fn status(project_data: &Path, cwd: &Path) -> Result<State, String> {
             removed: parts[1].parse().unwrap_or(0),
             patch,
             staged_only: true,
+            patch_omitted: false,
         });
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
+    fit_patches(&mut files);
     // Staged changes whose working copy matches HEAD must still block merge.
     let clean = files.is_empty()
         && git(project_data,
@@ -843,6 +867,38 @@ mod tests {
         assert_eq!(std::fs::read_to_string(link.join("package.txt")).unwrap(), "shared");
         std::fs::write(link.join("package.txt"), "same directory").unwrap();
         assert_eq!(std::fs::read_to_string(source.join("package.txt")).unwrap(), "same directory");
+    }
+
+    #[test]
+    fn large_diffs_are_left_out_so_the_status_stays_small_enough_to_send() {
+        let r = Repo::new();
+        let lines = |bytes: usize| "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n".repeat(bytes / 64);
+        r.write("a-small.txt", "small\n");
+        r.write("b-huge.txt", &lines(PATCH_MAX + 4096));
+        // Each fits alone; together they pass the budget for one reply.
+        for n in 0..12 {
+            r.write(&format!("c-{n:02}.txt"), &lines(PATCH_MAX - 16 * 1024));
+        }
+        r.write("one.txt", "changed\n");
+        let state = status(r.1.path(), &r.0).unwrap();
+        let file = |path: &str| state.files.iter().find(|f| f.path == path).unwrap();
+        assert!(file("a-small.txt").patch.contains("+small") && !file("a-small.txt").patch_omitted);
+        assert!(file("b-huge.txt").patch.is_empty() && file("b-huge.txt").patch_omitted);
+        assert!(file("b-huge.txt").added > 0, "the line counts stay");
+        assert!(!file("c-00.txt").patch_omitted && file("c-11.txt").patch_omitted);
+        // A small file after the budget ran out still shows.
+        assert!(file("one.txt").patch.contains("+changed") && !file("one.txt").patch_omitted);
+        assert_eq!(state.files.len(), 15);
+        let sent = serde_json::to_string(&state).unwrap().len();
+        assert!(sent <= PATCHES_MAX + 64 * 1024, "the status was {sent} bytes");
+        // A client that never heard of the field still sends a state Git accepts.
+        let mut old = serde_json::to_value(&state).unwrap();
+        for f in old["files"].as_array_mut().unwrap() {
+            f.as_object_mut().unwrap().remove("patchOmitted");
+        }
+        let old: State = serde_json::from_value(old).unwrap();
+        commit(r.1.path(), &r.0, &old, &["b-huge.txt".into()], "large file").unwrap();
+        assert!(r.git(&["show", "--stat", "HEAD"]).contains("b-huge.txt"));
     }
 
     #[test]
