@@ -5,6 +5,8 @@ export interface ThreadWorkflow {
   reviewer: string | null; result_oid?: string | null; phase: 'syncing' | 'ready' | 'preparing' | 'checks' | 'submitting' | 'cancelling' | 'cancelled' | 'failed' | 'blocked' | 'merged';
   local_check_failed?: boolean;
   generation: number; pr: number | null; detail: string; pushed: boolean; fix_requested: boolean;
+  /** The reply whose receipt Deck accepted for this commit. */
+  receipt_seq?: number | null;
 }
 export interface GitState {
   workflowError?: string | null; originRepo?: string | null; workflow?: ThreadWorkflow;

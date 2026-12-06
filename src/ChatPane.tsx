@@ -768,7 +768,9 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const [gitCardSeq, setGitCardSeq] = useState<number | null>(null);
   const [gitCardTarget, setGitCardTarget] = useState<HTMLDivElement | null>(null);
   const closeGitCard = useCallback(() => { setGitMenuRequest(null); setGitCardSeq(null); }, []);
-  const latestGitReply = [...entries].reverse().find(entry => entry.kind === "message" && entry.message.speaker.kind === "bot" && (turnFiles.get(entry.message.seq)?.length || /(?:^|\n)Deck (?:built|ship) [0-9a-f]{40}\s*$/.test(entry.message.text)));
+  /** The reply whose receipt the host accepted for the thread's merge request; its Git card goes there. */
+  const [receiptSeq, setReceiptSeq] = useState<number | null>(null);
+  const latestGitReply = [...entries].reverse().find(entry => entry.kind === "message" && entry.message.speaker.kind === "bot" && (turnFiles.get(entry.message.seq)?.length || entry.message.seq === receiptSeq));
   const latestGitSeq = latestGitReply?.kind === "message" ? latestGitReply.message.seq : null;
   const openGitCard = (seq: number, paths: string[] | null) => {
     setGitCardSeq(seq);
@@ -2031,7 +2033,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   useEffect(() => () => clearTimeout(copiedTimer.current), []);
   /** Put a message on the clipboard as it reads on screen. */
   const copyMessage = async (message: Message) => {
-    if (!await copyText(plainCopy(message.text))) return notify("Could not copy. Select the text and copy it by hand.", "error");
+    if (!await copyText(plainCopy(message.speaker.kind === "bot" ? visibleReply(message.text) : message.text))) return notify("Could not copy. Select the text and copy it by hand.", "error");
     setCopied(message.seq);
     clearTimeout(copiedTimer.current);
     copiedTimer.current = setTimeout(() => setCopied(null), COPIED_MS);
@@ -4020,7 +4022,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       {artifacts.artifacts.length > 0 && <button key={artifactGlow || undefined} className={`ghost small${liveView ? " on" : ""}${artifactGlow ? " artifact-glow" : ""}`} aria-pressed={liveView !== null} aria-label={`Artifacts · ${artifacts.artifacts.length}${newArtifacts ? `, ${unseenArtifacts} new` : ""}`} title="Artifacts" onClick={toggleArtifacts}>
         <ArtifactsIcon /><span className="count-label">Artifacts · </span>{artifacts.artifacts.length}{newArtifacts && <span className="new-dot" aria-hidden="true" />}
       </button>}
-      {!profileMode && cwd && <GitChangesMenu key={`${pane.id}:${cwd}:${backend.host?.id ?? "local"}`} backend={backend} room={pane.id} cwd={cwd} active={focused} ready={ready} revision={changes.length + entries.length} request={gitMenuRequest} target={gitCardTarget} canOpen={true} onOpen={() => { if (latestGitSeq !== null && turnFiles.get(latestGitSeq)?.length) openGitCard(latestGitSeq, null); else openStandaloneGitCard(); }} onClose={closeGitCard} onWorktrees={onWorktrees} onChanged={() => { if (showChangesRef.current) loadDiff(); }} onReview={() => { setTurnPaths(null); setFocusPath(null); details?.show("changes"); loadDiff(); }} />}
+      {!profileMode && cwd && <GitChangesMenu key={`${pane.id}:${cwd}:${backend.host?.id ?? "local"}`} backend={backend} room={pane.id} cwd={cwd} active={focused} ready={ready} revision={changes.length + entries.length} request={gitMenuRequest} target={gitCardTarget} canOpen={true} onOpen={() => { if (latestGitSeq !== null && turnFiles.get(latestGitSeq)?.length) openGitCard(latestGitSeq, null); else openStandaloneGitCard(); }} onClose={closeGitCard} onWorktrees={onWorktrees} onChanged={() => { if (showChangesRef.current) loadDiff(); }} onReceipt={setReceiptSeq} onReview={() => { setTurnPaths(null); setFocusPath(null); details?.show("changes"); loadDiff(); }} />}
     </div>
   );
   // The bots sit in their own row under the message box.

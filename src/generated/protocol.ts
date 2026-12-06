@@ -1279,6 +1279,8 @@ export type Workflow = {
    * if they no longer do, the merge stops and nothing waits.
    */
   ready_only?: boolean;
+  /** The reply whose receipt Deck accepted for this commit: its Git card goes there. */
+  receipt_seq?: number | null;
   /**
    * The assistant the person told to ship this commit's pull request, for
    * the merge now asked for. Its conversation hears how the merge ended.

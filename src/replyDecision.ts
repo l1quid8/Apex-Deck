@@ -90,8 +90,15 @@ export async function actOnWorkflow(backend: Backend, id: string,
   return result.message;
 }
 
-// Hide the protocol line from completed reply prose, keeping a trailing Git receipt.
+/** A Git receipt ending a reply, as the host reads it (`thread_git::marker`):
+ * 7 to 40 hex digits in either case, with an optional closing period. */
+export const RECEIPT_LINE = /(?:^|\n)Deck (?:built|ship|review passed) [0-9a-fA-F]{7,40}\.?\s*$/u;
+
+// Hide Deck's protocol lines from completed reply prose: the `Deck asks:` line
+// and the trailing Git receipt. Copy uses the same text, so it matches the screen.
 export function visibleReply(text: string): string {
-  if (!text.includes("Deck asks: ")) return text;
-  return text.replace(/(?:^|\n)Deck asks: (?=[^\n|`]*\?)[^\n|`]{8,160} \| [^\n|`]{2,40}(?=\s*(?:\nDeck (?:built|ship|review passed) [0-9a-f]{40}\s*)?$)/u, "").trimEnd();
+  let shown = text;
+  if (RECEIPT_LINE.test(shown)) shown = shown.replace(RECEIPT_LINE, "");
+  if (!shown.includes("Deck asks: ")) return shown === text ? text : shown.trimEnd();
+  return shown.replace(/(?:^|\n)Deck asks: (?=[^\n|`]*\?)[^\n|`]{8,160} \| [^\n|`]{2,40}\s*$/u, "").trimEnd();
 }

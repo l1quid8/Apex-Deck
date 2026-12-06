@@ -83,25 +83,44 @@ test('Next steps preferences round trip and Tab fills the draft through the sugg
   assert.match(source, /act\.act === "fill" && form\.kind === "steps"\) fillStep\(/);
 });
 
-test('a Deck asks line is hidden while a trailing ship or built receipt stays', () => {
+test('Deck asks and the trailing Git receipt are both hidden', () => {
   const sha = 'e'.repeat(40);
   const asks = 'Done.\nDeck asks: Show the setting on the phone too? | Show it on the phone';
   const withContext = 'Done.\nDeck asks: Stop the old Claude session? It still loads the trading keys. | Stop session';
   const noQuestionMark = 'Done.\nDeck asks: No question mark here | Yes';
-  assert.equal(visibleReply(`${asks}\nDeck ship ${sha}`), `Done.\nDeck ship ${sha}`);
-  assert.equal(visibleReply(`${asks}\nDeck built ${sha}`), `Done.\nDeck built ${sha}`);
+  assert.equal(visibleReply(`${asks}\nDeck ship ${sha}`), 'Done.');
+  assert.equal(visibleReply(`${asks}\nDeck built ${sha}`), 'Done.');
   assert.equal(visibleReply(asks), 'Done.');
   assert.equal(visibleReply(withContext), 'Done.');
-  assert.equal(visibleReply(`${withContext}\nDeck built ${sha}`), `Done.\nDeck built ${sha}`);
+  assert.equal(visibleReply(`${withContext}\nDeck built ${sha}`), 'Done.');
   assert.equal(visibleReply(noQuestionMark), noQuestionMark);
+  assert.equal(visibleReply(`${noQuestionMark}\nDeck built ${sha}`), noQuestionMark);
 });
 
-test('the Git card under a reply follows a Deck ship receipt as well as Deck built', () => {
+test('receipts with a short or uppercase id or a closing period are hidden, others stay', () => {
+  assert.equal(visibleReply('why do apex deck say this? Deck built 45e28cc.'), 'why do apex deck say this? Deck built 45e28cc.', 'not on its own line');
+  assert.equal(visibleReply('Fixed it.\nDeck built 45e28cc.'), 'Fixed it.');
+  assert.equal(visibleReply('Fixed it.\nDeck built 45E28CC\n'), 'Fixed it.');
+  assert.equal(visibleReply(`Reviewed.\nDeck review passed ${'a'.repeat(40)}`), 'Reviewed.');
+  assert.equal(visibleReply(`Deck ship ${'b'.repeat(12)}`), '');
+  for (const kept of ['Fixed.\nDeck built 45e28c', 'Fixed.\nDeck built 45e28cg', `Fixed.\nDeck built ${'a'.repeat(41)}`, 'Deck built 45e28cc\nThen more text.'])
+    assert.equal(visibleReply(kept), kept, kept);
+  assert.equal(visibleReply('No receipt here.'), 'No receipt here.');
+});
+
+test('the Git card goes on the reply the host accepted, never a receipt regex', () => {
   const source = fs.readFileSync('src/ChatPane.tsx', 'utf8');
   const line = source.split('\n').find(text => text.includes('const latestGitReply ='));
   assert.ok(line, 'latestGitReply is defined');
-  const pattern = new RegExp(line.match(/\/\(\?:\^\|\\n\)(.+?)\/\.test/)[1]);
-  assert.ok(pattern.test(`Fixed.\nDeck ship ${'f'.repeat(40)}`) && pattern.test(`Fixed.\nDeck built ${'f'.repeat(40)}`));
+  assert.match(line, /entry\.message\.seq === receiptSeq/);
+  assert.doesNotMatch(line, /Deck \(\?:built/);
+  assert.match(source, /onReceipt=\{setReceiptSeq\}/);
+  assert.match(fs.readFileSync('src/GitChangesMenu.tsx', 'utf8'), /onReceipt\?\.\(receiptSeq\)/);
+});
+
+test('Copy matches the reply on screen, on desktop and phone', () => {
+  assert.match(fs.readFileSync('src/ChatPane.tsx', 'utf8'), /copyText\(plainCopy\(message\.speaker\.kind === "bot" \? visibleReply\(message\.text\)/);
+  assert.match(fs.readFileSync('src/phone/PhoneApp.tsx', 'utf8'), /actionsFor\(message, visibleReply\(message\.text\)\)/);
 });
 
 test('desktop switches suggestion modes, dispatches once and keeps Cancel accessible', { timeout: 150000 }, async () => {

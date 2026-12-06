@@ -83,6 +83,8 @@ pub enum RecordOutcome {
     Ignored,
     /// Another builder's merge is in flight; nothing changed.
     BusyOther { other: String },
+    /// A review receipt for a commit other than the one waiting to merge.
+    ReviewUnmatched,
 }
 
 /// Why the Mac's main folder wasn't fast-forwarded after a merge.
@@ -170,6 +172,9 @@ pub struct Workflow {
     /// the merge now asked for. Its conversation hears how the merge ended.
     #[serde(default)]
     pub relayed_by: Option<String>,
+    /// The reply whose receipt Deck accepted for this commit: its Git card goes there.
+    #[serde(default)]
+    pub receipt_seq: Option<u64>,
 }
 
 /// What GitHub says about the reviewed commit before any merge is asked for.
@@ -205,6 +210,7 @@ impl Workflow {
             ready_only: false,
             kept_edits: 0,
             relayed_by: None,
+            receipt_seq: None,
         }
     }
     pub(crate) fn fix_turn_id(&self) -> String {
@@ -390,7 +396,19 @@ impl ThreadGit {
         by: &ParticipantConfig,
         text: &str,
     ) -> Result<RecordOutcome, String> {
-        let Some((kind, sha)) = marker(text) else {
+        self.record_reply(room, data, cwd, by, text, None)
+    }
+    /// `record`, noting which reply (`seq`) carried the receipt Deck accepted.
+    pub fn record_reply(
+        &self,
+        room: &str,
+        data: &Path,
+        cwd: &Path,
+        by: &ParticipantConfig,
+        text: &str,
+        seq: Option<u64>,
+    ) -> Result<RecordOutcome, String> {
+        let Some((kind, id)) = marker(text) else {
             return Ok(RecordOutcome::Ignored);
         };
         let builder = kind != Marker::ReviewPassed;
@@ -400,9 +418,10 @@ impl ThreadGit {
             _ => String::new(),
         };
         let read = |args: &[&str]| git(data, cwd, None, args).map(|s| s.trim().to_owned());
-        if read(&["rev-parse", "HEAD"])? != sha {
+        let Some(head) = receipt_head(data, cwd, id)? else {
             return Ok(RecordOutcome::Ignored);
-        }
+        };
+        let sha = head.as_str();
         let branch = read(&["symbolic-ref", "--short", "HEAD"])?;
         if branch == "main" || branch == "master" {
             return Ok(RecordOutcome::Ignored);
@@ -424,6 +443,10 @@ impl ThreadGit {
                         return Ok(RecordOutcome::BusyOther { other: w.builder.clone() });
                     }
                     if same {
+                        // A repeated receipt moves the card to the newest reply, unless a merge is under way.
+                        if !w.pending() && seq.is_some() && w.receipt_seq != seq {
+                            r.get_mut(room).unwrap().receipt_seq = seq;
+                        }
                         return Ok(RecordOutcome::Recorded);
                     }
                     // While GitHub confirms a merge or a cancel, nothing replaces it.
@@ -454,6 +477,7 @@ impl ThreadGit {
                         ready_only: false,
                         kept_edits: 0,
                         relayed_by: None,
+                        receipt_seq: seq,
                     },
                 );
             } else if same {
@@ -463,6 +487,8 @@ impl ThreadGit {
                     w.reviewer = Some(by.id.to_string());
                     w.detail = format!("Review passed for {}.", &sha[..8]);
                 }
+            } else {
+                return Ok(RecordOutcome::ReviewUnmatched);
             }
             Ok(RecordOutcome::Recorded)
         })
@@ -606,12 +632,32 @@ impl ThreadGit {
         self.update(room, w, |j| j.fix_requested = true)
     }
 }
+/// The receipt ending a reply: its kind and commit id, 7 to 40 hex digits in
+/// either case, with an optional closing period. The desktop and phone hide the
+/// same line (`src/replyDecision.ts`, `RECEIPT_LINE`).
 pub fn marker(text: &str) -> Option<(Marker, &str)> {
-    let line = text.trim_end().lines().last()?;
+    let line = text.trim_end().lines().last()?.trim_end();
     let (kind, sha) = [("Deck built ", Marker::Built), ("Deck ship ", Marker::Ship), ("Deck review passed ", Marker::ReviewPassed)]
         .into_iter()
         .find_map(|(prefix, kind)| line.strip_prefix(prefix).map(|sha| (kind, sha)))?;
-    (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some((kind, sha))
+    let sha = sha.strip_suffix('.').unwrap_or(sha);
+    ((7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some((kind, sha))
+}
+/// The full id of `cwd`'s HEAD when receipt id `id` names it: a prefix of HEAD
+/// (any case) that Git resolves to no other commit in that repository.
+pub(crate) fn receipt_head(data: &Path, cwd: &Path, id: &str) -> Result<Option<String>, String> {
+    let head = git(data, cwd, None, &["rev-parse", "HEAD"])?.trim().to_owned();
+    let id = id.to_ascii_lowercase();
+    if head.len() != 40 || !head.starts_with(&id) {
+        return Ok(None);
+    }
+    if id.len() == 40 {
+        return Ok(Some(head));
+    }
+    // Git refuses an id that two commits share.
+    let unique = git(data, cwd, None, &["rev-parse", "--verify", "--quiet", &format!("{id}^{{commit}}")])
+        .is_ok_and(|full| full.trim() == head);
+    Ok(unique.then_some(head))
 }
 pub(crate) fn repository(url: &str) -> Result<String, String> {
     let slug = url

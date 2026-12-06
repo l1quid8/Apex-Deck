@@ -5314,7 +5314,7 @@ function ThreadView(props: {
               {showList && props.steps && message.speaker.kind === "bot" && props.steps.offer.by === message.speaker.id && newestReply.get(message.speaker.id) === message.seq &&
                 <ReplyNextSteps key={`${props.link.id}:${props.paneId}:${message.seq}:${JSON.stringify(props.steps.offer.steps)}`} limit={offer?.mode === "next_steps" ? 3 : 1} offer={props.steps.offer} onStep={fillStep} />}
             </div>
-            {actionsFor(message, message.text)}
+            {actionsFor(message, visibleReply(message.text))}
           </section>
         );
           const cutIn=props.compaction&&index===props.compaction.upto?[compactedLine(props.compaction)]:[];

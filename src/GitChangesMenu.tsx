@@ -10,10 +10,12 @@ interface Props {
   onWorktrees?: () => void;
   backend: Backend; room: string; cwd: string; active: boolean; ready: boolean; revision: number;
   request: GitMenuRequest | null; target: HTMLElement | null; canOpen: boolean; onOpen: () => void; onClose: () => void; onReview: () => void; onChanged: () => void;
+  /** The reply whose receipt the host accepted for this thread's merge request, or null. */
+  onReceipt?: (seq: number | null) => void;
 }
 
 /** One live checkout card, mounted inside the selected reply. */
-export function GitChangesMenu({ backend, room, cwd, active, ready, revision, request, target, canOpen, onOpen, onClose, onReview, onChanged, onWorktrees }: Props) {
+export function GitChangesMenu({ backend, room, cwd, active, ready, revision, request, target, canOpen, onOpen, onClose, onReview, onChanged, onWorktrees, onReceipt }: Props) {
   const id = useId();
   const open = request !== null;
   const [state, setState] = useState<GitState | null>(null);
@@ -30,6 +32,8 @@ export function GitChangesMenu({ backend, room, cwd, active, ready, revision, re
   const serial = useRef(0);
   const reading = useRef(false);
   const [showUnselected, setShowUnselected] = useState(false);
+  const receiptSeq = state?.workflow?.receipt_seq ?? null;
+  useEffect(() => { onReceipt?.(receiptSeq); }, [receiptSeq, onReceipt]);
   const refresh = useCallback(async () => {
     if (reading.current) return;
     reading.current = true;

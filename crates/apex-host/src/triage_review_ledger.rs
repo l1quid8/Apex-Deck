@@ -249,7 +249,8 @@ impl ReviewLedger {
         else {
             return Ok(());
         };
-        let Some((Marker::ReviewPassed, sha)) = marker(&message.text) else {
+        // Review requests name a full commit id; short ids count only in the thread workflow.
+        let Some((Marker::ReviewPassed, sha)) = marker(&message.text).filter(|(_, sha)| sha.len() == 40) else {
             return Ok(());
         };
         let _guard = self.gate.lock().map_err(|e| e.to_string())?;
