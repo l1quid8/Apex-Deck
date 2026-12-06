@@ -68,9 +68,22 @@ pub fn requested_copy(room: &Room, word: &str) -> Option<(ParticipantId, usize)>
         return None;
     }
     let (stem, number) = word.rsplit_once('-')?;
-    let number: usize = number.parse().ok().filter(|n| *n >= 2)?;
+    // Canonical digits only: `@thadious-02` would start "Thadious 2", which
+    // the message itself then fails to address.
+    let number: usize = number.parse().ok().filter(|n: &usize| *n >= 2 && n.to_string() == number)?;
     let original = configs.iter().find(|c| mention_for(c) == stem && !room.is_agent_copy(&c.id))?;
     Some((original.id.clone(), number))
+}
+
+/// The original a copy's id names (`thadious-copy2-a1b2c3` → `thadious`).
+/// The room forgets a copy once it leaves, but its commits and reviews
+/// outlive it; this keeps an agent and its copies one family for review.
+pub fn original_in_copy_id(id: &str) -> Option<&str> {
+    let (rest, tail) = id.rsplit_once('-')?;
+    let (original, number) = rest.rsplit_once("-copy")?;
+    let tail_ok = tail.len() == 6 && tail.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    let number_ok = number.parse::<usize>().is_ok_and(|n| n >= 2 && n.to_string() == number);
+    (tail_ok && number_ok && !original.is_empty()).then_some(original)
 }
 
 #[cfg(test)]
@@ -135,6 +148,30 @@ mod tests {
         assert!(plan_copy(&r, &ParticipantId::new("thadious"), Some(2)).is_ok());
         assert_eq!(requested_copy(&r, "thadious-1"), None);
         assert_eq!(requested_copy(&r, "forge-2"), None);
+        assert_eq!(requested_copy(&r, "thadious-02"), None, "leading zero");
+        assert_eq!(requested_copy(&r, "thadious-+2"), None, "sign");
+    }
+
+    #[test]
+    fn a_fork_leaves_copies_behind() {
+        let mut r = room(&["thadious"]);
+        let copy = plan_copy(&r, &ParticipantId::new("thadious"), None).unwrap();
+        add(&mut r, copy.clone(), "thadious");
+        let fork = r.snapshot().fork(0);
+        assert!(fork.agent_copies.is_empty());
+        assert!(fork.participants.iter().all(|p| p.id != copy.id));
+        assert!(fork.participants.iter().any(|p| p.id.as_str() == "thadious"));
+    }
+
+    #[test]
+    fn a_copy_id_names_its_original() {
+        let r = room(&["thadious"]);
+        let copy = plan_copy(&r, &ParticipantId::new("thadious"), None).unwrap();
+        assert_eq!(original_in_copy_id(copy.id.as_str()), Some("thadious"));
+        assert_eq!(original_in_copy_id("my-agent-copy3-0a9f3c"), Some("my-agent"));
+        for not_copy in ["thadious", "thadious-2", "thadious-copy2-zzzzzz", "thadious-copy1-a1b2c3", "thadious-copy02-a1b2c3", "-copy2-a1b2c3", "thadious-copy2-a1b2c"] {
+            assert_eq!(original_in_copy_id(not_copy), None, "{not_copy}");
+        }
     }
 
     #[test]

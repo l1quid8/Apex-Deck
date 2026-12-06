@@ -235,6 +235,8 @@ pub struct Host {
     pub(crate) computer: Arc<crate::computer::Computer>,
     pub(crate) fold_queue: Arc<crate::bot_copies::FoldQueue>,
     runner_workers: Mutex<std::collections::HashSet<String>>,
+    /// Copies started for a message that isn't admitted yet; the sweep leaves them.
+    pub(crate) agent_instances: agent_instances::AgentInstances,
     runner_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) runner_service: Arc<Mutex<crate::runner::service::RunnerService>>,
 }
@@ -418,7 +420,7 @@ impl Host {
             steps: Default::default(),
             phone,
             fold_queue,
-            runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(),
+            runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(), agent_instances: Default::default(),
         });
 
         let _ = host.me.set(Arc::downgrade(&host));
@@ -1778,7 +1780,7 @@ impl Host {
         if kind == Marker::ReviewPassed {
             let builder = self.thread_git.get(id).ok().flatten().filter(|w| w.head == sha).map(|w| w.builder);
             if builder.is_some_and(|b| b != by.id.as_str() && Self::agent_family(handle, &b) == Self::agent_family(handle, by.id.as_str())) {
-                self.deck_note_later(id, format!("{}'s review receipt for commit {short} wasn't counted: a copy can't review work by its own original or another copy of it.", by.display_name));
+                self.deck_note_later(id, format!("{}'s review receipt for commit {short} wasn't counted: an agent and its copies can't pass review on each other's work.", by.display_name));
                 return;
             }
         }
@@ -1895,6 +1897,8 @@ impl Host {
         if let Err(why) = self.deck_note(room, note).await {
             eprintln!("[apex-deck] could not post the merge note in {room}: {why}");
         }
+        // A copy kept only for its open branch can go now.
+        self.sweep_agent_copies(room).await;
     }
 
     /// Whether `w` merges from its builder's task folder rather than the thread's own.
@@ -1943,8 +1947,7 @@ impl Host {
         self.refuse_moved_chat(id)?;
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
         self.prepare_post_context(id, handle, text, targets.as_deref()).await?;
-        let copies = self.add_requested_copies(id, handle, text).await?;
-        let targets = targets.map(|mut t| { t.extend(copies.iter().cloned()); t });
+        let (targets, copies) = self.recipients_with_copies(id, handle, text, targets, false).await?;
         let (had_prior_human_prompt, participants) = {
             let room = handle.room.lock().await;
             let transcript = room.transcript();
@@ -1969,8 +1972,9 @@ impl Host {
         ).await;
         let batch = match batch {
             Ok(batch) => batch,
-            Err(why) => { self.forget_agent_copies(id, handle, &copies).await; return Err(why); }
+            Err(why) => { self.forget_agent_copies(id, handle, copies).await; return Err(why); }
         };
+        drop(copies);
         if let Some(human_message) = added_human.into_inner().unwrap() {
             crate::thread_titles::on_human_message(self, id, &human_message, had_prior_human_prompt, participants, preferred_targets);
         }
@@ -2294,8 +2298,7 @@ impl Host {
             }
             self.runner_changed(&id);
         }
-        let copies = if known { Vec::new() } else { self.add_requested_copies(&id, &handle, &text).await? };
-        let targets = targets.map(|mut t| { t.extend(copies.iter().cloned()); t });
+        let (targets, copies) = if known { (targets, Default::default()) } else { self.recipients_with_copies(&id, &handle, &text, targets, voice).await? };
         let preferred_targets = targets.clone().unwrap_or_default();
         let added_human: Mutex<Option<apex_core::Message>> = Mutex::new(None);
         // Acceptance already committed this event. Publishing it must not do
@@ -2314,8 +2317,9 @@ impl Host {
             .map_err(|why| if known { why } else { self.refuse_moved_chat(&id).err().unwrap_or(why) });
         let (batch, record) = match admitted {
             Ok(admitted) => admitted,
-            Err(why) => { self.forget_agent_copies(&id, &handle, &copies).await; return Err(why); }
+            Err(why) => { self.forget_agent_copies(&id, &handle, copies).await; return Err(why); }
         };
+        drop(copies);
         drop(runner_guard);
         if !known {
             if let Some(human_message) = added_human.into_inner().unwrap() {

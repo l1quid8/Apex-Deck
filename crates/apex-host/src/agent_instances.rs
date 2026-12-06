@@ -8,9 +8,39 @@
 //! provider, enforces the machine-wide limit, starts copies the person names,
 //! and removes copies that have no open work left.
 use super::*;
+use std::collections::HashSet;
 
 /// Copies existing at once on this machine, across every open thread.
 pub(crate) const MAX_COPIES_PER_MACHINE: usize = 8;
+
+/// This module's state on the host: copies started for a message that isn't
+/// admitted yet. Until admission reserves their turn they have no busy slot,
+/// so the sweep would otherwise take them back in that gap.
+#[derive(Default)]
+pub(crate) struct AgentInstances {
+    admitting: Arc<Mutex<HashSet<(String, ParticipantId)>>>,
+}
+
+/// Copies a message started, kept from the sweep until this is dropped
+/// (after admission) or handed to `forget_agent_copies` (refused).
+#[derive(Default)]
+pub(crate) struct NewCopies {
+    room: String,
+    pub(crate) ids: Vec<ParticipantId>,
+    admitting: Option<Arc<Mutex<HashSet<(String, ParticipantId)>>>>,
+}
+
+impl std::fmt::Debug for NewCopies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.ids.fmt(f) }
+}
+
+impl Drop for NewCopies {
+    fn drop(&mut self) {
+        let Some(admitting) = &self.admitting else { return };
+        let mut admitting = admitting.lock().unwrap();
+        for id in &self.ids { admitting.remove(&(self.room.clone(), id.clone())); }
+    }
+}
 
 impl Host {
     /// Copies in every open thread except `except`, whose count the caller
@@ -30,14 +60,32 @@ impl Host {
         Ok(apex_adapters::participant_for_room(kind, config, context))
     }
 
+    /// The recipients for a person's message, after starting the copies it
+    /// names. Copies start only when the recipients come from the text itself
+    /// (`targets` is `None` or what the text resolves to), never on a voice
+    /// turn, and never when a caller chose other recipients explicitly. When
+    /// copies start, text-derived recipients are resolved again so the
+    /// untagged fallback doesn't also get the message.
+    pub(crate) async fn recipients_with_copies(&self, id: &str, handle: &RoomHandle, text: &str, targets: Option<Vec<ParticipantId>>, voice: bool) -> Result<(Option<Vec<ParticipantId>>, NewCopies), String> {
+        if voice { return Ok((targets, NewCopies::default())); }
+        if let Some(explicit) = &targets {
+            let from_text = handle.runtime.targets(text).await;
+            let same = |a: &[ParticipantId], b: &[ParticipantId]| a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x));
+            if !same(explicit, &from_text) { return Ok((targets, NewCopies::default())); }
+        }
+        let copies = self.add_requested_copies(id, handle, text).await?;
+        if copies.ids.is_empty() || targets.is_none() { return Ok((targets, copies)); }
+        Ok((Some(handle.runtime.targets(text).await), copies))
+    }
+
     /// Start the copies a person's message names but that don't exist yet
     /// (`@thadious-2` while only Thadious is here). They join the roster
     /// before the message is admitted; `forget_agent_copies` undoes it if the
     /// message is refused. Only in work threads; elsewhere nothing happens.
-    pub(crate) async fn add_requested_copies(&self, id: &str, handle: &RoomHandle, text: &str) -> Result<Vec<ParticipantId>, String> {
+    pub(crate) async fn add_requested_copies(&self, id: &str, handle: &RoomHandle, text: &str) -> Result<NewCopies, String> {
         let mut room = handle.room.lock().await;
         if !room.kind().is_work() {
-            return Ok(Vec::new());
+            return Ok(NewCopies::default());
         }
         let mut added = Vec::new();
         for word in apex_core::mentioned_words(text) {
@@ -55,21 +103,24 @@ impl Host {
             if room.add_agent_copy(participant, &original) { added.push(copy); }
         }
         if added.is_empty() {
-            return Ok(added);
+            return Ok(NewCopies::default());
         }
         if let Err(why) = self.commit_roster(id, handle, &room) {
             for copy in &added { room.remove_participant(copy); }
             return Err(why);
         }
-        Ok(added)
+        // Registered under the room lock, which the sweep also takes.
+        let admitting = Arc::clone(&self.agent_instances.admitting);
+        admitting.lock().unwrap().extend(added.iter().map(|c| (id.to_owned(), c.clone())));
+        Ok(NewCopies { room: id.to_owned(), ids: added, admitting: Some(admitting) })
     }
 
     /// Take back copies `add_requested_copies` made for a message that was
     /// then refused, so no roster entry outlives a failed admission.
-    pub(crate) async fn forget_agent_copies(&self, id: &str, handle: &RoomHandle, copies: &[ParticipantId]) {
-        if copies.is_empty() { return; }
+    pub(crate) async fn forget_agent_copies(&self, id: &str, handle: &RoomHandle, copies: NewCopies) {
+        if copies.ids.is_empty() { return; }
         let mut room = handle.room.lock().await;
-        for copy in copies { room.remove_participant(copy); }
+        for copy in &copies.ids { room.remove_participant(copy); }
         if let Err(why) = self.commit_removal(id, handle, &room) {
             eprintln!("[apex-deck] could not remove unused agent copies in {id}: {why}");
         }
@@ -95,7 +146,9 @@ impl Host {
         let folders = tokio::task::spawn_blocking(move || crate::bot_copies::load_copies(&data)).await.unwrap_or_default();
         let Ok(_action) = handle.lock_checkout().await else { return };
         let mut room = handle.room.lock().await;
+        let admitting = self.agent_instances.admitting.lock().unwrap().clone();
         let idle: Vec<ParticipantId> = room.agent_copies().keys()
+            .filter(|copy| !admitting.contains(&(id.to_owned(), (*copy).clone())))
             .filter(|copy| !self.copy_has_open_work(id, &handle, copy, &folders))
             .filter(|copy| room.participant_holds().get(copy).is_none_or(|hold| hold.queue.is_empty()))
             .cloned().collect();
@@ -119,12 +172,20 @@ impl Host {
             let name = configs.iter().find(|p| &p.id == busy).map(|p| p.display_name.clone()).unwrap_or_else(|| busy.to_string());
             return Err(format!("Stop {name} first."));
         }
+        if let Some(held) = copies.iter().find(|c| room.participant_holds().get(c).is_some_and(|hold| !hold.queue.is_empty())) {
+            let name = configs.iter().find(|p| &p.id == held).map(|p| p.display_name.clone()).unwrap_or_else(|| held.to_string());
+            return Err(format!("{name} has held messages. Send or discard them first."));
+        }
         Ok(copies)
     }
 
-    /// The agent a reviewer or builder stands for: a copy's original, or itself.
+    /// The agent a reviewer or builder stands for: a copy's original, or
+    /// itself. A copy that already left is still known by its id's form.
     pub(crate) fn agent_family(handle: &RoomHandle, id: &str) -> String {
-        handle.checkpoint.lock().unwrap().snapshot.agent_copies.get(&ParticipantId::new(id)).map(|o| o.to_string()).unwrap_or_else(|| id.to_owned())
+        if let Some(original) = handle.checkpoint.lock().unwrap().snapshot.agent_copies.get(&ParticipantId::new(id)) {
+            return original.to_string();
+        }
+        apex_core::agent_copies::original_in_copy_id(id).unwrap_or(id).to_owned()
     }
 }
 
@@ -181,7 +242,7 @@ mod tests {
         host.room_create("r".into(), vec![scripted("jigga", &[]), scripted("null", &[])], RoomOptions::default(), None).unwrap();
         let handle = host.handle("r").unwrap();
         let added = runtime.block_on(host.add_requested_copies("r", &handle, "@jigga-2 @jigga-3")).unwrap();
-        assert_eq!(added.len(), 2);
+        assert_eq!(added.ids.len(), 2);
         assert_eq!(roster(&host, "r"), vec!["jigga", "null", "jigga 2", "jigga 3"]);
         // Removing the original takes its idle copies.
         runtime.block_on(host.room_remove_participant("r".into(), ParticipantId::new("jigga"))).unwrap();
@@ -229,10 +290,77 @@ mod tests {
         let (host, runtime, data) = host("family");
         host.room_create("r".into(), vec![scripted("jigga", &[]), scripted("null", &[])], RoomOptions::default(), None).unwrap();
         let handle = host.handle("r").unwrap();
-        let added = runtime.block_on(host.add_requested_copies("r", &handle, "@jigga-2")).unwrap();
-        assert_eq!(Host::agent_family(&handle, added[0].as_str()), "jigga");
-        assert_eq!(Host::agent_family(&handle, "jigga"), "jigga");
-        assert_eq!(Host::agent_family(&handle, "null"), "null");
+        let added = runtime.block_on(host.add_requested_copies("r", &handle, "@jigga-2 @jigga-3")).unwrap().ids.clone();
+        let (two, three) = (added[0].as_str(), added[1].as_str());
+        let family = |id: &str| Host::agent_family(&handle, id);
+        // copy→original, original→copy, sibling→sibling: one family each way.
+        assert_eq!(family(two), family("jigga"));
+        assert_eq!(family("jigga"), family(three));
+        assert_eq!(family(two), family(three));
+        assert_ne!(family("null"), family(two));
+        // Still one family after the copies leave the roster.
+        runtime.block_on(host.sweep_agent_copies("r"));
+        assert!(handle.checkpoint.lock().unwrap().snapshot.agent_copies.is_empty());
+        assert_eq!(family(two), "jigga");
+        assert_eq!(family(three), "jigga");
+        drop(handle);
+        host.shutdown(); drop(host); drop(runtime);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn the_sweep_leaves_a_copy_whose_message_is_not_admitted_yet() {
+        let (host, runtime, data) = host("admitting");
+        host.room_create("r".into(), vec![scripted("jigga", &[]), scripted("null", &[])], RoomOptions::default(), None).unwrap();
+        let handle = host.handle("r").unwrap();
+        let pending = runtime.block_on(host.add_requested_copies("r", &handle, "@jigga-2")).unwrap();
+        runtime.block_on(host.sweep_agent_copies("r"));
+        assert_eq!(roster(&host, "r"), vec!["jigga", "null", "jigga 2"], "kept until admission");
+        drop(pending);
+        runtime.block_on(host.sweep_agent_copies("r"));
+        assert_eq!(roster(&host, "r"), vec!["jigga", "null"]);
+        drop(handle);
+        host.shutdown(); drop(host); drop(runtime);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn a_copy_stays_while_its_task_branch_is_open() {
+        let (host, runtime, data) = host("branch");
+        let repo = crate::task_branches::fixture::Repo::new();
+        host.room_create("r".into(), vec![scripted("jigga", &[]), scripted("null", &[])], RoomOptions::default(), None).unwrap();
+        let handle = host.handle("r").unwrap();
+        let copy = runtime.block_on(host.add_requested_copies("r", &handle, "@jigga-2")).unwrap().ids[0].clone();
+        host.task_branches.start(&host.paths.data, repo.root(), None, "r", copy.as_str(), "feat/copy-job").unwrap();
+        runtime.block_on(host.sweep_agent_copies("r"));
+        assert_eq!(roster(&host, "r"), vec!["jigga", "null", "jigga 2"], "an open branch keeps it");
+        host.task_branches.close(&host.paths.data, "r", copy.as_str(), crate::task_branches::Close::Abandoned).unwrap();
+        runtime.block_on(host.sweep_agent_copies("r"));
+        assert_eq!(roster(&host, "r"), vec!["jigga", "null"], "gone once the branch closes");
+        drop(handle);
+        host.shutdown(); drop(host); drop(runtime);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn a_copy_named_in_a_client_send_gets_the_message_alone() {
+        let (host, runtime, data) = host("client-targets");
+        host.room_create("r".into(), vec![scripted("jigga", &["from jigga"]), scripted("null", &["from null"])], RoomOptions::default(), None).unwrap();
+        let handle = host.handle("r").unwrap();
+        // The desktop and phone resolve targets first, before the copy exists.
+        let text = "@jigga-2 take this";
+        let targets = runtime.block_on(host.room_targets("r".into(), text.into())).unwrap();
+        let (resolved, copies) = runtime.block_on(host.recipients_with_copies("r", &handle, text, Some(targets), false)).unwrap();
+        assert_eq!(resolved, Some(copies.ids.clone()), "only the new copy, not the untagged fallback");
+        drop(copies);
+        // An explicit choice of other recipients starts no copy.
+        let (resolved, copies) = runtime.block_on(host.recipients_with_copies("r", &handle, "@jigga-3 look", Some(vec![ParticipantId::new("null")]), false)).unwrap();
+        assert!(copies.ids.is_empty());
+        assert_eq!(resolved, Some(vec![ParticipantId::new("null")]));
+        // Voice turns never start copies.
+        let (_, copies) = runtime.block_on(host.recipients_with_copies("r", &handle, "@jigga-3 look", None, true)).unwrap();
+        assert!(copies.ids.is_empty());
+        assert_eq!(roster(&host, "r"), vec!["jigga", "null", "jigga 2"]);
         drop(handle);
         host.shutdown(); drop(host); drop(runtime);
         let _ = std::fs::remove_dir_all(data);
