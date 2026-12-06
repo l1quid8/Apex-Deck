@@ -663,9 +663,19 @@ fn a_short_receipt_must_name_head_and_records_the_full_id() {
     f.git(&["commit", "--allow-empty", "-qm", "second"]);
     let head = f.git(&["rev-parse", "HEAD"]);
     let by = serde_json::from_value(serde_json::json!({"id":"builder","display_name":"builder","backend":{"kind":"agent","tool":"claude_code","model":null}})).unwrap();
-    let record = |text: &str, seq| f.store.record_reply("r", f.data.path(), f.checkout.path(), &by, text, seq).unwrap();
+    let record = |text: &str, seq| match resolve_receipt(f.data.path(), f.checkout.path(), text).unwrap() {
+        Some(receipt) => f.store.record_commit("r", f.data.path(), &by, &receipt, seq).unwrap(),
+        None => RecordOutcome::Ignored,
+    };
     assert_eq!(record(&format!("Deck built {}", &first[..7]), Some(3)), RecordOutcome::Ignored, "not the newest commit");
     assert_eq!(f.store.get("r").unwrap(), None);
+    // A receipt resolved before the folder moved on records nothing.
+    let stale = resolve_receipt(f.data.path(), f.checkout.path(), &format!("Deck built {}", &head[..7])).unwrap().unwrap();
+    assert_eq!(stale.head, head);
+    f.git(&["commit", "--allow-empty", "-qm", "third"]);
+    assert_eq!(f.store.record_commit("r", f.data.path(), &by, &stale, Some(4)).unwrap(), RecordOutcome::Moved);
+    assert_eq!(f.store.get("r").unwrap(), None);
+    f.git(&["reset", "-q", "--hard", &head]);
     assert_eq!(record(&format!("Deck built {}.", head[..9].to_ascii_uppercase()), Some(5)), RecordOutcome::Recorded);
     let w = f.store.get("r").unwrap().unwrap();
     assert_eq!((w.head.as_str(), w.receipt_seq), (head.as_str(), Some(5)));

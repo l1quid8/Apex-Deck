@@ -3,8 +3,16 @@ import type { Backend } from "../backend";
 import type { GitOutcome, GitState } from "../gitChanges";
 import { ThreadGitActions, type ThreadGitAction } from "../ThreadGitActions";
 
-export function PhoneThreadGit({ backend, room }: { backend: Backend; room: string }) {
-  const [state, setState] = useState<GitState | null>(null);
+/** Last state per thread, so moving the actions under the accepted reply doesn't blank them. */
+const lastState = new Map<string, GitState>();
+
+/** `onReceipt`: the reply whose receipt the host accepted for this thread's merge request, or null. */
+export function PhoneThreadGit({ backend, room, onReceipt }: { backend: Backend; room: string; onReceipt?: (seq: number | null) => void }) {
+  const [state, setStateNow] = useState<GitState | null>(() => lastState.get(room) ?? null);
+  const setState = (next: GitState) => { lastState.set(room, next); setStateNow(next); };
+  const receiptSeq = state ? state.workflow?.receipt_seq ?? null : undefined;
+  const report = useRef(onReceipt); report.current = onReceipt;
+  useEffect(() => { if (receiptSeq !== undefined) report.current?.(receiptSeq); }, [receiptSeq]);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);

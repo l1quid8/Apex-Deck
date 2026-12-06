@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { suggestionsMode, visibleReply } from '../src/replyDecision.ts';
+import { gitCardReply } from '../src/gitChanges.ts';
 import { withAppearanceApp } from './helpers/appearance-app.mjs';
 
 const fixture = {
@@ -108,14 +109,19 @@ test('receipts with a short or uppercase id or a closing period are hidden, othe
   assert.equal(visibleReply('No receipt here.'), 'No receipt here.');
 });
 
-test('the Git card goes on the reply the host accepted, never a receipt regex', () => {
+test('the Git card goes on the reply the host accepted, never a newer one', () => {
+  const human = {seq:0, bot:false, files:false};
+  const accepted = {seq:1, bot:true, files:true};
+  const newer = {seq:2, bot:true, files:true}; // its own changes, or a rejected receipt
+  assert.equal(gitCardReply([human, accepted, newer], 1), 1, 'a newer reply with files does not take the card');
+  assert.equal(gitCardReply([human, {...accepted, files:false}, newer], 1), 1, 'the accepted reply needs no changed files');
+  assert.equal(gitCardReply([human, newer], 1), null, 'an accepted reply not shown gives the standalone card');
+  assert.equal(gitCardReply([{seq:1, bot:false, files:false}], 1), null, 'only an agent reply');
+  assert.equal(gitCardReply([human, accepted, newer, {seq:3, bot:true, files:false}], null), 2, 'without a receipt: newest reply with files');
+  assert.equal(gitCardReply([human], null), null);
   const source = fs.readFileSync('src/ChatPane.tsx', 'utf8');
-  const line = source.split('\n').find(text => text.includes('const latestGitReply ='));
-  assert.ok(line, 'latestGitReply is defined');
-  assert.match(line, /entry\.message\.seq === receiptSeq/);
-  assert.doesNotMatch(line, /Deck \(\?:built/);
+  assert.match(source, /const latestGitSeq = gitCardReply\(/);
   assert.match(source, /onReceipt=\{setReceiptSeq\}/);
-  assert.match(fs.readFileSync('src/GitChangesMenu.tsx', 'utf8'), /onReceipt\?\.\(receiptSeq\)/);
 });
 
 test('Copy matches the reply on screen, on desktop and phone', () => {

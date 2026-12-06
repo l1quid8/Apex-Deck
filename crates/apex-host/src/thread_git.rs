@@ -85,6 +85,19 @@ pub enum RecordOutcome {
     BusyOther { other: String },
     /// A review receipt for a commit other than the one waiting to merge.
     ReviewUnmatched,
+    /// The folder's commit or branch changed after the receipt was resolved.
+    Moved,
+}
+
+/// A receipt line resolved in one checkout: the full commit it names there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiptCommit {
+    pub kind: Marker,
+    /// HEAD's full 40-character id.
+    pub head: String,
+    /// The checkout's top folder.
+    pub root: String,
+    pub branch: String,
 }
 
 /// Why the Mac's main folder wasn't fast-forwarded after a merge.
@@ -396,37 +409,39 @@ impl ThreadGit {
         by: &ParticipantConfig,
         text: &str,
     ) -> Result<RecordOutcome, String> {
-        self.record_reply(room, data, cwd, by, text, None)
+        match resolve_receipt(data, cwd, text)? {
+            Some(receipt) => self.record_commit(room, data, by, &receipt, None),
+            None => Ok(RecordOutcome::Ignored),
+        }
     }
-    /// `record`, noting which reply (`seq`) carried the receipt Deck accepted.
-    pub fn record_reply(
+    /// Record a receipt already resolved to one checkout's full commit, noting
+    /// which reply (`seq`) carried it. The checkout must still be on exactly
+    /// that commit and branch; otherwise nothing is recorded.
+    pub fn record_commit(
         &self,
         room: &str,
         data: &Path,
-        cwd: &Path,
         by: &ParticipantConfig,
-        text: &str,
+        receipt: &ReceiptCommit,
         seq: Option<u64>,
     ) -> Result<RecordOutcome, String> {
-        let Some((kind, id)) = marker(text) else {
-            return Ok(RecordOutcome::Ignored);
-        };
-        let builder = kind != Marker::ReviewPassed;
+        let builder = receipt.kind != Marker::ReviewPassed;
         // The tool's default model has no name; models are compared only when both have one.
         let model = match &by.backend {
             Backend::Agent { model: Some(m), .. } | Backend::OpenAiCompatible { model: m, .. } => m.trim().to_ascii_lowercase(),
             _ => String::new(),
         };
+        let cwd = Path::new(&receipt.root);
         let read = |args: &[&str]| git(data, cwd, None, args).map(|s| s.trim().to_owned());
-        let Some(head) = receipt_head(data, cwd, id)? else {
-            return Ok(RecordOutcome::Ignored);
-        };
-        let sha = head.as_str();
-        let branch = read(&["symbolic-ref", "--short", "HEAD"])?;
-        if branch == "main" || branch == "master" {
+        if receipt.branch == "main" || receipt.branch == "master" {
             return Ok(RecordOutcome::Ignored);
         }
-        let root = read(&["rev-parse", "--show-toplevel"])?;
+        // The folder may have moved on since the receipt was resolved.
+        if read(&["rev-parse", "HEAD"])? != receipt.head || read(&["symbolic-ref", "--short", "HEAD"])? != receipt.branch {
+            return Ok(RecordOutcome::Moved);
+        }
+        let (sha, branch) = (receipt.head.as_str(), receipt.branch.clone());
+        let root = receipt.root.clone();
         let repo = repository(&read(&["remote", "get-url", "--push", "origin"])?)?;
         self.edit(|r| {
             let current = r.get(room);
@@ -658,6 +673,16 @@ pub(crate) fn receipt_head(data: &Path, cwd: &Path, id: &str) -> Result<Option<S
     let unique = git(data, cwd, None, &["rev-parse", "--verify", "--quiet", &format!("{id}^{{commit}}")])
         .is_ok_and(|full| full.trim() == head);
     Ok(unique.then_some(head))
+}
+/// The commit receipt line `text` names in `cwd`: None when `text` isn't a
+/// receipt or its id isn't `cwd`'s HEAD.
+pub fn resolve_receipt(data: &Path, cwd: &Path, text: &str) -> Result<Option<ReceiptCommit>, String> {
+    let Some((kind, id)) = marker(text) else { return Ok(None) };
+    let Some(head) = receipt_head(data, cwd, id)? else { return Ok(None) };
+    let read = |args: &[&str]| git(data, cwd, None, args).map(|s| s.trim().to_owned());
+    let branch = read(&["symbolic-ref", "--short", "HEAD"])?;
+    let root = read(&["rev-parse", "--show-toplevel"])?;
+    Ok(Some(ReceiptCommit { kind, head, root, branch }))
 }
 pub(crate) fn repository(url: &str) -> Result<String, String> {
     let slug = url

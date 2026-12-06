@@ -1721,40 +1721,37 @@ impl Host {
         use crate::thread_git::{Marker, RecordOutcome, WorkflowKey};
         let Some((kind, written)) = crate::thread_git::marker(text) else { return };
         let short = written.get(..8).unwrap_or(written).to_ascii_lowercase();
-        // Resolve the written id against every folder first: a short id two
-        // folders' commits share names neither, and nothing is recorded.
-        let folders = self.receipt_folders(id, &by.id, cwd);
-        let mut heads = Vec::new();
+        // Resolve the written id in every folder first. It must name exactly
+        // one task-branch checkout's HEAD; otherwise nothing is recorded.
+        let mut found: Vec<crate::thread_git::ReceiptCommit> = Vec::new();
         let mut unreadable = None;
-        for folder in &folders {
-            match crate::thread_git::receipt_head(&self.paths.data, folder, written) {
-                Ok(Some(head)) => heads.push((folder.clone(), head)),
+        for folder in self.receipt_folders(id, &by.id, cwd) {
+            match crate::thread_git::resolve_receipt(&self.paths.data, &folder, text) {
+                Ok(Some(receipt)) => if !found.contains(&receipt) { found.push(receipt) },
                 Ok(None) => {}
                 Err(why) => { unreadable.get_or_insert(why); }
             }
         }
-        let mut distinct: Vec<&str> = heads.iter().map(|(_, h)| h.as_str()).collect();
-        distinct.sort_unstable();
-        distinct.dedup();
-        if distinct.len() > 1 {
-            self.deck_note_later(id, format!("Deck didn't accept {}'s receipt: commit {written} matches more than one folder's newest commit. Nothing changed; write the full commit id.", by.display_name));
+        let on_main = found.iter().any(|r| r.branch == "main" || r.branch == "master");
+        found.retain(|r| r.branch != "main" && r.branch != "master");
+        if found.len() > 1 {
+            let branches = found.iter().map(|r| r.branch.as_str()).collect::<Vec<_>>().join(" and ");
+            self.deck_note_later(id, format!("Deck didn't accept {}'s receipt for commit {short}: it matches the newest commit in more than one folder ({branches}). Nothing changed; write the full commit id from the folder you mean.", by.display_name));
             return;
         }
-        let Some(sha) = distinct.first().map(|h| h.to_string()) else {
+        let Some(receipt) = found.pop() else {
             let why = match unreadable {
                 Some(why) => format!("Git couldn't read the folder ({}).", why.trim().trim_end_matches('.')),
+                None if on_main => "that commit is on main, not a task branch.".to_string(),
                 None => format!("it isn't the newest commit in {}'s folder.", by.display_name),
             };
             self.deck_note_later(id, format!("Deck didn't accept {}'s receipt for commit {short}: {why} Nothing changed.", by.display_name));
             return;
         };
+        let sha = receipt.head.clone();
         // A merge the person approved for one commit, branch and folder doesn't carry over to another.
         let approved = self.thread_git.get(id).ok().flatten().filter(|w| w.pending() && w.relayed_by.is_some());
-        let mut outcome = Ok(RecordOutcome::Ignored);
-        for (folder, _) in &heads {
-            outcome = self.thread_git.record_reply(id, &self.paths.data, folder, by, text, seq);
-            if !matches!(outcome, Ok(RecordOutcome::Ignored)) { break; }
-        }
+        let outcome = self.thread_git.record_commit(id, &self.paths.data, by, &receipt, seq);
         if let Some(old) = approved.filter(|old| self.thread_git.get(id).ok().flatten().is_some_and(|now| !WorkflowKey::of(old).names_commit(&now))) {
             let what = old.pr.map(|pr| format!("PR #{pr}")).unwrap_or_else(|| old.branch.clone());
             let note = format!("{what} has a new commit, so your go-ahead for {} no longer applies. Nothing was merged.", old.head.get(..8).unwrap_or(&old.head));
@@ -1762,9 +1759,15 @@ impl Host {
             self.deck_note_later(id, note);
         }
         match outcome {
-            Err(why) => eprintln!("[apex-deck] thread Git receipt: {why}"),
+            Err(why) => {
+                eprintln!("[apex-deck] thread Git receipt: {why}");
+                self.deck_note_later(id, format!("Deck didn't accept {}'s receipt for commit {short}: {} Nothing changed.", by.display_name, why.trim().trim_end_matches('.').to_owned() + "."));
+            }
             Ok(RecordOutcome::Ignored) => {
                 self.deck_note_later(id, format!("Deck didn't accept {}'s receipt for commit {short}: that commit is on main, not a task branch. Nothing changed.", by.display_name));
+            }
+            Ok(RecordOutcome::Moved) => {
+                self.deck_note_later(id, format!("Deck didn't accept {}'s receipt for commit {short}: the folder changed while Deck was reading it. Nothing changed; end a reply with the receipt again.", by.display_name));
             }
             Ok(RecordOutcome::ReviewUnmatched) => {
                 self.deck_note_later(id, format!("{}'s review receipt for commit {short} doesn't match the commit waiting to merge, so it wasn't counted.", by.display_name));
@@ -8090,6 +8093,32 @@ done
         let now = t.workflow().unwrap();
         assert_eq!((now.head.as_str(), now.branch.as_str(), now.root.as_str(), now.relayed_by.as_deref(), now.receipt_seq, now.generation),
             (approved.head.as_str(), approved.branch.as_str(), approved.root.as_str(), Some("alfred"), approved.receipt_seq, approved.generation));
+        t.finish();
+    }
+
+    #[test]
+    fn a_short_ship_receipt_merges_the_full_commit() {
+        let t = ship_thread("ship-short", &["a"], &[("a", apex_core::Access::Full, &["Shipped.\nDeck ship {short:a}."])]);
+        t.say("a", "@a fix it, ship it");
+        let w = t.workflow().expect("the short receipt is recorded");
+        assert_eq!((w.head.as_str(), w.phase), (t.sha("a"), crate::thread_git::Phase::Preparing), "ship asks for the full commit");
+        assert!(t.notes().is_empty(), "{:?}", t.notes());
+        t.finish();
+    }
+
+    #[test]
+    fn a_receipt_two_task_checkouts_share_records_nothing() {
+        use crate::task_branches::fixture::git;
+        let t = ship_thread("receipt-twins", &["a"], &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}"])]);
+        // The thread's own folder sits on another task branch at the same commit.
+        git(t.repo.root(), &["checkout", "-q", "-b", "fix/twin", t.sha("a")]);
+        t.say("a", "@a fix the alert");
+        assert_eq!(t.workflow(), None, "folder order doesn't pick one");
+        let short = &t.sha("a")[..8];
+        t.until(|| t.notes().len() == 1);
+        let note = &t.notes()[0];
+        assert!(note.starts_with(&format!("Deck didn't accept a's receipt for commit {short}: it matches the newest commit in more than one folder")), "{note}");
+        assert!(note.contains("fix/a") && note.contains("fix/twin"), "{note}");
         t.finish();
     }
 

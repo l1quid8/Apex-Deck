@@ -37,3 +37,15 @@ export function gitGates(state: Pick<GitState, 'branch' | 'target' | 'ahead' | '
     merge: branch && state.checksPassed && state.behind === 0,
   };
 }
+
+/**
+ * The reply the thread's Git card opens under. With a receipt the host
+ * accepted, only that reply (or none, when it isn't shown): a newer reply,
+ * even one with changed files or a rejected receipt, never takes the card.
+ * Without one, the newest agent reply with changed files.
+ */
+export function gitCardReply(replies: readonly { seq: number; bot: boolean; files: boolean }[], receiptSeq: number | null): number | null {
+  if (receiptSeq !== null) return replies.some(reply => reply.bot && reply.seq === receiptSeq) ? receiptSeq : null;
+  for (let i = replies.length - 1; i >= 0; i--) if (replies[i].bot && replies[i].files) return replies[i].seq;
+  return null;
+}

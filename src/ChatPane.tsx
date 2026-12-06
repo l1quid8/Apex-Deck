@@ -97,6 +97,7 @@ import { QuestionForm } from "./QuestionForm";
 import { ReplyDecisionCard, useReplyOffer } from "./ReplyDecisionCard";
 import { ReplyNextSteps } from "./ReplyNextSteps";
 import { visibleReply } from "./replyDecision";
+import { gitCardReply } from "./gitChanges";
 import { CLEAR_BUSY, CLEARED, commandRefusal, imageLabel, imageMessage, unknownCommand } from "./commandRules";
 import { answerText, dismissSteps, formKey, formView, forgetQuestions, questionSignal, questionSnapshot, recordQuestion, restoreRoomQuestions, subscribeQuestions, suggestionHint, type FormView } from "./questions";
 import { recordApproval, approvalSignal, approvalSnapshot, cardsByBot, deadlineNote, forgetRoom, openCards, subscribeApprovals } from "./approvals";
@@ -770,8 +771,8 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const closeGitCard = useCallback(() => { setGitMenuRequest(null); setGitCardSeq(null); }, []);
   /** The reply whose receipt the host accepted for the thread's merge request; its Git card goes there. */
   const [receiptSeq, setReceiptSeq] = useState<number | null>(null);
-  const latestGitReply = [...entries].reverse().find(entry => entry.kind === "message" && entry.message.speaker.kind === "bot" && (turnFiles.get(entry.message.seq)?.length || entry.message.seq === receiptSeq));
-  const latestGitSeq = latestGitReply?.kind === "message" ? latestGitReply.message.seq : null;
+  // A later reply's own changed files still open their own diff from its strip.
+  const latestGitSeq = gitCardReply(entries.flatMap(entry => entry.kind === "message" ? [{ seq: entry.message.seq, bot: entry.message.speaker.kind === "bot", files: Boolean(turnFiles.get(entry.message.seq)?.length) }] : []), receiptSeq);
   const openGitCard = (seq: number, paths: string[] | null) => {
     setGitCardSeq(seq);
     setGitMenuRequest(previous => ({ paths, nonce: (previous?.nonce ?? 0) + 1 }));
@@ -4022,7 +4023,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       {artifacts.artifacts.length > 0 && <button key={artifactGlow || undefined} className={`ghost small${liveView ? " on" : ""}${artifactGlow ? " artifact-glow" : ""}`} aria-pressed={liveView !== null} aria-label={`Artifacts · ${artifacts.artifacts.length}${newArtifacts ? `, ${unseenArtifacts} new` : ""}`} title="Artifacts" onClick={toggleArtifacts}>
         <ArtifactsIcon /><span className="count-label">Artifacts · </span>{artifacts.artifacts.length}{newArtifacts && <span className="new-dot" aria-hidden="true" />}
       </button>}
-      {!profileMode && cwd && <GitChangesMenu key={`${pane.id}:${cwd}:${backend.host?.id ?? "local"}`} backend={backend} room={pane.id} cwd={cwd} active={focused} ready={ready} revision={changes.length + entries.length} request={gitMenuRequest} target={gitCardTarget} canOpen={true} onOpen={() => { if (latestGitSeq !== null && turnFiles.get(latestGitSeq)?.length) openGitCard(latestGitSeq, null); else openStandaloneGitCard(); }} onClose={closeGitCard} onWorktrees={onWorktrees} onChanged={() => { if (showChangesRef.current) loadDiff(); }} onReceipt={setReceiptSeq} onReview={() => { setTurnPaths(null); setFocusPath(null); details?.show("changes"); loadDiff(); }} />}
+      {!profileMode && cwd && <GitChangesMenu key={`${pane.id}:${cwd}:${backend.host?.id ?? "local"}`} backend={backend} room={pane.id} cwd={cwd} active={focused} ready={ready} revision={changes.length + entries.length} request={gitMenuRequest} target={gitCardTarget} canOpen={true} onOpen={() => { if (latestGitSeq !== null) openGitCard(latestGitSeq, null); else openStandaloneGitCard(); }} onClose={closeGitCard} onWorktrees={onWorktrees} onChanged={() => { if (showChangesRef.current) loadDiff(); }} onReceipt={setReceiptSeq} onReview={() => { setTurnPaths(null); setFocusPath(null); details?.show("changes"); loadDiff(); }} />}
     </div>
   );
   // The bots sit in their own row under the message box.
@@ -4285,9 +4286,10 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                 <AttachedVideos paths={replyVideos(entry.message.text)} read={readReplyImage(agentName(entry.message.speaker.id))} onOpen={(path) => openTarget(path, true)} onLoad={() => settle.current()} />
                 {(() => {
                   const files = turnFiles.get(entry.message.seq);
-                  if (!files?.length) return null;
+                  const slot = gitCardSeq === entry.message.seq && <div className="git-changes-slot" ref={setGitCardTarget} />;
+                  if (!files?.length) return slot || null;
                   const designs = onOpenDesign ? files.filter((file) => kindForPath(file.path) === "design") : [];
-                  return <>{designs.map((design) => <DesignChip key={design.path} path={design.path} onOpen={path => openTurnDesign!(path, entry.message.seq)} />)}<ChangedFilesStrip files={files} expanded={Boolean(gitMenuRequest && gitCardSeq === entry.message.seq)} onOpenTurn={() => openTurnDiff(entry.message.seq)} />{gitCardSeq === entry.message.seq && <div className="git-changes-slot" ref={setGitCardTarget} />}</>;
+                  return <>{designs.map((design) => <DesignChip key={design.path} path={design.path} onOpen={path => openTurnDesign!(path, entry.message.seq)} />)}<ChangedFilesStrip files={files} expanded={Boolean(gitMenuRequest && gitCardSeq === entry.message.seq)} onOpenTurn={() => openTurnDiff(entry.message.seq)} />{slot}</>;
                 })()}
                 {entry.message.seq === decisionSeq && decisionCard}
                 {inlineSteps && !busy && lastMessage?.seq === entry.message.seq && inlineSteps.by === entry.message.speaker.id &&
