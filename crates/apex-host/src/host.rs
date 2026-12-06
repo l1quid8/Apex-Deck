@@ -8134,7 +8134,7 @@ done
         assert!(refused.contains("task start"), "{refused}");
         assert!(t.host.command_folder(&t.data.display().to_string()).is_err());
         assert!(t.host.command_folder("relative/path").is_err());
-        assert_eq!(t.host.command_folder(&t.repo.root().display().to_string()).unwrap(), t.repo.root().canonicalize().unwrap());
+        assert_eq!(t.host.command_folder(&t.repo.root().display().to_string()).unwrap(), crate::assistant_git::external_path(&t.repo.root().canonicalize().unwrap()).into_owned());
         let _ = std::fs::remove_dir_all(copy.parent().unwrap());
         t.finish();
     }

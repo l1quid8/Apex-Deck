@@ -268,10 +268,22 @@ impl CommandWake {
     /// The thread is gone: stop its commands and drop every record for it,
     /// running or finished, so nothing is posted there afterwards.
     pub fn forget_room(&self, room: &str) {
-        self.cancel(room, None);
-        let ids: Vec<String> = self.records.lock().unwrap().values().filter(|r| r.room == room).map(|r| r.id.clone()).collect();
+        // Both locks at once, in `start`'s order, so a command starting right
+        // now is either stopped and dropped here or refused afterwards.
+        let running = self.running.lock().unwrap();
+        let mut records = self.records.lock().unwrap();
+        for run in running.values().filter(|r| r.room == room) {
+            run.stop.store(true, Ordering::SeqCst);
+            run.wake.notify_one();
+        }
+        let ids: Vec<String> = records.values().filter(|r| r.room == room).map(|r| r.id.clone()).collect();
+        for id in &ids {
+            records.remove(id);
+        }
+        drop(records);
+        drop(running);
         for id in ids {
-            self.delivered(&id);
+            let _ = std::fs::remove_file(self.dir.join(format!("{id}.json")));
         }
     }
 
@@ -321,12 +333,17 @@ impl CommandWake {
         };
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(tokio::sync::Notify::new());
+        // Insert into both maps under both locks, like `finish` and
+        // `forget_room`, so neither can see one without the other.
+        let mut records = self.records.lock().unwrap();
         running.insert(id.clone(), Running { room, bot, command, stop: stop.clone(), wake: wake.clone() });
+        records.insert(id.clone(), record.clone());
+        drop(records);
         drop(running);
-        self.records.lock().unwrap().insert(id.clone(), record.clone());
 
         let this = Arc::clone(self);
         let timeout = self.timeout;
+        let log_id = id;
         tokio::spawn(async move {
             let started = Instant::now();
             let mut child = child;
@@ -342,13 +359,13 @@ impl CommandWake {
                 _ = tokio::time::sleep(timeout) => Outcome::TimedOut,
             };
             if let Err(why) = child.terminate_tree().await {
-                eprintln!("[apex-deck] could not stop background command {}: {why}", record.id);
+                eprintln!("[apex-deck] could not stop background command {log_id}: {why}");
             }
             let _ = child.wait().await;
-            this.finish(&record.id, outcome, started.elapsed());
-            done(record.id);
+            this.finish(&log_id, outcome, started.elapsed());
+            done(log_id);
         });
-        Ok(self.get(&id).expect("record was just inserted"))
+        Ok(record)
     }
 
     fn finish(&self, id: &str, outcome: Outcome, elapsed: Duration) {
