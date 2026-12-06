@@ -13,6 +13,7 @@ import { mentionFor } from "./slug";
 import { ruleFor, sameRule } from "./allowedRules";
 import { pinSource } from "./messagePins.ts";
 import { electronBackend } from "./electronShell.ts";
+import type { AttachmentReadOptions } from "./attachmentRead.ts";
 import type { AgentInfo, AgentTool, AllowedRule, ApiModel, AppSession, Curation, CurationUndo, CurateReply, FileChange, FilePreview, FileSearchResult, FolderListing, ModelChoice, ParticipantConfig, PersonaDraftResult, PhoneInput, PhoneStatus, PhoneView, PreviewProbe, ProposedAction, ResetCredits, RoomEvent, RoomOptions, RevertPlan, RoomSnapshot, ThreadDiff, TokenTotals, WorktreeAdd, WorktreeList } from "./types";
 
 export type Unlisten = () => void;
@@ -224,8 +225,8 @@ export interface Backend {
   libraryRemove(file: string): Promise<void>;
   /** Change an item's display name without changing its file, path, or source. */
   libraryRename(file: string, name: string): Promise<void>;
-  /** A saved attachment's bytes, for showing pictures in the chat. */
-  readAttachment(path: string): Promise<ArrayBuffer>;
+  /** A saved attachment's bytes, for showing pictures, videos and songs in the chat. */
+  readAttachment(path: string, options?: AttachmentReadOptions): Promise<ArrayBuffer>;
   /** Files dropped on the window, with where they landed in CSS pixels. */
   onFileDrop(cb: (paths: string[], x: number, y: number) => void): Promise<Unlisten>;
   /** Snapshot a real recent Finder drop on this Mac, regardless of the thread's host. */

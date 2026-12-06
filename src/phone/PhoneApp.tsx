@@ -70,10 +70,12 @@ import { ThreadCard } from "../interactiveAnswers/ThreadCard.tsx";
 import { QuestionForm } from "../QuestionForm";
 import { ReplyNextSteps } from "../ReplyNextSteps";
 import { PhonePictures } from "./PhonePictures";
+import { PhoneMedia } from "./PhoneMedia";
+import type { MediaRead } from "../media/useMediaUrl";
 import { PictureCache, pictureBlock } from "./pictureRules";
 import { mediaKind } from "../media";
 import { checkingImages, imageInputNotice } from "../imageInput";
-import { attachedImages, isImage, replyImages } from "../attachments";
+import { attachedAudio, attachedImages, attachedVideos, isImage, replyAudio, replyImages, replyVideos } from "../attachments";
 import { applyQuestionEvent, formView, questionOnly, restoreQuestions, type Offer, type ThreadAsks } from "../questions";
 import { withAttachments } from "../attachments";
 import { loadTldr, saveTldr, splitTldr, tldrFor, wiggle, withTldr } from "../tldr";
@@ -963,6 +965,18 @@ export function PhoneApp() {
       // A reply's picture is copied into the thread's attachments first, as the Mac does, then read.
       return host.backend.readAttachment(by ? await host.backend.importReplyImage(paneId, path, by) : path);
     }));
+    return read;
+  };
+  // Videos and songs skip the picture cache: they are big, and read in pages the person can wait on.
+  const mediaReaders = useRef(new Map<string, (path: string, by: string | null, options?: Parameters<MediaRead>[1]) => Promise<ArrayBuffer>>());
+  const readMediaFor = (hostId: string, paneId: string) => {
+    const key = `${hostId}\n${paneId}`;
+    let read = mediaReaders.current.get(key);
+    if (!read) mediaReaders.current.set(key, read = async (path, by, options) => {
+      const host = hostsRef.current.find((item) => item.machine.id === hostId);
+      if (!host) throw new Error("That machine isn't paired");
+      return host.backend.readAttachment(by ? await host.backend.importReplyImage(paneId, path, by) : path, options);
+    });
     return read;
   };
   const assistantProjects = useMemo(() => workspaces.filter((workspace) => !workspace.hidden).map((workspace) => {
@@ -3636,6 +3650,7 @@ export function PhoneApp() {
             pictures={{
               blocked: pictureBlock({ online: openLink.status === "online", machine: openLink.name }),
               read: readPictureFor(openHostId, openPane?.id ?? ""),
+              readMedia: readMediaFor(openHostId, openPane?.id ?? ""),
             }}
             // Questions wait above the composer; next steps follow the reply that offered them, as on the Mac.
             steps={(() => {
@@ -4789,7 +4804,7 @@ function ThreadView(props: {
   /** The next steps the newest reply offered, drawn under that reply. */
   steps: { offer: Offer; onStep(step: NextStep, by: string): void } | null;
   /** Reads a picture a message carries: `by` names the bot for a reply's picture, null for one you sent. */
-  pictures: { read(path: string, by: string | null): Promise<ArrayBuffer>; blocked: string | null }; plan: boolean; onStopPlanning(): void;
+  pictures: { read(path: string, by: string | null): Promise<ArrayBuffer>; readMedia(path: string, by: string | null, options?: Parameters<MediaRead>[1]): Promise<ArrayBuffer>; blocked: string | null }; plan: boolean; onStopPlanning(): void;
   /** Swiping between threads: the ones on either side, and where this one sits among the open ones. */
   swipe: { next: SwipeRow | null; previous: SwipeRow | null; place: { at: number; of: number } | null };
   onSwipe(to: "next" | "previous"): void;
@@ -4858,6 +4873,14 @@ function ThreadView(props: {
     const key = by ?? "";
     let read = pictureReaders.get(key);
     if (!read) pictureReaders.set(key, read = (path) => props.pictures.read(path, by));
+    return read;
+  };
+  // The same for videos and songs, which are read in pages and not cached.
+  const mediaReaders = useMemo(() => new Map<string, MediaRead>(), [props.pictures.readMedia]);
+  const readMedia = (by: string | null) => {
+    const key = by ?? "";
+    let read = mediaReaders.get(key);
+    if (!read) mediaReaders.set(key, read = (path, options) => props.pictures.readMedia(path, by, options));
     return read;
   };
   // Each bot's newest reply, by seq: only that one carries its next steps.
@@ -5290,7 +5313,7 @@ function ThreadView(props: {
         {props.messages.flatMap((message,index)=>{
           const renderMessage=(message:Message)=>message.speaker.kind === "human" ? (
           <section key={message.seq} className="ph-said mine" data-seq={message.seq}>
-            <div className="ph-msg human"><p>{splitTldr(message.text).text}</p><PhonePictures paths={attachedImages(message.text)} read={readPicture(null)} blocked={props.pictures.blocked} /></div>
+            <div className="ph-msg human"><p>{splitTldr(message.text).text}</p><PhonePictures paths={attachedImages(message.text)} read={readPicture(null)} blocked={props.pictures.blocked} /><PhoneMedia videos={attachedVideos(message.text)} audio={attachedAudio(message.text)} by={null} read={readMedia(null)} blocked={props.pictures.blocked} /></div>
             {props.interrupted?.[message.seq] && <PhoneInterruptedWorkReply key={JSON.stringify([props.link.id, props.paneId, message.seq])}
               name={person(props.interrupted[message.seq].participant).display_name} disabled={paused || !!props.stale || !!props.load}
               retry={() => props.onRetryInterrupted(message)} />}
@@ -5318,6 +5341,7 @@ function ThreadView(props: {
                 return saved ? <SavedSteps key={`${props.link.id}:${props.paneId}:${message.seq}`} count={saved.count} todoCount={saved.todo_count} todoCompleted={saved.todo_completed} cached={props.loadedSteps.get(message.seq) ?? null} load={() => props.loadSteps(message.seq)} finalText={visibleReply(message.text)} renderText={renderText} renderFinalText={generatedCandidate?.seq === message.seq ? text => renderText(text, true) : undefined} /> : renderText(visibleReply(message.text), true);
               })()}
               <PhonePictures paths={replyImages(message.text)} read={readPicture(person(message.speaker.id).display_name)} blocked={props.pictures.blocked} />
+              <PhoneMedia videos={replyVideos(message.text)} audio={replyAudio(message.text)} by={person(message.speaker.id).display_name} read={readMedia(person(message.speaker.id).display_name)} blocked={props.pictures.blocked} />
               {!foldedDecision && message.seq === decisionSeq && decisionCard}
               {gitAt === message.seq && props.gitActions}
               {showList && props.steps && message.speaker.kind === "bot" && props.steps.offer.by === message.speaker.id && newestReply.get(message.speaker.id) === message.seq &&

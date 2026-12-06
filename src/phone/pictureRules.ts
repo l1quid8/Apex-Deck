@@ -32,3 +32,6 @@ export class PictureCache {
   }
   get size() { return this.items.size; }
 }
+
+/** A video or song bigger than this waits for a tap on the phone; it shows its size first. */
+export const PHONE_DEFER_BYTES = 8 * 1024 * 1024;

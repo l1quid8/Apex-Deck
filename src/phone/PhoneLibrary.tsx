@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Backend, LibraryItem } from "../backend";
-import { botsIn, filterLibrary, isVideoItem, itemKey, threadExists, workspaceForRoom, workspacesIn, type LibraryFilter, type LibraryThread, type MachineItem } from "../library";
-import { videoType } from "../attachments";
+import { botsIn, filterLibrary, isAudioItem, isPictureItem, isVideoItem, itemKey, threadExists, workspaceForRoom, workspacesIn, type LibraryFilter, type LibraryThread, type MachineItem } from "../library";
+import { mediaType } from "../media/kinds";
 import { Folder } from "./icons";
 import { fitsOnPhone, gridColumns, libraryCaption, notShownReason } from "./libraryRules";
 
@@ -157,7 +157,7 @@ function useImage(item: LibraryItem, backend: Backend, enabled: boolean): { url:
     setUrl(null);
     backend.readAttachment(item.path).then((bytes) => {
       if (!live) return;
-      made = URL.createObjectURL(new Blob([bytes], { type: isVideoItem(item) ? videoType(item.file) : "" }));
+      made = URL.createObjectURL(new Blob([bytes], { type: isPictureItem(item) ? "" : mediaType(item.file) }));
       setUrl(made);
     }).catch(() => { if (live) setFailed(true); });
     return () => { live = false; if (made) URL.revokeObjectURL(made); };
@@ -175,12 +175,13 @@ function LibraryTile({ item, backend, machine, onOpen }: { item: LibraryItem; ba
     watch.observe(el);
     return () => watch.disconnect();
   }, [near]);
-  const { url, failed, retry } = useImage(item, backend, near);
+  const { url, failed, retry } = useImage(item, backend, near && !isAudioItem(item));
   const reason = notShownReason(item, machine);
   const video = isVideoItem(item);
+  const song = isAudioItem(item);
   return <div className="ph-lib-tile-wrap">
     <button ref={box} type="button" className="ph-lib-tile" onClick={onOpen} aria-label={`${libraryCaption(item, true)} · ${machine}`}>
-      <span className="ph-lib-thumb">{url && (video ? <video src={url} muted preload="metadata" /> : <img src={url} alt="" />)}{video && <span className="ph-lib-play" aria-hidden="true">▶</span>}{reason && <span className="ph-lib-big">{reason}</span>}{failed && <span className="ph-lib-big">Couldn't load this picture</span>}</span>
+      <span className="ph-lib-thumb">{url && (video ? <video src={url} muted preload="metadata" /> : <img src={url} alt="" />)}{video && <span className="ph-lib-play" aria-hidden="true">▶</span>}{song && <span className="ph-lib-play" aria-hidden="true">♪</span>}{reason && <span className="ph-lib-big">{reason}</span>}{failed && <span className="ph-lib-big">Couldn't load this picture</span>}</span>
       <span className="ph-lib-caption">{libraryCaption(item, false)} · {machine}</span>
     </button>
     {failed && <button type="button" className="ph-lib-action ph-lib-retry" onClick={retry}>Retry</button>}
@@ -209,14 +210,14 @@ function PhoneLibraryViewer({ item, backend, machine, threads, workspaceName, on
   };
   const changeZoom = (next: number) => { const value = Math.max(1, Math.min(4, next)); setZoom(value); if (value === 1) setPan({ x: 0, y: 0 }); };
   const touchStart = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (isVideoItem(item)) return;
+    if (!isPictureItem(item)) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
     const points = [...pointers.current.values()];
     gesture.current = { distance: points.length > 1 ? Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y) : 0, zoom, panX: pan.x, panY: pan.y, x: event.clientX, y: event.clientY };
   };
   const touchMove = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (!gesture.current || isVideoItem(item)) return;
+    if (!gesture.current || !isPictureItem(item)) return;
     pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
     const points = [...pointers.current.values()];
     if (points.length > 1 && gesture.current.distance) changeZoom(gesture.current.zoom * Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y) / gesture.current.distance);
@@ -241,15 +242,15 @@ function PhoneLibraryViewer({ item, backend, machine, threads, workspaceName, on
   };
 
   return <div className="ph-lib-viewer" role="dialog" aria-label="Picture">
-    <div className="ph-lib-viewer-image" onPointerDown={touchStart} onPointerMove={touchMove} onPointerUp={touchEnd} onPointerCancel={touchEnd} onClick={doubleTap}>{url && (isVideoItem(item) ? <video src={url} controls playsInline /> : <img src={url} alt="" style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }} />)}
-      {reason && <p className="ph-lib-big">{reason.startsWith("Too big") ? `This ${isVideoItem(item) ? "video" : "picture"} is too big to ${isVideoItem(item) ? "play" : "show"} on the phone. Open it on ${machine}.` : `${machine} didn't say how big this ${isVideoItem(item) ? "video" : "picture"} is, so the phone won't risk loading it. Update Deck on ${machine}, or open it there.`}</p>}
+    <div className="ph-lib-viewer-image" onPointerDown={touchStart} onPointerMove={touchMove} onPointerUp={touchEnd} onPointerCancel={touchEnd} onClick={doubleTap}>{url && (isVideoItem(item) ? <video src={url} controls playsInline /> : isAudioItem(item) ? <audio src={url} controls /> : <img src={url} alt="" style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }} />)}
+      {reason && <p className="ph-lib-big">{reason.startsWith("Too big") ? `This ${isPictureItem(item) ? "picture" : isVideoItem(item) ? "video" : "song"} is too big to ${isPictureItem(item) ? "show" : "play"} on the phone. Open it on ${machine}.` : `${machine} didn't say how big this ${isPictureItem(item) ? "picture" : isVideoItem(item) ? "video" : "song"} is, so the phone won't risk loading it. Update Deck on ${machine}, or open it there.`}</p>}
       {failed && <p className="ph-lib-big" role="alert">Couldn't load this picture from {machine}. <button type="button" className="ph-lib-action" onClick={retry}>Retry</button></p>}</div>
     <div className="ph-lib-viewer-bar">
       {deleteError !== null && <p className="ph-lib-viewer-error" role="alert">Couldn't delete this picture: {String((deleteError as { message?: unknown } | null)?.message ?? deleteError)}</p>}
       {confirming ? <>
         <p className="ph-lib-viewer-ask">Delete this picture? It is removed from the Library. The thread it came from is not changed.</p>
         <span className="ph-lib-viewer-actions">
-          {!isVideoItem(item) && <><button type="button" className="ph-lib-action" aria-label="Zoom out" onClick={() => changeZoom(zoom - 0.25)}>−</button><span className="ph-lib-zoom-label" aria-live="polite">{Math.round(zoom * 100)}%</span><button type="button" className="ph-lib-action" aria-label="Zoom in" onClick={() => changeZoom(zoom + 0.25)}>+</button><button type="button" className="ph-lib-action" onClick={() => changeZoom(1)}>Fit</button></>}
+          {isPictureItem(item) && <><button type="button" className="ph-lib-action" aria-label="Zoom out" onClick={() => changeZoom(zoom - 0.25)}>−</button><span className="ph-lib-zoom-label" aria-live="polite">{Math.round(zoom * 100)}%</span><button type="button" className="ph-lib-action" aria-label="Zoom in" onClick={() => changeZoom(zoom + 0.25)}>+</button><button type="button" className="ph-lib-action" onClick={() => changeZoom(1)}>Fit</button></>}
           <button type="button" className="ph-lib-action" onClick={save} disabled={!url}>Save / Share</button>
           <button type="button" className="ph-lib-action ph-lib-danger" onClick={remove} disabled={busy}>Delete</button>
           <button type="button" className="ph-lib-action" onClick={() => setConfirming(false)} disabled={busy}>Cancel</button>

@@ -6,6 +6,8 @@ import { copyText } from "./copyText";
 import { FileEditSession } from "./FileEditSession";
 import { isEditable } from "./fileEditorModel";
 import { pathBase, pathDir, revealInFileManagerLabel } from "./paths";
+import { MediaView } from "./media/MediaView";
+import { mediaKind } from "./media/kinds";
 
 type View = "file" | "changes";
 export function FilePreviewPanel({ root, path, backend, diff, local, paneId, view, onView, onClose, highlightLine = null, onDirtyChange, onSaved }: {
@@ -47,6 +49,7 @@ export function FilePreviewPanel({ root, path, backend, diff, local, paneId, vie
         : !preview ? <p className="muted">Loading preview…</p>
         : preview.kind === "text" ? <><div className="right-files-preview-text-toolbar">{path.toLowerCase().endsWith(".md") && <button aria-pressed={!markdownSource} onClick={() => setMarkdownSource(false)}>Preview</button>}{path.toLowerCase().endsWith(".md") && <button aria-pressed={markdownSource} onClick={() => setMarkdownSource(true)}>Source</button>}</div>{path.toLowerCase().endsWith(".md") && !markdownSource ? <div className="right-files-markdown"><Markdown text={preview.text} onOpen={(target) => void backend.openTarget(target, root, false).catch(() => {})} /></div> : <Lines text={preview.text} highlightLine={highlightLine} />}{preview.truncated && <p className="right-files-truncated muted">Truncated — showing the first 512 KB</p>}</>
         : preview.kind === "image" ? <img className="right-files-image" src={`data:${preview.mime};base64,${preview.data}`} alt={pathBase(path) || "Project image"} />
+        : preview.kind === "media" ? <div className="right-files-media"><MediaView key={path} item={{ kind: mediaKind(path) === "video" ? "video" : "audio", url: `data:${preview.mime};base64,${preview.data}` }} name={pathBase(path)} pinned /></div>
         : <p className="muted">{preview.kind === "binary" ? `Binary file · ${sizeLabel(preview.size)}` : `File is too large to preview · ${sizeLabel(preview.size)}`}{local && <button onClick={() => void backend.openTarget(path, root, false).catch(() => {})}> Open in default app</button>}</p>}
     </div>
   </section>;
