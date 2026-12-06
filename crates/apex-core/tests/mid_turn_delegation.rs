@@ -30,6 +30,10 @@ impl HeldAgent {
         let mut config = ScriptedParticipant::new(id, &[]).config().clone();
         config.access = Access::Full;
         config.backend = Backend::Agent { tool: AgentTool::Codex, model: None };
+        Self::with_config(config)
+    }
+
+    fn with_config(config: ParticipantConfig) -> (Arc<Self>, oneshot::Sender<String>) {
         let (release, reply) = oneshot::channel();
         let (started, request) = oneshot::channel();
         (
@@ -363,4 +367,129 @@ fn round_robin_preserves_its_sequential_turns() {
     release_worker.send("The result passed.".into()).unwrap();
     pool.run_until_stalled();
     assert!(!runtime.busy());
+}
+
+type Copies = Mutex<Vec<(Arc<HeldAgent>, oneshot::Sender<String>)>>;
+
+fn delegate_copying(
+    runtime: &ConcurrentRoom,
+    lead: &HeldAgent,
+    turn: &str,
+    target: &str,
+    assignment: &str,
+    made: &Copies,
+    save: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
+) -> Result<Option<TurnBatch>, String> {
+    let make = |config: ParticipantConfig| -> Result<Arc<dyn Participant>, String> {
+        let (agent, release) = HeldAgent::with_config(config);
+        made.lock().unwrap().push((agent.clone(), release));
+        Ok(agent)
+    };
+    runtime
+        .begin_delegation_with_copies(&lead.config.id, turn, target, assignment, save, &|_| {}, Some(&make))
+        .now_or_never()
+        .expect("admission waited for an active provider call")
+}
+
+#[test]
+fn three_jobs_for_one_agent_run_at_once_on_copies() {
+    let (lead, release_lead) = HeldAgent::new("lead");
+    let (worker, release_worker) = HeldAgent::new("worker");
+    let runtime = room(vec![lead.clone(), worker.clone()], TurnPolicy::Mention, &CheckoutWriteGate::new());
+    let mut pool = LocalPool::new();
+    start_lead(&mut pool, &runtime);
+    let turn = lead.started_request(&mut pool).delegation_turn.unwrap();
+    let made = Copies::default();
+    let notes = Mutex::new(Vec::new());
+    let save = |snapshot: &RoomSnapshot| {
+        notes.lock().unwrap().push(snapshot.transcript.last().unwrap().text.clone());
+        Ok(())
+    };
+    let jobs = ["Build phase one", "Build phase two", "Build phase three"];
+    let batches: Vec<_> = jobs
+        .iter()
+        .map(|job| delegate_copying(&runtime, &lead, &turn, "@worker", job, &made, &save).unwrap().unwrap())
+        .collect();
+    // The same job again, to the original or a copy, is a no-op.
+    assert!(delegate_copying(&runtime, &lead, &turn, "@worker", jobs[1], &made, &save).unwrap().is_none());
+    assert!(delegate_copying(&runtime, &lead, &turn, "@worker-2", jobs[1], &made, &save).unwrap().is_none());
+    assert_eq!(made.lock().unwrap().len(), 2);
+    {
+        let notes = notes.lock().unwrap();
+        assert_eq!(notes.len(), 3);
+        assert!(notes[0].starts_with("lead assigned @worker:"), "{}", notes[0]);
+        assert!(notes[1].starts_with("lead assigned @worker-2 (a copy of worker):"), "{}", notes[1]);
+        assert!(notes[2].starts_with("lead assigned @worker-3 (a copy of worker):"), "{}", notes[2]);
+    }
+    {
+        let shared = runtime.room();
+        let room = shared.try_lock().unwrap();
+        for (copy, _) in made.lock().unwrap().iter() {
+            assert_eq!(room.copy_of(&copy.config.id), Some(&worker.config.id));
+            assert_eq!(copy.config.access, Access::Full);
+        }
+        let saved = room.snapshot();
+        assert_eq!(saved.agent_copies.len(), 2);
+    }
+    for batch in batches {
+        start(&mut pool, &runtime, batch);
+    }
+    release_lead.send("Assigned.".into()).unwrap();
+    pool.run_until_stalled();
+    // All three are in their provider calls at once, each in its own folder.
+    check_assignment(&mut pool, &worker, jobs[0], jobs[1]);
+    let copies: Vec<_> = std::mem::take(&mut *made.lock().unwrap());
+    check_assignment(&mut pool, &copies[0].0, jobs[1], jobs[2]);
+    check_assignment(&mut pool, &copies[1].0, jobs[2], jobs[0]);
+
+    // Stop on one copy leaves the original and the other copy running.
+    runtime.stop(Some(&copies[0].0.config.id));
+    let mut copies = copies.into_iter();
+    let (stopped, first_release) = copies.next().unwrap();
+    let _ = first_release.send("Stopped work.".into());
+    pool.run_until_stalled();
+    assert!(!runtime.participant_slot_busy(&stopped.config.id));
+    assert!(runtime.participant_slot_busy(&worker.config.id));
+    let (other, second_release) = copies.next().unwrap();
+    assert!(runtime.participant_slot_busy(&other.config.id));
+    release_worker.send("Phase one done.".into()).unwrap();
+    second_release.send("Phase three done.".into()).unwrap();
+    pool.run_until_stalled();
+    assert!(!runtime.busy());
+}
+
+#[test]
+fn copies_are_capped_cannot_delegate_and_vanish_when_saving_fails() {
+    let (lead, release_lead) = HeldAgent::new("lead");
+    let (worker, _release_worker) = HeldAgent::new("worker");
+    let runtime = room(vec![lead.clone(), worker.clone()], TurnPolicy::Mention, &CheckoutWriteGate::new());
+    let mut pool = LocalPool::new();
+    start_lead(&mut pool, &runtime);
+    let turn = lead.started_request(&mut pool).delegation_turn.unwrap();
+    let made = Copies::default();
+    let ok = |_: &RoomSnapshot| Ok(());
+    let first = delegate_copying(&runtime, &lead, &turn, "@worker", "job 0", &made, &ok).unwrap().unwrap();
+    // A failed save leaves no copy behind.
+    let failed = delegate_copying(&runtime, &lead, &turn, "@worker", "job x", &made, &|_| Err("save failed".into()));
+    assert!(matches!(failed, Err(message) if message.contains("save failed")));
+    assert!(runtime.room().try_lock().unwrap().agent_copies().is_empty());
+    let mut batches = vec![first];
+    for n in 1..=4 {
+        batches.push(delegate_copying(&runtime, &lead, &turn, "@worker", &format!("job {n}"), &made, &ok).unwrap().unwrap());
+    }
+    let Err(over) = delegate_copying(&runtime, &lead, &turn, "@worker", "job 5", &made, &ok) else { panic!("over the cap") };
+    assert!(over.contains("already has 4 copies"), "{over}");
+    // Without a copy maker, the old refusal stands.
+    assert!(delegate(&runtime, &lead, &turn, "@worker", "job 6", &ok).is_err());
+    // A copy is a leaf: it can't use anyone's turn to assign work.
+    let copy = made.lock().unwrap()[0].0.config.clone();
+    let as_copy = runtime
+        .begin_delegation(&copy.id, &turn, "@lead", "Do it", &ok, &|_| {})
+        .now_or_never()
+        .unwrap();
+    assert!(as_copy.is_err());
+    drop(batches);
+    release_lead.send("Done.".into()).unwrap();
+    runtime.stop(None);
+    pool.run_until_stalled();
 }

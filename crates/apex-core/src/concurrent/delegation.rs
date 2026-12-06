@@ -4,6 +4,10 @@ use super::*;
 
 type Checkout = Arc<Mutex<Option<crate::WriteLease>>>;
 
+/// Builds the provider participant for a planned copy. The host supplies it,
+/// since only the host knows how to start a provider and the machine-wide limit.
+pub type MakeCopy<'a> = dyn Fn(crate::ParticipantConfig) -> Result<Arc<dyn crate::Participant>, String> + Send + Sync + 'a;
+
 /// All accepted children of one original post, across its concurrent speakers.
 /// Host can acknowledge each child after its final checkpoint. Dropping a
 /// child before acknowledgment interrupts the original post.
@@ -118,7 +122,8 @@ impl ConcurrentRoom {
             return None;
         }
         let room = self.room.lock().await;
-        if !room.kind().is_work() || room.configs().len() < 2 {
+        // A copy is a leaf: it never assigns work.
+        if !room.kind().is_work() || room.configs().len() < 2 || room.is_agent_copy(&ticket.id) {
             return None;
         }
         let mut bytes = [0u8; 24];
@@ -166,6 +171,24 @@ impl ConcurrentRoom {
         commit: &(dyn Fn(&crate::RoomSnapshot) -> Result<(), String> + Send + Sync),
         sink: Sink<'_>,
     ) -> Result<Option<TurnBatch>, String> {
+        self.begin_delegation_with_copies(sender, turn, target, assignment, commit, sink, None).await
+    }
+
+    /// As `begin_delegation`, but when the target is busy or already holds a
+    /// different assignment from this turn, `make_copy` builds a temporary copy
+    /// of it (see `crate::agent_copies`) that takes the job instead. The copy
+    /// joins the roster in the same save as the assignment note.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn begin_delegation_with_copies(
+        &self,
+        sender: &ParticipantId,
+        turn: &str,
+        target: &str,
+        assignment: &str,
+        commit: &(dyn Fn(&crate::RoomSnapshot) -> Result<(), String> + Send + Sync),
+        sink: Sink<'_>,
+        make_copy: Option<&MakeCopy<'_>>,
+    ) -> Result<Option<TurnBatch>, String> {
         let mut room = self.room.lock().await;
         self.check_open()?;
         let mut turns = self.delegations.turns.lock().unwrap();
@@ -179,7 +202,7 @@ impl ConcurrentRoom {
         let roster = room.configs();
         let profile = roster
             .iter()
-            .find(|p| &p.id == sender && p.access == Access::Full && p.has_deck_cli())
+            .find(|p| &p.id == sender && p.access == Access::Full && p.has_deck_cli() && !room.is_agent_copy(&p.id))
             .ok_or("Delegation requires a Full-access coding agent.")?;
         if room.plan_handle().load(Ordering::SeqCst)
             || room.options().policy == TurnPolicy::RoundRobin
@@ -196,7 +219,7 @@ impl ConcurrentRoom {
         let mut matches = roster.iter().filter(|p| {
             crate::mention_for(p) == handle || (!target.starts_with('@') && p.id.as_str() == target)
         });
-        let recipient = matches.next().ok_or("Unknown participant in this thread.")?;
+        let recipient = matches.next().ok_or("Unknown participant in this thread.")?.clone();
         if matches.next().is_some() {
             return Err("That participant name is ambiguous. Use an exact @mention.".into());
         }
@@ -207,12 +230,14 @@ impl ConcurrentRoom {
         if assignment.is_empty() || assignment.len() > 16_384 {
             return Err("Give the participant a short, nonempty assignment (up to 16384 bytes).".into());
         }
-        if let Some(previous) = active.assigned.get(&recipient.id) {
-            return if previous == assignment {
-                Ok(None)
-            } else {
-                Err("This participant already has a different assignment from this turn.".into())
-            };
+        // The same job sent again, to the original or any of its copies, is a no-op.
+        let family = |id: &ParticipantId| id == &recipient.id || room.copy_of(id) == Some(&recipient.id);
+        if active.assigned.iter().any(|(id, previous)| family(id) && previous == assignment) {
+            return Ok(None);
+        }
+        let can_copy = make_copy.is_some() && !room.is_agent_copy(&recipient.id);
+        if active.assigned.contains_key(&recipient.id) && !can_copy {
+            return Err("This participant already has a different assignment from this turn.".into());
         }
         if room.named_only(&recipient.id) {
             return Err("Only the user can call this participant.".into());
@@ -227,12 +252,39 @@ impl ConcurrentRoom {
         if active.roster_generations.get(&recipient.id) != Some(&generation) {
             return Err("This participant was stopped or added after the sender's turn began.".into());
         }
-        let note = format!(
-            "{} assigned @{}:\n{assignment}",
-            profile.display_name,
-            crate::mention_for(recipient)
-        );
+        // Busy, or already given another job this turn: a copy takes it.
+        let original = recipient.clone();
+        let mut recipient = recipient;
+        let mut generation = generation;
+        let mut copied = false;
+        if can_copy && (active.assigned.contains_key(&recipient.id) || self.participant_slot_busy(&recipient.id)) {
+            let config = crate::agent_copies::plan_copy(&room, &recipient.id, None)?;
+            let participant = make_copy.unwrap()(config)?;
+            let config = participant.config().clone();
+            if !room.add_agent_copy(participant, &original.id) {
+                return Err("Deck couldn't add the copy to this thread.".into());
+            }
+            generation = self.slot(&config.id).generation.load(Ordering::SeqCst);
+            recipient = config;
+            copied = true;
+        }
+        let note = if copied {
+            format!(
+                "{} assigned @{} (a copy of {}):\n{assignment}",
+                profile.display_name,
+                crate::mention_for(&recipient),
+                original.display_name
+            )
+        } else {
+            format!("{} assigned @{}:\n{assignment}", profile.display_name, crate::mention_for(&recipient))
+        };
+        let undo = |room: &mut crate::Room| {
+            if copied {
+                room.remove_participant(&recipient.id);
+            }
+        };
         let id = recipient.id.clone();
+        let roster = room.configs();
         // Reserve before the durable append. If saving fails, the unstarted
         // batch drops and the participant slot and room reservation are released.
         let mut batch = self.batch(
@@ -243,18 +295,27 @@ impl ConcurrentRoom {
             active.answers,
         );
         if batch.tickets[0].previous.clone().now_or_never().is_none() {
+            drop(batch);
+            undo(&mut room);
             return Err("This participant is already working or queued.".into());
         }
         // A Stop racing the persist must invalidate this original ticket even if
         // the slot generation advanced between validation and reservation.
         batch.tickets[0].generation = generation;
-        let message = room.accept_post(
+        let message = match room.accept_post(
             Speaker::Bot(ParticipantId::new("deck")),
             &note,
             vec![id.clone()],
             true,
             commit,
-        )?;
+        ) {
+            Ok(message) => message,
+            Err(error) => {
+                drop(batch);
+                undo(&mut room);
+                return Err(error);
+            }
+        };
         batch.input_cutoff = Some(active.input_cutoff);
         batch.hop_seqs.push(message.seq);
         batch.assignment = Some(DelegatedAssignment {
@@ -267,6 +328,9 @@ impl ConcurrentRoom {
         batch.generated_ui = active.generated_ui;
         active.assigned.insert(id, assignment.to_owned());
         drop(turns);
+        if copied {
+            sink(RoomEvent::ParticipantsChanged { participants: room.configs() });
+        }
         sink(RoomEvent::MessageAdded { message });
         Ok(Some(batch))
     }

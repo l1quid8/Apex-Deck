@@ -10,6 +10,7 @@
 //! live in `apex-adapters`.
 
 mod approval;
+pub mod agent_copies;
 mod print_scope;
 pub use print_scope::PrintScope;
 pub mod concurrent;
@@ -28,7 +29,7 @@ pub mod work_steps;
 pub mod plan_steps;
 pub use plan_steps::{plan_steps, PlanRun, PlanRunState, PlanRunStep, PlanStep, PlanStepState};
 
-pub use concurrent::{copy_turn_line, read_only_line, shared_folder_line, task_turn_line, ConcurrentRoom, CopyGrant, CopyProvider, TurnBatch, TurnStartHook, TurnLifecycleHook};
+pub use concurrent::{copy_turn_line, read_only_line, shared_folder_line, task_turn_line, ConcurrentRoom, CopyGrant, CopyProvider, MakeCopy, TurnBatch, TurnStartHook, TurnLifecycleHook};
 pub use approval::{ActionKind, AllowedRule, ApprovalDesk, Approver, Decision, FileChange, NoApprover, PlanAnswer, ProposedAction};
 pub use mention::{mention_clash, mention_for, mentioned_words, mentions_handle, names, parse_mentions, MentionTarget};
 pub use participant::{

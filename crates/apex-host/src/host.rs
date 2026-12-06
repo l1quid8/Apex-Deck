@@ -172,6 +172,9 @@ pub(crate) mod participant_holds;
 
 mod pr_watch_runtime;
 
+#[path = "agent_instances.rs"]
+mod agent_instances;
+
 pub(crate) enum ClientTurn {
     Normal,
     Decision,
@@ -1564,6 +1567,11 @@ impl Host {
         for run in settled_plan_runs {
             self.emit(HostEvent::Room { room: id.clone(), event: RoomEvent::PlanRun { run }, recovery_seq: None });
         }
+        // After a restart, copies with no open work left go.
+        if !snapshot.agent_copies.is_empty() {
+            let (host, room) = (Arc::clone(self), id.clone());
+            self.runtime.spawn(async move { host.sweep_agent_copies(&room).await });
+        }
         Ok(snapshot)
     }
 
@@ -1766,6 +1774,14 @@ impl Host {
             return;
         };
         let sha = receipt.head.clone();
+        // A copy never passes review for its own original or a sibling copy.
+        if kind == Marker::ReviewPassed {
+            let builder = self.thread_git.get(id).ok().flatten().filter(|w| w.head == sha).map(|w| w.builder);
+            if builder.is_some_and(|b| b != by.id.as_str() && Self::agent_family(handle, &b) == Self::agent_family(handle, by.id.as_str())) {
+                self.deck_note_later(id, format!("{}'s review receipt for commit {short} wasn't counted: a copy can't review work by its own original or another copy of it.", by.display_name));
+                return;
+            }
+        }
         // A merge the person approved for one commit, branch and folder doesn't carry over to another.
         let approved = self.thread_git.get(id).ok().flatten().filter(|w| w.pending() && w.relayed_by.is_some());
         let outcome = self.thread_git.record_commit(id, &self.paths.data, by, &receipt, seq);
@@ -1927,6 +1943,8 @@ impl Host {
         self.refuse_moved_chat(id)?;
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
         self.prepare_post_context(id, handle, text, targets.as_deref()).await?;
+        let copies = self.add_requested_copies(id, handle, text).await?;
+        let targets = targets.map(|mut t| { t.extend(copies.iter().cloned()); t });
         let (had_prior_human_prompt, participants) = {
             let room = handle.room.lock().await;
             let transcript = room.transcript();
@@ -1948,7 +1966,11 @@ impl Host {
                 }
                 self.publish_committed_post(id, handle, event)
             },
-        ).await?;
+        ).await;
+        let batch = match batch {
+            Ok(batch) => batch,
+            Err(why) => { self.forget_agent_copies(id, handle, &copies).await; return Err(why); }
+        };
         if let Some(human_message) = added_human.into_inner().unwrap() {
             crate::thread_titles::on_human_message(self, id, &human_message, had_prior_human_prompt, participants, preferred_targets);
         }
@@ -2031,6 +2053,7 @@ impl Host {
         if let Some(completion) = completion {
             let _ = completion.send(result.clone());
         }
+        self.sweep_agent_copies(id).await;
         result
     }
 
@@ -2211,6 +2234,7 @@ impl Host {
             if handle.deleted.load(Ordering::SeqCst) { return Err("This chat was deleted".into()); }
             let mut saved = checkpoint.clone();
             saved.snapshot.participants = participants.clone();
+            saved.snapshot.agent_copies = room.agent_copies().clone();
             saved.snapshot.untagged_responders = room.untagged_responders();
             saved.snapshot.import_profiles = room.import_profiles().clone();
             self.store.save_room(id, &saved)?;
@@ -2270,11 +2294,13 @@ impl Host {
             }
             self.runner_changed(&id);
         }
+        let copies = if known { Vec::new() } else { self.add_requested_copies(&id, &handle, &text).await? };
+        let targets = targets.map(|mut t| { t.extend(copies.iter().cloned()); t });
         let preferred_targets = targets.clone().unwrap_or_default();
         let added_human: Mutex<Option<apex_core::Message>> = Mutex::new(None);
         // Acceptance already committed this event. Publishing it must not do
         // a second fallible save and abandon an accepted batch before launch.
-        let (batch, record) = handle.runtime.begin_client_post_keeping_default(&text, targets, request_id.clone(), voice, hops, keep_default, &|snapshot| { check()?; self.commit_client_snapshot(&id, &handle, snapshot) }, &|event| {
+        let admitted = handle.runtime.begin_client_post_keeping_default(&text, targets, request_id.clone(), voice, hops, keep_default, &|snapshot| { check()?; self.commit_client_snapshot(&id, &handle, snapshot) }, &|event| {
             if let RoomEvent::MessageAdded { message } = &event {
                 update_chat_message_meta(&self.store, &id, handle.checkpoint.lock().unwrap().snapshot.kind.is_chat(), message);
                 if matches!(message.speaker, apex_core::Speaker::Human) {
@@ -2285,7 +2311,11 @@ impl Host {
         }).await
             // A move to a Work thread closes this handle between the check
             // above and acceptance; say where the chat went, not "reopen".
-            .map_err(|why| if known { why } else { self.refuse_moved_chat(&id).err().unwrap_or(why) })?;
+            .map_err(|why| if known { why } else { self.refuse_moved_chat(&id).err().unwrap_or(why) });
+        let (batch, record) = match admitted {
+            Ok(admitted) => admitted,
+            Err(why) => { self.forget_agent_copies(&id, &handle, &copies).await; return Err(why); }
+        };
         drop(runner_guard);
         if !known {
             if let Some(human_message) = added_human.into_inner().unwrap() {
@@ -3158,9 +3188,12 @@ impl Host {
         if room.participant_holds().get(&participant).is_some_and(|hold| !hold.queue.is_empty()) {
             return Err("Deliver or remove this participant's held messages before removing them.".into());
         }
-        self.computer.revoke(Some(&id),Some(participant.as_str()));
-        room.remove_participant(&participant);
-        self.tool_inventory.clear_room_agent(&id, participant.as_str());
+        let copies = self.copies_leaving_with(&handle, &room, &participant)?;
+        for gone in copies.iter().chain(std::iter::once(&participant)) {
+            self.computer.revoke(Some(&id),Some(gone.as_str()));
+            room.remove_participant(gone);
+            self.tool_inventory.clear_room_agent(&id, gone.as_str());
+        }
         self.commit_removal(&id, &handle, &room)?;
         Ok(())
     }
@@ -4297,14 +4330,27 @@ impl Host {
         )) {
             return Err("A runner owns this thread".into());
         }
-        let batch = handle.runtime.begin_delegation(
+        let kind = handle.checkpoint.lock().unwrap().snapshot.kind;
+        let here = handle.checkpoint.lock().unwrap().snapshot.agent_copies.len();
+        let make_copy = |config: ParticipantConfig| self.build_agent_copy(&room, kind, &handle.context, here, config);
+        let batch = handle.runtime.begin_delegation_with_copies(
             &ParticipantId::new(bot), &turn, &target, &assignment,
             &|snapshot| self.commit_client_snapshot(&room, &handle, snapshot),
             &|event| self.publish_committed_post(&room, &handle, event),
+            Some(&make_copy),
         ).await?;
         if let Some(batch) = batch {
+            // Name the copy that took the job when the target was busy.
+            let snapshot = handle.checkpoint.lock().unwrap().snapshot.clone();
+            let taken = batch.recipients().into_iter().next()
+                .filter(|id| snapshot.agent_copies.contains_key(id))
+                .and_then(|id| {
+                    let copy = snapshot.participants.iter().find(|p| p.id == id)?;
+                    let original = snapshot.participants.iter().find(|p| Some(&p.id) == snapshot.agent_copies.get(&id))?;
+                    Some(format!("@{} (a copy of {})", apex_core::mention_for(copy), original.display_name))
+                });
             self.run_batch_in_background(room, handle.clone(), batch);
-            Ok(format!("Assignment accepted for {target}. You can continue your work."))
+            Ok(format!("Assignment accepted for {}. You can continue your work.", taken.unwrap_or(target)))
         } else {
             Ok(format!("This assignment was already accepted for {target}."))
         }

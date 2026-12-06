@@ -808,6 +808,11 @@ export type RoomOptions = {
 };
 
 export type RoomSnapshot = {
+  /**
+   * Temporary agent copies in this thread: copy id to the original's id.
+   * Older builds ignore it and show a copy as an ordinary agent.
+   */
+  agentCopies?: Record<string, ParticipantId>;
   /** What the person chose "Always allow" for. A fork starts without it. */
   allowed?: Array<AllowedRule>;
   /** Where the folder stood when the chat began, as the app recorded it. Opaque to the room. */
