@@ -123,7 +123,8 @@ export interface PillValue {
 
 export type RoomOptions = Required<Wire.RoomOptions>;
 
-export interface DiffFile { path: string; added: number; removed: number; patch: string; by: string[] }
+/** `patchOmitted`: the diff was too large to send, so `patch` is only its header. */
+export interface DiffFile { path: string; added: number; removed: number; patch: string; by: string[]; patchOmitted?: boolean }
 export interface RevertFile { path: string; delete: boolean; conflict: boolean }
 export interface SideEffect { seq: number; by: string; command: string }
 /** What going back to a message would do to the folder. */

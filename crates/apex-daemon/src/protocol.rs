@@ -313,6 +313,8 @@ pub fn lines_up_to<R: AsyncRead, W: AsyncWrite>(reader: R, writer: W, max: usize
 struct Reply {
     after: u64,
     id: u64,
+    /// The command it answers, so a reply too large to send can say which.
+    cmd: String,
     result: Result<Value, String>,
 }
 
@@ -403,9 +405,25 @@ fn fit(frame: String, max: usize) -> Option<String> {
         return Some(frame);
     }
     let id = serde_json::from_str::<Value>(&frame).ok().and_then(|v| v.get("id").and_then(Value::as_u64));
-    let mb = |n: usize| format!("{:.1} MB", n as f64 / (1024.0 * 1024.0));
-    eprintln!("apex-daemon: {} of {} not sent; the connection takes {} at most", id.map_or("a frame".into(), |id| format!("the reply to request {id}")), mb(frame.len()), mb(max));
-    id.map(|id| refusal(json!(id), format!("This reply is too large to send over this connection ({}; the limit is {}).", mb(frame.len()), mb(max))))
+    match id {
+        Some(id) => Some(too_large(id, None, frame.len(), max)),
+        None => {
+            eprintln!("apex-daemon: a frame of {} not sent; the connection takes {} at most", mb(frame.len()), mb(max));
+            None
+        }
+    }
+}
+
+fn mb(n: usize) -> String {
+    format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
+}
+
+/// The refusal sent instead of a reply of `len` bytes, logged with the
+/// command it answers so the next one can be traced to its cause.
+fn too_large(id: u64, cmd: Option<&str>, len: usize, max: usize) -> String {
+    let named = cmd.map_or(String::new(), |cmd| format!(" ({cmd})"));
+    eprintln!("apex-daemon: the reply to request {id}{named} of {} not sent; the connection takes {} at most", mb(len), mb(max));
+    refusal(json!(id), format!("This reply{named} is too large to send over this connection ({}; the limit is {}).", mb(len), mb(max)))
 }
 
 /// The frame for `reply` as this session may have it right now.
@@ -413,10 +431,12 @@ fn reply_frame(guard: &Option<Guard>, reply: Reply) -> Result<String, Stop> {
     if let Some(guard) = guard {
         guard.device().ok_or(Stop::Revoked)?;
     }
-    match reply.result {
-        Err(why) => Ok(refusal(json!(reply.id), why)),
-        Ok(value) => Ok(json!({ "id": reply.id, "ok": value }).to_string()),
-    }
+    let frame = match reply.result {
+        Err(why) => refusal(json!(reply.id), why),
+        Ok(value) => json!({ "id": reply.id, "ok": value }).to_string(),
+    };
+    let max = if guard.is_some() { DEVICE_MAX_FRAME } else { MAX_FRAME };
+    Ok(if frame.len() > max { too_large(reply.id, Some(&reply.cmd), frame.len(), max) } else { frame })
 }
 
 /// Whether an event goes to this session: always for local and token
@@ -1021,6 +1041,7 @@ fn run(daemon: Arc<Daemon>, id: u64, command: Command, context: CommandContext, 
     // Every log line written while the command runs ends in `cmd=… room=…`.
     let span = tracing::info_span!("cmd", cmd = %context.cmd, room = tracing::field::Empty);
     if let Some(room) = &context.room { span.record("room", room.as_str()); }
+    let cmd = context.cmd;
     let admission = host.maintenance.enter();
     let task = {
         let host = Arc::clone(&host);
@@ -1042,7 +1063,7 @@ fn run(daemon: Arc<Daemon>, id: u64, command: Command, context: CommandContext, 
             Ok(result) => result,
             Err(_) => Err("the command failed unexpectedly".to_string()),
         };
-        let _ = replies.send(Reply { after: host.events().last_seq(), id, result });
+        let _ = replies.send(Reply { after: host.events().last_seq(), id, cmd, result });
     });
 }
 
@@ -2195,7 +2216,7 @@ mod tests {
             id: phone.clone(),
             revokes: daemon.devices.subscribe(),
         });
-        let reply = Reply { after: 0, id: 7, result: Ok(json!({ "secret": true })) };
+        let reply = Reply { after: 0, id: 7, cmd: "git_status".into(), result: Ok(json!({ "secret": true })) };
         daemon.devices.revoke(&phone).unwrap();
         assert!(matches!(reply_frame(&guard, reply), Err(Stop::Revoked)));
 
@@ -2556,5 +2577,15 @@ mod tests {
         assert!(refused["err"].as_str().unwrap().contains("too large"));
         assert_eq!(fit(format!("{{\"seq\":3,\"event\":\"pty\",\"payload\":\"{}\"}}", "x".repeat(200)), 150), None);
         assert_eq!(fit(format!("{{\"id\":null,\"err\":\"{}\"}}", "x".repeat(200)), 150), None);
+    }
+
+    #[test]
+    fn a_reply_too_large_for_a_device_names_its_command() {
+        let reply = |len: usize| Reply { after: 0, id: 9, cmd: "git_status".into(), result: Ok(json!("x".repeat(len))) };
+        let refused: Value = serde_json::from_str(&reply_frame(&None, reply(MAX_FRAME)).ok().unwrap()).unwrap();
+        assert_eq!(refused["id"], 9);
+        assert_eq!(refused["err"], "This reply (git_status) is too large to send over this connection (32.0 MB; the limit is 32.0 MB).");
+        let sent: Value = serde_json::from_str(&reply_frame(&None, reply(DEVICE_MAX_FRAME)).ok().unwrap()).unwrap();
+        assert_eq!(sent["ok"].as_str().map(str::len), Some(DEVICE_MAX_FRAME));
     }
 }

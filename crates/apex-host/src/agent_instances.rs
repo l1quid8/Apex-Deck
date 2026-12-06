@@ -13,12 +13,61 @@ use std::collections::HashSet;
 /// Copies existing at once on this machine, across every open thread.
 pub(crate) const MAX_COPIES_PER_MACHINE: usize = 8;
 
-/// This module's state on the host: copies started for a message that isn't
-/// admitted yet. Until admission reserves their turn they have no busy slot,
-/// so the sweep would otherwise take them back in that gap.
+/// The settings key for this machine's copy preference (src/AgentCopiesControl.tsx).
+pub(crate) const SETTING: &str = "agentCopies";
+
+/// Whether new copies may start on this machine, and how many each agent may
+/// have in one thread. Saved in settings.json as
+/// `{"agentCopies": {"enabled": true, "maxPerAgent": 4}}`. Turning copies off
+/// stops only new ones; copies already working finish or are dismissed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CopyPolicy {
+    pub(crate) enabled: bool,
+    pub(crate) max_per_agent: usize,
+}
+
+impl Default for CopyPolicy {
+    fn default() -> Self { Self { enabled: true, max_per_agent: apex_core::agent_copies::MAX_COPIES_PER_AGENT } }
+}
+
+impl CopyPolicy {
+    /// Read from saved settings; anything missing or out of range falls back.
+    pub(crate) fn from_settings(settings: Option<&serde_json::Value>) -> Self {
+        let saved = settings.and_then(|s| s.get(SETTING));
+        let default = Self::default();
+        let enabled = saved.and_then(|s| s.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(default.enabled);
+        let max_per_agent = saved.and_then(|s| s.get("maxPerAgent")).and_then(|v| v.as_u64())
+            .filter(|n| (1..=apex_core::agent_copies::MAX_COPIES_PER_AGENT as u64).contains(n))
+            .map(|n| n as usize).unwrap_or(default.max_per_agent);
+        Self { enabled, max_per_agent }
+    }
+
+    pub(crate) fn to_value(self) -> serde_json::Value {
+        serde_json::json!({ "enabled": self.enabled, "maxPerAgent": self.max_per_agent })
+    }
+}
+
+/// This module's state on the host: the machine's copy policy, and copies
+/// started for a message that isn't admitted yet. Until admission reserves
+/// their turn they have no busy slot, so the sweep would otherwise take them
+/// back in that gap.
 #[derive(Default)]
 pub(crate) struct AgentInstances {
     admitting: Arc<Mutex<HashSet<(String, ParticipantId)>>>,
+    policy: Mutex<CopyPolicy>,
+}
+
+impl AgentInstances {
+    pub(crate) fn new(settings: Option<&serde_json::Value>) -> Self {
+        Self { policy: Mutex::new(CopyPolicy::from_settings(settings)), ..Default::default() }
+    }
+
+    pub(crate) fn policy(&self) -> CopyPolicy { *self.policy.lock().unwrap() }
+
+    /// Follow a settings save, whichever client made it.
+    pub(crate) fn follow_settings(&self, settings: &serde_json::Value) {
+        *self.policy.lock().unwrap() = CopyPolicy::from_settings(Some(settings));
+    }
 }
 
 /// Copies a message started, kept from the sweep until this is dropped
@@ -43,6 +92,20 @@ impl Drop for NewCopies {
 }
 
 impl Host {
+    /// Turn new copies on or off and set the per-agent limit (1 to 4), without
+    /// overwriting other clients' settings.
+    pub fn settings_agent_copies_set(&self, enabled: bool, max_per_agent: usize) -> Result<serde_json::Value, String> {
+        if !(1..=apex_core::agent_copies::MAX_COPIES_PER_AGENT).contains(&max_per_agent) {
+            return Err(format!("Choose 1 to {} copies per agent.", apex_core::agent_copies::MAX_COPIES_PER_AGENT));
+        }
+        let policy = CopyPolicy { enabled, max_per_agent };
+        let _write = self.settings_write.lock().unwrap();
+        let mut settings = self.settings_load()?.unwrap_or_else(|| serde_json::json!({}));
+        settings[SETTING] = policy.to_value();
+        self.save_settings_locked(settings)?;
+        Ok(policy.to_value())
+    }
+
     /// Copies in every open thread except `except`, whose count the caller
     /// reads under its own room lock.
     fn copies_elsewhere(&self, except: &str) -> usize {
@@ -88,10 +151,14 @@ impl Host {
         if !room.kind().is_work() {
             return Ok(NewCopies::default());
         }
+        let policy = self.agent_instances.policy();
+        if !policy.enabled && !apex_core::agent_copies::requested_originals(&room, text).is_empty() {
+            return Err("Agent copies are off on this machine. Turn them on in Settings.".into());
+        }
         let mut added = Vec::new();
         for word in apex_core::mentioned_words(text) {
             let Some((original, number)) = apex_core::agent_copies::requested_copy(&room, &word) else { continue };
-            let planned = apex_core::agent_copies::plan_copy(&room, &original, Some(number))
+            let planned = apex_core::agent_copies::plan_copy_limited(&room, &original, Some(number), policy.max_per_agent)
                 .and_then(|config| self.build_agent_copy(id, room.kind(), &handle.context, room.agent_copies().len(), config));
             let participant = match planned {
                 Ok(participant) => participant,
@@ -164,6 +231,46 @@ impl Host {
         if let Err(why) = self.commit_removal(id, &handle, &room) {
             eprintln!("[apex-deck] could not remove finished agent copies in {id}: {why}");
         }
+    }
+
+    /// The person's ✕ on a copy's row: stop its turn if it is working, then
+    /// take it out of the thread. Its messages stay under its name; its task
+    /// branch, pull request and folders are left exactly as they are, so
+    /// nothing it made is lost. Only copies can be dismissed this way; a
+    /// permanent agent goes through `room_remove_participant`.
+    pub async fn room_dismiss_agent_copy(&self, id: String, copy: ParticipantId) -> Result<(), String> {
+        let handle = self.handle(&id)?;
+        if !handle.checkpoint.lock().unwrap().snapshot.agent_copies.contains_key(&copy) {
+            return Err("Only an agent copy can be dismissed. Remove the agent from the thread instead.".into());
+        }
+        if self.runner_uses_worker(&id, copy.as_str())? {
+            return Err("This copy is working on a run; pause the run first.".into());
+        }
+        // Stop only this copy: unlike Stop on the thread, nothing else pauses.
+        self.command_wake.cancel(&id, Some(copy.as_str()));
+        self.computer.revoke(Some(&id), Some(copy.as_str()));
+        handle.observation_revision.fetch_add(1, Ordering::SeqCst);
+        handle.context.retire_sessions(Some(&copy));
+        handle.runtime.stop(Some(&copy));
+        handle.approvals.reject_for(&copy);
+        // Remove it only after its turn has unwound, so a reply that is still
+        // finishing can't save it back into the roster.
+        let stopping = handle.runtime.wait_for_participant_slot(&copy);
+        let name = || handle.checkpoint.lock().unwrap().snapshot.participants.iter().find(|p| p.id == copy).map(|p| p.display_name.clone()).unwrap_or_else(|| "This copy".into());
+        if tokio::time::timeout(std::time::Duration::from_secs(15), stopping).await.is_err() {
+            return Err(format!("{} is still stopping. Try again in a moment.", name()));
+        }
+        let _action = handle.lock_checkout().await?;
+        let mut room = handle.room.lock().await;
+        // The sweep may already have taken it once its turn ended.
+        if !room.is_agent_copy(&copy) { return Ok(()); }
+        if handle.runtime.participant_slot_busy(&copy) {
+            return Err(format!("{} started another turn. Try again.", name()));
+        }
+        handle.observation_revision.fetch_add(1, Ordering::SeqCst);
+        room.remove_participant(&copy);
+        self.tool_inventory.clear_room_agent(&id, copy.as_str());
+        self.commit_removal(&id, &handle, &room)
     }
 
     /// Removing an agent takes its idle copies with it, and is refused while
@@ -284,6 +391,91 @@ mod tests {
         // Per agent, per thread: four.
         let err = add("a", "@jigga-6").unwrap_err();
         assert!(err.contains("already has 4 copies"), "{err}");
+        host.shutdown(); drop(host); drop(runtime);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn the_copies_setting_is_saved_followed_and_kept_by_whole_saves() {
+        let (host, runtime, data) = host("setting");
+        host.room_create("r".into(), vec![scripted("jigga", &[]), scripted("null", &[])], RoomOptions::default(), None).unwrap();
+        let handle = host.handle("r").unwrap();
+        assert_eq!(host.agent_instances.policy(), CopyPolicy::default());
+        assert!(host.settings_agent_copies_set(true, 0).is_err());
+        assert!(host.settings_agent_copies_set(true, 5).is_err());
+        assert_eq!(host.settings_agent_copies_set(true, 1).unwrap(), serde_json::json!({"enabled": true, "maxPerAgent": 1}));
+        runtime.block_on(host.add_requested_copies("r", &handle, "@jigga-2")).unwrap();
+        let err = runtime.block_on(host.add_requested_copies("r", &handle, "@jigga-3")).unwrap_err();
+        assert!(err.contains("already has 1 copy"), "{err}");
+        // A whole-file save from a client that doesn't know the key keeps it.
+        host.settings_save(serde_json::json!({"theme": "dark"})).unwrap();
+        assert_eq!(host.settings_load().unwrap().unwrap()[SETTING]["maxPerAgent"], 1);
+        host.settings_agent_copies_set(false, 4).unwrap();
+        let err = runtime.block_on(host.add_requested_copies("r", &handle, "@null-2")).unwrap_err();
+        assert!(err.contains("off on this machine"), "{err}");
+        assert_eq!(roster(&host, "r"), vec!["jigga", "null", "jigga 2"], "off stops new copies, not running ones");
+        // A plain message still goes through while copies are off.
+        assert!(runtime.block_on(host.add_requested_copies("r", &handle, "@null hi")).unwrap().ids.is_empty());
+        drop(handle);
+        host.shutdown(); drop(host);
+        let again = Host::new(HostPaths { data: data.clone(), downloads: None }, runtime.handle().clone());
+        assert_eq!(again.agent_instances.policy(), CopyPolicy { enabled: false, max_per_agent: 4 }, "read back on start");
+        again.shutdown(); drop(again); drop(runtime);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn dismissing_a_copy_keeps_its_branch_and_refuses_permanent_agents() {
+        let (host, runtime, data) = host("dismiss");
+        let repo = crate::task_branches::fixture::Repo::new();
+        host.room_create("r".into(), vec![scripted("jigga", &[]), scripted("null", &[])], RoomOptions::default(), None).unwrap();
+        let handle = host.handle("r").unwrap();
+        let copy = runtime.block_on(host.add_requested_copies("r", &handle, "@jigga-2")).unwrap().ids[0].clone();
+        host.task_branches.start(&host.paths.data, repo.root(), None, "r", copy.as_str(), "feat/copy-job").unwrap();
+        let err = runtime.block_on(host.room_dismiss_agent_copy("r".into(), ParticipantId::new("jigga"))).unwrap_err();
+        assert!(err.contains("Only an agent copy"), "{err}");
+        runtime.block_on(host.room_dismiss_agent_copy("r".into(), copy.clone())).unwrap();
+        assert_eq!(roster(&host, "r"), vec!["jigga", "null"]);
+        assert!(handle.checkpoint.lock().unwrap().snapshot.agent_copies.is_empty());
+        let branch = host.task_branches.get("r", copy.as_str()).unwrap().expect("the branch stays");
+        assert_eq!(branch.branch, "feat/copy-job");
+        assert!(branch.path.exists(), "its folder stays");
+        drop(handle);
+        host.shutdown(); drop(host); drop(runtime);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_working_copy_is_stopped_then_dismissed_and_does_not_come_back() {
+        let (host, runtime, data) = host("dismiss-busy");
+        host.room_create("r".into(), vec![scripted("jigga", &[]), scripted("null", &[])], RoomOptions::default(), None).unwrap();
+        let handle = host.handle("r").unwrap();
+        let mut config = scripted("jigga", &[]);
+        config.backend = apex_core::Backend::Cli { program: "/bin/sh".into(), args: vec!["-c".into(), "sleep 30".into()] };
+        let room = handle.room.clone();
+        runtime.block_on(async {
+            let mut room = room.lock().await;
+            let copy = apex_core::agent_copies::plan_copy(&room, &ParticipantId::new("jigga"), None).unwrap();
+            let copy = ParticipantConfig { backend: config.backend.clone(), ..copy };
+            let participant = apex_adapters::participant_for_room(room.kind(), copy, &handle.context);
+            assert!(room.add_agent_copy(participant, &ParticipantId::new("jigga")));
+            host.commit_roster("r", &handle, &room).unwrap();
+        });
+        let copy = handle.checkpoint.lock().unwrap().snapshot.agent_copies.keys().next().unwrap().clone();
+        let posting = { let host = host.clone(); runtime.spawn(async move { host.room_post("r".into(), "@jigga-2 wait".into()).await }) };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !handle.runtime.participant_slot_busy(&copy) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(handle.runtime.participant_slot_busy(&copy), "the copy is working");
+        runtime.block_on(host.room_dismiss_agent_copy("r".into(), copy.clone())).unwrap();
+        let _ = runtime.block_on(posting);
+        runtime.block_on(host.sweep_agent_copies("r"));
+        let snapshot = handle.checkpoint.lock().unwrap().snapshot.clone();
+        assert!(snapshot.participants.iter().all(|p| p.id != copy), "not saved back after its turn unwound");
+        assert!(snapshot.agent_copies.is_empty());
+        drop(handle);
         host.shutdown(); drop(host); drop(runtime);
         let _ = std::fs::remove_dir_all(data);
     }

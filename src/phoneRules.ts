@@ -304,7 +304,7 @@ export async function postRouted(
 }
 
 /** The bots to offer while an @name is typed at the caret, @all first; null when no @ is being typed. `handle` is what picking one writes. */
-export function mentionPicks(text: string, caret: number, people: { id: string; display_name: string }[]): { trigger: Trigger; picks: { id: string; label: string; detail: string; handle: string }[] } | null {
+export function mentionPicks(text: string, caret: number, people: ReadonlyArray<{ id: string; display_name: string; mention?: string }>): { trigger: Trigger; picks: { id: string; label: string; detail: string; handle: string }[] } | null {
   const trigger = findTrigger(text, caret);
   if (trigger?.kind !== "mention") return null;
   const picks = menuItems(trigger, people).flatMap((item) => item.kind === "mention" ? [{ id: item.id, label: item.label, detail: item.detail, handle: item.label.slice(1) }] : []);

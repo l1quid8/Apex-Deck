@@ -361,6 +361,7 @@ impl Host {
             );
         }
         let store = Store::new(paths.data.join("saved-chats-v1"));
+        let agent_instances = agent_instances::AgentInstances::new(store.settings().ok().flatten().as_ref());
         store.interrupt_client_messages()?;
         store.settle_promotes()?;
         let snapshots = Arc::new(checkpoints::Snapshots::new(paths.data.join("snapshots")));
@@ -424,7 +425,7 @@ impl Host {
             steps: Default::default(),
             phone,
             fold_queue,
-            runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(), agent_instances: Default::default(),
+            runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(), agent_instances,
         });
 
         let _ = host.me.set(Arc::downgrade(&host));
@@ -3836,7 +3837,7 @@ impl Host {
     pub fn settings_save(&self, mut settings: serde_json::Value) -> Result<(), String> {
         let _write = self.settings_write.lock().unwrap();
         // Machine preferences an older client does not know are kept, not dropped.
-        for key in ["apexCodeMode", crate::reply_suggestions::SETTING] {
+        for key in ["apexCodeMode", crate::reply_suggestions::SETTING, agent_instances::SETTING] {
             if settings.is_object() && settings.get(key).is_none() {
                 if let Some(kept) = self.settings_load()?.and_then(|s| s.get(key).cloned()) {
                     settings[key] = kept;
@@ -3879,6 +3880,7 @@ impl Host {
         let settings = settings.to_value();
         self.store.save_settings(&settings)?;
         self.reply_suggestions.set_mode(crate::reply_suggestions::Mode::from_settings(Some(&settings)));
+        self.agent_instances.follow_settings(&settings);
         apex_adapters::set_code_mode_enabled(&self.paths.data, settings["apexCodeMode"].as_str() != Some("off"));
         apply_user_identity(&settings);
         // Card guidance stays on across settings saves.
@@ -4361,11 +4363,12 @@ impl Host {
         let kind = handle.checkpoint.lock().unwrap().snapshot.kind;
         let here = handle.checkpoint.lock().unwrap().snapshot.agent_copies.len();
         let make_copy = |config: ParticipantConfig| self.build_agent_copy(&room, kind, &handle.context, here, config);
+        let policy = self.agent_instances.policy();
         let batch = handle.runtime.begin_delegation_with_copies(
             &ParticipantId::new(bot), &turn, &target, &assignment,
             &|snapshot| self.commit_client_snapshot(&room, &handle, snapshot),
             &|event| self.publish_committed_post(&room, &handle, event),
-            Some(&make_copy),
+            policy.enabled.then_some((&make_copy as &apex_core::MakeCopy<'_>, policy.max_per_agent)),
         ).await?;
         if let Some(batch) = batch {
             // Name the copy that took the job when the target was busy.

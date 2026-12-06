@@ -103,7 +103,7 @@ fn one_line(text: &str) -> String {
 fn excerpt(message: &Message, roster: &[ParticipantConfig]) -> String {
     let name = match &message.speaker {
         Speaker::Human => "User",
-        Speaker::Bot(id) => crate::view::display_name(id, roster),
+        Speaker::Bot(id) => &*crate::view::display_name(id, roster),
     };
     let size = message.text.chars().count();
     let body = if message.speaker != Speaker::Human && size > HEAD_CHARS + TAIL_CHARS {
@@ -296,7 +296,7 @@ pub fn journal_text(transcript: &[Message], roster: &[ParticipantConfig]) -> Str
     for m in transcript {
         let name = match &m.speaker {
             Speaker::Human => "User",
-            Speaker::Bot(id) => crate::view::display_name(id, roster),
+            Speaker::Bot(id) => &*crate::view::display_name(id, roster),
         };
         out.push_str(&format!(
             "\n#{} · {}\n",

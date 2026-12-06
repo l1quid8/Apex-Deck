@@ -1376,6 +1376,12 @@ export type Command = {
   cmd: "settings_reply_suggestions_set";
 } | {
   args: {
+    enabled: boolean;
+    maxPerAgent: number;
+  };
+  cmd: "settings_agent_copies_set";
+} | {
+  args: {
     room: string;
   };
   cmd: "artifacts_load";
@@ -2902,6 +2908,12 @@ export type Command = {
     participant: ParticipantId;
   };
   cmd: "room_remove_participant";
+} | {
+  args: {
+    id: string;
+    participant: ParticipantId;
+  };
+  cmd: "room_dismiss_agent_copy";
 } | {
   args: {
     id: string;
@@ -4795,6 +4807,10 @@ export interface Commands {
   room_diff: {
     id: string;
   };
+  room_dismiss_agent_copy: {
+    id: string;
+    participant: ParticipantId;
+  };
   room_forget_allowed: {
     id: string;
     rule: AllowedRule;
@@ -5010,6 +5026,10 @@ export interface Commands {
   };
   session_save_layout: {
     session: unknown;
+  };
+  settings_agent_copies_set: {
+    enabled: boolean;
+    maxPerAgent: number;
   };
   settings_code_mode_set: {
     enabled: boolean;

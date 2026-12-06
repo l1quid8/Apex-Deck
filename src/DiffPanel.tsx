@@ -3,7 +3,7 @@ import { Diff } from "./ApprovalCard";
 import { Avatar } from "./Avatar";
 import { groupDiff } from "./diffGroups";
 import { sameDiffPath } from "./diffPaths";
-import { filesLine, offersSplit, patchLines, reviewPatch, reviewScope, sizeLine, type Reviewer } from "./review";
+import { filesLine, leftOutLine, offersSplit, patchLines, reviewPatch, reviewScope, sizeLine, type Reviewer } from "./review";
 import type { ThreadDiff } from "./types";
 
 interface Props {
@@ -55,6 +55,7 @@ export function DiffPanel({ diff, loading, order, nameOf, colorOf, appearanceOf,
   const askButton = useRef<HTMLButtonElement>(null);
   const askMenu = useRef<HTMLDivElement>(null);
   const patch = reviewPatch(files);
+  const left = leftOutLine(files);
   const lines = patch ? patchLines(patch) : 0;
   const large = offersSplit(lines);
   useEffect(() => {
@@ -98,7 +99,8 @@ export function DiffPanel({ diff, loading, order, nameOf, colorOf, appearanceOf,
       {asking && (
         <div ref={askMenu} className="review-menu" role="dialog" aria-label="Ask for review">
           <p className="review-line">{reviewScope(files)}</p>
-          {!patch && <p className="review-line">There's no patch to send: this thread only knows the edits the models reported.</p>}
+          {!patch && !left && <p className="review-line">There's no patch to send: this thread only knows the edits the models reported.</p>}
+          {left && <p className="review-line">{left}</p>}
           {large && <p className="review-line">{sizeLine(lines)}</p>}
           {large && <label className="review-split"><input type="checkbox" checked={split} onChange={(e) => setSplit(e.target.checked)} /> One file per patch</label>}
           <span className="pane-menu-sep" role="separator" />
@@ -133,7 +135,7 @@ export function DiffPanel({ diff, loading, order, nameOf, colorOf, appearanceOf,
                   <span className="plus">+{file.added}</span> <span className="minus">−{file.removed}</span>
                 </button>
                 <button className="ghost small" onClick={() => onReveal(file.path)}>Show in folder</button>
-                {open === key && (file.patch ? <Diff text={file.patch} /> : <p className="diff-none">Only the reported edit is available for this file.</p>)}
+                {open === key && (file.patchOmitted ? <p className="diff-none">This change is too large to show here.</p> : file.patch ? <Diff text={file.patch} /> : <p className="diff-none">Only the reported edit is available for this file.</p>)}
               </div>
             );
           })}
