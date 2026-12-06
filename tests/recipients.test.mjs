@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { exampleRows, hasMention, mentionTarget, recipientName } from "../src/recipients.ts";
+import { asksOnlyNewCopyOf, exampleRows, hasMention, mentionTarget, recipientName } from "../src/recipients.ts";
 
 const bots = (...ids) => ids.map((id) => ({ id, display_name: id }));
 
@@ -72,4 +72,13 @@ test("a new copy's mention names its original until the host starts the copy", (
   assert.deepEqual(mentionTarget("@negron-2 hi", withCopy), ["negron-copy2-abc123"]);
   // A copy can't have copies.
   assert.deepEqual(mentionTarget("@negron-2-2 hi", withCopy), []);
+});
+
+test("a message only asks for a new copy when it doesn't also name the original", () => {
+  const people = bots("negron", "opussy");
+  assert.equal(asksOnlyNewCopyOf("@negron-2 look", people, "negron"), true);
+  assert.equal(asksOnlyNewCopyOf("@negron @negron-2 look", people, "negron"), false, "the original is named too");
+  assert.equal(asksOnlyNewCopyOf("@all @negron-2 look", people, "negron"), false);
+  assert.equal(asksOnlyNewCopyOf("@negron-2 look", people, "opussy"), false, "another agent's lane");
+  assert.equal(asksOnlyNewCopyOf("look", people, "negron"), false);
 });

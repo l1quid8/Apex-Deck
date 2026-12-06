@@ -101,7 +101,7 @@ import {
   connectionKey, isPaired, withHints, readHostIds, withMacHostIds,
   type DirectMachine, type Machine, type PairedMachine, type MeterRow, type TurnChange, type LinkStatus, type LinkView, type MachineKind,
 } from "../phoneRules";
-import { mentionTarget, recipientName } from "../recipients";
+import { asksOnlyNewCopyOf, mentionTarget, recipientName } from "../recipients";
 import { mentionFor } from "../slug";
 import { ageWords, homeShort, hostTints, noteActive, sidebarSections } from "../sidebarModel";
 import { webSocketConnect } from "../daemon/webSocketLink";
@@ -1762,12 +1762,12 @@ export function PhoneApp() {
       queuedDrafts.current.delete(key);
       return { state: "running" };
     };
+    // This thread's own bots and rule, never another machine's room that shares its id. Offscreen, the last
+    // seen copy still knows the pending @tag its machine hasn't received; with none, the machine decides.
+    const ownRoom = () => { const shown = roomRef.current; return shown?.id === paneId && shown.hostId === hostId ? shown : rostersRef.current.get(queueKey(hostId, paneId)); };
     const queue: ParticipantQueues = new ParticipantQueues(
       async (text) => {
-        const shown = roomRef.current;
-        // This thread's own bots and rule, never another machine's room that shares its id. Offscreen, the last
-        // seen copy still knows the pending @tag its machine hasn't received; with none, the machine decides.
-        const own = shown?.id === paneId && shown.hostId === hostId ? shown : rostersRef.current.get(queueKey(hostId, paneId));
+        const own = ownRoom();
         const sticky = own ? queuedSticky(text, own.participants, own.policy, queue.items) : null;
         return sticky ?? backend().roomTargets(paneId, text);
       },
@@ -1788,6 +1788,7 @@ export function PhoneApp() {
         enabled: sharedDelivery,
         post: item => postMessage(item.text, item.to, undefined, item),
         shouldRetain: error => error instanceof Error && error.message === LOST,
+        newCopyOnly: item => { const own = ownRoom(); return !!own && asksOnlyNewCopyOf(item.text, own.participants, item.to[0]); },
       },
     );
     for (const id of busyRef.current[queueKey(hostId, paneId)] ?? []) queue.started(id);

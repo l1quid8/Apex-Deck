@@ -198,6 +198,7 @@ test('tapping a bot in the bar tags it in front of the draft, once', () => {
   const jigga = { id: 'jigga', display_name: 'Jigga' };
   const people = [jigga, { id: 'null', display_name: 'Null' }];
   assert.equal(tagFromBar('', jigga, people), '@jigga ');
+  assert.equal(tagFromBar('@jigga-2 look', jigga, people), '@jigga @jigga-2 look', 'a new copy in the box still lets the original be tagged');
   assert.equal(tagFromBar('  fix the typo', jigga, people), '@jigga fix the typo');
   assert.equal(tagFromBar('@jigga fix it', jigga, people), '@jigga fix it');
   assert.equal(tagFromBar('ask @Jigga too', jigga, people), 'ask @Jigga too');

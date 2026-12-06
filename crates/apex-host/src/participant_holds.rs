@@ -141,10 +141,21 @@ impl Host {
                 if !room.configs().iter().any(|config| config.id == participant) {
                     return Err("This participant is no longer in the thread".into());
                 }
-                // A message that starts a copy goes to the copy, not into
-                // the paused original's queue.
-                let starts_copy = !apex_core::agent_copies::requested_originals(&room, &message.text).is_empty()
+                // A message that only asks for a new copy of this agent goes
+                // to the copy, not into the paused original's queue. One that
+                // also names the paused original can't run it past its hold.
+                let asks_copy = apex_core::agent_copies::requested_originals(&room, &message.text).contains(&participant);
+                let names_original = match apex_core::parse_mentions(&message.text, &room.configs()) {
+                    apex_core::MentionTarget::None => false,
+                    apex_core::MentionTarget::Everyone => true,
+                    apex_core::MentionTarget::Some(ids) => ids.contains(&participant),
+                };
+                let starts_copy = asks_copy && !names_original
                     && apex_core::agent_copies::preview_targets(&room, &message.text) == [participant.clone()];
+                let held = room.participant_holds().get(&participant).is_some();
+                if held && asks_copy && !starts_copy {
+                    return Err("A selected agent is paused. Send to each agent separately.".into());
+                }
                 if let Some(hold) = room.participant_holds().get(&participant).filter(|_| !starts_copy) {
                     let pause_id = hold.pause_id.clone();
                     room.enqueue_held_message(
@@ -168,12 +179,19 @@ impl Host {
         // (`@thadious-2`) starts it and goes to it. The receipt says who got
         // the message so the client marks them busy, not the lane it used.
         let (recipients, copies) = if accepted {
-            (None, Default::default())
+            // A retry repeats what was accepted: this agent, or the copy of it
+            // the first send started. Anything else is a reused id, which
+            // admission refuses.
+            let prior = handle.checkpoint.lock().unwrap().snapshot.client_messages
+                .get(&message.id).and_then(|record| record.request.as_ref().map(|request| request.targets.clone()));
+            let family = |t: &ParticipantId| t == &participant
+                || apex_core::agent_copies::original_in_copy_id(t.as_str()) == Some(participant.as_str());
+            (prior.filter(|ids| !ids.is_empty() && ids.iter().all(family)).unwrap_or_else(|| vec![participant.clone()]), Default::default())
         } else {
             let (targets, copies) = self
                 .recipients_with_copies(&id, &handle, &message.text, Some(vec![participant.clone()]), false)
                 .await?;
-            (Some(targets.unwrap_or_else(|| vec![participant.clone()])), copies)
+            (targets.unwrap_or_else(|| vec![participant.clone()]), copies)
         };
         let (batch, record) = match self
             .prepare_receipted_work_post(&id, &handle, recipients, &message)

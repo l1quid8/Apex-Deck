@@ -210,3 +210,33 @@ test('a message the host gave to a new copy frees the original lane for the next
   assert.deepEqual(posted, ['@negron-2 sleep 45', '@negron next'], 'the next message is not stuck behind the copy');
   assert.equal(queue.state.negron, 'working');
 });
+
+test('a new copy request does not wait for its busy, paused or held original', async () => {
+  const posted = [];
+  const copy = 'negron-copy2-abc123';
+  let refuse = false;
+  const queue = new ParticipantQueues(async () => ['negron'], async () => {}, async () => {}, () => {},
+    undefined, undefined, true, null, null, {
+      enabled: () => true,
+      newCopyOnly: item => item.text.startsWith('@negron-2') || item.text.startsWith('@negron-4'),
+      post: async item => {
+        posted.push(item.text);
+        if (refuse) throw new Error('Use @negron-3');
+        return item.text.startsWith('@negron-2') ? { state: 'running', recipients: [copy] } : { state: 'running' };
+      },
+    });
+  queue.started('negron');
+  await queue.send('@negron after this');
+  await queue.send('@negron-2 sleep 45');
+  assert.deepEqual(posted, ['@negron-2 sleep 45'], 'the copy starts now; the original keeps its turn and queue');
+  assert.equal(queue.state.negron, 'working', 'the original is still working');
+
+  refuse = true;
+  await queue.send('@negron-4 hi');
+  assert.equal(queue.state.negron, 'working', 'a refused copy request does not mark the original idle');
+  assert.equal(queue.paused.has('negron'), false, "nor pause the original's queue");
+  refuse = false;
+  queue.idle('negron');
+  await tick();
+  assert.deepEqual(posted.slice(-1), ['@negron after this'], "the original's own message still runs when it is free");
+});
