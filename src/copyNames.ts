@@ -56,11 +56,8 @@ export interface NewCopyPick { id: string; display_name: string; mention: string
 export function withNewCopyPicks<T extends Mentionable>(people: readonly T[], policy: CopyPolicy, work: boolean): Array<T | NewCopyPick> {
   if (!work || !policy.enabled) return [...people];
   const out: Array<T | NewCopyPick> = [];
-  for (const p of copiesUnderOriginals(people)) {
-    out.push(p);
-    const original = people.find((o) => o.id === copyOriginalId(p.id)) ?? p;
-    const family = people.filter((q) => q.id === original.id || copyOriginalId(q.id) === original.id);
-    if (p !== family[family.length - 1]) continue;
+  for (const original of people.filter((p) => !people.some((o) => o.id === copyOriginalId(p.id)))) {
+    out.push(original, ...people.filter((p) => copyOriginalId(p.id) === original.id));
     const next = nextCopyNumber(original, people, policy.maxPerAgent);
     if (next !== null) out.push({ id: `new-copy:${original.id}`, display_name: `${original.display_name} ${next} · new copy`, mention: `${mentionFor(original)}-${next}` });
   }

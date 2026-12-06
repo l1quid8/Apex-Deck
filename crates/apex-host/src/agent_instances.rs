@@ -445,6 +445,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_working_copy_is_stopped_then_dismissed_and_does_not_come_back() {
         let (host, runtime, data) = host("dismiss-busy");

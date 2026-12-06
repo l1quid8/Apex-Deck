@@ -7,6 +7,8 @@ import { copyPolicy, DEFAULT_COPY_POLICY, type CopyPolicy } from "./copyNames";
 export function useCopyPolicy(backend: Pick<Backend, "settingsLoad" | "onSettingsChanged"> | null | undefined): CopyPolicy {
   const [policy, setPolicy] = useState<CopyPolicy>(DEFAULT_COPY_POLICY);
   useEffect(() => {
+    // A different machine (or none) starts from the default, never the last machine's setting.
+    setPolicy(DEFAULT_COPY_POLICY);
     if (!backend) return;
     let live = true;
     let changed = false;

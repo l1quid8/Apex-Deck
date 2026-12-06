@@ -1125,13 +1125,14 @@ export function PhoneApp() {
   const openWork = openPane && !openChat && openPane.hostId && !panes.some((pane) => pane.id === openPane.id) ? findRoom(chatView, openPane.hostId, openPane.id) : null;
   const hostOf = (workspace: Workspace | null) => links.find((link) => link.id === (workspace ? workspaceHost(workspace) : "")) ?? null;
   const openHostId = openPane?.hostId ?? (openWorkspace ? workspaceHost(openWorkspace) : "");
-  // The open thread's machine decides whether the @ list offers new agent copies.
-  const openCopies = useCopyPolicy(phoneHost(openHostId)?.backend ?? null);
   /** Where the open thread's draft, quotes and TL;DR are kept: its machine and its id, so a same-id thread
    *  on another machine never shares them. */
   const openKey = openPane ? threadKey(openPane, openHostId) : openId;
   const openPath = openPane?.executionPath ?? openPane?.mount ?? openWorkspace?.path ?? "";
   const openLink = linkOf(openHostId) ?? hostOf(openWorkspace);
+  // The open thread's machine decides whether the @ list offers new agent copies. Asked again each time
+  // it comes online, so a cold open or reconnect picks up the real setting.
+  const openCopies = useCopyPolicy(openLink?.status === "online" ? (phoneHost(openHostId)?.backend ?? null) : null);
   const cardHost = phoneHost(openHostId);
   const cardConnection = cardHost?.connection.get();
   const cardSession = cardConnection?.status.kind === "connected"

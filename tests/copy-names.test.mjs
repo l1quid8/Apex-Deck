@@ -46,6 +46,8 @@ test("the @ list offers a new copy after each family, only in work threads with 
   assert.deepEqual(withNewCopyPicks(crew, { enabled: false, maxPerAgent: 4 }, true), crew, "copies off");
   assert.deepEqual(withNewCopyPicks(crew, { enabled: true, maxPerAgent: 1 }, true).map((p) => p.mention ?? p.id), ["thadious", "thadious-copy2-a1b2c3", "forge", "forge-2"]);
   assert.doesNotThrow(() => withNewCopyPicks([{ id: "gone-copy2-a1b2c3", display_name: "Gone 2" }], on, true));
+  const copyFirst = [crew.find((p) => p.id === "thadious-copy2-a1b2c3"), crew.find((p) => p.id === "thadious")];
+  assert.deepEqual(withNewCopyPicks(copyFirst, on, true).map((p) => p.mention ?? p.id), ["thadious", "thadious-copy2-a1b2c3", "thadious-3"], "a copy listed before its original");
 });
 test("the copy setting falls back when missing or out of range", () => {
   assert.deepEqual(copyPolicy(null), { enabled: true, maxPerAgent: 4 });
