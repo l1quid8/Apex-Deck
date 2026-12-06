@@ -247,7 +247,12 @@ impl Host {
         if let Some(folder) = folder {
             self.task_branches.abandon(&folder)?;
         }
-        self.thread_git.finish_close(room, &w)
+        self.thread_git.finish_close(room, &w)?;
+        // A copy kept for this pull request can leave now, as after a merge.
+        drop(_room);
+        drop(_checkout);
+        self.sweep_agent_copies(room).await;
+        Ok(())
     }
 
     /// Admit Deck's message and reserve the owner's turn before releasing the

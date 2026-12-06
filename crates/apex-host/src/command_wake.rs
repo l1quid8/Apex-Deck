@@ -214,6 +214,12 @@ impl CommandWake {
         self.running.lock().unwrap().values().find(|r| r.room == room && r.bot == bot).map(|r| r.command.clone())
     }
 
+    /// Whether `bot` in `room` has a command running or a result not yet
+    /// delivered. `start` and `delivered` keep this true with no gap between.
+    pub fn has_for(&self, room: &str, bot: &str) -> bool {
+        self.records.lock().unwrap().values().any(|r| r.room == room && r.bot == bot)
+    }
+
     /// Only one delivery attempt per result at a time.
     pub fn claim(&self, id: &str) -> Option<Claim<'_>> {
         self.delivering.lock().unwrap().insert(id.to_owned()).then(|| Claim { owner: self, id: id.to_owned() })

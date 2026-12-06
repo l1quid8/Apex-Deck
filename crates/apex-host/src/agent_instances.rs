@@ -127,12 +127,14 @@ impl Host {
     }
 
     /// Whether a copy still has open work: a turn running or queued, a
-    /// project folder whose changes haven't folded back, or a task branch
-    /// (so check failures and review requests still reach it).
+    /// project folder whose changes haven't folded back, a task branch (so
+    /// check failures and review requests still reach it), or a background
+    /// command whose result has not reached it yet.
     fn copy_has_open_work(&self, id: &str, handle: &RoomHandle, copy: &ParticipantId, folders: &[crate::bot_copies::BotCopy]) -> bool {
         handle.runtime.participant_slot_busy(copy)
             || folders.iter().any(|f| f.thread == id && f.bot == copy.as_str() && f.state != crate::bot_copies::CopyState::Folded)
             || !matches!(self.task_branches.get(id, copy.as_str()), Ok(None))
+            || self.command_wake.has_for(id, copy.as_str())
     }
 
     /// Remove every copy in `id` with no open work left. Its messages stay in
@@ -337,6 +339,37 @@ mod tests {
         host.task_branches.close(&host.paths.data, "r", copy.as_str(), crate::task_branches::Close::Abandoned).unwrap();
         runtime.block_on(host.sweep_agent_copies("r"));
         assert_eq!(roster(&host, "r"), vec!["jigga", "null"], "gone once the branch closes");
+        drop(handle);
+        host.shutdown(); drop(host); drop(runtime);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_stays_until_its_background_command_result_is_delivered() {
+        let (host, runtime, data) = host("command");
+        host.room_create("r".into(), vec![scripted("jigga", &[]), scripted("null", &[])], RoomOptions::default(), None).unwrap();
+        let handle = host.handle("r").unwrap();
+        let copy = runtime.block_on(host.add_requested_copies("r", &handle, "@jigga-2")).unwrap().ids[0].clone();
+        let request = crate::command_wake::Request {
+            room: "r".into(), bot: copy.as_str().into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            cwd: std::env::temp_dir().canonicalize().unwrap(), env: vec![],
+        };
+        let id = runtime.block_on(async { host.command_wake.start(request, |_| {}) }).unwrap().id;
+        runtime.block_on(host.sweep_agent_copies("r"));
+        assert_eq!(roster(&host, "r"), vec!["jigga", "null", "jigga 2"], "a running command keeps it");
+        // Stopped: the result arrives but wakes nobody; a note delivers it.
+        host.command_wake.cancel("r", Some(copy.as_str()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while host.command_wake.pending().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        runtime.block_on(host.sweep_agent_copies("r"));
+        assert_eq!(roster(&host, "r"), vec!["jigga", "null", "jigga 2"], "an undelivered result keeps it");
+        runtime.block_on(host.deliver_command_result(&id));
+        assert!(host.command_wake.get(&id).is_none());
+        assert_eq!(roster(&host, "r"), vec!["jigga", "null"], "gone once the result is delivered");
         drop(handle);
         host.shutdown(); drop(host); drop(runtime);
         let _ = std::fs::remove_dir_all(data);

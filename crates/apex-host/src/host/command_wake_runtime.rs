@@ -106,7 +106,7 @@ impl Host {
         };
         match result {
             Ok(()) => self.command_wake.delivered(id),
-            Err(Retry::Later) => {}
+            Err(Retry::Later) => return,
             Err(Retry::Never(note)) => match self.deck_note(&record.room, note).await {
                 Ok(()) => self.command_wake.delivered(id),
                 Err(why) => {
@@ -116,6 +116,11 @@ impl Host {
                     }
                 }
             },
+        }
+        // A copy waiting on this result was kept for it. The woken turn may
+        // already have ended (its own sweep saw the record), or no turn ran.
+        if self.command_wake.get(id).is_none() {
+            self.sweep_agent_copies(&record.room).await;
         }
     }
 
