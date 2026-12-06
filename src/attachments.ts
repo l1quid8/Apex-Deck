@@ -3,6 +3,7 @@
  *  into each provider's image input; later turns keep the path as context. */
 import { swapFences } from "./markdownText.ts";
 import "./paths.ts";
+import { isAudio } from "./media/kinds.ts";
 
 export interface Attachment {
   id: string;
@@ -37,9 +38,9 @@ export function attachmentName(name: string, type = ""): string {
   return `${clean || (ext ? "image" : "file")}${ext ? `.${ext}` : ""}`;
 }
 
-/** The message with one "Attached image|file|folder: <path>" line each. */
+/** The message with one "Attached image|video|audio|file|folder: <path>" line each. */
 export function withAttachments(message: string, paths: string[]): string {
-  const lines = paths.map((p) => `Attached ${isFolder(p) ? "folder" : isImage(p) ? "image" : isVideo(p) ? "video" : "file"}: ${p}`);
+  const lines = paths.map((p) => `Attached ${isFolder(p) ? "folder" : isImage(p) ? "image" : isVideo(p) ? "video" : isAudio(p) ? "audio" : "file"}: ${p}`);
   return [message, lines.join("\n")].filter(Boolean).join("\n\n");
 }
 
@@ -53,6 +54,11 @@ export function attachedVideos(message: string): string[] {
   return [...message.matchAll(/^Attached video: (.+)$/gm)].map((m) => m[1].trim());
 }
 
+/** The paths of the songs and recordings a message attached, in order. */
+export function attachedAudio(message: string): string[] {
+  return [...message.matchAll(/^Attached audio: (.+)$/gm)].map((m) => m[1].trim());
+}
+
 /** The local files a reply links to or attaches, once each, in order.
  *  Code is skipped, since paths there are examples rather than results. */
 function replyFiles(message: string): string[] {
@@ -61,7 +67,7 @@ function replyFiles(message: string): string[] {
   const prose = swapFences(message, "apex-ui", () => "").replace(/```[\s\S]*?(```|$)/g, "").replace(/`[^`\n]*`/g, "");
   const links = [...prose.matchAll(/!?\[[^\]\n]*\]\((?:<([^>\n]+)>|([^)\s]+))\)/g)].map((m) => m[1] ?? m[2]);
   const decoded = links.map((link) => { try { return decodeURI(link); } catch { return link; } });
-  const found = [...decoded, ...attachedImages(prose), ...attachedVideos(prose)].filter((p) => p.startsWith("/"));
+  const found = [...decoded, ...attachedImages(prose), ...attachedVideos(prose), ...attachedAudio(prose)].filter((p) => p.startsWith("/"));
   return [...new Set(found)];
 }
 
@@ -73,4 +79,9 @@ export function replyImages(message: string): string[] {
 /** The local videos a reply links to or attaches, once each, in order. */
 export function replyVideos(message: string): string[] {
   return replyFiles(message).filter(isVideo);
+}
+
+/** The local songs and recordings a reply links to or attaches, once each, in order. */
+export function replyAudio(message: string): string[] {
+  return replyFiles(message).filter(isAudio);
 }

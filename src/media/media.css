@@ -1,0 +1,25 @@
+/* The shared media player: inline in a thread, in Artifacts, on the phone. */
+.media-view { width: min(420px, 100%); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--panel); }
+.media-view img, .media-view video { display: block; width: 100%; max-height: 320px; object-fit: contain; background: #000; }
+.media-view audio { display: block; width: 100%; }
+.media-audio { padding-top: 6px; }
+.media-bar { display: flex; align-items: center; gap: 8px; padding: 4px 8px; min-width: 0; }
+.media-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.media-action { flex: none; padding: 0; border: 0; background: none; color: var(--muted); font-size: 12px; cursor: pointer; }
+.media-action:hover { color: var(--text); }
+.media-loading { height: 56px; opacity: 0.5; }
+.media-missing, .media-embed-card { display: flex; align-items: center; gap: 8px; padding: 8px; }
+.media-why { color: var(--muted); font-size: 12px; }
+.media-defer { display: flex; align-items: center; gap: 8px; padding: 8px; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.media-defer:hover { border-color: var(--muted); }
+.media-progress { display: block; width: 100%; height: 4px; margin-top: 26px; }
+.media-clickable { cursor: pointer; }
+.media-image { width: fit-content; max-width: 100%; }
+.media-image img { width: auto; max-width: 100%; margin: 0 auto; background: none; }
+.attached-media { align-items: flex-start; }
+.ph-media { display: grid; gap: 8px; margin-top: 8px; justify-items: start; }
+.ph-media .media-view { width: min(320px, 100%); border-radius: 10px; }
+.ph-media .media-defer { min-height: 44px; }
+.ph-media .media-action { min-height: 32px; padding: 0 4px; }
+.right-files-media { padding: 12px; }
+.right-files-media .media-view { width: 100%; }

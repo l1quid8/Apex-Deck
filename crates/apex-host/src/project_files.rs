@@ -43,6 +43,12 @@ pub enum FilePreview {
         data: String,
         size: u64,
     },
+    /// A song or video, small enough to play from the panel; the same cap as a picture.
+    Media {
+        mime: String,
+        data: String,
+        size: u64,
+    },
     Binary {
         size: u64,
     },
@@ -295,7 +301,21 @@ pub fn read(root: &Path, path: &Path) -> Result<FilePreview, String> {
         "svg" => Some("image/svg+xml"),
         _ => None,
     };
-    if let Some(mime) = mime {
+    let song_or_video = match extension.as_str() {
+        "mp3" => Some("audio/mpeg"),
+        "m4a" => Some("audio/mp4"),
+        "aac" => Some("audio/aac"),
+        "wav" => Some("audio/wav"),
+        "ogg" | "oga" | "opus" => Some("audio/ogg"),
+        "flac" => Some("audio/flac"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "webm" => Some("video/webm"),
+        _ => None,
+    };
+    if mime.is_some() || song_or_video.is_some() {
+        let media = song_or_video.is_some();
+        let mime = mime.or(song_or_video).unwrap_or_default();
         if size > MAX_IMAGE {
             return Ok(FilePreview::TooLarge { size });
         }
@@ -310,11 +330,8 @@ pub fn read(root: &Path, path: &Path) -> Result<FilePreview, String> {
                 size: size.max(bytes.len() as u64),
             });
         }
-        return Ok(FilePreview::Image {
-            mime: mime.into(),
-            data: STANDARD.encode(bytes),
-            size,
-        });
+        let (mime, data) = (mime.to_string(), STANDARD.encode(bytes));
+        return Ok(if media { FilePreview::Media { mime, data, size } } else { FilePreview::Image { mime, data, size } });
     }
     let file = File::open(path).map_err(|e| format!("Could not read file: {e}"))?;
     let mut bytes = Vec::with_capacity((size.min(MAX_WORKSPACE_READ + 1)) as usize);
@@ -732,6 +749,20 @@ mod tests {
             FilePreview::Text { version, .. } => version,
             other => panic!("expected text, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_song_or_video_previews_as_media_within_the_picture_size_limit() {
+        let temp = Temp::new();
+        fs::write(temp.0.join("song.mp3"), b"ID3\x04\x00data").unwrap();
+        fs::write(temp.0.join("clip.mp4"), b"\x00\x00\x00\x18ftypmp42").unwrap();
+        fs::write(temp.0.join("big.wav"), vec![0u8; MAX_IMAGE as usize + 1]).unwrap();
+        match read(&temp.0, Path::new("song.mp3")).unwrap() {
+            FilePreview::Media { mime, size, .. } => assert_eq!((mime.as_str(), size), ("audio/mpeg", 9)),
+            other => panic!("expected media, got {other:?}"),
+        }
+        assert!(matches!(read(&temp.0, Path::new("clip.mp4")).unwrap(), FilePreview::Media { mime, .. } if mime == "video/mp4"));
+        assert!(matches!(read(&temp.0, Path::new("big.wav")).unwrap(), FilePreview::TooLarge { .. }));
     }
 
     #[test]

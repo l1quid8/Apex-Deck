@@ -76,3 +76,15 @@ test('generated card data cannot import Deck files through reply image or video 
     assert.deepEqual(replyVideos(message), []);
   }
 });
+
+test('songs are attached and linked like pictures and videos', async () => {
+  const { attachedAudio, replyAudio, replyImages, replyVideos } = await import('../src/attachments.ts');
+  assert.equal(withAttachments('listen', ['/x/take.mp3', '/x/a.m4a', '/x/b.flac', '/x/c.mp4']), 'listen\n\nAttached audio: /x/take.mp3\nAttached audio: /x/a.m4a\nAttached audio: /x/b.flac\nAttached video: /x/c.mp4');
+  assert.deepEqual(attachedAudio('hi\n\nAttached audio: /x/take.mp3\nAttached image: /x/a.png'), ['/x/take.mp3']);
+  const reply = 'Here is [the song](/Users/me/song.mp3), the [clip](/v/clip.mp4) and ![cover](/v/cover.png).\nAttached audio: /Users/me/song.mp3\nAttached audio: /a/b.wav\n`/code/example.mp3`';
+  assert.deepEqual(replyAudio(reply), ['/Users/me/song.mp3', '/a/b.wav']);
+  assert.deepEqual(replyVideos(reply), ['/v/clip.mp4']);
+  assert.deepEqual(replyImages(reply), ['/v/cover.png']);
+  assert.deepEqual(replyAudio('```\nAttached audio: /in/code.mp3\n```'), []);
+  assert.deepEqual(replyAudio('[web](https://example.com/a.mp3)'), [], 'web links are not host files');
+});
