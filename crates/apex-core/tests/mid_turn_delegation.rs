@@ -493,3 +493,46 @@ fn copies_are_capped_cannot_delegate_and_vanish_when_saving_fails() {
     runtime.stop(None);
     pool.run_until_stalled();
 }
+
+#[test]
+fn a_single_agent_turn_can_hand_deck_a_command_until_the_turn_ends() {
+    let (lead, release_lead) = HeldAgent::new("lead");
+    let runtime = room(vec![lead.clone()], TurnPolicy::Mention, &CheckoutWriteGate::new());
+    let mut pool = LocalPool::new();
+    start_lead(&mut pool, &runtime);
+    let request = lead.started_request(&mut pool);
+    assert!(request.delegation_turn.is_none(), "one agent has nobody to delegate to");
+    let turn = request.command_turn.expect("a Full coding agent gets a command token");
+    let admit = |token: &str| runtime.admit_command_turn(&lead.config.id, token).now_or_never().unwrap();
+    assert_eq!(admit(&turn), Ok(()));
+    assert!(admit("not-the-token").is_err());
+    assert!(runtime.admit_command_turn(&ParticipantId::new("someone"), &turn).now_or_never().unwrap().is_err());
+    release_lead.send("Started the build.".into()).unwrap();
+    pool.run_until_stalled();
+    assert!(admit(&turn).is_err(), "the token expires with the turn");
+}
+
+#[test]
+fn stop_revokes_the_command_token() {
+    let (lead, _release_lead) = HeldAgent::new("lead");
+    let runtime = room(vec![lead.clone()], TurnPolicy::Mention, &CheckoutWriteGate::new());
+    let mut pool = LocalPool::new();
+    start_lead(&mut pool, &runtime);
+    let turn = lead.started_request(&mut pool).command_turn.unwrap();
+    runtime.stop(Some(&lead.config.id));
+    assert!(runtime.admit_command_turn(&lead.config.id, &turn).now_or_never().unwrap().is_err());
+}
+
+#[test]
+fn agents_below_full_access_get_no_command_token() {
+    let (scripted, _) = HeldAgent::new("lead");
+    let mut config = scripted.config.clone();
+    config.access = Access::Edits;
+    let (started, request) = oneshot::channel();
+    let (_release, reply) = oneshot::channel();
+    let agent = Arc::new(HeldAgent { config, started: Mutex::new(Some(started)), request: Mutex::new(request), reply: Mutex::new(Some(reply)) });
+    let runtime = room(vec![agent.clone()], TurnPolicy::Mention, &CheckoutWriteGate::new());
+    let mut pool = LocalPool::new();
+    start_lead(&mut pool, &runtime);
+    assert!(agent.started_request(&mut pool).command_turn.is_none());
+}

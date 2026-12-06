@@ -1,6 +1,8 @@
 //! Runtime scheduling, separate from the durable room. A slot serializes one
 //! participant; the transcript lock is held only for request/settle phases.
+mod command_turns;
 mod delegation;
+use command_turns::CommandTurns;
 use delegation::{AssignedWorkers, DelegatedAssignment, Delegations};
 pub use delegation::MakeCopy;
 use crate::room::{progress_event, RoomApprover};
@@ -239,6 +241,7 @@ pub struct ConcurrentRoom {
     turn_lifecycle: Option<Arc<dyn TurnLifecycleHook>>,
     copies: Option<Arc<dyn CopyProvider>>,
     delegations: Delegations,
+    command_turns: CommandTurns,
     voice_requests: VoiceRequests,
 }
 /// Request-scoped turns (voice and print mode): who asked, the words, and
@@ -270,6 +273,7 @@ impl ConcurrentRoom {
             turn_lifecycle: None,
             copies: None,
             delegations: Delegations::default(),
+            command_turns: CommandTurns::default(),
             voice_requests: Arc::default(),
         }
     }
@@ -816,6 +820,7 @@ impl ConcurrentRoom {
     }
     pub fn stop(&self, id: Option<&ParticipantId>) {
         self.delegations.revoke(id);
+        self.command_turns.revoke(id);
         if let Some(hook)=&self.turn_lifecycle {hook.revoke(id);}
         for entry in self.voice_requests.lock().unwrap().values() {
             if (id.is_none() || id == Some(&entry.participant)) && !entry.done.load(Ordering::SeqCst) {
@@ -1379,6 +1384,7 @@ impl ConcurrentRoom {
             request.system.push('\n');
         }
         let delegation = self.open_delegation(batch, &ticket, participant.config(), &mut request, effective_access).await;
+        let _command_turn = self.open_command_turn(&ticket, participant.config(), &mut request, effective_access, runner_context.is_some()).await;
         let direct = batch.direct_request.as_ref().filter(|(id, _, _)| {
             id == &ticket.id && !request.plan && runner_context.is_none() && participant.config().media.is_none()
         });

@@ -293,6 +293,7 @@ Keep technical names accurate (e.g. macOS, iOS, DMG, SQL). Do not use tools."
         plan: false,
         cwd: None,
         delegation_turn: None,
+        command_turn: None,
     }
 }
 

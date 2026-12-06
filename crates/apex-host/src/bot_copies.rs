@@ -335,7 +335,7 @@ pub fn is_copy_work(data: &Path, copy: &BotCopy) -> bool {
         && copy.work.parent().and_then(Path::file_name).is_some_and(|n| n.to_string_lossy().ends_with("-worktrees"))
 }
 
-fn is_copy_work_path(path: &Path) -> bool {
+pub(crate) fn is_copy_work_path(path: &Path) -> bool {
     path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("agent-"))
         && path.parent().and_then(Path::file_name).is_some_and(|n| n.to_string_lossy().ends_with("-worktrees"))
 }
