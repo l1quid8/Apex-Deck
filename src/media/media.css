@@ -1,0 +1,12 @@
+/* The shared media player: inline in a thread, in Artifacts, on the phone. */
+.media-view { width: min(420px, 100%); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--panel); }
+.media-view img, .media-view video { display: block; width: 100%; max-height: 320px; object-fit: contain; background: #000; }
+.media-view audio { display: block; width: 100%; }
+.media-audio { padding-top: 6px; }
+.media-bar { display: flex; align-items: center; gap: 8px; padding: 4px 8px; min-width: 0; }
+.media-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.media-action { flex: none; padding: 0; border: 0; background: none; color: var(--muted); font-size: 12px; cursor: pointer; }
+.media-action:hover { color: var(--text); }
+.media-loading { height: 56px; opacity: 0.5; }
+.media-missing, .media-embed-card { display: flex; align-items: center; gap: 8px; padding: 8px; }
+.media-why { color: var(--muted); font-size: 12px; }
