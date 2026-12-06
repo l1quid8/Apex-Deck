@@ -165,9 +165,16 @@ impl Backend {
 }
 
 impl ParticipantConfig {
-    /// Whether Deck gives this agent its command line (`"$APEX_DECK_BIN"`).
+    /// Whether Deck gives this agent its command line (`"$APEX_DECK_BIN"`):
+    /// every coding agent, custom command and text API model. Picture and
+    /// video bots and scripted test bots have no shell to run it from. An API
+    /// model gets it only on turns where it has tools (see `api_tools`).
     pub fn has_deck_cli(&self) -> bool {
-        matches!(self.backend, Backend::Agent { tool: AgentTool::ClaudeCode | AgentTool::Codex, .. })
+        match self.backend {
+            Backend::Agent { .. } | Backend::Cli { .. } => true,
+            Backend::OpenAiCompatible { .. } => self.media.is_none(),
+            Backend::Scripted { .. } => false,
+        }
     }
 }
 

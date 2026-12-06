@@ -362,7 +362,10 @@ impl Connection {
                     if let Some(path) = path {
                         cmd.env("PATH", path);
                     }
-                    cmd.envs(env.iter().map(|(k, v)| (k, v)));
+                    // Deck's command line belongs to the bot's own shell, never
+                    // to a personal MCP server.
+                    for name in crate::phone_env::VAR_NAMES { cmd.env_remove(name); }
+                    cmd.envs(env.iter().map(|(k, v)| (k, v)).filter(|(k, _)| !crate::phone_env::VAR_NAMES.contains(&k.as_str())));
                     if let Some(cwd) = cwd.filter(|c| c.is_dir()) {
                         cmd.current_dir(cwd);
                     }

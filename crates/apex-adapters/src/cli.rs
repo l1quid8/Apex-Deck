@@ -123,7 +123,7 @@ pub struct CliParticipant {
     processes: Registry,
     cargo_target_dir: Option<PathBuf>,
     attachment_roots: Vec<PathBuf>,
-    /// Deck's shared phone, for Claude and Codex bots. See phone_env.rs.
+    /// Deck's command line and shared phone. See phone_env.rs.
     deck: Option<DeckEnv>,
     /// Where daemon data lives, for bot jail storage.
     pub data_dir: Option<PathBuf>,
@@ -399,7 +399,7 @@ impl CliParticipant {
             if let Some(computer)=&self.computer {command.envs(crate::computer::env(computer));}
             if self.computer_only { command.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"); }
         }
-        // Claude and Codex bots get the phone command; see phone_env.rs.
+        // Every agent gets Deck's command line; see phone_env.rs.
         // A text-only monitor turn has no tools, so it gets nothing.
         command.envs(phone_env::deck_vars(self.deck.as_ref().filter(|_| !self.tools_disabled), &self.config));
         // An API key overrides Muse's subscription sign-in and bills per

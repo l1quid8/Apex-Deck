@@ -1,4 +1,4 @@
-//! Gives Claude Code and Codex agents Deck's command line: environment
+//! Gives agents Deck's command line: environment
 //! variables so `"$APEX_DECK_BIN" task <verb>` (every platform) and
 //! `"$APEX_DECK_BIN" phone <verb>` (where Deck's simulator runs) can reach the
 //! daemon, with prompt instructions for the commands available on this turn.
@@ -31,16 +31,42 @@ pub const DAEMON_SOCKET: &str = "daemon.sock";
 /// Full agents: any process holding it can call every open command.
 pub fn deck_vars(deck: Option<&DeckEnv>, config: &ParticipantConfig) -> Vec<(&'static str, OsString)> {
     let Some(deck) = deck.filter(|_| config.has_deck_cli()) else { return Vec::new() };
+    shell_vars(deck, config.id.as_str(), &config.display_name, matches!(config.access, Access::Full))
+}
+
+/// Every variable `deck_vars` may set, so a shell can drop inherited copies.
+pub(crate) const VAR_NAMES: [&str; 5] = ["APEX_DECK_BIN", "APEX_DECK_PHONE_SOCKET", "APEX_DECK_ROOM", "APEX_DECK_BOT", "APEX_DECK_BOT_NAME"];
+
+/// The variables for one bot. `full` is whether this turn, right now, is a
+/// Full turn outside Plan: only then does it get the socket.
+pub(crate) fn shell_vars(deck: &DeckEnv, bot: &str, name: &str, full: bool) -> Vec<(&'static str, OsString)> {
     let mut vars = vec![
         ("APEX_DECK_BIN", deck.bin.clone().into_os_string()),
         ("APEX_DECK_ROOM", OsString::from(&deck.room)),
-        ("APEX_DECK_BOT", OsString::from(config.id.as_str())),
-        ("APEX_DECK_BOT_NAME", OsString::from(&config.display_name)),
+        ("APEX_DECK_BOT", OsString::from(bot)),
+        ("APEX_DECK_BOT_NAME", OsString::from(name)),
     ];
-    if matches!(config.access, Access::Full) {
+    if full {
         vars.insert(1, ("APEX_DECK_PHONE_SOCKET", deck.socket.clone().into_os_string()));
     }
     vars
+}
+
+/// What an API model is told about Deck's command line on a turn where its
+/// shell is live at Full access: the delegate and run commands, and the
+/// phone line. The caller decides that the turn qualifies.
+pub(crate) fn api_hints(delegation_turn: Option<&str>, command_turn: Option<&str>, plan: bool, deck: &DeckEnv, config: &ParticipantConfig) -> String {
+    let mut full = config.clone();
+    full.access = Access::Full;
+    let mut scratch = TurnRequest {
+        delegation_turn: delegation_turn.map(str::to_owned),
+        command_turn: command_turn.map(str::to_owned),
+        plan,
+        ..Default::default()
+    };
+    add_delegation_hint(&mut scratch, Some(deck), &full);
+    add_command_hint(&mut scratch, Some(deck), &full);
+    scratch.notes + &with_hint("", Some(deck), &full)
 }
 
 /// Codex filters inherited variables before running shell commands. Keep the
@@ -129,17 +155,35 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_code_and_codex_get_the_variables() {
-        for tool in [AgentTool::ClaudeCode, AgentTool::Codex] {
+    fn every_agent_custom_command_and_text_api_model_gets_the_variables() {
+        for tool in [AgentTool::ClaudeCode, AgentTool::Codex, AgentTool::Gemini, AgentTool::Grok, AgentTool::Muse] {
             assert_eq!(deck_vars(Some(&env(false)), &bot(tool, Access::Full)).len(), 5, "{tool:?}");
+            assert_eq!(with_hint("x\n", Some(&env(true)), &bot(tool, Access::Full)), format!("x\n\n{PHONE_HINT}"), "{tool:?}");
         }
-        for tool in [AgentTool::Gemini, AgentTool::Grok, AgentTool::Muse] {
-            assert!(deck_vars(Some(&env(true)), &bot(tool, Access::Full)).is_empty(), "{tool:?}");
-            assert_eq!(with_hint("x\n", Some(&env(true)), &bot(tool, Access::Full)), "x\n", "{tool:?}");
-        }
+        let mut custom = bot(AgentTool::ClaudeCode, Access::Full);
+        custom.backend = Backend::Cli { program: "custom-agent".into(), args: vec![] };
+        assert_eq!(deck_vars(Some(&env(true)), &custom).len(), 5);
         let mut api = bot(AgentTool::ClaudeCode, Access::Full);
         api.backend = Backend::OpenAiCompatible { base_url: "http://test.invalid".into(), model: "m".into(), api_key_env: None };
+        assert_eq!(deck_vars(Some(&env(true)), &api).len(), 5);
+        // Picture and video bots and scripted bots have no shell.
+        api.media = Some(Default::default());
         assert!(deck_vars(Some(&env(true)), &api).is_empty());
+        assert_eq!(with_hint("x\n", Some(&env(true)), &api), "x\n");
+        let mut scripted = bot(AgentTool::ClaudeCode, Access::Full);
+        scripted.backend = Backend::Scripted { lines: vec![] };
+        assert!(deck_vars(Some(&env(true)), &scripted).is_empty());
+    }
+
+    #[test]
+    fn api_hints_name_both_turn_ids_and_the_phone_and_skip_plan() {
+        let mut api = bot(AgentTool::ClaudeCode, Access::Ask);
+        api.backend = Backend::OpenAiCompatible { base_url: "http://test.invalid".into(), model: "m".into(), api_key_env: None };
+        let hints = api_hints(Some("turn-1"), Some("cmd-1"), false, &env(true), &api);
+        assert!(hints.contains("task delegate --turn turn-1") && hints.contains("task run --turn cmd-1") && hints.ends_with(PHONE_HINT), "{hints}");
+        let plan = api_hints(Some("turn-1"), Some("cmd-1"), true, &env(false), &api);
+        assert!(plan.is_empty(), "{plan}");
+        assert_eq!(names(&shell_vars(&env(false), "jig", "Jigga", false)), vec!["APEX_DECK_BIN", "APEX_DECK_ROOM", "APEX_DECK_BOT", "APEX_DECK_BOT_NAME"]);
     }
 
     #[test]
@@ -176,7 +220,6 @@ mod tests {
             (AgentTool::ClaudeCode, Access::Ask, Some(&deck), false, Some("turn-1")),
             (AgentTool::Codex, Access::Edits, Some(&deck), false, Some("turn-1")),
             (AgentTool::Codex, Access::Full, None, false, Some("turn-1")),
-            (AgentTool::Gemini, Access::Full, Some(&deck), false, Some("turn-1")),
             (AgentTool::ClaudeCode, Access::Full, Some(&deck), true, Some("turn-1")),
             (AgentTool::ClaudeCode, Access::Full, Some(&deck), false, None),
         ] {

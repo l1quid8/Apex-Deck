@@ -54,6 +54,10 @@ pub(crate) struct ToolBox {
     /// The host-issued computer server and nothing else: no files, commands,
     /// web fetches or personal MCP servers.
     pub computer_only: bool,
+    /// Deck's command line, for a text bot built with tools. Each command
+    /// decides from the turn's live access whether it gets the socket.
+    pub deck: Option<crate::DeckEnv>,
+    pub bot_name: String,
 }
 
 impl ToolBox {
@@ -79,12 +83,15 @@ impl ToolBox {
                 cargo_target_dir: context.cargo_target_dir.clone(),
                 access: None,
                 granted: false,
+                deck: Vec::new(),
                 data_dir: context.data_dir.clone(),
                 observed_addrs: context.observed_addrs.clone(),
             },
             processes: Registry::new(context.process_registry.clone()),
             mcp: mcp_client::Pool::default(),
             computer_only: false,
+            deck: None,
+            bot_name: String::new(),
         }
     }
 }
@@ -204,6 +211,15 @@ impl<'a> Turn<'a> {
         }
         let roots = tools.roots.clone();
         Self { tools, access, plan, own, can_read_images: false, trusted_computer: false, approver, progress, jobs: shell::Jobs::default(), servers, cwd: None, roots, refused: Default::default() }
+    }
+
+    /// Deck's command line when this turn may use all of it right now: a
+    /// shell at Full access, outside Plan, not a review, print grant or
+    /// computer-only turn. Checked per command, since leaving Plan mode
+    /// raises the access mid-turn.
+    pub fn deck_cli(&self) -> Option<&crate::DeckEnv> {
+        self.tools.deck.as_ref().filter(|_| self.access == Access::Full && !self.plan && !self.tools.computer_only
+            && !self.approver.read_only_review() && self.approver.print_scope().is_none())
     }
 
     pub fn with_computer(mut self, computer: Option<&apex_core::ComputerTurn>) -> Self {
@@ -804,6 +820,11 @@ impl<'a> Turn<'a> {
         if let Some(cwd) = &self.cwd { env.cwd = Some(cwd.clone()); }
         env.granted = self.approver.print_scope().is_some();
         env.access = Some(self.approver.print_scope().map_or(self.own, |scope| scope.access()));
+        env.deck = match &self.tools.deck {
+            Some(deck) if !env.granted && !self.tools.computer_only =>
+                crate::phone_env::shell_vars(deck, &self.tools.bot, &self.tools.bot_name, self.deck_cli().is_some()),
+            _ => Vec::new(),
+        };
         if args["background"] == true {
             let result = self
                 .jobs
@@ -996,7 +1017,8 @@ fn cut_result(text: &str) -> String {
 /// What a bot without tools is told, so it doesn't pretend.
 pub(crate) const NO_TOOLS: &str = "\nYou have no tools in this chat: you can't read files, run commands or open links. \
 If something needs checking, ask a bot that can (by its @handle) or give the person the exact command to run, \
-and never describe results you haven't been shown.\n";
+and never describe results you haven't been shown. Any instruction above to run \"$APEX_DECK_BIN\", start a task branch, \
+commit, push or open a pull request doesn't apply this turn: you can't do those, so never claim you did.\n";
 
 #[cfg(test)]
 mod tests {
@@ -1424,6 +1446,84 @@ done
         }
         assert_eq!(no.asked.lock().unwrap().len(), 3);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn deck_toolbox(dir: &std::path::Path) -> ToolBox {
+        let mut tools = toolbox(dir);
+        tools.bot = "deep".into();
+        tools.bot_name = "Deep".into();
+        tools.deck = Some(crate::DeckEnv { bin: "/A/apex-daemon".into(), socket: "/D/daemon.sock".into(), room: "room-1".into(), simulator: false });
+        tools
+    }
+
+    #[cfg(unix)]
+    async fn deck_env_seen(turn: &mut Turn<'_>) -> String {
+        turn.run(&call("run_command", json!({"command": "env | grep '^APEX_DECK_' | sort"}))).await.text
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_api_shell_gets_the_deck_socket_only_while_the_turn_is_full() {
+        let dir = scratch("deck-env");
+        let tools = deck_toolbox(&dir);
+        let quiet = |_: Progress<'_>| {};
+        let yes = approver(Decision::Approve);
+
+        let mut full = Turn::new(&tools, Access::Full, false, Access::Full, &yes, &quiet);
+        assert!(full.deck_cli().is_some());
+        let seen = deck_env_seen(&mut full).await;
+        for line in ["APEX_DECK_BIN=/A/apex-daemon", "APEX_DECK_PHONE_SOCKET=/D/daemon.sock", "APEX_DECK_ROOM=room-1", "APEX_DECK_BOT=deep", "APEX_DECK_BOT_NAME=Deep"] {
+            assert!(seen.contains(line), "{line} missing: {seen}");
+        }
+        // A background job runs with the same per-command variables.
+        let started = full.run(&call("run_command", json!({"command": "env | grep '^APEX_DECK_PHONE_SOCKET'", "background": true}))).await.text;
+        assert!(started.contains("in the background"), "{started}");
+        // The toolbox's own environment, which later turns start from, never
+        // holds the variables; MCP servers never use it (see mcp_client).
+        assert!(tools.env.deck.is_empty());
+
+        // A Full bot scheduled down to Edits or Ask for this turn.
+        for access in [Access::Edits, Access::Ask] {
+            let mut lower = Turn::new(&tools, access, false, Access::Full, &yes, &quiet);
+            assert!(lower.deck_cli().is_none(), "{access:?}");
+            let seen = deck_env_seen(&mut lower).await;
+            assert!(seen.contains("APEX_DECK_BIN=") && !seen.contains("APEX_DECK_PHONE_SOCKET"), "{access:?}: {seen}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn leaving_plan_mode_gives_later_commands_the_deck_socket() {
+        let dir = scratch("deck-plan");
+        let tools = deck_toolbox(&dir);
+        let quiet = |_: Progress<'_>| {};
+        let yes = approver(Decision::Approve);
+        let mut turn = Turn::new(&tools, Access::Read, true, Access::Full, &yes, &quiet);
+        assert!(turn.deck_cli().is_none());
+        assert!(turn.run(&call("exit_plan_mode", json!({"plan": "1. Ship"}))).await.text.contains("approved"));
+        assert!(turn.deck_cli().is_some());
+        assert!(deck_env_seen(&mut turn).await.contains("APEX_DECK_PHONE_SOCKET=/D/daemon.sock"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn review_and_computer_only_turns_never_get_the_deck_command_line() {
+        struct Review;
+        #[async_trait::async_trait]
+        impl Approver for Review {
+            fn read_only_review(&self) -> bool { true }
+            async fn decide(&self, _: ProposedAction) -> Decision { Decision::Reject }
+        }
+        let dir = std::env::temp_dir();
+        let tools = deck_toolbox(&dir);
+        let quiet = |_: Progress<'_>| {};
+        assert!(Turn::new(&tools, Access::Full, false, Access::Full, &Review, &quiet).deck_cli().is_none());
+        let mut computer = deck_toolbox(&dir);
+        computer.computer_only = true;
+        assert!(Turn::new(&computer, Access::Full, false, Access::Full, &NoApprover, &quiet).deck_cli().is_none());
+        // A bot built without tools, or only with the computer, has no Deck at all.
+        assert!(toolbox(&dir).deck.is_none());
     }
 
     #[tokio::test]

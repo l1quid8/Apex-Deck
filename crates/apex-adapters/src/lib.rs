@@ -126,7 +126,7 @@ pub struct BuildContext {
     /// Canonical host-authorized folders for image input. Empty denies all local images.
     /// These must come from host storage configuration, never transcript text.
     pub attachment_roots: Vec<PathBuf>,
-    /// Deck's shared phone, for Claude and Codex bots on a Mac. None turns it off.
+    /// Deck's command line (and shared phone on a Mac) for every agent and text API bot. None turns it off.
     pub deck: Option<DeckEnv>,
     /// Where the daemon's data lives, for bot jail storage and protected paths.
     pub data_dir: Option<PathBuf>,
