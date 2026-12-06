@@ -1137,6 +1137,39 @@ async fn claude_and_codex_processes_get_the_phone_variables_and_the_hint() {
     }
 }
 
+/// A custom command at Full gets Deck's command line and the delegation
+/// and `task run` lines; the same bot built tool-free gets none of it.
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_commands_get_the_deck_command_line_at_full_and_none_tool_free() {
+    let dir = fake_tool("deck-custom", "custom-agent", "#!/bin/sh\nenv > \"$PWD/env.txt\"\ncat > \"$PWD/prompt.txt\"\necho ok\n");
+    let deck = Some(apex_adapters::DeckEnv { bin: "/A/apex-daemon".into(), socket: "/D/daemon.sock".into(), room: "room-7".into(), simulator: false });
+    let mut cfg = config("custom", Backend::Cli { program: "custom-agent".into(), args: vec![] });
+    cfg.access = Access::Full;
+    let context = BuildContext { deck: deck.clone(), ..context_in(&dir) };
+    let mut turn = request("hi");
+    turn.delegation_turn = Some("turn-7".into());
+    turn.command_turn = Some("cmd-7".into());
+    build(cfg.clone(), &context).respond(turn.clone(), &|_| {}).await.unwrap();
+    let env = std::fs::read_to_string(dir.join("env.txt")).unwrap();
+    for line in ["APEX_DECK_BIN=/A/apex-daemon", "APEX_DECK_PHONE_SOCKET=/D/daemon.sock", "APEX_DECK_ROOM=room-7", "APEX_DECK_BOT=custom"] {
+        assert!(env.lines().any(|seen| seen == line), "missing {line}: {env}");
+    }
+    let prompt = std::fs::read_to_string(dir.join("prompt.txt")).unwrap();
+    assert!(prompt.contains("task delegate --turn turn-7") && prompt.contains("task run --turn cmd-7"), "{prompt}");
+
+    std::fs::remove_file(dir.join("env.txt")).unwrap();
+    let tool_free = apex_adapters::CliParticipant::new(cfg).with_context(&context).with_computer_tools_only();
+    let _ = tool_free.respond(turn, &|_| {}).await;
+    if let Ok(env) = std::fs::read_to_string(dir.join("env.txt")) {
+        let leaked = |seen: &&str| seen.starts_with("APEX_DECK_") && !std::env::var(seen.split('=').next().unwrap()).is_ok_and(|v| seen.ends_with(&v));
+        assert!(!env.lines().any(|line| leaked(&line)), "a tool-free custom command got Deck variables: {env}");
+        let prompt = std::fs::read_to_string(dir.join("prompt.txt")).unwrap();
+        assert!(!prompt.contains("task delegate") && !prompt.contains("task run --turn"), "{prompt}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn codex_app_server_failed_turn_is_reported_and_not_retried_another_way() {

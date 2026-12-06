@@ -67,7 +67,12 @@ impl OpenAiCompatParticipant {
     /// Lend the bot tools to work in the chat's folder with, as `context`
     /// describes it.
     pub fn with_tools(mut self, context: &crate::BuildContext) -> Self {
-        self.tools = Some(Arc::new(ToolBox::new_with_bot(context, self.config.id.as_str())));
+        let mut tools = ToolBox::new_with_bot(context, self.config.id.as_str());
+        if self.config.has_deck_cli() {
+            tools.deck = context.deck.clone();
+            tools.bot_name = self.config.display_name.clone();
+        }
+        self.tools = Some(Arc::new(tools));
         self
     }
 
@@ -373,10 +378,21 @@ impl Participant for OpenAiCompatParticipant {
             ))),
             _ => None,
         };
+        // Deck's command line, only while the shell is live at Full: checked
+        // each round, so leaving Plan mode adds it. Never part of `system`,
+        // so a server that later refuses tools gets the plain prompt with
+        // NO_TOOLS.
+        let (delegation_turn, command_turn) = (request.delegation_turn.clone(), request.command_turn.clone());
+        let tool_prompt = |turn: &api_tools::Turn<'_>| {
+            let cli = turn.deck_cli()
+                .map(|deck| crate::phone_env::api_hints(delegation_turn.as_deref(), command_turn.as_deref(), false, deck, &self.config))
+                .unwrap_or_default();
+            format!("{system}{cli}{}", turn.instructions())
+        };
         let deepseek = is_deepseek(base_url);
         match &turn {
             Some(turn) => {
-                messages[0]["content"] = json!(format!("{system}{}", turn.instructions()));
+                messages[0]["content"] = json!(tool_prompt(turn));
                 if deepseek && !approver.stop_on_approval() {
                     self.restore_reasoning(&mut messages);
                 }
@@ -423,7 +439,7 @@ impl Participant for OpenAiCompatParticipant {
             }
             let response = loop {
                 if let Some(turn) = &turn {
-                    messages[0]["content"] = json!(format!("{system}{}", turn.instructions()));
+                    messages[0]["content"] = json!(tool_prompt(turn));
                 }
                 computer_content |= messages_have_computer_content(&messages);
                 let mut body = base.clone();
@@ -1476,6 +1492,18 @@ done
         script: Vec<(u16, String)>,
         tools: Option<(&dyn Approver, Option<Instant>)>,
     ) -> (Vec<Value>, Result<Reply, ParticipantError>) {
+        scripted_turn_with_deck(tag, with_image, script, tools, None).await
+    }
+
+    /// `scripted_turn_with_tools` for a Full bot given Deck's command line,
+    /// on a turn holding a delegation and a command ID.
+    async fn scripted_turn_with_deck(
+        tag: &str,
+        with_image: bool,
+        script: Vec<(u16, String)>,
+        tools: Option<(&dyn Approver, Option<Instant>)>,
+        deck: Option<crate::DeckEnv>,
+    ) -> (Vec<Value>, Result<Reply, ParticipantError>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1515,21 +1543,26 @@ done
                 socket.write_all(format!("HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             }
         });
-        let config: ParticipantConfig = serde_json::from_value(json!({"id":"ds4", "display_name":"Ds4", "backend":{
+        let mut config: ParticipantConfig = serde_json::from_value(json!({"id":"ds4", "display_name":"Ds4", "backend":{
             "kind":"open_ai_compatible", "base_url":format!("http://{address}/v1"),"model":"fixture-text-only"
         }})).unwrap();
+        if deck.is_some() { config.access = apex_core::Access::Full; }
         let path = std::env::temp_dir().join(format!("apex-no-vision-{}-{tag}.png", std::process::id()));
         std::fs::write(&path, b"\x89PNG\r\n\x1a\nfixture").unwrap();
         let mut bot = OpenAiCompatParticipant::new(config).with_attachment_roots(vec![path.parent().unwrap().canonicalize().unwrap()]);
         let mut approver: &dyn Approver = &NoApprover;
         if let Some((provided, cooldown)) = tools {
-            bot = bot.with_tools(&crate::BuildContext::default());
+            bot = bot.with_tools(&crate::BuildContext { deck: deck.clone(), ..Default::default() });
             *bot.tools_off_until.lock().unwrap() = cooldown;
             approver = provided;
         }
         let content = if with_image { format!("What is in this picture?\nAttached image: {}", path.display()) } else { "What is in this picture?".into() };
         let request = TurnRequest { system: "test".into(), turns: vec![apex_core::ViewTurn { role: Role::User, content }], ..Default::default() };
         let mut request = request;
+        if deck.is_some() {
+            request.delegation_turn = Some("turn-9".into());
+            request.command_turn = Some("cmd-9".into());
+        }
         if matches!(tag, "once" | "retry-fails") {
             let original = request.turns[0].content.clone();
             request.unseen = [original, "Continue".into()].into_iter().enumerate().map(|(seq,text)| apex_core::Message {
@@ -1594,6 +1627,43 @@ done
         assert_eq!(result.unwrap().text, "text only");
         assert_eq!(requests.len(), 2);
         assert!(requests[1].get("tools").is_none());
+    }
+
+    #[tokio::test]
+    async fn api_models_learn_the_deck_command_line_only_while_their_tools_are_live() {
+        let deck = || Some(crate::DeckEnv { bin: "/A/apex-daemon".into(), socket: "/D/daemon.sock".into(), room: "room-1".into(), simulator: true });
+        let system = |body: &Value| body["messages"][0]["content"].as_str().unwrap().to_string();
+        let (requests, result) = scripted_turn_with_deck("deck-tools", false, vec![answer("ok")], Some((&NoApprover, None)), deck()).await;
+        assert_eq!(result.unwrap().text, "ok");
+        let prompt = system(&requests[0]);
+        assert!(prompt.contains("task delegate --turn turn-9"), "{prompt}");
+        assert!(prompt.contains("task run --turn cmd-9"), "{prompt}");
+        assert!(prompt.contains(crate::PHONE_HINT), "{prompt}");
+        assert!(!prompt.contains(api_tools::NO_TOOLS));
+
+        // The server turns tools down: the retry drops every Deck line.
+        let refusal = (400, "tool calling is not supported for this model".to_string());
+        let (requests, _) = scripted_turn_with_deck("deck-refused", false, vec![refusal, answer("text")], Some((&NoApprover, None)), deck()).await;
+        let retry = system(&requests[1]);
+        assert!(retry.contains(api_tools::NO_TOOLS) && retry.contains("doesn't apply this turn"), "{retry}");
+        assert!(!retry.contains("task delegate") && !retry.contains("task run --turn") && !retry.contains(crate::PHONE_HINT), "{retry}");
+
+        // Tools are still off from an earlier refusal.
+        let cooldown = Some(Instant::now() + TOOLS_RETRY_AFTER);
+        let (requests, _) = scripted_turn_with_deck("deck-cooldown", false, vec![answer("text")], Some((&NoApprover, cooldown)), deck()).await;
+        let off = system(&requests[0]);
+        assert!(off.contains(api_tools::NO_TOOLS) && !off.contains("task delegate"), "{off}");
+
+        // A read-only review turn never hears about the command line.
+        struct Review;
+        #[async_trait]
+        impl Approver for Review {
+            fn read_only_review(&self) -> bool { true }
+            async fn decide(&self, _: apex_core::ProposedAction) -> apex_core::Decision { apex_core::Decision::Reject }
+        }
+        let (requests, _) = scripted_turn_with_deck("deck-review", false, vec![answer("ok")], Some((&Review, None)), deck()).await;
+        let review = system(&requests[0]);
+        assert!(!review.contains("task delegate") && !review.contains(crate::PHONE_HINT), "{review}");
     }
 
     fn image_parts(body: &Value) -> usize {

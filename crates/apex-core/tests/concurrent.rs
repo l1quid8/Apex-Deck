@@ -1693,7 +1693,13 @@ fn only_agents_with_the_deck_cli_at_full_are_told_about_task_start_in_their_copy
         let claude = agent("claude", apex_core::AgentTool::ClaudeCode, apex_core::Access::Full);
         let gemini = agent("gemini", apex_core::AgentTool::Gemini, apex_core::Access::Full);
         let codex = agent("codex", apex_core::AgentTool::Codex, apex_core::Access::Edits);
-        let room = Room::new(vec![claude.clone(), gemini.clone(), codex.clone()], RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0) });
+        // A scripted bot at Full has no shell, so it is never told.
+        let scripted = {
+            let mut config = ScriptedParticipant::new("scripted", &[]).config().clone();
+            config.access = apex_core::Access::Full;
+            Arc::new(ScriptedParticipant::from_config(config))
+        };
+        let room = Room::new(vec![claude.clone(), gemini.clone(), codex.clone(), scripted.clone()], RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0) });
         let provider = task_folder_provider();
         let concurrent = ConcurrentRoom::new(room).with_copies(provider.clone());
         let batch = concurrent.begin_post("hello", None, &|_| {}).await.unwrap();
@@ -1702,8 +1708,10 @@ fn only_agents_with_the_deck_cli_at_full_are_told_about_task_start_in_their_copy
         let today = apex_core::copy_turn_line(&provider.copy, false);
         assert!(told.contains("task start <type>/<name>") && told.contains("your changes go with you"), "{told}");
         assert_eq!(today, format!("You are working in your own copy of the project at {}. Deck folds your file changes back into the main folder when your turn ends. Don't commit, push, switch branches, or build installers here.", provider.copy.display()));
-        assert!(claude.requests()[0].system.contains(&told), "{}", claude.requests()[0].system);
-        for other in [&gemini, &codex] {
+        for full in [&claude, &gemini] {
+            assert!(full.requests()[0].system.contains(&told), "{}", full.requests()[0].system);
+        }
+        for other in [&codex, &scripted] {
             let system = &other.requests()[0].system;
             assert!(system.contains(&today) && !system.contains("task start"), "{system}");
         }

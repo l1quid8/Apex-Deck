@@ -100,6 +100,10 @@ pub(crate) struct Env {
     pub cargo_target_dir: Option<PathBuf>,
     pub access: Option<apex_core::Access>,
     pub granted: bool,
+    /// Deck's command-line variables for this one command, decided by the
+    /// turn when the command runs (`phone_env::shell_vars`). Empty for MCP
+    /// servers, granted print commands and computer-only turns.
+    pub deck: Vec<(&'static str, std::ffi::OsString)>,
     pub data_dir: Option<PathBuf>,
     #[allow(dead_code)]
     pub observed_addrs: Vec<std::net::IpAddr>,
@@ -167,6 +171,10 @@ impl Env {
         if let Some(target) = &self.cargo_target_dir {
             command.env("CARGO_TARGET_DIR", target);
         }
+        // The shell inherits the daemon's environment; only this command's
+        // own Deck variables may reach it.
+        for name in crate::phone_env::VAR_NAMES { command.env_remove(name); }
+        command.envs(self.deck.iter().map(|(name, value)| (*name, value)));
         if let Some(cwd) = &self.cwd {
             if !cwd.is_dir() {
                 return Err(format!("The project folder {} doesn't exist.", cwd.display()));
@@ -514,6 +522,18 @@ impl Jobs {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shell_drops_inherited_deck_variables_and_sets_only_its_own() {
+        let bare = env().command("true").unwrap();
+        let set: Vec<_> = bare.as_std().get_envs().filter(|(k, _)| k.to_string_lossy().starts_with("APEX_DECK_")).collect();
+        assert_eq!(set.len(), 5);
+        assert!(set.iter().all(|(_, value)| value.is_none()), "every inherited Deck variable is removed: {set:?}");
+        let own = Env { deck: vec![("APEX_DECK_BIN", "/A/apex-daemon".into())], ..env() }.command("true").unwrap();
+        let bin = own.as_std().get_envs().find(|(k, _)| *k == "APEX_DECK_BIN").and_then(|(_, v)| v).map(|v| v.to_owned());
+        assert_eq!(bin, Some("/A/apex-daemon".into()));
+        assert!(own.as_std().get_envs().any(|(k, v)| k == "APEX_DECK_PHONE_SOCKET" && v.is_none()));
+    }
 
     fn env() -> Env {
         Env { cwd: Some(std::env::temp_dir()), ..Env::default() }
