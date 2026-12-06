@@ -3,6 +3,7 @@
 
 import type { Transport } from "../commandBackend.ts";
 import type { DaemonClient } from "./client.ts";
+import { AttachmentAborted, AttachmentDeferred } from "../attachmentRead.ts";
 
 export function toBase64(bytes: Uint8Array): string {
   let text = "";
@@ -46,20 +47,23 @@ export function daemonTransport(client: Pick<DaemonClient, "call" | "on"> & Part
     },
     listen: async (event, cb) => client.on(event, cb),
     saveAttachment: (room, name, bytes) => client.call<string>("save_attachment", { room, name, data: toBase64(bytes) }),
-    readAttachment: async (path) => {
+    readAttachment: async (path, options) => {
       if (client.hasCapability?.("attachment_chunks_v1")) {
         let offset = 0;
         let output: Uint8Array<ArrayBuffer> | undefined;
         do {
+          if (options?.signal?.aborted) throw new AttachmentAborted();
           const page = await client.call<{ data: string; total: number }>("read_attachment", { path, offset });
           if (!Number.isSafeInteger(page.total) || page.total < 0 || page.total > 200 * 1024 * 1024)
             throw new Error("Invalid attachment length.");
+          if (!output && options?.confirmSize && !options.confirmSize(page.total)) throw new AttachmentDeferred(page.total);
           output ??= new Uint8Array(page.total);
           const bytes = fromBase64(page.data);
           if (page.total !== output.length || bytes.length > output.length - offset || (!bytes.length && offset < output.length))
             throw new Error("Attachment changed during read.");
           output.set(bytes, offset);
           offset += bytes.length;
+          options?.onProgress?.(offset, output.length);
         } while (offset < output.length);
         return output.buffer;
       }

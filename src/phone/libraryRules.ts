@@ -37,5 +37,5 @@ export function fitsOnPhone(item: LibraryItem): boolean {
 export function notShownReason(item: LibraryItem, machine = "the Mac"): string | null {
   if (item.bytes === undefined) return `Update Deck on ${machine} to show this here`;
   if (fitsOnPhone(item)) return null;
-  return item.kind === "video" ? "Too big to play on the phone" : "Too big for the phone";
+  return item.kind === "video" || item.kind === "audio" ? "Too big to play on the phone" : "Too big for the phone";
 }

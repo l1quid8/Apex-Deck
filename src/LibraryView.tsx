@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import type { Backend, LibraryItem } from "./backend";
 import { ConfirmDialog, type Question } from "./ConfirmDialog";
-import { botsIn, filterLibrary, isVideoItem, itemKey, listLibrary, loadOutcome, machineNote, threadExists, workspacesIn, workspaceForRoom, type LibraryFilter, type LibraryThread, type MachineItem, type MachineLoad } from "./library";
-import { videoType } from "./attachments";
+import { botsIn, filterLibrary, isAudioItem, isPictureItem, isVideoItem, itemKey, listLibrary, loadOutcome, machineNote, threadExists, workspacesIn, workspaceForRoom, type LibraryFilter, type LibraryThread, type MachineItem, type MachineLoad } from "./library";
+import { mediaType } from "./media/kinds";
 import type { Workspace } from "./types";
 
 /** A machine whose Library is shown: this Mac ("local") or a saved server. */
@@ -197,7 +197,7 @@ function useImage(item: LibraryItem, backend: Backend | null, enabled: boolean):
     let live = true;
     backend.readAttachment(item.path).then((bytes) => {
       if (!live) return;
-      made = URL.createObjectURL(new Blob([bytes], { type: isVideoItem(item) ? videoType(item.file) : "" }));
+      made = URL.createObjectURL(new Blob([bytes], { type: isPictureItem(item) ? "" : mediaType(item.file) }));
       setImage({ path: item.path, backend, url: made });
     }).catch(() => {});
     return () => { live = false; if (made) URL.revokeObjectURL(made); };
@@ -219,15 +219,16 @@ function LibraryTile({ item, backend, machine, onOpen, onBeginRename, onRename, 
     return () => watch.disconnect();
   }, [near]);
   const video = isVideoItem(item);
+  const song = isAudioItem(item);
   // A metadata-only video element still needs the whole Blob. Defer large
   // videos until opened so scrolling the gallery does not download them all.
   const previewTile = !video || (item.bytes != null && item.bytes < 24 * 1024 * 1024);
-  const url = useImage(item, backend, near && previewTile);
+  const url = useImage(item, backend, near && previewTile && !song);
   const size = item.bytes == null ? "" : item.bytes < 1024 * 1024 ? `${Math.max(1, Math.round(item.bytes / 1024))} KB` : `${(item.bytes / (1024 * 1024)).toFixed(1)} MB`;
-  const details = [video ? "Video" : "Image", size, new Date(item.created).toLocaleString(), machine].filter(Boolean);
+  const details = [video ? "Video" : song ? "Song" : "Image", size, new Date(item.created).toLocaleString(), machine].filter(Boolean);
   return <article className="library-tile-wrap">
     <button ref={box} type="button" className="library-tile" onClick={onOpen} title={item.path}>
-      <span className="library-thumb">{url && (video ? <video src={url} muted preload="metadata" aria-label={item.name ?? item.file} /> : <img src={url} alt={item.name ?? item.file} />)}{video && <span className="library-play" aria-hidden="true">▶</span>}</span>
+      <span className="library-thumb">{url && (video ? <video src={url} muted preload="metadata" aria-label={item.name ?? item.file} /> : <img src={url} alt={item.name ?? item.file} />)}{video && <span className="library-play" aria-hidden="true">▶</span>}{song && <span className="library-play" aria-hidden="true">♪</span>}</span>
       <span className="library-caption">
         <strong className="library-file">{item.name ?? item.file}</strong>
         <span className="library-meta"><span>{item.by ?? "An agent"}</span><span>{details.join(" · ")}</span></span>
@@ -254,7 +255,7 @@ function LibraryActions({ onBeginRename, onSaveAs, onOpenThread, onDelete }: { o
 async function saveLibraryItem(item: LibraryItem, backend: Backend | null) {
   if (!backend) throw new Error("This machine is unavailable.");
   const bytes = await backend.readAttachment(item.path);
-  const blob = new Blob([bytes], { type: isVideoItem(item) ? videoType(item.file) : "" });
+  const blob = new Blob([bytes], { type: isPictureItem(item) ? "" : mediaType(item.file) });
   const suggestedName = item.name || item.file;
   const picker = (window as Window & { showSaveFilePicker?: (options: { suggestedName: string }) => Promise<{ createWritable(): Promise<{ write(data: Blob): Promise<void>; close(): Promise<void> }> }> }).showSaveFilePicker;
   if (picker) {
@@ -294,13 +295,13 @@ function LibraryViewer({ item, backend, bot, when, openable, workspace, machine,
   return <div className={`library-viewer-frame${canNavigate ? " has-navigation" : ""}`} role="dialog" aria-modal="true" aria-label="Picture">
     {canNavigate && <button type="button" className="library-viewer-nav is-previous" aria-label="Previous picture" disabled={navigationDisabled} onClick={onPrevious}>‹</button>}
     <div className="library-viewer">
-    <div className={`library-viewer-image${zoom > 1 && !isVideoItem(item) ? " is-zoomed" : ""}`} onPointerDown={(event) => { if (zoom > 1 && !isVideoItem(item)) { drag.current = { x: event.clientX, y: event.clientY, panX: pan.x, panY: pan.y }; event.currentTarget.setPointerCapture(event.pointerId); } }} onPointerMove={(event) => { if (drag.current) setPan({ x: drag.current.panX + event.clientX - drag.current.x, y: drag.current.panY + event.clientY - drag.current.y }); }} onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }} onLostPointerCapture={() => { drag.current = null; }}>
-      {url ? (isVideoItem(item) ? <video key={url} src={url} controls autoPlay aria-label={item.name ?? item.file} /> : <img key={url} ref={imageRef} src={url} alt={item.name ?? item.file} draggable={false} style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }} />) : <span className="muted" role="status">Loading preview…</span>}
+    <div className={`library-viewer-image${zoom > 1 && isPictureItem(item) ? " is-zoomed" : ""}`} onPointerDown={(event) => { if (zoom > 1 && isPictureItem(item)) { drag.current = { x: event.clientX, y: event.clientY, panX: pan.x, panY: pan.y }; event.currentTarget.setPointerCapture(event.pointerId); } }} onPointerMove={(event) => { if (drag.current) setPan({ x: drag.current.panX + event.clientX - drag.current.x, y: drag.current.panY + event.clientY - drag.current.y }); }} onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }} onLostPointerCapture={() => { drag.current = null; }}>
+      {url ? (isVideoItem(item) ? <video key={url} src={url} controls autoPlay aria-label={item.name ?? item.file} /> : isAudioItem(item) ? <audio key={url} src={url} controls aria-label={item.name ?? item.file} /> : <img key={url} ref={imageRef} src={url} alt={item.name ?? item.file} draggable={false} style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }} />) : <span className="muted" role="status">Loading preview…</span>}
     </div>
     <div className="library-viewer-bar">
       <span className="library-caption"><strong>{item.name ?? item.file}</strong><span>{bot ?? "An agent"} · {new Date(when).toLocaleString()}{workspace && ` · ${workspace}`}{machine && ` · ${machine}`}</span><small>Original file: {item.file}</small></span>
       <span className="library-viewer-actions">
-        {!isVideoItem(item) && <><button aria-label="Zoom out" onClick={() => setScale(zoom - 0.25)}>−</button><span className="library-zoom-label">{Math.round(zoom * 100)}%</span><button aria-label="Zoom in" onClick={() => setScale(zoom + 0.25)}>+</button><button onClick={() => { setScale(1); setPan({ x: 0, y: 0 }); }}>Fit</button><button onClick={() => { const image = imageRef.current; if (image) { setScale(image.naturalWidth / Math.max(1, image.clientWidth)); setPan({ x: 0, y: 0 }); } }}>Actual size</button></>}
+        {isPictureItem(item) && <><button aria-label="Zoom out" onClick={() => setScale(zoom - 0.25)}>−</button><span className="library-zoom-label">{Math.round(zoom * 100)}%</span><button aria-label="Zoom in" onClick={() => setScale(zoom + 0.25)}>+</button><button onClick={() => { setScale(1); setPan({ x: 0, y: 0 }); }}>Fit</button><button onClick={() => { const image = imageRef.current; if (image) { setScale(image.naturalWidth / Math.max(1, image.clientWidth)); setPan({ x: 0, y: 0 }); } }}>Actual size</button></>}
         <button onClick={() => void save()} disabled={!url}>Save as…</button>
         <button onClick={onBeginRename}>Rename</button>
         {openable && <button className="accent" onClick={onOpen}>Open thread</button>}

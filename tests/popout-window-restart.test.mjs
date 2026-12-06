@@ -36,7 +36,7 @@ test('native external windows reopen after process exit with fresh snapshots and
           app,BrowserWindow,screen,dialog,fs,path,crypto,process,dockedBrowser,sites:()=>({}),gate,windows,
           PopoutLayoutStore,fitPopoutBounds,trackPopoutWindow,assistantFloatBounds,movedAssistantFloatBounds,
           here:${JSON.stringify(desktop)},smoke:true,devUrl:${JSON.stringify(pathToFileURL(blank).href)},
-          UI_ORIGINS:new Set(['file://']),originOf:()=> 'file://',openExternally:()=>{},
+          UI_ORIGINS:new Set(['file://']),originOf:()=> 'file://',openExternally:()=>{},guardDeckWebContents:()=>{},
           handle:(channel,fn)=>callbacks.set(channel,fn),
         });
         const phase=${JSON.stringify(phase)};

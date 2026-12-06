@@ -19,7 +19,7 @@ pub struct Item {
     /// User-facing name; the physical file and source path remain unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// "image" or "video"; audio and files later.
+    /// "image", "video" or "audio"; files later.
     pub kind: String,
     /// Where the picture was first seen.
     pub source: String,
@@ -47,7 +47,7 @@ pub fn import(dir: &Path, source: &Path, room: &str, by: Option<&str>) -> Result
         }
     }
     let bytes = std::fs::read(source).map_err(|e| format!("could not read the picture: {e}"))?;
-    let (ext, media) = kind(&bytes).ok_or("that file is not a picture or video")?;
+    let (ext, media) = kind(&bytes).ok_or("that file is not a picture, video or song")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("could not make the library folder: {e}"))?;
     let file = format!("{:016x}.{ext}", fnv(&bytes));
     let saved = dir.join(&file);
@@ -116,7 +116,7 @@ fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// The file extension and the Library kind ("image" or "video") of a picture or video, by its first bytes.
+/// The file extension and the Library kind ("image", "video" or "audio") of a picture, video or song, by its first bytes.
 fn kind(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     match bytes {
         [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some(("png", "image")),
@@ -125,6 +125,15 @@ fn kind(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
         [b'G', b'I', b'F', b'8', ..] => Some(("gif", "image")),
         // QuickTime files say "qt  " as their brand; MP4 files name their own.
         [_, _, _, _, b'f', b't', b'y', b'p', b'q', b't', b' ', b' ', ..] => Some(("mov", "video")),
+        // Songs: an MPEG-4 audio brand, then the other containers by their signatures.
+        [_, _, _, _, b'f', b't', b'y', b'p', b'M', b'4', b'A' | b'B', b' ', ..] => Some(("m4a", "audio")),
+        [b'I', b'D', b'3', ..] => Some(("mp3", "audio")),
+        // A bare MPEG frame starts with eleven set bits; the layer bits tell MP3 (01) from ADTS AAC (00).
+        [0xFF, second, ..] if second & 0xE0 == 0xE0 && second & 0x06 == 0x02 => Some(("mp3", "audio")),
+        [0xFF, second, ..] if second & 0xF6 == 0xF0 => Some(("aac", "audio")),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', b'E', ..] => Some(("wav", "audio")),
+        [b'O', b'g', b'g', b'S', ..] => Some(("ogg", "audio")),
+        [b'f', b'L', b'a', b'C', ..] => Some(("flac", "audio")),
         // HEIC and AVIF photos share the box; their brands say so.
         [_, _, _, _, b'f', b't', b'y', b'p', b'h', b'e', b'i', _, ..] | [_, _, _, _, b'f', b't', b'y', b'p', b'm', b'i', b'f', b'1', ..] | [_, _, _, _, b'f', b't', b'y', b'p', b'a', b'v', b'i', b'f', ..] => None,
         [_, _, _, _, b'f', b't', b'y', b'p', ..] => Some(("mp4", "video")),
@@ -236,6 +245,41 @@ mod tests {
         assert_eq!(items.len(), 3);
         assert!(items.iter().all(|i| i.kind == "video"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn songs_are_imported_with_the_audio_kind() {
+        let root = scratch("songs");
+        let dir = root.join("library");
+        let songs: [(&str, &[u8], &str); 7] = [
+            ("a.mp3", b"ID3\x04\x00example", "mp3"),
+            ("b.mp3", b"\xFF\xFB\x90\x00example", "mp3"),
+            ("c.m4a", b"\x00\x00\x00\x20ftypM4A \x00\x00example", "m4a"),
+            ("d.wav", b"RIFF\x24\x00\x00\x00WAVEfmt example", "wav"),
+            ("e.ogg", b"OggS\x00\x02example", "ogg"),
+            ("f.flac", b"fLaC\x00\x00example", "flac"),
+            ("g.aac", b"\xFF\xF1\x50\x80example", "aac"),
+        ];
+        for (name, bytes, ext) in songs {
+            let source = root.join(name);
+            std::fs::write(&source, bytes).unwrap();
+            let saved = import(&dir, &source, "pane-1", Some("Luna")).unwrap();
+            assert_eq!(saved.extension().unwrap(), ext, "{name}");
+            assert_eq!(std::fs::read(&saved).unwrap(), bytes);
+        }
+        let items = list(&dir);
+        assert_eq!(items.len(), 7);
+        assert!(items.iter().all(|i| i.kind == "audio"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_picture_or_video_is_not_mistaken_for_a_song() {
+        assert_eq!(kind(b"\xFF\xD8\xFF\xE0jpeg"), Some(("jpg", "image")));
+        assert_eq!(kind(b"RIFF\x00\x00\x00\x00WEBPVP8 "), Some(("webp", "image")));
+        assert_eq!(kind(b"\x00\x00\x00\x18ftypmp42x"), Some(("mp4", "video")));
+        assert_eq!(kind(b"\xFF\xE0\x00\x00"), None, "a frame with no layer is not audio");
+        assert_eq!(kind(b"plain text"), None);
     }
 
     #[test]

@@ -20,6 +20,16 @@ export function isVideoItem(item: { kind: string }): boolean {
   return item.kind === "video";
 }
 
+/** Whether a Library item is a song, shown with an audio player instead of a picture. */
+export function isAudioItem(item: { kind: string }): boolean {
+  return item.kind === "audio";
+}
+
+/** Whether a Library item is a picture, so zoom and fit apply. */
+export function isPictureItem(item: { kind: string }): boolean {
+  return !isVideoItem(item) && !isAudioItem(item);
+}
+
 /** One key per picture across machines: two machines may hold the same file name. */
 export function itemKey(item: MachineItem): string {
   return `${item.machine}/${item.file}`;

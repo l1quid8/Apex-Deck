@@ -1,4 +1,5 @@
 import type { HostCommandArgs } from "./daemon/requests.ts";
+import type { AttachmentReadOptions } from "./attachmentRead.ts";
 import type { AnswerSaveResult } from "./interactiveAnswers/contract.ts";
 // The Backend as commands to a host plus a shell. The host (apex-daemon)
 // runs the commands; the shell does what belongs to the machine
@@ -14,7 +15,7 @@ export interface Transport {
   call<T>(...request: HostCommandArgs): Promise<T>;
   listen<T>(event: string, cb: (payload: T) => void): Promise<() => void>;
   saveAttachment(room: string, name: string, bytes: Uint8Array): Promise<string>;
-  readAttachment(path: string): Promise<ArrayBuffer>;
+  readAttachment(path: string, options?: AttachmentReadOptions): Promise<ArrayBuffer>;
 }
 
 export type Shell = Pick<Backend, "pickFolder" | "pickPath" | "startupFolders" | "artifactSave"
@@ -182,7 +183,7 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     libraryList: () => call<LibraryItem[]>("library_list", {}),
     libraryRemove: (file) => call<void>("library_remove", { file }),
     libraryRename: (file, name) => call<void>("library_rename", { file, name }),
-    readAttachment: (path) => transport.readAttachment(path),
+    readAttachment: (path, options) => transport.readAttachment(path, options),
     roomPin: (id, fact) => call<string[]>("room_pin", { id, fact }),
     roomUnpin: (id, index) => call<string[]>("room_unpin", { id, index }),
     roomFork: (source, target, upto) => call("room_fork", { source, target, upto }),

@@ -134,13 +134,14 @@ import { queueSync } from "./phoneQueue";
 import { handOffChoices, handOffLabel, moreDetailsText, partQuote, quoteFor, quoteTarget, replyText, replyLead, replyWith, type ReplyQuote } from "./reply";
 import { SelectionActions } from "./SelectionActions";
 import { checkingImages, imageInputNotice } from "./imageInput";
-import { attachedImages, attachedVideos, attachmentName, isImage, replyImages, replyVideos, withAttachments, type Attachment } from "./attachments";
+import { attachedAudio, attachedImages, attachedVideos, attachmentName, isImage, replyAudio, replyImages, replyVideos, withAttachments, type Attachment } from "./attachments";
 import { mediaKind, priceLabel } from "./media";
 import { mediaSendsFor, missingPicture, priceSend, sourceKey } from "./mediaPrice";
 import { ModelMetricPills } from "./ModelMetricPills";
 import { METRICS_CAPABILITY, metricsRequest } from "./modelMetrics.ts";
 import { botGroups, reasoningLevels } from "./phoneRules";
-import { AttachedImages, AttachedVideos } from "./AttachedImages";
+import { AttachedMedia } from "./AttachedImages";
+import type { MediaRead } from "./media/useMediaUrl";
 import { LinkedMedia } from "./media/LinkedMedia";
 import { saveTldr, splitTldr, tldrFor, wiggle, withTldr } from "./tldr";
 import { cardsOutOfView, firstUnseen, isAtBottom, newPill, owners, seenList, seenMark, unseenCount, waitingLine, type CardBox } from "./transcriptPlace";
@@ -1610,10 +1611,10 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   // A model's picture lives outside Deck (Codex and Grok keep their own); the
   // Library takes a copy the first time it is shown. One reader per bot, so
   // pictures aren't read again on every render.
-  const replyReaders = useMemo(() => new Map<string, (path: string) => Promise<ArrayBuffer>>(), [pane.id, backend]);
+  const replyReaders = useMemo(() => new Map<string, MediaRead>(), [pane.id, backend]);
   const readReplyImage = useCallback((by: string) => {
     let read = replyReaders.get(by);
-    if (!read) replyReaders.set(by, read = (path) => backend.importReplyImage(pane.id, path, by).then(backend.readAttachment));
+    if (!read) replyReaders.set(by, read = (path, options) => backend.importReplyImage(pane.id, path, by).then((saved) => backend.readAttachment(saved, options)));
     return read;
   }, [replyReaders, pane.id, backend]);
 
@@ -4254,8 +4255,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                     return turnQueue.sendTo(entry.message.text, [receipt.participant], undefined, receipt);
                   }}
                   onError={error => notify(String(error), "error")} />}
-                <AttachedImages paths={attachedImages(entry.message.text)} read={backend.readAttachment} onOpen={(path) => openTarget(path, true)} onLoad={() => settle.current()} />
-                <AttachedVideos paths={attachedVideos(entry.message.text)} read={backend.readAttachment} onOpen={(path) => openTarget(path, true)} onLoad={() => settle.current()} />
+                <AttachedMedia images={attachedImages(entry.message.text)} videos={attachedVideos(entry.message.text)} audio={attachedAudio(entry.message.text)} read={backend.readAttachment} onOpen={(path) => openTarget(path, true)} onLoad={() => settle.current()} />
                 <LinkedMedia text={splitTldr(entry.message.text).text} onOpenLink={(url) => openTarget(url)} onLoad={() => settle.current()} />
               </div>
             </div>
@@ -4286,8 +4286,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                   };
                   return <SavedSteps key={`${pane.id}:${seq}`} count={saved.count} todoCount={saved.todo_count} todoCompleted={saved.todo_completed} cached={loadedSteps.current.get(seq) ?? null} load={load} finalText={replyText} renderText={renderText} />;
                 })()}
-                <AttachedImages paths={replyImages(entry.message.text)} read={readReplyImage(agentName(entry.message.speaker.id))} onOpen={(path) => openTarget(path, true)} onLoad={() => settle.current()} />
-                <AttachedVideos paths={replyVideos(entry.message.text)} read={readReplyImage(agentName(entry.message.speaker.id))} onOpen={(path) => openTarget(path, true)} onLoad={() => settle.current()} />
+                <AttachedMedia images={replyImages(entry.message.text)} videos={replyVideos(entry.message.text)} audio={replyAudio(entry.message.text)} by={agentName(entry.message.speaker.id)} read={readReplyImage(agentName(entry.message.speaker.id))} onOpen={(path) => openTarget(path, true)} onLoad={() => settle.current()} />
                 <LinkedMedia text={visibleReply(entry.message.text)} onOpenLink={(url) => openTarget(url)} onLoad={() => settle.current()} />
                 {(() => {
                   const files = turnFiles.get(entry.message.seq);
