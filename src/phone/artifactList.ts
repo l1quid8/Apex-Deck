@@ -7,18 +7,19 @@
 //
 // These rules are plain functions so they can be tested on their own.
 
-import { KIND_LABEL, ago, newestFirst, type Artifact, type ArtifactFile, type ArtifactVersion } from "../artifacts.ts";
+import { KIND_LABEL, ago, isMediaKind, newestFirst, type Artifact, type ArtifactFile, type ArtifactVersion } from "../artifacts.ts";
+import { mediaLocation } from "../media/kinds.ts";
 
 export interface ArtifactRow {
   id: string;
   title: string;
-  /** "HTML", "SVG" or "Markdown". */
+  /** "HTML", "SVG", "Markdown", or for a pin "Picture", "Video", "Audio", "Embed". */
   kind: string;
   /** "1 version" or "3 versions": what the row's second line counts. */
   versions: string;
   /** "just now", "4m ago": when its newest version arrived. */
   when: string;
-  /** Where it came from, when a bot read it from a file in the workspace. */
+  /** Where it came from: the workspace file a bot wrote, or the file or address a pin plays. */
   path: string | null;
 }
 
@@ -30,13 +31,18 @@ export function artifactRows(file: ArtifactFile, now: number): ArtifactRow[] {
     kind: KIND_LABEL[artifact.kind],
     versions: `${artifact.versions.length} version${artifact.versions.length === 1 ? "" : "s"}`,
     when: ago(latestAt(artifact), now),
-    path: artifact.path ?? null,
+    path: artifact.path ?? newestMedia(artifact) ?? null,
   }));
+}
+
+function newestMedia(artifact: Artifact): string | null {
+  const media = artifact.versions[artifact.versions.length - 1]?.media;
+  return media ? mediaLocation(media) : null;
 }
 
 /** What the list says when the thread has none: not "loading", and not an error. */
 export function artifactListNote(count: number): string {
-  return count === 0 ? "No artifacts yet. When a reply's code or a file an agent writes can be shown, it's kept here." : "";
+  return count === 0 ? "No artifacts yet. When a reply's code or a file an agent writes can be shown, it's kept here, and so is any picture, video or song you pin." : "";
 }
 
 function latestAt(artifact: Artifact): number {
@@ -44,8 +50,9 @@ function latestAt(artifact: Artifact): number {
   return versions.length === 0 ? 0 : versions[versions.length - 1].at;
 }
 
-/** One version's line: "Version 2 of 3 · HTML · 6.2 KB · 4m ago". */
+/** One version's line: "Version 2 of 3 · HTML · 6.2 KB · 4m ago"; a pin has no size of its own: "Audio · pinned · 4m ago". */
 export function versionWords(artifact: Artifact, version: ArtifactVersion, now: number): string {
+  if (version.media) return [...(artifact.versions.length > 1 ? [`Version ${version.n} of ${artifact.versions.length}`] : []), KIND_LABEL[artifact.kind], "pinned", ago(version.at, now)].join(" · ");
   return [`Version ${version.n} of ${artifact.versions.length}`, KIND_LABEL[artifact.kind], sizeWords(version.source.length), ago(version.at, now)].join(" · ");
 }
 
@@ -60,10 +67,13 @@ export function sizeWords(characters: number): string {
 }
 
 /**
- * How a version draws on a small screen. Markdown is text; the other two run in
+ * How a version draws on a small screen. A pin plays in the shared media
+ * player, outside the sandbox: it is Deck's own element, not the page's.
+ * Markdown is text; the other two run in
  * the Mac's double sandbox, so a version made of a page still can't reach the
  * phone, its files or the network (artifactFrame.ts, frameDocument).
  */
-export function versionLook(kind: Artifact["kind"]): "frame" | "text" {
+export function versionLook(kind: Artifact["kind"]): "frame" | "text" | "media" {
+  if (isMediaKind(kind)) return "media";
   return kind === "markdown" ? "text" : "frame";
 }

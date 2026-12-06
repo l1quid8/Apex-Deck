@@ -2,7 +2,10 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import type { Backend } from "./backend";
 import { Markdown } from "./Markdown";
-import { KIND_LABEL, ago, exportName, newestFirst, pickVersion, type ArtifactFile, type ArtifactKind } from "./artifacts";
+import { KIND_LABEL, ago, exportName, isMediaKind, newestFirst, pickVersion, type ArtifactFile, type ArtifactKind } from "./artifacts";
+import { MediaView } from "./media/MediaView";
+import type { ArtifactMedia } from "./media/artifactPins";
+import "./media/artifactPins.css";
 import { frameDocument } from "./artifactFrame";
 import { compact, lineDiff } from "./lineDiff";
 import { copyText } from "./copyText";
@@ -63,6 +66,8 @@ interface Props {
   expandable?: boolean;
   /** A design is not a document to read: it opens in the Design tab. */
   onOpenDesign?: (designPath: string, seq: number | null) => void;
+  /** Plays pinned media and takes a pin out. Without it, pinned media can only be listed. */
+  media?: ArtifactMedia;
 }
 
 const TABS: { id: ArtifactTab; label: string }[] = [
@@ -83,9 +88,14 @@ const KIND_ICON: Record<ArtifactKind, ReactNode> = {
   svg: icon(<><rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="9" cy="10" r="2" /><path d="M21 16l-5-5-9 9" /></>),
   markdown: icon(<><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z" /><path d="M14 3v5h5" /><path d="M8 13h8" /><path d="M8 17h6" /></>),
   design: icon(<><rect x="3" y="4" width="12" height="10" rx="1.5" /><path d="M7 20h11a2 2 0 0 0 2-2V9" /></>),
+  image: icon(<><rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="9" cy="10" r="2" /><path d="M21 16l-5-5-9 9" /></>),
+  video: icon(<><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M10 9l5 3-5 3z" /></>),
+  audio: icon(<><path d="M9 18V5l11-2v13" /><circle cx="6" cy="18" r="3" /><circle cx="17" cy="16" r="3" /></>),
+  embed: icon(<><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1" /><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1" /></>),
 };
+const REMOVE = icon(<><path d="M4 7h16" /><path d="M10 11v6" /><path d="M14 11v6" /><path d="M6 7l1 13h10l1-13" /><path d="M9 7V4h6v3" /></>);
 
-export function ArtifactsPanel({ file, view, onView, onClose, overlay, nameOf, colorOf, onOpenLink, backend, problem, docked = false, expandable = true, onOpenDesign }: Props) {
+export function ArtifactsPanel({ file, view, onView, onClose, overlay, nameOf, colorOf, onOpenLink, backend, problem, docked = false, expandable = true, onOpenDesign, media }: Props) {
   const root = useRef<HTMLElement>(null);
   const picked = pickVersion(file, view.artifactId, view.n);
   const [copied, setCopied] = useState(false);
@@ -135,7 +145,7 @@ export function ArtifactsPanel({ file, view, onView, onClose, overlay, nameOf, c
         </div>
         <div className="artifacts-body">
           {file.artifacts.length === 0 ? (
-            <p className="artifacts-empty">Nothing here yet. Click Open as artifact on a code block in any reply.</p>
+            <p className="artifacts-empty">Nothing here yet. Click Open as artifact on a code block, or Pin on a picture, video or song, in any reply.</p>
           ) : (
             <div className="artifacts-list">
               {newestFirst(file).map((artifact) => {
@@ -160,10 +170,54 @@ export function ArtifactsPanel({ file, view, onView, onClose, overlay, nameOf, c
   }
 
   const { artifact, version } = picked;
+  if (version.media) {
+    // Pinned media: the shared player, keyed by what it plays, so a new message
+    // in the thread re-renders around it without stopping it.
+    const item = version.media;
+    const who = version.by ? nameOf(version.by) : "someone";
+    const total = artifact.versions.length;
+    return (
+      <aside ref={root} className={`${classes} artifacts-media`} aria-label={`Artifact: ${artifact.title}`}>
+        <div className="artifacts-head">
+          <div>
+            <button className="artifacts-title" onClick={() => set({ list: true })} title="All artifacts in this thread">{artifact.title} ▾</button>
+            <span className="artifacts-meta">{KIND_LABEL[artifact.kind]}{total > 1 ? ` · v${version.n} of ${total}` : ""} · pinned</span>
+          </div>
+          {expandable && <button className="icon small" onClick={() => set({ full: !view.full })} aria-label={view.full ? "Back to the thread" : "Full window"} title={view.full ? "Back to the thread (Esc)" : "Full window (Esc to go back)"}>
+            {view.full ? "▣" : CORNERS}
+          </button>}
+          {!view.full && <button className="icon small" onClick={onClose} aria-label="Close artifacts" title="Close">×</button>}
+        </div>
+        <div className="artifacts-bar">
+          {total > 1 && <>
+            <button className="icon small" disabled={version.n <= 1} onClick={() => set({ artifactId: artifact.id, n: version.n - 1 })} aria-label="Older version" title="Older version">‹</button>
+            <span className="artifacts-version">v{version.n}</span>
+            <button className="icon small" disabled={version.n >= total} onClick={() => set({ artifactId: artifact.id, n: version.n + 1 })} aria-label="Newer version" title="Newer version">›</button>
+          </>}
+          <span className="spacer" />
+          {media && <button className="icon small" onClick={() => { media.remove(artifact.id); set({ artifactId: null, n: null, list: true }); }} aria-label="Remove from Artifacts" title="Remove from Artifacts (the file stays where it is)">{REMOVE}</button>}
+        </div>
+        <div className="artifacts-body artifacts-media-body">
+          {media || !("path" in item)
+            ? <MediaView key={`${artifact.id}:${version.n}`} item={item} read={"path" in item && media ? media.read(item.by ?? null) : undefined} pinned
+              onReveal={(path) => onOpenLink(path, true)} onOpenLink={(url) => onOpenLink(url)} />
+            : <p className="artifacts-empty">Open this thread to play it.</p>}
+        </div>
+        <div className="artifacts-foot">
+          <span className="dot" style={version.by ? { background: colorOf(version.by) } : undefined} aria-hidden="true" />
+          <span>Pinned from {who}&apos;s reply · {ago(version.at, Date.now())}</span>
+          <span className="spacer" />
+          {problem && <span role="alert">{problem}</span>}
+        </div>
+      </aside>
+    );
+  }
+  if (isMediaKind(artifact.kind)) return null;
+  const codeKind = artifact.kind;
   const total = artifact.versions.length;
   const previous = artifact.versions.find((v) => v.n === version.n - 1);
   const who = version.by ? nameOf(version.by) : "someone";
-  const name = exportName(artifact, version.n);
+  const name = exportName({ title: artifact.title, kind: codeKind }, version.n);
   const copy = async () => {
     if (!await copyText(version.source)) return;
     setCopied(true);
@@ -207,13 +261,13 @@ export function ArtifactsPanel({ file, view, onView, onClose, overlay, nameOf, c
         <button className="icon small" onClick={() => run(backend.artifactOpenExternal(name, version.source))} aria-label="Open in browser" title="Open in browser">{EXTERNAL}</button>
       </div>
       <div className="artifacts-body" role="tabpanel">
-        {view.tab === "preview" && (artifact.kind === "markdown" ? (
+        {view.tab === "preview" && (codeKind === "markdown" ? (
           <div className="artifact-doc"><Markdown text={version.source} onOpen={onOpenLink} /></div>
-        ) : artifact.kind === "design" ? (
+        ) : codeKind === "design" ? (
           /* A design is a folder of live artboards, not one document: it opens in the Design tab. */
           <p className="artifacts-empty">This design opens in the Design tab.</p>
         ) : (
-          <iframe key={frameKey} title={`${artifact.title}, version ${version.n}`} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={frameDocument(artifact.kind, version.source)} onLoad={onFrameLoad} />
+          <iframe key={frameKey} title={`${artifact.title}, version ${version.n}`} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={frameDocument(codeKind, version.source)} onLoad={onFrameLoad} />
         ))}
         {view.tab === "source" && <Source text={version.source} />}
         {view.tab === "changes" && (previous ? <Changes before={previous.source} after={version.source} /> : <p className="artifacts-empty">First version. Nothing to compare yet.</p>)}

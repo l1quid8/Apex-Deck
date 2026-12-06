@@ -120,6 +120,8 @@ import { parseAbandon, promoteHolds, promoteKey, promoteRequest, readPromoteTick
 import { CHAT_CATALOG_KEY, LEGACY_GATEWAY_KEY, LEGACY_HISTORY_KEY, botNames, chatRows, chatTitle, findRoom, legacyChats, legacyEntries, newChatStart, parseChatEntry, parseChatList, parseChatProfiles, promotedWork, readCatalog, rememberLast, withListedChatResponse, withoutHosts, withRoom, type ChatCatalog, type ChatEntry, type ChatProfile, type LegacyChat } from "../chatCatalog";
 import { ChatBotsBody, ChatRows, ChatWhereBody, LegacyImportBody, MoveToWorkBody, NewChatBody, NewMenuBody, TalkOnlyRow, type ChatMachineView } from "./ChatSheets";
 import { PhoneArtifacts } from "./ArtifactSheet";
+import { MediaPinContext } from "../media/MediaView";
+import { usePhonePins } from "../media/artifactPins";
 import { LockRow } from "./LockRow";
 import { deleteThreadGate, deleteThreadWords, removeThreadFrom } from "./threadDelete";
 import { AgentSheet } from "./AgentSheet";
@@ -243,7 +245,7 @@ type Room = {
 type PillMeter = { context: number | null; low: boolean; planLow: boolean };
 /** Long-press or ⋯ on a row, + at the top of Threads, renaming a thread, or checking it for updates. */
 type Menu = { kind: "thread"; id: string } | { kind: "project"; id: string } | { kind: "new" } | { kind: "draft-bots" } | { kind: "rename"; id: string; text: string } | { kind: "bots"; id: string }
-  | { kind: "artifacts"; id: string } | { kind: "delete"; id: string } | { kind: "archived" } | { kind: "remove"; id: string };
+  | { kind: "artifacts"; id: string; artifact?: string } | { kind: "delete"; id: string } | { kind: "archived" } | { kind: "remove"; id: string };
 /** What a chat adds to the thread view: its banner and the messages its outbox still holds. */
 interface ChatThreadExtras {
   banner: ReactNode;
@@ -954,6 +956,8 @@ export function PhoneApp() {
   const phoneHost = (id: string) => hosts.find((host) => host.machine.id === id) ?? null;
   // A reader per thread, kept stable so a picture's tile doesn't reload on every render.
   const pictureReaders = useRef(new Map<string, (path: string, by: string | null) => Promise<ArrayBuffer>>());
+  // Pin on media in a thread saves it to that thread's Artifacts and opens the sheet on it.
+  const pinFor = usePhonePins((id) => phoneHost(id)?.backend ?? null, (room, artifact) => setMenu({ kind: "artifacts", id: room, artifact }), setNotice);
   const readPictureFor = (hostId: string, paneId: string) => {
     const key = `${hostId}\n${paneId}`;
     let read = pictureReaders.current.get(key);
@@ -3489,6 +3493,7 @@ export function PhoneApp() {
             </div>}
           </main>
         ) : inChat && openWorkspace && openLink ? (
+          <MediaPinContext.Provider value={openPane && !openChat ? pinFor(openHostId, openPane.id) : null}>
           <ThreadView
             call={!openChat && openPane && phoneVoice.canCall(openHostId) && phoneHost(openHostId) ? (button: boolean) => <VoiceCall voice={phoneVoice} hostId={openHostId} roomId={openPane.id} who={callWho} button={button} addressed={answerers?.paneId===openPane.id?answerers.ids:null} machine={openLink.name} link={phoneHost(openHostId)!.voice} canSetUp={true} disabled={openLink.status!=='online'} Sheet={Sheet} /> : undefined}
             suggestionHost={supportsSuggestions && !viewingPending ? suggestionHost : null}
@@ -3670,6 +3675,7 @@ export function PhoneApp() {
             onPasteFiles={(files) => readAttachments(openKey ?? openId, files)}
             chat={chatExtras}
           />
+          </MediaPinContext.Provider>
         ) : tab === "threads" ? (
           <ThreadList
             chats={chatList}
@@ -4217,7 +4223,7 @@ export function PhoneApp() {
           return (
             <Sheet title="Artifacts" onClose={() => setMenu(null)}>
               {host
-                ? <PhoneArtifacts backend={host.backend} room={menuPane.id} />
+                ? <PhoneArtifacts key={menu.artifact ?? ""} backend={host.backend} room={menuPane.id} open={menu.artifact} read={readPictureFor(host.machine.id, menuPane.id)} />
                 : <p className="ph-sheet-text">This thread's machine isn't paired with this phone, so its artifacts can't be read here.</p>}
             </Sheet>
           );

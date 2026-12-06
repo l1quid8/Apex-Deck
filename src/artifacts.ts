@@ -4,8 +4,12 @@
 
 import { pathBase } from "./paths.ts";
 import { designName } from "./designId.ts";
+import { mediaKey, mediaLocation, mediaName, type MediaRef } from "./media/kinds.ts";
 
-export type ArtifactKind = "html" | "svg" | "markdown" | "design";
+/** Code Deck shows in its sandbox, and media pinned from a thread. */
+export type CodeArtifactKind = "html" | "svg" | "markdown" | "design";
+export type MediaArtifactKind = MediaRef["kind"];
+export type ArtifactKind = CodeArtifactKind | MediaArtifactKind;
 
 export interface ArtifactVersion {
   /** Its number, from 1: always its position in the list. */
@@ -17,6 +21,12 @@ export interface ArtifactVersion {
   seq: number | null;
   /** Milliseconds since the epoch. */
   at: number;
+  /**
+   * For a pinned picture, video, song or embed: what it points at. Only the
+   * reference is kept, never the file's bytes; `source` then holds the same
+   * path or address, so a reader that only knows `source` still sees text.
+   */
+  media?: MediaRef;
 }
 
 export interface Artifact {
@@ -39,11 +49,17 @@ export type NewVersion = Omit<ArtifactVersion, "n">;
 export const EMPTY_ARTIFACTS: ArtifactFile = { version: 1, artifacts: [] };
 /** The largest version that can be opened, in characters. */
 export const MAX_SOURCE = 512 * 1024;
-export const KIND_LABEL: Record<ArtifactKind, string> = { html: "HTML", svg: "SVG", markdown: "Markdown", design: "Design" };
+export const KIND_LABEL: Record<ArtifactKind, string> = { html: "HTML", svg: "SVG", markdown: "Markdown", design: "Design", image: "Picture", video: "Video", audio: "Audio", embed: "Embed" };
 
-const KINDS: ArtifactKind[] = ["html", "svg", "markdown", "design"];
-const FALLBACK_TITLE: Record<ArtifactKind, string> = { html: "HTML page", svg: "SVG image", markdown: "Document", design: "Design" };
-const EXTENSION: Record<ArtifactKind, string> = { html: "html", svg: "svg", markdown: "md", design: "json" };
+const MEDIA_KINDS: MediaArtifactKind[] = ["image", "video", "audio", "embed"];
+const KINDS: ArtifactKind[] = ["html", "svg", "markdown", "design", ...MEDIA_KINDS];
+const FALLBACK_TITLE: Record<ArtifactKind, string> = { html: "HTML page", svg: "SVG image", markdown: "Document", design: "Design", image: "Picture", video: "Video", audio: "Audio", embed: "Embed" };
+const EXTENSION: Record<CodeArtifactKind, string> = { html: "html", svg: "svg", markdown: "md", design: "json" };
+/** The longest path or address a pin keeps. Anything longer is not a real file or link. */
+const MAX_LOCATION = 4096;
+
+/** A pinned picture, video, song or embed, rather than code. */
+export const isMediaKind = (kind: ArtifactKind): kind is MediaArtifactKind => (MEDIA_KINDS as string[]).includes(kind);
 
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {});
 
@@ -64,6 +80,7 @@ const plainText = (html: string) =>
 
 /** A title from the source: an HTML or SVG <title>, an HTML <h1>, a Markdown heading; else the kind's own. */
 export function titleFor(kind: ArtifactKind, source: string): string {
+  if (isMediaKind(kind)) return FALLBACK_TITLE[kind];
   const tag = (name: string) => plainText(source.match(new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)</${name}>`, "i"))?.[1] ?? "");
   const found =
     kind === "markdown" ? (source.match(/^#{1,3}[ \t]+(.+)$/m)?.[1] ?? "").replace(/[#*_`]+/g, "").replace(/\s+/g, " ").trim()
@@ -87,21 +104,69 @@ export function readArtifacts(raw: unknown): ArtifactFile {
       .flatMap((item): NewVersion[] => {
         const x = record(item);
         if (typeof x.source !== "string" || x.source.length > MAX_SOURCE) return [];
-        return [{
-          source: x.source,
-          by: typeof x.by === "string" ? x.by : null,
-          seq: typeof x.seq === "number" && Number.isInteger(x.seq) ? x.seq : null,
-          at: typeof x.at === "number" && Number.isFinite(x.at) ? x.at : 0,
-        }];
+        const by = typeof x.by === "string" ? x.by : null;
+        const seq = typeof x.seq === "number" && Number.isInteger(x.seq) ? x.seq : null;
+        const at = typeof x.at === "number" && Number.isFinite(x.at) ? x.at : 0;
+        if (!isMediaKind(kind)) return [{ source: x.source, by, seq, at }];
+        // A media version must point at something of its artifact's kind; its source is that place.
+        const media = readMediaRef(x.media);
+        if (!media || media.kind !== kind) return [];
+        return [{ source: mediaLocation(media), by, seq, at, media }];
       })
       .map((version, i) => ({ n: i + 1, ...version }));
     if (versions.length === 0) return [];
     seen.add(a.id);
-    const title = typeof a.title === "string" && a.title.trim() ? a.title.trim().slice(0, 80) : titleFor(kind, versions[0].source);
+    const title = typeof a.title === "string" && a.title.trim() ? a.title.trim().slice(0, 80) : versions[0].media ? mediaName(versions[0].media) : titleFor(kind, versions[0].source);
     const path = typeof a.path === "string" && a.path ? a.path : undefined;
     return [path ? { id: a.id, title, kind, versions, path } : { id: a.id, title, kind, versions }];
   });
   return { version: 1, artifacts };
+}
+
+/** A saved media reference, checked; null when it isn't one. */
+export function readMediaRef(value: unknown): MediaRef | null {
+  const x = record(value);
+  const place = (key: "path" | "url") => (typeof x[key] === "string" && x[key] && (x[key] as string).length <= MAX_LOCATION ? (x[key] as string) : null);
+  const url = place("url");
+  // Only web addresses load directly; anything else (javascript:, file:) is not a link Deck follows.
+  const web = url && /^https?:\/\//i.test(url) ? url : null;
+  if (x.kind === "embed") return web ? { kind: "embed", url: web } : null;
+  if (x.kind !== "image" && x.kind !== "video" && x.kind !== "audio") return null;
+  const path = place("path");
+  if (path) return { kind: x.kind, path, by: typeof x.by === "string" && x.by ? x.by : null };
+  return web ? { kind: x.kind, url: web } : null;
+}
+
+/**
+ * Pin a piece of media. The same media pinned again (same mediaKey) opens
+ * the version already made; the same file or address reached another way (a
+ * different agent's reply linked it) becomes a new version of the same
+ * artifact; anything else is a new artifact. `added` is false when nothing
+ * changed. Only the reference is saved.
+ */
+export function pinMedia(file: ArtifactFile, item: MediaRef, at: number, newId: string): { file: ArtifactFile; artifactId: string; n: number; added: boolean } {
+  const key = mediaKey(item);
+  for (const artifact of file.artifacts) {
+    const match = artifact.versions.find((version) => version.media && mediaKey(version.media) === key);
+    if (match) return { file, artifactId: artifact.id, n: match.n, added: false };
+  }
+  const where = "path" in item ? "path" : "url";
+  const location = mediaLocation(item);
+  const version: NewVersion = { source: location, by: "path" in item ? item.by ?? null : null, seq: null, at, media: item };
+  const same = newestFirst(file).find((artifact) => artifact.kind === item.kind && artifact.versions.some((v) => v.media && where in v.media && mediaLocation(v.media) === location));
+  if (same) {
+    const n = same.versions.length + 1;
+    const next: Artifact = { ...same, versions: [...same.versions, { n, ...version }] };
+    return { file: { version: 1, artifacts: file.artifacts.map((a) => (a.id === same.id ? next : a)) }, artifactId: same.id, n, added: true };
+  }
+  const artifact: Artifact = { id: newId, title: mediaName(item).slice(0, 80) || FALLBACK_TITLE[item.kind], kind: item.kind, versions: [{ n: 1, ...version }] };
+  return { file: { version: 1, artifacts: [...file.artifacts, artifact] }, artifactId: newId, n: 1, added: true };
+}
+
+/** Take an artifact out of the list. Only the entry goes: a pinned file stays where it is. */
+export function removeArtifact(file: ArtifactFile, artifactId: string): ArtifactFile {
+  if (!file.artifacts.some((a) => a.id === artifactId)) return file;
+  return { version: 1, artifacts: file.artifacts.filter((a) => a.id !== artifactId) };
 }
 
 export function addArtifact(file: ArtifactFile, id: string, kind: ArtifactKind, version: NewVersion): { file: ArtifactFile; artifact: Artifact } {
@@ -221,7 +286,7 @@ export function ago(at: number, now: number): string {
 }
 
 /** A file name for saving or opening a version: "welcome-email-v3.html". */
-export function exportName(artifact: Pick<Artifact, "title" | "kind">, n: number): string {
+export function exportName(artifact: { title: string; kind: CodeArtifactKind }, n: number): string {
   const slug = artifact.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40).replace(/-+$/, "") || "artifact";
   return `${slug}-v${n}.${EXTENSION[artifact.kind]}`;
 }

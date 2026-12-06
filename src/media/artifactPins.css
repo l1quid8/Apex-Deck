@@ -1,0 +1,6 @@
+/* Pinned media in the Artifacts panel: the shared player, as wide as the panel. */
+.artifacts-media-body { display: flex; flex-direction: column; align-items: stretch; padding: 12px; overflow: auto; }
+.artifacts-media-body .media-view { width: 100%; }
+.artifacts-media-body .media-view img, .artifacts-media-body .media-view video { max-height: none; }
+.ph-art-media .media-view { width: 100%; border: 0; border-radius: 0; background: none; }
+.ph-art-media .media-view img, .ph-art-media .media-view video { max-height: 50vh; }
