@@ -1647,3 +1647,7 @@
 @media (prefers-reduced-motion: reduce) {
   .ph-msg.search-found { animation: none; outline: 2px solid var(--mint); outline-offset: 6px; background: color-mix(in srgb, var(--mint) 14%, transparent); }
 }
+
+/* An agent copy sits under its original, indented; no box of its own. */
+.ph-bot-entry.ph-bot-copy { padding-left: 28px; }
+.ph-bot-entry.ph-bot-copy + .ph-bot-entry.ph-bot-copy { border-top: 0; }

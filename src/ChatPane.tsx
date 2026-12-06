@@ -63,7 +63,8 @@ import { composerCopy, doingNow, elapsed, headLine, heardFrom, isCommandLine, qu
 import { botIdentity, mentionable, mentionFor, slug } from "./slug";
 import { copyRenamer, savedToAgents, type CopyOutcome, type CopyRename } from "./agentRenames";
 import { nameForModel, uniqueName } from "./quickAdd";
-import { agentLabel } from "./copyNames";
+import { agentLabel, copiesUnderOriginals, copyOriginalId, withNewCopyPicks } from "./copyNames";
+import { useCopyPolicy } from "./useCopyPolicy";
 import { addInOrder, batchLabel, checkBatch, lineupText, MAX_NEW_BOTS, splitAdded } from "./batchAdd";
 import { Fragment, type CSSProperties, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
@@ -1757,6 +1758,18 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       else setParticipants(list => list.filter(p => p.id !== id));
     } catch (error) { notify(`Could not remove the agent: ${String(error)}`, "error"); return; }
     if (editing === id) closeForm(draft.preset);
+  };
+  /** The ✕ on a copy: stop it if it is working and take it out. Its branch, pull request and folder stay. */
+  const [dismissing, setDismissing] = useState<string | null>(null);
+  const copies = useCopyPolicy(profileMode ? null : backend);
+  // The @ list offers the next copy of each agent in work threads (Settings → Agent copies).
+  const mentionPeople = useMemo(() => withNewCopyPicks(participants, copies, !talkOnly && !profileMode), [participants, copies, talkOnly, profileMode]);
+  const dismissCopy = async (p: ParticipantConfig) => {
+    setDismissing(p.id);
+    try { await backend.call("room_dismiss_agent_copy", { id: pane.id, participant: p.id }); }
+    catch (error) { notify(`Could not dismiss ${p.display_name}: ${String(error)}`, "error"); return; }
+    finally { setDismissing(null); }
+    setParticipants((list) => list.filter((q) => q.id !== p.id));
   };
   /** Kick: take a bot out from its chip at once, with Undo in the thread instead of a confirm box. */
   const kick = async (p: ParticipantConfig) => {
@@ -3986,8 +3999,20 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     {name}<span className="bot-meter-track" aria-hidden="true"><span style={{ width: `${percent(level)}%` }} className={isLow(level) ? "low" : undefined} /></span>
     {percent(level)}%{isLow(level) && <span className="usage-low"> low</span>}
   </span>;
-  const botControls = <>{participants.map(p => {
+  const botControls = <>{copiesUnderOriginals(participants).map(p => {
     const levels = levelsFor(p.id);
+    // A copy sits under its original with one ✕: it has no settings of its own to edit or save.
+    const copyOf = copyOriginalId(p.id);
+    if (copyOf && participants.some(o => o.id === copyOf)) return <article className="details-bot details-bot-child" key={p.id}>
+      <div className="details-bot-row">
+        <Avatar seed={appearance(p.id).seed} color={color(p.id)} levels={levels} refills={refillsFor(p.id)} working={Boolean(working[p.id]) && !asks[p.id]?.length} />
+        <div className="details-bot-copy">
+          <strong style={{ "--agent-color": color(p.id) } as CSSProperties}>{p.display_name}</strong>
+          <span className="muted">{working[p.id] ? "working" : "idle"} · copy of {agentName(copyOf)}</span>
+        </div>
+        <button className="icon small" disabled={dismissing === p.id || chatReadOnly} aria-label={`Dismiss ${p.display_name}`} title={working[p.id] ? `Stop ${p.display_name} and dismiss it. Its branch and folder stay.` : `Dismiss ${p.display_name}. Its branch and folder stay.`} onClick={() => void dismissCopy(p)}>✕</button>
+      </div>
+    </article>;
     return <article className="details-bot" key={p.id}>
       <div className="details-bot-row">
         <Avatar seed={appearance(p.id).seed} color={color(p.id)} levels={levels} refills={refillsFor(p.id)} working={Boolean(working[p.id]) && !asks[p.id]?.length} />
@@ -4557,7 +4582,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
             onAction={(action,limits)=>{if(!runner)return;void runnerAction(backend,pane.id,runner,action,limits,runnerClear.current).then(next=>{runnerClear.current=false;setRunner(next);}).catch(error=>notify(String(error),'error'));}}
             onReviewChanges={()=>{setTurnPaths(runner?.changedPaths??[]);setFocusPath(null);details?.show("changes");loadDiff();}}/>
           {runnerMode&&!runnerUnfinished&&<RunnerSetup config={runnerConfig} onConfig={setRunnerConfig} participants={participants.map(p=>({id:p.id,name:p.display_name}))} kind={runnerMode} interval={runnerInterval} onInterval={setRunnerInterval} limits={runnerLimits} onLimits={setRunnerLimits} onCancel={()=>setRunnerMode(null)}/>}
-          <ComposerMenu threadItems={threadItems} threadNotice={threadBlock && <div role="status" className="muted">{threadBlock}{multiWaiting && !multiBlocked && <button type="button" onPointerDown={event => event.preventDefault()} onClick={onOpenMulti}>Open it</button>}</div>} talkOnly={talkOnly} disabled={chatReadOnly} ref={composerMenu} planOn={planOn} disabledCommands={runnerUnfinished?{goal:`A ${runner!.kind} is unfinished here. End it first.`,loop:`A ${runner!.kind} is unfinished here. End it first.`}:planOn?{goal:'Turn off Plan first',loop:'Turn off Plan first'}:backend.supports?.('room_runner_v1')===false?{goal:'Update this host to use goals and loops',loop:'Update this host to use goals and loops'}:{}} participants={participants} mods={modHost.allCommands()} servers={serverTargets.flatMap(agent => (serverLists[agent] ?? []).map(entry => ({agent, ...entry})))} serverStatus={serverTargets.map(id => serverErrors[id] ?? (serverLists[id] ? "" : `Loading ${agentName(id)}’s servers, apps and plugins…`)).filter(Boolean).join(" · ")} serverMeta={[toolsLastChecked, toolsError].filter(Boolean).join(" · ")} refreshingServers={serverRefreshing} onRefreshServers={canRefreshTools ? refreshTools : undefined} trigger={threadTrigger} choose={(item, trigger) => {
+          <ComposerMenu threadItems={threadItems} threadNotice={threadBlock && <div role="status" className="muted">{threadBlock}{multiWaiting && !multiBlocked && <button type="button" onPointerDown={event => event.preventDefault()} onClick={onOpenMulti}>Open it</button>}</div>} talkOnly={talkOnly} disabled={chatReadOnly} ref={composerMenu} planOn={planOn} disabledCommands={runnerUnfinished?{goal:`A ${runner!.kind} is unfinished here. End it first.`,loop:`A ${runner!.kind} is unfinished here. End it first.`}:planOn?{goal:'Turn off Plan first',loop:'Turn off Plan first'}:backend.supports?.('room_runner_v1')===false?{goal:'Update this host to use goals and loops',loop:'Update this host to use goals and loops'}:{}} participants={mentionPeople} mods={modHost.allCommands()} servers={serverTargets.flatMap(agent => (serverLists[agent] ?? []).map(entry => ({agent, ...entry})))} serverStatus={serverTargets.map(id => serverErrors[id] ?? (serverLists[id] ? "" : `Loading ${agentName(id)}’s servers, apps and plugins…`)).filter(Boolean).join(" · ")} serverMeta={[toolsLastChecked, toolsError].filter(Boolean).join(" · ")} refreshingServers={serverRefreshing} onRefreshServers={canRefreshTools ? refreshTools : undefined} trigger={threadTrigger} choose={(item, trigger) => {
             if (item.kind === "thread") {
               if (!trigger || threadBlock || item.disabledReason || !onTagThread) return;
               onTagThread(pane.id, { paneId: item.paneId, hostId: item.hostId }, { text, tldr }, trigger.start, trigger.end);

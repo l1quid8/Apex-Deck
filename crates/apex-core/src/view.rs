@@ -34,15 +34,20 @@ pub struct ViewTurn {
     pub content: String,
 }
 
-pub(crate) fn display_name<'a>(id: &ParticipantId, roster: &'a [ParticipantConfig]) -> &'a str {
+pub(crate) fn display_name<'a>(id: &ParticipantId, roster: &'a [ParticipantConfig]) -> std::borrow::Cow<'a, str> {
     if id.as_str() == "deck" {
-        return "Deck";
+        return "Deck".into();
     }
-    roster
-        .iter()
-        .find(|c| &c.id == id)
-        .map(|c| c.display_name.as_str())
-        .unwrap_or("Former participant")
+    if let Some(c) = roster.iter().find(|c| &c.id == id) {
+        return c.display_name.as_str().into();
+    }
+    // A copy that left is still "Negron 2" while Negron is here (src/copyNames.ts agentLabel).
+    let copy = crate::agent_copies::original_in_copy_id(id.as_str()).and_then(|original| {
+        let number = id.as_str().strip_prefix(original)?.strip_prefix("-copy")?.split('-').next()?;
+        let original = roster.iter().find(|c| c.id.as_str() == original)?;
+        Some(format!("{} {number}", original.display_name))
+    });
+    copy.map_or("Former participant".into(), Into::into)
 }
 
 /// The instructions given to `me` at the start of every turn.
@@ -629,6 +634,10 @@ mod tests {
     #[test]
     fn deck_notes_are_shown_to_models_as_deck() {
         assert_eq!(display_name(&ParticipantId::new("deck"), &[]), "Deck");
+        let negron = cfg("negron", "Negron");
+        assert_eq!(display_name(&ParticipantId::new("negron-copy2-a1b2c3"), std::slice::from_ref(&negron)), "Negron 2", "a copy that left");
+        assert_eq!(display_name(&ParticipantId::new("negron-copy2-a1b2c3"), &[]), "Former participant", "its original left too");
+        assert_eq!(display_name(&ParticipantId::new("ghost"), &[negron]), "Former participant");
     }
 
     #[test]

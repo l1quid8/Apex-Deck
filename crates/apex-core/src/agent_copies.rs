@@ -11,6 +11,12 @@ pub const MAX_COPIES_PER_AGENT: usize = 4;
 /// The roster entry for a new copy of `original`, numbered `number` or the
 /// next free number. The settings are frozen from the original as they are now.
 pub fn plan_copy(room: &Room, original: &ParticipantId, number: Option<usize>) -> Result<ParticipantConfig, String> {
+    plan_copy_limited(room, original, number, MAX_COPIES_PER_AGENT)
+}
+
+/// `plan_copy` with the machine's own per-agent limit (Settings, 1 to 4).
+pub fn plan_copy_limited(room: &Room, original: &ParticipantId, number: Option<usize>, max_per_agent: usize) -> Result<ParticipantConfig, String> {
+    let max = max_per_agent.clamp(1, MAX_COPIES_PER_AGENT);
     if !room.kind().is_work() {
         return Err("Agent copies work only in work threads.".into());
     }
@@ -20,8 +26,9 @@ pub fn plan_copy(room: &Room, original: &ParticipantId, number: Option<usize>) -
     let configs = room.configs();
     let base = configs.iter().find(|c| &c.id == original).ok_or("Unknown participant in this thread.")?;
     let existing = room.agent_copies().values().filter(|o| *o == original).count();
-    if existing >= MAX_COPIES_PER_AGENT {
-        return Err(format!("{} already has {MAX_COPIES_PER_AGENT} copies in this thread.", base.display_name));
+    if existing >= max {
+        let copies = if max == 1 { "copy" } else { "copies" };
+        return Err(format!("{} already has {max} {copies} in this thread.", base.display_name));
     }
     let taken = |n: usize| {
         let name = format!("{} {n}", base.display_name);
@@ -190,6 +197,19 @@ mod tests {
         let err = plan_copy(&r, &ParticipantId::new("thadious"), None).unwrap_err();
         assert!(err.contains("already has 4 copies"), "{err}");
         assert!(plan_copy(&r, &first.unwrap(), None).unwrap_err().contains("can't have copies"));
+    }
+
+    #[test]
+    fn the_machine_limit_caps_copies_below_four() {
+        let mut r = room(&["thadious"]);
+        let c = plan_copy_limited(&r, &ParticipantId::new("thadious"), None, 1).unwrap();
+        add(&mut r, c, "thadious");
+        let err = plan_copy_limited(&r, &ParticipantId::new("thadious"), None, 1).unwrap_err();
+        assert!(err.contains("already has 1 copy in"), "{err}");
+        assert!(plan_copy_limited(&r, &ParticipantId::new("thadious"), None, 2).is_ok());
+        // Out-of-range limits are clamped, never zero or above four.
+        assert!(plan_copy_limited(&r, &ParticipantId::new("thadious"), None, 0).is_err());
+        assert!(plan_copy_limited(&r, &ParticipantId::new("thadious"), None, 99).is_ok());
     }
 
     #[test]

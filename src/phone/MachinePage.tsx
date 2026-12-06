@@ -3,6 +3,7 @@ import type { PhoneHost } from "../phoneBackend";
 import { downLine, isPaired, type LinkView, type Machine, type PairedMachine } from "../phoneRules";
 import type { Route } from "./remotePlugin";
 import { CodeModeSettings } from "./CodeModeSettings";
+import { AgentCopiesSettings } from "./AgentCopiesSettings";
 import { formatDaemonBuildLine } from "./buildSummary";
 import type { PhoneComputerStatus } from "./ComputerUseSettings";
 import { ChevronRight } from "./icons";
@@ -149,6 +150,7 @@ export function MachinePage({
           )}
 
           <CodeModeSettings host={host} />
+          <AgentCopiesSettings host={host} />
 
           <div className="ph-list">
             <button

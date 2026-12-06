@@ -2505,6 +2505,8 @@ button.icon.small { min-width: 26px; min-height: 26px; }
 
 /* UI review, stage 3: one compact row per bot in thread details. */
 .details-bot { border: 0; border-radius: 6px; padding: 6px 4px; margin-bottom: 4px; }
+/* An agent copy sits under its original, indented, with only a ✕. */
+.details-bot.details-bot-child { margin-left: 24px; }
 .details-bot:hover { background: #ffffff05; }
 .details-bot-row { display: flex; align-items: flex-start; gap: 10px; }
 .details-bot-copy { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: 1px; }
@@ -4686,3 +4688,8 @@ button.quick-cell:focus-visible { outline: 2px solid var(--accent); outline-offs
 .ws-row:has(> .project-review-count):is(:hover, :focus-within, .lit) > .row-acts { position: static; transform: none; margin-right: 6px; }
 .body.project-review-open .ws-row.active { border-color: color-mix(in srgb, var(--accent) 40%, transparent); background: color-mix(in srgb, var(--accent) 9%, var(--panel)); }
 .deck-menu [data-key="code-review"] > svg { color: var(--accent); }
+
+/* Settings → Agent copies: switch, then the 1-4 stepper. */
+.agent-copies-control { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.agent-copies-stepper { display: inline-flex; align-items: center; gap: 6px; }
+.agent-copies-stepper output { min-width: 1.5em; text-align: center; font-variant-numeric: tabular-nums; }

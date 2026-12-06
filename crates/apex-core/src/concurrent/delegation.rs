@@ -187,7 +187,7 @@ impl ConcurrentRoom {
         assignment: &str,
         commit: &(dyn Fn(&crate::RoomSnapshot) -> Result<(), String> + Send + Sync),
         sink: Sink<'_>,
-        make_copy: Option<&MakeCopy<'_>>,
+        make_copy: Option<(&MakeCopy<'_>, usize)>,
     ) -> Result<Option<TurnBatch>, String> {
         let mut room = self.room.lock().await;
         self.check_open()?;
@@ -258,8 +258,9 @@ impl ConcurrentRoom {
         let mut generation = generation;
         let mut copied = false;
         if can_copy && (active.assigned.contains_key(&recipient.id) || self.participant_slot_busy(&recipient.id)) {
-            let config = crate::agent_copies::plan_copy(&room, &recipient.id, None)?;
-            let participant = make_copy.unwrap()(config)?;
+            let (make, max_per_agent) = make_copy.unwrap();
+            let config = crate::agent_copies::plan_copy_limited(&room, &recipient.id, None, max_per_agent)?;
+            let participant = make(config)?;
             let config = participant.config().clone();
             if !room.add_agent_copy(participant, &original.id) {
                 return Err("Deck couldn't add the copy to this thread.".into());
