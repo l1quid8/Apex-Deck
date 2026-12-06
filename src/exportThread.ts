@@ -1,3 +1,4 @@
+import { agentLabel } from "./copyNames.ts";
 import { identiconCells, legacyAppearance } from "./identicon.ts";
 import { parseBlocks, parseInline, type Inline } from "./markdownText.ts";
 import type { AnswerEntry } from "./interactiveAnswers/contract.ts";
@@ -31,7 +32,7 @@ function printed(message: Message, t: ThreadExport): string {
 function speakerName(message: Message, participants: ParticipantConfig[]): string {
   if (message.speaker.kind === "human") return "Human";
   const id = message.speaker.id;
-  return participants.find((p) => p.id === id)?.display_name ?? id;
+  return agentLabel(id, participants);
 }
 
 /** A readable copy of every saved message, without the model compaction summary. */

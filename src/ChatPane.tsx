@@ -63,6 +63,7 @@ import { composerCopy, doingNow, elapsed, headLine, heardFrom, isCommandLine, qu
 import { botIdentity, mentionable, mentionFor, slug } from "./slug";
 import { copyRenamer, savedToAgents, type CopyOutcome, type CopyRename } from "./agentRenames";
 import { nameForModel, uniqueName } from "./quickAdd";
+import { agentLabel } from "./copyNames";
 import { addInOrder, batchLabel, checkBatch, lineupText, MAX_NEW_BOTS, splitAdded } from "./batchAdd";
 import { Fragment, type CSSProperties, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
@@ -1136,7 +1137,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   // (or its Agents-tab name) rather than labelling them with its permanent id.
   const lastNames = useRef(new Map<string, string>());
   for (const p of [...profiles, ...participants]) lastNames.current.set(p.id, p.display_name);
-  const agentName = (id: string) => namesRef.current.get(id) ?? lastNames.current.get(id) ?? id;
+  const agentName = (id: string) => namesRef.current.get(id) ?? lastNames.current.get(id) ?? agentLabel(id, [...participants, ...profiles]);
   const identities = useRef(new Map<string, AgentAppearance>());
   for (const p of [...participants, ...profiles]) {
     identities.current.set(p.id, p.appearance ?? legacyAppearance(p.id));

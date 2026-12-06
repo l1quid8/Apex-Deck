@@ -185,6 +185,7 @@ import { PhoneResets } from "./PhoneResets";
 import { resolveMessage, type MergedHit, type MessageTarget } from "../globalSearch";
 import { PhoneMore } from "./PhoneMore";
 import { placeToRestore, type ReadingPlace } from "./readingPlace";
+import { agentLabel } from "../copyNames";
 
 const NO_ASKS: ThreadAsks = { questions: [], offer: null };
 /** Pictures shown lately, across threads, so swiping back doesn't fetch them again. */
@@ -2592,7 +2593,7 @@ export function PhoneApp() {
           if (command.name === "compact") { await host.backend.roomCompact(pane.id); setNotice("Compacted. The agents now see a summary; you still see every message."); }
           else if (command.name === "curate") {
             const reply = await host.backend.roomCurate(pane.id);
-            const name = shown?.participants.find((who) => who.id === reply.by)?.display_name ?? reply.by;
+            const name = shown?.participants.find((who) => who.id === reply.by)?.display_name ?? agentLabel(reply.by, shown?.participants ?? []);
             setNotice(curateNotice({ ...reply, by: name })?.text ?? "Done. Old messages are hidden from the agents.");
           } else setNotice(undoNotice(await host.backend.roomCurateUndo(pane.id)).text);
         } catch (error) { setNotice(failedNotice(typed, error)); }
@@ -2887,7 +2888,7 @@ export function PhoneApp() {
     return ok;
   }
 
-  const nameIn = (id: string) => roomRef.current?.participants.find((p) => p.id === id)?.display_name ?? id;
+  const nameIn = (id: string) => roomRef.current?.participants.find((p) => p.id === id)?.display_name ?? agentLabel(id, roomRef.current?.participants ?? []);
 
   /** Quote a message in the box, or the `part` of it picked for Add to chat. A TL;DR instruction rides on a sent message but never shows, so the quote leaves it out.
    *  `key` is the open thread's box (`openKey`), which names a chat's machine as well as its id. */
@@ -5145,7 +5146,7 @@ function ThreadView(props: {
     // Follow it from here, so what streams in next stays in view.
     if (open) requestAnimationFrame(() => props.endRef.current?.scrollIntoView({ block: "end" }));
   };
-  const person = (id: string) => props.participants.find((participant) => participant.id === id) ?? { id, display_name: id, look: legacyAppearance(id) };
+  const person = (id: string) => props.participants.find((participant) => participant.id === id) ?? { id, display_name: agentLabel(id, props.participants), look: legacyAppearance(id) };
   const onlyTarget = props.toIds?.length === 1 ? props.toIds[0] : null;
   const hold = onlyTarget ? props.holds?.participants?.[onlyTarget] : null;
   const heldTarget = onlyTarget && hold && !hold.draining ? person(onlyTarget).display_name : null;
