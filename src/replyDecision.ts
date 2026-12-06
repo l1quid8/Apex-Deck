@@ -47,8 +47,24 @@ export function mentionsPullRequest(texts: string[]): boolean {
 export interface ReplyOffer {
   mode: SuggestionsMode;
   replySeq: number | null;
+  /** The reply the decision sits under: for a Git card, the one whose receipt Deck accepted. Older hosts omit it. */
+  decisionSeq?: number | null;
   checkout: Pick<ThreadWorkflow, "generation" | "root" | "branch" | "repo"> | null;
   decision: ReplyDecision | null;
+}
+
+/**
+ * Where the decision card goes. `fresh`: the offer was read for the newest
+ * reply, so it may show. `at`: the shown agent reply it sits under (a Git card
+ * under the reply whose receipt Deck accepted, never a newer one), or null to
+ * show it after the thread.
+ */
+export function decisionPlace(offer: Pick<ReplyOffer, "replySeq" | "decisionSeq"> | null, replies: readonly { seq: number; bot: boolean }[]): { fresh: boolean; at: number | null } {
+  const last = replies.at(-1);
+  const fresh = Boolean(offer && last?.bot && offer.replySeq === last.seq);
+  const want = offer ? offer.decisionSeq ?? offer.replySeq : null;
+  const at = want !== null && replies.some(reply => reply.bot && reply.seq === want) ? want : null;
+  return { fresh, at };
 }
 
 export async function actOnDecision(backend: Backend, id: string, shown: ReplyOffer, dismiss: boolean) {

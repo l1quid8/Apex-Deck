@@ -13,6 +13,7 @@ for (const [name, query] of [
   ['phone reply suggestions share the Host setting, decisions, and active merge across modes', '?suggestions'],
   ['phone agent suggestions work on connections without native Git actions', '?suggestions&textOnly'],
   ['phone Git actions sit under the reply whose receipt Deck accepted', '?receipt'],
+  ['phone merge card sits under the accepted reply with reply suggestions and Git on', '?receipt&suggestions'],
 ]) test(name, {timeout:90000}, async () => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'phone-thread-git-'));
   const server = await createServer({cacheDir:path.join(temp,'cache'), server:{port:0}, logLevel:'error'});

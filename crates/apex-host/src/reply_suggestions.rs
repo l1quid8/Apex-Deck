@@ -232,6 +232,16 @@ pub fn decide(facts: &Facts<'_>, dismissed: impl Fn(&str) -> bool) -> Option<Dec
     }
 }
 
+/// The reply a decision sits under. A Git card goes under the reply whose
+/// receipt Deck accepted, never a newer one; a question, or a workflow with no
+/// accepted receipt, under the newest reply.
+pub fn decision_seq(decision: Option<&Decision>, workflow: Option<&Workflow>, newest: Option<u64>) -> Option<u64> {
+    match decision {
+        Some(d) if d.kind != Kind::Question => workflow.and_then(|w| w.receipt_seq).or(newest),
+        _ => newest,
+    }
+}
+
 fn question(facts: &Facts<'_>, reply: &Reply<'_>) -> Option<Decision> {
     let by = reply.by?;
     let ask = ask(reply.text)?;
@@ -419,6 +429,18 @@ mod tests {
             "pushed": true, "fix_requested": false,
         }))
         .unwrap()
+    }
+    #[test]
+    fn git_cards_sit_under_the_accepted_reply_and_questions_under_the_newest() {
+        let mut w = workflow(Phase::Ready, true);
+        let merge = decided(Mode::DecisionCard, Some(&w), Checks::Passed { pr: 42 }, "Done.", &[]).expect("merge card");
+        assert_ne!(merge.kind, Kind::Question);
+        assert_eq!(decision_seq(Some(&merge), Some(&w), Some(9)), Some(9), "no accepted receipt: the newest reply");
+        w.receipt_seq = Some(3);
+        assert_eq!(decision_seq(Some(&merge), Some(&w), Some(9)), Some(3), "a newer reply never takes the Git card");
+        let ask = decided(Mode::DecisionCard, None, Checks::Passed { pr: 42 }, "Done.\nDeck asks: Add logging to the alert? | Add logging", &[]).expect("question");
+        assert_eq!(decision_seq(Some(&ask), Some(&w), Some(9)), Some(9));
+        assert_eq!(decision_seq(None, Some(&w), Some(9)), Some(9));
     }
     fn decided(mode: Mode, w: Option<&Workflow>, checks: Checks, text: &str, dismissed: &[String]) -> Option<Decision> {
         let head = "a".repeat(40);

@@ -162,7 +162,7 @@ import type { ProjectMonitor } from "../apexAgentModel";
 import { folderCopyText } from "../threadCopy";
 import { ReplyDecisionCard, useReplyOffer } from "../ReplyDecisionCard";
 import { ReplySuggestionsSetting } from "../ReplySuggestionsSetting";
-import { visibleReply } from "../replyDecision";
+import { decisionPlace, visibleReply } from "../replyDecision";
 import { PhoneThreadGit } from "./PhoneThreadGit";
 import { WorktreesPane, copyNeedsYou, useWorktrees } from "./WorktreesPane";
 import { newBelow } from "./worktrees";
@@ -4825,7 +4825,9 @@ function ThreadView(props: {
   const latest = props.messages.at(-1);
   const busy = Object.keys(props.working).length > 0;
   const { offer, refresh } = useReplyOffer(decisionBackend, props.paneId, !paused && !props.stale, latest?.seq ?? null, busy);
-  const decisionSeq = latest?.speaker.kind === "bot" && latest.seq === offer?.replySeq ? latest.seq : null;
+  // A Git card sits under the reply whose receipt Deck accepted, never a newer one.
+  const decisionAt = decisionPlace(offer, props.messages.map(m => ({ seq: m.seq, bot: m.speaker.kind === "bot" })));
+  const decisionSeq = decisionAt.at;
   const gitAt = props.gitActions && props.gitReceiptSeq != null && props.messages.some(m => m.seq === props.gitReceiptSeq && m.speaker.kind === "bot") ? props.gitReceiptSeq : null;
   const pendingMerge = offer?.decision?.kind === "merging";
   // Runner replies are folded into a closed disclosure. Keep their decision reachable.
@@ -4833,7 +4835,7 @@ function ThreadView(props: {
   // Older transports and some platforms cannot admit phone Git writes.
   const canShowDecision = offer?.decision?.kind === "question" ||
     props.suggestionHost?.supports("phone_thread_git_v1");
-  const decisionCard = decisionBackend && offer?.decision && canShowDecision && (pendingMerge || (!busy && decisionSeq !== null)) &&
+  const decisionCard = decisionBackend && offer?.decision && canShowDecision && (pendingMerge || (!busy && decisionAt.fresh)) &&
     <ReplyDecisionCard key={offer.decision.key} backend={decisionBackend} room={props.paneId}
       offer={offer} refresh={refresh} focused={false} report={props.onDecisionResult} />;
   const showList = !props.suggestionHost || (offer && offer.mode !== "off" && !offer.decision);
@@ -5375,7 +5377,7 @@ function ThreadView(props: {
             </PhoneWorkingTurn>
           );
         })}
-        {(foldedDecision || (pendingMerge && decisionSeq === null)) && decisionCard}
+        {(foldedDecision || decisionSeq === null) && decisionCard}
         {gitAt === null && props.gitActions}
         {props.approvals.map((card) => (
           <div key={card.request} className="ph-approval">

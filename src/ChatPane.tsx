@@ -96,8 +96,8 @@ import { ApprovalCard, type MadeChange } from "./ApprovalCard";
 import { QuestionForm } from "./QuestionForm";
 import { ReplyDecisionCard, useReplyOffer } from "./ReplyDecisionCard";
 import { ReplyNextSteps } from "./ReplyNextSteps";
-import { visibleReply } from "./replyDecision";
-import { gitCardReply } from "./gitChanges";
+import { decisionPlace, visibleReply } from "./replyDecision";
+import { gitCardBranchActions, gitCardReply } from "./gitChanges";
 import { CLEAR_BUSY, CLEARED, commandRefusal, imageLabel, imageMessage, unknownCommand } from "./commandRules";
 import { answerText, dismissSteps, formKey, formView, forgetQuestions, questionSignal, questionSnapshot, recordQuestion, restoreRoomQuestions, subscribeQuestions, suggestionHint, type FormView } from "./questions";
 import { recordApproval, approvalSignal, approvalSnapshot, cardsByBot, deadlineNote, forgetRoom, openCards, subscribeApprovals } from "./approvals";
@@ -1060,8 +1060,10 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const lastMessage = useMemo(() => messagesOf(entries).at(-1), [entries]);
   const { offer, refresh: refreshDecision } = useReplyOffer(backend, pane.id, visible && ready && !profileMode && !chatReadOnly && !chatBlocked, lastMessage?.seq ?? null, busy);
   const pendingMerge = offer?.decision?.kind === "merging";
-  const decisionSeq = lastMessage?.speaker.kind === "bot" && offer?.replySeq === lastMessage.seq ? lastMessage.seq : null;
-  const decisionCard = offer?.decision && (pendingMerge || (!busy && decisionSeq !== null)) ?
+  // A Git card sits under the reply whose receipt Deck accepted, never a newer one.
+  const decisionAt = decisionPlace(offer, messagesOf(entries).map(m => ({ seq: m.seq, bot: m.speaker.kind === "bot" })));
+  const decisionSeq = decisionAt.at;
+  const decisionCard = offer?.decision && (pendingMerge || (!busy && decisionAt.fresh)) ?
     <ReplyDecisionCard key={offer.decision.key} offer={offer} backend={backend} room={pane.id} refresh={refreshDecision}
       focused={focused} report={(message, error) => notify(message, error ? "error" : "info")} /> : null;
   const inline = offer?.mode === "next_steps";
@@ -4023,7 +4025,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       {artifacts.artifacts.length > 0 && <button key={artifactGlow || undefined} className={`ghost small${liveView ? " on" : ""}${artifactGlow ? " artifact-glow" : ""}`} aria-pressed={liveView !== null} aria-label={`Artifacts · ${artifacts.artifacts.length}${newArtifacts ? `, ${unseenArtifacts} new` : ""}`} title="Artifacts" onClick={toggleArtifacts}>
         <ArtifactsIcon /><span className="count-label">Artifacts · </span>{artifacts.artifacts.length}{newArtifacts && <span className="new-dot" aria-hidden="true" />}
       </button>}
-      {!profileMode && cwd && <GitChangesMenu key={`${pane.id}:${cwd}:${backend.host?.id ?? "local"}`} backend={backend} room={pane.id} cwd={cwd} active={focused} ready={ready} revision={changes.length + entries.length} request={gitMenuRequest} target={gitCardTarget} canOpen={true} onOpen={() => { if (latestGitSeq !== null) openGitCard(latestGitSeq, null); else openStandaloneGitCard(); }} onClose={closeGitCard} onWorktrees={onWorktrees} onChanged={() => { if (showChangesRef.current) loadDiff(); }} onReceipt={setReceiptSeq} onReview={() => { setTurnPaths(null); setFocusPath(null); details?.show("changes"); loadDiff(); }} />}
+      {!profileMode && cwd && <GitChangesMenu key={`${pane.id}:${cwd}:${backend.host?.id ?? "local"}`} backend={backend} room={pane.id} cwd={cwd} active={focused} ready={ready} revision={changes.length + entries.length} request={gitMenuRequest} target={gitCardTarget} canOpen={true} onOpen={() => { if (latestGitSeq !== null) openGitCard(latestGitSeq, null); else openStandaloneGitCard(); }} onClose={closeGitCard} onWorktrees={onWorktrees} onChanged={() => { if (showChangesRef.current) loadDiff(); }} onReceipt={setReceiptSeq} branchActions={gitCardBranchActions(gitCardSeq, latestGitSeq)} onReview={() => { setTurnPaths(null); setFocusPath(null); details?.show("changes"); loadDiff(); }} />}
     </div>
   );
   // The bots sit in their own row under the message box.
@@ -4314,7 +4316,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
             ? [<div key={`u${entry.message.seq}`} className="unseen-divider" role="separator" aria-label="New since you looked"><span>New since you looked</span></div>, item, ...after]
             : [item, ...after];
         })}
-        {pendingMerge && decisionSeq === null && decisionCard}
+        {decisionSeq === null && decisionCard}
         {Object.entries(turnProgress).filter(([, turn]) => turn.outcome).map(([id, turn]) => <InterruptedSteps key={`ended-${id}`} name={agentName(id)} turn={turn} renderText={(text) => <Markdown text={text} onOpen={openTarget} />} />)}
         {transcriptMounted.current && Object.entries(drafts).map(([id, partial]) => {
           const turn = working[id];

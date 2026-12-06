@@ -44,6 +44,15 @@ export function gitGates(state: Pick<GitState, 'branch' | 'target' | 'ahead' | '
  * even one with changed files or a rejected receipt, never takes the card.
  * Without one, the newest agent reply with changed files.
  */
+/**
+ * Whether the open Git card offers branch actions such as Push: only the
+ * standalone card (seq -1) and the card under the thread's Git reply. A newer
+ * reply's changed-files strip opens its own diff without them.
+ */
+export function gitCardBranchActions(cardSeq: number | null, cardReply: number | null): boolean {
+  return cardSeq === -1 || (cardSeq !== null && cardSeq === cardReply);
+}
+
 export function gitCardReply(replies: readonly { seq: number; bot: boolean; files: boolean }[], receiptSeq: number | null): number | null {
   if (receiptSeq !== null) return replies.some(reply => reply.bot && reply.seq === receiptSeq) ? receiptSeq : null;
   for (let i = replies.length - 1; i >= 0; i--) if (replies[i].bot && replies[i].files) return replies[i].seq;

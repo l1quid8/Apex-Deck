@@ -4468,7 +4468,10 @@ impl Host {
         let checkout = workflow.as_ref().map(|w| serde_json::json!({
             "repo": w.repo, "branch": w.branch, "root": w.root, "generation": w.generation,
         }));
-        Ok(serde_json::json!({ "mode": mode, "replySeq": last.as_ref().map(|(seq, _, _)| seq),
+        let newest = last.as_ref().map(|(seq, _, _)| *seq as u64);
+        // Freshness is checked against replySeq; placement uses decisionSeq.
+        let at = crate::reply_suggestions::decision_seq(decision.as_ref(), workflow.as_ref(), newest);
+        Ok(serde_json::json!({ "mode": mode, "replySeq": newest, "decisionSeq": at,
             "checkout": checkout, "decision": decision }))
     }
 

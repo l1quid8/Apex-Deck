@@ -12,10 +12,12 @@ interface Props {
   request: GitMenuRequest | null; target: HTMLElement | null; canOpen: boolean; onOpen: () => void; onClose: () => void; onReview: () => void; onChanged: () => void;
   /** The reply whose receipt the host accepted for this thread's merge request, or null. */
   onReceipt?: (seq: number | null) => void;
+  /** Push and other branch actions; off when a newer reply's changed files opened the card. */
+  branchActions?: boolean;
 }
 
 /** One live checkout card, mounted inside the selected reply. */
-export function GitChangesMenu({ backend, room, cwd, active, ready, revision, request, target, canOpen, onOpen, onClose, onReview, onChanged, onWorktrees, onReceipt }: Props) {
+export function GitChangesMenu({ backend, room, cwd, active, ready, revision, request, target, canOpen, onOpen, onClose, onReview, onChanged, onWorktrees, onReceipt, branchActions = true }: Props) {
   const id = useId();
   const open = request !== null;
   const [state, setState] = useState<GitState | null>(null);
@@ -126,7 +128,7 @@ export function GitChangesMenu({ backend, room, cwd, active, ready, revision, re
             </div>)}
           </div>}
         </div>
-        {state.branch && !["main", "master"].includes(state.branch) && (state.ahead > 0 || current) && current?.phase !== "merged" &&
+        {branchActions && state.branch && !["main", "master"].includes(state.branch) && (state.ahead > 0 || current) && current?.phase !== "merged" &&
           <div className="git-branch-actions"><button type="button" title={`Push committed changes to origin/${state.branch}`}
             disabled={blocked || pending || current?.pushed || !state.originRepo} onClick={() => void push()}>{current?.pushed ? "Pushed" : "Push"}</button></div>}
         {status && <p role="status">{status}</p>}
