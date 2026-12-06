@@ -2044,14 +2044,15 @@ impl Host {
         Ok(outcome)
     }
 
-    async fn prepare_receipted_work_post(&self, id: &str, handle: &RoomHandle, participant: &ParticipantId, held: &apex_core::HeldMessage) -> Result<(Option<TurnBatch>, apex_core::ClientMessageRecord), String> {
-        let known = handle.checkpoint.lock().unwrap().snapshot.client_messages.contains_key(&held.id);
-        if !known {
+    /// `recipients` is `None` for a message the room already took: its
+    /// record answers, whoever it went to.
+    async fn prepare_receipted_work_post(&self, id: &str, handle: &RoomHandle, recipients: Option<Vec<ParticipantId>>, held: &apex_core::HeldMessage) -> Result<(Option<TurnBatch>, apex_core::ClientMessageRecord), String> {
+        if let Some(recipients) = &recipients {
             self.refuse_moved_chat(id)?;
-            self.prepare_post_context(id, handle, &held.text, Some(std::slice::from_ref(participant))).await?;
+            self.prepare_post_context(id, handle, &held.text, Some(recipients)).await?;
         }
         let accepted = handle.runtime.begin_client_post_keeping_default(
-            &held.text, Some(vec![participant.clone()]), held.id.clone(), false, None, held.keep_default,
+            &held.text, recipients, held.id.clone(), false, None, held.keep_default,
             &|snapshot| self.commit_client_snapshot(id, handle, snapshot),
             &|event| self.publish_committed_post(id, handle, event),
         ).await?;
@@ -2192,8 +2193,13 @@ impl Host {
         self.run_batch(&id, &handle, batch).await
     }
 
+    /// Who a message would go to. A mention of a copy that doesn't exist yet
+    /// (`@thadious-2`) names its original, so clients queue it there and
+    /// never under whoever was tagged last.
     pub async fn room_targets(&self, id: String, text: String) -> Result<Vec<ParticipantId>, String> {
-        Ok(self.handle(&id)?.runtime.targets(&text).await)
+        let handle = self.handle(&id)?;
+        let room = handle.room.lock().await;
+        Ok(apex_core::agent_copies::preview_targets(&room, &text))
     }
 
     /// Saves the user message once, then runs targets in the background.

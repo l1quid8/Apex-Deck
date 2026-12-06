@@ -141,7 +141,11 @@ impl Host {
                 if !room.configs().iter().any(|config| config.id == participant) {
                     return Err("This participant is no longer in the thread".into());
                 }
-                if let Some(hold) = room.participant_holds().get(&participant) {
+                // A message that starts a copy goes to the copy, not into
+                // the paused original's queue.
+                let starts_copy = !apex_core::agent_copies::requested_originals(&room, &message.text).is_empty()
+                    && apex_core::agent_copies::preview_targets(&room, &message.text) == [participant.clone()];
+                if let Some(hold) = room.participant_holds().get(&participant).filter(|_| !starts_copy) {
                     let pause_id = hold.pause_id.clone();
                     room.enqueue_held_message(
                         &participant,
@@ -160,9 +164,28 @@ impl Host {
         if !accepted {
             self.yield_runner_to_work_post(&id, &handle)?;
         }
-        let (batch, record) = self
-            .prepare_receipted_work_post(&id, &handle, &participant, &message)
-            .await?;
+        // The host decides who answers: a message naming a new copy
+        // (`@thadious-2`) starts it and goes to it. The receipt says who got
+        // the message so the client marks them busy, not the lane it used.
+        let (recipients, copies) = if accepted {
+            (None, Default::default())
+        } else {
+            let (targets, copies) = self
+                .recipients_with_copies(&id, &handle, &message.text, Some(vec![participant.clone()]), false)
+                .await?;
+            (Some(targets.unwrap_or_else(|| vec![participant.clone()])), copies)
+        };
+        let (batch, record) = match self
+            .prepare_receipted_work_post(&id, &handle, recipients, &message)
+            .await
+        {
+            Ok(accepted) => accepted,
+            Err(why) => {
+                self.forget_agent_copies(&id, &handle, copies).await;
+                return Err(why);
+            }
+        };
+        drop(copies);
         drop(checkout);
         drop(runner);
         if let Some(batch) = batch {
@@ -172,7 +195,8 @@ impl Host {
                 batch.with_answer_guidance(message.interactive_answers, capability),
             );
         }
-        Ok(json!({"messageId": message.id, "state": record.state, "replySeqs": record.reply_seqs}))
+        let recipients = record.request.as_ref().map(|request| request.targets.clone()).unwrap_or_else(|| vec![participant]);
+        Ok(json!({"messageId": message.id, "state": record.state, "replySeqs": record.reply_seqs, "recipients": recipients}))
     }
 
     fn yield_runner_to_work_post(&self, id: &str, handle: &RoomHandle) -> Result<(), String> {

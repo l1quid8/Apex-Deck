@@ -192,3 +192,21 @@ test('a held receipt cannot release a newer active turn that began while admissi
   await sent;
   assert.equal(queue.state.sam, 'working');
 });
+
+test('a message the host gave to a new copy frees the original lane for the next message', async () => {
+  const posted = [];
+  const copy = 'negron-copy2-abc123';
+  const queue = new ParticipantQueues(async () => ['negron'], async () => {}, async () => {}, () => {},
+    undefined, undefined, true, null, null, {
+      enabled: () => true,
+      post: async item => {
+        posted.push(item.text);
+        return item.text.startsWith('@negron-2') ? { state: 'running', recipients: [copy] } : { state: 'running' };
+      },
+    });
+  await queue.send('@negron-2 sleep 45');
+  assert.notEqual(queue.state.negron, 'working', 'Negron never runs this turn');
+  await queue.send('@negron next');
+  assert.deepEqual(posted, ['@negron-2 sleep 45', '@negron next'], 'the next message is not stuck behind the copy');
+  assert.equal(queue.state.negron, 'working');
+});

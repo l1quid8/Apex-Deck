@@ -170,7 +170,8 @@ interface Making {
 interface HostWorkDelivery {
   enabled(): boolean;
   shouldRetain?(error: unknown): boolean;
-  post(item: ParticipantMessage, messageId: string): Promise<{ state: string }>;
+  /** `recipients`: who the host gave the message to, which can be a new copy instead of the lane's agent. */
+  post(item: ParticipantMessage, messageId: string): Promise<{ state: string; recipients?: string[] }>;
 }
 
 /** A recipient FIFO, shared by thread composers, slices, phone and voice. */
@@ -972,7 +973,11 @@ export class ParticipantQueues {
             const receipt = await deliver.post(item, item.hostMessageId);
             // An idle/start event may already describe a newer turn than this reply.
             if (revision === this.activityRevision.get(participant)) {
-              this.state[participant] = receipt.state === "running" ? "working" : previousActivity;
+              // A message naming a new copy ("@thadious-2") queues in the original's lane, but the host
+              // gives it to the copy. The lane must not wait on a turn that never runs; the copy's own
+              // turn events mark it busy.
+              const got = receipt.recipients?.length ? receipt.recipients : [participant];
+              this.state[participant] = receipt.state === "running" && got.includes(participant) ? "working" : previousActivity;
               this.publish();
             }
           } else await this.post(

@@ -4,6 +4,7 @@
 import type { TurnPolicy } from "./types";
 import { joinNames } from "./composerStatus.ts";
 import { mentionFor, type Mentionable } from "./slug.ts";
+import { requestedCopyOriginal } from "./copyNames.ts";
 
 const LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
 
@@ -53,7 +54,9 @@ export function namedIn(text: string, people: readonly Mentionable[]): string[] 
  * Who `text` @mentions, by the room's rules: "everyone" for @all or
  * @everyone, otherwise the bots mentioned, first mention first. A word is a
  * bot's current mention (see mentionFor) and nothing else, so a renamed
- * bot's old name reaches nobody.
+ * bot's old name reaches nobody. A new copy's mention ("@thadious-2" before
+ * Thadious 2 exists) names its original, whose lane the message queues in
+ * until the host starts the copy (agent_copies::preview_targets).
  */
 export function mentionTarget(text: string, people: readonly Mentionable[]): "everyone" | string[] {
   const found: string[] = [];
@@ -61,7 +64,7 @@ export function mentionTarget(text: string, people: readonly Mentionable[]): "ev
   for (const word of mentionedWords(text)) {
     if (word === "all" || word === "everyone") everyone = true;
     else {
-      const id = people.find((p) => mentionFor(p) === word)?.id;
+      const id = people.find((p) => mentionFor(p) === word)?.id ?? requestedCopyOriginal(word, people) ?? undefined;
       if (id && !found.includes(id)) found.push(id);
     }
   }

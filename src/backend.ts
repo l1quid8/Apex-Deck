@@ -21,6 +21,8 @@ export interface WorkPostReceipt {
   messageId: string;
   state: ClientMessageState | "held" | "removed";
   pauseId?: string;
+  /** Who the host gave the message to: a new copy ("Thadious 2") when the text named one. Older hosts omit it. */
+  recipients?: string[];
 }
 export interface WorkResumeReceipt {
   pauseId: string;

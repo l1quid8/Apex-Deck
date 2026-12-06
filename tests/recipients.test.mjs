@@ -60,3 +60,16 @@ test("examples use a renamed bot's new name", () => {
   assert.equal(exampleRows([{ id: "jigga", display_name: "Atlas" }])[1].text, "@atlas review the last commit");
 });
 
+
+test("a new copy's mention names its original until the host starts the copy", () => {
+  const people = bots("negron", "opussy");
+  assert.deepEqual(mentionTarget("@negron-2 sleep 45", people), ["negron"]);
+  assert.equal(hasMention("@negron-2 sleep 45", people), true);
+  assert.deepEqual(mentionTarget("@negron-02 hi", people), [], "not canonical");
+  assert.deepEqual(mentionTarget("@negron-1 hi", people), []);
+  // Once the copy is here, its own mention is the copy.
+  const withCopy = [...people, { id: "negron-copy2-abc123", display_name: "negron 2" }];
+  assert.deepEqual(mentionTarget("@negron-2 hi", withCopy), ["negron-copy2-abc123"]);
+  // A copy can't have copies.
+  assert.deepEqual(mentionTarget("@negron-2-2 hi", withCopy), []);
+});

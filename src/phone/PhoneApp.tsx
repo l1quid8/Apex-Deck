@@ -1749,7 +1749,7 @@ export function PhoneApp() {
         }
         if (item?.hostMessageId) {
           item.hostWireText ??= text;
-          const reply = await api.call<{ state: string }>("room_hold_post", { id: paneId, participant: to[0], messageId: item.hostMessageId, text: item.hostWireText, ...item.hostOptions });
+          const reply = await api.call<{ state: string; recipients?: string[] }>("room_hold_post", { id: paneId, participant: to[0], messageId: item.hostMessageId, text: item.hostWireText, ...item.hostOptions });
           queuedDrafts.current.delete(key);
           return reply;
         }
