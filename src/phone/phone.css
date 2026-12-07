@@ -1611,16 +1611,8 @@
 .ph-app .apex-agent-all .compact-actions { width: 100%; min-width: 0; flex-wrap: wrap; gap: 0 4px; }
 .ph-app .apex-agent-all .compact-actions > .message-time { order: -2; opacity: 1; font-size: 11px; margin: 0; }
 .ph-app .apex-agent-all .compact-actions > .action-disclosure { order: -1; }
-.ph-app .apex-agent-all .compact-actions .msg-action { min-width: 44px; min-height: 44px; height: 44px; opacity: 1; }
-.ph-app .apex-agent-all .compact-actions :is(.message-primary-actions, .message-action-items) { display: flex; flex-wrap: wrap; gap: 0; }
-.ph-app .apex-agent-all .compact-actions.expanded > .message-primary-actions { flex-basis: 100%; }
-.ph-app .apex-agent-all .compact-actions .apex-agent-reaction-options { max-width: calc(100vw - 56px); flex-wrap: wrap; box-sizing: border-box; }
-.ph-app .apex-agent-all .compact-actions .apex-agent-reactions { max-width: 100%; flex-wrap: wrap; }
-
-.ph-app .apex-agent-all .compact-actions .message-primary-actions[hidden] { display: none; }
+.ph-app .apex-agent-all .compact-actions > .msg-action, .ph-app .apex-agent-all .compact-actions > .apex-agent-reactions > .msg-action { min-width: 44px; min-height: 44px; height: 44px; opacity: 1; }
 .ph-app .apex-agent-all .assistant-composer-heading strong { min-width: 0; overflow-wrap: anywhere; }
-.ph-app .apex-agent-all .compact-actions.expanded > .apex-agent-reactions { flex-basis: 100%; }
-.ph-app .apex-agent-all .apex-agent-message-row.human .compact-actions.expanded > .apex-agent-reactions { justify-content: flex-end; }
 
 .ph-assistant-row { display: flex; align-items: stretch; }
 .ph-assistant-row > .ph-srow { flex: 1; min-width: 0; }

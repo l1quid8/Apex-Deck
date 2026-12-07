@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { readResponseAloud } from './voice/coordinator.ts';
 
 /** Read one assistant message aloud: the Mac app uses the Kokoro voice from Settings; the phone uses its machine's Kokoro voice, else the iPhone voice. */
-export function ReadAloudAction({ text }: { text: string }) {
+/** `label` shows the action's name under its icon, as in the phone's message menu. */
+export function ReadAloudAction({ text, label = false }: { text: string; label?: boolean }) {
   const [speaking, setSpeaking] = useState(false);
   const [error, setError] = useState('');
   const playback = useRef<ReturnType<typeof readResponseAloud> | null>(null);
@@ -30,5 +31,5 @@ export function ReadAloudAction({ text }: { text: string }) {
     }).finally(() => {
       if (playback.current === current) { playback.current = null; setSpeaking(false); }
     });
-  }}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{speaking ? <rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" /> : <><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5Z" /><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11" /></>}</svg></button>{error && <span className="read-aloud-error" role="alert">{error}</span>}</>;
+  }}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{speaking ? <rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" /> : <><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5Z" /><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11" /></>}</svg>{label && <span>{speaking ? 'Stop' : 'Read aloud'}</span>}</button>{error && <span className="read-aloud-error" role="alert">{error}</span>}</>;
 }

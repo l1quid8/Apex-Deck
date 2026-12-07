@@ -1130,6 +1130,16 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           const watchDecision = item.role === 'assistant' && assistant?.responsibilities?.find(watch =>
             watch.state === 'watching' && watch.decision?.status === 'pending' && watch.decision.messageId === item.id
           )?.decision;
+          // Alfred's own actions ("Listed schedules") belong under his reply, not inside your message.
+          // Until that reply exists, they wait under your message so Undo and Open stay reachable.
+          const receiptEvent = item.eventId;
+          const replyForEvent = receiptEvent ? assistant?.messages.find(m => m.role === 'assistant' && m.eventId === receiptEvent) : undefined;
+          const ownsReceipts = !!receiptEvent && (item.role === 'assistant' ? replyForEvent?.id === item.id : item.role === 'human' && !replyForEvent);
+          const receipts = ownsReceipts ? (assistant?.adminReceipts ?? []).filter(r => r.eventId === receiptEvent) : [];
+          const adminNotes = receipts.length ? { label: receipts.map(r => r.summary).join(' · '), buttons: receipts.map(r => <span className="admin-note-buttons" key={r.id}>
+            {r.uiTarget && onAdminTarget && <button type="button" onClick={() => onAdminTarget(r.uiTarget!)}>{r.uiTarget.kind === 'assignProjects' ? 'Assign project' : 'Open'}</button>}
+            {r.ok && r.undo && personal?.undoAdmin && <button type="button" disabled={busy || personal.offline || r.undoneAt != null} onClick={() => void run(async () => { await personal.undoAdmin!(r.id); })}>{r.undoneAt != null ? 'Undone' : 'Undo'}</button>}
+          </span>) } : null;
           const personalBody = <>
             <small className={`apex-agent-message-meta${phoneTab && lanes.length <= 1 && !item.legacy && item.kind !== 'helper' && item.role !== 'system' ? ' alfred-dot-redundant-author' : ''}`}>{embedded&&item.role==='assistant'&&assistantAvatar}{item.role === 'human' ? 'You' : item.role === 'system' ? 'App' : personal!.name}{lanes.length > 1 && <> · <button type="button" className="apex-agent-project-tag" onClick={() => { setFocus(PERSONAL); setDraftFallback(PERSONAL); }} title={`Reply to ${personal!.name}`}>{personal!.hostName}</button></>}{item.legacy && <LegacyBadge />}{item.kind === 'helper' && <span className="apex-agent-helper-label">Helper</span>}{embedded&&item.role==='assistant'&&<time>{clock(item.at)}</time>}</small>
             {attachedHandoffs.length ? attachedHandoffs.map((job, index) => <span key={job.id}>{handoffPill(job, index === 0 ? message.text : '')}<HandoffTaskQuestion task={job} lane={personal!} onOpenQuestion={onOpenQuestion} /></span>) : item.role === 'human' ? <p>{message.text}</p> : <div className={`apex-agent-message-body${phone ? " ph-md" : ""}`}><Markdown text={message.text} onOpen={openMessageLink} /></div>}
@@ -1145,15 +1155,14 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
             {item.role === 'human' && activeDesktopWork && activeDesktopWork.eventId === item.eventId &&
               !assistant?.messages.some(m => m.role === 'assistant' && m.eventId === item.eventId) &&
               <small role="status">{activeDesktopWork.label}</small>}
-            {item.role === 'human' && (assistant?.adminReceipts ?? []).filter(r => r.eventId && r.eventId === item.eventId).map(r =>
-              <div className="dot-actions" key={r.id}>
-                <span>{r.summary}</span>
-                {r.uiTarget && onAdminTarget && <button onClick={() => onAdminTarget(r.uiTarget!)}>{r.uiTarget.kind === 'assignProjects' ? 'Assign project' : 'Open'}</button>}
-                {r.ok && r.undo && personal?.undoAdmin && <button disabled={busy || personal.offline || r.undoneAt != null} onClick={() => void run(async () => { await personal.undoAdmin!(r.id); })}>{r.undoneAt != null ? 'Undone' : 'Undo'}</button>}
-              </div>)}
+            {adminNotes && !(phone && item.role === 'assistant' && eventId && (item.stepCount ?? 0) > 0 && personal?.readSteps) && <div className="dot-actions admin-notes">
+              <span>{adminNotes.label}</span>{adminNotes.buttons}
+            </div>}
             {item.role !== 'human' && shipOffers.offers.filter(offer => offer.messageId === item.id).map(offer => <ShipOfferCard key={offer.pr} offer={offer} lane={personal!} refresh={shipOffers.refresh} />)}
             {phone && item.role === 'assistant' && eventId && item.stepCount !== undefined && item.stepCount > 0 && personal?.readSteps &&
-              (item.stepCount === 1
+              (adminNotes
+                ? <div className="dot-actions admin-notes"><SavedSteps count={item.stepCount} label={adminNotes.label} unavailableText="Steps are no longer available." load={() => personal.readSteps!(eventId)} />{adminNotes.buttons}</div>
+                : item.stepCount === 1
                 ? <AlfredSingleStep key={JSON.stringify([personal.draftKey, eventId])} offline={!!personal.offline} load={() => personal.readSteps!(eventId)} />
                 : <SavedSteps count={item.stepCount} unavailableText="Steps are no longer available." load={() => personal.readSteps!(eventId)} />)}
             {!!nextSteps?.length && <ReplyNextSteps disabled={busy || assistant?.paused}
