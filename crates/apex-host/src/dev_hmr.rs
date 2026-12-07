@@ -216,8 +216,6 @@ mod inner {
 
         #[test]
         fn dev_hmr_path_matching_is_strictly_scoped_to_registered_root() {
-            // This host points the shared key store at its own file and saves a key.
-            let _keys = crate::KEYS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let tmp = tempfile::tempdir().unwrap();
             let root = register_temp_root_for_test(tmp.path());
             assert!(is_dev_hmr_path(&root.join("saved-chats-v1").join("room-authority-v1.json")));
@@ -253,8 +251,19 @@ mod inner {
             }
         }
 
-        #[tokio::test]
-        async fn registered_dev_hmr_root_admits_full_suite_and_blocks_provenance_execute() {
+        #[test]
+        fn registered_dev_hmr_root_admits_full_suite_and_blocks_provenance_execute() {
+            // This host points the shared key store at its own file and saves a key, so it
+            // must not run alongside other tests that use the process-wide key store.
+            let _keys = crate::KEYS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(registered_dev_hmr_root_body());
+        }
+
+        async fn registered_dev_hmr_root_body() {
             let tmp = tempfile::tempdir().unwrap();
             let root = register_temp_root_for_test(tmp.path());
             let host = Host::try_new(

@@ -1847,13 +1847,13 @@ mod tests {
                         }
                         "/item/public_token/exchange" => ("200 OK", json!({
                             "access_token": "access-production-super-secret-token",
-                            "item_id": "item-cap1-xyz"
+                            "item_id": "item-example-1"
                         })),
                         "/accounts/get" => ("200 OK", json!({
-                            "item": { "item_id": "item-cap1-xyz", "institution_id": "ins_example1" },
+                            "item": { "item_id": "item-example-1", "institution_id": "ins_example1" },
                             "accounts": [
                                 {
-                                    "account_id": "acc_venture",
+                                    "account_id": "acc_card_a",
                                     "name": "Travel Card",
                                     "official_name": "Travel Rewards Card",
                                     "mask": "4242",
@@ -1862,7 +1862,7 @@ mod tests {
                                     "balances": { "current": 410.25, "available": 4589.75, "limit": 5000.0, "iso_currency_code": "USD" }
                                 },
                                 {
-                                    "account_id": "acc_savor",
+                                    "account_id": "acc_card_b",
                                     "name": "Dining Card",
                                     "mask": "8899",
                                     "type": "credit",
@@ -1893,7 +1893,7 @@ mod tests {
                                     "added": [
                                         {
                                             "transaction_id": "tx_1",
-                                            "account_id": "acc_venture",
+                                            "account_id": "acc_card_a",
                                             "name": "Coffee Roasters",
                                             "merchant_name": "Coffee Roasters",
                                             "amount": 14.50,
@@ -1904,7 +1904,7 @@ mod tests {
                                         },
                                         {
                                             "transaction_id": "tx_dup",
-                                            "account_id": "acc_savor",
+                                            "account_id": "acc_card_b",
                                             "name": "Bookshop",
                                             "amount": 22.00,
                                             "iso_currency_code": "USD",
@@ -1930,7 +1930,7 @@ mod tests {
                                         "added": [
                                             {
                                                 "transaction_id": "tx_dup",
-                                                "account_id": "acc_savor",
+                                                "account_id": "acc_card_b",
                                                 "name": "Bookshop",
                                                 "amount": 22.00,
                                                 "iso_currency_code": "USD",
@@ -1940,7 +1940,7 @@ mod tests {
                                             },
                                             {
                                                 "transaction_id": "tx_payment",
-                                                "account_id": "acc_venture",
+                                                "account_id": "acc_card_a",
                                                 "name": "Online Payment",
                                                 "amount": -100.00,
                                                 "iso_currency_code": "USD",
@@ -1952,7 +1952,7 @@ mod tests {
                                         "modified": [
                                             {
                                                 "transaction_id": "tx_1",
-                                                "account_id": "acc_venture",
+                                                "account_id": "acc_card_a",
                                                 "name": "Coffee Roasters",
                                                 "merchant_name": "Coffee Roasters",
                                                 "amount": 16.50,
@@ -2128,19 +2128,19 @@ mod tests {
             assert!(finance.remove_keys().await.is_err());
 
             // 6. Transient `/item/remove` error preserves Keychain token and local item!
-            let unlink_err = finance.unlink_item("item-cap1-xyz".into()).await.unwrap_err();
+            let unlink_err = finance.unlink_item("item-example-1".into()).await.unwrap_err();
             assert!(unlink_err.contains("Kept local connection intact"), "got: {unlink_err}");
             assert_eq!(finance.snapshot().await.unwrap().items.len(), 1);
-            assert!(apex_adapters::keys::lookup(&item_token_key("item-cap1-xyz")).is_some());
+            assert!(apex_adapters::keys::lookup(&item_token_key("item-example-1")).is_some());
 
             // 7. Successful `/item/remove` deletes Keychain token & local item, preserving monotonic slot count.
             mock.fail_unlink.store(false, Ordering::SeqCst);
-            let after_unlink = finance.unlink_item("item-cap1-xyz".into()).await.unwrap();
+            let after_unlink = finance.unlink_item("item-example-1".into()).await.unwrap();
             assert!(after_unlink.items.is_empty());
             assert!(after_unlink.accounts.is_empty());
             assert!(after_unlink.transactions.is_empty());
             assert_eq!(after_unlink.lifetime_slots_used, 1);
-            assert!(apex_adapters::keys::lookup(&item_token_key("item-cap1-xyz")).is_none());
+            assert!(apex_adapters::keys::lookup(&item_token_key("item-example-1")).is_none());
 
             // 8. Loopback handoff verifies 32-byte nonce AND Origin header!
             let changed_count = Arc::new(AtomicUsize::new(0));
@@ -2210,7 +2210,7 @@ mod tests {
 
             // 9. MAX_SYNC_PAGES overflow must never commit a partial mid-pagination cursor!
             mock.endless_pagination.store(true, Ordering::SeqCst);
-            let page_overflow = finance.sync(Some("item-cap1-xyz".into())).await.unwrap_err();
+            let page_overflow = finance.sync(Some("item-example-1".into())).await.unwrap_err();
             assert!(page_overflow.contains("exceeded 50 pages"), "got: {page_overflow}");
             let after_overflow = finance.snapshot().await.unwrap();
             assert_eq!(
@@ -2222,7 +2222,7 @@ mod tests {
             mock.endless_pagination.store(false, Ordering::SeqCst);
 
             // Unlink again and verify remove_keys works cleanly.
-            finance.unlink_item("item-cap1-xyz".into()).await.unwrap();
+            finance.unlink_item("item-example-1".into()).await.unwrap();
             let cleared = finance.remove_keys().await.unwrap();
             assert!(!cleared.configured);
             assert_eq!(cleared.key_source, FinanceKeySource::Missing);
