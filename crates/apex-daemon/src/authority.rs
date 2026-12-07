@@ -63,6 +63,21 @@ pub fn command_needs(command: &Command) -> Need {
         RoomBotBalance { .. } => Need::Paired,
         // Same rule for a saved agent outside any thread: its own address and key only.
         AgentBotModels { .. } => Need::Paired,
+        // Host-scoped plan meters, reset redemption, and saved-profile prepaid balances:
+        // reads only saved profiles and installed tools on this machine, never caller URLs.
+        UsageSnapshot {} | UsagePlanReset { .. } => Need::Paired,
+        // BYOK Plaid Trial Finance subsystem:
+        // - Invariant 1 (vs `ApiKeySave` / `ApiBalance`, which are `Need::Never`):
+        //   `FinanceKeysSave` / `FinanceKeysRemove` and all `Finance*` calls hardcode the
+        //   Keychain entry names (`PLAID_CLIENT_ID`, `PLAID_SECRET`, `PLAID_ITEM_TOKEN_*`)
+        //   and Plaid hosts (`production.plaid.com`, `sandbox.plaid.com`); callers can never
+        //   read/overwrite arbitrary provider keys or probe arbitrary URLs.
+        // - Invariant 2 (vs `OpenTarget`, which is `Need::Never`):
+        //   `FinanceLinkBegin { host_browser: true }` only ever opens its own freshly bound
+        //   1-shot loopback `http://127.0.0.1:<port>/<32-byte-nonce>` URL, never a caller target.
+        FinanceSnapshot {} | FinanceKeysSave { .. } | FinanceKeysRemove {}
+        | FinanceLinkBegin { .. } | FinanceLinkComplete { .. } | FinanceLinkExchange { .. }
+        | FinanceSync { .. } | FinanceItemUnlink { .. } => Need::Paired,
 
         ChatCreate { .. } => Need::Paired,
         ChatImport { .. } => Need::Paired,
@@ -177,6 +192,7 @@ pub fn event_needs(event: &HostEvent) -> Need {
         HostEvent::PtyData { .. } | HostEvent::PtyExit { .. } | HostEvent::PtyRenamed { .. } => Need::Paired,
         HostEvent::SessionChanged(_) => Need::Paired,
         HostEvent::SettingsChanged(_) => Need::Paired,
+        HostEvent::FinanceChanged {} => Need::Paired,
         HostEvent::QuitRequested(_) => Need::Never,
     }
 }
@@ -482,6 +498,10 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         AgentBotModels { .. } => None,
         RoomBotBalance { .. } => None,
         RoomPlanReset { .. } => None,
+        UsageSnapshot {} | UsagePlanReset { .. } => None,
+        FinanceSnapshot {} | FinanceKeysSave { .. } | FinanceKeysRemove {}
+        | FinanceLinkBegin { .. } | FinanceLinkComplete { .. } | FinanceLinkExchange { .. }
+        | FinanceSync { .. } | FinanceItemUnlink { .. } => None,
         OpenTarget { .. } => None,
         WorkspaceRead { .. } => None,
         PathsExist { .. } => None,
@@ -650,6 +670,16 @@ pub(crate) mod tests {
             ("room_bot_models", true, json!({ "room": "mine", "participant": "deep" })),
             ("room_bot_balance", true, json!({ "room": "mine", "participant": "deep" })),
             ("room_plan_reset", true, json!({ "room": "mine", "tool": "codex" })),
+            ("usage_snapshot", true, json!({})),
+            ("usage_plan_reset", true, json!({ "tool": "codex" })),
+            ("finance_snapshot", true, json!({})),
+            ("finance_keys_save", true, json!({ "clientId": "cid_12345678", "secret": "sec_12345678" })),
+            ("finance_keys_remove", true, json!({})),
+            ("finance_link_begin", true, json!({ "hostBrowser": false })),
+            ("finance_link_complete", true, json!({ "linkToken": "link-production-123" })),
+            ("finance_link_exchange", true, json!({ "publicToken": "public-production-123" })),
+            ("finance_sync", true, json!({})),
+            ("finance_item_unlink", true, json!({ "itemId": "item-1" })),
             ("answer_save", true, json!({ "room": "mine", "key": "1:hosting", "fingerprint": "0a1b2c3d", "inputs": {}, "revision": 0 })),
             ("post_capabilities", true, json!({})),
             ("voice_capabilities", true, json!({})),
@@ -867,6 +897,7 @@ pub(crate) mod tests {
             (HostEvent::PtyRenamed { id: "p".into(), name: "dev server".into() }, true),
             (HostEvent::SessionChanged(json!({})), true),
             (HostEvent::SettingsChanged(json!({})), true),
+            (HostEvent::FinanceChanged {}, true),
             (HostEvent::QuitRequested(1), false),
         ]
     }

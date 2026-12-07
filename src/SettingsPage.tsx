@@ -12,6 +12,7 @@ import type { Backend, KeyState } from "./backend";
 import { forgetModels, rememberedModels } from "./modelMemory";
 import { isWindows, showInFileManagerLabel } from "./paths";
 import { LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
+import { withFinanceTimeout } from "./moreDataStore.ts";
 import { providerEnabled } from "./providers";
 import { CALL_VOICES, DEFAULT_META_MODEL, DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_VOICE, META_MODELS, REALTIME_MODELS, REALTIME_VOICES, defaultVoiceOf, readVoiceSettings, realtimeVoiceLabel } from "./voice/settings";
 import { VoiceSampleButton } from "./voice/VoiceSampleButton";
@@ -661,6 +662,83 @@ function ProvidersSection({ settings, onChange, agents, profiles, backend, highl
     <div className={`settings-card ${highlightId==='api-key' ? 'search-highlight' : ''}`} id="api-key">
       {names.map(name=><KeyRow key={name} name={name} note={usageNote(uses.get(name)?.agents ?? 0, uses.get(name)?.image)} state={states[name]} backend={backend} onChanged={refresh} />)}
       {names.length===0 && <Row label="No API keys referenced yet" note="Add an OpenAI-compatible provider or use a saved agent that references an API key env var." />}
+    </div>
+    {!backend.demo && typeof backend.financeSnapshot === "function" && <PlaidSettingsCard backend={backend} highlight={highlightId==='plaid-keys'} />}
+  </>;
+}
+
+export function PlaidSettingsCard({ backend, highlight }: { backend: Backend; highlight: boolean }) {
+  const [snap, setSnap] = useState<import("./types").FinanceSnapshot | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [clientId, setClientId] = useState("");
+  const [secret, setSecret] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let cancelled = false;
+    let off: (() => void) | undefined;
+    const reload = () => {
+      backend.financeSnapshot?.().then(
+        (next) => {
+          if (!cancelled) setSnap(next);
+        },
+        () => {},
+      );
+    };
+    reload();
+    backend.onFinanceChanged?.(reload).then(
+      (u) => {
+        if (cancelled) u();
+        else off = u;
+      },
+      () => {},
+    );
+    return () => {
+      cancelled = true;
+      off?.();
+    };
+  }, [backend]);
+  const save = async () => {
+    if (!backend.financeKeysSave || !clientId.trim() || !secret.trim() || busy) return;
+    setBusy(true); setError("");
+    try {
+      const next = await withFinanceTimeout(backend.financeKeysSave(clientId.trim(), secret.trim()), "this Mac");
+      setSnap(next); setClientId(""); setSecret(""); setEditing(false);
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+  const remove = async () => {
+    if (!backend.financeKeysRemove || busy) return;
+    setBusy(true); setError("");
+    try { const next = await withFinanceTimeout(backend.financeKeysRemove(), "this Mac"); setSnap(next); }
+    catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+  const openLink = async () => {
+    if (!backend.financeLinkBegin || busy) return;
+    setBusy(true); setError("");
+    try { await withFinanceTimeout(backend.financeLinkBegin(true), "this Mac"); }
+    catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+  const statusNote = error || (snap?.configured
+    ? `Client ID ${snap.clientIdHint ?? "saved"} · ${snap.items.length} ${snap.items.length === 1 ? "bank" : "banks"} linked · ${snap.lifetimeSlotsUsed} of ${snap.trialSlotLimit} Trial slots used in Deck.`
+    : "Bring your own free Plaid Trial keys for the phone More → Finance tile. Stored in Keychain; never exposed to agents automatically.");
+  return <>
+    <div className="settings-subhead"><h3>Finance (Plaid Trial)</h3><p>Optional read-only personal bank sync for the phone Finance tile. Uses your own free Plaid Trial account (up to 10 connections).</p></div>
+    <div className={`settings-card ${highlight ? 'search-highlight' : ''}`} id="plaid-keys">
+      <Row label="Plaid Trial keys" note={statusNote}>
+        {snap && <span className={snap.configured ? "key-state found" : "key-state missing"}><span className="dot" aria-hidden="true"/>{snap.configured ? (snap.keySource === "environment" ? "From environment" : "Saved") : "Missing"}</span>}
+        {snap?.configured && !editing && <button className="ghost" disabled={busy} onClick={openLink}>Link bank in browser</button>}
+        {!editing && <button className="ghost" disabled={busy} onClick={()=>{ setError(""); setEditing(true); }}>{snap?.configured ? "Replace" : "Add keys"}</button>}
+        {snap?.configured && snap.keySource === "saved" && snap.items.length === 0 && !editing && <button className="ghost" disabled={busy} onClick={remove}>Remove</button>}
+      </Row>
+      {editing && <Row label="Client ID & Production secret" note="Validated with Plaid Production/Trial before saving to Keychain.">
+        <input type="text" aria-label="Plaid Client ID" placeholder="Client ID" autoComplete="off" spellCheck={false} disabled={busy} value={clientId} onChange={e=>setClientId(e.target.value)} />
+        <input type="password" aria-label="Plaid Production secret" placeholder="Production / Trial secret" autoComplete="off" spellCheck={false} disabled={busy} value={secret} onChange={e=>setSecret(e.target.value)} onKeyDown={e=>{ if(e.key==="Enter"){ e.preventDefault(); void save(); } else if(e.key==="Escape"){ setEditing(false); } }} />
+        <button disabled={!clientId.trim() || !secret.trim() || busy} onClick={save}>{busy ? "Checking…" : "Test & save"}</button>
+        <button className="ghost" disabled={busy} onClick={()=>{ setClientId(""); setSecret(""); setEditing(false); }}>Cancel</button>
+      </Row>}
     </div>
   </>;
 }

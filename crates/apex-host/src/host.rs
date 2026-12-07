@@ -242,6 +242,7 @@ pub struct Host {
     pub(crate) agent_instances: agent_instances::AgentInstances,
     runner_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) runner_service: Arc<Mutex<crate::runner::service::RunnerService>>,
+    pub(crate) finance: Arc<crate::finance::Finance>,
 }
 
 /// Counts one running chain for as long as it lives.
@@ -370,12 +371,23 @@ impl Host {
         let compacting = Arc::clone(&snapshots);
         std::thread::spawn(move || { let _maintenance = compact_maintenance; compacting.compact(); });
         apex_adapters::allow_reading(&paths.data.join("attachments"));
-        apex_adapters::keys::use_folder(&paths.data);
+        if dev_hmr {
+            // `apex-daemon-dev` is an ad-hoc linker-signed debug binary strictly confined
+            // to `Dev-HMR`. Keep its secrets in `0600` `Dev-HMR/api-keys.json` so rebuilds
+            // never trigger macOS SecurityAgent Keychain modals against Stable's items or
+            // mutate Stable's Keychain. Shipped/signed builds always use `use_folder`.
+            apex_adapters::keys::use_file(&paths.data);
+        } else if !cfg!(test) {
+            // Unit tests build many hosts in one process; pointing the shared key
+            // store at the login Keychain would send a test's fake keys there.
+            apex_adapters::keys::use_folder(&paths.data);
+        }
         let phone = crate::phone::Phone::new(paths.data.clone(), runtime.clone());
         let fold_queue = Arc::new(crate::bot_copies::FoldQueue::new(paths.data.clone()));
         let runner_service = Arc::new(Mutex::new(crate::runner::service::RunnerService::new(paths.data.clone())));
         let computer = crate::computer::Computer::new(&paths.data);
         let tool_inventory = crate::tool_inventory::ToolInventoryStore::load(&paths.data);
+        let finance = crate::finance::Finance::new(paths.data.clone());
         apply_user_identity(&store.settings().ok().flatten().unwrap_or_default());
         apex_adapters::set_code_mode_enabled(&paths.data,
             store.settings().ok().flatten().as_ref().and_then(|s| s["apexCodeMode"].as_str()) != Some("off"));
@@ -426,6 +438,7 @@ impl Host {
             phone,
             fold_queue,
             runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(), agent_instances,
+            finance,
         });
 
         let _ = host.me.set(Arc::downgrade(&host));

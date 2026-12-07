@@ -251,8 +251,19 @@ mod inner {
             }
         }
 
-        #[tokio::test]
-        async fn registered_dev_hmr_root_admits_full_suite_and_blocks_provenance_execute() {
+        #[test]
+        fn registered_dev_hmr_root_admits_full_suite_and_blocks_provenance_execute() {
+            // This host points the shared key store at its own file and saves a key, so it
+            // must not run alongside other tests that use the process-wide key store.
+            let _keys = crate::KEYS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(registered_dev_hmr_root_body());
+        }
+
+        async fn registered_dev_hmr_root_body() {
             let tmp = tempfile::tempdir().unwrap();
             let root = register_temp_root_for_test(tmp.path());
             let host = Host::try_new(
@@ -274,6 +285,18 @@ mod inner {
 
             let search_open = Command::from_json(json!({ "cmd": "search_open", "args": {} })).unwrap();
             assert!(host.call_from(search_open, caller.clone()).await.is_ok());
+
+            // Dev-HMR must keep saved keys inside its own 0600 `api-keys.json` file rather than
+            // reaching into Stable's macOS Keychain items and triggering SecurityAgent modals.
+            apex_adapters::keys::save("DEV_HMR_TEST_KEY", "dev-only-secret").unwrap();
+            let key_file = root.join("api-keys.json");
+            assert!(key_file.is_file(), "expected Dev-HMR keys in {}", key_file.display());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            apex_adapters::keys::remove("DEV_HMR_TEST_KEY").unwrap();
 
             let receipt = Command::from_json(json!({
                 "cmd": "provenance_execute",

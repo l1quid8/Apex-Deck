@@ -130,7 +130,7 @@ async function scenario(url) {
   }
   try {
     await win.loadURL(url);
-    await wait(() => document.querySelectorAll('.ph-more-tile').length === 5);
+    await wait(() => document.querySelectorAll('.ph-more-tile').length === 7);
     const moreLayout = await run(() => {
       const search = document.querySelector('.ph-more-search').getBoundingClientRect();
       const grid = document.querySelector('.ph-more-grid').getBoundingClientRect();

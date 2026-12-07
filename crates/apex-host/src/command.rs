@@ -374,6 +374,16 @@ pub enum Command {
     AgentBotModels { participant: ParticipantId },
     RoomBotBalance { room: String, participant: ParticipantId },
     RoomPlanReset { room: String, tool: AgentTool, #[serde(default)] credit: Option<String>, #[serde(default)] key: Option<String> },
+    UsageSnapshot {},
+    UsagePlanReset { tool: AgentTool, #[serde(default)] credit: Option<String>, #[serde(default)] key: Option<String> },
+    FinanceSnapshot {},
+    FinanceKeysSave { client_id: String, secret: String },
+    FinanceKeysRemove {},
+    FinanceLinkBegin { #[serde(default)] host_browser: bool },
+    FinanceLinkComplete { link_token: String },
+    FinanceLinkExchange { public_token: String, #[serde(default)] institution_id: Option<String>, #[serde(default)] institution_name: Option<String> },
+    FinanceSync { #[serde(default)] item_id: Option<String> },
+    FinanceItemUnlink { item_id: String },
     OpenTarget { target: String, cwd: Option<String>, reveal: Option<bool> },
     WorkspaceRead { target: String, cwd: Option<String> },
     PathsExist { targets: Vec<String>, cwd: Option<String> },
@@ -493,7 +503,11 @@ impl Command {
             | RoomHoldPause { .. } | RoomHoldPost { .. } | RoomHoldResume { .. } | RoomHoldEdit { .. } | RoomHoldRemove { .. }
             | RoomStopRequest { .. } | RoomTurn { .. } | RoomStop { .. } | RoomClear { .. } | RoomRewind { .. } | RoomRevertPlan { .. } | RoomRevert { .. }
             | RoomPin { .. } | RoomUnpin { .. } | RoomCompact { .. } | RoomCurate { .. } | RoomCurateUndo { .. } | RoomClose { .. } | RoomBotModels { .. }
-            | RoomBotBalance { .. } | RoomPlanReset { .. } | RoomRunnerState { .. } | RoomDismissAgentCopy { .. } => Policy::OPEN,
+            | RoomBotBalance { .. } | RoomPlanReset { .. } | RoomRunnerState { .. } | RoomDismissAgentCopy { .. }
+            | UsageSnapshot { .. } | UsagePlanReset { .. }
+            | FinanceSnapshot { .. } | FinanceKeysSave { .. } | FinanceKeysRemove { .. }
+            | FinanceLinkBegin { .. } | FinanceLinkComplete { .. } | FinanceLinkExchange { .. }
+            | FinanceSync { .. } | FinanceItemUnlink { .. } => Policy::OPEN,
             // Monitor
             MonitorList { .. } | MonitorGet { .. } | MonitorSuggestSources { .. } | MonitorAssign { .. } | MonitorSourcesUpdate { .. }
             | MonitorProfileUpdate { .. } | MonitorMessage { .. } | MonitorReact { .. } | MonitorConnect { .. } | MonitorWatchSave { .. } | MonitorWatchStop { .. }
@@ -1273,6 +1287,16 @@ impl Host {
             AgentBotModels { participant } => reply(self.agent_bot_models(&participant).await?),
             RoomBotBalance { room, participant } => reply(self.room_bot_balance(&room, &participant).await?),
             RoomPlanReset { room, tool, credit, key } => reply(self.room_plan_reset(&room, tool, credit, key).await?),
+            UsageSnapshot {} => reply(self.usage_snapshot().await?),
+            UsagePlanReset { tool, credit, key } => reply(self.usage_plan_reset(tool, credit, key).await?),
+            FinanceSnapshot {} => reply(self.finance_snapshot().await?),
+            FinanceKeysSave { client_id, secret } => reply(self.finance_keys_save(client_id, secret).await?),
+            FinanceKeysRemove {} => reply(self.finance_keys_remove().await?),
+            FinanceLinkBegin { host_browser } => reply(self.finance_link_begin(host_browser).await?),
+            FinanceLinkComplete { link_token } => reply(self.finance_link_complete(link_token).await?),
+            FinanceLinkExchange { public_token, institution_id, institution_name } => reply(self.finance_link_exchange(public_token, institution_id, institution_name).await?),
+            FinanceSync { item_id } => reply(self.finance_sync(item_id).await?),
+            FinanceItemUnlink { item_id } => reply(self.finance_item_unlink(item_id).await?),
             OpenTarget { target, cwd, reveal } => reply(self.open_target(target, cwd, reveal)?),
             WorkspaceRead { target, cwd } => reply(self.workspace_read(target, cwd)),
             PathsExist { targets, cwd } => reply(self.paths_exist(targets, cwd)),
@@ -1660,8 +1684,18 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 285);
+        assert_eq!(names.len(), 295);
         for name in [
+            "usage_snapshot",
+            "usage_plan_reset",
+            "finance_snapshot",
+            "finance_keys_save",
+            "finance_keys_remove",
+            "finance_link_begin",
+            "finance_link_complete",
+            "finance_link_exchange",
+            "finance_sync",
+            "finance_item_unlink",
             "project_triage_feedback",
             "task_delegate",
             "task_run",

@@ -74,6 +74,9 @@ pub enum HostEvent {
     /// The saved settings were replaced; the payload is the new settings.
     #[serde(rename = "settings-changed")]
     SettingsChanged(serde_json::Value),
+    /// Finance keys, linked banks, or synced transactions changed. Payload-free so financial data never enters event replay buffers.
+    #[serde(rename = "finance-changed")]
+    FinanceChanged {},
 }
 
 impl HostEvent {
@@ -93,6 +96,7 @@ impl HostEvent {
             HostEvent::QuitRequested(_) => "quit-requested",
             HostEvent::SessionChanged(_) => "session-changed",
             HostEvent::SettingsChanged(_) => "settings-changed",
+            HostEvent::FinanceChanged {} => "finance-changed",
         }
     }
 

@@ -17,13 +17,17 @@ function useSeconds(): number {
 /** The bot sheet's Resets group: the count and the next expiry, opening in
  *  place into one row per credit, each counting down to the second with its
  *  exact deadline under it (a phone has no hover). Use asks in place first. */
-export function PhoneResets({ credits, windows, provider, offline, use }: {
+export function PhoneResets({ credits, windows, provider, offline, embedded = false, label, use }: {
   credits: ResetCredits;
   windows: PlanWindow[];
   /** The provider's name, such as "Codex". */
   provider: string;
   /** Why the machine can't take it right now; empty while it's online. */
   offline: string;
+  /** Render attached inside a provider usage card without a detached section header. */
+  embedded?: boolean;
+  /** Row label override, e.g. "Claude resets". Defaults to `${provider} resets` when embedded, or "Resets" standalone. */
+  label?: string;
   /** Spend `credit`, or the provider's pick when null. */
   use(credit: ResetCredit | null): Promise<ResetOutcome>;
 }) {
@@ -37,6 +41,7 @@ export function PhoneResets({ credits, windows, provider, offline, use }: {
   const count = availableCount(credits, now);
   if (count === 0 && !status) return null;
   const first = live[0];
+  const rowLabel = label ?? (embedded ? `${provider} resets` : "Resets");
 
   const confirm = (credit: ResetCredit | null) => {
     setBusy(true);
@@ -67,10 +72,10 @@ export function PhoneResets({ credits, windows, provider, offline, use }: {
   };
 
   return <>
-    <div className="ph-section">Usage resets</div>
-    <div className="ph-group ph-resets">
+    {!embedded && <div className="ph-section">Usage resets</div>}
+    <div className={embedded ? "ph-resets ph-resets-in-card" : "ph-group ph-resets"}>
       <button type="button" className="ph-srow" aria-expanded={open || asking !== undefined} disabled={count === 0} onClick={() => { setOpen((was) => !(was || asking !== undefined)); setAsking(undefined); setStatus(null); }}>
-        <span className="ph-grow"><strong>Resets</strong>
+        <span className="ph-grow"><strong>{rowLabel}</strong>
           {first?.expires_at != null && <small className="ph-reset-next">Next expires <time dateTime={new Date(first.expires_at * 1000).toISOString()}>{clockCountdown(first.expires_at, now)}</time></small>}
         </span>
         <span className="ph-reset-pill">{count}</span>

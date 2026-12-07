@@ -1,0 +1,2245 @@
+//! Finance subsystem: Bring-Your-Own-Key (BYOK) Plaid Trial integration.
+//!
+//! Architectural & security invariants:
+//! - Own module, state, event reduction, and atomic `0600` persistence (`finance.json`).
+//! - Plaid credentials (`PLAID_CLIENT_ID`, `PLAID_SECRET`) and per-institution access
+//!   tokens (`PLAID_ITEM_TOKEN_<sha256_prefix>`) live exclusively in `apex_adapters::keys`
+//!   (macOS login Keychain; `0600` `api-keys.json` on headless Linux). They are NEVER
+//!   written to `finance.json`, logs, or event payloads.
+//! - All `apex_adapters::keys::*` calls run inside `tokio::task::spawn_blocking` so
+//!   Keychain prompts or IPC never stall Tokio async workers.
+//! - Uses incremental `/transactions/sync` + `/accounts/get` only (never `/accounts/balance/get`
+//!   and no background polling timers).
+//! - `HostEvent::FinanceChanged {}` is payload-free so financial amounts and merchants
+//!   never enter daemon broadcast replay buffers.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use apex_adapters::keys::KeyState;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::events::HostEvent;
+use crate::Host;
+
+const PLAID_PROD_URL: &str = "https://production.plaid.com";
+const PLAID_SANDBOX_URL: &str = "https://sandbox.plaid.com";
+
+const KEY_CLIENT_ID: &str = "PLAID_CLIENT_ID";
+const KEY_SECRET: &str = "PLAID_SECRET";
+
+const FINANCE_FILE: &str = "finance.json";
+const MAX_TRANSACTIONS: usize = 250;
+const MAX_SYNC_PAGES: usize = 50;
+const MAX_MUTATION_RETRIES: usize = 3;
+const LINK_TOKEN_TTL: Duration = Duration::from_secs(30 * 60);
+const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+pub const PLAID_TRIAL_SLOT_LIMIT: u32 = 10;
+
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinanceKeySource {
+    Saved,
+    Environment,
+    Missing,
+}
+
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinanceItem {
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub institution_id: Option<String>,
+    pub institution_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    pub linked_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinanceAccount {
+    pub account_id: String,
+    pub item_id: String,
+    pub institution_name: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<String>,
+    /// Plaid `type`, e.g. `"credit"`, `"depository"`, `"investment"`, `"loan"`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_balance: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_balance: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f64>,
+    pub currency: String,
+}
+
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinanceTransaction {
+    pub transaction_id: String,
+    pub item_id: String,
+    pub account_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merchant_name: Option<String>,
+    /// Plaid convention: positive = outflow / purchase; negative = inflow / credit / payment.
+    pub amount: f64,
+    pub currency: String,
+    /// ISO date `YYYY-MM-DD`.
+    pub date: String,
+    pub pending: bool,
+    pub category: String,
+}
+
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinanceCategorySpend {
+    pub category: String,
+    pub amount: f64,
+    pub count: u32,
+}
+
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinanceSnapshot {
+    pub configured: bool,
+    pub key_source: FinanceKeySource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id_hint: Option<String>,
+    pub lifetime_slots_used: u32,
+    pub trial_slot_limit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<i64>,
+    pub items: Vec<FinanceItem>,
+    pub accounts: Vec<FinanceAccount>,
+    pub transactions: Vec<FinanceTransaction>,
+    pub categories: Vec<FinanceCategorySpend>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_from_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_to_date: Option<String>,
+}
+
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinanceLinkSession {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_link_url: Option<String>,
+    pub host_browser_opened: bool,
+}
+
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinanceLinkCompleteReply {
+    pub completed: bool,
+    pub snapshot: FinanceSnapshot,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FinanceState {
+    #[serde(default = "default_version")]
+    version: u32,
+    #[serde(default)]
+    lifetime_slots_used: u32,
+    #[serde(default)]
+    counted_item_hashes: Vec<String>,
+    #[serde(default)]
+    items: Vec<FinanceItem>,
+    #[serde(default)]
+    accounts: Vec<FinanceAccount>,
+    #[serde(default)]
+    transactions: Vec<FinanceTransaction>,
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+pub struct Finance {
+    data_dir: PathBuf,
+    prod_url: String,
+    sandbox_url: String,
+    open_system_browser: bool,
+    client: reqwest::Client,
+    state: Mutex<FinanceState>,
+    file_write: Mutex<()>,
+    sync_gate: tokio::sync::Mutex<()>,
+    minted_link_tokens: Mutex<HashMap<String, Instant>>,
+    loopback_cancel: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(test)]
+    last_loopback_url: Mutex<Option<String>>,
+}
+
+#[derive(Debug, Clone)]
+struct PlaidError {
+    status: u16,
+    error_code: Option<String>,
+    error_type: Option<String>,
+    error_message: String,
+}
+
+impl PlaidError {
+    fn is_item_gone(&self) -> bool {
+        matches!(
+            self.error_code.as_deref(),
+            Some("ITEM_NOT_FOUND" | "INVALID_ACCESS_TOKEN")
+        )
+    }
+
+    fn is_sync_mutation(&self) -> bool {
+        self.error_code.as_deref() == Some("TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION")
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn item_token_key(item_id: &str) -> String {
+    let hex = sha256_hex(item_id);
+    format!("PLAID_ITEM_TOKEN_{}", &hex[..32])
+}
+
+fn random_hex_32() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "Could not generate a secure nonce for Plaid sign-in.".to_string())?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn valid_plaid_credential(value: &str) -> bool {
+    let len = value.len();
+    (8..=96).contains(&len)
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+fn client_id_hint_for(client_id: &str) -> String {
+    let tail: String = client_id
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("••••{tail}")
+}
+
+/// Format Plaid's `personal_finance_category.primary` (`"FOOD_AND_DRINK"` -> `"Food and drink"`).
+pub(crate) fn format_plaid_category(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Other".to_string();
+    }
+    let lowered = trimmed.replace('_', " ").to_lowercase();
+    let mut chars = lowered.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => "Other".to_string(),
+    }
+}
+
+fn extract_category(tx: &Value) -> String {
+    if let Some(primary) = tx["personal_finance_category"]["primary"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return format_plaid_category(primary);
+    }
+    if let Some(legacy) = tx["category"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return legacy.trim().to_string();
+    }
+    "Other".to_string()
+}
+
+fn parse_account(raw: &Value, item_id: &str, institution_name: &str) -> Option<FinanceAccount> {
+    let account_id = raw["account_id"].as_str()?.trim();
+    if account_id.is_empty() {
+        return None;
+    }
+    let name = raw["name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Account")
+        .trim()
+        .to_string();
+    let official_name = raw["official_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mask = raw["mask"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let kind = raw["type"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("other")
+        .to_string();
+    let subtype = raw["subtype"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let balances = &raw["balances"];
+    let current_balance = balances["current"].as_f64().filter(|n| n.is_finite());
+    let available_balance = balances["available"].as_f64().filter(|n| n.is_finite());
+    let limit = balances["limit"].as_f64().filter(|n| n.is_finite());
+    let currency = balances["iso_currency_code"]
+        .as_str()
+        .or_else(|| balances["unofficial_currency_code"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("USD")
+        .to_string();
+
+    Some(FinanceAccount {
+        account_id: account_id.to_string(),
+        item_id: item_id.to_string(),
+        institution_name: institution_name.to_string(),
+        name,
+        official_name,
+        mask,
+        kind,
+        subtype,
+        current_balance,
+        available_balance,
+        limit,
+        currency,
+    })
+}
+
+fn parse_transaction(raw: &Value, item_id: &str) -> Option<FinanceTransaction> {
+    let transaction_id = raw["transaction_id"].as_str()?.trim();
+    let account_id = raw["account_id"].as_str()?.trim();
+    if transaction_id.is_empty() || account_id.is_empty() {
+        return None;
+    }
+    let amount = raw["amount"].as_f64().filter(|n| n.is_finite())?;
+    let merchant_name = raw["merchant_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let name = raw["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(merchant_name.as_deref())
+        .unwrap_or("Transaction")
+        .to_string();
+    let currency = raw["iso_currency_code"]
+        .as_str()
+        .or_else(|| raw["unofficial_currency_code"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("USD")
+        .to_string();
+    let date = raw["date"]
+        .as_str()
+        .or_else(|| raw["authorized_date"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("1970-01-01")
+        .to_string();
+    let pending = raw["pending"].as_bool().unwrap_or(false);
+    let category = extract_category(raw);
+
+    Some(FinanceTransaction {
+        transaction_id: transaction_id.to_string(),
+        item_id: item_id.to_string(),
+        account_id: account_id.to_string(),
+        name,
+        merchant_name,
+        amount,
+        currency,
+        date,
+        pending,
+        category,
+    })
+}
+
+fn is_money_movement_category(category: &str) -> bool {
+    [
+        format_plaid_category("LOAN_PAYMENTS"),
+        format_plaid_category("TRANSFER_IN"),
+        format_plaid_category("TRANSFER_OUT"),
+    ]
+    .iter()
+    .any(|c| c == category)
+}
+
+fn compute_category_spending(
+    transactions: &[FinanceTransaction],
+) -> (Vec<FinanceCategorySpend>, Option<String>, Option<String>) {
+    let mut totals: BTreeMap<String, (f64, u32)> = BTreeMap::new();
+    let mut min_date: Option<&str> = None;
+    let mut max_date: Option<&str> = None;
+
+    for tx in transactions {
+        // Plaid positive amounts are purchases/outflows; negative amounts are payments/refunds.
+        if !(tx.amount > 0.0) || !tx.amount.is_finite() {
+            continue;
+        }
+        // Card payments, returned payments and transfers move money between
+        // accounts; they are not spending. A returned card payment posts as a
+        // positive LOAN_PAYMENTS charge and would otherwise top the chart.
+        if is_money_movement_category(&tx.category) {
+            continue;
+        }
+        let entry = totals.entry(tx.category.clone()).or_insert((0.0, 0));
+        entry.0 += tx.amount;
+        entry.1 += 1;
+        if min_date.is_none_or(|d| tx.date.as_str() < d) {
+            min_date = Some(tx.date.as_str());
+        }
+        if max_date.is_none_or(|d| tx.date.as_str() > d) {
+            max_date = Some(tx.date.as_str());
+        }
+    }
+
+    let mut categories: Vec<FinanceCategorySpend> = totals
+        .into_iter()
+        .map(|(category, (amount, count))| FinanceCategorySpend {
+            category,
+            amount: (amount * 100.0).round() / 100.0,
+            count,
+        })
+        .collect();
+    categories.sort_by(|a, b| {
+        b.amount
+            .partial_cmp(&a.amount)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.category.cmp(&b.category))
+    });
+
+    (
+        categories,
+        min_date.map(str::to_string),
+        max_date.map(str::to_string),
+    )
+}
+
+const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const KEYCHAIN_TIMEOUT_MSG: &str =
+    "macOS Keychain on this Mac did not respond (it may be locked or waiting for a Keychain prompt on your Mac screen). Check your Mac to unlock or allow Keychain access, then try again.";
+
+async fn blocking_keys_with_timeout<T: Send + 'static>(
+    timeout: Duration,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(work)).await {
+        Ok(joined) => joined.map_err(|_| "The key store stopped answering.".to_string())?,
+        Err(_) => Err(KEYCHAIN_TIMEOUT_MSG.to_string()),
+    }
+}
+
+async fn blocking_keys<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    blocking_keys_with_timeout(KEYCHAIN_TIMEOUT, work).await
+}
+
+async fn read_key_status_and_creds() -> Result<(FinanceKeySource, Option<(String, String)>), String> {
+    blocking_keys(|| {
+        let names = vec![KEY_CLIENT_ID.to_string(), KEY_SECRET.to_string()];
+        let states = apex_adapters::keys::status(&names);
+        let id_state = states.first().copied().unwrap_or(KeyState::Missing);
+        let secret_state = states.get(1).copied().unwrap_or(KeyState::Missing);
+        let source = match (id_state, secret_state) {
+            (KeyState::Saved, KeyState::Saved) => FinanceKeySource::Saved,
+            (KeyState::Missing, _) | (_, KeyState::Missing) => FinanceKeySource::Missing,
+            _ => FinanceKeySource::Environment,
+        };
+        if source == FinanceKeySource::Missing {
+            return Ok((FinanceKeySource::Missing, None));
+        }
+        let client_id = apex_adapters::keys::lookup(KEY_CLIENT_ID);
+        let secret = apex_adapters::keys::lookup(KEY_SECRET);
+        match (client_id, secret) {
+            (Some(cid), Some(sec)) => Ok((source, Some((cid, sec)))),
+            _ => Ok((FinanceKeySource::Missing, None)),
+        }
+    })
+    .await
+}
+
+fn load_state_file(path: &Path) -> FinanceState {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return FinanceState {
+            version: 1,
+            ..Default::default()
+        };
+    };
+    serde_json::from_str(&text).unwrap_or_else(|err| {
+        eprintln!("[apex-deck] could not parse finance.json ({err}); starting with empty cache");
+        FinanceState {
+            version: 1,
+            ..Default::default()
+        }
+    })
+}
+
+fn write_state_file_atomic(path: &Path, state: &FinanceState) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("Could not save Finance data: {e}");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(fail)?;
+    }
+    let temp = path.with_extension("json.tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&temp).map_err(fail)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&temp, std::os::unix::fs::PermissionsExt::from_mode(0o600)).map_err(fail)?;
+    let encoded = serde_json::to_vec_pretty(state).map_err(|e| format!("Could not serialize Finance data: {e}"))?;
+    file.write_all(&encoded).map_err(fail)?;
+    file.sync_all().map_err(fail)?;
+    std::fs::rename(&temp, path).map_err(fail)
+}
+
+fn valid_hosted_link_url(url: &str, allow_loopback: bool) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => parsed.host_str().is_some_and(|host| {
+            let h = host.to_ascii_lowercase();
+            h == "plaid.com" || h.ends_with(".plaid.com")
+        }),
+        "http" if allow_loopback => matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")),
+        _ => false,
+    }
+}
+
+fn launch_local_loopback_browser(url: &str) -> Result<(), String> {
+    if !url.starts_with("http://127.0.0.1:") {
+        return Err("Refusing to launch non-loopback browser address.".into());
+    }
+    let mut command = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    } else if cfg!(windows) {
+        let mut c = std::process::Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c
+    } else {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open the default browser on this machine: {e}"))
+}
+
+fn loopback_link_html(link_token: &str, nonce: &str) -> String {
+    let token_json = serde_json::to_string(link_token).unwrap_or_else(|_| "\"\"".into());
+    let exchange_path = format!("/{nonce}/exchange");
+    let exit_path = format!("/{nonce}/exit");
+    let exchange_json = serde_json::to_string(&exchange_path).unwrap_or_else(|_| "\"\"".into());
+    let exit_json = serde_json::to_string(&exit_path).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://cdn.plaid.com; frame-src https://cdn.plaid.com https://*.plaid.com; connect-src 'self' https://*.plaid.com; style-src 'unsafe-inline'; img-src data: https://*.plaid.com">
+<title>Apex Deck · Link Bank</title>
+<style>
+  body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; background: #090d12; color: #e8eef6; font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
+  main {{ max-width: 420px; padding: 28px; border: 1px solid #1e293b; border-radius: 20px; background: #10161f; text-align: center; }}
+  h1 {{ font-size: 18px; margin: 0 0 8px; }}
+  p {{ color: #94a3b8; margin: 0 0 16px; }}
+  button {{ min-height: 42px; padding: 0 18px; border-radius: 999px; border: 0; background: #34d399; color: #052e16; font: 600 14px inherit; cursor: pointer; }}
+  button[hidden] {{ display: none; }}
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Opening Plaid Link…</h1>
+  <p id="status">Finish signing in to your bank here. Apex Deck updates automatically once complete.</p>
+  <button id="retry" type="button" hidden>Open Plaid Link</button>
+</main>
+<script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
+<script>
+(() => {{
+  const token = {token_json};
+  const exchangeUrl = {exchange_json};
+  const exitUrl = {exit_json};
+  const titleEl = document.getElementById('title');
+  const statusEl = document.getElementById('status');
+  const retryBtn = document.getElementById('retry');
+  if (!window.Plaid) {{
+    titleEl.textContent = 'Could not load Plaid Link';
+    statusEl.textContent = 'Check your network connection and start again from Apex Deck.';
+    return;
+  }}
+  const handler = window.Plaid.create({{
+    token,
+    onSuccess: async (public_token, metadata) => {{
+      titleEl.textContent = 'Saving connection to Keychain…';
+      statusEl.textContent = 'Syncing accounts and recent purchases…';
+      retryBtn.hidden = true;
+      try {{
+        const inst = (metadata && metadata.institution) || {{}};
+        const res = await fetch(exchangeUrl, {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{
+            publicToken: public_token,
+            institutionId: inst.institution_id || null,
+            institutionName: inst.name || null
+          }})
+        }});
+        const body = await res.json().catch(() => ({{}}));
+        if (!res.ok) throw new Error(body.error || ('HTTP ' + res.status));
+        titleEl.textContent = 'Bank linked';
+        statusEl.textContent = body.warning
+          ? (body.warning + ' You can close this tab and return to Apex Deck.')
+          : 'You can close this tab and return to Apex Deck.';
+      }} catch (err) {{
+        titleEl.textContent = 'Could not finish linking';
+        statusEl.textContent = String(err && err.message ? err.message : err);
+      }}
+    }},
+    onExit: (err) => {{
+      if (err) {{
+        titleEl.textContent = 'Sign-in stopped';
+        statusEl.textContent = (err.display_message || err.error_message || 'Plaid Link closed with an error.') + ' Start again from Apex Deck.';
+        retryBtn.hidden = true;
+        fetch(exitUrl, {{ method: 'POST' }}).catch(() => {{}});
+      }} else {{
+        titleEl.textContent = 'Sign-in cancelled';
+        statusEl.textContent = 'You can close this tab or tap below to reopen.';
+        retryBtn.hidden = false;
+      }}
+    }}
+  }});
+  retryBtn.addEventListener('click', () => {{
+    titleEl.textContent = 'Opening Plaid Link…';
+    statusEl.textContent = 'Finish signing in to your bank here. Apex Deck updates automatically once complete.';
+    retryBtn.hidden = true;
+    handler.open();
+  }});
+  handler.open();
+}})();
+</script>
+</body>
+</html>"#
+    )
+}
+
+impl Finance {
+    pub fn new(data_dir: PathBuf) -> Arc<Self> {
+        Self::with_endpoints(data_dir, PLAID_PROD_URL.to_string(), PLAID_SANDBOX_URL.to_string(), true)
+    }
+
+    pub(crate) fn with_endpoints(
+        data_dir: PathBuf,
+        prod_url: String,
+        sandbox_url: String,
+        open_system_browser: bool,
+    ) -> Arc<Self> {
+        let state = load_state_file(&data_dir.join(FINANCE_FILE));
+        let client = reqwest::Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Arc::new(Self {
+            data_dir,
+            prod_url: prod_url.trim_end_matches('/').to_string(),
+            sandbox_url: sandbox_url.trim_end_matches('/').to_string(),
+            open_system_browser,
+            client,
+            state: Mutex::new(state),
+            file_write: Mutex::new(()),
+            sync_gate: tokio::sync::Mutex::new(()),
+            minted_link_tokens: Mutex::new(HashMap::new()),
+            loopback_cancel: Mutex::new(None),
+            #[cfg(test)]
+            last_loopback_url: Mutex::new(None),
+        })
+    }
+
+    fn state_path(&self) -> PathBuf {
+        self.data_dir.join(FINANCE_FILE)
+    }
+
+    fn persist_current(&self) -> Result<(), String> {
+        let _guard = self.file_write.lock().unwrap();
+        let snapshot = self.state.lock().unwrap().clone();
+        write_state_file_atomic(&self.state_path(), &snapshot)
+    }
+
+    fn remember_link_token(&self, token: &str) {
+        let mut tokens = self.minted_link_tokens.lock().unwrap();
+        tokens.retain(|_, minted_at| minted_at.elapsed() < LINK_TOKEN_TTL);
+        tokens.insert(token.to_string(), Instant::now());
+    }
+
+    fn has_valid_link_token(&self, token: &str) -> bool {
+        let mut tokens = self.minted_link_tokens.lock().unwrap();
+        tokens.retain(|_, minted_at| minted_at.elapsed() < LINK_TOKEN_TTL);
+        tokens.contains_key(token)
+    }
+
+    fn consume_link_token(&self, token: &str) {
+        self.minted_link_tokens.lock().unwrap().remove(token);
+    }
+
+    async fn plaid_post_to(&self, base_url: &str, path: &str, body: &Value) -> Result<Value, PlaidError> {
+        let url = format!("{}/{}", base_url.trim_end_matches('/'), path.trim_start_matches('/'));
+        let response = self
+            .client
+            .post(&url)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| PlaidError {
+                status: 0,
+                error_code: None,
+                error_type: None,
+                error_message: format!("Could not reach Plaid: {}", sanitize_transport_error(&e)),
+            })?;
+        let status = response.status().as_u16();
+        let parsed: Value = response.json().await.unwrap_or(Value::Null);
+        if (200..300).contains(&status) {
+            return Ok(parsed);
+        }
+        let error_code = parsed["error_code"].as_str().map(str::to_string);
+        let error_type = parsed["error_type"].as_str().map(str::to_string);
+        let error_message = parsed["display_message"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| parsed["error_message"].as_str().filter(|s| !s.trim().is_empty()))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Plaid returned HTTP {status}."));
+        Err(PlaidError {
+            status,
+            error_code,
+            error_type,
+            error_message,
+        })
+    }
+
+    async fn plaid_post(&self, path: &str, body: &Value) -> Result<Value, PlaidError> {
+        self.plaid_post_to(&self.prod_url, path, body).await
+    }
+
+    pub async fn snapshot(&self) -> Result<FinanceSnapshot, String> {
+        let (key_source, creds) = read_key_status_and_creds().await?;
+        let configured = creds.is_some();
+        let client_id_hint = creds.as_ref().map(|(cid, _)| client_id_hint_for(cid));
+
+        let state = self.state.lock().unwrap().clone();
+        let last_synced_at = state
+            .items
+            .iter()
+            .filter_map(|item| item.last_synced_at)
+            .max();
+        let (categories, spend_from_date, spend_to_date) =
+            compute_category_spending(&state.transactions);
+
+        Ok(FinanceSnapshot {
+            configured,
+            key_source,
+            client_id_hint,
+            lifetime_slots_used: state.lifetime_slots_used,
+            trial_slot_limit: PLAID_TRIAL_SLOT_LIMIT,
+            last_synced_at,
+            items: state.items,
+            accounts: state.accounts,
+            transactions: state.transactions,
+            categories,
+            spend_from_date,
+            spend_to_date,
+        })
+    }
+
+    pub async fn save_keys(&self, client_id: String, secret: String) -> Result<FinanceSnapshot, String> {
+        let client_id = client_id.trim().to_string();
+        let secret = secret.trim().to_string();
+        if client_id.is_empty() || secret.is_empty() {
+            return Err("Paste both your Plaid Client ID and Production / Trial secret.".into());
+        }
+        if !valid_plaid_credential(&client_id) || !valid_plaid_credential(&secret) {
+            return Err("Plaid keys contain only letters, digits, hyphens and underscores.".into());
+        }
+
+        // Prevent orphaning linked Trial items under a different Plaid Client ID.
+        let has_linked_items = !self.state.lock().unwrap().items.is_empty();
+        if has_linked_items {
+            let existing_id = blocking_keys(|| Ok(apex_adapters::keys::lookup(KEY_CLIENT_ID))).await?;
+            if let Some(existing) = existing_id.filter(|existing| existing != &client_id) {
+                let _ = existing;
+                return Err(
+                    "Unlink your connected banks before switching to a different Plaid Client ID, so Trial connections aren't orphaned."
+                        .into(),
+                );
+            }
+        }
+
+        let probe = json!({
+            "client_id": client_id,
+            "secret": secret,
+            "count": 1,
+            "offset": 0,
+            "country_codes": ["US"],
+        });
+
+        if let Err(prod_err) = self.plaid_post_to(&self.prod_url, "/institutions/get", &probe).await {
+            // Check whether the user accidentally pasted their Sandbox secret instead of Production/Trial.
+            let is_key_rejection = matches!(
+                prod_err.error_code.as_deref(),
+                Some("INVALID_API_KEYS" | "INVALID_FIELD" | "UNAUTHORIZED")
+            ) || prod_err.error_type.as_deref() == Some("INVALID_INPUT")
+                || prod_err.status == 400
+                || prod_err.status == 401;
+            if is_key_rejection && self.plaid_post_to(&self.sandbox_url, "/institutions/get", &probe).await.is_ok() {
+                return Err(
+                    "That secret is your Plaid Sandbox secret. Copy the Production (or Trial) secret from dashboard.plaid.com → Developers → Keys."
+                        .into(),
+                );
+            }
+            return Err(format!("Plaid rejected those keys: {}", prod_err.error_message));
+        }
+
+        let (cid, sec) = (client_id, secret);
+        blocking_keys(move || {
+            apex_adapters::keys::save(KEY_CLIENT_ID, &cid)?;
+            if let Err(err) = apex_adapters::keys::save(KEY_SECRET, &sec) {
+                let _ = apex_adapters::keys::remove(KEY_CLIENT_ID);
+                return Err(err);
+            }
+            Ok(())
+        })
+        .await?;
+
+        self.snapshot().await
+    }
+
+    pub async fn remove_keys(&self) -> Result<FinanceSnapshot, String> {
+        if !self.state.lock().unwrap().items.is_empty() {
+            return Err(
+                "Unlink all connected banks before removing your Plaid keys, so Trial connections aren't stranded on Plaid."
+                    .into(),
+            );
+        }
+
+        let env_remains = blocking_keys(|| {
+            let names = vec![KEY_CLIENT_ID.to_string(), KEY_SECRET.to_string()];
+            let before = apex_adapters::keys::status(&names);
+            let had_saved = before.contains(&KeyState::Saved);
+            let had_env = before.contains(&KeyState::Environment);
+            if !had_saved && had_env {
+                return Err(
+                    "Plaid keys come from this machine's environment variables (PLAID_CLIENT_ID / PLAID_SECRET) and cannot be removed from Keychain."
+                        .into(),
+                );
+            }
+            apex_adapters::keys::remove(KEY_CLIENT_ID)?;
+            apex_adapters::keys::remove(KEY_SECRET)?;
+            let after = apex_adapters::keys::status(&names);
+            Ok(after.contains(&KeyState::Environment))
+        })
+        .await?;
+
+        if env_remains {
+            return Err(
+                "Removed saved Plaid keys from Keychain, but PLAID_CLIENT_ID or PLAID_SECRET is still set in this machine's environment."
+                    .into(),
+            );
+        }
+
+        self.snapshot().await
+    }
+
+    async fn require_credentials(&self) -> Result<(String, String), String> {
+        let (_, creds) = read_key_status_and_creds().await?;
+        creds.ok_or_else(|| "Save your Plaid Trial keys first.".to_string())
+    }
+
+    async fn create_link_token(
+        &self,
+        client_id: &str,
+        secret: &str,
+        try_hosted_link: bool,
+    ) -> Result<(String, Option<String>), String> {
+        let user_id = sha256_hex(&self.data_dir.to_string_lossy())[..24].to_string();
+        if try_hosted_link {
+            let hosted_body = json!({
+                "client_id": client_id,
+                "secret": secret,
+                "client_name": "Apex Deck",
+                "language": "en",
+                "country_codes": ["US"],
+                "user": { "client_user_id": user_id },
+                "products": ["transactions"],
+                "hosted_link": {}
+            });
+            if let Ok(res) = self.plaid_post("/link/token/create", &hosted_body).await {
+                if let Some(token) = res["link_token"].as_str().filter(|s| !s.is_empty()) {
+                    let allow_loopback = !self.prod_url.starts_with("https://");
+                    let hosted_url = res["hosted_link_url"]
+                        .as_str()
+                        .filter(|u| valid_hosted_link_url(u, allow_loopback))
+                        .map(str::to_string);
+                    return Ok((token.to_string(), hosted_url));
+                }
+            }
+        }
+
+        let standard_body = json!({
+            "client_id": client_id,
+            "secret": secret,
+            "client_name": "Apex Deck",
+            "language": "en",
+            "country_codes": ["US"],
+            "user": { "client_user_id": user_id },
+            "products": ["transactions"]
+        });
+        let res = self
+            .plaid_post("/link/token/create", &standard_body)
+            .await
+            .map_err(|e| format!("Could not start Plaid Link: {}", e.error_message))?;
+        let token = res["link_token"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Plaid did not return a link_token.".to_string())?;
+        Ok((token.to_string(), None))
+    }
+
+    pub async fn link_begin(
+        self: &Arc<Self>,
+        host_browser: bool,
+        on_changed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<FinanceLinkSession, String> {
+        let (client_id, secret) = self.require_credentials().await?;
+
+        if !host_browser {
+            let (link_token, hosted_link_url) = self.create_link_token(&client_id, &secret, true).await?;
+            self.remember_link_token(&link_token);
+            return Ok(FinanceLinkSession {
+                link_token: Some(link_token),
+                hosted_link_url,
+                host_browser_opened: false,
+            });
+        }
+
+        // Host browser 1-shot loopback flow on `127.0.0.1:0/<32-byte-nonce>`:
+        // cancel any prior pending flow first.
+        if let Some(prev) = self.loopback_cancel.lock().unwrap().take() {
+            let _ = prev.send(());
+        }
+
+        let (link_token, _) = self.create_link_token(&client_id, &secret, false).await?;
+        let nonce = random_hex_32()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("Could not start local Plaid handoff listener: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Could not read local Plaid handoff port: {e}"))?
+            .port();
+        let url = format!("http://127.0.0.1:{port}/{nonce}");
+        #[cfg(test)]
+        {
+            *self.last_loopback_url.lock().unwrap() = Some(url.clone());
+        }
+        if self.open_system_browser {
+            launch_local_loopback_browser(&url)?;
+        }
+
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        *self.loopback_cancel.lock().unwrap() = Some(cancel_tx);
+
+        let finance = Arc::clone(self);
+        tokio::spawn(async move {
+            run_loopback_handoff(listener, port, nonce, link_token, finance, on_changed, cancel_rx).await;
+        });
+
+        Ok(FinanceLinkSession {
+            link_token: None,
+            hosted_link_url: None,
+            host_browser_opened: true,
+        })
+    }
+
+    pub async fn link_complete(&self, link_token: String) -> Result<FinanceLinkCompleteReply, String> {
+        let link_token = link_token.trim().to_string();
+        if link_token.is_empty() || !self.has_valid_link_token(&link_token) {
+            return Err(
+                "This bank sign-in session expired or wasn't started on this machine. Tap Link to start a new one."
+                    .into(),
+            );
+        }
+        let (client_id, secret) = self.require_credentials().await?;
+        let res = self
+            .plaid_post(
+                "/link/token/get",
+                &json!({
+                    "client_id": client_id,
+                    "secret": secret,
+                    "link_token": link_token,
+                }),
+            )
+            .await
+            .map_err(|e| format!("Could not check bank sign-in status: {}", e.error_message))?;
+
+        if let Some((public_token, inst_id, inst_name)) = extract_hosted_public_token(&res) {
+            self.consume_link_token(&link_token);
+            let snapshot = self
+                .link_exchange(public_token, inst_id, inst_name)
+                .await?;
+            return Ok(FinanceLinkCompleteReply {
+                completed: true,
+                snapshot,
+            });
+        }
+
+        Ok(FinanceLinkCompleteReply {
+            completed: false,
+            snapshot: self.snapshot().await?,
+        })
+    }
+
+    pub async fn link_exchange(
+        &self,
+        public_token: String,
+        institution_id: Option<String>,
+        institution_name: Option<String>,
+    ) -> Result<FinanceSnapshot, String> {
+        let public_token = public_token.trim().to_string();
+        if public_token.is_empty() {
+            return Err("Missing Plaid public_token.".into());
+        }
+        let (client_id, secret) = self.require_credentials().await?;
+
+        let exchange = self
+            .plaid_post(
+                "/item/public_token/exchange",
+                &json!({
+                    "client_id": client_id,
+                    "secret": secret,
+                    "public_token": public_token,
+                }),
+            )
+            .await
+            .map_err(|e| format!("Could not finish linking bank: {}", e.error_message))?;
+
+        let access_token = exchange["access_token"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Plaid did not return an access_token.".to_string())?
+            .to_string();
+        let item_id = exchange["item_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Plaid did not return an item_id.".to_string())?
+            .to_string();
+
+        let token_key = item_token_key(&item_id);
+        let token_for_save = access_token.clone();
+        blocking_keys(move || apex_adapters::keys::save(&token_key, &token_for_save)).await?;
+
+        let (resolved_inst_id, resolved_inst_name) = self
+            .resolve_institution_metadata(&client_id, &secret, &access_token, institution_id, institution_name)
+            .await;
+
+        let item_hash = sha256_hex(&item_id);
+        {
+            let mut state = self.state.lock().unwrap();
+            if !state.counted_item_hashes.contains(&item_hash) {
+                state.counted_item_hashes.push(item_hash);
+                state.lifetime_slots_used = state.lifetime_slots_used.saturating_add(1);
+            }
+            if let Some(existing) = state.items.iter_mut().find(|i| i.item_id == item_id) {
+                if resolved_inst_id.is_some() {
+                    existing.institution_id = resolved_inst_id;
+                }
+                existing.institution_name = resolved_inst_name;
+                existing.error = None;
+            } else {
+                state.items.push(FinanceItem {
+                    item_id: item_id.clone(),
+                    institution_id: resolved_inst_id,
+                    institution_name: resolved_inst_name,
+                    cursor: None,
+                    linked_at: now_ms(),
+                    last_synced_at: None,
+                    error: None,
+                });
+            }
+        }
+        self.persist_current()?;
+
+        // Run initial account + incremental transaction sync immediately.
+        // Once Keychain and finance.json have persisted the linked item, initial sync errors
+        // (such as Plaid PRODUCT_NOT_READY while preparing initial transactions) are non-fatal:
+        // `self.sync` already persists `item.error` on `finance.json`, so we return the updated
+        // snapshot and emit `HostEvent::FinanceChanged` instead of stranding the Trial slot.
+        let _ = self.sync(Some(item_id)).await;
+        self.snapshot().await
+    }
+
+    async fn resolve_institution_metadata(
+        &self,
+        client_id: &str,
+        secret: &str,
+        access_token: &str,
+        institution_id: Option<String>,
+        institution_name: Option<String>,
+    ) -> (Option<String>, String) {
+        let clean_id = institution_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(name) = institution_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return (clean_id, name);
+        }
+
+        // Fall back to `/accounts/get` `item.institution_id` -> `/institutions/get_by_id`.
+        let mut inst_id = clean_id;
+        if inst_id.is_none() {
+            if let Ok(acc) = self
+                .plaid_post(
+                    "/accounts/get",
+                    &json!({
+                        "client_id": client_id,
+                        "secret": secret,
+                        "access_token": access_token,
+                    }),
+                )
+                .await
+            {
+                inst_id = acc["item"]["institution_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+        }
+
+        if let Some(ref id) = inst_id {
+            if let Ok(inst) = self
+                .plaid_post(
+                    "/institutions/get_by_id",
+                    &json!({
+                        "client_id": client_id,
+                        "secret": secret,
+                        "institution_id": id,
+                        "country_codes": ["US"],
+                    }),
+                )
+                .await
+            {
+                if let Some(name) = inst["institution"]["name"].as_str().filter(|s| !s.is_empty()) {
+                    return (inst_id, name.trim().to_string());
+                }
+            }
+        }
+
+        (inst_id, "Linked bank".to_string())
+    }
+
+    /// Incrementally sync one linked item (or all linked items when `None`) via
+    /// `/accounts/get` and `/transactions/sync`. Never calls `/accounts/balance/get`.
+    pub async fn sync(&self, target_item_id: Option<String>) -> Result<FinanceSnapshot, String> {
+        let _gate = self.sync_gate.lock().await;
+        let (client_id, secret) = self.require_credentials().await?;
+
+        let items_to_sync: Vec<FinanceItem> = {
+            let state = self.state.lock().unwrap();
+            match target_item_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(wanted) => {
+                    let found = state
+                        .items
+                        .iter()
+                        .find(|i| i.item_id == wanted)
+                        .cloned()
+                        .ok_or_else(|| "That bank connection was not found.".to_string())?;
+                    vec![found]
+                }
+                None => state.items.clone(),
+            }
+        };
+
+        let mut first_error: Option<String> = None;
+
+        for item in items_to_sync {
+            if let Err(err) = self.sync_one_item(&client_id, &secret, &item).await {
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(stored) = state.items.iter_mut().find(|i| i.item_id == item.item_id) {
+                        stored.error = Some(err.clone());
+                    }
+                }
+                let _ = self.persist_current();
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+
+        if let Some(err) = first_error {
+            if target_item_id.is_some() {
+                return Err(err);
+            }
+        }
+
+        self.snapshot().await
+    }
+
+    async fn sync_one_item(
+        &self,
+        client_id: &str,
+        secret: &str,
+        item: &FinanceItem,
+    ) -> Result<(), String> {
+        let token_key = item_token_key(&item.item_id);
+        let access_token = blocking_keys(move || Ok(apex_adapters::keys::lookup(&token_key)))
+            .await?
+            .ok_or_else(|| {
+                format!(
+                    "Missing Keychain access token for {}. Unlink and relink if needed.",
+                    item.institution_name
+                )
+            })?;
+
+        // 1. Read cached balances & account metadata from `/accounts/get` (never `/accounts/balance/get`).
+        let accounts_res = self
+            .plaid_post(
+                "/accounts/get",
+                &json!({
+                    "client_id": client_id,
+                    "secret": secret,
+                    "access_token": access_token,
+                }),
+            )
+            .await
+            .map_err(|e| format!("{} sync failed: {}", item.institution_name, e.error_message))?;
+
+        let mut latest_accounts: Vec<FinanceAccount> = accounts_res["accounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|raw| parse_account(raw, &item.item_id, &item.institution_name))
+            .collect();
+
+        if !latest_accounts.is_empty() {
+            let mut state = self.state.lock().unwrap();
+            state.accounts.retain(|a| a.item_id != item.item_id);
+            state.accounts.extend(latest_accounts.clone());
+        }
+
+        // Snapshot pre-sync cursor and pre-sync transactions for this item so we only commit
+        // once `has_more == false` and can cleanly restart on `TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION`.
+        let (initial_cursor, base_item_txs): (Option<String>, BTreeMap<String, FinanceTransaction>) = {
+            let state = self.state.lock().unwrap();
+            let current_cursor = state
+                .items
+                .iter()
+                .find(|i| i.item_id == item.item_id)
+                .and_then(|i| i.cursor.clone());
+            let txs = state
+                .transactions
+                .iter()
+                .filter(|tx| tx.item_id == item.item_id)
+                .map(|tx| (tx.transaction_id.clone(), tx.clone()))
+                .collect();
+            (current_cursor, txs)
+        };
+
+        let mut mutation_attempt = 0usize;
+        let (final_cursor, staged_txs) = 'retry: loop {
+            let mut cursor = initial_cursor.clone();
+            let mut staged = base_item_txs.clone();
+            let mut page_count = 0usize;
+
+            loop {
+                page_count += 1;
+                if page_count > MAX_SYNC_PAGES {
+                    return Err(format!(
+                        "{} transaction sync exceeded {} pages without finishing; kept previous sync cursor intact.",
+                        item.institution_name, MAX_SYNC_PAGES
+                    ));
+                }
+
+                let mut req = json!({
+                    "client_id": client_id,
+                    "secret": secret,
+                    "access_token": access_token,
+                    "count": 500,
+                });
+                if let Some(ref c) = cursor.as_ref().filter(|s| !s.is_empty()) {
+                    req["cursor"] = json!(c);
+                }
+
+                let page = match self.plaid_post("/transactions/sync", &req).await {
+                    Ok(body) => body,
+                    Err(err) if err.is_sync_mutation() && mutation_attempt < MAX_MUTATION_RETRIES => {
+                        mutation_attempt += 1;
+                        continue 'retry;
+                    }
+                    Err(err) if err.error_code.as_deref() == Some("PRODUCT_NOT_READY") => {
+                        return Err(format!(
+                            "{} connected — Plaid is still preparing initial purchases ({}). Tap Sync in a minute.",
+                            item.institution_name, err.error_message
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "{} transaction sync failed: {}",
+                            item.institution_name, err.error_message
+                        ));
+                    }
+                };
+
+                // If `/accounts/get` returned empty but `/transactions/sync` includes accounts, capture them.
+                if latest_accounts.is_empty() {
+                    if let Some(sync_accounts) = page["accounts"].as_array() {
+                        latest_accounts = sync_accounts
+                            .iter()
+                            .filter_map(|raw| parse_account(raw, &item.item_id, &item.institution_name))
+                            .collect();
+                    }
+                }
+
+                for added in page["added"].as_array().into_iter().flatten() {
+                    if let Some(tx) = parse_transaction(added, &item.item_id) {
+                        staged.insert(tx.transaction_id.clone(), tx);
+                    }
+                }
+                for modified in page["modified"].as_array().into_iter().flatten() {
+                    if let Some(tx) = parse_transaction(modified, &item.item_id) {
+                        staged.insert(tx.transaction_id.clone(), tx);
+                    }
+                }
+                for removed in page["removed"].as_array().into_iter().flatten() {
+                    if let Some(tx_id) = removed["transaction_id"].as_str() {
+                        staged.remove(tx_id);
+                    }
+                }
+
+                if let Some(next_cursor) = page["next_cursor"].as_str().filter(|s| !s.is_empty()) {
+                    cursor = Some(next_cursor.to_string());
+                }
+
+                let has_more = page["has_more"].as_bool().unwrap_or(false);
+                if !has_more {
+                    break 'retry (cursor, staged);
+                }
+            }
+        };
+
+        // Commit cursor, accounts, and deduplicated capped transactions atomically.
+        let synced_at = now_ms();
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(stored) = state.items.iter_mut().find(|i| i.item_id == item.item_id) {
+                stored.cursor = final_cursor;
+                stored.last_synced_at = Some(synced_at);
+                stored.error = None;
+            }
+            state.accounts.retain(|a| a.item_id != item.item_id);
+            state.accounts.extend(latest_accounts);
+
+            let mut merged_by_id: BTreeMap<String, FinanceTransaction> = state
+                .transactions
+                .drain(..)
+                .filter(|tx| tx.item_id != item.item_id)
+                .map(|tx| (tx.transaction_id.clone(), tx))
+                .collect();
+            for (tx_id, tx) in staged_txs {
+                merged_by_id.insert(tx_id, tx);
+            }
+
+            let mut all_txs: Vec<FinanceTransaction> = merged_by_id.into_values().collect();
+            all_txs.sort_by(|a, b| {
+                b.date
+                    .cmp(&a.date)
+                    .then_with(|| a.pending.cmp(&b.pending).reverse())
+                    .then_with(|| a.transaction_id.cmp(&b.transaction_id))
+            });
+            all_txs.truncate(MAX_TRANSACTIONS);
+            state.transactions = all_txs;
+        }
+        self.persist_current()
+    }
+
+    pub async fn unlink_item(&self, item_id: String) -> Result<FinanceSnapshot, String> {
+        let _gate = self.sync_gate.lock().await;
+        let item_id = item_id.trim().to_string();
+        let item = self
+            .state
+            .lock()
+            .unwrap()
+            .items
+            .iter()
+            .find(|i| i.item_id == item_id)
+            .cloned()
+            .ok_or_else(|| "That bank connection was not found.".to_string())?;
+
+        let token_key = item_token_key(&item_id);
+        let lookup_key = token_key.clone();
+        let saved_token = blocking_keys(move || Ok(apex_adapters::keys::lookup(&lookup_key))).await?;
+
+        if let Some(access_token) = saved_token {
+            let (client_id, secret) = self.require_credentials().await?;
+            match self
+                .plaid_post(
+                    "/item/remove",
+                    &json!({
+                        "client_id": client_id,
+                        "secret": secret,
+                        "access_token": access_token,
+                    }),
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(err) if err.is_item_gone() => {}
+                Err(err) => {
+                    // Keep Keychain token and local item intact on transient errors so the user
+                    // never orphans an active connection on Plaid.
+                    return Err(format!(
+                        "Could not unlink {} on Plaid ({}). Kept local connection intact so your Trial slot isn't stranded; try again when online.",
+                        item.institution_name, err.error_message
+                    ));
+                }
+            }
+        }
+
+        blocking_keys(move || apex_adapters::keys::remove(&token_key)).await?;
+
+        {
+            let mut state = self.state.lock().unwrap();
+            state.items.retain(|i| i.item_id != item_id);
+            state.accounts.retain(|a| a.item_id != item_id);
+            state.transactions.retain(|t| t.item_id != item_id);
+            // `lifetime_slots_used` and `counted_item_hashes` stay monotonic: Plaid Trial
+            // does not refund disconnected slots.
+        }
+        self.persist_current()?;
+
+        self.snapshot().await
+    }
+}
+
+fn sanitize_transport_error(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        "request timed out".to_string()
+    } else if err.is_connect() {
+        "connection failed".to_string()
+    } else {
+        "network error".to_string()
+    }
+}
+
+fn extract_hosted_public_token(body: &Value) -> Option<(String, Option<String>, Option<String>)> {
+    if let Some(sessions) = body["link_sessions"].as_array() {
+        for session in sessions {
+            if let Some(items) = session["results"]["item_add_results"].as_array() {
+                for item in items {
+                    if let Some(pt) = item["public_token"].as_str().filter(|s| !s.is_empty()) {
+                        let inst_id = item["institution"]["institution_id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let inst_name = item["institution"]["name"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        return Some((pt.to_string(), inst_id, inst_name));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(items) = body["metadata"]["item_add_results"]
+        .as_array()
+        .or_else(|| body["item_add_results"].as_array())
+    {
+        for item in items {
+            if let Some(pt) = item["public_token"].as_str().filter(|s| !s.is_empty()) {
+                let inst_id = item["institution"]["institution_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let inst_name = item["institution"]["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                return Some((pt.to_string(), inst_id, inst_name));
+            }
+        }
+    }
+    None
+}
+
+async fn run_loopback_handoff(
+    listener: tokio::net::TcpListener,
+    port: u16,
+    nonce: String,
+    link_token: String,
+    finance: Arc<Finance>,
+    on_changed: Arc<dyn Fn() + Send + Sync>,
+    mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+) {
+    let deadline = tokio::time::Instant::now() + LOOPBACK_TIMEOUT;
+    let expected_origin = format!("http://127.0.0.1:{port}");
+    let get_path = format!("/{nonce}");
+    let exchange_path = format!("/{nonce}/exchange");
+    let exit_path = format!("/{nonce}/exit");
+
+    loop {
+        tokio::select! {
+            _ = &mut cancel_rx => break,
+            _ = tokio::time::sleep_until(deadline) => break,
+            accepted = listener.accept() => {
+                let Ok((mut stream, _)) = accepted else { break; };
+                let Some(req) = read_simple_http_request(&mut stream).await else { continue; };
+
+                if req.method == "GET" && req.path == get_path {
+                    let html = loopback_link_html(&link_token, &nonce);
+                    let _ = write_http_response(&mut stream, "200 OK", "text/html; charset=utf-8", html.as_bytes()).await;
+                    continue;
+                }
+
+                if req.method == "POST" && req.path == exchange_path {
+                    if req.origin.as_deref() != Some(expected_origin.as_str()) {
+                        let body = br#"{"error":"Forbidden origin"}"#;
+                        let _ = write_http_response(&mut stream, "403 Forbidden", "application/json", body).await;
+                        continue;
+                    }
+                    let parsed: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                    let public_token = parsed["publicToken"].as_str().unwrap_or_default().to_string();
+                    let inst_id = parsed["institutionId"].as_str().map(str::to_string);
+                    let inst_name = parsed["institutionName"].as_str().map(str::to_string);
+                    match finance.link_exchange(public_token, inst_id, inst_name).await {
+                        Ok(snap) => {
+                            on_changed();
+                            let warning = snap.items.last().and_then(|item| item.error.clone());
+                            let body = serde_json::to_vec(&json!({ "ok": true, "warning": warning })).unwrap_or_default();
+                            let _ = write_http_response(&mut stream, "200 OK", "application/json", &body).await;
+                            break;
+                        }
+                        Err(err) => {
+                            let body = serde_json::to_vec(&json!({ "error": err })).unwrap_or_default();
+                            let _ = write_http_response(&mut stream, "400 Bad Request", "application/json", &body).await;
+                            continue;
+                        }
+                    }
+                }
+
+                if req.method == "POST" && req.path == exit_path {
+                    if req.origin.as_deref() == Some(expected_origin.as_str()) {
+                        let _ = write_http_response(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#).await;
+                        break;
+                    }
+                }
+
+                let _ = write_http_response(&mut stream, "404 Not Found", "text/plain; charset=utf-8", b"Not found").await;
+            }
+        }
+    }
+}
+
+struct SimpleHttpRequest {
+    method: String,
+    path: String,
+    origin: Option<String>,
+    body: Vec<u8>,
+}
+
+async fn read_simple_http_request(stream: &mut tokio::net::TcpStream) -> Option<SimpleHttpRequest> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        if buf.len() > 32 * 1024 {
+            return None;
+        }
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .ok()?
+            .ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+
+    let header_text = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_uppercase();
+    let raw_path = parts.next()?;
+    let path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
+
+    let mut content_length = 0usize;
+    let mut origin = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "content-length" {
+                content_length = val.parse().unwrap_or(0);
+            } else if key == "origin" {
+                origin = Some(val.to_string());
+            }
+        }
+    }
+    if content_length > 32 * 1024 {
+        return None;
+    }
+    let body_start = header_end + 4;
+    while buf.len() < body_start + content_length {
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .ok()?
+            .ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let end = (body_start + content_length).min(buf.len());
+    Some(SimpleHttpRequest {
+        method,
+        path,
+        origin,
+        body: buf[body_start..end].to_vec(),
+    })
+}
+
+async fn write_http_response(
+    stream: &mut tokio::net::TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await
+}
+
+// ---------------------------------------------------------------- Host wiring
+
+impl Host {
+    pub async fn finance_snapshot(&self) -> Result<FinanceSnapshot, String> {
+        self.finance.snapshot().await
+    }
+
+    pub async fn finance_keys_save(&self, client_id: String, secret: String) -> Result<FinanceSnapshot, String> {
+        let snapshot = self.finance.save_keys(client_id, secret).await?;
+        self.emit(HostEvent::FinanceChanged {});
+        Ok(snapshot)
+    }
+
+    pub async fn finance_keys_remove(&self) -> Result<FinanceSnapshot, String> {
+        let snapshot = self.finance.remove_keys().await?;
+        self.emit(HostEvent::FinanceChanged {});
+        Ok(snapshot)
+    }
+
+    pub async fn finance_link_begin(self: &Arc<Self>, host_browser: bool) -> Result<FinanceLinkSession, String> {
+        let weak = Arc::downgrade(self);
+        let on_changed = Arc::new(move || {
+            if let Some(host) = weak.upgrade() {
+                host.emit(HostEvent::FinanceChanged {});
+            }
+        });
+        self.finance.link_begin(host_browser, on_changed).await
+    }
+
+    pub async fn finance_link_complete(&self, link_token: String) -> Result<FinanceLinkCompleteReply, String> {
+        let reply = self.finance.link_complete(link_token).await?;
+        if reply.completed {
+            self.emit(HostEvent::FinanceChanged {});
+        }
+        Ok(reply)
+    }
+
+    pub async fn finance_link_exchange(
+        &self,
+        public_token: String,
+        institution_id: Option<String>,
+        institution_name: Option<String>,
+    ) -> Result<FinanceSnapshot, String> {
+        let snapshot = self
+            .finance
+            .link_exchange(public_token, institution_id, institution_name)
+            .await?;
+        self.emit(HostEvent::FinanceChanged {});
+        Ok(snapshot)
+    }
+
+    pub async fn finance_sync(&self, item_id: Option<String>) -> Result<FinanceSnapshot, String> {
+        let snapshot = self.finance.sync(item_id).await?;
+        self.emit(HostEvent::FinanceChanged {});
+        Ok(snapshot)
+    }
+
+    pub async fn finance_item_unlink(&self, item_id: String) -> Result<FinanceSnapshot, String> {
+        let snapshot = self.finance.unlink_item(item_id).await?;
+        self.emit(HostEvent::FinanceChanged {});
+        Ok(snapshot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn spending_skips_payments_and_transfers() {
+        let tx = |amount: f64, category: &str| FinanceTransaction {
+            transaction_id: format!("{category}-{amount}"),
+            item_id: "item".into(),
+            account_id: "acc".into(),
+            name: "x".into(),
+            merchant_name: None,
+            amount,
+            currency: "USD".into(),
+            date: "2026-11-10".into(),
+            pending: false,
+            category: category.into(),
+        };
+        let (cats, _, _) = super::compute_category_spending(&[
+            tx(1250.00, "Loan payments"),
+            tx(50.0, "Transfer out"),
+            tx(29.0, "Bank fees"),
+            tx(12.5, "Food and drink"),
+        ]);
+        let names: Vec<&str> = cats.iter().map(|c| c.category.as_str()).collect();
+        assert_eq!(names, vec!["Bank fees", "Food and drink"]);
+    }
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+
+    struct MockPlaidState {
+        prod_client_id: String,
+        prod_secret: String,
+        sandbox_secret: String,
+        mutation_once: AtomicBool,
+        sync_calls: AtomicUsize,
+        fail_unlink: AtomicBool,
+        balance_get_called: AtomicBool,
+        hosted_ready: AtomicBool,
+        product_not_ready_once: AtomicBool,
+        endless_pagination: AtomicBool,
+    }
+
+    async fn spawn_mock_plaid(mock: Arc<MockPlaidState>) -> (String, String, tokio::task::JoinHandle<()>) {
+        let prod_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let prod_port = prod_listener.local_addr().unwrap().port();
+        let sandbox_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sandbox_port = sandbox_listener.local_addr().unwrap().port();
+
+        let prod_mock = Arc::clone(&mock);
+        let prod_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = prod_listener.accept().await else { break };
+                let mock = Arc::clone(&prod_mock);
+                tokio::spawn(async move {
+                    let Some(req) = read_simple_http_request(&mut stream).await else { return };
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                    if req.path == "/accounts/balance/get" {
+                        mock.balance_get_called.store(true, Ordering::SeqCst);
+                    }
+                    let authed = body["client_id"].as_str() == Some(mock.prod_client_id.as_str())
+                        && body["secret"].as_str() == Some(mock.prod_secret.as_str());
+                    if !authed {
+                        let err = json!({
+                            "error_type": "INVALID_INPUT",
+                            "error_code": "INVALID_API_KEYS",
+                            "error_message": "invalid client_id or secret provided"
+                        });
+                        let _ = write_http_response(&mut stream, "400 Bad Request", "application/json", err.to_string().as_bytes()).await;
+                        return;
+                    }
+
+                    let (status, resp) = match req.path.as_str() {
+                        "/institutions/get" => ("200 OK", json!({ "institutions": [{ "institution_id": "ins_1", "name": "Example Bank" }], "total": 1 })),
+                        "/link/token/create" => {
+                            if body.get("hosted_link").is_some() {
+                                ("200 OK", json!({
+                                    "link_token": "link-production-token-123",
+                                    "hosted_link_url": format!("http://127.0.0.1:{prod_port}/hosted")
+                                }))
+                            } else {
+                                ("200 OK", json!({ "link_token": "link-production-loopback-456" }))
+                            }
+                        }
+                        "/link/token/get" => {
+                            if mock.hosted_ready.load(Ordering::SeqCst) {
+                                ("200 OK", json!({
+                                    "link_sessions": [{
+                                        "results": {
+                                            "item_add_results": [{
+                                                "public_token": "public-production-abc",
+                                                "institution": { "institution_id": "ins_example1", "name": "Example Bank" }
+                                            }]
+                                        }
+                                    }]
+                                }))
+                            } else {
+                                ("200 OK", json!({ "link_sessions": [] }))
+                            }
+                        }
+                        "/item/public_token/exchange" => ("200 OK", json!({
+                            "access_token": "access-production-super-secret-token",
+                            "item_id": "item-example-1"
+                        })),
+                        "/accounts/get" => ("200 OK", json!({
+                            "item": { "item_id": "item-example-1", "institution_id": "ins_example1" },
+                            "accounts": [
+                                {
+                                    "account_id": "acc_card_a",
+                                    "name": "Travel Card",
+                                    "official_name": "Travel Rewards Card",
+                                    "mask": "4242",
+                                    "type": "credit",
+                                    "subtype": "credit card",
+                                    "balances": { "current": 410.25, "available": 4589.75, "limit": 5000.0, "iso_currency_code": "USD" }
+                                },
+                                {
+                                    "account_id": "acc_card_b",
+                                    "name": "Dining Card",
+                                    "mask": "8899",
+                                    "type": "credit",
+                                    "subtype": "credit card",
+                                    "balances": { "current": 125.50, "available": 2874.50, "limit": 3000.0, "iso_currency_code": "USD" }
+                                }
+                            ]
+                        })),
+                        "/transactions/sync" => {
+                            let call_num = mock.sync_calls.fetch_add(1, Ordering::SeqCst);
+                            let cursor = body["cursor"].as_str().unwrap_or("");
+                            if mock.product_not_ready_once.swap(false, Ordering::SeqCst) {
+                                ("400 Bad Request", json!({
+                                    "error_type": "ITEM_ERROR",
+                                    "error_code": "PRODUCT_NOT_READY",
+                                    "error_message": "the requested product is not yet ready"
+                                }))
+                            } else if mock.endless_pagination.load(Ordering::SeqCst) {
+                                ("200 OK", json!({
+                                    "added": [],
+                                    "modified": [],
+                                    "removed": [],
+                                    "next_cursor": format!("cursor_endless_{call_num}"),
+                                    "has_more": true
+                                }))
+                            } else if cursor.is_empty() {
+                                ("200 OK", json!({
+                                    "added": [
+                                        {
+                                            "transaction_id": "tx_1",
+                                            "account_id": "acc_card_a",
+                                            "name": "Coffee Roasters",
+                                            "merchant_name": "Coffee Roasters",
+                                            "amount": 14.50,
+                                            "iso_currency_code": "USD",
+                                            "date": "2026-12-01",
+                                            "pending": true,
+                                            "personal_finance_category": { "primary": "FOOD_AND_DRINK" }
+                                        },
+                                        {
+                                            "transaction_id": "tx_dup",
+                                            "account_id": "acc_card_b",
+                                            "name": "Bookshop",
+                                            "amount": 22.00,
+                                            "iso_currency_code": "USD",
+                                            "date": "2026-12-02",
+                                            "pending": false,
+                                            "personal_finance_category": { "primary": "GENERAL_MERCHANDISE" }
+                                        }
+                                    ],
+                                    "modified": [],
+                                    "removed": [],
+                                    "next_cursor": "cursor_page_1",
+                                    "has_more": true
+                                }))
+                            } else if cursor == "cursor_page_1" {
+                                if mock.mutation_once.swap(false, Ordering::SeqCst) {
+                                    ("400 Bad Request", json!({
+                                        "error_type": "TRANSACTIONS_ERROR",
+                                        "error_code": "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION",
+                                        "error_message": "Underlying transaction data changed during pagination"
+                                    }))
+                                } else {
+                                    ("200 OK", json!({
+                                        "added": [
+                                            {
+                                                "transaction_id": "tx_dup",
+                                                "account_id": "acc_card_b",
+                                                "name": "Bookshop",
+                                                "amount": 22.00,
+                                                "iso_currency_code": "USD",
+                                                "date": "2026-12-02",
+                                                "pending": false,
+                                                "personal_finance_category": { "primary": "GENERAL_MERCHANDISE" }
+                                            },
+                                            {
+                                                "transaction_id": "tx_payment",
+                                                "account_id": "acc_card_a",
+                                                "name": "Online Payment",
+                                                "amount": -100.00,
+                                                "iso_currency_code": "USD",
+                                                "date": "2026-12-03",
+                                                "pending": false,
+                                                "personal_finance_category": { "primary": "LOAN_PAYMENTS" }
+                                            }
+                                        ],
+                                        "modified": [
+                                            {
+                                                "transaction_id": "tx_1",
+                                                "account_id": "acc_card_a",
+                                                "name": "Coffee Roasters",
+                                                "merchant_name": "Coffee Roasters",
+                                                "amount": 16.50,
+                                                "iso_currency_code": "USD",
+                                                "date": "2026-12-02",
+                                                "pending": false,
+                                                "personal_finance_category": { "primary": "FOOD_AND_DRINK" }
+                                            }
+                                        ],
+                                        "removed": [],
+                                        "next_cursor": "cursor_final_v1",
+                                        "has_more": false
+                                    }))
+                                }
+                            } else {
+                                let _ = call_num;
+                                ("200 OK", json!({
+                                    "added": [],
+                                    "modified": [],
+                                    "removed": [{ "transaction_id": "tx_dup" }],
+                                    "next_cursor": "cursor_final_v2",
+                                    "has_more": false
+                                }))
+                            }
+                        }
+                        "/item/remove" => {
+                            if mock.fail_unlink.load(Ordering::SeqCst) {
+                                ("500 Internal Server Error", json!({
+                                    "error_type": "API_ERROR",
+                                    "error_code": "INTERNAL_SERVER_ERROR",
+                                    "error_message": "temporary upstream failure"
+                                }))
+                            } else {
+                                ("200 OK", json!({ "request_id": "req_rm" }))
+                            }
+                        }
+                        _ => ("404 Not Found", json!({ "error_message": "not found" })),
+                    };
+                    let _ = write_http_response(&mut stream, status, "application/json", resp.to_string().as_bytes()).await;
+                });
+            }
+        });
+
+        let sb_mock = Arc::clone(&mock);
+        let sb_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = sandbox_listener.accept().await else { break };
+                let mock = Arc::clone(&sb_mock);
+                tokio::spawn(async move {
+                    let Some(req) = read_simple_http_request(&mut stream).await else { return };
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                    let ok = body["client_id"].as_str() == Some(mock.prod_client_id.as_str())
+                        && body["secret"].as_str() == Some(mock.sandbox_secret.as_str());
+                    if ok {
+                        let _ = write_http_response(&mut stream, "200 OK", "application/json", br#"{"institutions":[]}"#).await;
+                    } else {
+                        let _ = write_http_response(&mut stream, "400 Bad Request", "application/json", br#"{"error_code":"INVALID_API_KEYS"}"#).await;
+                    }
+                });
+            }
+        });
+
+        let abort_both = tokio::spawn(async move {
+            let _ = tokio::join!(prod_task, sb_task);
+        });
+        (
+            format!("http://127.0.0.1:{prod_port}"),
+            format!("http://127.0.0.1:{sandbox_port}"),
+            abort_both,
+        )
+    }
+
+    #[test]
+    fn finance_full_lifecycle_keychain_isolation_sync_pagination_and_unlink_guards() {
+        let _guard = crate::KEYS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        apex_adapters::keys::use_file(dir.path());
+        std::env::remove_var(KEY_CLIENT_ID);
+        std::env::remove_var(KEY_SECRET);
+
+        rt.block_on(async {
+            let mock = Arc::new(MockPlaidState {
+                prod_client_id: "65f0c112233445566778899a".into(),
+                prod_secret: "prod_trial_secret_998877665544".into(),
+                sandbox_secret: "sandbox_secret_112233445566".into(),
+                mutation_once: AtomicBool::new(true),
+                sync_calls: AtomicUsize::new(0),
+                fail_unlink: AtomicBool::new(true),
+                balance_get_called: AtomicBool::new(false),
+                hosted_ready: AtomicBool::new(false),
+                product_not_ready_once: AtomicBool::new(false),
+                endless_pagination: AtomicBool::new(false),
+            });
+            let (prod_url, sb_url, server_handle) = spawn_mock_plaid(Arc::clone(&mock)).await;
+            let finance = Finance::with_endpoints(dir.path().to_path_buf(), prod_url, sb_url, false);
+
+            // 1. Pasting Sandbox secret is detected and rejected without saving.
+            let sb_err = finance
+                .save_keys(mock.prod_client_id.clone(), mock.sandbox_secret.clone())
+                .await
+                .unwrap_err();
+            assert!(sb_err.contains("Sandbox secret"), "got: {sb_err}");
+            assert!(!finance.snapshot().await.unwrap().configured);
+
+            // 2. Saving valid Production/Trial keys succeeds and masks Client ID.
+            let snap = finance
+                .save_keys(mock.prod_client_id.clone(), mock.prod_secret.clone())
+                .await
+                .unwrap();
+            assert!(snap.configured);
+            assert_eq!(snap.key_source, FinanceKeySource::Saved);
+            assert_eq!(snap.client_id_hint.as_deref(), Some("••••899a"));
+
+            // 3. Hosted Link session + strict minted token verification + retry on incomplete session.
+            assert!(finance.link_complete("unminted-link-token".into()).await.is_err());
+            let session = finance.link_begin(false, Arc::new(|| {})).await.unwrap();
+            let link_token = session.link_token.unwrap();
+            assert!(session.hosted_link_url.is_some());
+
+            let pending = finance.link_complete(link_token.clone()).await.unwrap();
+            assert!(!pending.completed);
+
+            // Now Hosted Link finishes; mutation_once triggers pagination restart, deduplicates tx_dup,
+            // modifies tx_1 from 14.50 -> 16.50, and commits cursor_final_v1 only after has_more == false.
+            mock.hosted_ready.store(true, Ordering::SeqCst);
+            let done = finance.link_complete(link_token).await.unwrap();
+            assert!(done.completed);
+            let snap = done.snapshot;
+            assert_eq!(snap.lifetime_slots_used, 1);
+            assert_eq!(snap.items.len(), 1);
+            assert_eq!(snap.items[0].cursor.as_deref(), Some("cursor_final_v1"));
+            assert_eq!(snap.accounts.len(), 2);
+            assert_eq!(snap.transactions.len(), 3); // tx_1, tx_dup (deduped!), tx_payment
+            assert!(!mock.balance_get_called.load(Ordering::SeqCst), "must never call /accounts/balance/get");
+
+            // Positive spend categories exclude the -$100 payment.
+            assert_eq!(snap.categories.len(), 2);
+            assert_eq!(snap.categories[0].category, "General merchandise");
+            assert_eq!(snap.categories[0].amount, 22.0);
+            assert_eq!(snap.categories[1].category, "Food and drink");
+            assert_eq!(snap.categories[1].amount, 16.5);
+
+            // Re-exchanging the same item_id must NOT double-increment lifetime_slots_used!
+            let snap = finance
+                .link_exchange("public-production-abc".into(), Some("ins_example1".into()), Some("Example Bank".into()))
+                .await
+                .unwrap();
+            assert_eq!(snap.lifetime_slots_used, 1);
+            // The second sync applied removed=[tx_dup] and advanced cursor to cursor_final_v2.
+            assert_eq!(snap.items[0].cursor.as_deref(), Some("cursor_final_v2"));
+            assert_eq!(snap.transactions.len(), 2);
+
+            // 4. Secret isolation & 0600 permissions check on finance.json.
+            let finance_path = dir.path().join(FINANCE_FILE);
+            let raw_disk = std::fs::read_to_string(&finance_path).unwrap();
+            assert!(!raw_disk.contains(&mock.prod_client_id));
+            assert!(!raw_disk.contains(&mock.prod_secret));
+            assert!(!raw_disk.contains("access-production-super-secret-token"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&finance_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+
+            // 5. Block changing PLAID_CLIENT_ID or removing keys while items are linked.
+            let change_err = finance
+                .save_keys("different_client_id_12345".into(), mock.prod_secret.clone())
+                .await
+                .unwrap_err();
+            assert!(change_err.contains("Unlink your connected banks"), "got: {change_err}");
+            assert!(finance.remove_keys().await.is_err());
+
+            // 6. Transient `/item/remove` error preserves Keychain token and local item!
+            let unlink_err = finance.unlink_item("item-example-1".into()).await.unwrap_err();
+            assert!(unlink_err.contains("Kept local connection intact"), "got: {unlink_err}");
+            assert_eq!(finance.snapshot().await.unwrap().items.len(), 1);
+            assert!(apex_adapters::keys::lookup(&item_token_key("item-example-1")).is_some());
+
+            // 7. Successful `/item/remove` deletes Keychain token & local item, preserving monotonic slot count.
+            mock.fail_unlink.store(false, Ordering::SeqCst);
+            let after_unlink = finance.unlink_item("item-example-1".into()).await.unwrap();
+            assert!(after_unlink.items.is_empty());
+            assert!(after_unlink.accounts.is_empty());
+            assert!(after_unlink.transactions.is_empty());
+            assert_eq!(after_unlink.lifetime_slots_used, 1);
+            assert!(apex_adapters::keys::lookup(&item_token_key("item-example-1")).is_none());
+
+            // 8. Loopback handoff verifies 32-byte nonce AND Origin header!
+            let changed_count = Arc::new(AtomicUsize::new(0));
+            let changed_clone = Arc::clone(&changed_count);
+            let loop_session = finance
+                .link_begin(true, Arc::new(move || { changed_clone.fetch_add(1, Ordering::SeqCst); }))
+                .await
+                .unwrap();
+            assert!(loop_session.host_browser_opened);
+            let loop_url = finance.last_loopback_url.lock().unwrap().clone().unwrap();
+            let parsed_url = reqwest::Url::parse(&loop_url).unwrap();
+            let origin = format!("http://127.0.0.1:{}", parsed_url.port().unwrap());
+
+            // Verify loopback HTML keeps the server alive on non-error user cancel so Retry works!
+            let page_res = reqwest::Client::new().get(&loop_url).send().await.unwrap();
+            assert_eq!(page_res.status().as_u16(), 200);
+            let page_html = page_res.text().await.unwrap();
+            let on_exit_block = page_html.split("onExit: (err) => {").nth(1).unwrap();
+            let (err_branch, cancel_branch) = on_exit_block.split_once("} else {").unwrap();
+            assert!(err_branch.contains("fetch(exitUrl"), "fatal error exit shuts down listener");
+            assert!(
+                !cancel_branch.split("retryBtn.addEventListener").next().unwrap().contains("fetch(exitUrl"),
+                "non-error cancel with Retry button must NOT shut down listener"
+            );
+
+            // Cross-origin POST is rejected with 403!
+            let bad_origin = reqwest::Client::new()
+                .post(format!("{loop_url}/exchange"))
+                .header("Origin", "https://evil.example")
+                .json(&json!({ "publicToken": "public-production-abc" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad_origin.status().as_u16(), 403);
+
+            // Simulate PRODUCT_NOT_READY right after token exchange on loopback handoff:
+            // link_exchange MUST succeed (200 OK + FinanceChanged), persist the item & accounts,
+            // and record item.error rather than stranding the Trial slot!
+            mock.product_not_ready_once.store(true, Ordering::SeqCst);
+            let good = reqwest::Client::new()
+                .post(format!("{loop_url}/exchange"))
+                .header("Origin", &origin)
+                .json(&json!({
+                    "publicToken": "public-production-abc",
+                    "institutionId": "ins_example1",
+                    "institutionName": "Example Bank"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(good.status().as_u16(), 200);
+            let good_json: Value = good.json().await.unwrap();
+            assert_eq!(good_json["ok"].as_bool(), Some(true));
+            assert!(good_json["warning"].as_str().unwrap().contains("preparing initial purchases"));
+            assert_eq!(changed_count.load(Ordering::SeqCst), 1);
+
+            let snap_pending_tx = finance.snapshot().await.unwrap();
+            assert_eq!(snap_pending_tx.items.len(), 1);
+            assert_eq!(snap_pending_tx.accounts.len(), 2, "accounts from /accounts/get are already visible");
+            assert!(snap_pending_tx.items[0].cursor.is_none());
+            assert!(snap_pending_tx.items[0].error.as_deref().unwrap().contains("preparing initial purchases"));
+
+            // Follow-up sync clears PRODUCT_NOT_READY error and commits cursor_final_v1.
+            let synced_snap = finance.sync(None).await.unwrap();
+            assert!(synced_snap.items[0].error.is_none());
+            assert_eq!(synced_snap.items[0].cursor.as_deref(), Some("cursor_final_v1"));
+
+            // 9. MAX_SYNC_PAGES overflow must never commit a partial mid-pagination cursor!
+            mock.endless_pagination.store(true, Ordering::SeqCst);
+            let page_overflow = finance.sync(Some("item-example-1".into())).await.unwrap_err();
+            assert!(page_overflow.contains("exceeded 50 pages"), "got: {page_overflow}");
+            let after_overflow = finance.snapshot().await.unwrap();
+            assert_eq!(
+                after_overflow.items[0].cursor.as_deref(),
+                Some("cursor_final_v1"),
+                "pre-sync cursor must remain intact on MAX_SYNC_PAGES overflow"
+            );
+            assert!(after_overflow.items[0].error.as_deref().unwrap().contains("exceeded 50 pages"));
+            mock.endless_pagination.store(false, Ordering::SeqCst);
+
+            // Unlink again and verify remove_keys works cleanly.
+            finance.unlink_item("item-example-1".into()).await.unwrap();
+            let cleared = finance.remove_keys().await.unwrap();
+            assert!(!cleared.configured);
+            assert_eq!(cleared.key_source, FinanceKeySource::Missing);
+
+            // 10. Keychain stall returns actionable timeout instead of hanging indefinitely.
+            let stalled = blocking_keys_with_timeout(Duration::from_millis(25), || {
+                std::thread::sleep(Duration::from_millis(120));
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+            assert!(
+                stalled.contains("macOS Keychain") && stalled.contains("did not respond"),
+                "unexpected timeout message: {stalled}"
+            );
+
+            server_handle.abort();
+        });
+    }
+}

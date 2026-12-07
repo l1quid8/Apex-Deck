@@ -179,12 +179,14 @@ import { planKey, planOf } from "../plans";
 import type { Access, AgentTool, ApiModel, AppSession, FolderListing, Message, ModelChoice, NextStep, Pane, ParticipantConfig, PlanWindow, ResetCredits, RoomEvent, RoomOptions, RoomSnapshot, RoomState, Speed, TokenTotals, ToolServer, TurnPolicy, Workspace } from "../types";
 import { addFolders } from "../workspaces";
 import {
-  ArrowDown, ArrowLeft, ArrowUp, Check, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Folder, GitBranch, Globe, Laptop, Lock, MessageSquare,
+  ArrowDown, ArrowLeft, ArrowUp, Check, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Eye, EyeOff, Folder, GitBranch, Globe, Laptop, Lock, MessageSquare,
   SectionGrid, SectionThread, More, Paperclip, Plug, Plus, Settings, X,
 } from "./icons";
 import { PhoneResets } from "./PhoneResets";
 import { resolveMessage, type MergedHit, type MessageTarget } from "../globalSearch";
 import { PhoneMore } from "./PhoneMore";
+import { PhoneUsage } from "./PhoneUsage";
+import { PhoneFinance } from "./PhoneFinance";
 import { placeToRestore, type ReadingPlace } from "./readingPlace";
 import { agentLabel, copiesUnderOriginals, copyOriginalId } from "../copyNames";
 
@@ -201,7 +203,7 @@ const CREW_KEY = "apex-deck.phone.crew.v1";
 const OPEN_KEY = "apex-deck.phone.openThreads.v1";
 const NEW_THREAD: RoomOptions = { policy: "mention", max_bot_hops: null };
 
-type Tab = "alfred" | "more" | "review" | "tasks" | "threads" | "agents" | "code" | "library" | "machines" | "machine" | "computer" | "app-permissions" | "settings" | "appearance" | "log";
+type Tab = "alfred" | "more" | "review" | "tasks" | "threads" | "agents" | "code" | "library" | "usage" | "finance" | "machines" | "machine" | "computer" | "app-permissions" | "settings" | "appearance" | "log";
 type Draft = { text: string; files: ComposerAttachment[] };
 /** A message on its way, as it was in the box: its text and files, and the quotes with their Send to. */
 type QueuedDraft = { draft: Draft; quotes: ReplyQuote[]; inBox: boolean; imageWarning?: string; failed?: boolean };
@@ -548,6 +550,10 @@ export function PhoneApp() {
     catch { return false; }
   });
   const [tab, setTab] = useState<Tab>(() => scanAtLaunch ? "machines" : startsOnAlfred && machines.length > 0 ? "alfred" : "threads");
+  const [showFinanceBalances, setShowFinanceBalances] = useState(false);
+  useEffect(() => {
+    if (tab !== "finance") setShowFinanceBalances(false);
+  }, [tab]);
   const toggleAlfredStartScreen = () => {
     try {
       if (startsOnAlfred) localStorage.removeItem(ALFRED_START_SCREEN_KEY);
@@ -1491,6 +1497,46 @@ export function PhoneApp() {
     const row = parseChatEntry(hostId, { id, kind: "chat", title: "New chat", participants: snapshot.participants, updatedAt: Date.now(), archived: false, profiles: Object.fromEntries(snapshot.participants.map((bot, index) => [bot.id, profiles[index] ?? bot.id])) });
     setCatalog((current) => rememberLast(row ? withRoom(current, hostId, host.machine.name, row) : current, hostId, profiles));
     delivery.cacheChat({ id: chatIdFor(hostId, id), title: "New chat", machine: { id: hostId, name: host.machine.name }, room: id, profiles: row?.profiles ?? {}, snapshot: { ...snapshot, kind: "chat" } });
+    refreshChats(hostId).catch(() => {});
+    openChatRow({ hostId, id });
+  }
+  /** Start a talk-only chat with `promptDraft` prefilled in the composer (never auto-sent). */
+  async function askAgentFromFinance(hostId: string, promptDraft: string) {
+    const host = phoneHost(hostId);
+    if (!host) throw new Error("That machine isn't paired with this phone.");
+    const available = await chatProfilesOn(hostId);
+    const usable = available.filter((p) => p.ok);
+    const savedLast = catalogRef.current.last?.hostId === hostId ? catalogRef.current.last.profiles : [];
+    const picked = savedLast.filter((id: string) => usable.some((p) => p.profile.id === id));
+    const profiles: string[] = picked.length > 0 ? picked : usable[0] ? [usable[0].profile.id] : available[0] ? [available[0].profile.id] : [];
+    if (profiles.length === 0) throw new Error(`Set up an agent on ${host.machine.name} first.`);
+    const id = `chat-${crypto.randomUUID()}`;
+    const snapshot = await host.backend.call<RoomSnapshot>("chat_create", {
+      id,
+      title: "New chat",
+      participants: profiles.map((profile: string) => ({ profile })),
+      options: { policy: "everyone", max_bot_hops: 3 },
+    });
+    const row = parseChatEntry(hostId, {
+      id,
+      kind: "chat",
+      title: "New chat",
+      participants: snapshot.participants,
+      updatedAt: Date.now(),
+      archived: false,
+      profiles: Object.fromEntries(snapshot.participants.map((bot, index) => [bot.id, profiles[index] ?? bot.id])),
+    });
+    setCatalog((current) => rememberLast(row ? withRoom(current, hostId, host.machine.name, row) : current, hostId, profiles));
+    delivery.cacheChat({
+      id: chatIdFor(hostId, id),
+      title: "New chat",
+      machine: { id: hostId, name: host.machine.name },
+      room: id,
+      profiles: row?.profiles ?? {},
+      snapshot: { ...snapshot, kind: "chat" },
+    });
+    const key = machineThreadKey(hostId, id);
+    setDrafts((all) => ({ ...all, [key]: { text: promptDraft, files: [] } }));
     refreshChats(hostId).catch(() => {});
     openChatRow({ hostId, id });
   }
@@ -3271,8 +3317,8 @@ export function PhoneApp() {
   const inMachinesFlow = tab === "machines" || tab === "machine" || tab === "computer" || tab === "app-permissions";
   const shownTab = inMachinesFlow ? machinesReturn.current : tab;
   const litTab = shownTab === "settings" || shownTab === "appearance" || shownTab === "log" ? settingsReturn.current : shownTab;
-  // Agents, Code, Tasks, Library and Code Review open from More, so More stays lit on them.
-  const inMore = litTab === "more" || litTab === "agents" || litTab === "code" || litTab === "tasks" || litTab === "library" || litTab === "review";
+  // Agents, Code, Tasks, Library, Code Review, Usage and Finance open from More, so More stays lit on them.
+  const inMore = litTab === "more" || litTab === "agents" || litTab === "code" || litTab === "tasks" || litTab === "library" || litTab === "review" || litTab === "usage" || litTab === "finance";
   const moreAttention = taskAttention || terminalNeedsAnswer || reviewAttention;
   const selectedMachine = selectedMachineId ? machines.find((item) => item.id === selectedMachineId) ?? null : null;
   const selectedHost = selectedMachine ? phoneHost(selectedMachine.id) : null;
@@ -3451,11 +3497,12 @@ export function PhoneApp() {
               ? <BackButton label="Code" onClick={() => setTerminalHomeSignal((n) => n + 1)} />
               : tab === "tasks"
               ? <><BackButton label={tasksReturn.current === "alfred" ? alfredName : "More"} onClick={() => setTab(tasksReturn.current)} /><h1 className="ph-head-title">{tabName(tab)}</h1></>
-              : tab === "agents" || tab === "library" || tab === "code"
+              : tab === "agents" || tab === "library" || tab === "code" || tab === "usage" || tab === "finance"
               ? <><BackButton label="More" onClick={() => setTab("more")} /><h1 className="ph-head-title">{tabName(tab)}</h1></>
               : <h1 className="ph-large"><img className="ph-mark" src="/branding/mark.svg" alt="" width="26" height="26" />{tabName(tab)}</h1>}
             <span className="ph-head-actions">
               {tab === "tasks" && <button type="button" className="ph-icon ph-task-alfred" aria-label={`Open ${alfredName}`} onClick={openAlfred}>{alfredAvatar}<span className="ph-ellipsis">{alfredName}</span></button>}
+              {tab === "finance" && <button type="button" className="ph-icon ph-fin-toggle" aria-pressed={showFinanceBalances} aria-label={showFinanceBalances ? "Hide balances" : "Show balances"} onClick={() => setShowFinanceBalances((v) => !v)}>{showFinanceBalances ? <Eye size={20} /> : <EyeOff size={20} />}</button>}
               {tab === "threads" && <button type="button" className="ph-icon" aria-label="New chat or thread" onClick={() => { setQuery(""); setChatSheet({ kind: "new" }); }}><Plus size={22} /></button>}
               {/* Machines is part of Settings, so it has no way back into Settings of its own. */}
               {tab !== "settings" && tab !== "appearance" && tab !== "log" && !inMachinesFlow && <button type="button" className="ph-icon" aria-label="Settings" onClick={() => { settingsReturn.current = tab; setTab("settings"); setOpenId(null); }}><Settings size={20} /></button>}
@@ -3757,6 +3804,11 @@ export function PhoneApp() {
               setTab("threads");
               void refreshChats(hostId).catch(error => setNotice(words(error)));
             }} />
+        ) : tab === "usage" ? (
+          <PhoneUsage hosts={hosts} links={links} covered={covered} />
+        ) : tab === "finance" ? (
+          <PhoneFinance hosts={hosts} links={links} covered={covered} showBalances={showFinanceBalances}
+            onAskAgent={(hostId, prompt) => { void askAgentFromFinance(hostId, prompt).catch((error) => setNotice(words(error))); }} />
         ) : tab === "settings" ? (
           <main className="ph-content" inert={covered}>
             <h2>Settings</h2>

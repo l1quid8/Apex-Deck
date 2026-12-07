@@ -6,7 +6,7 @@
 export const PROTOCOL = 1 as const;
 
 /** What a daemon may list in its welcome; clients gate features on these. */
-export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "assistant_ship_v1", "tool_inventory_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
+export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "finance_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 /** What a participant is allowed to do to the workspace it runs in. */
@@ -3041,6 +3041,55 @@ export type Command = {
   };
   cmd: "room_plan_reset";
 } | {
+  args: Record<string, never>;
+  cmd: "usage_snapshot";
+} | {
+  args: {
+    credit?: string | null;
+    key?: string | null;
+    tool: AgentTool;
+  };
+  cmd: "usage_plan_reset";
+} | {
+  args: Record<string, never>;
+  cmd: "finance_snapshot";
+} | {
+  args: {
+    clientId: string;
+    secret: string;
+  };
+  cmd: "finance_keys_save";
+} | {
+  args: Record<string, never>;
+  cmd: "finance_keys_remove";
+} | {
+  args: {
+    hostBrowser?: boolean;
+  };
+  cmd: "finance_link_begin";
+} | {
+  args: {
+    linkToken: string;
+  };
+  cmd: "finance_link_complete";
+} | {
+  args: {
+    institutionId?: string | null;
+    institutionName?: string | null;
+    publicToken: string;
+  };
+  cmd: "finance_link_exchange";
+} | {
+  args: {
+    itemId?: string | null;
+  };
+  cmd: "finance_sync";
+} | {
+  args: {
+    itemId: string;
+  };
+  cmd: "finance_item_unlink";
+} | {
   args: {
     cwd?: string | null;
     reveal?: boolean | null;
@@ -3376,6 +3425,9 @@ export type HostEvent = {
 } | {
   name: "settings-changed";
   payload: unknown;
+} | {
+  name: "finance-changed";
+  payload: Record<string, never>;
 };
 
 /**
@@ -4017,6 +4069,29 @@ export interface Commands {
     path: string;
     root: string;
     text: string;
+  };
+  finance_item_unlink: {
+    itemId: string;
+  };
+  finance_keys_remove: Record<string, never>;
+  finance_keys_save: {
+    clientId: string;
+    secret: string;
+  };
+  finance_link_begin: {
+    hostBrowser?: boolean;
+  };
+  finance_link_complete: {
+    linkToken: string;
+  };
+  finance_link_exchange: {
+    institutionId?: string | null;
+    institutionName?: string | null;
+    publicToken: string;
+  };
+  finance_snapshot: Record<string, never>;
+  finance_sync: {
+    itemId?: string | null;
   };
   folder_accept: {
     path: string;
@@ -5087,6 +5162,12 @@ export interface Commands {
     room: string;
   };
   trust_status: Record<string, never>;
+  usage_plan_reset: {
+    credit?: string | null;
+    key?: string | null;
+    tool: AgentTool;
+  };
+  usage_snapshot: Record<string, never>;
   voice_capabilities: Record<string, never>;
   voice_meta_session: {
     model?: string | null;
@@ -5150,6 +5231,7 @@ export interface HostEvents {
     revision: number;
     workspaceId: string;
   };
+  "finance-changed": Record<string, never>;
   "personal-changed": {
     assistantId: string;
     revision: number;

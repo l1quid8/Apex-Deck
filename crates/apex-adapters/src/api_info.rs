@@ -279,6 +279,21 @@ type Cache = Mutex<HashMap<(String, String), (Instant, Vec<ApiModel>)>>;
 static CACHE: OnceLock<Cache> = OnceLock::new();
 
 const CACHE_FOR: Duration = Duration::from_secs(600);
+const KEY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Look up an API key off Tokio's async worker pool so a locked or prompting
+/// macOS Keychain never stalls runtime worker threads.
+async fn lookup_key(api_key_env: Option<&str>) -> Option<String> {
+    let name = api_key_env.map(str::trim).filter(|n| !n.is_empty())?.to_string();
+    tokio::time::timeout(
+        KEY_LOOKUP_TIMEOUT,
+        tokio::task::spawn_blocking(move || crate::keys::lookup(&name)),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .flatten()
+}
 
 /// The models a server offers, from its `/models` endpoint. Successful
 /// answers are kept for ten minutes per endpoint and key name.
@@ -301,7 +316,7 @@ pub async fn models(base_url: &str, api_key_env: Option<&str>) -> Result<Vec<Api
     let url = if is_venice(base) { format!("{base}/models?type=all") } else { format!("{base}/models") };
     let mut call = reqwest::Client::new().get(&url).timeout(Duration::from_secs(8));
     // The list is often public, so a missing key isn't an error here.
-    if let Some(key) = api_key_env.filter(|n| !n.is_empty()).and_then(crate::keys::lookup) {
+    if let Some(key) = lookup_key(api_key_env).await {
         call = call.bearer_auth(key);
     }
     let response = call.send().await.map_err(|e| format!("could not reach {url}: {e}"))?;
@@ -369,7 +384,7 @@ pub fn cached_tools(base_url: &str, key: Option<&str>, id: &str) -> Option<bool>
 /// The remaining account balance in US dollars, for the providers that
 /// report one. None when there is no key, no balance API, or no answer.
 pub async fn balance(base_url: &str, api_key_env: Option<&str>) -> Result<Option<f64>, String> {
-    let Some(key) = api_key_env.filter(|n| !n.is_empty()).and_then(crate::keys::lookup) else {
+    let Some(key) = lookup_key(api_key_env).await else {
         return Ok(None);
     };
     let host = reqwest::Url::parse(base_url).ok().and_then(|url| url.host_str().map(str::to_lowercase));

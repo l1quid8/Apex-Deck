@@ -69,7 +69,7 @@ test("phone More filters tiles and opens an attention PR on the selected machine
           const wait=async fn=>{for(let i=0;i<400;i++){if(await run(fn))return;await new Promise(r=>setTimeout(r,25));}throw Error(String(fn))};
           await win.loadURL(${JSON.stringify(server.resolvedUrls.local[0] + "fixture")});
           await wait(()=>document.querySelector('[aria-label="Code Review. 1 awaiting review"]'));
-          assert.equal(await run(()=>document.querySelectorAll('.ph-more-grid button').length),5);
+          assert.equal(await run(()=>document.querySelectorAll('.ph-more-grid button').length),7);
           await run(()=>document.querySelector('input').focus());
           await win.webContents.insertText('awaiting');
           await wait(()=>document.querySelectorAll('.ph-more-grid button').length===1);
@@ -145,14 +145,14 @@ test("phone More filters tiles and opens an attention PR on the selected machine
             return link.top<pr.bottom && pr.top<link.bottom;
           }));
           await run(()=>document.querySelector('[aria-label="Close Code Review"]').click());
-          await wait(()=>document.querySelectorAll('.ph-more-grid button').length===5);
+          await wait(()=>document.querySelectorAll('.ph-more-grid button').length===7);
           await run(()=>window.single());
-          await wait(()=>document.querySelectorAll('.ph-more-grid button').length===5);
+          await wait(()=>document.querySelectorAll('.ph-more-grid button').length===7);
           assert.equal(await run(()=>document.querySelector('input').value),'');
           await run(()=>Array.from(document.querySelectorAll('.ph-more-grid button')).find(el=>el.textContent.includes('Code Review')).click());
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='local PR 2');
           await run(()=>document.querySelector('[aria-label="Close Code Review"]').click());
-          await wait(()=>document.querySelectorAll('.ph-more-grid button').length===5);
+          await wait(()=>document.querySelectorAll('.ph-more-grid button').length===7);
           await win.loadURL(${JSON.stringify(server.resolvedUrls.local[0] + "fixture?cold-single")});
           await wait(()=>document.querySelector('.cr-content h2')?.textContent==='local PR 2');
           await win.loadURL(${JSON.stringify(server.resolvedUrls.local[0] + "fixture?cold-multi")});
