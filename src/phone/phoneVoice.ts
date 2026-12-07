@@ -9,8 +9,8 @@ import {
 import { joinVoiceEngines } from "../voice/engineController.ts";
 import { createRealtimeVoiceController } from "../voice/realtimeController.ts";
 import { connectServerVoice } from "../voice/serverClient.ts";
-import { openVoiceAudio } from "../voice/audio.ts";
-import { preferenceFor, readVoiceSettings, voiceFor } from "../voice/settings.ts";
+import { openVoiceAudio, playVoiceSample } from "../voice/audio.ts";
+import { defaultVoiceOf, preferenceFor, readVoiceSettings, voiceFor } from "../voice/settings.ts";
 import { createThreadVoiceBridge } from "../voice/threadBridge.ts";
 import { createPersonalVoiceBridge } from "../voice/personalBridge.ts";
 import { machineVoice, type PhoneTouched } from "./machineVoice.ts";
@@ -46,6 +46,7 @@ export interface PhoneVoiceDeps {
   storage: Pick<Storage, "getItem" | "setItem">;
   keepAwake(on: boolean): void;
   openAudio?: VoiceDependencies["openAudio"];
+  playSample?: VoiceDependencies["playSample"];
   connect?: typeof connectServerVoice;
   now?: () => number;
 }
@@ -78,7 +79,14 @@ export interface PhoneVoice {
   threadOpened(hostId: string, roomId: string): void;
   checkPersonalScope(): void;
   leftScreen(): void;
+  /**
+   * Read one reply with the machine's Kokoro voice, outside a call. Null when the machine
+   * can't take calls; `done` rejects if it can't be reached quickly or has no voices.
+   */
+  readAloud(hostId: string, roomId: string, text: string, onPlay?: () => void): { done: Promise<void>; stop(): void } | null;
 }
+/** How long Read aloud waits for a sleeping or offline machine before the phone reads it instead. */
+export const READ_ALOUD_CONNECT_MS = 1500;
 export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
   const read = (key: string) => {
     try {
@@ -228,15 +236,17 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
       changed();
     }
   };
+  // Read aloud borrows the machine's helper without a call, so it has no call scope.
+  let readTarget: { hostId: string; roomId: string } | undefined;
+  // Opened on the Read aloud tap: iOS starts web audio only during a tap, and the voice arrives later.
+  let readAudio: AudioContext | undefined;
+  const runtimeScope = () => local.getState().scope ?? readTarget!;
   const local: VoiceController<ServerVoiceRuntime> =
     createVoiceController<ServerVoiceRuntime>({
       runtime: {
-        status: () => {
-          const s = local.getState().scope;
-          return host(s!.hostId).voice.status();
-        },
+        status: () => host(runtimeScope().hostId).voice.status(),
         start: async () => {
-          const s = local.getState().scope!;
+          const s = runtimeScope();
           const h = host(s.hostId);
           await h.whenConnected(10000);
           const runtime = await h.voice.open(s.roomId);
@@ -273,6 +283,7 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
         };
       },
       openAudio: deps.openAudio ?? openVoiceAudio,
+      playSample: deps.playSample ?? ((pcm, rate) => playVoiceSample(pcm, rate, readAudio)),
       candidates: () => {
         const s = local.getState().scope;
         return s ? candidates(s.hostId, s.roomId) : [];
@@ -417,5 +428,35 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
     },
     // Always ends: a call still waiting on the machine has no status yet.
     leftScreen: () => void controller.end("app left the screen"),
+    readAloud: (hostId, roomId, text, onPlay) => {
+      const h = deps.host(hostId);
+      if (!h?.canCall()) return null;
+      if (!["off", "error"].includes(controller.getState().status))
+        throw Error("End the voice call before reading aloud.");
+      if (!deps.playSample && typeof AudioContext !== "undefined") {
+        try {
+          readAudio ??= new AudioContext({ sampleRate: 24000 });
+          void readAudio.resume().catch(() => {});
+        } catch {}
+      }
+      let stopped = false;
+      const wait = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
+      const done = (async () => {
+        await h.whenConnected(READ_ALOUD_CONNECT_MS);
+        // The machine's saved default voice, without holding the reply up on a slow link.
+        await Promise.race([loadMachine(hostId, 60000), wait(READ_ALOUD_CONNECT_MS)]);
+        if (stopped) return;
+        readTarget = { hostId, roomId };
+        await local.readAloud(text, defaultVoiceOf(settingsFor(hostId)), onPlay);
+      })();
+      return {
+        done,
+        stop() {
+          if (stopped) return;
+          stopped = true;
+          void local.stopSample();
+        },
+      };
+    },
   };
 }

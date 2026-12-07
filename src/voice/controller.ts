@@ -755,11 +755,11 @@ export function createVoiceController<R = VoiceRuntime>(
     preview,
     sample,
     stopSample,
-    readAloud(text: string, voice = DEFAULT_VOICE) {
+    readAloud(text: string, voice = DEFAULT_VOICE, onPlay?: () => void) {
       if (!text.trim()) return Promise.resolve();
       const segments = new SpeechText().push(text, true)
         .flatMap(part => part.match(/[\s\S]{1,2000}/gu) ?? []);
-      return sample(voice, undefined, segments);
+      return sample(voice, onPlay, segments);
     },
   };
 }

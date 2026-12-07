@@ -6,6 +6,7 @@ import { voicePreferenceKey } from "../src/voice/settings.ts";
 const tick = () => new Promise((r) => setImmediate(r));
 function fixture(storage = new Map(), options = {}) {
   let event,
+    audioIn,
     roomEvent,
     screen = true,
     now = 100000;
@@ -67,8 +68,10 @@ function fixture(storage = new Map(), options = {}) {
       close() {},
       echoCancellation: true,
     }),
-    connect: async (_l, _r, cb) => {
+    playSample: options.playSample,
+    connect: async (_l, _r, cb, audio) => {
       event = cb;
+      audioIn = audio;
       return {
         send: (m) => sent.push(m),
         audio() {},
@@ -88,6 +91,7 @@ function fixture(storage = new Map(), options = {}) {
     warms,
     stopped,
     event: (e) => event({ ...sent.find((m) => m.type === "start"), ...e }),
+    audio: (pcm) => audioIn(pcm, 0),
     room: (e) => roomEvent("r", e),
     screen: (v) => (screen = v),
     time: (v) => (now = v),
@@ -260,4 +264,41 @@ test("the Mac's saved voices carry over; a settings load failure keeps phone set
   g.voice.threadOpened("h", "r");
   await tick();
   assert.deepEqual(g.voice.settingsFor("h"), g.voice.settings());
+});
+
+test("Read aloud borrows the machine's Kokoro voice without a call, using the machine's default voice", async () => {
+  const played = [];
+  const f = fixture(new Map(), { playSample: (pcm, rate) => { played.push([pcm.length, rate]); return { done: Promise.resolve(), stop() {} }; } });
+  const opened = [];
+  f.host.voice.open = async (room) => { opened.push(room); return { channel: 5, protocolVersion: 1 }; };
+  f.host.backend.settingsLoad = async () => ({ voice: { defaultVoice: "bm_george" } });
+  let began = 0;
+  const reading = f.voice.readAloud("h", "r", "Hello from the Mac.", () => began++);
+  for (let i = 0; i < 5 && !f.sent.some((m) => m.type === "start"); i++) await tick();
+  assert.deepEqual(opened, ["r"], "the machine's voice opens for the thread on screen, with no call running");
+  assert.equal(f.sent.find((m) => m.type === "start").voice, "bm_george");
+  f.event({ type: "ready", voices: ["am_adam", "bm_george"] });
+  assert.equal(f.sent.find((m) => m.type === "speak").text, "Hello from the Mac.");
+  f.audio(new Int16Array(240));
+  f.event({ type: "audioEnd", segmentId: 1 });
+  await reading.done;
+  assert.equal(began, 1);
+  assert.deepEqual(played, [[240, 24000]]);
+  assert.equal(f.voice.controller.getState().status, "off", "reading aloud never starts a call");
+});
+test("Read aloud skips a machine that can't take calls and fails fast when it can't be reached", async () => {
+  const f = fixture();
+  f.host.canCall = () => false;
+  assert.equal(f.voice.readAloud("h", "r", "Hi"), null);
+  assert.equal(f.voice.readAloud("missing", "r", "Hi"), null);
+  f.host.canCall = () => true;
+  let waited;
+  f.host.whenConnected = async (ms) => { waited = ms; throw Error("Can't reach Server right now."); };
+  await assert.rejects(f.voice.readAloud("h", "r", "Hi").done, /Can't reach/);
+  assert.ok(waited <= 2000, "a sleeping machine must not hold the button for long");
+});
+test("Read aloud refuses during a call instead of talking over it", async () => {
+  const f = fixture();
+  await f.voice.controller.start(f.scope);
+  assert.throws(() => f.voice.readAloud("h", "r", "Hi"), /End the voice call/);
 });

@@ -166,14 +166,55 @@ export const voiceController: VoiceController = joined.controller;
 export const callEngine = joined.engine;
 
 // A handle belongs to one message, so an old button cannot stop a newer reader.
-let reading: object | undefined;
+let reading: { cut(): void } | undefined;
+let deviceSpeech: ReturnType<typeof getSpeech> | undefined;
+type MachineReader = (text: string, onPlay: () => void) => { done: Promise<void>; stop(): void } | null;
+let machineReader: MachineReader | undefined;
+/** The phone reads replies with its connected machine's Kokoro voice; null falls back to the device voice. */
+export function setMachineReader(reader: MachineReader) {
+  machineReader = reader;
+  return () => { if (machineReader === reader) machineReader = undefined; };
+}
 export function readResponseAloud(text: string) {
-  // The phone and plain browsers have no local Kokoro runtime; read with the device voice.
+  const previous = reading;
+  // The phone and plain browsers have no local Kokoro runtime.
   if (typeof window === "undefined" || !window.apexDeck?.voice) {
-    const speech = getSpeech();
-    return { done: speech.speak(text), stop: () => speech.cancelSpeak() };
+    let stopped = false;
+    let cut = () => {};
+    const owner = { cut: () => { stopped = true; cut(); } };
+    reading = owner;
+    previous?.cut();
+    const done = (async () => {
+      let played = false;
+      // Throws (a call is running) reach the button; nothing should talk over a call.
+      const machine = machineReader?.(text, () => { played = true; });
+      if (machine) {
+        cut = () => machine.stop();
+        try {
+          await machine.done;
+          return;
+        } catch (error) {
+          // Once the machine has spoken, a failure is shown; before that the phone reads it quietly.
+          if (stopped) return;
+          if (played) throw error;
+        }
+      }
+      if (stopped) return;
+      // One shared synth, so a newer reader cuts off the older one and its stale Stop does nothing.
+      const speech = deviceSpeech ??= getSpeech();
+      cut = () => speech.cancelSpeak();
+      await speech.speak(text);
+    })().finally(() => { if (reading === owner) reading = undefined; });
+    return {
+      done,
+      stop() {
+        if (reading !== owner) return;
+        reading = undefined;
+        owner.cut();
+      },
+    };
   }
-  const owner = {};
+  const owner = { cut() {} };
   reading = owner;
   const done = (async () => {
     const inCall = [localController, realtimeController, metaController]
