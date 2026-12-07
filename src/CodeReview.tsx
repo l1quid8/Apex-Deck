@@ -4,7 +4,7 @@ import { Diff } from "./ApprovalCard";
 import { actOnWorkflow } from "./replyDecision";
 import { ReviewActionButton } from "./ReplyDecisionCard";
 import { refreshAfterReview, refreshReview, useReviewQueue } from "./reviewQueue";
-import { triageDiff, triageFeedback, triageMerge, triageReview, type TriageDiff, type TriagePull, type TriageReviewRequest } from "./triageApi";
+import { triageDiff, triageFeedback, triageMerge, triageReady, triageReview, type TriageDiff, type TriagePull, type TriageReviewRequest } from "./triageApi";
 import { TriageReviewerPicker } from "./TriageReviewerPicker";
 import { GitMergeControls } from "./ThreadGitActions";
 import "./codeReview.css";
@@ -331,6 +331,11 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, onNotice, curr
           {linked && pr.base === "main" && failed && !pending && <button disabled={busy || !reviewed || flow!.fix_requested} onClick={() => void run(() => actOnWorkflow(backend, pr.roomId!, fixAction, flow!, pr.number))}>
             {flow!.fix_requested ? "Fix requested" : `Ask ${builderLabel} to fix`}
           </button>}
+          {pr.draft && (pr.viewerIsAuthor || pr.canMerge) && <button className="primary" disabled={busy || !current} onClick={() => void run(async () => {
+            const result = await triageReady(backend, cwd, repo, pr);
+            onNotice?.(result.message);
+            return result.message;
+          })}>Ready for review</button>}
           {(linked || canDirectMerge) && <GitMergeControls phase={linked ? flow!.phase : undefined}
             label={merging ? "Merging…" : pr.base === "main" ? "Merge to main" : "Merge to " + pr.base}
             mergeDisabled={mergeDisabled} cancelDisabled={busy || !current}

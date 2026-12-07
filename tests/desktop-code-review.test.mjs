@@ -67,7 +67,12 @@ function installFixture(backend) {
           checks: "passed", checkDetails: { total: 4, passed: 4, failed: 0, firstFailedName: null },
           mergeState: "DIRTY", mergeReady: false, needsAttention: true, review: "", reviewRequested: false,
           canMerge: true, viewerIsAuthor: true, author: "builder", additions: 2, deletions: 2 };
-        return { repository: checkout.repo, items: [unlinked, needsReview, passedNotReady, item, conflicting], truncated: false };
+        const draft = { number: 12, updatedAt: "2026-12-03", title: "Draft PR", roomId: null, workflow: null, draft: !window.markedReady,
+          head: "2".repeat(40), branch: "feat/draft", base: "main", baseHead: "e".repeat(40),
+          checks: "passed", checkDetails: { total: 4, passed: 4, failed: 0, firstFailedName: null },
+          mergeState: window.markedReady ? "CLEAN" : "DRAFT", mergeReady: false, needsAttention: true, review: "", reviewRequested: false,
+          canMerge: true, viewerIsAuthor: true, author: "builder", additions: 1, deletions: 0 };
+        return { repository: checkout.repo, items: [unlinked, needsReview, passedNotReady, item, conflicting, draft], truncated: false };
       }
       return { repository: checkout.repo, items: [item], truncated: false };
     }
@@ -94,6 +99,11 @@ function installFixture(backend) {
       window.directMerge = args;
       window.unlinkedMerged = true;
       return { number: args.number, base: "main", sha: "99999999aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", message: `Merged PR #${args.number} into main at 99999999.` };
+    }
+    if (cmd === "project_triage_ready") {
+      window.readyArgs = args;
+      window.markedReady = true;
+      return { number: args.number, message: `PR #${args.number} is ready for review.` };
     }
     if (cmd === "room_thread_git_action") {
       window.writes.push(args);
@@ -220,7 +230,7 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     await click('[aria-label="More for Deck"]');
     await click(menu);
     await click('[aria-label="Refresh pull requests"]');
-    await until("document.querySelector('[aria-label=\"Choose pull request\"]')?.textContent.includes('of 5')");
+    await until("document.querySelector('[aria-label=\"Choose pull request\"]')?.textContent.includes('of 6')");
     await click('[aria-label="Choose pull request"]');
     await until("document.querySelector('.cr-picker section strong')?.textContent === 'Ready to merge · 2'");
     await run("[...document.querySelectorAll('.cr-pick-card')].find(el => el.textContent.includes('Unlinked green PR')).click()");
@@ -244,6 +254,18 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     assert.equal(await run("document.querySelector('.cr-state').textContent"), "Merge conflicts");
     assert.equal(await run("document.querySelector('.cr-state').classList.contains('cr-state-conflict')"), true);
     assert.equal(await run("[...document.querySelectorAll('.code-review small')].some(el => el.textContent === 'Resolve merge conflicts before merging.')"), true);
+    // A non-draft PR offers no Ready for review button.
+    assert.equal(await run("[...document.querySelectorAll('.cr-actions button')].some(b => b.textContent === 'Ready for review')"), false);
+    // A draft PR can be taken out of draft from Code Review, pinned to the revision shown.
+    await click('[aria-label="Next pull request"]');
+    await until("document.querySelector('.cr-content h2')?.textContent === 'Draft PR'");
+    assert.equal(await run("document.querySelector('.cr-state').textContent"), "Draft");
+    await until("[...document.querySelectorAll('.cr-actions button')].some(b => b.textContent === 'Ready for review' && !b.disabled)");
+    await run("[...document.querySelectorAll('.cr-actions button')].find(b => b.textContent === 'Ready for review').click()");
+    await until("document.querySelector('.cr-notice')?.textContent === 'PR #12 is ready for review.'");
+    assert.deepEqual(await run("window.readyArgs"), { root: '/fixture/Deck', repository: 'fixture/deck', number: 12, baseHead: 'e'.repeat(40), head: '2'.repeat(40) });
+    await until("document.querySelector('.cr-state').textContent === 'Open'");
+    assert.equal(await run("[...document.querySelectorAll('.cr-actions button')].some(b => b.textContent === 'Ready for review')"), false);
     await click('[aria-label="Choose pull request"]');
     await run("[...document.querySelectorAll('.cr-pick-card')].find(el => el.textContent.includes('Reviewed failing PR')).click()");
     await until("document.querySelector('.cr-content h2')?.textContent === 'Reviewed failing PR'");

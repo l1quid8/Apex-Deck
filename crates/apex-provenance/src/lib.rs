@@ -817,7 +817,7 @@ pub fn protected(name: &str) -> bool {
             | "room_set_options"
             | "room_forget_allowed"
             | "project_triage_feedback" | "project_triage_queue" | "project_triage_diff" | "project_triage_review"
-            | "project_triage_reviewers" | "project_triage_dispatch_review" | "project_triage_merge" | "room_thread_git_action" | "room_runner_start" | "room_runner_action" | "room_set_plan"
+            | "project_triage_reviewers" | "project_triage_dispatch_review" | "project_triage_merge" | "project_triage_ready" | "room_thread_git_action" | "room_runner_start" | "room_runner_action" | "room_set_plan"
             | "room_mount"
             | "personal_memory_add"
             | "personal_memory_correct"

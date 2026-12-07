@@ -12,6 +12,7 @@ struct MergeFixture {
     graphql: Option<Value>,
     merge_calls: Vec<Vec<String>>,
     merge_reply: Option<Value>,
+    ready_calls: Vec<Vec<String>>,
 }
 
 /// The GitHub CLI projection after --jq. Unknown calls fail so a request cannot
@@ -60,6 +61,10 @@ impl Github {
                 .clone()
                 .unwrap_or_else(|| json!({"sha": "99999999aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merged": true, "message": "Merged"}))
                 .to_string()
+        } else if args.starts_with(&["pr", "ready"]) {
+            let mut state = self.merge.lock().unwrap();
+            state.ready_calls.push(args.iter().map(|s| (*s).to_owned()).collect());
+            String::new()
         } else if args.contains(&"graphql")
             && args.iter().any(|a| a.contains("timelineItems(last:10"))
         {
@@ -742,5 +747,26 @@ async fn triage_merge_lands_green_unlinked_pr_without_deck_review_and_enforces_c
     assert_eq!(calls.len(), 2);
     assert!(calls[1].contains(&"merge_method=squash".to_owned()));
 
+    host.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn triage_ready_takes_the_shown_revision_out_of_draft() {
+    let (repo, host, base, head) = review_project();
+    let root = repo.root().to_str().unwrap();
+    let fixture = host.triage.github_fixture.get().unwrap();
+    let args = |base: &str, head: &str| json!({"root": root, "repository": "test/repo", "number": 8, "baseHead": base, "head": head});
+
+    // A stale head or base never reaches GitHub.
+    let stale = wire(&host, "project_triage_ready", args(&base, &"1".repeat(40))).await.unwrap_err();
+    assert!(stale.contains("changed"), "got: {stale}");
+    let stale = wire(&host, "project_triage_ready", args(&"2".repeat(40), &head)).await.unwrap_err();
+    assert!(stale.contains("base commit changed"), "got: {stale}");
+    assert!(fixture.merge.lock().unwrap().ready_calls.is_empty());
+
+    let done = wire(&host, "project_triage_ready", args(&base, &head)).await.unwrap();
+    assert_eq!(done["number"], 8);
+    assert_eq!(done["message"], "PR #8 is ready for review.");
+    assert_eq!(fixture.merge.lock().unwrap().ready_calls, vec![vec!["pr", "ready", "8", "--repo", "test/repo"]]);
     host.shutdown();
 }

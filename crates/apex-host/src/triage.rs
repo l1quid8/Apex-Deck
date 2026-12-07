@@ -685,6 +685,25 @@ impl Host {
         Ok(())
     }
 
+    /// Take a draft pull request out of draft. Pinned to the revision the
+    /// person saw, like a review; GitHub decides who may do it.
+    pub(crate) async fn triage_ready(
+        &self,
+        path: &str,
+        repo: &str,
+        number: u64,
+        base_head: &str,
+        head: &str,
+    ) -> Result<Value, String> {
+        let (root, _) = self
+            .triage_target(path, repo, number, Some(base_head), head)
+            .await?;
+        let number_arg = number.to_string();
+        self.github(&root, &["pr", "ready", &number_arg, "--repo", repo])
+            .await?;
+        Ok(json!({ "number": number, "message": format!("PR #{number} is ready for review.") }))
+    }
+
     pub(crate) async fn triage_merge(
         &self,
         path: &str,

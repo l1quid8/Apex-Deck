@@ -98,7 +98,7 @@ impl Journal {
             | "room_set_options"
             | "room_forget_allowed"
             | "room_create" | "room_import" | "room_fork" | "chat_promote" | "project_triage_feedback" | "project_triage_queue" | "project_triage_diff" | "project_triage_review"
-            | "project_triage_reviewers" | "project_triage_dispatch_review" | "project_triage_merge" | "room_thread_git_action" => {}
+            | "project_triage_reviewers" | "project_triage_dispatch_review" | "project_triage_merge" | "project_triage_ready" | "room_thread_git_action" => {}
             // Search reads every thread; a granted phone has full access.
             "search_open" | "refresh_tool_servers" => {}
             // User decision (2026-11-20): a paired phone may change these two Mac-wide UCU settings.
