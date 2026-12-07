@@ -4650,3 +4650,103 @@ async fn admin_inline_and_submitted_room_tasks_record_work_steps_and_sync_read_r
     assert_eq!(waiting_steps.steps[0].label, "Waiting for approval");
     assert_eq!(waiting_steps.steps[0].status, StepStatus::Done);
 }
+
+#[tokio::test]
+async fn explicit_memory_allows_configured_user_nickname_after_old_outside_report() {
+    let f = Fixture::new();
+    f.host
+        .store
+        .save_settings(&serde_json::json!({
+            "version": 1,
+            "userName": "Tyler",
+            "userNickname": "l1quid8"
+        }))
+        .unwrap();
+    f.host
+        .change_assistant(&f.id, |a| {
+            a.post_outside(
+                OutsideSource::Report,
+                "Old report: PR #172 merged cleanly.".into(),
+                None,
+                now(),
+            );
+            Ok(())
+        })
+        .unwrap();
+    let fake = Fake::new(true);
+    fake.say(
+        r#"{"reply":"Got it, l1quid8.","remember":[{"text":"For quick iPhone checks, l1quid8 prefers using the iPhone 13 Pro.","kind":"preference","explicit":true,"confidence":95}],"forget":[],"helpers":[],"delegations":[]}"#,
+    );
+    f.host
+        .personal_send(
+            &f.id,
+            "mem-nickname-1",
+            "Remember that for quick iPhone checks I prefer using the iPhone 13 Pro.",
+        )
+        .unwrap();
+    f.drain(&fake.tools()).await;
+    let a = f.get();
+    assert!(
+        a.facts.iter().any(|fact| fact.text.contains("l1quid8 prefers using the iPhone 13 Pro")),
+        "expected third-person fact using configured userNickname to be saved; facts={:?}, msgs={:?}",
+        a.facts.iter().map(|f| &f.text).collect::<Vec<_>>(),
+        a.messages.iter().map(|m| &m.text).collect::<Vec<_>>()
+    );
+    assert!(
+        !a.messages.iter().any(|m| m.text.contains("I didn't save that to memory")),
+        "did not expect memory refusal message"
+    );
+}
+
+#[tokio::test]
+async fn admin_next_action_executes_trailing_or_fenced_app_call_without_leaking_json() {
+    let f = Fixture::new();
+    f.full_access();
+    f.host
+        .personal_admin_set_trust(&f.id, crate::personal_admin::AdminTrustTier::FullAdmin)
+        .await
+        .unwrap();
+    let fake = Fake::new(true);
+    fake.say(r#"{"reply":"Scheduled daily PR check.","schedule":{"goal":"Daily PR check","argv":["gh","pr","list"],"dailyAt":"09:00"}}"#);
+    f.host
+        .personal_send(&f.id, "seed-trailing-sched", "Check open PRs every day at 9am")
+        .unwrap();
+    f.drain(&fake.tools()).await;
+    let schedule_id = f.get().schedules[0].id.clone();
+
+    // Step 1: fenced JSON appCall
+    fake.say(&format!(
+        "```json\n{}\n```",
+        serde_json::json!({"appCall":{"tool":"app.assistant.schedule_list","args":{"assistantId":f.id}}})
+    ));
+    // Step 2: prose reasoning followed by trailing JSON appCall (exact live Claude Opus pattern)
+    fake.say(&format!(
+        "Schedule {schedule_id} is active. Cancel it now.\n\n{}",
+        serde_json::json!({"appCall":{"tool":"app.assistant.schedule_cancel","args":{"assistantId":f.id,"scheduleId":schedule_id}}})
+    ));
+    // Step 3: final user-facing reply mentioning appCall mid-sentence must NOT trigger another call
+    fake.say(r#"{"reply":"Cancelled your 9am PR schedule; no further {\"appCall\":{\"tool\":\"x\",\"args\":{}}} needed."}"#);
+
+    let turn = f
+        .host
+        .personal_send(&f.id, "cancel-trailing-json", "Actually, cancel that 9am daily PR check schedule.")
+        .unwrap();
+    f.drain(&fake.tools()).await;
+
+    let a = f.get();
+    assert_eq!(a.schedules[0].status, ScheduleStatus::Cancelled);
+    let reply = a
+        .messages
+        .iter()
+        .find(|m| m.role == "assistant" && m.event_id.as_deref() == Some(&turn.event_id))
+        .unwrap();
+    assert_eq!(
+        reply.text,
+        r#"Cancelled your 9am PR schedule; no further {"appCall":{"tool":"x","args":{}}} needed."#
+    );
+    assert_eq!(reply.step_count, Some(2));
+    let saved_steps = f.host.personal_steps(&f.id, &turn.event_id).unwrap();
+    assert_eq!(saved_steps.steps.len(), 2);
+    assert_eq!(saved_steps.steps[0].label, "Listed schedules");
+    assert_eq!(saved_steps.steps[1].label, "Cancelled schedule");
+}

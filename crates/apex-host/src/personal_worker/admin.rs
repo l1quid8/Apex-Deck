@@ -77,9 +77,27 @@ struct NextAction {
 }
 
 fn next_action(text: &str) -> Option<AdminToolCall> {
-    serde_json::from_str::<NextAction>(text.trim())
-        .ok()
-        .map(|next| next.app_call)
+    let trimmed = text.trim();
+    if let Ok(next) = serde_json::from_str::<NextAction>(trimmed) {
+        return Some(next.app_call);
+    }
+    // Models occasionally wrap the appCall JSON in a trailing markdown code
+    // fence or precede it with a short reasoning line. Only accept a valid
+    // `NextAction` object at the very end of the output so prose that merely
+    // mentions `{"appCall":...}` mid-sentence never triggers a tool call.
+    let candidate = trimmed
+        .strip_suffix("```")
+        .map(str::trim_end)
+        .unwrap_or(trimmed);
+    if !candidate.ends_with('}') {
+        return None;
+    }
+    for (idx, _) in candidate.rmatch_indices('{') {
+        if let Ok(next) = serde_json::from_str::<NextAction>(&candidate[idx..]) {
+            return Some(next.app_call);
+        }
+    }
+    None
 }
 
 struct InlineReadGuard<'a> {

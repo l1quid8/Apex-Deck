@@ -1183,6 +1183,26 @@ impl Host {
         let native=if full {None} else {room.as_ref().and_then(|r|r.as_ref().ok()).and_then(|target|proposed_task.as_ref().and_then(|task|self.personal_management_request(&current,target,event_id,asked,task)))};
         let routine=if full {None} else {room.as_ref().and_then(|r|r.as_ref().ok()).and_then(|target|proposed_task.as_ref().and_then(|task|self.personal_routine_request(&current,target,event_id,asked,task)))};
         let local=self.local_host_id()?;
+        let identity_tokens: Vec<String> = self
+            .store
+            .settings()
+            .ok()
+            .flatten()
+            .into_iter()
+            .flat_map(|s| {
+                [
+                    s["userName"].as_str().unwrap_or_default().to_owned(),
+                    s["userNickname"].as_str().unwrap_or_default().to_owned(),
+                ]
+            })
+            .flat_map(|name| {
+                name.to_ascii_lowercase()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         #[cfg(test)]
         tests::reply_boundary(self, assistant_id, event_id, "before-publication");
         self.change_assistant(assistant_id,|a| {
@@ -1216,7 +1236,7 @@ impl Host {
                 if is_human {
                     facts
                         .iter()
-                        .filter(|fact| human_grounded_memory(asked, fact))
+                        .filter(|fact| human_grounded_memory(asked, fact, &identity_tokens))
                         .cloned()
                         .collect()
                 } else {
@@ -2262,7 +2282,10 @@ fn memory_tokens_match(a: &str, b: &str) -> bool {
 /// Allow an explicit memory fact across historical outside context only when
 /// the human made a direct, unquoted memory request and every significant
 /// content word in the saved fact is grounded in that human message.
-fn human_grounded_memory(asked: &str, fact: &ProposedFact) -> bool {
+/// Configured user identity tokens (`userName` / `userNickname`) are treated
+/// like `"user"` so third-person phrasing such as `"l1quid8 prefers ..."`
+/// still matches a first-person `"I prefer ..."` request.
+fn human_grounded_memory(asked: &str, fact: &ProposedFact, identity_tokens: &[String]) -> bool {
     if !fact.explicit {
         return false;
     }
@@ -2365,7 +2388,11 @@ fn human_grounded_memory(asked: &str, fact: &ProposedFact) -> bool {
     ];
     let significant: Vec<String> = fact_norm
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty() && !STOPWORDS.contains(w))
+        .filter(|w| {
+            !w.is_empty()
+                && !STOPWORDS.contains(w)
+                && !identity_tokens.iter().any(|token| token == w)
+        })
         .map(str::to_owned)
         .collect();
     !significant.is_empty()
