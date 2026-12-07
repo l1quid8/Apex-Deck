@@ -713,6 +713,10 @@ mod tests {
             "\"create a thread\"", "In \"apex-deck\", start a thread", "In the end it was fine, thanks", "Tell me about the build", "On second thought. start it"] {
             assert!(!human_requests_work(text), "{text}");
         }
+        for question in ["Have you talked to Negron?", "In apex-deck, have you talked to Negron?", "Tell me about Negron", "Do you know Negron?"] {
+            assert!(!crate::assistant_conversation::direct_imperative(question), "{question}");
+            assert!(!human_requests_work(question), "{question}");
+        }
     }
 
     #[test]

@@ -1514,11 +1514,19 @@ pub(crate) fn strip_leading_scope(text: &str) -> &str {
     if !["in ", "for ", "on "].iter().any(|p| lower.starts_with(p)) {
         return trimmed;
     }
-    let Some(end) = trimmed.char_indices().take(80).find(|(_, c)| matches!(c, ',' | ':')).map(|(i, _)| i) else {
+    let Some(end) = trimmed
+        .char_indices()
+        .take(80)
+        .find(|(_, c)| matches!(c, ',' | ':'))
+        .map(|(i, _)| i)
+    else {
         return trimmed;
     };
     let scope = &trimmed[..end];
-    if scope.chars().any(|c| matches!(c, '"' | '\'' | '`' | '“' | '‘' | '>' | '.' | '?' | '!' | '\n')) {
+    if scope
+        .chars()
+        .any(|c| matches!(c, '"' | '\'' | '`' | '“' | '‘' | '>' | '.' | '?' | '!' | '\n'))
+    {
         return trimmed;
     }
     trimmed[end + 1..].trim_start()
@@ -1526,6 +1534,12 @@ pub(crate) fn strip_leading_scope(text: &str) -> &str {
 
 pub(crate) fn direct_imperative(text: &str) -> bool {
     let text = strip_leading_scope(text).to_ascii_lowercase();
+    if ["have you ", "tell me ", "do you ", "did you "]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+    {
+        return false;
+    }
     [
         "please ",
         "help ",

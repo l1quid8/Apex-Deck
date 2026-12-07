@@ -275,8 +275,13 @@ impl Host {
               if let Some(saved) = self.store().room(&room.thread)? {
                 let matching = saved.snapshot.transcript.iter().rev().filter(|m| terms.iter().any(|w| m.text.to_lowercase().contains(w.as_str()))).take(2).collect::<Vec<_>>();
                 score += matching.len();
-                if let Some(message) = matching.first() {
-                    entry["matchedText"] = json!(line(&message.text));
+                // v4 assistants read threads explicitly via `app.thread.read`;
+                // omitting passive transcript excerpts avoids tainting unrelated
+                // admin turns with incidental keyword hits while keeping ranking.
+                if assistant.workspace_config_version != Some(4) {
+                    if let Some(message) = matching.first() {
+                        entry["matchedText"] = json!(line(&message.text));
+                    }
                 }
               }
             }

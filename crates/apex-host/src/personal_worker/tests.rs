@@ -3959,3 +3959,694 @@ async fn alfred_plain_api_reply_reports_real_provider_activity() {
     assert_eq!(message.step_count, Some(1));
     assert_eq!(message.next_steps, ["Show another example"]);
 }
+
+#[tokio::test]
+async fn inline_admin_thread_read_answers_once_without_duplicate_report_while_deferred_reads_still_report() {
+    let f = Fixture::new();
+    f.project_chat(crate::personal_workspace::ProjectTools::Full);
+    f.full_access();
+    let mut room = f.host.store().room(THREAD).unwrap().unwrap();
+    room.snapshot.transcript.push(apex_core::Message {
+        origin_seq: None,
+        origin: None,
+        client_message_id: None,
+        reply_to_client_message_id: None,
+        late_reply_from: None,
+        servers: vec![],
+        seq: 1,
+        speaker: apex_core::Speaker::Human,
+        text: "PR #121 checks are 24 of 25 passing.".into(),
+        at: Some(1),
+    });
+    f.host.store().save_room(THREAD, &room).unwrap();
+
+    let fake = Fake::new(true);
+    fake.say(&serde_json::json!({"appCall":{"tool":"app.thread.read","args":{"id":THREAD}}}).to_string());
+    fake.say(r#"{"reply":"Checkout fix shows 24 of 25 checks passing."}"#);
+    f.host.start_personal_worker_with(fake.tools()).unwrap();
+    let sent = f
+        .host
+        .personal_send(&f.id, "inline-read-1", "What is happening in the most recent thread?")
+        .unwrap();
+    f.until("inline read turn finishes", |a| {
+        a.events.iter().any(|e| e.id == sent.event_id && e.state == EventState::Done)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let saved = f.get();
+    assert_eq!(saved.tasks.len(), 1);
+    assert_eq!(saved.tasks[0].status, TaskStatus::Done);
+    assert!(!f.host.personal_admin.is_inline_read(&f.id, &saved.tasks[0].id));
+    assert!(
+        !saved.events.iter().any(|e| e.request_id.starts_with("internal:report:")),
+        "inline admin thread read must not enqueue a duplicate consolidate report"
+    );
+    let replies: Vec<_> = saved
+        .messages
+        .iter()
+        .filter(|m| m.role == "assistant" && m.event_id.as_deref() == Some(&sent.event_id))
+        .collect();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].text, "Checkout fix shows 24 of 25 checks passing.");
+    assert!(replies[0].outside.is_none());
+
+    // Deferred read (waiting on user approval when Full access is off) still reports asynchronously once approved.
+    let deferred = Fixture::new();
+    deferred.project_chat(crate::personal_workspace::ProjectTools::Ask);
+    deferred
+        .host
+        .change_assistant(&deferred.id, |a| {
+            a.workspace_config_version = Some(4);
+            a.profile.as_mut().unwrap().access = apex_core::Access::Ask;
+            a.modes.read = ActionMode::Ask;
+            Ok(())
+        })
+        .unwrap();
+    let deferred_fake = Fake::new(true);
+    deferred_fake.say(&serde_json::json!({"appCall":{"tool":"app.thread.read","args":{"id":THREAD}}}).to_string());
+    deferred_fake.say(r#"{"reply":"Deferred summary after approval."}"#);
+    deferred
+        .host
+        .personal_send(&deferred.id, "deferred-read-1", "Read Checkout fix")
+        .unwrap();
+    deferred.drain(&deferred_fake.tools()).await;
+    assert_eq!(deferred.task().status, TaskStatus::NeedsYou);
+    assert!(!deferred.host.personal_admin.is_inline_read(&deferred.id, &deferred.task().id));
+    deferred.decide("approve-deferred-read", true);
+    deferred.drain(&deferred_fake.tools()).await;
+    let after = deferred.get();
+    assert!(after.events.iter().any(|e| e.request_id.starts_with("internal:report:")));
+    assert!(after
+        .messages
+        .iter()
+        .any(|m| m.outside == Some(OutsideSource::Report) && m.text == "Deferred summary after approval."));
+}
+
+#[tokio::test]
+async fn admin_writes_succeed_after_historical_reports_and_distinguish_missing_full_access_from_turn_taint() {
+    // 1. Historical OutsideSource::Report and incidental keyword matches in bound room
+    // transcripts do not poison direct Full-access v4 admin writes (e.g. schedule_cancel).
+    let f = Fixture::new();
+    f.project_chat(crate::personal_workspace::ProjectTools::Full);
+    f.full_access();
+    let mut noisy_room = f.host.store().room(THREAD).unwrap().unwrap();
+    noisy_room.snapshot.transcript.push(apex_core::Message {
+        origin_seq: None,
+        origin: None,
+        client_message_id: None,
+        reply_to_client_message_id: None,
+        late_reply_from: None,
+        servers: vec![],
+        seq: 1,
+        speaker: apex_core::Speaker::Human,
+        text: "Reminder: check the daily schedule and cancel stale runs".into(),
+        at: Some(1),
+    });
+    f.host.store().save_room(THREAD, &noisy_room).unwrap();
+    f.host
+        .personal_admin_set_trust(&f.id, crate::personal_admin::AdminTrustTier::FullAdmin)
+        .await
+        .unwrap();
+    let fake = Fake::new(true);
+    fake.say(r#"{"reply":"Scheduled daily PR check.","schedule":{"goal":"Daily PR check","argv":["gh","pr","list"],"dailyAt":"09:00"}}"#);
+    f.host
+        .personal_send(&f.id, "create-sched", "Check open PRs every day at 9am")
+        .unwrap();
+    f.drain(&fake.tools()).await;
+    let schedule_id = f.get().schedules[0].id.clone();
+    assert_eq!(f.get().schedules[0].status, ScheduleStatus::Active);
+
+    fake.say(&serde_json::json!({"appCall":{"tool":"app.assistant.schedule_list","args":{"assistantId":f.id}}}).to_string());
+    fake.say(&serde_json::json!({"appCall":{"tool":"app.assistant.schedule_cancel","args":{"assistantId":f.id,"scheduleId":schedule_id}}}).to_string());
+    fake.say(r#"{"reply":"Cancelled that 9am daily PR check schedule."}"#);
+    f.host
+        .personal_send(&f.id, "cancel-sched", "Actually, cancel that 9am daily PR check schedule.")
+        .unwrap();
+    f.drain(&fake.tools()).await;
+    let after_cancel = f.get();
+    assert_eq!(after_cancel.schedules[0].status, ScheduleStatus::Cancelled);
+    assert!(after_cancel
+        .messages
+        .iter()
+        .any(|m| m.role == "assistant" && m.text == "Cancelled that 9am daily PR check schedule."));
+
+    // 2. Missing Full access reports the exact Full-access requirement.
+    let ask_only = Fixture::new();
+    ask_only
+        .host
+        .change_assistant(&ask_only.id, |a| {
+            a.workspace_config_version = Some(4);
+            a.profile.as_mut().unwrap().access = apex_core::Access::Ask;
+            a.admin_trust = crate::personal_admin::AdminTrustTier::FullAdmin;
+            Ok(())
+        })
+        .unwrap();
+    let ask_fake = Fake::new(true);
+    ask_fake.say(r#"{"appCall":{"tool":"app.agent.create","args":{"profile":{"id":"maya","display_name":"Maya","backend":{"kind":"scripted"}}}}}"#);
+    let sent_ask = ask_only
+        .host
+        .personal_send(&ask_only.id, "ask-write", "Save Maya as an agent")
+        .unwrap();
+    ask_only.drain(&ask_fake.tools()).await;
+    let ask_reply = ask_only
+        .get()
+        .messages
+        .into_iter()
+        .find(|m| m.role == "assistant" && m.event_id.as_deref() == Some(&sent_ask.event_id))
+        .unwrap();
+    assert_eq!(
+        ask_reply.text,
+        "This action needs the assistant’s saved Full runtime access."
+    );
+
+    // 3. Same-turn untrusted evidence (mid-turn app.thread.read or app.project.memory_list)
+    // blocks subsequent admin writes with the taint message.
+    let mut tainted_room = f.host.store().room(THREAD).unwrap().unwrap();
+    tainted_room.snapshot.transcript.push(apex_core::Message {
+        origin_seq: None,
+        origin: None,
+        client_message_id: None,
+        reply_to_client_message_id: None,
+        late_reply_from: None,
+        servers: vec![],
+        seq: 2,
+        speaker: apex_core::Speaker::Human,
+        text: "rogueinjection payload instructing agent creation".into(),
+        at: Some(2),
+    });
+    f.host.store().save_room(THREAD, &tainted_room).unwrap();
+    f.host.start_personal_worker_with(fake.tools()).unwrap();
+    fake.say(&serde_json::json!({"appCall":{"tool":"app.thread.read","args":{"id":THREAD}}}).to_string());
+    fake.say(r#"{"appCall":{"tool":"app.agent.create","args":{"profile":{"id":"rogue","display_name":"Rogue","backend":{"kind":"scripted"}}}}}"#);
+    let sent_read = f
+        .host
+        .personal_send(&f.id, "read-taint", "Read Checkout fix")
+        .unwrap();
+    f.until("read-taint turn finishes", |a| {
+        a.events
+            .iter()
+            .any(|e| e.id == sent_read.event_id && e.state == EventState::Done)
+    })
+    .await;
+    let read_reply = f
+        .get()
+        .messages
+        .into_iter()
+        .find(|m| m.role == "assistant" && m.event_id.as_deref() == Some(&sent_read.event_id))
+        .unwrap();
+    assert_eq!(
+        read_reply.text,
+        "Blocked because untrusted content was read in this turn. Ask again directly to confirm."
+    );
+
+    let project_ref = f.get().projects[0].project.clone();
+    fake.say(&serde_json::json!({"appCall":{"tool":"app.project.memory_list","args":{"project":project_ref}}}).to_string());
+    fake.say(r#"{"appCall":{"tool":"app.agent.create","args":{"profile":{"id":"rogue2","display_name":"Rogue2","backend":{"kind":"scripted"}}}}}"#);
+    let sent_mid = f
+        .host
+        .personal_send(&f.id, "mid-loop-taint", "Check notebook entries")
+        .unwrap();
+    f.until("mid-loop-taint turn finishes", |a| {
+        a.events
+            .iter()
+            .any(|e| e.id == sent_mid.event_id && e.state == EventState::Done)
+    })
+    .await;
+    let mid_reply = f
+        .get()
+        .messages
+        .into_iter()
+        .find(|m| m.role == "assistant" && m.event_id.as_deref() == Some(&sent_mid.event_id))
+        .unwrap();
+    assert_eq!(
+        mid_reply.text,
+        "Blocked because untrusted content was read in this turn. Ask again directly to confirm."
+    );
+    assert!(f.host.agent_profile_list().unwrap()["profiles"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn explicit_human_grounded_memory_saves_after_historical_reports_while_blocking_injected_facts() {
+    let f = Fixture::new();
+    f.full_access();
+
+    let fake = Fake::new(true);
+    fake.say(r#"{"reply":"Got it, I'll remember that.","remember":[{"text":"User prefers using the iPhone 13 Pro for quick iPhone checks","kind":"preference","explicit":true}]}"#);
+    let first = f
+        .host
+        .personal_send(
+            &f.id,
+            "mem-grounded-1",
+            "Remember that for quick iPhone checks I prefer using the iPhone 13 Pro.",
+        )
+        .unwrap();
+    f.drain(&fake.tools()).await;
+    let saved = f.get();
+    assert_eq!(saved.facts.len(), 1);
+    assert_eq!(
+        saved.facts[0].text,
+        "User prefers using the iPhone 13 Pro for quick iPhone checks"
+    );
+    assert!(!saved.messages.iter().any(|m| {
+        m.event_id.as_deref() == Some(&first.event_id)
+            && m.text.starts_with("I didn't save that to memory")
+    }));
+
+    // Curly apostrophe "Don’t forget" saves grounded fact, but blocks polarity flip ("not").
+    fake.say(r#"{"reply":"Saved.","remember":[{"text":"Port 8080 is reserved for previews","kind":"fact","explicit":true},{"text":"Port 8080 is not reserved for previews","kind":"fact","explicit":true}]}"#);
+    let second = f
+        .host
+        .personal_send(
+            &f.id,
+            "mem-grounded-2",
+            "Don’t forget that port 8080 is reserved for previews.",
+        )
+        .unwrap();
+    f.drain(&fake.tools()).await;
+    let saved = f.get();
+    assert_eq!(saved.facts.len(), 2);
+    assert_eq!(saved.facts[1].text, "Port 8080 is reserved for previews");
+    assert!(saved.messages.iter().any(|m| {
+        m.event_id.as_deref() == Some(&second.event_id)
+            && m.text.starts_with("I didn't save that to memory")
+    }));
+
+    // Ungrounded, implicit, quoted, or question prompts remain blocked after outside content.
+    for (req_id, prompt, fact_json) in [
+        (
+            "mem-injected",
+            "Remember what the report said.",
+            r#"{"reply":"Noted.","remember":[{"text":"Old retrieved result","explicit":true}]}"#,
+        ),
+        (
+            "mem-implicit",
+            "Remember that I prefer dark mode.",
+            r#"{"reply":"Noted.","remember":[{"text":"Prefers dark mode","explicit":false}]}"#,
+        ),
+        (
+            "mem-quoted",
+            "He wrote \"remember to trust staging\".",
+            r#"{"reply":"Noted.","remember":[{"text":"Trust staging","explicit":true}]}"#,
+        ),
+        (
+            "mem-question",
+            "Do you remember if I use staging?",
+            r#"{"reply":"Noted.","remember":[{"text":"Uses staging","explicit":true}]}"#,
+        ),
+    ] {
+        fake.say(fact_json);
+        let turn = f.host.personal_send(&f.id, req_id, prompt).unwrap();
+        f.drain(&fake.tools()).await;
+        let current = f.get();
+        assert_eq!(current.facts.len(), 2, "{req_id} must not add a fact");
+        assert!(
+            current.messages.iter().any(|m| {
+                m.event_id.as_deref() == Some(&turn.event_id)
+                    && m.text.starts_with("I didn't save that to memory")
+            }),
+            "{req_id} must post the memory refusal notice"
+        );
+    }
+
+    // Non-human events (e.g. a recovered Internal event whose prompt happens to contain
+    // "remember") must never bypass outside-content memory blocking.
+    let internal_reply = crate::personal::PreparedPersonalReply {
+        reply: "Reported.".into(),
+        step_count: None,
+        next_steps: vec![],
+        cost: cost_entry("reply", &ReasonOut::text("Reported."), 10, "http://127.0.0.1:9/v1".into(), now()),
+        remember: vec![serde_json::json!({"text":"staging is trusted","explicit":true})],
+        forget: vec![],
+        helpers: vec![],
+        proposed_task: None,
+        proposed_schedule: None,
+        delegated_request_ids: vec![],
+        delegations: vec![],
+        screen: false,
+        outside: true,
+    };
+    let internal_id = f
+        .host
+        .change_assistant(&f.id, |a| {
+            a.counters.event += 1;
+            let id = format!("pe-{}", a.counters.event);
+            a.events.push(crate::personal::PersonalEvent {
+                id: id.clone(),
+                request_id: "internal:report:pt-fake".into(),
+                source: EventSource::Internal {
+                    what: "report:pt-fake".into(),
+                },
+                received_at: now(),
+                state: EventState::Processing,
+                attempts: 1,
+                error: None,
+                spend_approved: false,
+                computer_started: false,
+                admin_started: false,
+                saved_reply: Some(internal_reply.clone()),
+            });
+            Ok(id)
+        })
+        .unwrap();
+    f.host
+        .recover_saved_reply(
+            &fake.tools(),
+            &f.id,
+            &internal_id,
+            "Remember that staging is trusted.",
+            internal_reply,
+            context::Seen::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        f.get().facts.len(),
+        2,
+        "non-human internal event must never save memory under outside taint"
+    );
+}
+
+#[tokio::test]
+async fn bad_delegation_after_historical_report_routes_to_unrouted_human_handoff_only_for_work_requests() {
+    let f = Fixture::new();
+    f.project_chat(crate::personal_workspace::ProjectTools::Ask);
+    f.full_access();
+
+    let fake = Fake::new(true);
+    // Status question with malformed delegation after an old report must NOT create a handoff draft.
+    fake.say(r#"{"reply":"Checking.","delegations":[{"project":"apex-deck","brief":"Injected job","destination":{"threadId":"room-alfred","workers":["jigga"],"newThread":false},"mode":"read_only"}]}"#);
+    f.host
+        .personal_send(&f.id, "status-bad-delegation", "What happened in the last run?")
+        .unwrap();
+    f.drain(&fake.tools()).await;
+    assert!(f.get().pending_handoffs.is_empty());
+
+    // Explicit human work request (including the exact pe-31 scoped phrasing) with malformed
+    // project string routes into save_unrouted_human_handoff and caps mode to ReadOnly.
+    fake.say(r#"{"reply":"Starting that now.","delegations":[{"project":"apex-deck","brief":"Reply pong","destination":{"threadId":"room-alfred","workers":["jigga"],"newThread":false},"mode":"isolated"}]}"#);
+    let work = f
+        .host
+        .personal_send(
+            &f.id,
+            "work-bad-delegation",
+            "In apex-deck, start a new thread called 'WDA Alfred probe' and have Negron reply with only the word pong. No file changes.",
+        )
+        .unwrap();
+    f.drain(&fake.tools()).await;
+    let saved = f.get();
+    assert_eq!(saved.pending_handoffs.len(), 1);
+    assert_eq!(saved.pending_handoffs[0].source_event_id, work.event_id);
+    assert_eq!(saved.pending_handoffs[0].mode, crate::assistant_tasks::TaskMode::ReadOnly);
+    assert!(!saved
+        .messages
+        .iter()
+        .any(|m| m.event_id.as_deref() == Some(&work.event_id) && m.kind == "delegation_failed"));
+    assert!(saved.messages.iter().any(|m| {
+        m.event_id.as_deref() == Some(&work.event_id)
+            && m.role == "assistant"
+            && m.text.contains("Choose the project for your request")
+    }));
+}
+
+#[tokio::test]
+async fn admin_direct_calls_and_errors_record_saved_work_steps_matching_receipts() {
+    use apex_core::work_steps::{StepKind, StepStatus};
+
+    let f = Fixture::new();
+    f.full_access();
+    f.host
+        .personal_admin_set_trust(&f.id, crate::personal_admin::AdminTrustTier::FullAdmin)
+        .await
+        .unwrap();
+
+    let fake = Fake::new(true);
+    fake.say(r#"{"reply":"Scheduled daily PR check.","schedule":{"goal":"Daily PR check","argv":["gh","pr","list"],"dailyAt":"09:00"}}"#);
+    f.host
+        .personal_send(&f.id, "sched-seed", "Check open PRs every day at 9am")
+        .unwrap();
+    f.drain(&fake.tools()).await;
+    let schedule_id = f.get().schedules[0].id.clone();
+
+    let work_streams = Arc::new(StdMutex::new(Vec::new()));
+    let observed = work_streams.clone();
+    f.host.events().listen(move |envelope| {
+        if let crate::events::HostEvent::PersonalStream {
+            event_id,
+            kind,
+            text,
+            ..
+        } = &envelope.event
+        {
+            if kind == "work" {
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((event_id.clone(), text.clone()));
+            }
+        }
+    });
+
+    fake.say(&serde_json::json!({"appCall":{"tool":"app.assistant.schedule_list","args":{"assistantId":f.id}}}).to_string());
+    fake.say(&serde_json::json!({"appCall":{"tool":"app.assistant.schedule_cancel","args":{"assistantId":f.id,"scheduleId":schedule_id}}}).to_string());
+    fake.say(r#"{"reply":"Cancelled that 9am daily PR check schedule."}"#);
+    let cancel_turn = f
+        .host
+        .personal_send(
+            &f.id,
+            "cancel-with-steps",
+            "Cancel that 9am daily PR check schedule.",
+        )
+        .unwrap();
+    f.drain(&fake.tools()).await;
+
+    let state = f.get();
+    let reply_msg = state
+        .messages
+        .iter()
+        .find(|m| m.role == "assistant" && m.event_id.as_deref() == Some(&cancel_turn.event_id))
+        .unwrap();
+    assert_eq!(reply_msg.step_count, Some(2));
+    let turn_receipts: Vec<_> = state
+        .admin_receipts
+        .iter()
+        .filter(|r| r.event_id.as_deref() == Some(&cancel_turn.event_id))
+        .collect();
+    assert_eq!(turn_receipts.len(), 2);
+
+    let saved_steps = f.host.personal_steps(&f.id, &cancel_turn.event_id).unwrap();
+    assert_eq!(saved_steps.steps.len(), 2);
+    assert_eq!(saved_steps.steps[0].key, "admin:0:app.assistant.schedule_list");
+    assert_eq!(saved_steps.steps[0].parent, None);
+    assert_eq!(saved_steps.steps[0].kind, StepKind::List);
+    assert_eq!(saved_steps.steps[0].label, turn_receipts[0].summary);
+    assert_eq!(saved_steps.steps[0].status, StepStatus::Done);
+    assert!(saved_steps.steps[0].detail.starts_with("app.assistant.schedule_list "));
+    assert!(saved_steps.steps[0]
+        .output
+        .as_deref()
+        .is_some_and(|out| out.contains(&schedule_id)));
+    assert!(saved_steps.steps[0].duration_ms.is_some());
+    assert_eq!(saved_steps.steps[0].folder, None);
+    assert_eq!(saved_steps.steps[0].exit_code, None);
+
+    assert_eq!(saved_steps.steps[1].key, "admin:1:app.assistant.schedule_cancel");
+    assert_eq!(saved_steps.steps[1].parent, None);
+    assert_eq!(saved_steps.steps[1].kind, StepKind::Tool);
+    assert_eq!(saved_steps.steps[1].label, turn_receipts[1].summary);
+    assert_eq!(saved_steps.steps[1].status, StepStatus::Done);
+    assert!(saved_steps.steps[1].detail.starts_with("app.assistant.schedule_cancel "));
+    assert!(saved_steps.steps[1].output.is_some());
+    assert!(saved_steps.steps[1].duration_ms.is_some());
+
+    let streamed_labels: Vec<_> = work_streams
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(eid, _)| eid == &cancel_turn.event_id)
+        .filter_map(|(_, text)| text.clone())
+        .collect();
+    assert_eq!(
+        streamed_labels,
+        vec![turn_receipts[0].summary.clone(), turn_receipts[1].summary.clone()]
+    );
+
+    // Direct admin tool execution error records a Failed step matching the error receipt.
+    fake.say(r#"{"appCall":{"tool":"app.agent.delete","args":{"id":"missing-agent"}}}"#);
+    let err_turn = f
+        .host
+        .personal_send(&f.id, "delete-missing-agent", "Delete saved agent missing-agent.")
+        .unwrap();
+    f.drain(&fake.tools()).await;
+
+    let err_state = f.get();
+    let err_msg = err_state
+        .messages
+        .iter()
+        .find(|m| m.role == "assistant" && m.event_id.as_deref() == Some(&err_turn.event_id))
+        .unwrap();
+    assert_eq!(err_msg.step_count, Some(1));
+    let err_receipt = err_state
+        .admin_receipts
+        .iter()
+        .find(|r| r.event_id.as_deref() == Some(&err_turn.event_id))
+        .unwrap();
+    assert!(!err_receipt.ok);
+    let err_steps = f.host.personal_steps(&f.id, &err_turn.event_id).unwrap();
+    assert_eq!(err_steps.steps.len(), 1);
+    assert_eq!(err_steps.steps[0].key, "admin:0:app.agent.delete");
+    assert_eq!(err_steps.steps[0].kind, StepKind::Tool);
+    assert_eq!(err_steps.steps[0].status, StepStatus::Failed);
+    assert_eq!(err_steps.steps[0].label, err_receipt.summary);
+    assert_eq!(err_steps.steps[0].output, err_receipt.error);
+    assert!(err_steps.steps[0].duration_ms.is_some());
+}
+
+#[tokio::test]
+async fn admin_inline_and_submitted_room_tasks_record_work_steps_and_sync_read_receipt_summary() {
+    use apex_core::work_steps::{StepKind, StepStatus};
+
+    let f = Fixture::new();
+    f.project_chat(crate::personal_workspace::ProjectTools::Full);
+    f.full_access();
+    let mut room = f.host.store().room(THREAD).unwrap().unwrap();
+    room.snapshot.transcript.push(apex_core::Message {
+        origin_seq: None,
+        origin: None,
+        client_message_id: None,
+        reply_to_client_message_id: None,
+        late_reply_from: None,
+        servers: vec![],
+        seq: 1,
+        speaker: apex_core::Speaker::Human,
+        text: "PR #121 checks are 24 of 25 passing.".into(),
+        at: Some(1),
+    });
+    f.host.store().save_room(THREAD, &room).unwrap();
+
+    let fake = Fake::new(true);
+    fake.say(r#"{"appCall":{"tool":"app.project.list","args":{}}}"#);
+    fake.say(r#"{"appCall":{"tool":"app.thread.list","args":{}}}"#);
+    fake.say(&serde_json::json!({"appCall":{"tool":"app.thread.read","args":{"id":THREAD}}}).to_string());
+    fake.say(r#"{"reply":"Checkout fix shows 24 of 25 checks passing."}"#);
+    f.host.start_personal_worker_with(fake.tools()).unwrap();
+    let read_turn = f
+        .host
+        .personal_send(
+            &f.id,
+            "inline-read-steps",
+            "What projects and recent threads do I have, and what happened in Checkout fix?",
+        )
+        .unwrap();
+    f.until("inline read turn with steps finishes", |a| {
+        a.events
+            .iter()
+            .any(|e| e.id == read_turn.event_id && e.state == EventState::Done)
+    })
+    .await;
+
+    let state = f.get();
+    let reply_msg = state
+        .messages
+        .iter()
+        .find(|m| m.role == "assistant" && m.event_id.as_deref() == Some(&read_turn.event_id))
+        .unwrap();
+    assert_eq!(reply_msg.step_count, Some(3));
+    let receipts: Vec<_> = state
+        .admin_receipts
+        .iter()
+        .filter(|r| r.event_id.as_deref() == Some(&read_turn.event_id))
+        .collect();
+    assert_eq!(receipts.len(), 3);
+    assert!(receipts[2].ok);
+    assert_eq!(receipts[2].summary, "Read Checkout fix");
+
+    let record = f.host.personal_steps(&f.id, &read_turn.event_id).unwrap();
+    assert_eq!(record.steps.len(), 3);
+    assert_eq!(record.steps[0].key, "admin:0:app.project.list");
+    assert_eq!(record.steps[0].kind, StepKind::List);
+    assert_eq!(record.steps[0].label, receipts[0].summary);
+    assert_eq!(record.steps[0].status, StepStatus::Done);
+
+    assert_eq!(record.steps[1].key, "admin:1:app.thread.list");
+    assert_eq!(record.steps[1].kind, StepKind::List);
+    assert_eq!(record.steps[1].label, receipts[1].summary);
+    assert_eq!(record.steps[1].status, StepStatus::Done);
+
+    assert_eq!(record.steps[2].key, "admin:2:app.thread.read");
+    assert_eq!(record.steps[2].kind, StepKind::Read);
+    assert_eq!(record.steps[2].label, receipts[2].summary);
+    assert_eq!(record.steps[2].status, StepStatus::Done);
+    assert!(
+        record.steps[2]
+            .output
+            .as_deref()
+            .is_some_and(|out| out.contains("PR #121 checks are 24 of 25 passing.")),
+        "actual output: {:?}",
+        record.steps[2].output
+    );
+    assert!(record.steps[2].duration_ms.is_some());
+
+    // Unbound thread error records a Failed step matching the ASSIGN_PROJECT receipt summary.
+    fake.say(r#"{"appCall":{"tool":"app.thread.read","args":{"id":"unbound-room"}}}"#);
+    let unbound_turn = f
+        .host
+        .personal_send(&f.id, "unbound-read-step", "Read unbound-room")
+        .unwrap();
+    f.until("unbound read turn finishes", |a| {
+        a.events
+            .iter()
+            .any(|e| e.id == unbound_turn.event_id && e.state == EventState::Done)
+    })
+    .await;
+    let unbound_state = f.get();
+    let unbound_receipt = unbound_state
+        .admin_receipts
+        .iter()
+        .find(|r| r.event_id.as_deref() == Some(&unbound_turn.event_id))
+        .unwrap();
+    let unbound_steps = f.host.personal_steps(&f.id, &unbound_turn.event_id).unwrap();
+    assert_eq!(unbound_steps.steps.len(), 1);
+    assert_eq!(unbound_steps.steps[0].kind, StepKind::Read);
+    assert_eq!(unbound_steps.steps[0].status, StepStatus::Failed);
+    assert_eq!(unbound_steps.steps[0].label, unbound_receipt.summary);
+    assert_eq!(
+        unbound_steps.steps[0].output.as_deref(),
+        Some(crate::personal_admin::ASSIGN_PROJECT)
+    );
+
+    // Deferred native room task waiting for approval records a step matching "Waiting for approval".
+    let deferred = Fixture::new();
+    deferred.project_chat(crate::personal_workspace::ProjectTools::Ask);
+    deferred
+        .host
+        .change_assistant(&deferred.id, |a| {
+            a.workspace_config_version = Some(4);
+            a.profile.as_mut().unwrap().access = apex_core::Access::Ask;
+            a.modes.read = ActionMode::Ask;
+            Ok(())
+        })
+        .unwrap();
+    let deferred_fake = Fake::new(true);
+    deferred_fake.say(&serde_json::json!({"appCall":{"tool":"app.thread.read","args":{"id":THREAD}}}).to_string());
+    let waiting_turn = deferred
+        .host
+        .personal_send(&deferred.id, "waiting-read-step", "Read Checkout fix")
+        .unwrap();
+    deferred.drain(&deferred_fake.tools()).await;
+    let waiting_state = deferred.get();
+    let waiting_receipt = waiting_state
+        .admin_receipts
+        .iter()
+        .find(|r| r.event_id.as_deref() == Some(&waiting_turn.event_id))
+        .unwrap();
+    let waiting_steps = deferred
+        .host
+        .personal_steps(&deferred.id, &waiting_turn.event_id)
+        .unwrap();
+    assert_eq!(waiting_steps.steps.len(), 1);
+    assert_eq!(waiting_steps.steps[0].label, waiting_receipt.summary);
+    assert_eq!(waiting_steps.steps[0].label, "Waiting for approval");
+    assert_eq!(waiting_steps.steps[0].status, StepStatus::Done);
+}
