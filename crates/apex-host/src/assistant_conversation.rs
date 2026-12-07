@@ -1505,8 +1505,27 @@ fn eligible(thread: &ThreadChoice, config: &ParticipantConfig) -> bool {
             .any(|id| id == config.id.as_str())
 }
 
+/// Drops one short leading scope ("In apex-deck, ...", "For apex-deck: ...")
+/// so the request itself can be checked. Quotes and sentence punctuation in
+/// the scope leave the text unchanged.
+pub(crate) fn strip_leading_scope(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if !["in ", "for ", "on "].iter().any(|p| lower.starts_with(p)) {
+        return trimmed;
+    }
+    let Some(end) = trimmed.char_indices().take(80).find(|(_, c)| matches!(c, ',' | ':')).map(|(i, _)| i) else {
+        return trimmed;
+    };
+    let scope = &trimmed[..end];
+    if scope.chars().any(|c| matches!(c, '"' | '\'' | '`' | '“' | '‘' | '>' | '.' | '?' | '!' | '\n')) {
+        return trimmed;
+    }
+    trimmed[end + 1..].trim_start()
+}
+
 pub(crate) fn direct_imperative(text: &str) -> bool {
-    let text = text.trim().to_ascii_lowercase();
+    let text = strip_leading_scope(text).to_ascii_lowercase();
     [
         "please ",
         "help ",
@@ -1526,6 +1545,24 @@ pub(crate) fn direct_imperative(text: &str) -> bool {
         "ask ",
         "assign ",
         "send ",
+        "create ",
+        "start ",
+        "open ",
+        "launch ",
+        "spin up ",
+        "have ",
+        "tell ",
+        "write ",
+        "edit ",
+        "change ",
+        "update ",
+        "test ",
+        "repair ",
+        "finish ",
+        "design ",
+        "add ",
+        "remove ",
+        "delete ",
         "can you ",
         "i need you to ",
     ]
