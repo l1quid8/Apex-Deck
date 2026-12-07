@@ -213,6 +213,34 @@ pub use catalog::{admin_tool_schemas, tool_risk};
 #[derive(Default)]
 pub(crate) struct AdminState {
     admission: tokio::sync::Mutex<()>,
+    inline_read_tasks: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl AdminState {
+    fn inline_read_key(assistant_id: &str, task_id: &str) -> String {
+        format!("{assistant_id}:{task_id}")
+    }
+
+    pub(crate) fn begin_inline_read(&self, assistant_id: &str, task_id: &str) {
+        self.inline_read_tasks
+            .lock()
+            .unwrap()
+            .insert(Self::inline_read_key(assistant_id, task_id));
+    }
+
+    pub(crate) fn end_inline_read(&self, assistant_id: &str, task_id: &str) {
+        self.inline_read_tasks
+            .lock()
+            .unwrap()
+            .remove(&Self::inline_read_key(assistant_id, task_id));
+    }
+
+    pub(crate) fn is_inline_read(&self, assistant_id: &str, task_id: &str) -> bool {
+        self.inline_read_tasks
+            .lock()
+            .unwrap()
+            .contains(&Self::inline_read_key(assistant_id, task_id))
+    }
 }
 
 use crate::events::HostEvent;

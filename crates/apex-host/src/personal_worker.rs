@@ -813,6 +813,7 @@ impl Host {
         let (mut system, mut seen) = context::assemble_seen_reserved(&snapshot, &text, at, &tools_on, reserved);
         system.push_str(&catalog);
         seen.report |= outside;
+        let turn_outside = outside || preview.is_some();
         if design.is_some() {
             // Keep authored HTML out of routing decisions. The worker receives
             // the complete frozen evidence when the human requests a handoff.
@@ -883,7 +884,7 @@ impl Host {
             _=ended.notified(),if computing=>Some(Err(computer::STOPPED.to_owned())),
             output=async {
                 if !computing && snapshot.workspace_config_version==Some(4) {
-                    self.admin_conversation(tools,&snapshot.id,&event.id,&text,profile.clone(),request,attachment_roots,seen.any()).await
+                    self.admin_conversation(tools,&snapshot.id,&event.id,&text,profile.clone(),request,attachment_roots,turn_outside).await
                 } else {(tools.reason)(profile.clone(),request,attachment_roots).await.map(|out| (out, false))}
             }=>Some(output),
         };
@@ -1073,7 +1074,7 @@ impl Host {
         let initial=self.personal_get(assistant_id)?;
         if !initial.events.iter().any(|e|e.id==event_id && e.state==EventState::Processing) {return Ok(());}
         let mut next_steps = details.next_steps;
-        if seen.any() && (!reply.delegations.is_empty()||reply.handoff_draft.is_some())
+        if seen.any() && (!reply.delegations.is_empty()||reply.handoff_draft.is_some()||reply.bad_delegations>0)
             && self.save_unrouted_human_handoff(assistant_id,event_id).is_ok() {
             // A fresh human request remains actionable after outside reports,
             // but none of this prompt's model-selected work is authorization.
@@ -1182,12 +1183,33 @@ impl Host {
         let native=if full {None} else {room.as_ref().and_then(|r|r.as_ref().ok()).and_then(|target|proposed_task.as_ref().and_then(|task|self.personal_management_request(&current,target,event_id,asked,task)))};
         let routine=if full {None} else {room.as_ref().and_then(|r|r.as_ref().ok()).and_then(|target|proposed_task.as_ref().and_then(|task|self.personal_routine_request(&current,target,event_id,asked,task)))};
         let local=self.local_host_id()?;
+        let identity_tokens: Vec<String> = self
+            .store
+            .settings()
+            .ok()
+            .flatten()
+            .into_iter()
+            .flat_map(|s| {
+                [
+                    s["userName"].as_str().unwrap_or_default().to_owned(),
+                    s["userNickname"].as_str().unwrap_or_default().to_owned(),
+                ]
+            })
+            .flat_map(|name| {
+                name.to_ascii_lowercase()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         #[cfg(test)]
         tests::reply_boundary(self, assistant_id, event_id, "before-publication");
         self.change_assistant(assistant_id,|a| {
             if reply_stopped(a,event_id) || a.archived_at.is_some() {return Ok(());}
             let Some(event)=a.events.iter_mut().find(|e|e.id==event_id) else {return Ok(())};
             if !matches!(event.state,EventState::Received|EventState::Processing) || event.saved_reply.as_ref()!=Some(&prepared) {return Ok(());}
+            let is_human = matches!(event.source, EventSource::Human { .. });
             event.state=EventState::Done;event.error=None;
             let at=now();
             if recovered_control {a.post("system","update","The worker is still waiting. Use its explicit Stop or Continue control.".into(),None,Some(event_id.into()),at);}
@@ -1210,9 +1232,24 @@ impl Host {
             for (frozen,task_id,_) in &admitted {
                 a.announcement_receipts.insert(frozen.announcement_id.clone(),crate::personal::AnnouncementReceipt {task_id:task_id.clone(),message_id:message_id.clone()});
             }
-            if prepared.outside && !facts.is_empty() {a.post("system","update","I didn't save that to memory, because outside content is in this conversation. Add it in Memory, or say it again in a new conversation.".into(),None,Some(event_id.into()),at);}
+            let allowed_facts: Vec<ProposedFact> = if prepared.outside {
+                if is_human {
+                    facts
+                        .iter()
+                        .filter(|fact| human_grounded_memory(asked, fact, &identity_tokens))
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                facts.clone()
+            };
+            if prepared.outside && allowed_facts.len() < facts.len() {
+                a.post("system","update","I didn't save that to memory, because outside content is in this conversation. Add it in Memory, or say it again in a new conversation.".into(),None,Some(event_id.into()),at);
+            }
             let forget=if ["forget","delete","remove","erase"].iter().any(|word|asked.to_lowercase().contains(word)) {prepared.forget.as_slice()} else {&[]};
-            apply_memory(a,if prepared.outside {&[]} else {&facts},forget,event_id,at);
+            apply_memory(a,&allowed_facts,forget,event_id,at);
             if let Some(task)=proposed_task {propose_task(a,tools,&local,event_id,asked,task,room,native,routine,prepared.outside,at);}
             if let Some(schedule)=proposed_schedule {propose_schedule(a,event_id,schedule,at);}
             for assignment in &prepared.helpers {
@@ -1335,7 +1372,7 @@ impl Host {
             let result = self.personal_room_op(assistant_id, task_id, &operation).await;
             return self.change_assistant(assistant_id, |assistant| {
                 finish_run(assistant, task_id, &op_id, &operation, Some(result), now());
-                if matches!(operation.tool.as_str(),rooms::READ|rooms::READ_FILE|rooms::STATUS) { queue_report(assistant, task_id, &op_id, now()); }
+                if matches!(operation.tool.as_str(),rooms::READ|rooms::READ_FILE|rooms::STATUS) && !self.personal_admin.is_inline_read(assistant_id, task_id) { queue_report(assistant, task_id, &op_id, now()); }
                 Ok(())
             });
         }
@@ -2179,6 +2216,189 @@ fn propose_schedule(assistant: &mut PersonalAssistant, event_id: &str, proposed:
     }
     assistant.schedules.push(schedule);
     assistant.post("system", "approval", line, None, Some(event_id.to_owned()), at);
+}
+
+fn memory_base_forms(word: &str) -> Vec<String> {
+    let mut forms = vec![word.to_owned()];
+    if word.len() < 4 || !word.chars().all(|c| c.is_ascii_alphabetic()) {
+        return forms;
+    }
+    let mut push = |candidate: String| {
+        if candidate.len() >= 3 && candidate != "not" && !forms.contains(&candidate) {
+            forms.push(candidate);
+        }
+    };
+    if let Some(stem) = word.strip_suffix("ies").or_else(|| word.strip_suffix("ied")) {
+        if stem.len() >= 2 {
+            push(format!("{stem}y"));
+        }
+    }
+    if let Some(stem) = word.strip_suffix("ing").or_else(|| word.strip_suffix("ed")) {
+        if stem.len() >= 2 {
+            push(format!("{stem}e"));
+        }
+        if stem.len() >= 3 {
+            push(stem.to_owned());
+            let bytes = stem.as_bytes();
+            let last = bytes[bytes.len() - 1] as char;
+            if stem.len() >= 4
+                && bytes[bytes.len() - 1] == bytes[bytes.len() - 2]
+                && !"aeiouylszf".contains(last)
+            {
+                push(stem[..stem.len() - 1].to_owned());
+            }
+        }
+    }
+    if let Some(stem) = word.strip_suffix("es") {
+        if stem.ends_with("sh")
+            || stem.ends_with("ch")
+            || stem.ends_with('x')
+            || stem.ends_with('z')
+            || stem.ends_with("ss")
+            || stem.ends_with('o')
+        {
+            push(stem.to_owned());
+        } else if stem.len() >= 2 {
+            push(format!("{stem}e"));
+        }
+    }
+    if !word.ends_with("ss") {
+        if let Some(stem) = word.strip_suffix('s') {
+            push(stem.to_owned());
+        }
+    }
+    forms
+}
+
+fn memory_tokens_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let left = memory_base_forms(a);
+    let right = memory_base_forms(b);
+    left.iter().any(|candidate| right.contains(candidate))
+}
+
+/// Allow an explicit memory fact across historical outside context only when
+/// the human made a direct, unquoted memory request and every significant
+/// content word in the saved fact is grounded in that human message.
+/// Configured user identity tokens (`userName` / `userNickname`) are treated
+/// like `"user"` so third-person phrasing such as `"l1quid8 prefers ..."`
+/// still matches a first-person `"I prefer ..."` request.
+fn human_grounded_memory(asked: &str, fact: &ProposedFact, identity_tokens: &[String]) -> bool {
+    if !fact.explicit {
+        return false;
+    }
+    let trimmed = asked.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('?')
+        || trimmed.contains(['"', '“', '”', '`'])
+        || trimmed.lines().any(|line| line.trim_start().starts_with('>'))
+    {
+        return false;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    for (idx, ch) in chars.iter().copied().enumerate() {
+        if matches!(ch, '\'' | '‘' | '’') {
+            let prev_alnum = idx > 0 && chars[idx - 1].is_alphanumeric();
+            let next_alnum = idx + 1 < chars.len() && chars[idx + 1].is_alphanumeric();
+            if !(prev_alnum && next_alnum) {
+                return false;
+            }
+        }
+    }
+    let normalized = trimmed
+        .chars()
+        .map(|ch| if matches!(ch, '‘' | '’') { '\'' } else { ch.to_ascii_lowercase() })
+        .collect::<String>();
+    let collapsed = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clause = ["please ", "hey, ", "hey ", "actually, ", "actually "]
+        .iter()
+        .fold(collapsed.as_str(), |acc, prefix| acc.strip_prefix(prefix).unwrap_or(acc));
+    if [
+        "if ",
+        "suppose ",
+        "imagine ",
+        "whether ",
+        "do you ",
+        "did you ",
+        "can you tell me ",
+        "don't remember",
+        "do not remember",
+        "never remember",
+        "don't save",
+        "do not save",
+        "never save",
+    ]
+    .iter()
+    .any(|bad| clause.starts_with(bad) || collapsed.contains(&format!(" {bad}")))
+    {
+        return false;
+    }
+    let has_memory_cue = [
+        "remember",
+        "save to memory",
+        "save that to memory",
+        "save this to memory",
+        "keep in mind",
+        "keep that in mind",
+        "don't forget",
+        "do not forget",
+        "note that",
+    ]
+    .iter()
+    .any(|cue| {
+        collapsed == *cue
+            || collapsed.starts_with(&format!("{cue} "))
+            || collapsed.starts_with(&format!("{cue}:"))
+            || collapsed.starts_with(&format!("{cue},"))
+            || collapsed.contains(&format!(" {cue} "))
+            || collapsed.contains(&format!(" {cue}:"))
+            || collapsed.contains(&format!(" {cue},"))
+            || collapsed.contains(&format!(" {cue}."))
+            || collapsed.ends_with(&format!(" {cue}"))
+    });
+    if !has_memory_cue {
+        return false;
+    }
+    let body = collapsed
+        .replace("don't forget", " ")
+        .replace("do not forget", " ")
+        .replace("can't", "can not")
+        .replace("won't", "will not")
+        .replace("n't", " not");
+    let asked_tokens: Vec<String> = body
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let fact_norm = fact
+        .text
+        .chars()
+        .map(|ch| if matches!(ch, '‘' | '’') { '\'' } else { ch.to_ascii_lowercase() })
+        .collect::<String>()
+        .replace("can't", "can not")
+        .replace("won't", "will not")
+        .replace("n't", " not");
+    const STOPWORDS: &[&str] = &[
+        "a", "an", "the", "and", "or", "to", "of", "in", "on", "at", "for", "with", "by",
+        "from", "as", "is", "are", "was", "were", "be", "been", "being", "do", "does", "did",
+        "that", "this", "these", "those", "it", "its", "i", "me", "my", "mine", "you", "your",
+        "we", "our", "they", "their", "user", "users",
+    ];
+    let significant: Vec<String> = fact_norm
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| {
+            !w.is_empty()
+                && !STOPWORDS.contains(w)
+                && !identity_tokens.iter().any(|token| token == w)
+        })
+        .map(str::to_owned)
+        .collect();
+    !significant.is_empty()
+        && significant
+            .iter()
+            .all(|word| asked_tokens.iter().any(|asked_word| memory_tokens_match(word, asked_word)))
 }
 
 /// Save, correct and forget facts the model proposed in answer to the user.

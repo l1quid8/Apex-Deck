@@ -2,7 +2,73 @@
 //! native task gateway as a handoff, including approval and revocation checks.
 use super::*;
 use crate::personal_admin::{tool_risk, AdminToolCall, AdminToolRisk};
+use apex_core::work_steps::{cut_detail, cut_output, StepKind, StepStatus, WorkStep};
 use serde_json::{json, Value};
+
+const MAX_STEP_LABEL: usize = 120;
+
+fn cap_label(text: &str) -> String {
+    let text = text.trim();
+    if text.chars().count() <= MAX_STEP_LABEL {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(MAX_STEP_LABEL - 1).collect();
+    format!("{head}…")
+}
+
+fn admin_step_kind(tool: &str) -> StepKind {
+    if tool.ends_with(".list") || tool.ends_with("_list") {
+        StepKind::List
+    } else if tool.ends_with(".read")
+        || tool.ends_with("_read")
+        || tool.ends_with(".get")
+        || tool.ends_with("_get")
+    {
+        StepKind::Read
+    } else {
+        StepKind::Tool
+    }
+}
+
+fn step_output(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| cut_output(trimmed))
+}
+
+fn step_output_value(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::String(s) => step_output(s),
+        other => step_output(&excerpt(&other.to_string())),
+    }
+}
+
+fn report_admin_step(
+    listener: Option<&apex_core::AdminTurn>,
+    step: usize,
+    call: &AdminToolCall,
+    summary: &str,
+    output: Option<String>,
+    status: StepStatus,
+    elapsed_ms: u64,
+) {
+    if let Some(listener) = listener {
+        let work_step = WorkStep {
+            key: format!("admin:{step}:{}", call.tool),
+            parent: None,
+            kind: admin_step_kind(&call.tool),
+            label: cap_label(summary),
+            folder: None,
+            detail: cut_detail(&format!("{} {}", call.tool, call.args)),
+            output,
+            status,
+            exit_code: None,
+            duration_ms: Some(elapsed_ms),
+            output_cut: false,
+        };
+        listener.report(apex_core::Progress::Work(&work_step));
+    }
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -11,9 +77,39 @@ struct NextAction {
 }
 
 fn next_action(text: &str) -> Option<AdminToolCall> {
-    serde_json::from_str::<NextAction>(text.trim())
-        .ok()
-        .map(|next| next.app_call)
+    let trimmed = text.trim();
+    if let Ok(next) = serde_json::from_str::<NextAction>(trimmed) {
+        return Some(next.app_call);
+    }
+    // Models occasionally wrap the appCall JSON in a trailing markdown code
+    // fence or precede it with a short reasoning line. Only accept a valid
+    // `NextAction` object at the very end of the output so prose that merely
+    // mentions `{"appCall":...}` mid-sentence never triggers a tool call.
+    let candidate = trimmed
+        .strip_suffix("```")
+        .map(str::trim_end)
+        .unwrap_or(trimmed);
+    if !candidate.ends_with('}') {
+        return None;
+    }
+    for (idx, _) in candidate.rmatch_indices('{') {
+        if let Ok(next) = serde_json::from_str::<NextAction>(&candidate[idx..]) {
+            return Some(next.app_call);
+        }
+    }
+    None
+}
+
+struct InlineReadGuard<'a> {
+    admin: &'a crate::personal_admin::AdminState,
+    owner: &'a str,
+    task_id: String,
+}
+
+impl Drop for InlineReadGuard<'_> {
+    fn drop(&mut self) {
+        self.admin.end_inline_read(self.owner, &self.task_id);
+    }
 }
 
 impl Host {
@@ -25,7 +121,7 @@ impl Host {
         asked: &str,
         call: &AdminToolCall,
         outside: bool,
-    ) -> Result<Value, String> {
+    ) -> Result<(Value, String, StepStatus), String> {
         let assistant = self.personal_get(owner)?;
         let args = &call.args;
         let field = |key: &str| {
@@ -39,6 +135,11 @@ impl Host {
         let room = self
             .personal_room_target(&assistant, &thread)
             .map_err(|_| crate::personal_admin::ASSIGN_PROJECT.to_owned())?;
+        let read_summary = if !room.title.trim().is_empty() && room.title != room.thread {
+            cap_label(&format!("Read {}", room.title.trim()))
+        } else {
+            "Read thread".to_owned()
+        };
         let mut argv = vec![thread.clone()];
         let tool = match call.tool.as_str() {
             "app.thread.read" => rooms::READ,
@@ -73,7 +174,11 @@ impl Host {
         if let Some(control) =
             self.propose_model_handoff_control(owner, event_id, tool, &task.argv)?
         {
-            return Ok(json!({"state":"needsYou","message":control}));
+            return Ok((
+                json!({"state":"needsYou","message":control}),
+                "Waiting for approval".into(),
+                StepStatus::Done,
+            ));
         }
         let native = self.personal_management_request(&assistant, &room, event_id, asked, &task);
         let routine = self.personal_routine_request(&assistant, &room, event_id, asked, &task);
@@ -152,8 +257,16 @@ impl Host {
                 .len()
                 .saturating_sub(crate::personal_admin::MAX_ADMIN_RECEIPTS);
             a.admin_receipts.drain(..excess);
+            if tool == rooms::READ {
+                self.personal_admin.begin_inline_read(owner, &task_id);
+            }
             Ok((task_id, receipt))
         })?;
+        let _inline_read = (tool == rooms::READ).then(|| InlineReadGuard {
+            admin: &self.personal_admin,
+            owner,
+            task_id: task_id.clone(),
+        });
         self.emit(crate::events::HostEvent::PersonalStream {
             assistant_id: owner.into(),
             event_id: event_id.into(),
@@ -177,9 +290,46 @@ impl Host {
                     .rev()
                     .find(|r| r.phase == OpPhase::Verified)
                 {
-                    return Ok(
-                        json!({"state":"completed","taskId":task_id,"result":r.output_excerpt}),
-                    );
+                    let result_excerpt = r.output_excerpt.clone();
+                    let (summary, streamed) = if tool == rooms::READ {
+                        let updated = self.change_assistant(owner, |a| {
+                            Ok(a.admin_receipts
+                                .iter_mut()
+                                .find(|saved| saved.id == receipt.id)
+                                .map(|saved| {
+                                    saved.ok = true;
+                                    saved.summary = read_summary.clone();
+                                    saved.for_client()
+                                }))
+                        })?;
+                        (read_summary, updated)
+                    } else {
+                        let saved = current
+                            .admin_receipts
+                            .iter()
+                            .find(|saved| saved.id == receipt.id);
+                        let summary = saved
+                            .map(|saved| saved.summary.clone())
+                            .unwrap_or_else(|| format!("Completed {}", call.tool));
+                        (
+                            summary,
+                            saved.map(crate::personal_admin::AdminReceipt::for_client),
+                        )
+                    };
+                    if let Some(updated) = streamed {
+                        self.emit(crate::events::HostEvent::PersonalStream {
+                            assistant_id: owner.into(),
+                            event_id: event_id.into(),
+                            kind: "receipt".into(),
+                            text: None,
+                            receipt: Some(updated),
+                        });
+                    }
+                    return Ok((
+                        json!({"state":"completed","taskId":task_id,"result":result_excerpt}),
+                        summary,
+                        StepStatus::Done,
+                    ));
                 }
             }
             if !matches!(task.status, TaskStatus::Queued | TaskStatus::Running) {
@@ -187,7 +337,85 @@ impl Host {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        Ok(json!({"state":"submitted","taskId":task_id}))
+        if tool == rooms::READ {
+            let (completed, updated) = self.change_assistant(owner, |a| {
+                self.personal_admin.end_inline_read(owner, &task_id);
+                let result_excerpt = a
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == task_id && t.status == TaskStatus::Done)
+                    .and_then(|t| {
+                        t.receipts
+                            .iter()
+                            .rev()
+                            .find(|r| r.phase == OpPhase::Verified)
+                            .map(|r| r.output_excerpt.clone())
+                    });
+                let updated = if result_excerpt.is_some() {
+                    a.admin_receipts
+                        .iter_mut()
+                        .find(|saved| saved.id == receipt.id)
+                        .map(|saved| {
+                            saved.ok = true;
+                            saved.summary = read_summary.clone();
+                            saved.for_client()
+                        })
+                } else {
+                    None
+                };
+                Ok((result_excerpt, updated))
+            })?;
+            if let Some(result_excerpt) = completed {
+                if let Some(updated) = updated {
+                    self.emit(crate::events::HostEvent::PersonalStream {
+                        assistant_id: owner.into(),
+                        event_id: event_id.into(),
+                        kind: "receipt".into(),
+                        text: None,
+                        receipt: Some(updated),
+                    });
+                }
+                return Ok((
+                    json!({"state":"completed","taskId":task_id,"result":result_excerpt}),
+                    read_summary,
+                    StepStatus::Done,
+                ));
+            }
+        }
+        let current = self.personal_get(owner)?;
+        let saved_receipt = current
+            .admin_receipts
+            .iter()
+            .find(|saved| saved.id == receipt.id);
+        let summary = saved_receipt
+            .map(|saved| saved.summary.clone())
+            .unwrap_or_else(|| receipt.summary.clone());
+        let failed = current
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .is_some_and(|t| matches!(t.status, TaskStatus::Failed | TaskStatus::Cancelled));
+        if let Some(updated) = saved_receipt
+            .filter(|saved| saved.summary != receipt.summary || saved.ok != receipt.ok)
+            .map(crate::personal_admin::AdminReceipt::for_client)
+        {
+            self.emit(crate::events::HostEvent::PersonalStream {
+                assistant_id: owner.into(),
+                event_id: event_id.into(),
+                kind: "receipt".into(),
+                text: None,
+                receipt: Some(updated),
+            });
+        }
+        Ok((
+            json!({"state":"submitted","taskId":task_id}),
+            summary,
+            if failed {
+                StepStatus::Failed
+            } else {
+                StepStatus::Done
+            },
+        ))
     }
 
     pub(super) async fn admin_conversation(
@@ -285,11 +513,23 @@ impl Host {
                 })?;
             }
             if native {
+                let started = std::time::Instant::now();
                 let result = self
                     .native_admin_room_task(tools, owner, event_id, asked, &call, seen_outside)
                     .await;
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 match result {
-                    Ok(value) if value["state"] == "completed" => {
+                    Ok((value, summary, status)) if value["state"] == "completed" => {
+                        let out = value["result"].as_str().and_then(step_output);
+                        report_admin_step(
+                            request.admin.as_ref(),
+                            step,
+                            &call,
+                            &summary,
+                            out,
+                            status,
+                            elapsed_ms,
+                        );
                         if step == 7 || !self.admit_model_call(owner, event_id, &profile, false)? {
                             return action_reply(ReasonOut::text("The Host completed the requested action."));
                         }
@@ -307,31 +547,69 @@ impl Host {
                         });
                         continue;
                     }
-                    Ok(value) => {
-                        return action_reply(ReasonOut::text(
-                            if let Some(task) = value["taskId"].as_str() {
-                                format!(
-                                    "Submitted {task} to the Host. Its activity will appear here."
-                                )
-                            } else {
-                                value["message"]
-                                    .as_str()
-                                    .unwrap_or("Waiting for your decision.")
-                                    .into()
-                            },
-                        ))
+                    Ok((value, summary, status)) => {
+                        let reply_text = if let Some(task) = value["taskId"].as_str() {
+                            format!("Submitted {task} to the Host. Its activity will appear here.")
+                        } else {
+                            value["message"]
+                                .as_str()
+                                .unwrap_or("Waiting for your decision.")
+                                .into()
+                        };
+                        let out = if status == StepStatus::Failed {
+                            step_output(&summary)
+                        } else {
+                            step_output(&reply_text)
+                        };
+                        report_admin_step(
+                            request.admin.as_ref(),
+                            step,
+                            &call,
+                            &summary,
+                            out,
+                            status,
+                            elapsed_ms,
+                        );
+                        return action_reply(ReasonOut::text(reply_text));
                     }
                     Err(error) if error == crate::personal_admin::ASSIGN_PROJECT => {
                         self.admin_assignment_offer(owner, event_id, &call.tool)?;
+                        report_admin_step(
+                            request.admin.as_ref(),
+                            step,
+                            &call,
+                            &error,
+                            step_output(&error),
+                            StepStatus::Failed,
+                            elapsed_ms,
+                        );
                         return action_reply(ReasonOut::text(error));
                     }
-                    Err(error) => return action_reply(ReasonOut::text(error)),
+                    Err(error) => {
+                        report_admin_step(
+                            request.admin.as_ref(),
+                            step,
+                            &call,
+                            &error,
+                            step_output(&error),
+                            StepStatus::Failed,
+                            elapsed_ms,
+                        );
+                        return action_reply(ReasonOut::text(error));
+                    }
                 }
             }
-            if risk != AdminToolRisk::Read
-                && (seen_outside || !crate::personal::permissions::full_access(&a))
-            {
-                return action_reply(ReasonOut::text("This action needs a direct request with the assistant’s saved Full runtime access."));
+            if risk != AdminToolRisk::Read {
+                if !crate::personal::permissions::full_access(&a) {
+                    return action_reply(ReasonOut::text(
+                        "This action needs the assistant’s saved Full runtime access.",
+                    ));
+                }
+                if seen_outside {
+                    return action_reply(ReasonOut::text(
+                        "Blocked because untrusted content was read in this turn. Ask again directly to confirm.",
+                    ));
+                }
             }
             // Settings accepted by the app can contain future fields such as
             // provider connections. Expose only native preferences to the model.
@@ -345,10 +623,26 @@ impl Host {
                     "Use the native settings control to change that preference.",
                 ));
             }
+            let started = std::time::Instant::now();
             let result = self
                 .personal_admin_execute(owner, Some(event_id.into()), call.clone())
                 .await?;
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             if !result.ok {
+                let error = result
+                    .receipt
+                    .error
+                    .as_deref()
+                    .unwrap_or(&result.receipt.summary);
+                report_admin_step(
+                    request.admin.as_ref(),
+                    step,
+                    &call,
+                    &result.receipt.summary,
+                    step_output(error),
+                    StepStatus::Failed,
+                    elapsed_ms,
+                );
                 return action_reply(ReasonOut::text(result.receipt.summary));
             }
             let evidence = match call.tool.as_str() {
@@ -364,6 +658,15 @@ impl Host {
                 }
                 _ => result.data,
             };
+            report_admin_step(
+                request.admin.as_ref(),
+                step,
+                &call,
+                &result.receipt.summary,
+                step_output_value(&evidence),
+                StepStatus::Done,
+                elapsed_ms,
+            );
             // The agent and schedule lists above expose typed catalog metadata.
             // Notebook text can contain outside instructions and keeps its provenance.
             seen_outside |= call.tool == "app.project.memory_list";

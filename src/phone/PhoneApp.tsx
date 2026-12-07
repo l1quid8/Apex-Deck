@@ -3533,6 +3533,7 @@ export function PhoneApp() {
               } : undefined}
               workspaces={workspaces} delegatedTasks={handoffTasks} onOpenProjectTask={openHandoffTask}
               phoneTasks={{ count: waitingTaskCount, onOpen: () => { tasksReturn.current = "alfred"; setOpenId(null); setTab("tasks"); } }}
+              onDelegateTask={() => { tasksReturn.current = "alfred"; setOpenId(null); setTab("tasks"); }}
               onOpenQuestion={personalRef ? target => setQuestionLink({ ...target, assistant: personalRef }) : undefined}
               offlineWorkspaceIds={assistantProjects.filter(project => project.link?.status !== 'online' || !project.allowed || !!assistantRegistryErrors[project.workspace.id]).map(project => project.workspace.id)}
               monitors={[]} personal={personal}

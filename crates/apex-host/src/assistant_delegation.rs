@@ -73,7 +73,9 @@ pub(crate) fn human_handoff_mode(text: &str, proposed: TaskMode) -> TaskMode {
     let words = words.split(|c:char| !c.is_alphanumeric() && c!='\'').filter(|s|!s.is_empty()).collect::<Vec<_>>();
     let constrained = words.windows(2).any(|w|w==["read","only"])
         || words.windows(3).any(|w|w==["do","not","edit"] || w==["do","not","modify"] || w==["do","not","write"])
-        || words.windows(2).any(|w|w==["don't","edit"] || w==["don't","modify"] || w==["don't","write"]);
+        || words.windows(2).any(|w|w==["don't","edit"] || w==["don't","modify"] || w==["don't","write"])
+        || words.windows(3).any(|w|matches!(w,["no","file","changes"]|["no","code","changes"]))
+        || words.windows(2).any(|w|matches!(w,["without","editing"]|["without","modifying"]|["without","writing"]));
     if constrained { TaskMode::ReadOnly } else { proposed }
 }
 
@@ -81,7 +83,7 @@ pub(crate) fn human_handoff_mode(text: &str, proposed: TaskMode) -> TaskMode {
 /// A question phrased as an action request ("Can you fix ...?") can authorize
 /// work; requests for explanation/status and quoted instructions cannot.
 pub(crate) fn human_requests_work(text: &str) -> bool {
-    let normalized = text.trim().to_lowercase();
+    let normalized = crate::assistant_conversation::strip_leading_scope(text).trim().to_lowercase();
     if !crate::assistant_conversation::direct_imperative(text)
         && !["research ","perform ","inspect ","delegate "].iter().any(|prefix|normalized.starts_with(prefix)) { return false; }
     let mut action = normalized.as_str();
@@ -98,7 +100,8 @@ pub(crate) fn human_requests_work(text: &str) -> bool {
     ["clean up ", "check ", "do ", "handle ", "take ", "work ", "fix ", "review ",
         "build ", "implement ", "run ", "investigate ", "make ", "ask ", "assign ", "send ",
         "inspect ", "research ", "perform ", "create ", "finish ", "repair ", "edit ", "change ", "update ",
-        "add ", "remove ", "delete ", "write ", "design ", "test ", "delegate "]
+        "add ", "remove ", "delete ", "write ", "design ", "test ", "delegate ",
+        "start ", "open ", "launch ", "spin up ", "have ", "tell "]
         .iter().any(|prefix|action.starts_with(prefix))
 }
 
@@ -694,7 +697,26 @@ mod tests {
         for request in ["Delegate a read only task", "Inspect it; do not modify files", "Inspect it; don't edit files", "Inspect it; don’t write files"] {
             assert_eq!(human_handoff_mode(request,TaskMode::Isolated),TaskMode::ReadOnly, "{request}");
         }
+        for request in ["Have Negron reply pong. No file changes.","do it without editing anything","no code changes please"] {
+            assert_eq!(human_handoff_mode(request,TaskMode::Isolated),TaskMode::ReadOnly, "{request}");
+        }
         assert_eq!(human_handoff_mode("Fix the login flow",TaskMode::Isolated),TaskMode::Isolated);
+    }
+
+    #[test]
+    fn natural_create_and_scoped_requests_count_as_work_but_questions_and_quotes_do_not() {
+        for text in ["In apex-deck, start a new thread called 'WDA Alfred probe' and have Negron reply with only the word pong. No file changes.",
+            "create 'apex agent reply UI', and use negron", "For apex-deck: open a thread and have Negron check the logs", "Spin up a thread for Negron"] {
+            assert!(human_requests_work(text), "{text}");
+        }
+        for text in ["In apex-deck, what is Negron doing?", "In apex-deck, don't start anything", "If I asked you to create a thread, what would happen?",
+            "\"create a thread\"", "In \"apex-deck\", start a thread", "In the end it was fine, thanks", "Tell me about the build", "On second thought. start it"] {
+            assert!(!human_requests_work(text), "{text}");
+        }
+        for question in ["Have you talked to Negron?", "In apex-deck, have you talked to Negron?", "Tell me about Negron", "Do you know Negron?"] {
+            assert!(!crate::assistant_conversation::direct_imperative(question), "{question}");
+            assert!(!human_requests_work(question), "{question}");
+        }
     }
 
     #[test]
