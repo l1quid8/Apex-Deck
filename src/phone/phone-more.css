@@ -1,6 +1,8 @@
 /* The search field stays above the scrollable tile grid and results. */
 .ph-content.ph-more { display: flex; flex-direction: column; overflow: hidden; padding: 4px 16px 10px; }
-.ph-more-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.ph-more-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
+/* Overlay-style like .ph-content: a classic (Windows) scrollbar would narrow the tiles below the search bar. */
+.ph-more-body::-webkit-scrollbar { display: none; }
 .ph-more-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 4px; }
 .ph-app .ph-more-tile {
   position: relative;
