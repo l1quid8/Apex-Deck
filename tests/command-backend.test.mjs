@@ -189,6 +189,16 @@ const COMMANDS = [
   ['roomRunnerAction', ['t','runner',3,'req',{action:'pause'}], 'room_runner_action', {id:'t',runnerId:'runner',expectedRevision:3,requestId:'req',action:{action:'pause'}}],
   ['roomClose', ['t'], 'room_close', { id: 't' }],
   ['roomDelete', ['t'], 'room_delete', { id: 't' }],
+  ['usageSnapshot', [], 'usage_snapshot', {}],
+  ['usagePlanReset', ['claude_code', 'cr-1', 'attempt-1'], 'usage_plan_reset', { tool: 'claude_code', credit: 'cr-1', key: 'attempt-1' }],
+  ['financeSnapshot', [], 'finance_snapshot', {}],
+  ['financeKeysSave', ['cid', 'sec'], 'finance_keys_save', { clientId: 'cid', secret: 'sec' }],
+  ['financeKeysRemove', [], 'finance_keys_remove', {}],
+  ['financeLinkBegin', [true], 'finance_link_begin', { hostBrowser: true }],
+  ['financeLinkComplete', ['lt-1'], 'finance_link_complete', { linkToken: 'lt-1' }],
+  ['financeLinkExchange', ['pt-1', 'ins_1', 'Example Bank'], 'finance_link_exchange', { publicToken: 'pt-1', institutionId: 'ins_1', institutionName: 'Example Bank' }],
+  ['financeSync', ['item-1'], 'finance_sync', { itemId: 'item-1' }],
+  ['financeItemUnlink', ['item-1'], 'finance_item_unlink', { itemId: 'item-1' }],
 ];
 
 for (const [method, args, cmd, expected] of COMMANDS) {
@@ -330,7 +340,7 @@ test('settings changes reach subscribers without altering their payload', async 
 test('every method is accounted for in this file', () => {
   const backend = commandBackend(recording(), stubShell());
   const known = new Set([...COMMANDS.map(c => c[0]), ...SHELL_KEYS, 'onPtyData', 'onPtyExit', 'onRoomEvent', 'onRoomRunnerChanged', 'onSessionChanged', 'onSettingsChanged', 'onThreadCatalogChanged', 'onAssistantTasksChanged',
-    'onAssistantNavigate', 'onAssistantStream',
+    'onAssistantNavigate', 'onAssistantStream', 'onFinanceChanged',
     'saveAttachment', 'readAttachment', 'call', 'demo', 'supports', 'quitStopsWork', 'apiModels', 'apiBalance', 'apiQuote', 'modelMetrics', 'roomBotModels', 'agentBotModels', 'roomBotBalance', 'roomPlanReset', 'ptyList', 'ptyAttach', 'ptyRename', 'onPtyRenamed', 'phone']);
   assert.deepEqual(Object.keys(backend).filter(k => !known.has(k)), []);
 });

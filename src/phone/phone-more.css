@@ -51,3 +51,25 @@
 .ph-more-hit small, .ph-more-status { color: var(--muted); font-size: 13px; }
 .ph-more-status:empty { margin: 0; }
 .ph-app .ph-more-link { min-height: 44px; border: 0; background: transparent; color: var(--mint); }
+
+/* Usage: inline resets attached directly to their provider card */
+.ph-resets-in-card { border-top: 1px solid var(--line); margin: 10px -14px -14px; }
+.ph-resets-in-card > .ph-srow.ph-srow { padding: 12px 14px; border-radius: 0; }
+
+/* Finance: privacy balance toggle, BYOK key form, and Trial slot warnings */
+.ph-synced { color: var(--mint); font-weight: 600; }
+.ph-fin-toggle[aria-pressed="true"] { color: var(--mint); }
+.ph-fin-amt { font-weight: 600; font-variant-numeric: tabular-nums; }
+.ph-fin-intro-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 4px 4px 18px; }
+.ph-fin-intro-row > .ph-intro { flex: 1; min-width: 0; margin: 0 !important; line-height: 1.45; }
+.ph-fin-sync-btn { flex: none; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); color: var(--text); font: inherit; font-size: 13px; }
+.ph-fin-form { display: flex; flex-direction: column; gap: 12px; }
+.ph-fin-field { display: flex; flex-direction: column; gap: 6px; }
+.ph-fin-field label { font-size: 13px; font-weight: 500; color: var(--muted); }
+.ph-fin-input-row { display: flex; gap: 8px; align-items: center; }
+.ph-fin-input-row input { flex: 1; min-width: 0; min-height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg, #090d12); color: var(--text); font: inherit; font-size: 15px; }
+.ph-fin-input-row button { flex: none; min-height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--text); font: inherit; font-size: 13px; }
+.ph-fin-actions { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.ph-app a.ph-fin-safari-link { text-decoration: none; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--text); font-weight: 600; box-sizing: border-box; }
+.ph-fin-warn { padding: 10px 12px; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--line)); background: color-mix(in srgb, var(--amber) 10%, var(--panel)); color: var(--text); font-size: 13px; line-height: 1.45; }
+.ph-fin-danger strong { color: var(--red, #f87171); }

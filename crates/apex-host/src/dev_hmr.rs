@@ -216,6 +216,8 @@ mod inner {
 
         #[test]
         fn dev_hmr_path_matching_is_strictly_scoped_to_registered_root() {
+            // This host points the shared key store at its own file and saves a key.
+            let _keys = crate::KEYS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let tmp = tempfile::tempdir().unwrap();
             let root = register_temp_root_for_test(tmp.path());
             assert!(is_dev_hmr_path(&root.join("saved-chats-v1").join("room-authority-v1.json")));
@@ -274,6 +276,18 @@ mod inner {
 
             let search_open = Command::from_json(json!({ "cmd": "search_open", "args": {} })).unwrap();
             assert!(host.call_from(search_open, caller.clone()).await.is_ok());
+
+            // Dev-HMR must keep saved keys inside its own 0600 `api-keys.json` file rather than
+            // reaching into Stable's macOS Keychain items and triggering SecurityAgent modals.
+            apex_adapters::keys::save("DEV_HMR_TEST_KEY", "dev-only-secret").unwrap();
+            let key_file = root.join("api-keys.json");
+            assert!(key_file.is_file(), "expected Dev-HMR keys in {}", key_file.display());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            apex_adapters::keys::remove("DEV_HMR_TEST_KEY").unwrap();
 
             let receipt = Command::from_json(json!({
                 "cmd": "provenance_execute",

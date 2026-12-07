@@ -395,4 +395,103 @@ export interface PhoneFrame { seq: number; image: string; width: number; height:
 export interface PhoneView { status: PhoneStatus; frame: PhoneFrame | null }
 export type PhoneInput = Required<Wire.Input>;
 
+export interface PlanUsage {
+  provider: Wire.AgentTool;
+  windows: PlanWindow[];
+  partial?: boolean;
+  reset_credits?: ResetCredits | null;
+}
+
+/** Host-scoped plan limits, reset credits, and saved-profile prepaid API balances (`crates/apex-host/src/usage.rs`). */
+export interface UsageProviderEntry {
+  provider: Wire.AgentTool;
+  label: string;
+  model?: string | null;
+  sharedBy: string[];
+  windows: PlanWindow[];
+  credits?: ResetCredits | null;
+}
+export interface UsageApiAccountEntry {
+  id: string;
+  label: string;
+  sharedBy: string[];
+  balanceUsd?: number | null;
+}
+export interface UsageSnapshot {
+  providers: UsageProviderEntry[];
+  apiAccounts: UsageApiAccountEntry[];
+  fetchedAt: number;
+}
+export interface UsageResetReply {
+  outcome: import("./resetCredits").ResetOutcome;
+  plan?: PlanUsage | null;
+}
+
+/** BYOK Plaid Trial Finance subsystem (`crates/apex-host/src/finance.rs`). */
+export type FinanceKeySource = "saved" | "environment" | "missing";
+export interface FinanceItem {
+  itemId: string;
+  institutionId?: string | null;
+  institutionName: string;
+  cursor?: string | null;
+  linkedAt: number;
+  lastSyncedAt?: number | null;
+  error?: string | null;
+}
+export interface FinanceAccount {
+  accountId: string;
+  itemId: string;
+  institutionName: string;
+  name: string;
+  officialName?: string | null;
+  mask?: string | null;
+  kind: string;
+  subtype?: string | null;
+  currentBalance?: number | null;
+  availableBalance?: number | null;
+  limit?: number | null;
+  currency: string;
+}
+export interface FinanceTransaction {
+  transactionId: string;
+  itemId: string;
+  accountId: string;
+  name: string;
+  merchantName?: string | null;
+  /** Positive = purchase / outflow; negative = credit / payment / refund. */
+  amount: number;
+  currency: string;
+  date: string;
+  pending: boolean;
+  category: string;
+}
+export interface FinanceCategorySpend {
+  category: string;
+  amount: number;
+  count: number;
+}
+export interface FinanceSnapshot {
+  configured: boolean;
+  keySource: FinanceKeySource;
+  clientIdHint?: string | null;
+  lifetimeSlotsUsed: number;
+  trialSlotLimit: number;
+  lastSyncedAt?: number | null;
+  items: FinanceItem[];
+  accounts: FinanceAccount[];
+  transactions: FinanceTransaction[];
+  categories: FinanceCategorySpend[];
+  spendFromDate?: string | null;
+  spendToDate?: string | null;
+}
+export interface FinanceLinkSession {
+  linkToken?: string | null;
+  hostedLinkUrl?: string | null;
+  hostBrowserOpened: boolean;
+}
+export interface FinanceLinkCompleteReply {
+  completed: boolean;
+  snapshot: FinanceSnapshot;
+}
+
 export type { MainView, AssistantSection } from "./assistantWorkspaceModel";

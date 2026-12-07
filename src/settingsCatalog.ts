@@ -120,6 +120,7 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
   // Providers / Models & providers
   { id: 'provider-list', section: 'models', label: 'Provider connections', keywords: ['providers','api','models','claude','codex','deepseek','ollama','configured','installed','hidden'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'provider-list' },
   { id: 'api-key', section: 'models', label: 'API keys and status', keywords: ['api','key','credentials','keychain','openai','deepseek','xai','venice','image','usage'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'api-key' },
+  { id: 'plaid-keys', section: 'models', label: 'Finance (Plaid Trial keys)', keywords: ['plaid','finance','bank','cards','trial','byok','keychain'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'plaid-keys' },
   { id: 'all-tools', section: 'models', label: 'All tools & provider visibility', keywords: ['all','tools','visibility','show','hide','installed','enable'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'all-tools', advanced: true },
 
   // Computers (Hosts)

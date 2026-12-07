@@ -1,18 +1,28 @@
 import { useEffect, useReducer, useRef, useState } from "react";
 import type { MergedHit } from "../globalSearch";
+import {
+  financeTileSummary,
+  getCachedFinance,
+  getCachedUsage,
+  refreshFinanceIfStale,
+  refreshUsageIfStale,
+  subscribeFinance,
+  subscribeUsage,
+  usageTileSummary,
+} from "../moreDataStore";
 import type { PhoneHost } from "../phoneBackend";
 import { getCachedReviewQueue, refreshReviewIfStale, reviewUnavailable } from "../reviewQueue";
 import type { Workspace } from "../types";
-import { CheckCircle, Command, Folder, GitBranch, Terminal } from "./icons";
+import { CheckCircle, Clock, Command, CreditCard, Folder, GitBranch, Terminal } from "./icons";
 import { ReviewAttentionSubscription, reviewProjects } from "./PhoneCodeReview";
 import { PhoneThreadSearch } from "./PhoneThreadSearch";
 import { readClosed } from "./phoneTerminals";
 import "./phone-more.css";
 
-export type MoreItem = "agents" | "code" | "tasks" | "library" | "review";
+export type MoreItem = "agents" | "code" | "tasks" | "library" | "review" | "finance" | "usage";
 
-/** More: everything that left the bottom bar (Alfred Dot v39 board 5).
- *  Each tile opens the same screen its old tab opened. */
+/** More: everything that left the bottom bar (Alfred Dot v39 board 5) plus Usage and Finance.
+ *  Each tile opens its section screen; attention dots stay strictly reserved for actual blockers. */
 export function PhoneMore({ covered, taskAttention = false, terminalNeedsAnswer = false, hosts, workspaces = [], agentCount, taskCount = 0, voiceBusy, onOpen, onCodeHold, onOpenSearchHit }: {
   covered: boolean;
   taskAttention?: boolean;
@@ -31,6 +41,7 @@ export function PhoneMore({ covered, taskAttention = false, terminalNeedsAnswer 
   const held = useRef(false);
   const clearHold = () => { if (holdTimer.current) clearTimeout(holdTimer.current); holdTimer.current = null; };
   const [, reviewChanged] = useReducer(value => value + 1, 0);
+  const [, moreDataChanged] = useReducer(value => value + 1, 0);
   const onlineHosts = hosts.filter(host => !host.connection || host.connection.get().status.kind === "connected");
   const connectedKey = JSON.stringify(hosts.flatMap(host => {
     const identity = host.connection?.get().status;
@@ -51,6 +62,22 @@ export function PhoneMore({ covered, taskAttention = false, terminalNeedsAnswer 
     }
     return () => { active = false; };
   }, [hosts, connectedKey]);
+  const onlineRef = useRef(onlineHosts);
+  onlineRef.current = onlineHosts;
+  useEffect(() => {
+    const unsubs: Array<() => void> = [];
+    for (const host of onlineRef.current) {
+      if (host.supports?.("usage_v1") && typeof host.backend.usageSnapshot === "function") {
+        unsubs.push(subscribeUsage(host.backend, moreDataChanged));
+        if (!covered) void refreshUsageIfStale(host.backend, 15000);
+      }
+      if (host.supports?.("finance_v1") && typeof host.backend.financeSnapshot === "function") {
+        unsubs.push(subscribeFinance(host.backend, moreDataChanged));
+        if (!covered) void refreshFinanceIfStale(host.backend, 30000);
+      }
+    }
+    return () => { for (const off of unsubs) off(); };
+  }, [covered, connectedKey]);
   const count = terminalList?.owners === connectedKey ? terminalList.count : undefined;
   const codeDetail = terminalNeedsAnswer ? "A terminal needs you" : count === undefined ? "Tap to open · hold to switch"
     : `${count} open ${count === 1 ? "terminal" : "terminals"}`;
@@ -78,12 +105,22 @@ export function PhoneMore({ covered, taskAttention = false, terminalNeedsAnswer 
   const reviewTotal = awaiting.size;
   const reviewAttention = reviewTotal > 0;
   const reviewDetail = reviewAttention ? `${reviewPartial ? "At least " : ""}${reviewTotal} awaiting review` : "Project pull requests";
+  const usageSnapshots = onlineHosts
+    .filter(host => host.supports?.("usage_v1") && typeof host.backend.usageSnapshot === "function")
+    .map(host => getCachedUsage(host.backend));
+  const financeSnapshots = onlineHosts
+    .filter(host => host.supports?.("finance_v1") && typeof host.backend.financeSnapshot === "function")
+    .map(host => getCachedFinance(host.backend));
+  const usageDetail = usageTileSummary(usageSnapshots);
+  const financeDetail = financeTileSummary(financeSnapshots);
   const tiles = [
     { item: "agents", title: "Agents", detail: agentCount === undefined ? "Agents and assistants" : `${agentCount} ${agentCount === 1 ? "agent" : "agents"}`, Icon: Command, tone: "mint", attention: false, keywords: "agents assistants" },
     { item: "code", title: "Code", detail: codeDetail, Icon: Terminal, tone: "cyan", attention: terminalNeedsAnswer, keywords: "code terminal terminals" },
     { item: "tasks", title: "Tasks", detail: taskCount ? `${taskCount} ${taskCount === 1 ? "needs" : "need"} you` : "Nothing needs you", Icon: CheckCircle, tone: "amber", attention: taskAttention, keywords: "tasks todos" },
     { item: "library", title: "Library", detail: "Files and images", Icon: Folder, tone: "plain", attention: false, keywords: "library files images" },
     { item: "review", title: "Code Review", detail: reviewDetail, Icon: GitBranch, tone: "review", attention: reviewAttention, keywords: "code review awaiting review needs attention pull requests" },
+    { item: "finance", title: "Finance", detail: financeDetail, Icon: CreditCard, tone: "mint", attention: false, keywords: "finance bank cards spending purchases transactions plaid" },
+    { item: "usage", title: "Usage", detail: usageDetail, Icon: Clock, tone: "amber", attention: false, keywords: "usage plan limits quota resets balance credits" },
   ] as const;
   const renderGrid = (list: ReadonlyArray<(typeof tiles)[number]>) => (
     <div className="ph-more-grid">

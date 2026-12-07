@@ -91,6 +91,8 @@ pub mod runner;
 pub mod folder_trust;
 pub mod project_process;
 pub mod tool_inventory;
+pub mod usage;
+pub mod finance;
 
 /// True only when this build compiled the in-process test fixtures. Production
 /// builds, and `cargo test -p apex-host-production-check`, must see false.
@@ -99,6 +101,11 @@ pub const TEST_SUPPORT_COMPILED: bool = cfg!(feature = "test-support");
 /// True only when this build compiled the debug-only unprivileged Dev HMR seam.
 /// Production builds, and `cargo test -p apex-host-production-check`, must see false.
 pub const DEV_HMR_COMPILED: bool = cfg!(feature = "dev-hmr");
+
+/// Held by any test that saves keys. `apex_adapters::keys` keeps one store for
+/// the whole process, and tests run in parallel inside it.
+#[cfg(test)]
+pub(crate) static KEYS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub use storage::LAYOUT_SAVE_CHANGES_PROFILES;
 pub use command::{Caller, Command, SessionCancel, attested_on_linux, local_linux_cli_admitted, local_linux_cli_surface};
