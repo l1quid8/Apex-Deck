@@ -464,6 +464,14 @@ export interface FinanceTransaction {
   date: string;
   pending: boolean;
   category: string;
+  /** A card payment the bank returned, or the return itself. Not a real payment. */
+  reversed?: boolean;
+}
+export interface FinanceMonthSpend {
+  /** `YYYY-MM` */
+  month: string;
+  total: number;
+  categories: FinanceCategorySpend[];
 }
 export interface FinanceCategorySpend {
   category: string;
@@ -483,6 +491,8 @@ export interface FinanceSnapshot {
   categories: FinanceCategorySpend[];
   spendFromDate?: string | null;
   spendToDate?: string | null;
+  /** Newest month first. Missing from hosts older than the month view. */
+  months?: FinanceMonthSpend[];
 }
 export interface FinanceLinkSession {
   linkToken?: string | null;

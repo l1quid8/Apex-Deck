@@ -13,7 +13,7 @@
 //! - `HostEvent::FinanceChanged {}` is payload-free so financial amounts and merchants
 //!   never enter daemon broadcast replay buffers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -36,7 +36,8 @@ const KEY_CLIENT_ID: &str = "PLAID_CLIENT_ID";
 const KEY_SECRET: &str = "PLAID_SECRET";
 
 const FINANCE_FILE: &str = "finance.json";
-const MAX_TRANSACTIONS: usize = 250;
+/// About two years of history for a typical household; keeps the phone payload well under its frame limit.
+const MAX_TRANSACTIONS: usize = 3000;
 const MAX_SYNC_PAGES: usize = 50;
 const MAX_MUTATION_RETRIES: usize = 3;
 const LINK_TOKEN_TTL: Duration = Duration::from_secs(30 * 60);
@@ -108,6 +109,10 @@ pub struct FinanceTransaction {
     pub date: String,
     pub pending: bool,
     pub category: String,
+    /// A card payment the bank later returned, or the return itself. Worked
+    /// out when the snapshot is built; never stored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reversed: bool,
 }
 
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,6 +121,15 @@ pub struct FinanceCategorySpend {
     pub category: String,
     pub amount: f64,
     pub count: u32,
+}
+
+/// Spending for one calendar month (`YYYY-MM`), newest month first in the snapshot.
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinanceMonthSpend {
+    pub month: String,
+    pub total: f64,
+    pub categories: Vec<FinanceCategorySpend>,
 }
 
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,6 +151,8 @@ pub struct FinanceSnapshot {
     pub spend_from_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend_to_date: Option<String>,
+    #[serde(default)]
+    pub months: Vec<FinanceMonthSpend>,
 }
 
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,6 +413,7 @@ fn parse_transaction(raw: &Value, item_id: &str) -> Option<FinanceTransaction> {
         date,
         pending,
         category,
+        reversed: false,
     })
 }
 
@@ -425,7 +442,7 @@ fn compute_category_spending(
         // Card payments, returned payments and transfers move money between
         // accounts; they are not spending. A returned card payment posts as a
         // positive LOAN_PAYMENTS charge and would otherwise top the chart.
-        if is_money_movement_category(&tx.category) {
+        if tx.reversed || is_money_movement_category(&tx.category) {
             continue;
         }
         let entry = totals.entry(tx.category.clone()).or_insert((0.0, 0));
@@ -459,6 +476,118 @@ fn compute_category_spending(
         min_date.map(str::to_string),
         max_date.map(str::to_string),
     )
+}
+
+/// Plaid's maximum. Only applies to banks linked after this change; an
+/// existing link keeps the history window it was created with.
+const TRANSACTIONS_DAYS_REQUESTED: u32 = 730;
+
+const RETURNED_PAYMENT_WINDOW_DAYS: i64 = 30;
+
+/// Days since 1970-01-01 for an ISO `YYYY-MM-DD` date (Howard Hinnant's civil-days formula).
+fn iso_day_number(date: &str) -> Option<i64> {
+    let mut parts = date.get(..10)?.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let d: i64 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+fn cents(amount: f64) -> i64 {
+    (amount * 100.0).round() as i64
+}
+
+/// Pairs each returned card payment with the payment it undid, and marks both.
+///
+/// A bank that bounces an autopay posts the same amount back as a positive
+/// "Loan payments" charge on the same card a few days later. Neither row is a
+/// payment that happened, so both are flagged. Each payment pairs at most once,
+/// with the latest matching payment on or before the return, within 30 days.
+///
+/// Only credit accounts are paired: on a checking account Plaid's signs are
+/// flipped (a payment out is positive), so the same rule would pair a refund
+/// with a successful retry.
+fn mark_returned_payments(transactions: &mut [FinanceTransaction], accounts: &[FinanceAccount]) {
+    let loan = format_plaid_category("LOAN_PAYMENTS");
+    let credit: HashSet<&str> = accounts
+        .iter()
+        .filter(|a| a.kind.eq_ignore_ascii_case("credit"))
+        .map(|a| a.account_id.as_str())
+        .collect();
+    let mut returns: Vec<usize> = (0..transactions.len())
+        .filter(|&i| {
+            let tx = &transactions[i];
+            tx.category == loan
+                && credit.contains(tx.account_id.as_str())
+                && tx.amount > 0.0
+                && tx.amount.is_finite()
+                && !tx.pending
+        })
+        .collect();
+    returns.sort_by(|&a, &b| transactions[a].date.cmp(&transactions[b].date));
+    for r in returns {
+        let (ret_account, ret_cents, ret_date) = {
+            let tx = &transactions[r];
+            (tx.account_id.clone(), cents(tx.amount), tx.date.clone())
+        };
+        let Some(ret_day) = iso_day_number(&ret_date) else { continue };
+        let best = (0..transactions.len())
+            .filter(|&i| {
+                let tx = &transactions[i];
+                !tx.reversed
+                    && !tx.pending
+                    && tx.amount.is_finite()
+                    && tx.category == loan
+                    && tx.account_id == ret_account
+                    && tx.amount < 0.0
+                    && cents(-tx.amount) == ret_cents
+                    && iso_day_number(&tx.date)
+                        .is_some_and(|d| d <= ret_day && ret_day - d <= RETURNED_PAYMENT_WINDOW_DAYS)
+            })
+            .max_by(|&a, &b| transactions[a].date.cmp(&transactions[b].date));
+        if let Some(p) = best {
+            transactions[p].reversed = true;
+            transactions[r].reversed = true;
+        }
+    }
+}
+
+/// Spending per calendar month, newest first, using the same rules as the
+/// all-time category list.
+fn compute_monthly_spending(transactions: &[FinanceTransaction]) -> Vec<FinanceMonthSpend> {
+    let mut by_month: BTreeMap<String, Vec<FinanceTransaction>> = BTreeMap::new();
+    for tx in transactions {
+        if iso_day_number(&tx.date).is_some() {
+            if let Some(month) = tx.date.get(..7) {
+                by_month.entry(month.to_string()).or_default().push(tx.clone());
+            }
+        }
+    }
+    by_month
+        .into_iter()
+        .rev()
+        .filter_map(|(month, txs)| {
+            let (categories, _, _) = compute_category_spending(&txs);
+            if categories.is_empty() {
+                return None;
+            }
+            let total = categories.iter().map(|c| c.amount).sum::<f64>();
+            Some(FinanceMonthSpend {
+                month,
+                total: (total * 100.0).round() / 100.0,
+                categories,
+            })
+        })
+        .collect()
 }
 
 const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -780,7 +909,8 @@ impl Finance {
         let configured = creds.is_some();
         let client_id_hint = creds.as_ref().map(|(cid, _)| client_id_hint_for(cid));
 
-        let state = self.state.lock().unwrap().clone();
+        let mut state = self.state.lock().unwrap().clone();
+        mark_returned_payments(&mut state.transactions, &state.accounts);
         let last_synced_at = state
             .items
             .iter()
@@ -788,6 +918,7 @@ impl Finance {
             .max();
         let (categories, spend_from_date, spend_to_date) =
             compute_category_spending(&state.transactions);
+        let months = compute_monthly_spending(&state.transactions);
 
         Ok(FinanceSnapshot {
             configured,
@@ -802,6 +933,7 @@ impl Finance {
             categories,
             spend_from_date,
             spend_to_date,
+            months,
         })
     }
 
@@ -924,6 +1056,7 @@ impl Finance {
                 "country_codes": ["US"],
                 "user": { "client_user_id": user_id },
                 "products": ["transactions"],
+                "transactions": { "days_requested": TRANSACTIONS_DAYS_REQUESTED },
                 "hosted_link": {}
             });
             if let Ok(res) = self.plaid_post("/link/token/create", &hosted_body).await {
@@ -945,7 +1078,8 @@ impl Finance {
             "language": "en",
             "country_codes": ["US"],
             "user": { "client_user_id": user_id },
-            "products": ["transactions"]
+            "products": ["transactions"],
+            "transactions": { "days_requested": TRANSACTIONS_DAYS_REQUESTED }
         });
         let res = self
             .plaid_post("/link/token/create", &standard_body)
@@ -1761,6 +1895,7 @@ mod tests {
             date: "2026-11-10".into(),
             pending: false,
             category: category.into(),
+            reversed: false,
         };
         let (cats, _, _) = super::compute_category_spending(&[
             tx(1250.00, "Loan payments"),
@@ -1773,6 +1908,117 @@ mod tests {
     }
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn ledger_account(id: &str, kind: &str) -> FinanceAccount {
+        FinanceAccount {
+            account_id: id.into(),
+            item_id: "item".into(),
+            institution_name: "Test Bank".into(),
+            name: id.into(),
+            official_name: None,
+            mask: None,
+            kind: kind.into(),
+            subtype: None,
+            current_balance: None,
+            available_balance: None,
+            limit: None,
+            currency: "USD".into(),
+        }
+    }
+
+    fn credit_cards() -> Vec<FinanceAccount> {
+        vec![ledger_account("card-a", "credit"), ledger_account("card-b", "credit")]
+    }
+
+    fn ledger_tx(id: &str, account: &str, date: &str, amount: f64, category: &str) -> FinanceTransaction {
+        FinanceTransaction {
+            transaction_id: id.into(),
+            item_id: "item".into(),
+            account_id: account.into(),
+            name: id.into(),
+            merchant_name: None,
+            amount,
+            currency: "USD".into(),
+            date: date.into(),
+            pending: false,
+            category: category.into(),
+            reversed: false,
+        }
+    }
+
+    #[test]
+    fn day_numbers_match_the_calendar() {
+        assert_eq!(iso_day_number("1970-01-01"), Some(0));
+        assert_eq!(iso_day_number("2026-03-01").unwrap() - iso_day_number("2026-02-28").unwrap(), 1);
+        assert_eq!(iso_day_number("2024-03-01").unwrap() - iso_day_number("2024-02-28").unwrap(), 2);
+        assert_eq!(iso_day_number("nope"), None);
+    }
+
+    #[test]
+    fn a_returned_payment_marks_itself_and_the_payment_it_undid() {
+        let mut txs = vec![
+            ledger_tx("pay-early", "card-a", "2026-10-24", -100.00, "Loan payments"),
+            ledger_tx("pay-bounced", "card-a", "2026-11-05", -1234.56, "Loan payments"),
+            ledger_tx("returned", "card-a", "2026-11-10", 1234.56, "Loan payments"),
+            ledger_tx("pay-other-card", "card-b", "2026-11-06", -1234.56, "Loan payments"),
+            ledger_tx("pay-later", "card-a", "2026-11-24", -50.00, "Loan payments"),
+            ledger_tx("coffee", "card-a", "2026-11-07", 4.50, "Food and drink"),
+        ];
+        mark_returned_payments(&mut txs, &credit_cards());
+        let reversed: Vec<&str> = txs.iter().filter(|t| t.reversed).map(|t| t.transaction_id.as_str()).collect();
+        assert_eq!(reversed, vec!["pay-bounced", "returned"]);
+    }
+
+    #[test]
+    fn a_return_with_no_matching_payment_in_window_stays_unmarked() {
+        let mut txs = vec![
+            ledger_tx("old-pay", "card-a", "2026-09-01", -80.00, "Loan payments"),
+            ledger_tx("returned", "card-a", "2026-11-10", 80.00, "Loan payments"),
+        ];
+        mark_returned_payments(&mut txs, &credit_cards());
+        assert!(txs.iter().all(|t| !t.reversed));
+    }
+
+    #[test]
+    fn checking_accounts_are_never_paired() {
+        // On checking, Plaid's signs flip: payment out +X, bounce credit -X, retry +X.
+        let mut txs = vec![
+            ledger_tx("pay-bounced", "checking", "2026-11-05", 500.00, "Loan payments"),
+            ledger_tx("bounce-credit", "checking", "2026-11-08", -500.00, "Loan payments"),
+            ledger_tx("retry", "checking", "2026-11-12", 500.00, "Loan payments"),
+        ];
+        mark_returned_payments(&mut txs, &[ledger_account("checking", "depository")]);
+        assert!(txs.iter().all(|t| !t.reversed));
+    }
+
+    #[test]
+    fn a_pending_retry_does_not_take_the_posted_payments_place() {
+        let mut retry = ledger_tx("retry-pending", "card-a", "2026-11-10", -250.00, "Loan payments");
+        retry.pending = true;
+        let mut txs = vec![
+            ledger_tx("pay-bounced", "card-a", "2026-11-05", -250.00, "Loan payments"),
+            ledger_tx("returned", "card-a", "2026-11-10", 250.00, "Loan payments"),
+            retry,
+        ];
+        mark_returned_payments(&mut txs, &credit_cards());
+        let reversed: Vec<&str> = txs.iter().filter(|t| t.reversed).map(|t| t.transaction_id.as_str()).collect();
+        assert_eq!(reversed, vec!["pay-bounced", "returned"]);
+    }
+
+    #[test]
+    fn monthly_spending_is_split_by_calendar_month_newest_first() {
+        let txs = vec![
+            ledger_tx("a", "card-a", "2026-10-03", 20.00, "Food and drink"),
+            ledger_tx("b", "card-a", "2026-11-03", 5.25, "Food and drink"),
+            ledger_tx("c", "card-a", "2026-11-20", 10.00, "Entertainment"),
+            ledger_tx("pay", "card-a", "2026-11-21", -300.00, "Loan payments"),
+            ledger_tx("refund-only", "card-a", "2026-12-01", -9.00, "General merchandise"),
+        ];
+        let months = compute_monthly_spending(&txs);
+        let summary: Vec<(&str, f64)> = months.iter().map(|m| (m.month.as_str(), m.total)).collect();
+        assert_eq!(summary, vec![("2026-11", 15.25), ("2026-10", 20.00)]);
+        assert_eq!(months[0].categories[0].category, "Entertainment");
+    }
 
 
     struct MockPlaidState {
