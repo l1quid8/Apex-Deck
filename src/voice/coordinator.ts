@@ -15,6 +15,7 @@ import { createMetaVoiceController } from "./metaController.ts";
 import { joinVoiceEngines } from "./engineController.ts";
 import { mintForScope } from "./realtimeMint.ts";
 import { mintMetaForScope } from "./metaMint.ts";
+import { getSpeech } from "../personalSpeech.ts";
 
 export interface VoiceRegistration {
   candidates: VoiceCandidate[];
@@ -167,6 +168,11 @@ export const callEngine = joined.engine;
 // A handle belongs to one message, so an old button cannot stop a newer reader.
 let reading: object | undefined;
 export function readResponseAloud(text: string) {
+  // The phone and plain browsers have no local Kokoro runtime; read with the device voice.
+  if (typeof window === "undefined" || !window.apexDeck?.voice) {
+    const speech = getSpeech();
+    return { done: speech.speak(text), stop: () => speech.cancelSpeak() };
+  }
   const owner = {};
   reading = owner;
   const done = (async () => {

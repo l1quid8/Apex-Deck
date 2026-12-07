@@ -18,6 +18,8 @@ test('Read aloud reads the current Settings voice on every click, with Adam as d
     joinVoiceEngines: () => ({ controller: engine }),
     openVoiceAudio() {}, playVoiceSample() {}, connectLocalVoice() {},
     publishPlaybackLevel() {}, mintForScope() {}, mintMetaForScope() {},
+    getSpeech() { throw Error('desktop must not use the device voice'); },
+    window: { apexDeck: { voice: { onSuspend() {} } }, addEventListener() {} },
   };
   const source = readFileSync(new URL('../src/voice/coordinator.ts', import.meta.url), 'utf8')
     .replace(/^import[\s\S]*?;\n/gm, '').replace(/^export /gm, '');
@@ -39,4 +41,31 @@ test('Read aloud reads the current Settings voice on every click, with Adam as d
   await readResponseAloud('Saved selection.').done;
   unregisterVoiceThread(key);
   assert.deepEqual(voices, ['am_adam', 'af_heart', 'bm_george', 'am_michael']);
+});
+
+test('Read aloud on the phone uses the device voice instead of the desktop-only Kokoro runtime', async () => {
+  const spoken = [];
+  let cancelled = 0;
+  const engine = { getState: () => ({ status: 'off' }), stopSample() {}, readAloud: async () => { throw Error('Open the desktop app to use local calls'); } };
+  const dependencies = {
+    ...settings,
+    createVoiceController: () => engine,
+    createRealtimeVoiceController: () => engine,
+    createMetaVoiceController: () => engine,
+    joinVoiceEngines: () => ({ controller: engine }),
+    openVoiceAudio() {}, playVoiceSample() {}, connectLocalVoice() {},
+    publishPlaybackLevel() {}, mintForScope() {}, mintMetaForScope() {},
+    getSpeech: () => ({ speak: async (text) => { spoken.push(text); }, cancelSpeak: () => { cancelled++; } }),
+    // The phone app has no window.apexDeck.voice.
+    window: { addEventListener() {} },
+  };
+  const source = readFileSync(new URL('../src/voice/coordinator.ts', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?;\n/gm, '').replace(/^export /gm, '');
+  const compiled = transform(source, { transforms: ['typescript'] }).code;
+  const { readResponseAloud } = new Function(...Object.keys(dependencies), `${compiled}\nreturn { readResponseAloud };`)(...Object.values(dependencies));
+  const handle = readResponseAloud('Hello from the phone.');
+  await handle.done;
+  handle.stop();
+  assert.deepEqual(spoken, ['Hello from the phone.']);
+  assert.equal(cancelled, 1);
 });
