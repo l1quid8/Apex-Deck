@@ -42,12 +42,14 @@ test("the @ list offers a new copy after each family, only in work threads with 
   const picks = withNewCopyPicks(crew, on, true).map((p) => p.mention ?? p.id);
   assert.deepEqual(picks, ["thadious", "thadious-copy2-a1b2c3", "thadious-3", "forge", "forge-2"]);
   assert.equal(withNewCopyPicks(crew, on, true)[2].display_name, "Thadious 3 · new copy");
-  assert.deepEqual(withNewCopyPicks(crew, on, false), crew, "talk-only chats");
-  assert.deepEqual(withNewCopyPicks(crew, { enabled: false, maxPerAgent: 4 }, true), crew, "copies off");
+  assert.deepEqual(withNewCopyPicks(crew, on, false), copiesUnderOriginals(crew), "talk-only chats");
+  assert.deepEqual(withNewCopyPicks(crew, { enabled: false, maxPerAgent: 4 }, true), copiesUnderOriginals(crew), "copies off");
   assert.deepEqual(withNewCopyPicks(crew, { enabled: true, maxPerAgent: 1 }, true).map((p) => p.mention ?? p.id), ["thadious", "thadious-copy2-a1b2c3", "forge", "forge-2"]);
   assert.doesNotThrow(() => withNewCopyPicks([{ id: "gone-copy2-a1b2c3", display_name: "Gone 2" }], on, true));
   const copyFirst = [crew.find((p) => p.id === "thadious-copy2-a1b2c3"), crew.find((p) => p.id === "thadious")];
   assert.deepEqual(withNewCopyPicks(copyFirst, on, true).map((p) => p.mention ?? p.id), ["thadious", "thadious-copy2-a1b2c3", "thadious-3"], "a copy listed before its original");
+  const scrambled = [{ id: "thadious", display_name: "Thadious" }, { id: "forge", display_name: "Forge" }, { id: "thadious-copy2-a1b2c3", display_name: "Thadious 2" }];
+  assert.deepEqual(withNewCopyPicks(scrambled, { enabled: false, maxPerAgent: 4 }, true).map((p) => p.id), ["thadious", "thadious-copy2-a1b2c3", "forge"], "copies stay under their original with copies off");
 });
 test("the copy setting falls back when missing or out of range", () => {
   assert.deepEqual(copyPolicy(null), { enabled: true, maxPerAgent: 4 });
