@@ -2,13 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import type { PhoneHost } from "../phoneBackend";
 
 /** Host preferences are explicitly targeted to one machine, never saved as phone preferences. */
-export function CodeModeSettings({ host }: { host: PhoneHost | null }) {
+export function CodeModeSettings({ host, reload = 0 }: { host: PhoneHost | null; reload?: number }) {
   const target = useRef(host);
   target.current = host;
   const [mode, setMode] = useState<"auto" | "off" | null>(null);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
-  const [reload, setReload] = useState(0);
   const [, refresh] = useState(0);
   useEffect(() => host?.connection.subscribe(() => refresh(value => value + 1)), [host]);
   const connected = host?.connection.get().status.kind === "connected";
@@ -65,7 +64,6 @@ export function CodeModeSettings({ host }: { host: PhoneHost | null }) {
       </div>
       <p className="ph-list-note">Applies to all agents on {host?.machine.name ?? "this machine"}. Off stops active batches and pending batch approvals; completed writes stay in place. Ordinary tools remain available.</p>
       <p className="ph-list-note" role="status">{!host ? "Pair a machine first." : !connected ? `${host.machine.name} is disconnected. Nothing will be queued.` : status || (mode === null ? "Loading machine settings…" : `Saved on ${host.machine.name}, not this phone.`)}</p>
-      <button type="button" className="ph-wide" disabled={!host || !connected || busy} onClick={() => setReload(value => value + 1)}>Refresh machine settings</button>
     </section>
   );
 }

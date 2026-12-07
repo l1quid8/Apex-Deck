@@ -4,13 +4,12 @@ import { copyPolicy, MAX_COPIES_PER_AGENT, type CopyPolicy } from "../copyNames"
 import { COPIES_HINT, saveCopyPolicy } from "../AgentCopiesControl";
 
 /** The machine's agent-copies setting, saved on that machine, never on the phone. */
-export function AgentCopiesSettings({ host }: { host: PhoneHost | null }) {
+export function AgentCopiesSettings({ host, reload = 0 }: { host: PhoneHost | null; reload?: number }) {
   const target = useRef(host);
   target.current = host;
   const [policy, setPolicy] = useState<CopyPolicy | null>(null);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
-  const [reload, setReload] = useState(0);
   const [, refresh] = useState(0);
   useEffect(() => host?.connection.subscribe(() => refresh(value => value + 1)), [host]);
   const connected = host?.connection.get().status.kind === "connected";
@@ -46,13 +45,16 @@ export function AgentCopiesSettings({ host }: { host: PhoneHost | null }) {
   return (
     <section aria-labelledby="machine-agent-copies-title">
       <div className="ph-list">
-        <label className="ph-srow">
+        <div className="ph-srow ph-lock-row">
           <span className="ph-grow">
             <strong id="machine-agent-copies-title">Agent copies</strong>
             <small>{COPIES_HINT}</small>
           </span>
-          <input type="checkbox" role="switch" aria-label="Agent copies" checked={policy?.enabled ?? false} disabled={disabled} onChange={event => policy && void save({ ...policy, enabled: event.target.checked })} />
-        </label>
+          <button type="button" role="switch" aria-checked={policy?.enabled ?? false} aria-label="Agent copies"
+            className={`ph-composer-switch${policy?.enabled ? " on" : ""}`} disabled={disabled} onClick={() => policy && void save({ ...policy, enabled: !policy.enabled })}>
+            <span />
+          </button>
+        </div>
         <div className="ph-srow">
           <span className="ph-grow"><strong>Copies per agent</strong><small>In one thread at once</small></span>
           <button type="button" aria-label="Fewer copies per agent" disabled={disabled || !policy?.enabled || (policy?.maxPerAgent ?? 1) <= 1} onClick={() => policy && void save({ ...policy, maxPerAgent: policy.maxPerAgent - 1 })}>−</button>
@@ -62,7 +64,6 @@ export function AgentCopiesSettings({ host }: { host: PhoneHost | null }) {
       </div>
       <p className="ph-list-note">Off stops new copies only; copies already working finish or can be dismissed.</p>
       <p className="ph-list-note" role="status">{!host ? "Pair a machine first." : !connected ? `${host.machine.name} is disconnected. Nothing will be queued.` : status || (policy === null ? "Loading machine settings…" : `Saved on ${host.machine.name}, not this phone.`)}</p>
-      <button type="button" className="ph-wide" disabled={!host || !connected || busy} onClick={() => setReload(value => value + 1)}>Refresh machine settings</button>
     </section>
   );
 }

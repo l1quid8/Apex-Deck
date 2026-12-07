@@ -51,10 +51,11 @@ export function copiesUnderOriginals<T extends Mentionable>(people: readonly T[]
 /** A "new copy" entry in the @ list: picking it writes `@<name>-<N>`, and the host starts the copy when it's sent. */
 export interface NewCopyPick { id: string; display_name: string; mention: string }
 
-/** The @ list with a "new copy" entry after each agent's own copies, only in
- *  work threads with copies on and while the agent is below the limit. */
+/** The @ list with each copy under its original, plus a "new copy" entry after
+ *  each agent's own copies only in work threads with copies on and while the
+ *  agent is below the limit. */
 export function withNewCopyPicks<T extends Mentionable>(people: readonly T[], policy: CopyPolicy, work: boolean): Array<T | NewCopyPick> {
-  if (!work || !policy.enabled) return [...people];
+  if (!work || !policy.enabled) return copiesUnderOriginals(people);
   const out: Array<T | NewCopyPick> = [];
   for (const original of people.filter((p) => !people.some((o) => o.id === copyOriginalId(p.id)))) {
     out.push(original, ...people.filter((p) => copyOriginalId(p.id) === original.id));
