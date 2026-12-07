@@ -120,6 +120,7 @@ contextBridge.exposeInMainWorld('apexDeck', {
     exportPdf: (name, html) => ipcRenderer.invoke('shell:exportPdf', name, html),
     openArtifact: (name, contents) => ipcRenderer.invoke('shell:openArtifact', name, contents),
     openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
+    openBankSignIn: (url) => ipcRenderer.invoke('finance:openBankSignIn', url),
     setBadge: (count) => ipcRenderer.invoke('shell:setBadge', count),
     attention: (critical) => ipcRenderer.invoke('shell:attention', critical),
     startupFolders: () => ipcRenderer.invoke('shell:startupFolders'),

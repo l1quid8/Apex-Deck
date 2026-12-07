@@ -39,6 +39,7 @@ import { installGeneratedUI } from './generated-ui/host.mjs';
 import { assistantFloatBounds, movedAssistantFloatBounds } from './assistantFloatLayout.mjs';
 import { PopoutLayoutStore, fitPopoutBounds, trackPopoutWindow } from './popoutLayout.mjs';
 import { createConnectionSetup } from './connectionSetup.mjs';
+import { createBankSignIn } from './bankSignIn.mjs';
 import { createHostPairing, pairedHost } from './hostPairing.mjs';
 import { desktopKey, remotePipe, pairedLink } from './pairedLink.mjs';
 import { allowMainNavigationExternal, allowPermissionCheck, allowWindowOpenExternal, decideFrameNavigation, isTrustedUiPermissionRequest, originOf, youtubeEmbedReferer } from './embedSecurity.mjs';
@@ -635,6 +636,10 @@ handle('shell:openArtifact', async (_entry, name, contents) => {
 });
 
 handle('shell:openExternal', async (_entry, url) => openExternally(url));
+
+// Finance → Link a bank: Plaid's sign-in in its own locked-down window (desktop/bankSignIn.mjs).
+const bankSignIn = createBankSignIn({ electron: { BrowserWindow, session }, randomId: () => crypto.randomBytes(12).toString('hex') });
+handle('finance:openBankSignIn', (entry, url) => bankSignIn.open(String(url ?? ''), entry.win));
 
 /** The most a dropped file sent to another machine may be. */
 const SEND_LIMIT = 20 * 1024 * 1024;

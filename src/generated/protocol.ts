@@ -3065,6 +3065,11 @@ export type Command = {
 } | {
   args: {
     hostBrowser?: boolean;
+    /**
+     * Ask Plaid to finish on Deck's fixed in-app address so an in-app
+     * sheet or window can close itself. Old clients omit it.
+     */
+    inAppReturn?: boolean;
   };
   cmd: "finance_link_begin";
 } | {
@@ -4080,6 +4085,11 @@ export interface Commands {
   };
   finance_link_begin: {
     hostBrowser?: boolean;
+    /**
+     * Ask Plaid to finish on Deck's fixed in-app address so an in-app
+     * sheet or window can close itself. Old clients omit it.
+     */
+    inAppReturn?: boolean;
   };
   finance_link_complete: {
     linkToken: string;

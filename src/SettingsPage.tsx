@@ -714,10 +714,31 @@ export function PlaidSettingsCard({ backend, highlight }: { backend: Backend; hi
     catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
   };
+  const openInApp = typeof window !== "undefined" ? window.apexDeck?.shell.openBankSignIn : undefined;
+  const inApp = !!openInApp && typeof backend.financeLinkComplete === "function";
   const openLink = async () => {
     if (!backend.financeLinkBegin || busy) return;
     setBusy(true); setError("");
-    try { await withFinanceTimeout(backend.financeLinkBegin(true), "this Mac"); }
+    try {
+      if (inApp && openInApp && backend.financeLinkComplete) {
+        const session = await withFinanceTimeout(backend.financeLinkBegin(false, { inAppReturn: true }), "this Mac");
+        if (session.hostedLinkUrl && session.linkToken) {
+          const { outcome } = await openInApp(session.hostedLinkUrl);
+          if (outcome === "busy") return; // the open sign-in window was brought forward
+          // Plaid also returns here when the person exits Link, and a closed window may
+          // have finished just before: the daemon's answer decides, never the window.
+          try {
+            const reply = await withFinanceTimeout(backend.financeLinkComplete(session.linkToken), "this Mac");
+            setSnap(reply.snapshot);
+          } catch (e) {
+            if (outcome === "completed") throw e;
+          }
+          return;
+        }
+      }
+      // No in-app window (older shell) or no Hosted Link URL: today's browser hand-off.
+      await withFinanceTimeout(backend.financeLinkBegin(true), "this Mac");
+    }
     catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
   };
@@ -729,7 +750,7 @@ export function PlaidSettingsCard({ backend, highlight }: { backend: Backend; hi
     <div className={`settings-card ${highlight ? 'search-highlight' : ''}`} id="plaid-keys">
       <Row label="Plaid Trial keys" note={statusNote}>
         {snap && <span className={snap.configured ? "key-state found" : "key-state missing"}><span className="dot" aria-hidden="true"/>{snap.configured ? (snap.keySource === "environment" ? "From environment" : "Saved") : "Missing"}</span>}
-        {snap?.configured && !editing && <button className="ghost" disabled={busy} onClick={openLink}>Link bank in browser</button>}
+        {snap?.configured && !editing && <button className="ghost" disabled={busy} onClick={openLink}>{inApp ? "Link a bank" : "Link bank in browser"}</button>}
         {!editing && <button className="ghost" disabled={busy} onClick={()=>{ setError(""); setEditing(true); }}>{snap?.configured ? "Replace" : "Add keys"}</button>}
         {snap?.configured && snap.keySource === "saved" && snap.items.length === 0 && !editing && <button className="ghost" disabled={busy} onClick={remove}>Remove</button>}
       </Row>

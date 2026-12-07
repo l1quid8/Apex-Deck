@@ -128,7 +128,7 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     financeSnapshot: () => call<import("./types").FinanceSnapshot>("finance_snapshot", {}),
     financeKeysSave: (clientId, secret) => call<import("./types").FinanceSnapshot>("finance_keys_save", { clientId, secret }),
     financeKeysRemove: () => call<import("./types").FinanceSnapshot>("finance_keys_remove", {}),
-    financeLinkBegin: (hostBrowser = false) => call<import("./types").FinanceLinkSession>("finance_link_begin", { hostBrowser }),
+    financeLinkBegin: (hostBrowser = false, options) => call<import("./types").FinanceLinkSession>("finance_link_begin", options?.inAppReturn ? { hostBrowser, inAppReturn: true } : { hostBrowser }),
     financeLinkComplete: (linkToken) => call<import("./types").FinanceLinkCompleteReply>("finance_link_complete", { linkToken }),
     financeLinkExchange: (publicToken, institutionId, institutionName) => call<import("./types").FinanceSnapshot>("finance_link_exchange", { publicToken, institutionId, institutionName }),
     financeSync: (itemId = null) => call<import("./types").FinanceSnapshot>("finance_sync", { itemId }),

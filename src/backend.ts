@@ -138,7 +138,8 @@ export interface Backend {
   financeSnapshot?(): Promise<import("./types").FinanceSnapshot>;
   financeKeysSave?(clientId: string, secret: string): Promise<import("./types").FinanceSnapshot>;
   financeKeysRemove?(): Promise<import("./types").FinanceSnapshot>;
-  financeLinkBegin?(hostBrowser?: boolean): Promise<import("./types").FinanceLinkSession>;
+  /** `inAppReturn`: Plaid finishes on Deck's fixed in-app address so an in-app sheet or window can close itself. */
+  financeLinkBegin?(hostBrowser?: boolean, options?: { inAppReturn?: boolean }): Promise<import("./types").FinanceLinkSession>;
   financeLinkComplete?(linkToken: string): Promise<import("./types").FinanceLinkCompleteReply>;
   financeLinkExchange?(publicToken: string, institutionId: string | null, institutionName: string | null): Promise<import("./types").FinanceSnapshot>;
   financeSync?(itemId?: string | null): Promise<import("./types").FinanceSnapshot>;

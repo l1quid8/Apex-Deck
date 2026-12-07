@@ -19,6 +19,7 @@ import {
 import type { PhoneHost } from "../phoneBackend";
 import type { FinanceAccount, FinanceItem, FinanceTransaction } from "../types";
 import { ChevronLeft, ChevronRight, Plus, RefreshCw } from "./icons";
+import { nativeBankSignIn, type BankSignInOpener } from "./bankSignIn";
 
 export interface FinanceHostLink {
   id: string;
@@ -130,6 +131,7 @@ export function PhoneFinance({
   onAskAgent,
   rpcTimeoutMs = FINANCE_RPC_TIMEOUT_MS,
   slowHintMs = 3_500,
+  getBankSignIn = nativeBankSignIn,
 }: {
   hosts: PhoneHost[];
   links?: FinanceHostLink[];
@@ -138,6 +140,8 @@ export function PhoneFinance({
   onAskAgent?: (hostId: string, promptDraft: string) => void;
   rpcTimeoutMs?: number;
   slowHintMs?: number;
+  /** The in-app sign-in sheet, or null when this build has none (Safari hand-off). */
+  getBankSignIn?: () => BankSignInOpener | null;
 }) {
   const nowMs = useNowMs();
   const isHostOnline = (host: PhoneHost) => {
@@ -309,8 +313,13 @@ export function PhoneFinance({
     setBusy(hostBrowser ? "link-mac" : "link");
     setNotice(null);
     const baselineIds = (snapshot?.items ?? []).map((i) => i.itemId);
+    const openSheet = hostBrowser || !backend.financeLinkComplete ? null : getBankSignIn();
     try {
-      const session = await withFinanceTimeout(backend.financeLinkBegin(hostBrowser), activeName, rpcTimeoutMs);
+      const session = await withFinanceTimeout(
+        backend.financeLinkBegin(hostBrowser, openSheet ? { inAppReturn: true } : undefined),
+        activeName,
+        rpcTimeoutMs,
+      );
       if (session.hostBrowserOpened) {
         setMacBrowserBaseline({
           hostId: activeHost.machine.id,
@@ -322,6 +331,29 @@ export function PhoneFinance({
         return;
       }
       const safeHostedUrl = safeHostedLinkHref(session.hostedLinkUrl);
+      if (openSheet && safeHostedUrl && session.linkToken && backend.financeLinkComplete) {
+        // In-app sheet: no Safari waiting card and no focus polling, so nothing else
+        // races this one check of the token. Plaid also returns here when the person
+        // exits, and a dismissed sheet may have finished just before: the Mac decides.
+        const outcome = await openSheet(safeHostedUrl);
+        if (outcome === "busy") return;
+        try {
+          const reply = await withFinanceTimeout(
+            backend.financeLinkComplete(session.linkToken),
+            activeName,
+            rpcTimeoutMs,
+          );
+          updateFinanceCache(backend, reply.snapshot);
+          if (reply.completed) {
+            setNotice({ text: linkCompletedNotice(reply.snapshot.items, baselineIds) });
+          } else if (outcome === "completed") {
+            setNotice({ text: "Bank sign-in closed before a bank was linked." });
+          }
+        } catch (err) {
+          if (outcome === "completed") throw err;
+        }
+        return;
+      }
       if (safeHostedUrl && session.linkToken) {
         setPendingHosted({
           hostId: activeHost.machine.id,

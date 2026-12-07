@@ -669,6 +669,22 @@ fn write_state_file_atomic(path: &Path, state: &FinanceState) -> Result<(), Stri
     std::fs::rename(&temp, path).map_err(fail)
 }
 
+/// Where Plaid's Hosted Link sends the browser when sign-in ends (finished or
+/// exited). Fixed here and never taken from a client, so it can't become an
+/// open redirect. The iPhone sheet and the Mac sign-in window both watch for it.
+pub const IN_APP_COMPLETION_REDIRECT: &str = "apexdeck-bank://link-complete";
+
+/// The `hosted_link` object for `/link/token/create`. `in_app_return` asks
+/// Plaid to finish on [`IN_APP_COMPLETION_REDIRECT`] so the in-app sheet or
+/// window can close itself. `is_mobile_app` stays unset (browser OAuth only).
+fn hosted_link_options(in_app_return: bool) -> Value {
+    if in_app_return {
+        json!({ "completion_redirect_uri": IN_APP_COMPLETION_REDIRECT })
+    } else {
+        json!({})
+    }
+}
+
 fn valid_hosted_link_url(url: &str, allow_loopback: bool) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return false;
@@ -1045,9 +1061,17 @@ impl Finance {
         client_id: &str,
         secret: &str,
         try_hosted_link: bool,
+        in_app_return: bool,
     ) -> Result<(String, Option<String>), String> {
         let user_id = sha256_hex(&self.data_dir.to_string_lossy())[..24].to_string();
-        if try_hosted_link {
+        // In-app return first; if Plaid ever refuses the completion address,
+        // keep Hosted Link (plain `{}`) rather than dropping to inline Link.
+        let hosted_attempts: &[bool] = match (try_hosted_link, in_app_return) {
+            (false, _) => &[],
+            (true, true) => &[true, false],
+            (true, false) => &[false],
+        };
+        for &with_return in hosted_attempts {
             let hosted_body = json!({
                 "client_id": client_id,
                 "secret": secret,
@@ -1057,17 +1081,24 @@ impl Finance {
                 "user": { "client_user_id": user_id },
                 "products": ["transactions"],
                 "transactions": { "days_requested": TRANSACTIONS_DAYS_REQUESTED },
-                "hosted_link": {}
+                "hosted_link": hosted_link_options(with_return)
             });
-            if let Ok(res) = self.plaid_post("/link/token/create", &hosted_body).await {
-                if let Some(token) = res["link_token"].as_str().filter(|s| !s.is_empty()) {
-                    let allow_loopback = !self.prod_url.starts_with("https://");
-                    let hosted_url = res["hosted_link_url"]
-                        .as_str()
-                        .filter(|u| valid_hosted_link_url(u, allow_loopback))
-                        .map(str::to_string);
-                    return Ok((token.to_string(), hosted_url));
+            match self.plaid_post("/link/token/create", &hosted_body).await {
+                Ok(res) => {
+                    if let Some(token) = res["link_token"].as_str().filter(|s| !s.is_empty()) {
+                        let allow_loopback = !self.prod_url.starts_with("https://");
+                        let hosted_url = res["hosted_link_url"]
+                            .as_str()
+                            .filter(|u| valid_hosted_link_url(u, allow_loopback))
+                            .map(str::to_string);
+                        return Ok((token.to_string(), hosted_url));
+                    }
                 }
+                Err(err) => eprintln!(
+                    "[apex-deck] Plaid Hosted Link token failed (in-app return: {with_return}): {} {}",
+                    err.error_code.as_deref().unwrap_or("-"),
+                    err.error_message
+                ),
             }
         }
 
@@ -1095,12 +1126,14 @@ impl Finance {
     pub async fn link_begin(
         self: &Arc<Self>,
         host_browser: bool,
+        in_app_return: bool,
         on_changed: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<FinanceLinkSession, String> {
         let (client_id, secret) = self.require_credentials().await?;
 
         if !host_browser {
-            let (link_token, hosted_link_url) = self.create_link_token(&client_id, &secret, true).await?;
+            let (link_token, hosted_link_url) =
+                self.create_link_token(&client_id, &secret, true, in_app_return).await?;
             self.remember_link_token(&link_token);
             return Ok(FinanceLinkSession {
                 link_token: Some(link_token),
@@ -1115,7 +1148,7 @@ impl Finance {
             let _ = prev.send(());
         }
 
-        let (link_token, _) = self.create_link_token(&client_id, &secret, false).await?;
+        let (link_token, _) = self.create_link_token(&client_id, &secret, false, false).await?;
         let nonce = random_hex_32()?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1834,14 +1867,18 @@ impl Host {
         Ok(snapshot)
     }
 
-    pub async fn finance_link_begin(self: &Arc<Self>, host_browser: bool) -> Result<FinanceLinkSession, String> {
+    pub async fn finance_link_begin(
+        self: &Arc<Self>,
+        host_browser: bool,
+        in_app_return: bool,
+    ) -> Result<FinanceLinkSession, String> {
         let weak = Arc::downgrade(self);
         let on_changed = Arc::new(move || {
             if let Some(host) = weak.upgrade() {
                 host.emit(HostEvent::FinanceChanged {});
             }
         });
-        self.finance.link_begin(host_browser, on_changed).await
+        self.finance.link_begin(host_browser, in_app_return, on_changed).await
     }
 
     pub async fn finance_link_complete(&self, link_token: String) -> Result<FinanceLinkCompleteReply, String> {
@@ -2032,6 +2069,8 @@ mod tests {
         hosted_ready: AtomicBool,
         product_not_ready_once: AtomicBool,
         endless_pagination: AtomicBool,
+        hosted_link_requests: std::sync::Mutex<Vec<Value>>,
+        reject_completion_redirect: AtomicBool,
     }
 
     async fn spawn_mock_plaid(mock: Arc<MockPlaidState>) -> (String, String, tokio::task::JoinHandle<()>) {
@@ -2066,7 +2105,18 @@ mod tests {
                     let (status, resp) = match req.path.as_str() {
                         "/institutions/get" => ("200 OK", json!({ "institutions": [{ "institution_id": "ins_1", "name": "Example Bank" }], "total": 1 })),
                         "/link/token/create" => {
-                            if body.get("hosted_link").is_some() {
+                            if let Some(hosted) = body.get("hosted_link") {
+                                mock.hosted_link_requests.lock().unwrap().push(hosted.clone());
+                            }
+                            if body["hosted_link"].get("completion_redirect_uri").is_some()
+                                && mock.reject_completion_redirect.load(Ordering::SeqCst)
+                            {
+                                ("400 Bad Request", json!({
+                                    "error_type": "INVALID_REQUEST",
+                                    "error_code": "INVALID_FIELD",
+                                    "error_message": "completion_redirect_uri is invalid"
+                                }))
+                            } else if body.get("hosted_link").is_some() {
                                 ("200 OK", json!({
                                     "link_token": "link-production-token-123",
                                     "hosted_link_url": format!("http://127.0.0.1:{prod_port}/hosted")
@@ -2292,6 +2342,8 @@ mod tests {
                 hosted_ready: AtomicBool::new(false),
                 product_not_ready_once: AtomicBool::new(false),
                 endless_pagination: AtomicBool::new(false),
+                hosted_link_requests: std::sync::Mutex::new(Vec::new()),
+                reject_completion_redirect: AtomicBool::new(false),
             });
             let (prod_url, sb_url, server_handle) = spawn_mock_plaid(Arc::clone(&mock)).await;
             let finance = Finance::with_endpoints(dir.path().to_path_buf(), prod_url, sb_url, false);
@@ -2315,9 +2367,26 @@ mod tests {
 
             // 3. Hosted Link session + strict minted token verification + retry on incomplete session.
             assert!(finance.link_complete("unminted-link-token".into()).await.is_err());
-            let session = finance.link_begin(false, Arc::new(|| {})).await.unwrap();
+            let session = finance.link_begin(false, false, Arc::new(|| {})).await.unwrap();
             let link_token = session.link_token.unwrap();
             assert!(session.hosted_link_url.is_some());
+            assert_eq!(mock.hosted_link_requests.lock().unwrap().pop(), Some(json!({})));
+
+            // 3a. In-app return adds Deck's fixed completion address, nothing else.
+            let in_app = finance.link_begin(false, true, Arc::new(|| {})).await.unwrap();
+            assert!(in_app.hosted_link_url.is_some());
+            assert_eq!(
+                mock.hosted_link_requests.lock().unwrap().pop(),
+                Some(json!({ "completion_redirect_uri": IN_APP_COMPLETION_REDIRECT }))
+            );
+
+            // 3b. If Plaid refuses the completion address, Hosted Link is kept.
+            mock.reject_completion_redirect.store(true, Ordering::SeqCst);
+            let fallback = finance.link_begin(false, true, Arc::new(|| {})).await.unwrap();
+            assert!(fallback.hosted_link_url.is_some(), "fell back to inline Link");
+            let tried = std::mem::take(&mut *mock.hosted_link_requests.lock().unwrap());
+            assert_eq!(tried, vec![json!({ "completion_redirect_uri": IN_APP_COMPLETION_REDIRECT }), json!({})]);
+            mock.reject_completion_redirect.store(false, Ordering::SeqCst);
 
             let pending = finance.link_complete(link_token.clone()).await.unwrap();
             assert!(!pending.completed);
@@ -2392,7 +2461,7 @@ mod tests {
             let changed_count = Arc::new(AtomicUsize::new(0));
             let changed_clone = Arc::clone(&changed_count);
             let loop_session = finance
-                .link_begin(true, Arc::new(move || { changed_clone.fetch_add(1, Ordering::SeqCst); }))
+                .link_begin(true, false, Arc::new(move || { changed_clone.fetch_add(1, Ordering::SeqCst); }))
                 .await
                 .unwrap();
             assert!(loop_session.host_browser_opened);

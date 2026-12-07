@@ -379,7 +379,14 @@ pub enum Command {
     FinanceSnapshot {},
     FinanceKeysSave { client_id: String, secret: String },
     FinanceKeysRemove {},
-    FinanceLinkBegin { #[serde(default)] host_browser: bool },
+    FinanceLinkBegin {
+        #[serde(default)]
+        host_browser: bool,
+        /// Ask Plaid to finish on Deck's fixed in-app address so an in-app
+        /// sheet or window can close itself. Old clients omit it.
+        #[serde(default)]
+        in_app_return: bool,
+    },
     FinanceLinkComplete { link_token: String },
     FinanceLinkExchange { public_token: String, #[serde(default)] institution_id: Option<String>, #[serde(default)] institution_name: Option<String> },
     FinanceSync { #[serde(default)] item_id: Option<String> },
@@ -1292,7 +1299,9 @@ impl Host {
             FinanceSnapshot {} => reply(self.finance_snapshot().await?),
             FinanceKeysSave { client_id, secret } => reply(self.finance_keys_save(client_id, secret).await?),
             FinanceKeysRemove {} => reply(self.finance_keys_remove().await?),
-            FinanceLinkBegin { host_browser } => reply(self.finance_link_begin(host_browser).await?),
+            FinanceLinkBegin { host_browser, in_app_return } => {
+                reply(self.finance_link_begin(host_browser, in_app_return).await?)
+            }
             FinanceLinkComplete { link_token } => reply(self.finance_link_complete(link_token).await?),
             FinanceLinkExchange { public_token, institution_id, institution_name } => reply(self.finance_link_exchange(public_token, institution_id, institution_name).await?),
             FinanceSync { item_id } => reply(self.finance_sync(item_id).await?),
