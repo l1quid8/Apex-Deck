@@ -2601,6 +2601,15 @@ export type Command = {
   cmd: "project_triage_merge";
 } | {
   args: {
+    baseHead: string;
+    head: string;
+    number: number;
+    repository: string;
+    root: string;
+  };
+  cmd: "project_triage_ready";
+} | {
+  args: {
     name?: string | null;
     path: string;
   };
@@ -4677,6 +4686,13 @@ export interface Commands {
     root: string;
   };
   project_triage_queue: {
+    root: string;
+  };
+  project_triage_ready: {
+    baseHead: string;
+    head: string;
+    number: number;
+    repository: string;
     root: string;
   };
   project_triage_review: {

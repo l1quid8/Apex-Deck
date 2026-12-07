@@ -191,7 +191,7 @@ fn computer_setup_and_action_labels_stay_closed_to_phones() {
 
 #[test]
 fn triage_requires_an_active_phone_grant_and_binds_exact_arguments() {
-    for cmd in ["project_triage_feedback", "project_triage_queue","project_triage_diff","project_triage_review","project_triage_reviewers","project_triage_dispatch_review","project_triage_merge"] {
+    for cmd in ["project_triage_feedback", "project_triage_queue","project_triage_diff","project_triage_review","project_triage_reviewers","project_triage_dispatch_review","project_triage_merge","project_triage_ready"] {
         let intent=json!({"cmd":cmd,"args":{"root":"/project","repository":"o/r","number":7,"head":"abc","event":"COMMENT","reviewer":"codex","baseHead":"base","body":"hello"}});
         let mut journal=Journal::new();
         grant(&mut journal,true);

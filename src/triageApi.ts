@@ -112,3 +112,9 @@ export function triageMerge(backend: TriageBackend, root: string, repository: st
     root, repository, number: pr.number, baseHead: pr.baseHead, head: pr.head,
   });
 }
+
+export function triageReady(backend: TriageBackend, root: string, repository: string, pr: TriageRevision) {
+  return backend.call<{ number: number; message: string }>('project_triage_ready', {
+    root, repository, number: pr.number, baseHead: pr.baseHead, head: pr.head,
+  });
+}
