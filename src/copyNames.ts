@@ -48,23 +48,6 @@ export function copiesUnderOriginals<T extends Mentionable>(people: readonly T[]
   return originals.flatMap((o) => [o, ...people.filter((p) => copyOriginalId(p.id) === o.id)]);
 }
 
-/** A "new copy" entry in the @ list: picking it writes `@<name>-<N>`, and the host starts the copy when it's sent. */
-export interface NewCopyPick { id: string; display_name: string; mention: string }
-
-/** The @ list with each copy under its original, plus a "new copy" entry after
- *  each agent's own copies only in work threads with copies on and while the
- *  agent is below the limit. */
-export function withNewCopyPicks<T extends Mentionable>(people: readonly T[], policy: CopyPolicy, work: boolean): Array<T | NewCopyPick> {
-  if (!work || !policy.enabled) return copiesUnderOriginals(people);
-  const out: Array<T | NewCopyPick> = [];
-  for (const original of people.filter((p) => !people.some((o) => o.id === copyOriginalId(p.id)))) {
-    out.push(original, ...people.filter((p) => copyOriginalId(p.id) === original.id));
-    const next = nextCopyNumber(original, people, policy.maxPerAgent);
-    if (next !== null) out.push({ id: `new-copy:${original.id}`, display_name: `${original.display_name} ${next} · new copy`, mention: `${mentionFor(original)}-${next}` });
-  }
-  return out;
-}
-
 /**
  * The original agent a mention like "thadious-2" asks a new copy of, when no
  * one answers to it yet, as the host reads it (agent_copies::requested_copy):

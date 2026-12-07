@@ -185,8 +185,7 @@ import { PhoneResets } from "./PhoneResets";
 import { resolveMessage, type MergedHit, type MessageTarget } from "../globalSearch";
 import { PhoneMore } from "./PhoneMore";
 import { placeToRestore, type ReadingPlace } from "./readingPlace";
-import { agentLabel, copiesUnderOriginals, copyOriginalId, withNewCopyPicks } from "../copyNames";
-import { useCopyPolicy } from "../useCopyPolicy";
+import { agentLabel, copiesUnderOriginals, copyOriginalId } from "../copyNames";
 
 const NO_ASKS: ThreadAsks = { questions: [], offer: null };
 /** Pictures shown lately, across threads, so swiping back doesn't fetch them again. */
@@ -1130,9 +1129,6 @@ export function PhoneApp() {
   const openKey = openPane ? threadKey(openPane, openHostId) : openId;
   const openPath = openPane?.executionPath ?? openPane?.mount ?? openWorkspace?.path ?? "";
   const openLink = linkOf(openHostId) ?? hostOf(openWorkspace);
-  // The open thread's machine decides whether the @ list offers new agent copies. Asked again each time
-  // it comes online, so a cold open or reconnect picks up the real setting.
-  const openCopies = useCopyPolicy(openLink?.status === "online" ? (phoneHost(openHostId)?.backend ?? null) : null);
   const cardHost = phoneHost(openHostId);
   const cardConnection = cardHost?.connection.get();
   const cardSession = cardConnection?.status.kind === "connected"
@@ -3545,7 +3541,7 @@ export function PhoneApp() {
             compaction={openRoom ? openRoom.compaction : null}
             approvals={openRoom ? openRoom.approvals : []}
             participants={viewingPending ? pendingAgents.map(toPerson) : openRoom ? openRoom.participants : []}
-            mentionPeople={!viewingPending && !openChat && openRoom ? withNewCopyPicks(openRoom.participants, openCopies, true) : undefined}
+            mentionPeople={!viewingPending && !openChat && openRoom ? copiesUnderOriginals(openRoom.participants) : undefined}
             toIds={openRoom && answerers?.paneId === openRoom.id ? answerers.ids : null}
             crewShut={viewingPending ? false : crewShut}
             chipStyle={chipStyle}
@@ -5566,13 +5562,18 @@ function ThreadView(props: {
         {picking && picking.picks.length > 0 && (
           <div className="ph-mentions composer-bots" data-chip-style={props.chipStyle ?? "classic"} role="listbox" aria-label="Mention an agent">
             {picking.picks.map((pick) => {
-              const who = pick.id === "all" ? null : person(pick.id);
               const isEveryone = pick.id === "all";
+              // A "new copy" pick is not on the roster yet, so its id is synthetic: the chip
+              // names the original and falls back to the pick's detail, never to that id.
+              const asked = pick.id.startsWith("new-copy:") ? pick.id.slice("new-copy:".length) : copyOriginalId(pick.id);
+              const live = isEveryone ? null : props.participants.find((participant) => participant.id === pick.id);
+              const who = live ?? (asked ? person(asked) : null);
+              const name = isEveryone ? "@everyone" : live ? live.display_name : pick.detail || pick.label;
               return (
                 // Keep the keyboard up: the box keeps focus while you pick.
                 <button key={pick.id} type="button" role="option" aria-selected="false" className={`ph-mention chip chip-name${isEveryone ? " ph-crew-control" : ""}`} style={who ? { "--who": who.look.color } as CSSProperties : undefined} onMouseDown={(event) => event.preventDefault()} onClick={() => choose(pick.handle)}>
                   {who ? <Avatar seed={who.look.seed} color={who.look.color} size="sm" /> : null}
-                  <span className="chip-label">{isEveryone ? "@everyone" : who ? who.display_name : "Everyone"}</span>
+                  <span className="chip-label">{name}</span>
                   <small className="chip-meta">{pick.label}</small>
                 </button>
               );

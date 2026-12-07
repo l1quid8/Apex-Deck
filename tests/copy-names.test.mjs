@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { agentLabel, copyPolicy, nextCopyNumber, withNewCopyPicks, copiesUnderOriginals } from "../src/copyNames.ts";
+import { agentLabel, copyPolicy, nextCopyNumber, copiesUnderOriginals, requestedCopyOriginal } from "../src/copyNames.ts";
 
 const people = [{ id: "agent-27620d68-aaaa", display_name: "Negron" }, { id: "forge", display_name: "Forge" }];
 
@@ -37,19 +37,21 @@ test("copies sit under their original", () => {
   const orphan = [{ id: "gone-copy2-a1b2c3", display_name: "Gone 2" }, crew[1]];
   assert.deepEqual(copiesUnderOriginals(orphan).map((p) => p.id), ["gone-copy2-a1b2c3", "forge"]);
 });
-test("the @ list offers a new copy after each family, only in work threads with copies on", () => {
-  const on = { enabled: true, maxPerAgent: 4 };
-  const picks = withNewCopyPicks(crew, on, true).map((p) => p.mention ?? p.id);
-  assert.deepEqual(picks, ["thadious", "thadious-copy2-a1b2c3", "thadious-3", "forge", "forge-2"]);
-  assert.equal(withNewCopyPicks(crew, on, true)[2].display_name, "Thadious 3 · new copy");
-  assert.deepEqual(withNewCopyPicks(crew, on, false), copiesUnderOriginals(crew), "talk-only chats");
-  assert.deepEqual(withNewCopyPicks(crew, { enabled: false, maxPerAgent: 4 }, true), copiesUnderOriginals(crew), "copies off");
-  assert.deepEqual(withNewCopyPicks(crew, { enabled: true, maxPerAgent: 1 }, true).map((p) => p.mention ?? p.id), ["thadious", "thadious-copy2-a1b2c3", "forge", "forge-2"]);
-  assert.doesNotThrow(() => withNewCopyPicks([{ id: "gone-copy2-a1b2c3", display_name: "Gone 2" }], on, true));
-  const copyFirst = [crew.find((p) => p.id === "thadious-copy2-a1b2c3"), crew.find((p) => p.id === "thadious")];
-  assert.deepEqual(withNewCopyPicks(copyFirst, on, true).map((p) => p.mention ?? p.id), ["thadious", "thadious-copy2-a1b2c3", "thadious-3"], "a copy listed before its original");
-  const scrambled = [{ id: "thadious", display_name: "Thadious" }, { id: "forge", display_name: "Forge" }, { id: "thadious-copy2-a1b2c3", display_name: "Thadious 2" }];
-  assert.deepEqual(withNewCopyPicks(scrambled, { enabled: false, maxPerAgent: 4 }, true).map((p) => p.id), ["thadious", "thadious-copy2-a1b2c3", "forge"], "copies stay under their original with copies off");
+test("the @ list offers only agents that are here, never an unstarted copy", () => {
+  // The @ menu is the live roster, so a copy that the host has not started has no entry.
+  const listed = copiesUnderOriginals(crew);
+  assert.deepEqual(listed.map((p) => p.id), ["thadious", "thadious-copy2-a1b2c3", "forge"]);
+  assert.equal(listed.some((p) => p.id.startsWith("new-copy:")), false, "no synthetic new-copy entries");
+  assert.equal(listed.some((p) => "mention" in p), false, "nothing writes a handle the roster does not have");
+  assert.deepEqual(copiesUnderOriginals(people).map((p) => p.id), ["agent-27620d68-aaaa", "forge"], "an agent with no copies lists alone");
+});
+test("typing a copy handle still asks for a new copy", () => {
+  // Hiding the picks must not break manual typing: the text is what asks for the copy.
+  assert.equal(requestedCopyOriginal("thadious-3", crew), "thadious");
+  assert.equal(requestedCopyOriginal("forge-2", crew), "forge");
+  assert.equal(requestedCopyOriginal("thadious-2", crew), null, "a copy that is here answers to its own handle");
+  assert.equal(requestedCopyOriginal("thadious", crew), null, "the original answers to its own handle");
+  assert.equal(requestedCopyOriginal("nobody-2", crew), null, "no such agent");
 });
 test("the copy setting falls back when missing or out of range", () => {
   assert.deepEqual(copyPolicy(null), { enabled: true, maxPerAgent: 4 });

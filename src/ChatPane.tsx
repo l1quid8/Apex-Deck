@@ -63,8 +63,7 @@ import { composerCopy, doingNow, elapsed, headLine, heardFrom, isCommandLine, qu
 import { botIdentity, mentionable, mentionFor, slug } from "./slug";
 import { copyRenamer, savedToAgents, type CopyOutcome, type CopyRename } from "./agentRenames";
 import { nameForModel, uniqueName } from "./quickAdd";
-import { agentLabel, copiesUnderOriginals, copyOriginalId, withNewCopyPicks } from "./copyNames";
-import { useCopyPolicy } from "./useCopyPolicy";
+import { agentLabel, copiesUnderOriginals, copyOriginalId } from "./copyNames";
 import { addInOrder, batchLabel, checkBatch, lineupText, MAX_NEW_BOTS, splitAdded } from "./batchAdd";
 import { Fragment, type CSSProperties, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
@@ -1761,9 +1760,9 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   };
   /** The ✕ on a copy: stop it if it is working and take it out. Its branch, pull request and folder stay. */
   const [dismissing, setDismissing] = useState<string | null>(null);
-  const copies = useCopyPolicy(profileMode ? null : backend);
-  // The @ list offers the next copy of each agent in work threads (Settings → Agent copies).
-  const mentionPeople = useMemo(() => withNewCopyPicks(participants, copies, !talkOnly && !profileMode), [participants, copies, talkOnly, profileMode]);
+  // The @ list offers only agents that are here: a copy shows up once the host starts it.
+  // Typing @name-2 still asks for a new copy (see requestedCopyOriginal).
+  const mentionPeople = useMemo(() => copiesUnderOriginals(participants), [participants]);
   const dismissCopy = async (p: ParticipantConfig) => {
     setDismissing(p.id);
     try { await backend.call("room_dismiss_agent_copy", { id: pane.id, participant: p.id }); }
