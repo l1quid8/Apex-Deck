@@ -75,3 +75,10 @@
 .ph-app a.ph-fin-safari-link { text-decoration: none; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--text); font-weight: 600; box-sizing: border-box; }
 .ph-fin-warn { padding: 10px 12px; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--line)); background: color-mix(in srgb, var(--amber) 10%, var(--panel)); color: var(--text); font-size: 13px; line-height: 1.45; }
 .ph-fin-danger strong { color: var(--red, #f87171); }
+
+/* Finance month stepper: ‹ November 2026 · $X spent › */
+.ph-fin-month { gap: 0; }
+.ph-fin-month-label { text-align: center; color: var(--text); }
+.ph-fin-month .ph-fin-month-step { margin: -8px 0; padding: 0 12px; }
+.ph-fin-month .ph-fin-month-step:disabled { opacity: 0.3; }
+.ph-fin-reversed { text-decoration: line-through; opacity: 0.6; }

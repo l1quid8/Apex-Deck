@@ -392,3 +392,19 @@ export function buildTransactionAgentPrompt(tx: FinanceTransaction, account?: Fi
   const status = tx.pending ? "pending" : "posted";
   return `Looking at this purchase — ${merchant} for ${amt} on ${tx.date}${where} (${tx.category}, ${status}): `;
 }
+
+/** Every month that has a transaction, newest first (`YYYY-MM`). */
+export function financeMonthKeys(transactions: FinanceTransaction[]): string[] {
+  const keys = new Set<string>();
+  for (const tx of transactions) {
+    if (/^\d{4}-\d{2}-/.test(tx.date)) keys.add(tx.date.slice(0, 7));
+  }
+  return [...keys].sort().reverse();
+}
+
+/** `2026-11` → `November 2026`. */
+export function formatFinanceMonth(month: string): string {
+  const [y, m] = month.split("-").map(Number);
+  if (!y || !m) return month;
+  return new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString("en-US", { month: "long", year: "numeric", timeZone: "UTC" });
+}

@@ -10,7 +10,9 @@ import {
   MASKED_AMOUNT,
   buildAccountAgentPrompt,
   buildTransactionAgentPrompt,
+  financeMonthKeys,
   financeTileSummary,
+  formatFinanceMonth,
   formatFinanceMoney,
   formatSharedNames,
   getCachedFinance,
@@ -19,6 +21,13 @@ import {
   refreshUsageIfStale,
   usageTileSummary,
 } from '../src/moreDataStore.ts';
+
+test('finance month helpers list months newest first and name them', () => {
+  const tx = (date) => ({ transactionId: date, itemId: 'i', accountId: 'a', name: 'x', amount: 1, currency: 'USD', date, pending: false, category: 'Food and drink' });
+  assert.deepEqual(financeMonthKeys([tx('2026-10-03'), tx('2026-12-01'), tx('2026-10-20'), tx('bad')]), ['2026-12', '2026-10']);
+  assert.equal(formatFinanceMonth('2026-11'), 'November 2026');
+  assert.equal(formatFinanceMonth('2026-01'), 'January 2026');
+});
 
 test('financeTileSummary stays strictly neutral and never exposes dollar balances', () => {
   assert.equal(financeTileSummary([]), 'Accounts and spending');
@@ -234,8 +243,15 @@ const uiFixture = `<div id="root"></div><script type="module">
       { category: 'Medical', amount: 210.00, count: 1 },
       { category: 'Food and drink', amount: 16.50, count: 1 },
     ],
+    months: [
+      { month: '2026-12', total: 226.50, categories: [{ category: 'Medical', amount: 210.00, count: 1 }, { category: 'Food and drink', amount: 16.50, count: 1 }] },
+      { month: '2026-11', total: 42.00, categories: [{ category: 'Entertainment', amount: 42.00, count: 1 }] },
+    ],
     transactions: [
       { transactionId: 'tx-1', itemId: 'item-1', accountId: 'acc-1', name: 'Coffee Roasters', merchantName: 'Coffee Roasters', amount: 16.50, currency: 'USD', date: '2026-12-05', pending: false, category: 'Food and drink' },
+      { transactionId: 'tx-nov-film', itemId: 'item-1', accountId: 'acc-1', name: 'Film Club', amount: 42.00, currency: 'USD', date: '2026-11-20', pending: false, category: 'Entertainment' },
+      { transactionId: 'tx-nov-return', itemId: 'item-1', accountId: 'acc-1', name: 'Returned card payment', amount: 1234.56, currency: 'USD', date: '2026-11-10', pending: false, category: 'Loan payments', reversed: true },
+      { transactionId: 'tx-nov-pay', itemId: 'item-1', accountId: 'acc-1', name: 'Autopay payment', amount: -1234.56, currency: 'USD', date: '2026-11-05', pending: false, category: 'Loan payments', reversed: true },
     ],
   };
 
@@ -421,6 +437,26 @@ async function uiScenario(url) {
     // Toggle eye button ON
     await run(() => document.querySelector('.ph-fin-toggle').click());
     await wait(() => document.body.innerText.includes('$410.25') && document.body.innerText.includes('$16.50'), 'amounts revealed');
+
+    // Month stepper: newest month first, step back to November, returned payment is marked, step forward again
+    assert.match(await run(() => document.querySelector('.ph-fin-month').innerText), /December 2026 · \$226\.50 spent/);
+    assert.equal(await run(() => document.body.innerText.includes('Film Club')), false, 'November purchases hidden while December is shown');
+    assert.equal(await run(() => document.querySelector('[aria-label="Next month"]').disabled), true, 'cannot step past the newest month');
+    await run(() => document.querySelector('[aria-label="Previous month"]').click());
+    await wait(() => document.querySelector('.ph-fin-month').innerText.includes('November 2026'), 'stepped back to November');
+    const novBody = await run(() => document.body.innerText);
+    assert.ok(novBody.includes('Film Club') && novBody.includes('Entertainment'), 'November purchases and categories shown');
+    assert.equal(novBody.includes('Coffee Roasters'), false, 'December purchases hidden in November');
+    assert.equal(novBody.includes('Medical'), false, 'December categories hidden in November');
+    assert.equal(await run(() => document.querySelectorAll('.ph-fin-reversed').length), 2, 'both halves of the returned payment are struck through');
+    assert.ok(novBody.includes('Returned'), 'returned payment labelled');
+    await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Autopay payment')).click());
+    await wait(() => document.querySelector('.ph-sheet'), 'returned payment sheet');
+    assert.match(await run(() => document.querySelector('.ph-sheet').innerText), /bank returned this payment/);
+    await run(() => [...document.querySelectorAll('.ph-sheet button')].find((b) => b.innerText === 'Cancel').click());
+    await wait(() => !document.querySelector('.ph-sheet'), 'sheet closed');
+    await run(() => document.querySelector('[aria-label="Next month"]').click());
+    await wait(() => document.querySelector('.ph-fin-month').innerText.includes('December 2026'), 'back to December');
 
     // Open purchase sheet: showBalances must persist!
     await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Coffee Roasters')).click());

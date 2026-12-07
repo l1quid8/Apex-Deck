@@ -6,7 +6,9 @@ import {
   buildTransactionAgentPrompt,
   cleanError,
   FINANCE_RPC_TIMEOUT_MS,
+  financeMonthKeys,
   formatFinanceMoney,
+  formatFinanceMonth,
   formatShortIsoDate,
   formatSyncAge,
   isCreditAccount,
@@ -16,7 +18,7 @@ import {
 } from "../moreDataStore";
 import type { PhoneHost } from "../phoneBackend";
 import type { FinanceAccount, FinanceItem, FinanceTransaction } from "../types";
-import { ChevronRight, Plus, RefreshCw } from "./icons";
+import { ChevronLeft, ChevronRight, Plus, RefreshCw } from "./icons";
 
 export interface FinanceHostLink {
   id: string;
@@ -173,6 +175,7 @@ export function PhoneFinance({
   const [macBrowserBaseline, setMacBrowserBaseline] = useState<MacBrowserBaseline | null>(null);
   const [sheet, setSheet] = useState<ActiveSheet>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [monthIdx, setMonthIdx] = useState(0);
 
   const activeHostId = activeHost?.machine.id ?? "";
   const backend = activeHost?.backend ?? null;
@@ -442,7 +445,17 @@ export function PhoneFinance({
         ? formatShortIsoDate(snapshot.spendToDate)
         : `${formatShortIsoDate(snapshot.spendFromDate)} to ${formatShortIsoDate(snapshot.spendToDate)}`
       : "";
-  const maxCategorySpend = Math.max(0.01, ...(snapshot?.categories.map((c) => c.amount) ?? [0.01]));
+  // Hosts that send `months` get a month-by-month view; older hosts keep the all-time list.
+  const monthView = Array.isArray(snapshot?.months);
+  const monthKeys = monthView ? financeMonthKeys(snapshot?.transactions ?? []) : [];
+  const shownMonthIdx = Math.min(monthIdx, Math.max(0, monthKeys.length - 1));
+  const shownMonth = monthKeys[shownMonthIdx];
+  const shownMonthSpend = shownMonth ? snapshot?.months?.find((m) => m.month === shownMonth) : undefined;
+  const shownCategories = monthView ? (shownMonthSpend?.categories ?? []) : (snapshot?.categories ?? []);
+  const shownTransactions = monthView
+    ? (snapshot?.transactions ?? []).filter((tx) => tx.date.startsWith(`${shownMonth}-`))
+    : (snapshot?.transactions ?? []).slice(0, 50);
+  const maxCategorySpend = Math.max(0.01, ...shownCategories.map((c) => c.amount));
   const accountById = new Map((snapshot?.accounts ?? []).map((a) => [a.accountId, a]));
 
   const pendingHostedCard = pendingHosted && pendingHosted.hostId === activeHost.machine.id && (
@@ -763,11 +776,39 @@ export function PhoneFinance({
             );
           })}
 
-          {snapshot.categories.length > 0 && (
+          {monthView && shownMonth && (
+            <div className="ph-section ph-fin-month" role="group" aria-label="Month">
+              <button
+                type="button"
+                className="ph-section-action ph-fin-month-step"
+                aria-label="Previous month"
+                disabled={shownMonthIdx >= monthKeys.length - 1}
+                onClick={() => setMonthIdx(shownMonthIdx + 1)}
+              >
+                <ChevronLeft size={16} />
+              </button>
+              <span className="ph-grow ph-fin-month-label">
+                {formatFinanceMonth(shownMonth)}
+                {" · "}
+                <b className="ph-fin-amt">{formatFinanceMoney(shownMonthSpend?.total ?? 0, "USD", showBalances)}</b> spent
+              </span>
+              <button
+                type="button"
+                className="ph-section-action ph-fin-month-step"
+                aria-label="Next month"
+                disabled={shownMonthIdx === 0}
+                onClick={() => setMonthIdx(shownMonthIdx - 1)}
+              >
+                <ChevronRight size={16} />
+              </button>
+            </div>
+          )}
+
+          {shownCategories.length > 0 && (
             <>
-              <div className="ph-section">Spending{spendWindow ? ` · ${spendWindow}` : ""}</div>
+              {!monthView && <div className="ph-section">Spending{spendWindow ? ` · ${spendWindow}` : ""}</div>}
               <div className="ph-card ph-meters" role="group" aria-label="Spending by category">
-                {snapshot.categories.map((cat) => {
+                {shownCategories.map((cat) => {
                   const widthPct = Math.max(4, Math.min(100, Math.round((cat.amount / maxCategorySpend) * 100)));
                   return (
                     <div key={cat.category} className="ph-meter">
@@ -785,11 +826,11 @@ export function PhoneFinance({
             </>
           )}
 
-          {snapshot.transactions.length > 0 && (
+          {shownTransactions.length > 0 && (
             <>
-              <div className="ph-section">Recent</div>
+              <div className="ph-section">{monthView ? "Transactions" : "Recent"}</div>
               <div className="ph-list">
-                {snapshot.transactions.slice(0, 50).map((tx) => (
+                {shownTransactions.map((tx) => (
                   <button
                     key={tx.transactionId}
                     type="button"
@@ -801,9 +842,10 @@ export function PhoneFinance({
                       <small>
                         {tx.category} · {formatShortIsoDate(tx.date)}
                         {tx.pending ? " · Pending" : ""}
+                        {tx.reversed ? " · Returned" : ""}
                       </small>
                     </span>
-                    <span className="ph-srow-value ph-fin-amt">
+                    <span className={`ph-srow-value ph-fin-amt${tx.reversed ? " ph-fin-reversed" : ""}`}>
                       {formatFinanceMoney(tx.amount, tx.currency, showBalances, { signedPurchase: true })}
                     </span>
                     <ChevronRight size={16} />
@@ -931,6 +973,13 @@ export function PhoneFinance({
                   {acc ? ` · ${accountTitleWithMask(acc)}` : ""}
                 </p>
                 <p className="ph-sheet-text">{tx.category} · {tx.pending ? "Pending" : "Posted"}</p>
+                {tx.reversed && (
+                  <p className="ph-sheet-text ph-amber">
+                    {tx.amount < 0
+                      ? "The bank returned this payment, so it did not count."
+                      : "This returns an earlier payment that did not go through."}
+                  </p>
+                )}
                 <div className="ph-wt-sheet-list">
                   {onAskAgent && (
                     <button
