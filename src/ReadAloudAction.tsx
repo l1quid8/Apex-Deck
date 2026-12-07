@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { readResponseAloud } from './voice/coordinator.ts';
 
-/** Read one assistant message with the local Kokoro voice selected in Settings. */
+/** Read one assistant message aloud: the Mac app uses the Kokoro voice from Settings; the phone uses its machine's Kokoro voice, else the iPhone voice. */
 export function ReadAloudAction({ text }: { text: string }) {
   const [speaking, setSpeaking] = useState(false);
   const [error, setError] = useState('');

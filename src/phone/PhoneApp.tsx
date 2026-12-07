@@ -18,6 +18,7 @@ import { exportFileName, exportJson, exportMarkdown, type ThreadExport } from ".
 import { shareThreadFile } from "./threadShare";
 import { discardAlfredTextDraftsForMachine, moveAlfredDraftMachine, rememberAlfredDraftHost } from "./alfredTextDraft";
 import { createPhoneVoice, type PhoneVoice } from './phoneVoice.ts';
+import { setMachineReader } from '../voice/coordinator.ts';
 import { PhoneInterruptedWorkReply, PhoneParticipantHold, type PhoneHoldAction } from "./PhoneParticipantHold";
 import { interruptedWorkReplies } from "../workParticipantHolds";
 import { postFromPhone } from './phonePost.ts';
@@ -1666,6 +1667,15 @@ export function PhoneApp() {
   }, [tab, alfredCallVisible, alfredHostRoute, alfredRoomId, phoneVoice]);
   useEffect(()=>{const left=()=>{if(document.hidden)phoneVoice.leftScreen();};document.addEventListener('visibilitychange',left);return()=>{document.removeEventListener('visibilitychange',left);phoneVoice.leftScreen();};},[phoneVoice]);
   useEffect(()=>{if(openPane&&openHostId)phoneVoice.threadOpened(openHostId,openPane.id);},[openPane?.id,openHostId]);
+  // Read aloud speaks with the Kokoro voice of the machine behind the chat on screen.
+  const readAloudTarget = useRef<{ hostId: string; roomId: string } | null>(null);
+  readAloudTarget.current = tab === "alfred"
+    ? (alfredHostRoute && alfredRoomId ? { hostId: alfredHostRoute, roomId: alfredRoomId } : null)
+    : (openHostId && openPane ? { hostId: openHostId, roomId: openPane.id } : null);
+  useEffect(() => setMachineReader((text, onPlay) => {
+    const target = readAloudTarget.current;
+    return target ? phoneVoice.readAloud(target.hostId, target.roomId, text, onPlay) : null;
+  }), [phoneVoice]);
   // Connection log: when the app leaves sight and comes back.
   useEffect(() => {
     const trace = phoneTrace();

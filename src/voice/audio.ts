@@ -178,9 +178,12 @@ export async function openVoiceAudio(
     throw e;
   }
 }
-/** Plays one finished voice sample through the speakers. Never opens the mic. */
-export function playVoiceSample(pcm: Int16Array, sampleRate: number) {
-  const context = new AudioContext({ sampleRate });
+/**
+ * Plays one finished voice sample through the speakers. Never opens the mic.
+ * `shared` is a context the caller opened during a tap (iOS only starts audio then); it stays open.
+ */
+export function playVoiceSample(pcm: Int16Array, sampleRate: number, shared?: AudioContext) {
+  const context = shared ?? new AudioContext({ sampleRate });
   let stopped = false;
   let source: AudioBufferSourceNode | undefined;
   let complete: () => void = () => {};
@@ -198,7 +201,7 @@ export function playVoiceSample(pcm: Int16Array, sampleRate: number) {
       if (!stopped) source!.start();
     }).catch(reject);
   }).finally(async () => {
-    await context.close();
+    if (!shared) await context.close();
   });
   return {
     done,
