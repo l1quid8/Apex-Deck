@@ -116,6 +116,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         assert.deepEqual(await run(()=>[...document.querySelectorAll('.admin-notes')].map(n=>[n.closest('article').classList.contains('assistant')?'reply':'yours',n.textContent])),[['reply','Listed assistants · Listed schedules']],'Alfred actions sit once under his reply, not in your message');
         await run(()=>{const a=window.fixture.personal.assistant;a.messages=a.messages.filter(m=>m.role==='human');window.fixture.render();});
         await wait(()=>!!document.querySelector('.admin-notes')?.closest('article.human'));
+        assert.equal(await run(()=>!!document.querySelector('.admin-notes').closest('.assistant-chat-message')),false,'notes waiting under your message sit outside your bubble');
         await run(()=>{const a=window.fixture.personal.assistant;a.messages=window.fixture.saved.messages;a.adminReceipts=window.fixture.saved.receipts;window.fixture.render();});
         await wait(()=>!document.querySelector('.admin-notes'));
         await run(()=>document.querySelector('[aria-label="TL;DR mode"]').click());

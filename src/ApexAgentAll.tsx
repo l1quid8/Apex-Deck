@@ -1155,7 +1155,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
             {item.role === 'human' && activeDesktopWork && activeDesktopWork.eventId === item.eventId &&
               !assistant?.messages.some(m => m.role === 'assistant' && m.eventId === item.eventId) &&
               <small role="status">{activeDesktopWork.label}</small>}
-            {adminNotes && !(phone && item.role === 'assistant' && eventId && (item.stepCount ?? 0) > 0 && personal?.readSteps) && <div className="dot-actions admin-notes">
+            {adminNotes && item.role !== 'human' && !(phone && item.role === 'assistant' && eventId && (item.stepCount ?? 0) > 0 && personal?.readSteps) && <div className="dot-actions admin-notes">
               <span>{adminNotes.label}</span>{adminNotes.buttons}
             </div>}
             {item.role !== 'human' && shipOffers.offers.filter(offer => offer.messageId === item.id).map(offer => <ShipOfferCard key={offer.pr} offer={offer} lane={personal!} refresh={shipOffers.refresh} />)}
@@ -1172,8 +1172,10 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           const personalActions = (item.role === 'human' || item.role === 'assistant') ? <ApexAgentMessageActions compact={phone} mine={item.role === 'human'} text={item.text} at={item.at} stateKey={messageStateKey(assistant!.hostId, PERSONAL, item.id)} onRetry={item.role === 'assistant' ? () => personal!.send(retryMessageText(item.text)) : undefined} onRevert={item.role === 'human' ? () => restoreMessage(PERSONAL, item.text) : undefined} reactions={item.reactions} disabled={busy || !!personal?.offline} onReply={!attachmentLane || attachmentLane === PERSONAL ? () => {
             addReplyQuote({ messageId: item.id, author: item.role === 'human' ? 'You' : personal!.name, text: item.text, laneId: PERSONAL });
           } : undefined} onToggleReaction={onReact ? (emoji, enabled) => run(() => onReact(PERSONAL, item.id, emoji, enabled)) : undefined} /> : null;
+          // Before Alfred replies, his notes wait under your message, outside your bubble.
+          const pendingNotes = item.role === 'human' && adminNotes ? <div className="dot-actions admin-notes"><span>{adminNotes.label}</span>{adminNotes.buttons}</div> : null;
           const row=personalActions
-            ? <article className={`apex-agent-message-row ${message.role}`} key={`${workspaceId}:${message.id}`}><div className={personalBubble}>{personalBody}</div>{personalActions}</article>
+            ? <article className={`apex-agent-message-row ${message.role}`} key={`${workspaceId}:${message.id}`}><div className={personalBubble}>{personalBody}</div>{personalActions}{pendingNotes}</article>
             : <article className={personalBubble} key={`${workspaceId}:${message.id}`}>{personalBody}</article>;
           return embedded || phoneTab ? <div className="assistant-entry-group" key={`${workspaceId}:${message.id}`} data-message-id={message.id}>
             {dayDivider(entryIndex, item.at)}
