@@ -126,6 +126,10 @@ test('the window is locked down and closes itself on completion', async () => {
 
   // Plaid redirects to the completion address: stopped, window closed, completed.
   assert.equal(c.navigate('will-redirect', 'apexdeck-bank://link-complete?status=exit'), true);
+  // Teardown waits until Electron's hook has returned.
+  assert.equal(win.isDestroyed(), false, 'not closed inside the navigation hook');
+  // A second completion event before teardown is ignored.
+  assert.equal(c.navigate('will-navigate', 'apexdeck-bank://LINK-COMPLETE'), true);
   assert.deepEqual(await pending, { outcome: 'completed' });
   assert.ok(win.isDestroyed());
   assert.equal(ses.cleared, 1);
@@ -174,7 +178,28 @@ test('bank popups get the same lock-down, are capped, and close with the window'
   assert.deepEqual(pc.openHandler({ url: 'chrome://settings' }), { action: 'deny' });
   // The completion address inside a popup finishes too, and everything closes.
   assert.equal(pc.navigate('will-navigate', 'apexdeck-bank://link-complete'), true);
+  assert.ok(!popups[0].isDestroyed(), 'popup not destroyed inside its own navigation hook');
   assert.deepEqual(await pending, { outcome: 'completed' });
   assert.ok(popups.every((p) => p.isDestroyed()));
   assert.ok(win.isDestroyed());
+});
+
+test('closing the sign-in window by hand also closes its open bank popups', async () => {
+  const stub = stubElectron();
+  const signIn = createBankSignIn({ electron: stub.electron, randomId: () => 'm' });
+  const pending = signIn.open(URL_OK, null);
+  const [win] = stub.windows;
+  const child = new stub.electron.BrowserWindow({});
+  win.webContents.emit('did-create-window', child);
+  win.close();
+  assert.deepEqual(await pending, { outcome: 'cancelled' });
+  assert.ok(child.isDestroyed(), 'popup closed with the window');
+  assert.equal(signIn.isOpen(), false);
+});
+
+test('the completion address matches case-insensitively on the host only', () => {
+  assert.ok(isCompletionUrl('apexdeck-bank://LINK-COMPLETE?x=1'));
+  assert.ok(isCompletionUrl('apexdeck-bank://link-complete/'));
+  assert.ok(!isCompletionUrl('apexdeck-bank://link-complete/other'));
+  assert.ok(!isCompletionUrl('apexdeck-bank://link-completed'));
 });

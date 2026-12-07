@@ -51,7 +51,8 @@ final class ApexBankSignInPlugin: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticati
                     self?.active = nil
                     // Plaid comes back here both when sign-in finishes and when the person exits;
                     // the web code asks the daemon which. A dismissed sheet is a cancel.
-                    let done = callback?.host?.lowercased() == Self.callbackHost
+                    let path = callback?.path ?? ""
+                    let done = callback?.host?.lowercased() == Self.callbackHost && (path.isEmpty || path == "/")
                     call.resolve(["outcome": done ? "completed" : "cancelled"])
                 }
             }

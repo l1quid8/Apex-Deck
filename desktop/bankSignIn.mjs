@@ -31,7 +31,7 @@ export function isPlaidSignInUrl(url) {
 /** Plaid finished (or the person exited Link): `apexdeck-bank://link-complete`, any query. */
 export function isCompletionUrl(url) {
   const u = parse(url);
-  return !!u && u.protocol === COMPLETION_SCHEME && u.host === COMPLETION_HOST && (u.pathname === '' || u.pathname === '/');
+  return !!u && u.protocol === COMPLETION_SCHEME && u.host.toLowerCase() === COMPLETION_HOST && (u.pathname === '' || u.pathname === '/');
 }
 
 /** Pages the window and its popups may move to: any https site (banks), nothing else. */
@@ -100,12 +100,19 @@ export function createBankSignIn({ electron, randomId }) {
     return new Promise((resolve) => {
       const popups = new Set();
       let outcome = null;
+      const closePopups = () => {
+        for (const child of [...popups]) if (!child.isDestroyed()) child.destroy();
+        popups.clear();
+      };
+      // Called from inside navigation hooks: record the outcome now (later events are
+      // ignored) but tear windows down on the next tick, after Electron's hook returns.
       const finish = (result) => {
         if (outcome) return;
         outcome = result;
-        for (const child of popups) if (!child.isDestroyed()) child.destroy();
-        popups.clear();
-        if (!win.isDestroyed()) win.close();
+        setImmediate(() => {
+          closePopups();
+          if (!win.isDestroyed()) win.close();
+        });
       };
 
       const guard = (contents) => {
@@ -160,6 +167,7 @@ export function createBankSignIn({ electron, randomId }) {
       win.once('ready-to-show', () => { if (!win.isDestroyed()) win.show(); });
       win.on('closed', () => {
         if (active?.win === win) active = null;
+        closePopups();
         // In memory already; clearing drops anything left before the partition is gone.
         Promise.resolve(ses.clearStorageData?.()).catch(() => {});
         Promise.resolve(ses.clearCache?.()).catch(() => {});
