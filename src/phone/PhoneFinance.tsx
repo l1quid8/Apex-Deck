@@ -175,7 +175,7 @@ export function PhoneFinance({
   const [macBrowserBaseline, setMacBrowserBaseline] = useState<MacBrowserBaseline | null>(null);
   const [sheet, setSheet] = useState<ActiveSheet>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [monthIdx, setMonthIdx] = useState(0);
+  const [selectedMonth, setSelectedMonth] = useState<string | null>(null);
 
   const activeHostId = activeHost?.machine.id ?? "";
   const backend = activeHost?.backend ?? null;
@@ -183,6 +183,7 @@ export function PhoneFinance({
   useEffect(() => {
     setPendingHosted((cur) => (cur && cur.hostId !== activeHostId ? null : cur));
     setMacBrowserBaseline((cur) => (cur && cur.hostId !== activeHostId ? null : cur));
+    setSelectedMonth(null);
   }, [activeHostId]);
 
   useEffect(() => {
@@ -448,7 +449,9 @@ export function PhoneFinance({
   // Hosts that send `months` get a month-by-month view; older hosts keep the all-time list.
   const monthView = Array.isArray(snapshot?.months);
   const monthKeys = monthView ? financeMonthKeys(snapshot?.transactions ?? []) : [];
-  const shownMonthIdx = Math.min(monthIdx, Math.max(0, monthKeys.length - 1));
+  // Track the month by key, not position, so a sync that adds a newer month keeps you where you were.
+  const selectedMonthIdx = selectedMonth ? monthKeys.indexOf(selectedMonth) : -1;
+  const shownMonthIdx = selectedMonthIdx >= 0 ? selectedMonthIdx : 0;
   const shownMonth = monthKeys[shownMonthIdx];
   const shownMonthSpend = shownMonth ? snapshot?.months?.find((m) => m.month === shownMonth) : undefined;
   const shownCategories = monthView ? (shownMonthSpend?.categories ?? []) : (snapshot?.categories ?? []);
@@ -783,7 +786,7 @@ export function PhoneFinance({
                 className="ph-section-action ph-fin-month-step"
                 aria-label="Previous month"
                 disabled={shownMonthIdx >= monthKeys.length - 1}
-                onClick={() => setMonthIdx(shownMonthIdx + 1)}
+                onClick={() => setSelectedMonth(monthKeys[shownMonthIdx + 1] ?? null)}
               >
                 <ChevronLeft size={16} />
               </button>
@@ -797,7 +800,7 @@ export function PhoneFinance({
                 className="ph-section-action ph-fin-month-step"
                 aria-label="Next month"
                 disabled={shownMonthIdx === 0}
-                onClick={() => setMonthIdx(shownMonthIdx - 1)}
+                onClick={() => setSelectedMonth(monthKeys[shownMonthIdx - 1] ?? null)}
               >
                 <ChevronRight size={16} />
               </button>

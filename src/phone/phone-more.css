@@ -79,6 +79,7 @@
 /* Finance month stepper: ‹ November 2026 · $X spent › */
 .ph-fin-month { gap: 0; }
 .ph-fin-month-label { text-align: center; color: var(--text); }
-.ph-fin-month .ph-fin-month-step { margin: -8px 0; padding: 0 12px; }
-.ph-fin-month .ph-fin-month-step:disabled { opacity: 0.3; }
+/* Doubled class beats phone.css `.ph-section-action.ph-section-action`, which loads later. */
+.ph-fin-month .ph-fin-month-step.ph-fin-month-step { margin: -8px 0; padding: 0 12px; }
+.ph-fin-month .ph-fin-month-step.ph-fin-month-step:disabled { opacity: 0.3; }
 .ph-fin-reversed { text-decoration: line-through; opacity: 0.6; }

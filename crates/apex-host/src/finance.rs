@@ -13,7 +13,7 @@
 //! - `HostEvent::FinanceChanged {}` is payload-free so financial amounts and merchants
 //!   never enter daemon broadcast replay buffers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -512,12 +512,25 @@ fn cents(amount: f64) -> i64 {
 /// "Loan payments" charge on the same card a few days later. Neither row is a
 /// payment that happened, so both are flagged. Each payment pairs at most once,
 /// with the latest matching payment on or before the return, within 30 days.
-fn mark_returned_payments(transactions: &mut [FinanceTransaction]) {
+///
+/// Only credit accounts are paired: on a checking account Plaid's signs are
+/// flipped (a payment out is positive), so the same rule would pair a refund
+/// with a successful retry.
+fn mark_returned_payments(transactions: &mut [FinanceTransaction], accounts: &[FinanceAccount]) {
     let loan = format_plaid_category("LOAN_PAYMENTS");
+    let credit: HashSet<&str> = accounts
+        .iter()
+        .filter(|a| a.kind.eq_ignore_ascii_case("credit"))
+        .map(|a| a.account_id.as_str())
+        .collect();
     let mut returns: Vec<usize> = (0..transactions.len())
         .filter(|&i| {
             let tx = &transactions[i];
-            tx.category == loan && tx.amount > 0.0 && tx.amount.is_finite() && !tx.pending
+            tx.category == loan
+                && credit.contains(tx.account_id.as_str())
+                && tx.amount > 0.0
+                && tx.amount.is_finite()
+                && !tx.pending
         })
         .collect();
     returns.sort_by(|&a, &b| transactions[a].date.cmp(&transactions[b].date));
@@ -531,6 +544,8 @@ fn mark_returned_payments(transactions: &mut [FinanceTransaction]) {
             .filter(|&i| {
                 let tx = &transactions[i];
                 !tx.reversed
+                    && !tx.pending
+                    && tx.amount.is_finite()
                     && tx.category == loan
                     && tx.account_id == ret_account
                     && tx.amount < 0.0
@@ -551,8 +566,10 @@ fn mark_returned_payments(transactions: &mut [FinanceTransaction]) {
 fn compute_monthly_spending(transactions: &[FinanceTransaction]) -> Vec<FinanceMonthSpend> {
     let mut by_month: BTreeMap<String, Vec<FinanceTransaction>> = BTreeMap::new();
     for tx in transactions {
-        if tx.date.len() >= 7 {
-            by_month.entry(tx.date[..7].to_string()).or_default().push(tx.clone());
+        if iso_day_number(&tx.date).is_some() {
+            if let Some(month) = tx.date.get(..7) {
+                by_month.entry(month.to_string()).or_default().push(tx.clone());
+            }
         }
     }
     by_month
@@ -893,7 +910,7 @@ impl Finance {
         let client_id_hint = creds.as_ref().map(|(cid, _)| client_id_hint_for(cid));
 
         let mut state = self.state.lock().unwrap().clone();
-        mark_returned_payments(&mut state.transactions);
+        mark_returned_payments(&mut state.transactions, &state.accounts);
         let last_synced_at = state
             .items
             .iter()
@@ -1892,6 +1909,27 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    fn ledger_account(id: &str, kind: &str) -> FinanceAccount {
+        FinanceAccount {
+            account_id: id.into(),
+            item_id: "item".into(),
+            institution_name: "Test Bank".into(),
+            name: id.into(),
+            official_name: None,
+            mask: None,
+            kind: kind.into(),
+            subtype: None,
+            current_balance: None,
+            available_balance: None,
+            limit: None,
+            currency: "USD".into(),
+        }
+    }
+
+    fn credit_cards() -> Vec<FinanceAccount> {
+        vec![ledger_account("card-a", "credit"), ledger_account("card-b", "credit")]
+    }
+
     fn ledger_tx(id: &str, account: &str, date: &str, amount: f64, category: &str) -> FinanceTransaction {
         FinanceTransaction {
             transaction_id: id.into(),
@@ -1926,7 +1964,7 @@ mod tests {
             ledger_tx("pay-later", "card-a", "2026-11-24", -50.00, "Loan payments"),
             ledger_tx("coffee", "card-a", "2026-11-07", 4.50, "Food and drink"),
         ];
-        mark_returned_payments(&mut txs);
+        mark_returned_payments(&mut txs, &credit_cards());
         let reversed: Vec<&str> = txs.iter().filter(|t| t.reversed).map(|t| t.transaction_id.as_str()).collect();
         assert_eq!(reversed, vec!["pay-bounced", "returned"]);
     }
@@ -1937,8 +1975,34 @@ mod tests {
             ledger_tx("old-pay", "card-a", "2026-09-01", -80.00, "Loan payments"),
             ledger_tx("returned", "card-a", "2026-11-10", 80.00, "Loan payments"),
         ];
-        mark_returned_payments(&mut txs);
+        mark_returned_payments(&mut txs, &credit_cards());
         assert!(txs.iter().all(|t| !t.reversed));
+    }
+
+    #[test]
+    fn checking_accounts_are_never_paired() {
+        // On checking, Plaid's signs flip: payment out +X, bounce credit -X, retry +X.
+        let mut txs = vec![
+            ledger_tx("pay-bounced", "checking", "2026-11-05", 500.00, "Loan payments"),
+            ledger_tx("bounce-credit", "checking", "2026-11-08", -500.00, "Loan payments"),
+            ledger_tx("retry", "checking", "2026-11-12", 500.00, "Loan payments"),
+        ];
+        mark_returned_payments(&mut txs, &[ledger_account("checking", "depository")]);
+        assert!(txs.iter().all(|t| !t.reversed));
+    }
+
+    #[test]
+    fn a_pending_retry_does_not_take_the_posted_payments_place() {
+        let mut retry = ledger_tx("retry-pending", "card-a", "2026-11-10", -250.00, "Loan payments");
+        retry.pending = true;
+        let mut txs = vec![
+            ledger_tx("pay-bounced", "card-a", "2026-11-05", -250.00, "Loan payments"),
+            ledger_tx("returned", "card-a", "2026-11-10", 250.00, "Loan payments"),
+            retry,
+        ];
+        mark_returned_payments(&mut txs, &credit_cards());
+        let reversed: Vec<&str> = txs.iter().filter(|t| t.reversed).map(|t| t.transaction_id.as_str()).collect();
+        assert_eq!(reversed, vec!["pay-bounced", "returned"]);
     }
 
     #[test]

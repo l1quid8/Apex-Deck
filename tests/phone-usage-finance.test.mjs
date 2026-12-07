@@ -174,6 +174,9 @@ const uiFixture = `<div id="root"></div><script type="module">
   import { PhoneUsage } from '/src/phone/PhoneUsage.tsx';
   import { PhoneFinance } from '/src/phone/PhoneFinance.tsx';
   import { PlaidSettingsCard } from '/src/SettingsPage.tsx';
+  // Same order as src/phone/main.tsx: phone-more.css (via the screens) loads before phone.css.
+  import '/src/phone/phone-more.css';
+  import '/src/phone/phone.css';
 
   window.events = [];
   window.agentDrafts = [];
@@ -442,6 +445,11 @@ async function uiScenario(url) {
     assert.match(await run(() => document.querySelector('.ph-fin-month').innerText), /December 2026 · \$226\.50 spent/);
     assert.equal(await run(() => document.body.innerText.includes('Film Club')), false, 'November purchases hidden while December is shown');
     assert.equal(await run(() => document.querySelector('[aria-label="Next month"]').disabled), true, 'cannot step past the newest month');
+    assert.deepEqual(
+      await run(() => { const cs = getComputedStyle(document.querySelector('[aria-label="Previous month"]')); return [cs.marginLeft, cs.marginRight, cs.paddingLeft]; }),
+      ['0px', '0px', '12px'],
+      'month arrows keep their own spacing after phone.css loads',
+    );
     await run(() => document.querySelector('[aria-label="Previous month"]').click());
     await wait(() => document.querySelector('.ph-fin-month').innerText.includes('November 2026'), 'stepped back to November');
     const novBody = await run(() => document.body.innerText);
