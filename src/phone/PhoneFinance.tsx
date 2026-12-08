@@ -28,8 +28,8 @@ export interface FinanceHostLink {
   status: "online" | "offline" | "connecting";
 }
 
-/** Sheets mount on the app frame, like the call sheet. Inside the scrolling page the tab bar draws over them. */
-const overTabBar = (sheet: ReactNode) => createPortal(sheet, document.querySelector(".ph-app") ?? document.body);
+/** Sheets mount on the phone frame, beside the tab bar. Inside the scrolling page the tab bar draws over them. */
+const overTabBar = (sheet: ReactNode) => createPortal(sheet, document.querySelector(".ph-app .phone-frame") ?? document.querySelector(".ph-app") ?? document.body);
 
 type ActiveSheet =
   | { kind: "account"; account: FinanceAccount }
