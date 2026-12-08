@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   accountKindWords,
@@ -174,6 +174,24 @@ function FinanceSheet({
   onClose: () => void;
   children: ReactNode;
 }) {
+  const sheetRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    sheetRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !locked) {
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [locked]);
+
   return overTabBar(
     <div
       className="ph-sheet-back"
@@ -181,7 +199,7 @@ function FinanceSheet({
         if (e.target === e.currentTarget && !locked) onClose();
       }}
     >
-      <div className="ph-sheet" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1}>
+      <div ref={sheetRef} className="ph-sheet" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1}>
         <div className="ph-handle" />
         <div className="ph-sheet-title">
           <h3>{title}</h3>
@@ -292,17 +310,6 @@ export function PhoneFinance({
   useEffect(() => {
     setShowAllCategories(false);
   }, [selectedMonth]);
-
-  useEffect(() => {
-    if (!sheet) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && busy !== "unlinking") {
-        setSheet(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [sheet, busy]);
 
   useEffect(() => {
     if (busy !== "saving-keys") {
@@ -1464,7 +1471,7 @@ export function PhoneFinance({
               <b className={`ph-fin-amt${tx.reversed ? " ph-fin-reversed" : ""}${showBalances && isMoneyIn ? " ph-fin-in" : ""}`}>
                 {amtText}
               </b>
-              {tx.reversed ? " returned" : isMoneyIn ? " received" : ""}
+              {tx.reversed ? " returned" : showBalances && isMoneyIn ? " received" : ""}
             </p>
             {tx.reversed && (
               <p className="ph-sheet-text">

@@ -477,10 +477,27 @@ async function uiScenario(url) {
     assert.ok(maskedBody.includes('Synced '), 'synced timestamp shown');
     assert.equal(await run(() => document.querySelectorAll('.ph-fin-in').length), 0, 'masked mode does not leak green money-in color');
 
+    // Open a refund's detail sheet while balances are hidden: must not leak "received" or money-in color
+    await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Hardware Depot refund')).click());
+    await wait(() => document.querySelector('.ph-sheet'), 'refund sheet in masked mode');
+    const maskedRefundSheet = await run(() => document.querySelector('.ph-sheet').innerText);
+    assert.ok(maskedRefundSheet.includes('••••'), 'refund sheet masks amount when hidden');
+    assert.equal(maskedRefundSheet.includes('$'), false, 'refund sheet exposes no dollar sign when hidden');
+    assert.equal(/\breceived\b/i.test(maskedRefundSheet), false, 'refund sheet does not leak "received" when balances are hidden');
+    assert.equal(await run(() => document.querySelectorAll('.ph-sheet .ph-fin-in').length), 0, 'refund sheet hides green money-in class when masked');
+    assert.equal(await run(() => document.activeElement === document.querySelector('.ph-sheet')), true, 'opening a sheet moves focus into the dialog');
+    await run(() => document.querySelector('.ph-sheet [aria-label="Close"]').click());
+    await wait(() => !document.querySelector('.ph-sheet'), 'masked refund sheet closed');
+
     // Toggle eye button ON
     await run(() => document.querySelector('.ph-fin-toggle').click());
     await wait(() => document.body.innerText.includes('$535.75') && document.body.innerText.includes('$226.50') && document.body.innerText.includes('$16.50'), 'Overview amounts revealed');
     assert.ok(await run(() => document.querySelector('.ph-fin-in')?.innerText.includes('+$18.61')), 'refund shown in green with +');
+    await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Hardware Depot refund')).click());
+    await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('+$18.61'), 'refund sheet in revealed mode');
+    assert.match(await run(() => document.querySelector('.ph-sheet').innerText), /\+\$18\.61 received/, 'refund sheet shows "received" once balances are revealed');
+    await run(() => document.querySelector('.ph-sheet [aria-label="Close"]').click());
+    await wait(() => !document.querySelector('.ph-sheet'), 'revealed refund sheet closed');
 
     // Month stepper on Overview Spending card: newest month first, step back to November, step forward again
     assert.match(await run(() => document.querySelector('.ph-fin-spend').innerText), /December 2026[\s\S]*\$226\.50 spent/);
