@@ -88,5 +88,26 @@ fn exit(result: Result<(), String>) -> ! {
     };
     // After the last message, so it is copied out before the process ends.
     crate::log_time::flush();
-    std::process::exit(code);
+    leave(code)
+}
+
+#[cfg(not(windows))]
+fn leave(code: i32) -> ! {
+    std::process::exit(code)
+}
+
+/// End the process without running this thread's thread-local destructors.
+/// `ExitProcess` stops every other thread wherever it is and then runs them.
+/// The log subscriber's per-thread registration takes a lock in its
+/// destructor (sharded-slab's thread id list), so a runtime thread stopped
+/// while it held that lock left the daemon waiting on it forever.
+#[cfg(windows)]
+fn leave(code: i32) -> ! {
+    use std::io::Write;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: ends this process; the pseudo-handle needs no closing.
+    unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+    std::process::exit(code)
 }
