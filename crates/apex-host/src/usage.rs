@@ -171,7 +171,29 @@ pub(crate) fn group_profiles(profiles: &[ParticipantConfig]) -> GroupedReads {
     GroupedReads { agent_reads: agents, api_reads: apis }
 }
 
-/// Merge entries of the same `AgentTool` when they report identical quota windows
+/// Two readings of one window can differ this much: a provider's reset time lands
+/// either side of a second boundary from one read to the next.
+const SAME_RESET_SECS: u64 = 60;
+/// Each model's reading is cached on its own, so one can be up to a minute older
+/// than another while agents are spending the plan.
+const SAME_METER_POINTS: u32 = 2;
+
+/// True when two sets of windows are readings of the same plan, taken moments apart.
+fn same_plan(a: &[PlanWindow], b: &[PlanWindow]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.name == b.name
+                && a.window_minutes == b.window_minutes
+                && a.used_percent.abs_diff(b.used_percent) <= SAME_METER_POINTS
+                && match (a.resets_at, b.resets_at) {
+                    (Some(a), Some(b)) => a.abs_diff(b) <= SAME_RESET_SECS,
+                    (None, None) => true,
+                    _ => false,
+                }
+        })
+}
+
+/// Merge entries of the same `AgentTool` when they report the same quota windows
 /// (the common case for Claude and Codex where all models on the account share one plan),
 /// while keeping genuinely distinct per-model quota groups separate.
 pub(crate) fn merge_provider_entries(raw: Vec<(AgentTool, Option<String>, Vec<String>, Option<PlanUsage>)>) -> Vec<UsageProviderEntry> {
@@ -182,7 +204,12 @@ pub(crate) fn merge_provider_entries(raw: Vec<(AgentTool, Option<String>, Vec<St
         let credits = plan.and_then(|p| p.reset_credits);
         let bucket = by_tool.entry(provider_order(tool)).or_default();
 
-        if let Some(same) = bucket.iter_mut().find(|entry| entry.windows == windows) {
+        if let Some(same) = bucket.iter_mut().find(|entry| same_plan(&entry.windows, &windows)) {
+            // Show the later reading: a window's meter only climbs until it resets.
+            for (kept, other) in same.windows.iter_mut().zip(&windows) {
+                kept.used_percent = kept.used_percent.max(other.used_percent);
+                kept.resets_at = kept.resets_at.max(other.resets_at);
+            }
             if same.model != model {
                 same.model = None;
             }
@@ -487,5 +514,66 @@ mod tests {
         assert_eq!(merged[0].credits, Some(credits));
         assert_eq!(merged[1].label, "Gemini (gemini-argon)");
         assert_eq!(merged[2].label, "Gemini (gemini-carbon)");
+    }
+
+    fn claude_plan(five_hour: (u32, u64), seven_day: (u32, u64)) -> Option<PlanUsage> {
+        let window = |name: &str, minutes: u64, (used_percent, resets_at): (u32, u64)| PlanWindow {
+            name: name.into(),
+            used_percent,
+            window_minutes: Some(minutes),
+            resets_at: Some(resets_at),
+        };
+        Some(PlanUsage {
+            provider: AgentTool::ClaudeCode,
+            windows: vec![window("five_hour", 300, five_hour), window("seven_day", 10_080, seven_day)],
+            partial: false,
+            reset_credits: None,
+        })
+    }
+
+    #[test]
+    fn merges_one_plan_read_twice_a_moment_apart() {
+        // The provider's reset time lands either side of a second boundary between
+        // reads (1796731199 and 1796731200 on a live account), and the meter can
+        // move a point while agents work.
+        let merged = merge_provider_entries(vec![
+            (
+                AgentTool::ClaudeCode,
+                Some("claude-fable-5-2".into()),
+                vec!["Gayble".into()],
+                claude_plan((47, 1_796_731_199), (62, 1_796_839_199)),
+            ),
+            (
+                AgentTool::ClaudeCode,
+                None,
+                vec!["Opussy".into(), "Methos".into()],
+                claude_plan((47, 1_796_731_200), (63, 1_796_839_200)),
+            ),
+        ]);
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].label, "Claude");
+        assert_eq!(merged[0].model, None);
+        assert_eq!(merged[0].shared_by, vec!["Gayble", "Methos", "Opussy"]);
+        // The card shows the later reading: the higher meter and the later reset.
+        assert_eq!(merged[0].windows[0].resets_at, Some(1_796_731_200));
+        assert_eq!(merged[0].windows[1].used_percent, 63);
+        assert_eq!(merged[0].windows[1].resets_at, Some(1_796_839_200));
+    }
+
+    #[test]
+    fn keeps_plans_apart_when_the_meter_or_reset_really_differs() {
+        let other_reset = merge_provider_entries(vec![
+            (AgentTool::ClaudeCode, Some("a".into()), vec!["A".into()], claude_plan((47, 1_796_731_200), (62, 1_796_839_200))),
+            (AgentTool::ClaudeCode, Some("b".into()), vec!["B".into()], claude_plan((47, 1_796_734_800), (62, 1_796_839_200))),
+        ]);
+        assert_eq!(other_reset.len(), 2);
+
+        let other_meter = merge_provider_entries(vec![
+            (AgentTool::ClaudeCode, Some("a".into()), vec!["A".into()], claude_plan((47, 1_796_731_200), (62, 1_796_839_200))),
+            (AgentTool::ClaudeCode, Some("b".into()), vec!["B".into()], claude_plan((10, 1_796_731_200), (62, 1_796_839_200))),
+        ]);
+        assert_eq!(other_meter.len(), 2);
+        assert_eq!(other_meter[0].label, "Claude (a)");
     }
 }

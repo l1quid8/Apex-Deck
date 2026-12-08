@@ -58,6 +58,10 @@
 .ph-resets-in-card { border-top: 1px solid var(--line); margin: 10px -14px -14px; }
 .ph-resets-in-card > .ph-srow.ph-srow { padding: 12px 14px; border-radius: 0; }
 
+/* Finance and Usage are rows of controls: a slow drag scrolls and never selects the page or its balances. */
+.ph-content.ph-finance, .ph-content.ph-usage { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.ph-content.ph-finance input { -webkit-user-select: text; user-select: text; }
+
 /* Finance: privacy balance toggle, BYOK key form, and Trial slot warnings */
 .ph-synced { color: var(--mint); font-weight: 600; }
 .ph-fin-toggle[aria-pressed="true"] { color: var(--mint); }
