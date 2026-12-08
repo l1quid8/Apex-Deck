@@ -80,10 +80,133 @@
 .ph-fin-warn { padding: 10px 12px; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--line)); background: color-mix(in srgb, var(--amber) 10%, var(--panel)); color: var(--text); font-size: 13px; line-height: 1.45; }
 .ph-fin-danger strong { color: var(--red, #f87171); }
 
-/* Finance month stepper: ‹ November 2026 · $X spent › */
-.ph-fin-month { gap: 0; }
-.ph-fin-month-label { text-align: center; color: var(--text); }
-/* Doubled class beats phone.css `.ph-section-action.ph-section-action`, which loads later. */
-.ph-fin-month .ph-fin-month-step.ph-fin-month-step { margin: -8px 0; padding: 0 12px; }
-.ph-fin-month .ph-fin-month-step.ph-fin-month-step:disabled { opacity: 0.3; }
+/* Finance tabs layout: Overview / Accounts / Transactions pinned above the scrolling tab body. */
+.ph-content.ph-finance.ph-fin-tabbed { display: flex; flex-direction: column; overflow: hidden; padding: 0; }
+.ph-fin-tabs { flex: none; padding: 4px 16px 0; }
+.ph-fin-tabs .ph-segment { margin-bottom: 8px; }
+.ph-fin-tabs .ph-segment button { min-height: 36px; padding: 6px 4px; font-size: 14px; }
+.ph-fin-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 4px 16px 24px;
+  scrollbar-width: none;
+}
+.ph-fin-body::-webkit-scrollbar { display: none; }
+
+.ph-app .ph-fin-amt-bright { color: var(--text); }
+.ph-app .ph-fin-in, .ph-app .ph-fin-amt-bright.ph-fin-in { color: var(--mint); }
 .ph-fin-reversed { text-decoration: line-through; opacity: 0.6; }
+
+/* Overview totals and Spending card */
+.ph-app .ph-card.ph-fin-totals {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px;
+  border: 0;
+  color: var(--text);
+  text-align: left;
+}
+.ph-fin-totals > span { display: flex; flex-direction: column; flex: 1; gap: 2px; min-width: 0; }
+.ph-fin-totals small { color: var(--muted); font-size: 13px; }
+.ph-fin-totals b { font-size: 20px; letter-spacing: -0.3px; }
+.ph-fin-totals svg { color: var(--muted); }
+
+.ph-app .ph-card.ph-fin-spend { padding: 6px 14px 8px; }
+.ph-fin-month { display: flex; align-items: center; justify-content: space-between; margin: 0 -10px; }
+.ph-fin-month .ph-icon:disabled { opacity: 0.3; }
+.ph-app .ph-fin-month-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 600;
+}
+.ph-fin-month-name svg { color: var(--muted); }
+.ph-fin-spent { text-align: center; color: var(--muted); margin: 2px 0 14px !important; }
+.ph-fin-spent b { font-size: 28px; letter-spacing: -0.6px; color: var(--text); }
+.ph-fin-split { display: flex; gap: 2px; height: 8px; border-radius: 4px; overflow: hidden; margin-bottom: 8px; }
+.ph-fin-split i { display: block; min-width: 3px; }
+.ph-app .ph-fin-cat {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  font-size: 15px;
+}
+.ph-fin-cats .ph-fin-cat:last-child { border-bottom: 0; }
+.ph-fin-cat > i { flex: none; width: 8px; height: 8px; border-radius: 50%; }
+.ph-fin-cat svg { color: var(--muted); }
+.ph-app .ph-fin-more {
+  width: 100%;
+  min-height: 40px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--mint);
+  font-size: 14px;
+  font-weight: 600;
+}
+.ph-fin-empty-spend { text-align: center; padding: 8px 0; }
+
+/* Accounts & Transactions tabs */
+.ph-fin-first { margin-top: 2px; }
+.ph-more-search.ph-fin-search { min-height: 46px; margin: 2px 0 10px; }
+.ph-fin-chips {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  margin: 0 -16px 10px;
+  padding: 0 16px;
+}
+.ph-fin-chips::-webkit-scrollbar { display: none; }
+.ph-app .ph-fin-chip.on { border-color: var(--mint); color: var(--mint); }
+.ph-fin-chip svg { color: var(--muted); }
+.ph-app .ph-fin-chip.on svg { color: var(--mint); }
+.ph-fin-count.ph-fin-count { margin: 0 4px !important; }
+.ph-fin-count b { color: var(--text); }
+.ph-section.ph-fin-day { margin-top: 14px; font-size: 13px; }
+.ph-app .ph-list > .ph-fin-tx.ph-srow { padding-right: 20px; }
+
+/* Finance detail sheets */
+.ph-fin-big { color: var(--muted); margin: 0 0 12px !important; }
+.ph-fin-big b { font-size: 30px; letter-spacing: -0.7px; color: var(--text); }
+.ph-fin-big b.ph-fin-in { color: var(--mint); }
+.ph-fin-lines { margin-bottom: 6px; }
+.ph-fin-line {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+}
+.ph-fin-line:last-child { border-bottom: 0; }
+.ph-fin-line > span:first-child { color: var(--muted); flex: none; }
+.ph-fin-line > span:last-child { text-align: right; overflow-wrap: anywhere; }
+.ph-fin-line .ph-fin-amt { color: var(--text); }
+.ph-sheet .ph-section { margin: 12px 0 2px; }
+.ph-fin-sheet-list.ph-list { margin: 0; }
+.ph-app .ph-sheet .ph-fin-sheet-list > .ph-srow.ph-srow.ph-fin-tx { padding-left: 0; padding-right: 0; }
+
+@media (hover: none) {
+  .ph-app :is(.ph-fin-cat, .ph-fin-month-name, .ph-fin-more, .ph-fin-month .ph-icon):hover:not(:active) {
+    background-color: transparent;
+  }
+}
