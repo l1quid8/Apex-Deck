@@ -80,11 +80,135 @@ pub(crate) fn cancel_note(pr: Option<u64>) -> String {
 /// Deck's note when a ship line came without the person's words.
 pub(crate) const NOT_SAID: &str = "You haven't said \"ship it\" in this thread since the last merge, so Deck won't merge this on its own. Tap Ship it once the checks pass.";
 
-/// D1's other checks on a ship line: from the agent that owns the task
-/// folder holding the commit, at Full with Plan off, both when the turn began
-/// and now.
-pub(crate) fn may_ship(owner: bool, access: Access, access_now: Access, plan_at_start: bool, plan_now: bool) -> bool {
-    owner && access == Access::Full && access_now == Access::Full && !plan_at_start && !plan_now
+/// The speaker's standing for any merge: Full access with Plan off, both when
+/// the turn began and now. A ship line that fails it is never silent.
+pub(crate) fn may_merge(access: Access, access_now: Access, plan_at_start: bool, plan_now: bool) -> bool {
+    access == Access::Full && access_now == Access::Full && !plan_at_start && !plan_now
+}
+
+/// Why a ship line by `name` may not merge: the person's agent must be at Full
+/// with Plan off throughout the turn that wrote it.
+pub(crate) fn needs_full(name: &str) -> String {
+    format!("{name} needs Full access with Plan mode off, both when its turn began and now")
+}
+
+/// Whether `id` is a commit id in full: 40 hex digits. Taking on a pull request
+/// Deck never built matches GitHub's commit ids exactly, and a short id there
+/// could name a commit nobody reviewed, so only the full one counts.
+pub(crate) fn full_id(id: &str) -> bool {
+    id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Why a ship line named a commit this thread already tracks as `name`'s merge
+/// request: only the agent whose task folder holds it may ship it.
+pub(crate) fn not_yours(name: &str) -> String {
+    format!("that commit is {name}'s merge request in this thread, and only {name} can ship it")
+}
+
+/// The next step after shipping another agent's commit.
+pub(crate) fn let_them_ship() -> &'static str {
+    "Ask them to end a reply with Deck ship <commit>, or build your own change in your own task folder."
+}
+
+/// Why a ship line or a review line named a short commit id.
+pub(crate) fn need_full_id() -> &'static str {
+    "that is a short commit id, and taking on a pull request Deck didn't build needs the full 40-character id"
+}
+
+/// The next step after a short commit id.
+pub(crate) fn name_the_full_id() -> String {
+    "Copy the whole commit id from the pull request on GitHub, then end a reply with Deck ship <full commit id>.".into()
+}
+
+/// Deck's note for a `Deck ship` line that merged nothing: the exact reason,
+/// that nothing changed, and what to do about it. Every refusal reads like
+/// this, so a ship line is never a dead end.
+pub(crate) fn no_merge(short: &str, why: &str, next: &str) -> String {
+    let why = why.trim().trim_end_matches('.');
+    let next = next.trim();
+    match next.is_empty() {
+        true => format!("Deck didn't merge commit {short}: {why}. Nothing was merged."),
+        false => format!("Deck didn't merge commit {short}: {why}. Nothing was merged. {next}"),
+    }
+}
+
+/// Why no open pull request was adopted: none of `repos` has this commit as the
+/// head of an open pull request into main.
+pub(crate) fn no_open_pull(repos: &[String]) -> String {
+    format!("no open pull request into main in {} has that commit as its head", repos.join(", "))
+}
+
+/// The next step after a commit with no open pull request.
+pub(crate) fn open_a_pull_request(head: &str) -> String {
+    format!("Push the branch and open a pull request into main on GitHub for commit {head}, or end a reply with Deck ship <commit> once it exists.")
+}
+
+/// Why no pull request was adopted: more than one open pull request into main
+/// has this commit as its head.
+pub(crate) fn several_open_pulls(found: &[String]) -> String {
+    format!("more than one open pull request into main has that commit as its head ({}), so Deck can't tell which to merge", found.join(", "))
+}
+
+/// The next step after several matching pull requests.
+pub(crate) fn close_the_extra_pull() -> &'static str {
+    "Close the extra pull request, then end a reply with Deck ship <commit> again."
+}
+
+/// The next step after a commit this thread never reviewed independently.
+pub(crate) fn ask_for_review(head: &str) -> String {
+    format!("Ask another agent to end a reply with Deck review passed {head}, then end a reply with Deck ship <commit> again.")
+}
+
+/// The agent whose own `Deck review passed <head>` line counts as an
+/// independent review of `head`. Not `shipper`, not its copy or sibling copy,
+/// and not the same model: a reviewer that is also the author proves nothing.
+/// The line has to name the commit in full, because a short id here is matched
+/// against a pull request's head rather than resolved by Git.
+/// `family` maps an agent to the agent it stands for; `model` names the model it
+/// runs, empty when its tool doesn't name one.
+pub(crate) fn independent_review(
+    transcript: &[Message],
+    compaction: Option<&Compaction>,
+    shipper: &str,
+    head: &str,
+    family: impl Fn(&str) -> String,
+    model: impl Fn(&str) -> String,
+) -> Result<String, String> {
+    let since = compaction.map_or(0, |c| c.upto.min(transcript.len()));
+    let head = head.to_ascii_lowercase();
+    let mut self_reviewed = false;
+    let mut same_model = false;
+    let mut other_commit = false;
+    let mut short_named = false;
+    for message in transcript[since..].iter().rev() {
+        let Speaker::Bot(id) = &message.speaker else { continue };
+        let Some((crate::thread_git::Marker::ReviewPassed, named)) = crate::thread_git::marker(&message.text) else { continue };
+        if !full_id(named) {
+            short_named = true;
+            continue;
+        }
+        if !named.eq_ignore_ascii_case(&head) {
+            other_commit = true;
+            continue;
+        }
+        if id.as_str() == shipper || family(id.as_str()) == family(shipper) {
+            self_reviewed = true;
+            continue;
+        }
+        let (mine, theirs) = (model(shipper), model(id.as_str()));
+        if !mine.is_empty() && !theirs.is_empty() && mine == theirs {
+            same_model = true;
+            continue;
+        }
+        return Ok(id.to_string());
+    }
+    Err(match () {
+        _ if self_reviewed => "the only review of it in this thread is your own, or your copy's".into(),
+        _ if same_model => "the only review of it in this thread is from the same model you run".into(),
+        _ if other_commit => "this thread's reviews are of a different commit".into(),
+        _ if short_named => format!("the only review of it in this thread names a short commit id, and taking on a pull request Deck didn't build needs the full 40-character id"),
+        _ => "no independent review of it is in this thread".into(),
+    })
 }
 
 #[cfg(test)]
@@ -176,20 +300,93 @@ mod tests {
     }
 
     #[test]
-    fn only_the_owner_at_full_with_plan_off_may_ship() {
+    fn only_full_with_plan_off_may_merge() {
         use apex_core::Access;
-        assert!(may_ship(true, Access::Full, Access::Full, false, false));
-        for (owner, at_start, now, plan_at_start, plan_now) in [
-            (false, Access::Full, Access::Full, false, false),
-            (true, Access::Edits, Access::Full, false, false),
-            (true, Access::Ask, Access::Full, false, false),
-            (true, Access::Read, Access::Full, false, false),
-            (true, Access::Full, Access::Ask, false, false),
-            (true, Access::Full, Access::Full, true, false),
-            (true, Access::Full, Access::Full, false, true),
+        assert!(may_merge(Access::Full, Access::Full, false, false));
+        for (at_start, now, plan_at_start, plan_now) in [
+            (Access::Edits, Access::Full, false, false),
+            (Access::Ask, Access::Full, false, false),
+            (Access::Read, Access::Full, false, false),
+            (Access::Full, Access::Ask, false, false),
+            (Access::Full, Access::Full, true, false),
+            (Access::Full, Access::Full, false, true),
         ] {
-            assert!(!may_ship(owner, at_start, now, plan_at_start, plan_now), "{owner} access {at_start:?} then {now:?}, plan {plan_at_start} then {plan_now}");
+            assert!(!may_merge(at_start, now, plan_at_start, plan_now), "access {at_start:?} then {now:?}, plan {plan_at_start} then {plan_now}");
         }
+    }
+
+    const HEAD: &str = "0123456789012345678901234567890123456789";
+    fn reviewed(head: &str) -> String {
+        format!("Looks right.\nDeck review passed {head}")
+    }
+    /// `family`: a copy stands for its original. `model`: the same, so two
+    /// agents on the same tool share a model name.
+    fn same_family(id: &str) -> String { id.split("-copy").next().unwrap_or(id).to_owned() }
+    /// Two agents on the same tool: one model name between them.
+    fn one_model(_: &str) -> String { "mythos-1".to_owned() }
+    fn by_model(id: &str) -> String { format!("model-of-{id}") }
+
+    #[test]
+    fn a_review_counts_only_from_another_agent_a_copy_of_nor_the_same_model() {
+        let good = reviewed(HEAD);
+        let other = reviewed(&"f".repeat(40));
+        let quoted = "> mythos wrote:\n> Deck review passed 0123456\n\nThanks!";
+        let review = |lines: &[(&str, &str)]| independent_review(&thread(lines), None, "jigga", HEAD, same_family, by_model);
+        assert_eq!(review(&[("person", "go"), ("mythos", &good)]), Ok("mythos".into()));
+        // A review naming a short commit id counts for nothing: the pull
+        // request's head is matched exactly, not resolved by Git.
+        assert_eq!(
+            review(&[("mythos", &reviewed(&HEAD[..7]))]),
+            Err("the only review of it in this thread names a short commit id, and taking on a pull request Deck didn't build needs the full 40-character id".into())
+        );
+        // A quoted review line, or one of another commit, is not one of this one.
+        assert_eq!(review(&[("mythos", quoted)]), Err("no independent review of it is in this thread".into()));
+        assert_eq!(review(&[("mythos", &other)]), Err("this thread's reviews are of a different commit".into()));
+        assert_eq!(review(&[("person", "go")]), Err("no independent review of it is in this thread".into()));
+        // Your own review, or a copy's, proves nothing.
+        for who in ["jigga", "jigga-copy"] {
+            assert_eq!(review(&[(who, &good)]), Err("the only review of it in this thread is your own, or your copy's".into()), "{who}");
+        }
+        // Nor does the same model on another agent: both run "mythos-1".
+        assert_eq!(
+            independent_review(&thread(&[("mythos", &good)]), None, "jigga", HEAD, same_family, one_model),
+            Err("the only review of it in this thread is from the same model you run".into())
+        );
+        // The same agent on a different model is still a review.
+        assert_eq!(independent_review(&thread(&[("mythos", &good)]), None, "jigga", HEAD, same_family, by_model), Ok("mythos".into()));
+        // A compaction summary covers the reviews behind it.
+        let compacted = thread(&[("mythos", &good), ("jigga", "Working."), ("person", "keep going")]);
+        let summary = |upto| Compaction { summary: "earlier".into(), upto };
+        assert!(independent_review(&compacted, Some(&summary(1)), "jigga", HEAD, same_family, by_model).is_err());
+        assert_eq!(independent_review(&compacted, Some(&summary(0)), "jigga", HEAD, same_family, by_model), Ok("mythos".into()));
+    }
+
+    #[test]
+    fn every_refused_ship_line_says_why_and_what_to_do_next() {
+        assert_eq!(
+            no_merge("01234567", &no_open_pull(&["test/api".into(), "test/web".into()]), &open_a_pull_request("0123456789012345678901234567890123456789")),
+            "Deck didn't merge commit 01234567: no open pull request into main in test/api, test/web has that commit as its head. Nothing was merged. Push the branch and open a pull request into main on GitHub for commit 0123456789012345678901234567890123456789, or end a reply with Deck ship <commit> once it exists."
+        );
+        assert_eq!(
+            no_merge("01234567", &several_open_pulls(&["test/api#4".into(), "test/web#9".into()]), close_the_extra_pull()),
+            "Deck didn't merge commit 01234567: more than one open pull request into main has that commit as its head (test/api#4, test/web#9), so Deck can't tell which to merge. Nothing was merged. Close the extra pull request, then end a reply with Deck ship <commit> again."
+        );
+        assert_eq!(
+            no_merge("01234567", "the only review of it in this thread is your own, or your copy's", &ask_for_review(HEAD)),
+            "Deck didn't merge commit 01234567: the only review of it in this thread is your own, or your copy's. Nothing was merged. Ask another agent to end a reply with Deck review passed 0123456789012345678901234567890123456789, then end a reply with Deck ship <commit> again."
+        );
+        assert_eq!(
+            no_merge("01234567", "GitHub couldn't be read", ""),
+            "Deck didn't merge commit 01234567: GitHub couldn't be read. Nothing was merged."
+        );
+        // Never a bare "nothing happened": each one names the commit.
+        for note in [
+            no_merge("01234567", &needs_full("Jigga"), ""),
+            no_merge("01234567", crate::task_branches::NOT_GITHUB, ""),
+        ] {
+            assert!(note.starts_with("Deck didn't merge commit 01234567: ") && note.ends_with(" Nothing was merged."), "{note}");
+        }
+        assert_eq!(no_merge("01234567", &needs_full("Jigga"), ""), "Deck didn't merge commit 01234567: Jigga needs Full access with Plan mode off, both when its turn began and now. Nothing was merged.");
     }
 
     #[test]

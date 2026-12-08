@@ -517,7 +517,7 @@ impl ThreadGit {
                     .then(|| PathBuf::from(path))
             })
             .ok_or("main isn't checked out on this Mac")?;
-        if main == root {
+        if main == root && !w.adopted {
             return Err("the task folder itself is on main".into());
         }
         let main_gate = gate(&main);
@@ -589,21 +589,28 @@ impl ThreadGit {
         };
         // No checkout or credentials inferred from another room on recovery.
         let local = if let Some(cwd) = mounted {
-            let head = shell.run(data, cwd, "git", &["rev-parse", "HEAD"]).await?;
-            let branch = shell
-                .run(data, cwd, "git", &["symbolic-ref", "--short", "HEAD"])
-                .await
-                .unwrap_or_default();
+            let top = shell
+                .run(data, cwd, "git", &["rev-parse", "--show-toplevel"])
+                .await?;
             let repo = shell
                 .run(data, cwd, "git", &["remote", "get-url", "--push", "origin"])
                 .await?;
-            shell
-                .run(data, cwd, "git", &["rev-parse", "--show-toplevel"])
-                .await?
-                == w.root
-                && head == w.head
-                && branch == w.branch
-                && repository(&repo).ok().as_ref() == Some(&w.repo)
+            // An adopted pull request already stands on GitHub: its checkout
+            // only has to be this repository, wherever its own HEAD points (the
+            // person may have gone back to main). The commit is checked by the
+            // pull request's own SHA below, which is the one reviewed.
+            // Compared as paths: Windows keeps `\\?\C:\…` where Git prints `C:/…`.
+            let here = crate::worktrees::same_path(std::path::Path::new(&top), std::path::Path::new(&w.root)) && repository(&repo).ok().as_ref() == Some(&w.repo);
+            if w.adopted_pull() {
+                here
+            } else {
+                let head = shell.run(data, cwd, "git", &["rev-parse", "HEAD"]).await?;
+                let branch = shell
+                    .run(data, cwd, "git", &["symbolic-ref", "--short", "HEAD"])
+                    .await
+                    .unwrap_or_default();
+                here && head == w.head && branch == w.branch
+            }
         } else {
             false
         };

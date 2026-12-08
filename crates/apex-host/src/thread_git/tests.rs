@@ -910,3 +910,49 @@ async fn active_ruleset_required_check_allows_merge_without_branch_protection() 
     assert_eq!(f.store.get("r").unwrap().unwrap().phase, Phase::Syncing);
     assert_eq!(remote.puts.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn a_thread_with_an_old_merge_record_can_take_on_a_newly_reviewed_pull_request() {
+    let f = Fixture::new();
+    let pull = |head: &str, number| AdoptedPull { repo: "test/repo".into(), root: "/r".into(), branch: "fix/by-hand".into(), head: head.into(), number };
+    let (old, new) = ("a".repeat(40), "b".repeat(40));
+    f.store.adopt("room", "a", "", "b", &pull(&old, 9), None).unwrap();
+    // While that merge is under way nothing replaces it.
+    let busy = f.store.adopt("room", "a", "", "b", &pull(&new, 9), None).unwrap_err();
+    assert!(busy.contains("already merging PR #9"), "{busy}");
+    // Once it has finished (or been superseded by a push), the re-reviewed commit is taken on.
+    for phase in [Phase::Merged, Phase::Superseded, Phase::Failed, Phase::Cancelled] {
+        f.store.edit(|rooms| { rooms.get_mut("room").unwrap().phase = phase; Ok(()) }).unwrap();
+        let before = f.store.get("room").unwrap().unwrap().generation;
+        f.store.adopt("room", "a", "", "b", &pull(&new, 9), None).unwrap();
+        let w = f.store.get("room").unwrap().unwrap();
+        assert_eq!((w.head.as_str(), w.phase, w.generation), (new.as_str(), Phase::Checks, before + 1));
+    }
+    // The same commit claimed by another builder is still refused.
+    f.store.edit(|rooms| { rooms.get_mut("room").unwrap().phase = Phase::Failed; Ok(()) }).unwrap();
+    let other = f.store.adopt("room", "c", "", "b", &pull(&new, 9), None).unwrap_err();
+    assert!(other.contains("belongs to a"), "{other}");
+}
+
+#[tokio::test]
+async fn an_adopted_pull_request_updates_the_checkout_it_came_from() {
+    // A pull request Deck took on: its "folder" is the person's own checkout, on main.
+    let mac = Mac::new(&[("src/x.rs", "fixed\n")]);
+    let canonical = std::fs::canonicalize(mac.main.path()).unwrap();
+    let main = crate::assistant_git::external_path(&canonical).into_owned();
+    let point_at_main = |adopted: bool| mac.store.edit(|rooms| {
+        let w = rooms.get_mut("r").unwrap();
+        w.root = main.to_str().unwrap().to_owned();
+        w.adopted = adopted;
+        Ok(())
+    }).unwrap();
+    // A task-folder workflow on main is still refused, as before.
+    point_at_main(false);
+    let refused = format!("{:?}", mac.sync().await.unwrap_err());
+    assert!(refused.contains("the task folder itself is on main"), "{refused:?}");
+    // An adopted one fast-forwards that checkout's main.
+    point_at_main(true);
+    assert_eq!(mac.sync().await, Ok(true));
+    assert_eq!(mac.git(&["rev-parse", "HEAD"]), mac.merge, "the checkout's main is at the merge");
+    assert_eq!(mac.store.get("r").unwrap().unwrap().phase, Phase::Merged);
+}

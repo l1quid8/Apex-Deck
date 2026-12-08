@@ -165,7 +165,7 @@ pub enum Command {
     PhoneBot { room: String, bot: String, name: String, request: crate::phone::BotRequest },
     PhoneChatQueued { room: String },
     /// An agent's `"$APEX_DECK_BIN" task start`: its work onto its own branch.
-    TaskStart { room: String, bot: String, branch: String },
+    TaskStart { room: String, bot: String, branch: String, #[serde(default)] repo: Option<String> },
     TaskStatus { room: String, bot: String },
     TaskDelegate { room: String, bot: String, turn: String, target: String, assignment: String },
     /// An agent's `task run`: Deck runs a long command and wakes the agent with its result.
@@ -1059,7 +1059,7 @@ impl Host {
                 self.phone.chat_queued(&room);
                 reply(())
             }
-            TaskStart { room, bot, branch } => reply(Arc::clone(self).task_start(room, bot, branch).await?),
+            TaskStart { room, bot, branch, repo } => reply(Arc::clone(self).task_start(room, bot, branch, repo).await?),
             TaskStatus { room, bot } => reply(self.task_status(room, bot)?),
             TaskDelegate { room, bot, turn, target, assignment } => {
                 reply(self.task_delegate(room, bot, turn, target, assignment).await?)

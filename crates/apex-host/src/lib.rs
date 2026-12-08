@@ -116,6 +116,7 @@ mod next_steps;
 pub(crate) mod thread_titles;
 pub mod reply_suggestions;
 pub mod ship_relay;
+mod ship_adopt;
 mod step_buffers;
 
 pub mod bot_copies_ui;
