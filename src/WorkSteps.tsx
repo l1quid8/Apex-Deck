@@ -177,12 +177,14 @@ interface SavedProps {
   finalText?: string;
   todoCount?: number;
   todoCompleted?: number;
+  /** Replaces the step count, e.g. with the actions the reply took. */
+  label?: string;
 }
 
 type Saved = { open: boolean; status: "idle" | "loading" | "ready" | "failed"; reply: ReplySteps | null };
 
 /** The quiet "83 steps" line under a finished reply; opens that reply's saved steps. */
-export function SavedSteps({ count, cached, load, unavailableText = "Steps aren't available for this reply.", renderText, renderFinalText, finalText, todoCount, todoCompleted }: SavedProps) {
+export function SavedSteps({ label: named, count, cached, load, unavailableText = "Steps aren't available for this reply.", renderText, renderFinalText, finalText, todoCount, todoCompleted }: SavedProps) {
   const [saved, setSaved] = useState<Saved>(() => ({ open: false, status: cached ? "ready" : "idle", reply: cached ?? null }));
   const click = () => {
     if (saved.open) { setSaved((s) => ({ ...s, open: false })); return; }
@@ -217,7 +219,7 @@ export function SavedSteps({ count, cached, load, unavailableText = "Steps aren'
       timelineForDisplay = timelineForDisplay.filter((entry) => entry.kind !== "text");
     }
   }
-  const label = todoCount !== undefined && todoCount > 0
+  const label = named ? named : todoCount !== undefined && todoCount > 0
     ? `${todoCompleted ?? 0} of ${todoCount} steps completed`
     : stepsCountLabel(count);
   return (

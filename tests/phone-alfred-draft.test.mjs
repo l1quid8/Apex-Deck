@@ -94,8 +94,8 @@ test('phone Alfred restores text by Host and lane and clears only the acknowledg
           await open();
           await run(() => document.querySelector('[aria-label="TL;DR mode"]').click());
           await run(() => document.querySelector('.action-disclosure').click());
-          await wait(() => !!document.querySelector('[aria-label="Reply to this message"]'));
-          await run(() => document.querySelector('[aria-label="Reply to this message"]').click());
+          await wait(() => !!document.querySelector('.message-menu:not([hidden]) .quote'));
+          await run(() => document.querySelector('.message-menu:not([hidden]) .quote').click());
           await wait(() => !!document.querySelector('.apex-agent-reply-quote'));
           await run(() => {
             const input = document.querySelector('input[type=file]');
