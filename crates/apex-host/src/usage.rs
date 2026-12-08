@@ -119,6 +119,9 @@ pub(crate) struct GroupedReads {
 
 /// Group saved profiles into unique `(AgentTool, Option<model>)` plan queries and
 /// unique `(base_url, api_key_env)` balance queries, keeping display names in order.
+/// Account-wide providers collapse to `model = None` so they make one read and
+/// share one cache slot; per-model providers (`plan_usage_is_per_model`) keep
+/// distinct models separate.
 pub(crate) fn group_profiles(profiles: &[ParticipantConfig]) -> GroupedReads {
     let mut agents: Vec<(AgentTool, Option<String>, Vec<String>)> = Vec::new();
     let mut apis: Vec<(String, String, String, Option<String>, Vec<String>)> = Vec::new();
@@ -128,12 +131,20 @@ pub(crate) fn group_profiles(profiles: &[ParticipantConfig]) -> GroupedReads {
         let display = if who.is_empty() { profile.id.as_str() } else { who };
         match &profile.backend {
             Backend::Agent { tool, model } => {
-                let normalized_model = model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                if let Some(existing) = agents.iter_mut().find(|(t, m, _)| *t == *tool && *m == normalized_model) {
+                let normalized_model = if apex_adapters::plan_usage_is_per_model(*tool) {
+                    model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                };
+                if let Some(existing) = agents.iter_mut().find(|(t, m, _)| {
+                    *t == *tool
+                        && m.as_deref().map(str::to_lowercase)
+                            == normalized_model.as_deref().map(str::to_lowercase)
+                }) {
                     if !existing.2.iter().any(|n| n == display) {
                         existing.2.push(display.to_string());
                     }
@@ -174,17 +185,17 @@ pub(crate) fn group_profiles(profiles: &[ParticipantConfig]) -> GroupedReads {
 /// Two readings of one window can differ this much: a provider's reset time lands
 /// either side of a second boundary from one read to the next.
 const SAME_RESET_SECS: u64 = 60;
-/// Each model's reading is cached on its own, so one can be up to a minute older
-/// than another while agents are spending the plan.
-const SAME_METER_POINTS: u32 = 2;
 
-/// True when two sets of windows are readings of the same plan, taken moments apart.
+/// True when two sets of windows report the same per-model quota group (for
+/// example, two Gemini models drawing from the shared family bucket).
+/// Requires exact meter values so distinct groups with similar low usage are
+/// not falsely merged.
 fn same_plan(a: &[PlanWindow], b: &[PlanWindow]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(a, b)| {
             a.name == b.name
                 && a.window_minutes == b.window_minutes
-                && a.used_percent.abs_diff(b.used_percent) <= SAME_METER_POINTS
+                && a.used_percent == b.used_percent
                 && match (a.resets_at, b.resets_at) {
                     (Some(a), Some(b)) => a.abs_diff(b) <= SAME_RESET_SECS,
                     (None, None) => true,
@@ -193,22 +204,40 @@ fn same_plan(a: &[PlanWindow], b: &[PlanWindow]) -> bool {
         })
 }
 
-/// Merge entries of the same `AgentTool` when they report the same quota windows
-/// (the common case for Claude and Codex where all models on the account share one plan),
-/// while keeping genuinely distinct per-model quota groups separate.
+/// Merge entries of the same `AgentTool`: account-wide providers always merge
+/// into one card, while per-model providers merge only models that report the
+/// same quota group windows and keep distinct quota groups separate.
 pub(crate) fn merge_provider_entries(raw: Vec<(AgentTool, Option<String>, Vec<String>, Option<PlanUsage>)>) -> Vec<UsageProviderEntry> {
     let mut by_tool: BTreeMap<u8, Vec<UsageProviderEntry>> = BTreeMap::new();
 
     for (tool, model, names, plan) in raw {
+        let per_model = apex_adapters::plan_usage_is_per_model(tool);
+        let model = per_model.then_some(model).flatten();
         let windows = plan.as_ref().map(|p| p.windows.clone()).unwrap_or_default();
         let credits = plan.and_then(|p| p.reset_credits);
         let bucket = by_tool.entry(provider_order(tool)).or_default();
 
-        if let Some(same) = bucket.iter_mut().find(|entry| same_plan(&entry.windows, &windows)) {
-            // Show the later reading: a window's meter only climbs until it resets.
-            for (kept, other) in same.windows.iter_mut().zip(&windows) {
-                kept.used_percent = kept.used_percent.max(other.used_percent);
-                kept.resets_at = kept.resets_at.max(other.resets_at);
+        let same = if per_model {
+            bucket.iter_mut().find(|entry| same_plan(&entry.windows, &windows))
+        } else {
+            bucket.first_mut()
+        };
+
+        if let Some(same) = same {
+            if same.windows.is_empty() && !windows.is_empty() {
+                same.windows = windows;
+            } else if same.windows.len() == windows.len()
+                && same
+                    .windows
+                    .iter()
+                    .zip(&windows)
+                    .all(|(a, b)| a.name == b.name && a.window_minutes == b.window_minutes)
+            {
+                // Show the later reading: a window's meter only climbs until it resets.
+                for (kept, other) in same.windows.iter_mut().zip(&windows) {
+                    kept.used_percent = kept.used_percent.max(other.used_percent);
+                    kept.resets_at = kept.resets_at.max(other.resets_at);
+                }
             }
             if same.model != model {
                 same.model = None;
@@ -412,7 +441,11 @@ mod tests {
             make_agent("gayble", "Gayble", AgentTool::ClaudeCode, Some("claude-opus-4-7")),
             make_agent("opussy", "Opussy", AgentTool::ClaudeCode, Some("claude-opus-4-7")),
             make_agent("negron", "Negron", AgentTool::ClaudeCode, Some("claude-sonnet-4-6")),
-            make_agent("null", "Null", AgentTool::Codex, None),
+            make_agent("null", "Null", AgentTool::Codex, Some("gpt-5.4")),
+            make_agent("codex2", "Codex Two", AgentTool::Codex, None),
+            make_agent("flash", "Flash", AgentTool::Gemini, Some("gemini-3.8-flash")),
+            make_agent("argon1", "Argon One", AgentTool::Gemini, Some("gemini-4-argon")),
+            make_agent("argon2", "Argon Two", AgentTool::Gemini, Some(" Gemini-4-Argon ")),
             make_api("ven1", "Venice Bot", "https://api.venice.ai/api/v1", Some("VENICE_API_KEY")),
             make_api("ven2", "Painter", "https://api.venice.ai/api/v1/", Some("VENICE_API_KEY")),
             make_api("local", "Ollama", "http://127.0.0.1:11434/v1", None),
@@ -420,9 +453,21 @@ mod tests {
         ];
 
         let grouped = group_profiles(&profiles);
-        assert_eq!(grouped.agent_reads.len(), 3);
+        // Account-wide providers (Claude, Codex) collapse to one model-less read each;
+        // per-model Gemini keeps distinct models separate while deduping case/whitespace.
+        assert_eq!(grouped.agent_reads.len(), 4);
         assert_eq!(grouped.agent_reads[0].0, AgentTool::ClaudeCode);
-        assert_eq!(grouped.agent_reads[0].2, vec!["Gayble", "Opussy"]);
+        assert_eq!(grouped.agent_reads[0].1, None);
+        assert_eq!(grouped.agent_reads[0].2, vec!["Gayble", "Opussy", "Negron"]);
+        assert_eq!(grouped.agent_reads[1].0, AgentTool::Codex);
+        assert_eq!(grouped.agent_reads[1].1, None);
+        assert_eq!(grouped.agent_reads[1].2, vec!["Null", "Codex Two"]);
+        assert_eq!(grouped.agent_reads[2].0, AgentTool::Gemini);
+        assert_eq!(grouped.agent_reads[2].1.as_deref(), Some("gemini-3.8-flash"));
+        assert_eq!(grouped.agent_reads[2].2, vec!["Flash"]);
+        assert_eq!(grouped.agent_reads[3].0, AgentTool::Gemini);
+        assert_eq!(grouped.agent_reads[3].1.as_deref(), Some("gemini-4-argon"));
+        assert_eq!(grouped.agent_reads[3].2, vec!["Argon One", "Argon Two"]);
         assert_eq!(grouped.api_reads.len(), 1);
         assert_eq!(grouped.api_reads[0].0, "venice:VENICE_API_KEY");
         assert_eq!(grouped.api_reads[0].1, "Venice");
@@ -516,7 +561,7 @@ mod tests {
         assert_eq!(merged[2].label, "Gemini (gemini-carbon)");
     }
 
-    fn claude_plan(five_hour: (u32, u64), seven_day: (u32, u64)) -> Option<PlanUsage> {
+    fn plan_windows(provider: AgentTool, five_hour: (u32, u64), seven_day: (u32, u64)) -> Option<PlanUsage> {
         let window = |name: &str, minutes: u64, (used_percent, resets_at): (u32, u64)| PlanWindow {
             name: name.into(),
             used_percent,
@@ -524,7 +569,7 @@ mod tests {
             resets_at: Some(resets_at),
         };
         Some(PlanUsage {
-            provider: AgentTool::ClaudeCode,
+            provider,
             windows: vec![window("five_hour", 300, five_hour), window("seven_day", 10_080, seven_day)],
             partial: false,
             reset_credits: None,
@@ -532,22 +577,19 @@ mod tests {
     }
 
     #[test]
-    fn merges_one_plan_read_twice_a_moment_apart() {
-        // The provider's reset time lands either side of a second boundary between
-        // reads (1796731199 and 1796731200 on a live account), and the meter can
-        // move a point while agents work.
+    fn account_wide_providers_never_split_even_on_divergent_or_failed_reads() {
         let merged = merge_provider_entries(vec![
             (
                 AgentTool::ClaudeCode,
                 Some("claude-fable-5-2".into()),
                 vec!["Gayble".into()],
-                claude_plan((47, 1_796_731_199), (62, 1_796_839_199)),
+                None,
             ),
             (
                 AgentTool::ClaudeCode,
                 None,
                 vec!["Opussy".into(), "Methos".into()],
-                claude_plan((47, 1_796_731_200), (63, 1_796_839_200)),
+                plan_windows(AgentTool::ClaudeCode, (47, 1_796_731_200), (63, 1_796_839_200)),
             ),
         ]);
 
@@ -555,25 +597,69 @@ mod tests {
         assert_eq!(merged[0].label, "Claude");
         assert_eq!(merged[0].model, None);
         assert_eq!(merged[0].shared_by, vec!["Gayble", "Methos", "Opussy"]);
-        // The card shows the later reading: the higher meter and the later reset.
         assert_eq!(merged[0].windows[0].resets_at, Some(1_796_731_200));
         assert_eq!(merged[0].windows[1].used_percent, 63);
-        assert_eq!(merged[0].windows[1].resets_at, Some(1_796_839_200));
     }
 
     #[test]
-    fn keeps_plans_apart_when_the_meter_or_reset_really_differs() {
+    fn merges_same_gemini_group_read_a_moment_apart_and_keeps_distinct_groups_apart() {
+        // Two Gemini models drawing from the same shared family group whose reset
+        // timestamps land either side of a second boundary merge into one card.
+        let same_group = merge_provider_entries(vec![
+            (
+                AgentTool::Gemini,
+                Some("gemini-3.8-flash".into()),
+                vec!["Flash".into()],
+                plan_windows(AgentTool::Gemini, (0, 1_796_731_199), (2, 1_796_839_199)),
+            ),
+            (
+                AgentTool::Gemini,
+                Some("gemini-3.5-pro".into()),
+                vec!["Cabron".into()],
+                plan_windows(AgentTool::Gemini, (0, 1_796_731_200), (2, 1_796_839_200)),
+            ),
+        ]);
+        assert_eq!(same_group.len(), 1);
+        assert_eq!(same_group[0].label, "Gemini");
+        assert_eq!(same_group[0].model, None);
+        assert_eq!(same_group[0].shared_by, vec!["Cabron", "Flash"]);
+        assert_eq!(same_group[0].windows[0].resets_at, Some(1_796_731_200));
+
+        // Two distinct Gemini quota groups with normalized five_hour/seven_day names
+        // must NOT merge even when their meters are only 1-2 points apart.
+        let small_meter_diff = merge_provider_entries(vec![
+            (
+                AgentTool::Gemini,
+                Some("gemini-3.8-flash".into()),
+                vec!["Flash".into()],
+                plan_windows(AgentTool::Gemini, (0, 1_796_731_200), (2, 1_796_839_200)),
+            ),
+            (
+                AgentTool::Gemini,
+                Some("gemini-4-argon".into()),
+                vec!["Argon".into()],
+                plan_windows(AgentTool::Gemini, (0, 1_796_731_200), (0, 1_796_839_200)),
+            ),
+        ]);
+        assert_eq!(small_meter_diff.len(), 2);
+        assert_eq!(small_meter_diff[0].label, "Gemini (gemini-3.8-flash)");
+        assert_eq!(small_meter_diff[1].label, "Gemini (gemini-4-argon)");
+
+        // Distinct reset windows also stay apart.
         let other_reset = merge_provider_entries(vec![
-            (AgentTool::ClaudeCode, Some("a".into()), vec!["A".into()], claude_plan((47, 1_796_731_200), (62, 1_796_839_200))),
-            (AgentTool::ClaudeCode, Some("b".into()), vec!["B".into()], claude_plan((47, 1_796_734_800), (62, 1_796_839_200))),
+            (
+                AgentTool::Gemini,
+                Some("gemini-3.8-flash".into()),
+                vec!["Flash".into()],
+                plan_windows(AgentTool::Gemini, (0, 1_796_731_200), (2, 1_796_839_200)),
+            ),
+            (
+                AgentTool::Gemini,
+                Some("gemini-4-argon".into()),
+                vec!["Argon".into()],
+                plan_windows(AgentTool::Gemini, (0, 1_796_734_800), (2, 1_796_839_200)),
+            ),
         ]);
         assert_eq!(other_reset.len(), 2);
-
-        let other_meter = merge_provider_entries(vec![
-            (AgentTool::ClaudeCode, Some("a".into()), vec!["A".into()], claude_plan((47, 1_796_731_200), (62, 1_796_839_200))),
-            (AgentTool::ClaudeCode, Some("b".into()), vec!["B".into()], claude_plan((10, 1_796_731_200), (62, 1_796_839_200))),
-        ]);
-        assert_eq!(other_meter.len(), 2);
-        assert_eq!(other_meter[0].label, "Claude (a)");
     }
 }

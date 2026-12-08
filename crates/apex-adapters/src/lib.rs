@@ -324,6 +324,17 @@ pub async fn gateway_plan_usage(tool: AgentTool, model: Option<&str>, context: &
     plan_cache::get_within(tool, Some(&slot), plan_cache::AFTER_TURN, read).await.ok().flatten()
 }
 
+/// Whether `tool` tracks separate plan quotas per model rather than one
+/// account-wide plan. Today only Gemini (Antigravity quota groups) varies by
+/// model; account-wide providers share one read and one cache slot.
+pub fn plan_usage_is_per_model(tool: AgentTool) -> bool {
+    matches!(tool, AgentTool::Gemini)
+}
+
+pub(crate) fn plan_cache_model(tool: AgentTool, model: Option<&str>) -> Option<&str> {
+    plan_usage_is_per_model(tool).then_some(model).flatten()
+}
+
 /// Read how much of a provider account's plan is used, without asking a
 /// model anything. Codex is asked through its app server. Claude, Grok and
 /// Gemini are read from the endpoints behind each CLI's usage screen, with
@@ -331,9 +342,10 @@ pub async fn gateway_plan_usage(tool: AgentTool, model: Option<&str>, context: &
 /// opening several at once reads only once, and a failed read is logged
 /// once and not retried until its wait is over.
 ///
-/// `model` is the model the bot is set to. A provider can put a model in a
-/// small quota group of its own (Antigravity's Argon), so the answer for one
-/// model is not the answer for another, and each model keeps its own answer.
+/// `model` is the model the bot is set to. For providers with per-model quota
+/// groups (`plan_usage_is_per_model`, currently Gemini / Antigravity's Argon),
+/// each model keeps its own cached answer; account-wide providers share the
+/// unnamed provider slot with turn reports and `use_plan_reset`.
 pub async fn plan_usage(tool: AgentTool, model: Option<&str>, context: &BuildContext) -> Option<PlanUsage> {
     plan_usage_within(tool, model, context, None).await
 }
@@ -362,9 +374,10 @@ async fn plan_usage_within(tool: AgentTool, model: Option<&str>, context: &Build
             AgentTool::Muse => unreachable!("answered from the last turn above"),
         }
     };
+    let cache_model = plan_cache_model(tool, model);
     let answer = match fresh {
-        Some(fresh) => plan_cache::get_within(tool, model, fresh, read).await,
-        None => plan_cache::get(tool, model, read).await,
+        Some(fresh) => plan_cache::get_within(tool, cache_model, fresh, read).await,
+        None => plan_cache::get(tool, cache_model, read).await,
     };
     answer
         .map_err(|failure| {
