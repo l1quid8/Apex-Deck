@@ -466,6 +466,16 @@ async function uiScenario(url) {
     await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Autopay payment')).click());
     await wait(() => document.querySelector('.ph-sheet'), 'returned payment sheet');
     assert.match(await run(() => document.querySelector('.ph-sheet').innerText), /bank returned this payment/);
+    assert.equal(
+      await run(() => document.querySelector('.ph-sheet-back').parentElement.className),
+      'ph-app',
+      'sheets mount on the app frame, above the tab bar, not inside the scrolling page',
+    );
+    assert.deepEqual(
+      await run(() => ['.ph-content.ph-finance', '.ph-content.ph-finance .ph-srow strong'].map((q) => getComputedStyle(document.querySelector(q)).userSelect)),
+      ['none', 'none'],
+      'a slow drag cannot select the page and its balances',
+    );
     await run(() => [...document.querySelectorAll('.ph-sheet button')].find((b) => b.innerText === 'Cancel').click());
     await wait(() => !document.querySelector('.ph-sheet'), 'sheet closed');
     await run(() => document.querySelector('[aria-label="Next month"]').click());

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import {
   accountKindWords,
   accountTitleWithMask,
@@ -26,6 +27,9 @@ export interface FinanceHostLink {
   name: string;
   status: "online" | "offline" | "connecting";
 }
+
+/** Sheets mount on the app frame, like the call sheet. Inside the scrolling page the tab bar draws over them. */
+const overTabBar = (sheet: ReactNode) => createPortal(sheet, document.querySelector(".ph-app") ?? document.body);
 
 type ActiveSheet =
   | { kind: "account"; account: FinanceAccount }
@@ -937,7 +941,7 @@ export function PhoneFinance({
         const title = accountTitleWithMask(acc);
         const balText = formatFinanceMoney(acc.currentBalance, acc.currency, showBalances);
         const copyPayload = `${acc.institutionName} ${title} (${accountKindWords(acc)}): ${formatFinanceMoney(acc.currentBalance, acc.currency, true)}${isCreditAccount(acc) ? " owed" : ""}`;
-        return (
+        return overTabBar(
           <div className="ph-sheet-back" onClick={(e) => { if (e.target === e.currentTarget) setSheet(null); }}>
             <div className="ph-sheet" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1}>
               <div className="ph-handle" />
@@ -997,7 +1001,7 @@ export function PhoneFinance({
         const title = tx.merchantName || tx.name;
         const amtText = formatFinanceMoney(tx.amount, tx.currency, showBalances, { signedPurchase: true });
         const copyPayload = `${title} · ${formatFinanceMoney(tx.amount, tx.currency, true, { signedPurchase: true })} · ${tx.date}${acc ? ` · ${accountTitleWithMask(acc)}` : ""} (${tx.category})`;
-        return (
+        return overTabBar(
           <div className="ph-sheet-back" onClick={(e) => { if (e.target === e.currentTarget) setSheet(null); }}>
             <div className="ph-sheet" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1}>
               <div className="ph-handle" />
@@ -1053,7 +1057,7 @@ export function PhoneFinance({
         const item = sheet.item;
         const itemAccounts = (snapshot?.accounts ?? []).filter((a) => a.itemId === item.itemId);
         const names = itemAccounts.map(accountTitleWithMask);
-        return (
+        return overTabBar(
           <div className="ph-sheet-back" onClick={(e) => { if (e.target === e.currentTarget && !busy) setSheet(null); }}>
             <div className="ph-sheet" role="dialog" aria-modal="true" aria-label={`Unlink ${item.institutionName}?`} tabIndex={-1}>
               <div className="ph-handle" />
