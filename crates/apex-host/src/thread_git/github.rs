@@ -599,7 +599,8 @@ impl ThreadGit {
             // only has to be this repository, wherever its own HEAD points (the
             // person may have gone back to main). The commit is checked by the
             // pull request's own SHA below, which is the one reviewed.
-            let here = top == w.root && repository(&repo).ok().as_ref() == Some(&w.repo);
+            // Compared as paths: Windows keeps `\\?\C:\…` where Git prints `C:/…`.
+            let here = crate::worktrees::same_path(std::path::Path::new(&top), std::path::Path::new(&w.root)) && repository(&repo).ok().as_ref() == Some(&w.repo);
             if w.adopted_pull() {
                 here
             } else {

@@ -1814,8 +1814,10 @@ impl Host {
             }
             // A review of a commit Deck can't resolve here (a folder of checkouts,
             // or one already back on main) stays in this thread: `Deck ship`
-            // checks it against the pull request.
-            if kind == Marker::ReviewPassed && !on_main && unreadable.is_none() && self.thread_git.get(id).ok().flatten().is_none_or(|w| !w.pending()) {
+            // checks it against the pull request. While a tracked commit is still
+            // live (waiting for review, blocked or merging), the reviewer is told
+            // their line didn't count instead.
+            if kind == Marker::ReviewPassed && !on_main && unreadable.is_none() && self.thread_git.get(id).ok().flatten().is_none_or(|w| matches!(w.phase, crate::thread_git::Phase::Merged | crate::thread_git::Phase::Cancelled | crate::thread_git::Phase::Superseded | crate::thread_git::Phase::Failed)) {
                 self.deck_note_later(id, format!("{}'s review of commit {short} is noted in this thread. Deck checks it when someone ships that commit.", by.display_name));
                 return;
             }
@@ -8563,6 +8565,24 @@ done
         t.until(|| t.notes() == vec!["Deck didn't accept a's receipt for commit 0000000: it isn't the newest commit in a's folder. Nothing changed.".to_string()]);
         let after = t.workflow().unwrap();
         assert_eq!((after.head.as_str(), after.receipt_seq), (t.sha("a"), Some(fixed)));
+        t.finish();
+    }
+
+    #[test]
+    fn a_review_of_an_unknown_commit_warns_while_a_tracked_one_waits_and_is_noted_otherwise() {
+        let other = "1".repeat(40);
+        let review = format!("Looks fine.\nDeck review passed {other}");
+        // No merge record yet: the review stays in the thread for a later `Deck ship`.
+        let t = ship_thread("review-noted", &["a"], &[("b", apex_core::Access::Full, &[review.as_str()])]);
+        t.say("b", "@b review it");
+        t.until(|| t.notes() == vec!["b's review of commit 11111111 is noted in this thread. Deck checks it when someone ships that commit.".to_string()]);
+        t.finish();
+        // A tracked commit is waiting for review: the reviewer learns their line didn't count.
+        let t = ship_thread("review-stale", &["a"], &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}"]), ("b", apex_core::Access::Full, &[review.as_str()])]);
+        t.say("a", "@a fix the alert");
+        assert_eq!(t.workflow().unwrap().phase, crate::thread_git::Phase::Ready);
+        t.say("b", "@b review it");
+        t.until(|| t.notes() == vec!["Deck didn't accept b's receipt for commit 11111111: it isn't the newest commit in b's folder. Nothing changed.".to_string()]);
         t.finish();
     }
 

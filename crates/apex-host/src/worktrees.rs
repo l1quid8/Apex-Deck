@@ -447,7 +447,7 @@ fn fs_canonical(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     let a = fs_canonical(a).unwrap_or_else(|| a.to_path_buf());
     let b = fs_canonical(b).unwrap_or_else(|| b.to_path_buf());
     crate::assistant_git::external_path(&a) == crate::assistant_git::external_path(&b)
