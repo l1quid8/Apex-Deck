@@ -206,6 +206,7 @@ class AppBridgeViewController: MainViewController {
         bridge?.registerPluginInstance(ApexAppInfoPlugin())
         bridge?.registerPluginInstance(AppLockPlugin())
         bridge?.registerPluginInstance(ApexGeneratedCardsPlugin())
+        bridge?.registerPluginInstance(ApexBankSignInPlugin())
         if let webView {
             let guardDelegate = ApexFrameGuardUIDelegate(upstream: webView.uiDelegate)
             frameGuardUIDelegate = guardDelegate

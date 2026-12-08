@@ -195,6 +195,7 @@ const COMMANDS = [
   ['financeKeysSave', ['cid', 'sec'], 'finance_keys_save', { clientId: 'cid', secret: 'sec' }],
   ['financeKeysRemove', [], 'finance_keys_remove', {}],
   ['financeLinkBegin', [true], 'finance_link_begin', { hostBrowser: true }],
+  ['financeLinkBegin', [false, { inAppReturn: true }], 'finance_link_begin', { hostBrowser: false, inAppReturn: true }],
   ['financeLinkComplete', ['lt-1'], 'finance_link_complete', { linkToken: 'lt-1' }],
   ['financeLinkExchange', ['pt-1', 'ins_1', 'Example Bank'], 'finance_link_exchange', { publicToken: 'pt-1', institutionId: 'ins_1', institutionName: 'Example Bank' }],
   ['financeSync', ['item-1'], 'finance_sync', { itemId: 'item-1' }],

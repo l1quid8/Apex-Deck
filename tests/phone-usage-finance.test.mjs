@@ -309,8 +309,8 @@ const uiFixture = `<div id="root"></div><script type="module">
         financeListeners.push(cb);
         return () => {};
       },
-      financeLinkBegin: async (hostBrowser) => {
-        window.events.push({ kind: 'linkBegin', hostBrowser });
+      financeLinkBegin: async (hostBrowser, options) => {
+        window.events.push({ kind: 'linkBegin', hostBrowser, inAppReturn: options?.inAppReturn === true });
         if (hostBrowser) {
           return { hostBrowserOpened: true };
         }
@@ -319,6 +319,10 @@ const uiFixture = `<div id="root"></div><script type="module">
           hostedLinkUrl: 'https://secure.plaid.com/link/hosted-test-session',
           hostBrowserOpened: false,
         };
+      },
+      financeLinkComplete: async (linkToken) => {
+        window.events.push({ kind: 'linkComplete', linkToken });
+        return { completed: false, snapshot: financeState };
       },
       financeSync: async () => {
         window.events.push({ kind: 'sync' });
@@ -372,6 +376,7 @@ const uiFixture = `<div id="root"></div><script type="module">
             slowHintMs: 40,
             rpcTimeoutMs: 180,
             onAskAgent: (hostId, draft) => window.agentDrafts.push({ hostId, draft }),
+            getBankSignIn: () => window.sheetImpl ?? null,
           }),
     );
   }
@@ -474,6 +479,32 @@ async function uiScenario(url) {
     await wait(() => window.agentDrafts.length === 1, 'opt-in agent draft recorded');
     assert.match(await run(() => window.agentDrafts[0].draft), /Coffee Roasters for \$16\.50/);
 
+    // In-app sheet (BankSignInPlugin): asks for the in-app return, opens the sheet, checks once, no Safari card.
+    await run(() => {
+      window.events.length = 0;
+      window.sheetImpl = async (url) => { window.events.push({ kind: 'sheet', url }); return 'completed'; };
+      document.querySelector('[aria-label="Link a bank"]').click();
+    });
+    await wait(() => document.body.innerText.includes('Bank sign-in closed before a bank was linked.'), 'sheet exit without a bank reported');
+    assert.deepEqual(
+      await run(() => window.events.filter((e) => ['linkBegin', 'sheet', 'linkComplete'].includes(e.kind))),
+      [
+        { kind: 'linkBegin', hostBrowser: false, inAppReturn: true },
+        { kind: 'sheet', url: 'https://secure.plaid.com/link/hosted-test-session' },
+        { kind: 'linkComplete', linkToken: 'link-hosted-token-xyz' },
+      ],
+    );
+    assert.equal(await run(() => !!document.querySelector('a.ph-fin-safari-link')), false, 'no Safari waiting card for the sheet');
+    // Dismissing the sheet checks silently: no notice.
+    await run(() => {
+      window.events.length = 0;
+      window.sheetImpl = async () => 'cancelled';
+      document.querySelector('[aria-label="Link a bank"]').click();
+    });
+    await wait(() => window.events.some((e) => e.kind === 'linkComplete'), 'cancelled sheet still checked once');
+    await wait(() => !document.body.innerText.includes('Bank sign-in closed before'), 'cancel shows no notice');
+    await run(() => { window.sheetImpl = null; window.events.length = 0; });
+
     // Verify Hosted Link fallback renders explicit <a href> tap-to-open Safari link in pending card
     await run(() => {
       window.open = () => null; // Simulate iOS WKWebView blocking async window.open
@@ -482,6 +513,7 @@ async function uiScenario(url) {
     await wait(() => document.querySelector('a.ph-fin-safari-link'), 'Safari tap-to-open fallback link rendered');
     const safariHref = await run(() => document.querySelector('a.ph-fin-safari-link')?.getAttribute('href'));
     assert.equal(safariHref, 'https://secure.plaid.com/link/hosted-test-session');
+    assert.deepEqual(await run(() => window.events.find((e) => e.kind === 'linkBegin')), { kind: 'linkBegin', hostBrowser: false, inAppReturn: false }, 'no sheet: plain Safari Hosted Link');
     await run(() => [...document.querySelectorAll('.ph-card button')].find((b) => b.textContent === 'Cancel').click());
     await wait(() => !document.querySelector('a.ph-fin-safari-link'), 'pending Hosted Link dismissed');
 

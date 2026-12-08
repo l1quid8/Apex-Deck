@@ -66,6 +66,8 @@ export interface DeckBridge {
     /** Write to the exports folder and open in its default app. */
     openArtifact(name: string, contents: string): Promise<void>;
     openExternal(url: string): Promise<void>;
+    /** Plaid bank sign-in in its own Apex window. `busy` = one is already open (focused). */
+    openBankSignIn?(url: string): Promise<{ outcome: "completed" | "cancelled" | "busy" }>;
     setBadge(count: number): Promise<void>;
     attention(critical: boolean): Promise<void>;
     startupFolders(): Promise<string[]>;

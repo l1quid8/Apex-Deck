@@ -16,6 +16,7 @@
 		A11CE0012FF0000100A11CE0 /* SpeechPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE0022FF0000100A11CE0 /* SpeechPlugin.swift */; };
 		A11CE0212FF0000100A11CE0 /* AppLock.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE0222FF0000100A11CE0 /* AppLock.swift */; };
 		A11CE0512FF0000100A11CE0 /* GeneratedCardsPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE0522FF0000100A11CE0 /* GeneratedCardsPlugin.swift */; };
+		A11CE0912FF0000100A11CE0 /* BankSignInPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE0922FF0000100A11CE0 /* BankSignInPlugin.swift */; };
 		A11CE0412FF0000100A11CE0 /* GeneratedWidgetStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE0422FF0000100A11CE0 /* GeneratedWidgetStore.swift */; };
 		A11CE0712FF0000100A11CE0 /* GeneratedWidgetBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE0722FF0000100A11CE0 /* GeneratedWidgetBridge.swift */; };
 		A11CE0112FF0000100A11CE0 /* CallScreenPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE0122FF0000100A11CE0 /* CallScreenPlugin.swift */; };
@@ -37,6 +38,7 @@
 		A11CE0022FF0000100A11CE0 /* SpeechPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechPlugin.swift; sourceTree = "<group>"; };
 		A11CE0222FF0000100A11CE0 /* AppLock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLock.swift; sourceTree = "<group>"; };
 		A11CE0522FF0000100A11CE0 /* GeneratedCardsPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeneratedCardsPlugin.swift; sourceTree = "<group>"; };
+		A11CE0922FF0000100A11CE0 /* BankSignInPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BankSignInPlugin.swift; sourceTree = "<group>"; };
 		A11CE0422FF0000100A11CE0 /* GeneratedWidgetStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeneratedWidgetStore.swift; sourceTree = "<group>"; };
 		A11CE0722FF0000100A11CE0 /* GeneratedWidgetBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeneratedWidgetBridge.swift; sourceTree = "<group>"; };
 		A11CE0122FF0000100A11CE0 /* CallScreenPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallScreenPlugin.swift; sourceTree = "<group>"; };
@@ -89,6 +91,7 @@
 				A11CE0622FF0000100A11CE0 /* generated-ui-runtime.json */,
 				A11CE0222FF0000100A11CE0 /* AppLock.swift */,
 				A11CE0522FF0000100A11CE0 /* GeneratedCardsPlugin.swift */,
+				A11CE0922FF0000100A11CE0 /* BankSignInPlugin.swift */,
 				A11CE0422FF0000100A11CE0 /* GeneratedWidgetStore.swift */,
 				A11CE0722FF0000100A11CE0 /* GeneratedWidgetBridge.swift */,
 				50379B222058CBB4000EE86E /* capacitor.config.json */,
@@ -219,6 +222,7 @@
 				5DCB179A27E7477F95819C45 /* AlfredQuestionNotifications.swift in Sources */,
 				A11CE0212FF0000100A11CE0 /* AppLock.swift in Sources */,
 				A11CE0512FF0000100A11CE0 /* GeneratedCardsPlugin.swift in Sources */,
+				A11CE0912FF0000100A11CE0 /* BankSignInPlugin.swift in Sources */,
 				A11CE0412FF0000100A11CE0 /* GeneratedWidgetStore.swift in Sources */,
 				A11CE0712FF0000100A11CE0 /* GeneratedWidgetBridge.swift in Sources */,
 			);

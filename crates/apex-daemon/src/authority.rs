@@ -75,6 +75,8 @@ pub fn command_needs(command: &Command) -> Need {
         // - Invariant 2 (vs `OpenTarget`, which is `Need::Never`):
         //   `FinanceLinkBegin { host_browser: true }` only ever opens its own freshly bound
         //   1-shot loopback `http://127.0.0.1:<port>/<32-byte-nonce>` URL, never a caller target.
+        //   `in_app_return` only adds the daemon's fixed `apexdeck-bank://link-complete`
+        //   completion address; callers can't choose where Plaid redirects.
         FinanceSnapshot {} | FinanceKeysSave { .. } | FinanceKeysRemove {}
         | FinanceLinkBegin { .. } | FinanceLinkComplete { .. } | FinanceLinkExchange { .. }
         | FinanceSync { .. } | FinanceItemUnlink { .. } => Need::Paired,
