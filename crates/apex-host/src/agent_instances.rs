@@ -431,7 +431,7 @@ mod tests {
         host.room_create("r".into(), vec![scripted("jigga", &[]), scripted("null", &[])], RoomOptions::default(), None).unwrap();
         let handle = host.handle("r").unwrap();
         let copy = runtime.block_on(host.add_requested_copies("r", &handle, "@jigga-2")).unwrap().ids[0].clone();
-        host.task_branches.start(&host.paths.data, repo.root(), None, "r", copy.as_str(), "feat/copy-job").unwrap();
+        host.task_branches.start(&host.paths.data, repo.root(), None, "r", copy.as_str(), "feat/copy-job", None).unwrap();
         let err = runtime.block_on(host.room_dismiss_agent_copy("r".into(), ParticipantId::new("jigga"))).unwrap_err();
         assert!(err.contains("Only an agent copy"), "{err}");
         runtime.block_on(host.room_dismiss_agent_copy("r".into(), copy.clone())).unwrap();
@@ -526,7 +526,7 @@ mod tests {
         host.room_create("r".into(), vec![scripted("jigga", &[]), scripted("null", &[])], RoomOptions::default(), None).unwrap();
         let handle = host.handle("r").unwrap();
         let copy = runtime.block_on(host.add_requested_copies("r", &handle, "@jigga-2")).unwrap().ids[0].clone();
-        host.task_branches.start(&host.paths.data, repo.root(), None, "r", copy.as_str(), "feat/copy-job").unwrap();
+        host.task_branches.start(&host.paths.data, repo.root(), None, "r", copy.as_str(), "feat/copy-job", None).unwrap();
         runtime.block_on(host.sweep_agent_copies("r"));
         assert_eq!(roster(&host, "r"), vec!["jigga", "null", "jigga 2"], "an open branch keeps it");
         host.task_branches.close(&host.paths.data, "r", copy.as_str(), crate::task_branches::Close::Abandoned).unwrap();

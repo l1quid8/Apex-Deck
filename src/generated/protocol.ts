@@ -1263,6 +1263,12 @@ export type WorkStep = {
 };
 
 export type Workflow = {
+  /**
+   * The pull request already stood on GitHub when Deck took it on: a branch
+   * and PR an agent made by hand, not a task folder. Its checkout stays where
+   * the person left it, so the worker reads only the repository from it.
+   */
+  adopted?: boolean;
   branch: string;
   builder: string;
   builder_model: string;
@@ -2108,6 +2114,7 @@ export type Command = {
   args: {
     bot: string;
     branch: string;
+    repo?: string | null;
     room: string;
   };
   cmd: "task_start";
@@ -5161,6 +5168,7 @@ export interface Commands {
   task_start: {
     bot: string;
     branch: string;
+    repo?: string | null;
     room: string;
   };
   task_status: {

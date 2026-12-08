@@ -435,8 +435,10 @@ impl Host {
                         .or(room.cwd.as_deref())
                         .is_some_and(|path| {
                             let project = Path::new(path);
-                            project == root
-                                || project.canonicalize().as_ref().is_ok_and(|p| p == &root)
+                            let is = |folder: &Path| project == folder || project.canonicalize().as_ref().is_ok_and(|p| p == folder);
+                            // The folder itself, or the folder of checkouts one of
+                            // which this repository is: its task branches are here.
+                            is(&root) || root.parent().is_some_and(is)
                         })
             })
             .map(|room| room.id.as_str());

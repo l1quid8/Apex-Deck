@@ -64,6 +64,25 @@ impl WorkflowKey {
     }
 }
 
+/// A pull request Deck takes on as it stands: the branch an agent pushed and
+/// opened by hand, its commit, and the checkout that repository lives in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AdoptedPull {
+    pub(crate) repo: String,
+    pub(crate) root: String,
+    pub(crate) branch: String,
+    pub(crate) head: String,
+    pub(crate) number: u64,
+}
+
+/// The model a participant's tool runs, lowercased; empty when it names none.
+pub(crate) fn model_of(p: &ParticipantConfig) -> String {
+    match &p.backend {
+        Backend::Agent { model: Some(m), .. } | Backend::OpenAiCompatible { model: m, .. } => m.trim().to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
 /// The receipt line ending an agent's reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Marker {
@@ -188,6 +207,11 @@ pub struct Workflow {
     /// The reply whose receipt Deck accepted for this commit: its Git card goes there.
     #[serde(default)]
     pub receipt_seq: Option<u64>,
+    /// The pull request already stood on GitHub when Deck took it on: a branch
+    /// and PR an agent made by hand, not a task folder. Its checkout stays where
+    /// the person left it, so the worker reads only the repository from it.
+    #[serde(default)]
+    pub adopted: bool,
 }
 
 /// What GitHub says about the reviewed commit before any merge is asked for.
@@ -224,6 +248,7 @@ impl Workflow {
             kept_edits: 0,
             relayed_by: None,
             receipt_seq: None,
+            adopted: false,
         }
     }
     pub(crate) fn fix_turn_id(&self) -> String {
@@ -243,6 +268,11 @@ impl Workflow {
                 | Phase::Cancelling
                 | Phase::Syncing
         )
+    }
+    /// The pull request stood on GitHub before Deck took it on, so the worker
+    /// needs only the right repository in its checkout, not the commit.
+    pub(crate) fn adopted_pull(&self) -> bool {
+        self.adopted && self.pr.is_some()
     }
     pub(crate) fn matches(&self, state: &State) -> bool {
         self.head == state.head
@@ -427,10 +457,7 @@ impl ThreadGit {
     ) -> Result<RecordOutcome, String> {
         let builder = receipt.kind != Marker::ReviewPassed;
         // The tool's default model has no name; models are compared only when both have one.
-        let model = match &by.backend {
-            Backend::Agent { model: Some(m), .. } | Backend::OpenAiCompatible { model: m, .. } => m.trim().to_ascii_lowercase(),
-            _ => String::new(),
-        };
+        let model = model_of(by);
         let cwd = Path::new(&receipt.root);
         let read = |args: &[&str]| git(data, cwd, None, args).map(|s| s.trim().to_owned());
         if receipt.branch == "main" || receipt.branch == "master" {
@@ -493,6 +520,7 @@ impl ThreadGit {
                         kept_edits: 0,
                         relayed_by: None,
                         receipt_seq: seq,
+                        adopted: false,
                     },
                 );
             } else if same {
@@ -567,6 +595,55 @@ impl ThreadGit {
                 w.ready_only = false;
             }
             Ok(w.detail.clone())
+        })
+    }
+    /// Take on the pull request that already stands for `pr.head`: a branch an
+    /// agent pushed and opened by hand, reviewed in this thread, whose merge the
+    /// person asked for. The worker merges it once its checks pass.
+    pub(crate) fn adopt(&self, room: &str, builder: &str, model: &str, reviewer: &str, pr: &AdoptedPull, seq: Option<u64>) -> Result<String, String> {
+        self.edit(|rooms| {
+            let generation = match rooms.get(room) {
+                Some(w) if w.close_pending => return Err("Deck is finishing the previous closed pull request.".into()),
+                Some(w) if w.pending() => {
+                    let what = w.pr.map(|n| format!("PR #{n}")).unwrap_or_else(|| w.branch.clone());
+                    return Err(format!("Deck is already merging {what}."));
+                }
+                // Same rule as `record_commit`: a finished or superseded record
+                // gives way to the newly reviewed commit; only the same commit
+                // claimed by another builder is refused.
+                Some(w) if w.head == pr.head && w.builder != builder => {
+                    let what = w.pr.map(|n| format!("PR #{n}")).unwrap_or_else(|| w.branch.clone());
+                    return Err(format!("{what} at this commit belongs to {}.", w.builder));
+                }
+                Some(w) => w.generation + 1,
+                None => 0,
+            };
+            let detail = format!("Waiting for checks on PR #{}…", pr.number);
+            rooms.insert(room.into(), Workflow {
+                root: pr.root.clone(),
+                branch: pr.branch.clone(),
+                repo: pr.repo.clone(),
+                head: pr.head.clone(),
+                builder: builder.to_owned(),
+                builder_model: model.to_owned(),
+                reviewer: Some(reviewer.to_owned()),
+                phase: Phase::Checks,
+                generation,
+                pr: Some(pr.number),
+                detail: detail.clone(),
+                result_oid: None,
+                pushed: true,
+                fix_requested: false,
+                local_check_failed: false,
+                close_pending: false,
+                close_since: None,
+                ready_only: false,
+                kept_edits: 0,
+                relayed_by: None,
+                receipt_seq: seq,
+                adopted: true,
+            });
+            Ok(detail)
         })
     }
     /// Cancel moves a merge that is still being prepared, waiting for checks or

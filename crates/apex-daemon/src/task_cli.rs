@@ -3,14 +3,16 @@
 
 use serde_json::{json, Value};
 
-const USAGE: &str = "Use \"$APEX_DECK_BIN\" task start <type>/<name>, task status, task delegate --turn <turn-id> @handle 'complete assignment', or task run --turn <turn-id> -- <command>.";
+const USAGE: &str = "Use \"$APEX_DECK_BIN\" task start <type>/<name> [--repo <name>], task status, task delegate --turn <turn-id> @handle 'complete assignment', or task run --turn <turn-id> -- <command>.";
 const MISSING_NAME: &str = "Name the branch: \"$APEX_DECK_BIN\" task start <type>/<name>, for example fix/paste-images.";
+const REPO_USAGE: &str = "Name the repository after --repo, for example: task start fix/paste-images --repo web.";
+const REPO_ONCE: &str = "Name the repository with --repo once.";
 const RUN_USAGE: &str = "Use the current turn's command: task run --turn <turn-id> -- <command and its arguments>. For pipes or &&, wrap it: -- sh -c 'npm run build && npm test'.";
 const DELEGATE_USAGE: &str = "Use the current turn's delegation command with one teammate and a quoted assignment: task delegate --turn <turn-id> @handle 'complete assignment'.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Parsed {
-    Start { branch: String },
+    Start { branch: String, repo: Option<String> },
     Status,
     Delegate { turn: String, target: String, assignment: String },
     Run { turn: String, argv: Vec<String> },
@@ -22,8 +24,7 @@ const NOT_REACHABLE: &str = "Deck isn't reachable. Is the Apex Deck app running?
 /// Reads `args` (everything after `task`).
 pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
     match args {
-        [verb] if verb == "start" => Err(MISSING_NAME.into()),
-        [verb, branch] if verb == "start" => Ok(Parsed::Start { branch: branch.clone() }),
+        [verb, ..] if verb == "start" => parse_start(&args[1..]),
         [verb] if verb == "status" => Ok(Parsed::Status),
         [verb, flag, turn, target, assignment]
             if verb == "delegate" && flag == "--turn" && !turn.trim().is_empty()
@@ -39,11 +40,39 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
     }
 }
 
+/// `task start <branch>`, with `--repo <name>` (or `--repo=<name>`) before or
+/// after the branch, for a thread whose folder holds several checkouts.
+fn parse_start(args: &[String]) -> Result<Parsed, String> {
+    let (mut branch, mut repo) = (None, None);
+    let mut words = args.iter();
+    while let Some(arg) = words.next() {
+        let named = match arg.as_str() {
+            "--repo" => Some(words.next().ok_or(REPO_USAGE)?.as_str()),
+            _ => arg.strip_prefix("--repo="),
+        };
+        if let Some(named) = named {
+            let named = named.trim();
+            if named.is_empty() || named.starts_with('-') {
+                return Err(REPO_USAGE.into());
+            }
+            if repo.replace(named.to_owned()).is_some() {
+                return Err(REPO_ONCE.into());
+            }
+        } else if arg.starts_with('-') || branch.replace(arg.clone()).is_some() {
+            return Err(USAGE.into());
+        }
+    }
+    branch.map(|branch| Parsed::Start { branch, repo }).ok_or(MISSING_NAME.into())
+}
+
 /// The daemon command for `parsed`, run as `bot` in `room`. `task run` also
 /// sends the folder and environment the command should run with.
 pub(crate) fn call(parsed: &Parsed, room: &str, bot: &str, cwd: &str, env: &[(String, String)]) -> Value {
     match parsed {
-        Parsed::Start { branch } => json!({ "cmd": "task_start", "args": { "room": room, "bot": bot, "branch": branch } }),
+        Parsed::Start { branch, repo } => match repo {
+            Some(repo) => json!({ "cmd": "task_start", "args": { "room": room, "bot": bot, "branch": branch, "repo": repo } }),
+            None => json!({ "cmd": "task_start", "args": { "room": room, "bot": bot, "branch": branch } }),
+        },
         Parsed::Status => json!({ "cmd": "task_status", "args": { "room": room, "bot": bot } }),
         Parsed::Delegate { turn, target, assignment } => json!({
             "cmd": "task_delegate", "args": { "room": room, "bot": bot, "turn": turn, "target": target, "assignment": assignment }
@@ -122,7 +151,7 @@ mod tests {
 
     #[test]
     fn start_and_status_are_read_and_a_missing_name_is_explained() {
-        assert_eq!(parse(&args(&["start", "fix/paste-images"])), Ok(Parsed::Start { branch: "fix/paste-images".into() }));
+        assert_eq!(parse(&args(&["start", "fix/paste-images"])), Ok(Parsed::Start { branch: "fix/paste-images".into(), repo: None }));
         assert_eq!(parse(&args(&["status"])), Ok(Parsed::Status));
         assert_eq!(parse(&args(&["start"])), Err(MISSING_NAME.into()));
         for wrong in [&[][..], &["begin", "fix/x"], &["start", "fix/a", "fix/b"], &["status", "now"]] {
@@ -131,10 +160,48 @@ mod tests {
     }
 
     #[test]
+    fn a_repository_may_be_named_before_or_after_the_branch() {
+        let named = |repo: &str| Ok(Parsed::Start { branch: "fix/paste-images".into(), repo: Some(repo.into()) });
+        for (words, expected) in [
+            (&["start", "fix/paste-images", "--repo", "web"][..], named("web")),
+            (&["start", "--repo", "web", "fix/paste-images"], named("web")),
+            (&["start", "fix/paste-images", "--repo=web"], named("web")),
+            (&["start", "--repo=web", "fix/paste-images"], named("web")),
+            (&["start", "fix/paste-images"], Ok(Parsed::Start { branch: "fix/paste-images".into(), repo: None })),
+        ] {
+            assert_eq!(parse(&args(words)), expected, "{words:?}");
+        }
+        for wrong in [
+            &["start", "fix/x", "--repo"][..],
+            &["start", "fix/x", "--repo", ""],
+            &["start", "fix/x", "--repo", "  "],
+            &["start", "fix/x", "--repo", "--plan"],
+            &["start", "fix/x", "--repo=web", "--repo=api"],
+            &["start", "fix/x", "--repo", "web", "--repo", "web"],
+            &["start", "--repo", "web"],
+        ] {
+            let why = parse(&args(wrong));
+            assert!(why.is_err(), "{wrong:?} was accepted");
+            assert_ne!(why, Err(USAGE.into()), "{wrong:?} must not read as the plain usage");
+        }
+        assert_eq!(parse(&args(&["start", "fix/x", "--unknown"])), Err(USAGE.into()));
+        // Two branches read as the plain usage, as they do without --repo.
+        assert_eq!(parse(&args(&["start", "--repo=web", "fix/x", "fix/y"])), Err(USAGE.into()));
+        // The repository never becomes the branch, and a bare flag keeps its own explanation.
+        assert_eq!(parse(&args(&["start", "--repo", "web"])), Err(MISSING_NAME.into()));
+        assert_eq!(parse(&args(&["start", "fix/x", "--repo"])), Err(REPO_USAGE.into()));
+        assert_eq!(parse(&args(&["start", "fix/x", "--repo", "web", "--repo", "api"])), Err(REPO_ONCE.into()));
+    }
+
+    #[test]
     fn each_verb_asks_the_daemon_as_this_agent_in_this_thread() {
         assert_eq!(
-            call(&Parsed::Start { branch: "fix/paste-images".into() }, "pane-1", "jigga", "/w", &[]),
+            call(&Parsed::Start { branch: "fix/paste-images".into(), repo: None }, "pane-1", "jigga", "/w", &[]),
             json!({ "cmd": "task_start", "args": { "room": "pane-1", "bot": "jigga", "branch": "fix/paste-images" } })
+        );
+        assert_eq!(
+            call(&Parsed::Start { branch: "fix/paste-images".into(), repo: Some("web".into()) }, "pane-1", "jigga", "/w", &[]),
+            json!({ "cmd": "task_start", "args": { "room": "pane-1", "bot": "jigga", "branch": "fix/paste-images", "repo": "web" } })
         );
         assert_eq!(call(&Parsed::Status, "pane-1", "jigga", "/w", &[]), json!({ "cmd": "task_status", "args": { "room": "pane-1", "bot": "jigga" } }));
     }

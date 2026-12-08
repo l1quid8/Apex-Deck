@@ -202,7 +202,7 @@ pub struct Host {
     pub(crate) task_branches: Arc<crate::task_branches::TaskBranches>,
     /// This host, for work that has only `&self` (a turn's events) but must
     /// post a Deck note once the turn lets go of the thread.
-    me: std::sync::OnceLock<std::sync::Weak<Host>>,
+    pub(crate) me: std::sync::OnceLock<std::sync::Weak<Host>>,
     pub(crate) reply_suggestions: crate::reply_suggestions::ReplySuggestions,
     pub(crate) thread_titles: crate::thread_titles::ThreadTitles,
     pub(crate) ship_relay: crate::ship_relay::ShipRelay,
@@ -1752,7 +1752,8 @@ impl Host {
     }
 
     /// Where a receipt may be read, in order: the speaker's task folder, the
-    /// thread's current merge folder (a reviewer's receipt), the thread's folder.
+    /// thread's current merge folder (a reviewer's receipt), the thread's folder,
+    /// and each checkout a folder of checkouts holds.
     fn receipt_folders(&self, room: &str, by: &ParticipantId, cwd: &Path) -> Vec<PathBuf> {
         let mut folders = Vec::new();
         if let Some(folder) = self.task_branches.get(room, by.as_str()).ok().flatten() {
@@ -1762,6 +1763,13 @@ impl Host {
             folders.push(root);
         }
         folders.push(cwd.to_path_buf());
+        // A thread whose folder holds several checkouts: a `Deck ship` or review
+        // line written in one of them names that checkout's HEAD.
+        for (dir, _) in crate::task_branches::github_repos(&self.paths.data, cwd) {
+            if !folders.contains(&dir) {
+                folders.push(dir);
+            }
+        }
         folders.dedup();
         folders
     }
@@ -1792,6 +1800,25 @@ impl Host {
             return;
         }
         let Some(receipt) = found.pop() else {
+            // A `Deck ship` line for a commit no checkout here is on: the branch
+            // and pull request were made by hand. Deck takes that pull request
+            // on, or says exactly why it can't.
+            if kind == Marker::Ship {
+                // Already merged: nothing to take on, and nothing silent about it.
+                if on_main {
+                    self.deck_note_later(id, format!("Deck didn't merge commit {short}: it is already on main in this thread's folder, so there is nothing to merge. Nothing was merged."));
+                } else {
+                    self.ship_later(id, handle, cwd.to_path_buf(), by, plan_at_start, handle.plan.load(Ordering::SeqCst), written, seq);
+                }
+                return;
+            }
+            // A review of a commit Deck can't resolve here (a folder of checkouts,
+            // or one already back on main) stays in this thread: `Deck ship`
+            // checks it against the pull request.
+            if kind == Marker::ReviewPassed && !on_main && unreadable.is_none() && self.thread_git.get(id).ok().flatten().is_none_or(|w| !w.pending()) {
+                self.deck_note_later(id, format!("{}'s review of commit {short} is noted in this thread. Deck checks it when someone ships that commit.", by.display_name));
+                return;
+            }
             let why = match unreadable {
                 Some(why) => format!("Git couldn't read the folder ({}).", why.trim().trim_end_matches('.')),
                 None if on_main => "that commit is on main, not a task branch.".to_string(),
@@ -1837,20 +1864,33 @@ impl Host {
                 self.deck_note_later(id, format!("Deck merges one pull request per thread at a time, and {}'s is in progress. {}, end a reply with your Deck ship or Deck built line again after it lands.", name(&other), by.display_name));
             }
             Ok(RecordOutcome::Recorded) if kind == Marker::Ship => {
-                // The speaker's own task folder holds the commit, at Full, with Plan off throughout.
+                use crate::thread_git::ship;
+                let short = sha.get(..8).unwrap_or(&sha).to_ascii_lowercase();
+                let access_now = handle.checkpoint.lock().unwrap().snapshot.participants.iter().find(|p| p.id == by.id).map_or(Access::Read, |p| p.access);
+                let plan_now = handle.plan.load(Ordering::SeqCst);
+                if !ship::may_merge(by.access, access_now, plan_at_start, plan_now) {
+                    // Stated here, so a standing that fails is never a silent return.
+                    self.deck_note_later(id, ship::no_merge(&short, &ship::needs_full(&by.display_name), ""));
+                    return;
+                }
+                // The speaker's own task folder holds the commit: merge from it.
                 let owned = self.task_branches.get(id, by.id.as_str()).ok().flatten().is_some_and(|folder| {
                     self.thread_git.get(id).ok().flatten().is_some_and(|w| w.head == sha && w.builder == by.id.as_str() && same_folder(Path::new(&w.root), &folder.path))
                 });
-                let access_now = handle.checkpoint.lock().unwrap().snapshot.participants.iter().find(|p| p.id == by.id).map_or(Access::Read, |p| p.access);
-                if !crate::thread_git::ship::may_ship(owned, by.access, access_now, plan_at_start, handle.plan.load(Ordering::SeqCst)) { return; }
+                if !owned {
+                    // The branch and pull request were made by hand: adopt that
+                    // pull request, which the adoption path explains either way.
+                    self.ship_later(id, handle, cwd.to_path_buf(), by, plan_at_start, plan_now, &sha, seq);
+                    return;
+                }
                 let armed = {
                     let saved = handle.checkpoint.lock().unwrap();
-                    crate::thread_git::ship::ship_armed(&saved.snapshot.transcript, saved.snapshot.compaction.as_ref())
+                    ship::ship_armed(&saved.snapshot.transcript, saved.snapshot.compaction.as_ref())
                 };
                 if !armed {
-                    self.deck_note_later(id, crate::thread_git::ship::NOT_SAID.into());
+                    self.deck_note_later(id, ship::NOT_SAID.into());
                 } else if let Err(why) = self.thread_git.ship(id, by.id.as_str(), &sha) {
-                    eprintln!("[apex-deck] Deck ship: {why}");
+                    self.deck_note_later(id, ship::no_merge(&short, &why, ""));
                 }
             }
             Ok(RecordOutcome::Recorded) => {}
@@ -1877,7 +1917,7 @@ impl Host {
 
     /// `deck_note` from code holding the thread (a turn's events): it is posted
     /// once the turn lets go.
-    fn deck_note_later(&self, room: &str, text: String) {
+    pub(crate) fn deck_note_later(&self, room: &str, text: String) {
         let Some(host) = self.me.get().and_then(std::sync::Weak::upgrade) else { return };
         let room = room.to_owned();
         self.runtime.spawn(async move {
@@ -4284,7 +4324,9 @@ impl Host {
         let gate = self.checkout_gate(Path::new(&job.root));
         let Ok(_lease) = gate.acquire(format!("thread-git:{room}"), Default::default()).await else { return };
         if self.thread_git.get(&room).ok().flatten().as_ref() != Some(&job) { return; }
-        let cwd = if task_folder {
+        let cwd = if task_folder || job.adopted {
+            // An adopted pull request names the checkout its repository lives in
+            // (the thread's own folder may hold several).
             Some(PathBuf::from(&job.root))
         } else {
             match handle {
@@ -4315,8 +4357,9 @@ impl Host {
 
     /// `"$APEX_DECK_BIN" task start <branch>`, run by `bot` during its turn:
     /// a task folder on a new branch from origin/main, with the changes from
-    /// the agent's copy moved into it.
-    pub async fn task_start(self: Arc<Self>, room: String, bot: String, branch: String) -> Result<String, String> {
+    /// the agent's copy moved into it. `repo` names the checkout when the
+    /// thread's folder holds several.
+    pub async fn task_start(self: Arc<Self>, room: String, bot: String, branch: String, repo: Option<String>) -> Result<String, String> {
         const WORKING: &str = "Only an agent that is working in this thread can start a task branch.";
         let handle = self.handle(&room).map_err(|_| WORKING.to_string())?;
         if !handle.live.lock().unwrap().view.active.contains(bot.as_str()) {
@@ -4334,7 +4377,7 @@ impl Host {
         let (data, branches) = (self.paths.data.clone(), Arc::clone(&self.task_branches));
         let started = tokio::task::spawn_blocking(move || {
             let copy = crate::bot_copies::load_copies(&data).into_iter().find(|c| c.thread == room && c.bot == bot && crate::bot_copies::adoptable(&c.state));
-            branches.start(&data, &root, copy.as_ref(), &room, &bot, &branch)
+            branches.start(&data, &root, copy.as_ref(), &room, &bot, &branch, repo.as_deref())
         }).await.map_err(|e| e.to_string())??;
         // The agent passes this path to git, which refuses Windows' verbatim form.
         let shown = crate::assistant_git::external_path(&started.folder.path);
@@ -7990,7 +8033,7 @@ done
         let mut shas = HashMap::new();
         shas.insert("base".to_string(), git(repo.root(), &["rev-parse", "origin/main"]));
         for owner in owners {
-            let folder = host.task_branches.start(&data, repo.root(), None, "r", owner, &format!("fix/{owner}")).unwrap().folder.path;
+            let folder = host.task_branches.start(&data, repo.root(), None, "r", owner, &format!("fix/{owner}"), None).unwrap().folder.path;
             // Named for the test: same-second commits elsewhere would share a SHA.
             git(&folder, &["commit", "--allow-empty", "-qm", &format!("{name}: {owner}'s fix")]);
             shas.insert(owner.to_string(), git(&folder, &["rev-parse", "HEAD"]));
@@ -8006,6 +8049,111 @@ done
         host.room_create("r".into(), configs, RoomOptions::default(), Some(repo.root().display().to_string())).unwrap();
         ShipThread { host, runtime, data, repo, shas }
     }
+    /// A thread where the agent made `fix/by-hand` and pushed it itself: no
+    /// task start, no record in Deck, and the checkout is back on main — the
+    /// dead end this fixes. `pull` is the open pull request GitHub reports for
+    /// that commit.
+    fn ship_thread_of_a_hand_made_branch(name: &str, agents: &[(&str, apex_core::Access, &[&str])], pull: Option<u64>) -> ShipThread {
+        use crate::task_branches::fixture::{git, Repo};
+        let (host, runtime, data) = host(name);
+        let repo = Repo::new();
+        let root = repo.root();
+        git(root, &["switch", "-qc", "fix/by-hand"]);
+        git(root, &["commit", "--allow-empty", "-qm", &format!("{name}: made by hand")]);
+        let hand = git(root, &["rev-parse", "HEAD"]);
+        git(root, &["push", "-q", repo.bare.to_str().unwrap(), "fix/by-hand:fix/by-hand"]);
+        git(root, &["switch", "-q", "main"]);
+        if let Some(pull) = pull {
+            crate::ship_adopt::fake_open_pull("test/repo", serde_json::json!({
+                "number": pull, "state": "OPEN", "headRefName": "fix/by-hand", "headRefOid": hand,
+                "baseRefName": "main", "isCrossRepository": false,
+            }));
+        }
+        let shas = HashMap::from([("base".to_string(), git(root, &["rev-parse", "origin/main"])), ("hand".to_string(), hand)]);
+        let fill = |line: &str| shas.iter().fold(line.to_string(), |line, (who, sha)| {
+            line.replace(&if who == "base" { "{base}".to_string() } else { format!("{{sha:{who}}}") }, sha)
+        });
+        let configs = agents.iter().map(|(id, access, lines)| {
+            let lines: Vec<String> = lines.iter().map(|l| fill(l)).collect();
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let mut config = scripted(id, &lines);
+            config.access = *access;
+            config
+        }).collect();
+        host.room_create("r".into(), configs, RoomOptions::default(), Some(root.display().to_string())).unwrap();
+        ShipThread { host, runtime, data, repo, shas }
+    }
+    #[test]
+    fn deck_ship_takes_on_a_reviewed_pull_request_deck_never_built() {
+        use apex_core::Access::Full;
+        let t = ship_thread_of_a_hand_made_branch("ship-adopt", &[
+            ("a", Full, &["Shipping it.\nDeck ship {sha:hand}"]),
+            ("b", Full, &["Looks right.\nDeck review passed {sha:hand}"]),
+        ], Some(9));
+        let hand = t.sha("hand").to_owned();
+        t.say("b", "@b review that branch");
+        t.say("a", "@a ship it");
+        t.until(|| t.workflow().is_some_and(|w| w.adopted && w.pr == Some(9) && w.head == hand));
+        let adopted = t.workflow().unwrap();
+        assert_eq!((adopted.repo.as_str(), adopted.branch.as_str(), adopted.builder.as_str()), ("test/repo", "fix/by-hand", "a"), "{adopted:?}");
+        assert_eq!(adopted.phase, crate::thread_git::Phase::Checks);
+        t.until(|| t.notes().iter().any(|note| note == &format!("Deck took on PR #9 (test/repo · fix/by-hand), commit {}, reviewed by b. It merges once its checks pass; a newer commit needs your go-ahead again.", &hand[..8])));
+        // Its checkout is back on main, and the merge goes ahead anyway: an
+        // adopted pull request needs its repository, not its branch.
+        crate::thread_git::fake_checks(&hand, crate::thread_git::Checks::Passed { pr: 9 });
+        let job = t.workflow().unwrap();
+        t.runtime.block_on(t.host.advance_thread_merge("r".into(), job));
+        let after = t.workflow().unwrap();
+        assert_ne!(after.phase, crate::thread_git::Phase::Blocked, "an adopted pull request doesn't need its branch checked out: {after:?}");
+        t.finish();
+    }
+
+    #[test]
+    fn a_hand_made_pull_request_nobody_reviewed_is_refused_out_loud() {
+        use apex_core::Access::Full;
+        let t = ship_thread_of_a_hand_made_branch("ship-adopt-unreviewed", &[("a", Full, &["Shipping it.\nDeck ship {sha:hand}"])], Some(9));
+        let hand = t.sha("hand").to_owned();
+        let short = hand[..8].to_ascii_lowercase();
+        t.say("a", "@a ship it");
+        // Nothing is adopted, and the note names the missing review and the next step.
+        let wanted = crate::thread_git::ship::no_merge(&short, "no independent review of it is in this thread", &crate::thread_git::ship::ask_for_review(&hand));
+        t.until(|| t.notes().last() == Some(&wanted));
+        assert_eq!(t.workflow(), None, "an unreviewed commit is never merged");
+        t.finish();
+    }
+
+    #[test]
+    fn a_hand_made_commit_with_no_pull_request_is_refused_out_loud() {
+        use apex_core::Access::Full;
+        // Pushed by hand, reviewed, and GitHub reports no pull request for it.
+        let t = ship_thread_of_a_hand_made_branch("ship-adopt-no-pr", &[
+            ("a", Full, &["Shipping it.\nDeck ship {sha:hand}"]),
+            ("b", Full, &["Looks right.\nDeck review passed {sha:hand}"]),
+        ], None);
+        let hand = t.sha("hand").to_owned();
+        let short = hand[..8].to_ascii_lowercase();
+        t.say("b", "@b review that branch");
+        t.say("a", "@a ship it");
+        let wanted = crate::thread_git::ship::no_merge(&short, &crate::thread_git::ship::no_open_pull(&["test/repo".into()]), &crate::thread_git::ship::open_a_pull_request(&hand));
+        t.until(|| t.notes().last() == Some(&wanted));
+        assert_eq!(t.workflow(), None, "no pull request, nothing merged");
+        t.finish();
+    }
+
+    #[test]
+    fn a_hand_made_pull_request_without_ship_it_is_refused_out_loud() {
+        use apex_core::Access::Full;
+        let t = ship_thread_of_a_hand_made_branch("ship-adopt-unarmed", &[
+            ("a", Full, &["Shipping it.\nDeck ship {sha:hand}"]),
+            ("b", Full, &["Looks right.\nDeck review passed {sha:hand}"]),
+        ], Some(9));
+        t.say("b", "@b review that branch");
+        t.say("a", "@a take a look when the checks pass");
+        t.until(|| t.notes().last().map(String::as_str) == Some(crate::thread_git::ship::NOT_SAID));
+        assert_eq!(t.workflow(), None, "nothing merges without the person's words");
+        t.finish();
+    }
+
     impl ShipThread {
         fn sha(&self, who: &str) -> &str { &self.shas[who] }
         /// The person's message to `to`, back once the reply is in.
@@ -8368,7 +8516,7 @@ done
         let w = t.host.thread_git.set_pr("r", &t.workflow().unwrap(), 42).unwrap();
         let closing = t.host.thread_git.mark_closed("r", &w).unwrap();
         t.host.task_branches.abandon(&old).unwrap();
-        let new = t.host.task_branches.start(&t.data, t.repo.root(), None, "r", "a", "fix/replacement").unwrap().folder;
+        let new = t.host.task_branches.start(&t.data, t.repo.root(), None, "r", "a", "fix/replacement", None).unwrap().folder;
 
         t.runtime.block_on(t.host.watch_pull_request("r", closing)).unwrap();
         assert_eq!(t.host.task_branches.get("r", "a").unwrap(), Some(new));
@@ -8625,7 +8773,7 @@ done
     }
 
     #[test]
-    fn deck_ship_is_ignored_from_another_agent_below_full_or_in_plan() {
+    fn deck_ship_is_refused_out_loud_from_another_agent_below_full_or_in_plan() {
         use apex_core::Access::{Ask, Full};
         let t = ship_thread("ship-ignored", &["a", "c"], &[
             ("a", Full, &["Built.\nDeck built {sha:a}", "Planned.\nDeck ship {sha:a}"]),
@@ -8635,24 +8783,30 @@ done
         t.say("a", "@a build it");
         t.say("b", "@b ship it");
         assert_eq!((t.workflow().unwrap().builder.as_str(), t.workflow().unwrap().phase), ("a", crate::thread_git::Phase::Ready), "the reviewer can't ship the builder's work");
+        // Refused, and told why: a ship line is never a dead end.
+        let short_a = t.sha("a")[..8].to_ascii_lowercase();
+        t.until(|| t.notes() == vec![crate::thread_git::ship::no_merge(&short_a, "that commit is a's merge request in this thread, and only a can ship it", crate::thread_git::ship::let_them_ship())]);
         t.say("c", "@c ship it");
         assert_eq!((t.workflow().unwrap().builder.as_str(), t.workflow().unwrap().phase), ("c", crate::thread_git::Phase::Ready), "below Full it counts as Deck built");
+        let short_c = t.sha("c")[..8].to_ascii_lowercase();
+        t.until(|| t.notes().last() == Some(&crate::thread_git::ship::no_merge(&short_c, &crate::thread_git::ship::needs_full("c"), "")));
         t.host.handle("r").unwrap().plan.store(true, Ordering::SeqCst);
         t.say("a", "@a ship it");
         t.host.handle("r").unwrap().plan.store(false, Ordering::SeqCst);
         assert!(!t.workflow().unwrap().pending(), "no merge from a Plan turn");
-        assert!(t.notes().is_empty(), "none of these is the person's missing words: {:?}", t.notes());
+        t.until(|| t.notes().last() == Some(&crate::thread_git::ship::no_merge(&short_a, &crate::thread_git::ship::needs_full("a"), "")));
+        assert_eq!(t.notes().len(), 3, "one reason per refused ship line: {:?}", t.notes());
         t.finish();
     }
 
     #[test]
-    fn deck_ship_for_a_stale_commit_is_ignored() {
+    fn deck_ship_for_a_commit_already_on_main_says_so() {
         let t = ship_thread("ship-stale", &["a"], &[("a", apex_core::Access::Full, &["Shipped.\nDeck ship {base}"])]);
         t.say("a", "@a ship it");
         assert_eq!(t.workflow(), None);
         // The receipt line is hidden on screen, so Deck says why nothing happened.
-        let short = &t.sha("base")[..8];
-        t.until(|| t.notes() == vec![format!("Deck didn't accept a's receipt for commit {short}: that commit is on main, not a task branch. Nothing changed.")]);
+        let short = t.sha("base")[..8].to_ascii_lowercase();
+        t.until(|| t.notes() == vec![format!("Deck didn't merge commit {short}: it is already on main in this thread's folder, so there is nothing to merge. Nothing was merged.")]);
         t.finish();
     }
 
@@ -8924,7 +9078,7 @@ done
         let mut ask = scripted("b", &[]);
         ask.access = apex_core::Access::Ask;
         host.room_create("r".into(), vec![full, ask], RoomOptions::default(), Some(repo.root().display().to_string())).unwrap();
-        let start = |bot: &str| runtime.block_on(Arc::clone(&host).task_start("r".into(), bot.into(), "fix/alert-timer".into()));
+        let start = |bot: &str| runtime.block_on(Arc::clone(&host).task_start("r".into(), bot.into(), "fix/alert-timer".into(), None));
         let working = "Only an agent that is working in this thread can start a task branch.";
         assert_eq!(start("a").unwrap_err(), working, "no turn running");
         let handle = host.handle("r").unwrap();

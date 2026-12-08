@@ -67,6 +67,112 @@ pub struct TaskBranches {
     fail_save: std::sync::atomic::AtomicBool,
 }
 
+/// One repository inside a folder of checkouts: the checkout Deck runs Git
+/// in (its main worktree) and the name an agent calls it by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NamedRepo {
+    pub(crate) dir: PathBuf,
+    /// The GitHub repository it pushes to, when it has one.
+    pub(crate) slug: Option<String>,
+    /// The folder's name, and the repository slug: what an agent writes.
+    pub(crate) names: Vec<String>,
+}
+
+/// The GitHub repository `dir` pushes to, when it has one.
+pub(crate) fn slug_of(data: &Path, dir: &Path) -> Option<String> {
+    let url = git(data, dir, &[], &[], &["remote", "get-url", "--push", "origin"]).ok()?;
+    crate::thread_git::repository(url.trim()).ok()
+}
+
+/// Every repository checked out directly inside `folder`, in a fixed order.
+/// A thread whose own folder is a checkout has exactly one: itself.
+/// A folder with none is no repository at all.
+pub(crate) fn repos_in(data: &Path, folder: &Path) -> Vec<NamedRepo> {
+    let read = |dir: &Path| -> Option<String> {
+        let raw = git(data, dir, &[], &[], &["worktree", "list", "--porcelain", "-z"]).ok()?;
+        let first = raw.split('\0').next()?.strip_prefix("worktree ")?.to_owned();
+        Some(first)
+    };
+    let named = |dir: PathBuf, folder_name: String, slug: Option<String>| {
+        let mut names = vec![folder_name];
+        if let Some(slug) = &slug {
+            names.push(slug.clone());
+        }
+        NamedRepo { dir, slug, names }
+    };
+    if let Ok(top) = git(data, folder, &[], &[], &["rev-parse", "--show-toplevel"]) {
+        // A folder inside a checkout names that checkout's top: its worktrees
+        // and branches are made there, never in the subfolder.
+        let dir = std::fs::canonicalize(top.trim()).unwrap_or_else(|_| folder.to_path_buf());
+        let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty())
+            .or_else(|| dir.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| dir.display().to_string());
+        let slug = slug_of(data, &dir);
+        return vec![named(dir, name, slug)];
+    }
+    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+    let mut found: Vec<NamedRepo> = Vec::new();
+    for entry in entries.flatten().filter(|e| e.file_type().is_ok_and(|k| k.is_dir()) && !e.file_name().to_string_lossy().starts_with('.')).take(256) {
+        let path = entry.path();
+        // A stat first, so a thread opened on a big plain folder (say
+        // ~/Downloads) never runs Git in every child.
+        if !path.join(".git").exists() {
+            continue;
+        }
+        // Only a checkout whose own top folder is this child, so nothing outside `folder` is reached.
+        let Ok(top) = git(data, &path, &[], &[], &["rev-parse", "--path-format=absolute", "--show-toplevel"]) else { continue };
+        match (std::fs::canonicalize(top.trim()), std::fs::canonicalize(&path)) {
+            (Ok(top), Ok(path)) if top == path => {}
+            _ => continue,
+        }
+        let Some(dir) = read(&path).filter(|main| Path::new(main).is_dir()).and_then(|main| std::fs::canonicalize(main).ok()) else { continue };
+        if found.iter().any(|known| known.dir == dir) {
+            continue;
+        }
+        let slug = slug_of(data, &dir);
+        found.push(named(dir, entry.file_name().to_string_lossy().into_owned(), slug));
+    }
+    found.sort_by(|a, b| a.names[0].cmp(&b.names[0]));
+    found
+}
+
+/// Every checkout in `folder` that pushes to GitHub: where to run Git in it,
+/// and its repository slug. Empty when the folder holds no GitHub checkout.
+pub(crate) fn github_repos(data: &Path, folder: &Path) -> Vec<(PathBuf, String)> {
+    repos_in(data, folder).into_iter().filter_map(|repo| Some((repo.dir, repo.slug?))).collect()
+}
+
+/// The checkout an agent named, in a folder of several. Nothing is guessed:
+/// a name that matches none or more than one is refused with the names that work.
+fn repo_named(data: &Path, folder: &Path, named: &str) -> Result<PathBuf, String> {
+    let repos = repos_in(data, folder);
+    let wanted = named.trim().trim_end_matches('/').to_ascii_lowercase();
+    let hits: Vec<&NamedRepo> = repos.iter().filter(|repo| repo.names.iter().any(|name| name.to_ascii_lowercase() == wanted)).collect();
+    match hits.as_slice() {
+        [one] => Ok(one.dir.clone()),
+        [] => {
+            let names: Vec<&str> = repos.iter().map(|repo| repo.names[0].as_str()).collect();
+            if names.is_empty() {
+                Err(format!("No Git repository named {named} in {}.", crate::assistant_git::external_path(folder).display()))
+            } else {
+                Err(format!("No Git repository named {named} in {}. Name one of: {}.", crate::assistant_git::external_path(folder).display(), names.join(", ")))
+            }
+        }
+        _ => Err(format!("More than one repository here is named {named}. Name one by its folder: {}.", hits.iter().map(|repo| repo.names[0].as_str()).collect::<Vec<_>>().join(", "))),
+    }
+}
+
+/// Why a folder of checkouts can't start a task branch unasked, and what to write instead.
+pub(crate) fn multi_repo_refusal(repos: &[NamedRepo]) -> String {
+    let names: Vec<&str> = repos.iter().map(|repo| repo.names[0].as_str()).collect();
+    format!(
+        "This thread's folder holds {} Git checkouts ({}), so Deck can't tell which one to branch. Run \"$APEX_DECK_BIN\" task start <type>/<name> --repo <name>, for example: task start fix/paste-images --repo {}.",
+        names.len(),
+        names.join(", "),
+        names[0]
+    )
+}
+
 /// `feat|fix|chore|docs|ci|refactor|test|perf`, a slash, then 1 to 48
 /// lowercase letters, digits and dashes, not starting with a dash.
 fn valid_branch(name: &str) -> bool {
@@ -326,15 +432,27 @@ impl TaskBranches {
     }
 
     /// `root` is the thread's checkout; `copy` is the agent's active copy, if any.
-    pub fn start(&self, data: &Path, root: &Path, copy: Option<&BotCopy>, thread: &str, agent: &str, branch: &str) -> Result<Started, String> {
+    /// `named`: the repository the agent asked for, for a thread whose folder
+    /// holds several checkouts (see `repos_in`).
+    pub fn start(&self, data: &Path, root: &Path, copy: Option<&BotCopy>, thread: &str, agent: &str, branch: &str, named: Option<&str>) -> Result<Started, String> {
         if !valid_branch(branch) {
             return Err(NAMING.into());
         }
         if let Some(have) = self.get(thread, agent)? {
             return Err(format!("You already have a task branch in this thread: {} in {}.", have.branch, crate::assistant_git::external_path(&have.path).display()));
         }
-        let top = git(data, root, &[], &[], &["rev-parse", "--show-toplevel"]).map_err(|_| NOT_GITHUB.to_string())?;
-        let top = std::fs::canonicalize(&top).map_err(|e| format!("Cannot resolve {top}: {e}"))?;
+        let top = match named {
+            Some(named) => repo_named(data, root, named)?,
+            None => match git(data, root, &[], &[], &["rev-parse", "--show-toplevel"]) {
+                Ok(top) => std::fs::canonicalize(top.trim()).map_err(|e| format!("Cannot resolve {top}: {e}"))?,
+                // A folder of checkouts: one is unambiguous, several must be named.
+                Err(_) => match repos_in(data, root).as_slice() {
+                    [one] => one.dir.clone(),
+                    [] => return Err(NOT_GITHUB.into()),
+                    many => return Err(multi_repo_refusal(many)),
+                },
+            },
+        };
         let push = git(data, &top, &[], &[], &["remote", "get-url", "--push", "origin"]).map_err(|_| NOT_GITHUB.to_string())?;
         let repo = crate::thread_git::repository(&push).map_err(|_| NOT_GITHUB.to_string())?;
         let parent = crate::bot_copies::worktrees_dir(data, &top);
@@ -426,6 +544,62 @@ pub(crate) mod fixture {
         pub(crate) bare: PathBuf,
         pub(crate) store: TaskBranches,
     }
+    /// A checkout at `dir` whose `origin` fetches from its own bare repository
+    /// (inside its `.git`) and pushes to `github.com/<slug>` (never reached).
+    pub(crate) fn checkout(dir: &Path, slug: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-qb", "main"]);
+        let bare = dir.join(".git").join("github.git");
+        git(dir, &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]);
+        git(dir, &["config", "user.name", "Fixture"]);
+        git(dir, &["config", "user.email", "test@example.invalid"]);
+        std::fs::write(dir.join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(dir.join("shared.txt"), "a\n").unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/inner.txt"), "inner\n").unwrap();
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-qm", "base"]);
+        git(dir, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git(dir, &["config", "remote.origin.pushurl", &format!("https://github.com/{slug}.git")]);
+        git(dir, &["config", "http.proxy", "http://127.0.0.1:9"]);
+        git(dir, &["push", "-q", bare.to_str().unwrap(), "main:main"]);
+        git(dir, &["fetch", "-q", "origin"]);
+        bare
+    }
+    /// A thread folder that is not itself a checkout, holding one checkout per
+    /// name: what a person points Deck at when their work sits in several repos.
+    pub(crate) struct Several {
+        pub(crate) data: TestDataDir,
+        parent: TestDataDir,
+        names: Vec<String>,
+        pub(crate) store: TaskBranches,
+    }
+    impl Several {
+        pub(crate) fn new(names: &[&str]) -> Self {
+            let (data, parent) = (TestDataDir::new(), TestDataDir::new());
+            for name in names {
+                checkout(&parent.path().join(name), &format!("test/{name}"));
+            }
+            let store = TaskBranches::new(data.path());
+            Self { data, parent, names: names.iter().map(|n| n.to_string()).collect(), store }
+        }
+        pub(crate) fn parent(&self) -> &Path { self.parent.path() }
+        pub(crate) fn root(&self, name: &str) -> PathBuf { std::fs::canonicalize(self.parent.path().join(name)).unwrap() }
+        /// Where Deck puts this checkout's task folders, beside it.
+        pub(crate) fn worktrees(&self, name: &str) -> PathBuf {
+            std::fs::canonicalize(self.parent.path()).unwrap().join(format!("{name}-worktrees"))
+        }
+        pub(crate) fn start(&self, name: Option<&str>, agent: &str, branch: &str) -> Result<Started, String> {
+            self.store.start(self.data.path(), self.parent(), None, "t", agent, branch, name)
+        }
+    }
+    impl Drop for Several {
+        fn drop(&mut self) {
+            for name in &self.names {
+                let _ = std::fs::remove_dir_all(self.worktrees(name));
+            }
+        }
+    }
     impl Repo {
         pub(crate) fn new() -> Self {
             let (data, root) = (TestDataDir::new(), TestDataDir::new());
@@ -460,7 +634,7 @@ pub(crate) mod fixture {
             crate::bot_copies::create_copy(self.root(), self.data.path(), "t", agent).unwrap()
         }
         pub(crate) fn start(&self, copy: Option<&BotCopy>, agent: &str, branch: &str) -> Result<Started, String> {
-            self.store.start(self.data.path(), self.root(), copy, "t", agent, branch)
+            self.store.start(self.data.path(), self.root(), copy, "t", agent, branch, None)
         }
         /// Moves `main` on GitHub (the bare origin) without touching the checkout's `main`.
         pub(crate) fn advance_origin(&self, file: &str, text: &str) {
@@ -482,7 +656,7 @@ pub(crate) mod fixture {
 
 #[cfg(test)]
 mod tests {
-    use super::fixture::{git, Repo};
+    use super::fixture::{git, Repo, Several};
     use super::*;
 
     const NAMING: &str = "Use a branch name like fix/paste-images: feat, fix, chore, docs, ci, refactor, test or perf, a slash, then lowercase letters, digits and dashes.";
@@ -788,5 +962,61 @@ mod tests {
         let Closed::Kept { why, .. } = closed else { panic!("removed the folder around a link it couldn't remove") };
         assert!(why.starts_with("Deck couldn't unlink node_modules: "), "{why}");
         assert!(repo.root().join("node_modules/pkg").is_dir(), "the linked folder is untouched");
+    }
+
+    #[test]
+    fn a_folder_of_checkouts_names_them_and_refuses_to_guess() {
+        let several = Several::new(&["api", "web"]);
+        assert!(repos_in(several.data.path(), several.parent()).len() == 2, "it is not itself a checkout");
+        let refused = several.start(None, "a", "fix/paste-images").unwrap_err();
+        assert!(refused.starts_with("This thread's folder holds 2 Git checkouts (api, web), so Deck can't tell which one to branch."), "{refused}");
+        assert!(refused.contains("task start fix/paste-images --repo api"), "{refused}");
+        assert_eq!(several.store.get("t", "a").unwrap(), None, "nothing was started");
+        for name in ["nope", "test/nope", "ap"] {
+            let why = several.start(Some(name), "a", "fix/paste-images").unwrap_err();
+            assert!(why.starts_with(&format!("No Git repository named {name} in ")), "{why}");
+            assert!(why.ends_with(" Name one of: api, web."), "{why}");
+        }
+        assert_eq!(several.store.get("t", "a").unwrap(), None);
+    }
+
+    #[test]
+    fn a_named_repository_gets_the_task_folder_branch_and_record() {
+        let several = Several::new(&["api", "web"]);
+        // By folder name, then by GitHub slug, case-insensitively.
+        for (agent, name, branch) in [("a", "api", "fix/in-api"), ("b", "TEST/WEB", "feat/in-web"), ("c", "web/", "docs/in-web")] {
+            let started = several.start(Some(name), agent, branch).unwrap();
+            let folder = &started.folder;
+            assert_eq!(folder.root, several.root(if name.to_ascii_lowercase().contains("api") { "api" } else { "web" }), "{name}");
+            assert_eq!(folder.path, several.worktrees(if name.to_ascii_lowercase().contains("api") { "api" } else { "web" }).join(branch.replace('/', "-")));
+            assert_eq!(folder.repo, if name.to_ascii_lowercase().contains("api") { "test/api" } else { "test/web" }, "{name}");
+            assert_eq!(git(&folder.path, &["symbolic-ref", "--short", "HEAD"]), branch);
+            // The worktree is registered in the checkout it was made from, not its sibling.
+            let registered = git(&folder.root, &["worktree", "list", "--porcelain"]);
+            assert!(registered.contains(folder.path.to_str().unwrap()), "{registered}");
+            assert_eq!(several.store.get("t", agent).unwrap(), Some(folder.clone()));
+        }
+        // The other checkout never saw a branch of the first one's.
+        assert!(git(&several.root("api"), &["branch", "--list"]).contains("fix/in-api"));
+        assert!(!git(&several.root("api"), &["branch", "--list"]).contains("in-web"));
+        assert!(git(&several.root("web"), &["branch", "--list"]).contains("in-web"));
+    }
+
+    #[test]
+    fn one_checkout_inside_a_folder_needs_no_name() {
+        let several = Several::new(&["only"]);
+        let started = several.start(None, "a", "fix/only").unwrap();
+        assert_eq!(started.folder.root, several.root("only"));
+        assert_eq!(started.folder.repo, "test/only");
+    }
+
+    #[test]
+    fn a_subfolder_of_a_checkout_branches_the_checkout_itself() {
+        let repo = Repo::new();
+        let sub = repo.root().join("sub");
+        let found = repos_in(repo.data.path(), &sub);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].dir, std::fs::canonicalize(repo.root()).unwrap(), "worktrees are made at the top");
+        assert_eq!(found[0].slug.as_deref(), Some("test/repo"));
     }
 }
