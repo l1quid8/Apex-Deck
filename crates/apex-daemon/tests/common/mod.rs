@@ -149,6 +149,22 @@ impl Conn {
     }
 }
 
+/// DIAGNOSTIC (temporary): every thread's stack in process `pid`, read without stopping it.
+fn stuck_stacks(pid: u32) -> String {
+    let cdb = r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe";
+    if !Path::new(cdb).exists() { return "no debugger on this machine".into(); }
+    let exe_dir = Path::new(env!("CARGO_BIN_EXE_apex-daemon-fixture")).parent().unwrap().display().to_string();
+    let symbols = format!(r"{exe_dir};srv*C:\sym*https://msdl.microsoft.com/download/symbols");
+    let child = Command::new(cdb).args(["-pv", "-p", &pid.to_string(), "-y", &symbols, "-c", "~*kc 60; q"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let Ok(mut child) = child else { return "the debugger did not start".into() };
+    let mut out = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || { let mut text = String::new(); let _ = std::io::Read::read_to_string(&mut out, &mut text); text });
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(180) { std::thread::sleep(Duration::from_millis(100)); }
+    let _ = child.kill();
+    reader.join().unwrap_or_default()
+}
+
 /// A running daemon process, killed when dropped.
 pub struct Process {
     pub child: Child,
@@ -213,7 +229,11 @@ impl Process {
                 }
                 return status;
             }
-            assert!(start.elapsed() < PATIENCE, "the daemon did not exit");
+            if start.elapsed() >= PATIENCE {
+                // DIAGNOSTIC (temporary): read the stuck daemon's thread stacks.
+                let late = stuck_stacks(self.child.id());
+                panic!("the daemon did not exit within {PATIENCE:?}: {late}; it said:\n{}", self.stderr());
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }

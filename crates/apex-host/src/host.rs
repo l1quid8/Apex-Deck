@@ -4941,11 +4941,15 @@ impl Host {
             self.room_stop(id, None);
         }
         let deadline = tokio::time::Instant::now() + limit;
+        eprintln!("DIAGNOSTIC winding down: waiting for running turns chains={}", self.chains.load(Ordering::SeqCst));
         while self.chains.load(Ordering::SeqCst) > 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        eprintln!("DIAGNOSTIC winding down: closing the assistant browser chains={}", self.chains.load(Ordering::SeqCst));
         crate::personal_worker::browser::shutdown(&self.paths.data).await;
+        eprintln!("DIAGNOSTIC winding down: ending terminals");
         self.shutdown();
+        eprintln!("DIAGNOSTIC winding down: done");
     }
 }
 

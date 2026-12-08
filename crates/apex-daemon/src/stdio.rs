@@ -145,13 +145,15 @@ fn run_in_process(paths: HostPaths, _lock: DataLock, stdin: File, stdout: File) 
         tracing::info!("running the host in this process; its work stops when this connection closes");
         let (input, output) = protocol::lines(tokio::fs::File::from_std(stdin), tokio::fs::File::from_std(stdout));
         tokio::select! {
-            _ = protocol::serve(daemon, Trust::Local, input, output) => {}
-            _ = stop => {}
+            _ = protocol::serve(daemon, Trust::Local, input, output) => tracing::debug!("the connection closed; winding down"),
+            _ = stop => tracing::debug!("asked to stop; winding down"),
         }
         host.wind_down(signals::WIND_DOWN).await;
+        tracing::debug!("wound down");
         Ok::<(), String>(())
     })?;
     runtime.shutdown_background();
+    tracing::debug!("leaving");
     Ok(())
 }
 

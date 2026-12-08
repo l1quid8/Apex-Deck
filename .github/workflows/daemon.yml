@@ -218,6 +218,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      # DIAGNOSTIC (temporary): repeat the stdio restart test to catch its shutdown timeout.
+      - name: Repeat the stdio restart test
+        shell: bash
+        run: |
+          cargo test --locked -p apex-daemon --features remote --test stdio --no-run
+          exe="$PWD/$(find target -name 'stdio-*.exe' | head -1)"; echo "running $exe"
+          loop() {
+            for i in $(seq 1 400); do
+              [ -e stop ] && return
+              if ! (cd crates/apex-daemon && "$exe") > run-$1.log 2>&1; then
+                touch stop; echo "=== loop $1 run $i failed ==="; cat run-$1.log; return
+              fi
+            done
+            echo "loop $1: no failures in 400 runs"
+          }
+          for n in 1 2 3 4; do loop $n & done
+          wait
       - name: Test apex-daemon
         run: cargo test --locked --no-fail-fast -p apex-daemon --features remote
 

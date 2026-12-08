@@ -920,6 +920,7 @@ where
                     return Ended::Closed;
                 }
                 None => {
+                    tracing::debug!(in_flight, waiting = waiting.len(), "the client stopped sending; draining replies");
                     daemon.host.search().close_session(&session);
                     session_cancel.cancel();
                     voice.close_all("connection closed");
