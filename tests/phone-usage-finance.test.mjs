@@ -10,23 +10,52 @@ import {
   MASKED_AMOUNT,
   buildAccountAgentPrompt,
   buildTransactionAgentPrompt,
+  financeAccountGroup,
   financeMonthKeys,
   financeTileSummary,
+  formatFinanceDay,
   formatFinanceMonth,
   formatFinanceMoney,
   formatSharedNames,
   getCachedFinance,
   getCachedUsage,
+  isFinanceSpendTransaction,
+  isLoanAccount,
+  isOwedAccount,
   refreshFinanceIfStale,
   refreshUsageIfStale,
   usageTileSummary,
 } from '../src/moreDataStore.ts';
 
-test('finance month helpers list months newest first and name them', () => {
-  const tx = (date) => ({ transactionId: date, itemId: 'i', accountId: 'a', name: 'x', amount: 1, currency: 'USD', date, pending: false, category: 'Food and drink' });
+test('finance month, account grouping, and day helpers format and classify cleanly', () => {
+  const tx = (date, amount = 1, category = 'Food and drink', reversed = false) => ({
+    transactionId: `${date}-${amount}`, itemId: 'i', accountId: 'a', name: 'x', amount, currency: 'USD', date, pending: false, category, reversed,
+  });
   assert.deepEqual(financeMonthKeys([tx('2026-10-03'), tx('2026-12-01'), tx('2026-10-20'), tx('bad')]), ['2026-12', '2026-10']);
   assert.equal(formatFinanceMonth('2026-11'), 'November 2026');
   assert.equal(formatFinanceMonth('2026-01'), 'January 2026');
+  assert.equal(formatFinanceDay('2026-12-08', '2026-12-08'), 'Today');
+  assert.equal(formatFinanceDay('2026-12-07', '2026-12-08'), 'Mon, Dec 7');
+
+  assert.equal(financeAccountGroup({ kind: 'depository', subtype: 'checking' }), 'cash');
+  assert.equal(financeAccountGroup({ kind: 'credit', subtype: 'credit card' }), 'credit');
+  assert.equal(financeAccountGroup({ kind: 'loan', subtype: 'auto' }), 'loan');
+  assert.equal(financeAccountGroup({ kind: 'investment', subtype: 'ira' }), 'investment');
+  assert.equal(isLoanAccount({ kind: 'loan', subtype: 'auto' }), true);
+  assert.equal(isOwedAccount({ kind: 'loan', subtype: 'auto' }), true);
+  assert.equal(isOwedAccount({ kind: 'depository', subtype: 'checking' }), false);
+
+  assert.equal(isFinanceSpendTransaction(tx('2026-12-05', 16.5, 'Food and drink')), true);
+  assert.equal(isFinanceSpendTransaction(tx('2026-12-05', -18.61, 'Shopping')), false);
+  assert.equal(isFinanceSpendTransaction(tx('2026-11-10', 1234.56, 'Loan payments', true)), false);
+  assert.equal(isFinanceSpendTransaction(tx('2026-11-10', 250, 'Loan payments', false)), false);
+  assert.equal(isFinanceSpendTransaction(tx('2026-11-10', 250, 'Transfer out', false)), false);
+
+  const loanPrompt = buildAccountAgentPrompt({
+    accountId: 'l1', itemId: 'i1', institutionName: 'Credit Union', name: 'Auto Loan', mask: '7731',
+    kind: 'loan', subtype: 'auto', currentBalance: 18420.66, currency: 'USD',
+  });
+  assert.match(loanPrompt, /\$18,420\.66 owed/);
 });
 
 test('financeTileSummary stays strictly neutral and never exposes dollar balances', () => {
@@ -251,7 +280,9 @@ const uiFixture = `<div id="root"></div><script type="module">
       { month: '2026-11', total: 42.00, categories: [{ category: 'Entertainment', amount: 42.00, count: 1 }] },
     ],
     transactions: [
-      { transactionId: 'tx-1', itemId: 'item-1', accountId: 'acc-1', name: 'Coffee Roasters', merchantName: 'Coffee Roasters', amount: 16.50, currency: 'USD', date: '2026-12-05', pending: false, category: 'Food and drink' },
+      { transactionId: 'tx-1', itemId: 'item-1', accountId: 'acc-1', name: 'COFFEE ROASTERS #104', merchantName: 'Coffee Roasters', amount: 16.50, currency: 'USD', date: '2026-12-05', pending: false, category: 'Food and drink' },
+      { transactionId: 'tx-2', itemId: 'item-1', accountId: 'acc-2', name: 'City Clinic', merchantName: 'City Clinic', amount: 210.00, currency: 'USD', date: '2026-12-04', pending: false, category: 'Medical' },
+      { transactionId: 'tx-3', itemId: 'item-1', accountId: 'acc-1', name: 'Hardware Depot refund', merchantName: 'Hardware Depot refund', amount: -18.61, currency: 'USD', date: '2026-12-03', pending: false, category: 'Shopping' },
       { transactionId: 'tx-nov-film', itemId: 'item-1', accountId: 'acc-1', name: 'Film Club', amount: 42.00, currency: 'USD', date: '2026-11-20', pending: false, category: 'Entertainment' },
       { transactionId: 'tx-nov-return', itemId: 'item-1', accountId: 'acc-1', name: 'Returned card payment', amount: 1234.56, currency: 'USD', date: '2026-11-10', pending: false, category: 'Loan payments', reversed: true },
       { transactionId: 'tx-nov-pay', itemId: 'item-1', accountId: 'acc-1', name: 'Autopay payment', amount: -1234.56, currency: 'USD', date: '2026-11-05', pending: false, category: 'Loan payments', reversed: true },
@@ -269,7 +300,8 @@ const uiFixture = `<div id="root"></div><script type="module">
       ],
       accounts: [
         ...financeState.accounts,
-        { accountId: 'acc-3', itemId: 'item-2', institutionName: 'Chase', name: 'Freedom', mask: '7777', kind: 'credit', subtype: 'credit card', currentBalance: 85.00, limit: 4000, currency: 'USD' },
+        { accountId: 'acc-3', itemId: 'item-2', institutionName: 'Chase', name: 'Checking', mask: '1180', kind: 'depository', subtype: 'checking', currentBalance: 3204.18, currency: 'USD' },
+        { accountId: 'acc-4', itemId: 'item-2', institutionName: 'Chase', name: 'Auto Loan', mask: '7731', kind: 'loan', subtype: 'auto', currentBalance: 18420.66, currency: 'USD' },
       ],
     };
     for (const cb of financeListeners) cb();
@@ -353,31 +385,33 @@ const uiFixture = `<div id="root"></div><script type="module">
     };
     window.go = (next) => { if (next !== 'finance') setShowBalances(false); setScreen(next); };
     return React.createElement('div', { className: 'ph-app' },
-      mountRaceCard && React.createElement('div', { hidden: true }, React.createElement(PlaidSettingsCard, { backend: raceBackend, highlight: false })),
-      screen !== 'more' && React.createElement('header', { className: 'ph-head' },
-        React.createElement('button', { type: 'button', className: 'ph-back', onClick: () => window.go('more') }, '‹ More'),
-        React.createElement('h1', { className: 'ph-head-title' }, screen === 'finance' ? 'Finance' : 'Usage'),
-        screen === 'finance' && React.createElement('button', {
-          type: 'button',
-          className: 'ph-icon ph-fin-toggle',
-          'aria-pressed': showBalances,
-          'aria-label': showBalances ? 'Hide balances' : 'Show balances',
-          onClick: () => setShowBalances((v) => !v),
-        }, showBalances ? 'Hide' : 'Show'),
+      React.createElement('div', { className: 'phone-frame' },
+        mountRaceCard && React.createElement('div', { hidden: true }, React.createElement(PlaidSettingsCard, { backend: raceBackend, highlight: false })),
+        screen !== 'more' && React.createElement('header', { className: 'ph-head' },
+          React.createElement('button', { type: 'button', className: 'ph-back', onClick: () => window.go('more') }, '‹ More'),
+          React.createElement('h1', { className: 'ph-head-title' }, screen === 'finance' ? 'Finance' : 'Usage'),
+          screen === 'finance' && React.createElement('button', {
+            type: 'button',
+            className: 'ph-icon ph-fin-toggle',
+            'aria-pressed': showBalances,
+            'aria-label': showBalances ? 'Hide balances' : 'Show balances',
+            onClick: () => setShowBalances((v) => !v),
+          }, showBalances ? 'Hide' : 'Show'),
+        ),
+        screen === 'more'
+          ? React.createElement(PhoneMore, { hosts: [host], covered: false, onOpen: (item) => window.go(item) })
+          : screen === 'usage'
+          ? React.createElement(PhoneUsage, { hosts: [host], covered: false })
+          : React.createElement(PhoneFinance, {
+              hosts: [host],
+              covered: false,
+              showBalances,
+              slowHintMs: 40,
+              rpcTimeoutMs: 180,
+              onAskAgent: (hostId, draft) => window.agentDrafts.push({ hostId, draft }),
+              getBankSignIn: () => window.sheetImpl ?? null,
+            }),
       ),
-      screen === 'more'
-        ? React.createElement(PhoneMore, { hosts: [host], covered: false, onOpen: (item) => window.go(item) })
-        : screen === 'usage'
-        ? React.createElement(PhoneUsage, { hosts: [host], covered: false })
-        : React.createElement(PhoneFinance, {
-            hosts: [host],
-            covered: false,
-            showBalances,
-            slowHintMs: 40,
-            rpcTimeoutMs: 180,
-            onAskAgent: (hostId, draft) => window.agentDrafts.push({ hostId, draft }),
-            getBankSignIn: () => window.sheetImpl ?? null,
-          }),
     );
   }
 
@@ -431,70 +465,130 @@ async function uiScenario(url) {
     await wait(() => window.events.some((e) => e.kind === 'reset' && e.tool === 'claude_code'), 'reset redeemed');
     await wait(() => document.body.innerText.includes('100%'), 'Claude 5-hour window refilled to 100%');
 
-    // 3. Return to More, open Finance: verify default •••• masking, eye toggle persistence across sheets, opt-in agent draft, and Trial slot unlink warning
+    // 3. Return to More, open Finance: verify Overview/Accounts/Transactions tabs, default •••• masking, eye toggle persistence, category drill-down, search, sheets, and Trial slot warnings
     await run(() => document.querySelector('.ph-back').click());
     await wait(() => document.querySelectorAll('.ph-more-tile').length === 7, 'back to More');
     await run(() => [...document.querySelectorAll('.ph-more-tile')].find((t) => t.querySelector('strong').textContent === 'Finance').click());
-    await wait(() => document.body.innerText.includes('Travel Card ••4242'), 'Finance screen');
+    await wait(() => document.querySelector('.ph-fin-tabs') && document.body.innerText.includes('Coffee Roasters'), 'Finance Overview screen');
 
     const maskedBody = await run(() => document.body.innerText);
     assert.equal(maskedBody.includes('$'), false, 'zero dollar amounts exposed before tapping eye toggle');
     assert.ok(maskedBody.includes('••••'), 'amounts masked as •••• by default');
-    assert.ok(maskedBody.includes('Last synced'), 'last synced timestamp shown');
+    assert.ok(maskedBody.includes('Synced '), 'synced timestamp shown');
+    assert.equal(await run(() => document.querySelectorAll('.ph-fin-in').length), 0, 'masked mode does not leak green money-in color');
+
+    // Open a refund's detail sheet while balances are hidden: must not leak "received" or money-in color
+    await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Hardware Depot refund')).click());
+    await wait(() => document.querySelector('.ph-sheet'), 'refund sheet in masked mode');
+    const maskedRefundSheet = await run(() => document.querySelector('.ph-sheet').innerText);
+    assert.ok(maskedRefundSheet.includes('••••'), 'refund sheet masks amount when hidden');
+    assert.equal(maskedRefundSheet.includes('$'), false, 'refund sheet exposes no dollar sign when hidden');
+    assert.equal(/\breceived\b/i.test(maskedRefundSheet), false, 'refund sheet does not leak "received" when balances are hidden');
+    assert.equal(await run(() => document.querySelectorAll('.ph-sheet .ph-fin-in').length), 0, 'refund sheet hides green money-in class when masked');
+    assert.equal(await run(() => document.activeElement === document.querySelector('.ph-sheet')), true, 'opening a sheet moves focus into the dialog');
+    await run(() => document.querySelector('.ph-sheet [aria-label="Close"]').click());
+    await wait(() => !document.querySelector('.ph-sheet'), 'masked refund sheet closed');
 
     // Toggle eye button ON
     await run(() => document.querySelector('.ph-fin-toggle').click());
-    await wait(() => document.body.innerText.includes('$410.25') && document.body.innerText.includes('$16.50'), 'amounts revealed');
+    await wait(() => document.body.innerText.includes('$535.75') && document.body.innerText.includes('$226.50') && document.body.innerText.includes('$16.50'), 'Overview amounts revealed');
+    assert.ok(await run(() => document.querySelector('.ph-fin-in')?.innerText.includes('+$18.61')), 'refund shown in green with +');
+    await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Hardware Depot refund')).click());
+    await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('+$18.61'), 'refund sheet in revealed mode');
+    assert.match(await run(() => document.querySelector('.ph-sheet').innerText), /\+\$18\.61 received/, 'refund sheet shows "received" once balances are revealed');
+    await run(() => document.querySelector('.ph-sheet [aria-label="Close"]').click());
+    await wait(() => !document.querySelector('.ph-sheet'), 'revealed refund sheet closed');
 
-    // Month stepper: newest month first, step back to November, returned payment is marked, step forward again
-    assert.match(await run(() => document.querySelector('.ph-fin-month').innerText), /December 2026 · \$226\.50 spent/);
+    // Month stepper on Overview Spending card: newest month first, step back to November, step forward again
+    assert.match(await run(() => document.querySelector('.ph-fin-spend').innerText), /December 2026[\s\S]*\$226\.50 spent/);
     assert.equal(await run(() => document.body.innerText.includes('Film Club')), false, 'November purchases hidden while December is shown');
     assert.equal(await run(() => document.querySelector('[aria-label="Next month"]').disabled), true, 'cannot step past the newest month');
-    assert.deepEqual(
-      await run(() => { const cs = getComputedStyle(document.querySelector('[aria-label="Previous month"]')); return [cs.marginLeft, cs.marginRight, cs.paddingLeft]; }),
-      ['0px', '0px', '12px'],
-      'month arrows keep their own spacing after phone.css loads',
-    );
     await run(() => document.querySelector('[aria-label="Previous month"]').click());
-    await wait(() => document.querySelector('.ph-fin-month').innerText.includes('November 2026'), 'stepped back to November');
-    const novBody = await run(() => document.body.innerText);
-    assert.ok(novBody.includes('Film Club') && novBody.includes('Entertainment'), 'November purchases and categories shown');
-    assert.equal(novBody.includes('Coffee Roasters'), false, 'December purchases hidden in November');
-    assert.equal(novBody.includes('Medical'), false, 'December categories hidden in November');
+    await wait(() => document.querySelector('.ph-fin-spend').innerText.includes('November 2026'), 'stepped back to November');
+    const novOverview = await run(() => document.body.innerText);
+    assert.ok(novOverview.includes('Film Club') && novOverview.includes('Entertainment'), 'November purchases and categories shown');
+    assert.equal(novOverview.includes('Coffee Roasters'), false, 'December purchases hidden in November');
+    assert.equal(novOverview.includes('Medical'), false, 'December categories hidden in November');
     assert.equal(await run(() => document.querySelectorAll('.ph-fin-reversed').length), 2, 'both halves of the returned payment are struck through');
-    assert.ok(novBody.includes('Returned'), 'returned payment labelled');
+    assert.ok(novOverview.includes('Returned'), 'returned payment labelled');
+
+    // Open returned payment sheet: mounts on .phone-frame above tab bar, closes with ×
     await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Autopay payment')).click());
     await wait(() => document.querySelector('.ph-sheet'), 'returned payment sheet');
     assert.match(await run(() => document.querySelector('.ph-sheet').innerText), /bank returned this payment/);
     assert.equal(
       await run(() => document.querySelector('.ph-sheet-back').parentElement.className),
-      'ph-app',
-      'sheets mount on the app frame, above the tab bar, not inside the scrolling page',
+      'phone-frame',
+      'sheets mount on .phone-frame, above the tab bar, not inside the scrolling page',
     );
     assert.deepEqual(
       await run(() => ['.ph-content.ph-finance', '.ph-content.ph-finance .ph-srow strong'].map((q) => getComputedStyle(document.querySelector(q)).userSelect)),
       ['none', 'none'],
       'a slow drag cannot select the page and its balances',
     );
-    await run(() => [...document.querySelectorAll('.ph-sheet button')].find((b) => b.innerText === 'Cancel').click());
-    await wait(() => !document.querySelector('.ph-sheet'), 'sheet closed');
+    await run(() => document.querySelector('.ph-sheet [aria-label="Close"]').click());
+    await wait(() => !document.querySelector('.ph-sheet'), 'sheet closed via ×');
     await run(() => document.querySelector('[aria-label="Next month"]').click());
-    await wait(() => document.querySelector('.ph-fin-month').innerText.includes('December 2026'), 'back to December');
+    await wait(() => document.querySelector('.ph-fin-spend').innerText.includes('December 2026'), 'back to December');
 
-    // Open purchase sheet: showBalances must persist!
+    // Tapping a category on Overview opens Transactions pre-filtered to that category
+    await run(() => [...document.querySelectorAll('.ph-fin-cat')].find((b) => b.innerText.includes('Food and drink')).click());
+    await wait(
+      () =>
+        document.querySelector('[role="radio"][aria-checked="true"]')?.textContent === 'Transactions' &&
+        document.querySelector('.ph-fin-chip.on')?.innerText.includes('Food and drink'),
+      'category tap opened Transactions filtered to Food and drink',
+    );
+    const filteredTxBody = await run(() => document.body.innerText);
+    assert.ok(filteredTxBody.includes('1 transaction') && filteredTxBody.includes('Coffee Roasters') && filteredTxBody.includes('Sat, Dec 5'), 'filtered day group shown');
+    assert.equal(filteredTxBody.includes('City Clinic'), false, 'non-matching category hidden');
+
+    // Clear category filter via Category picker sheet, then search by raw bank wording and empty-state reset
+    await run(() => document.querySelector('.ph-fin-chip.on').click());
+    await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('All categories'), 'category picker sheet');
+    await run(() => [...document.querySelectorAll('.ph-sheet .ph-srow')].find((b) => b.innerText.trim() === 'All categories').click());
+    await wait(() => !document.querySelector('.ph-sheet') && document.body.innerText.includes('City Clinic'), 'category filter cleared');
+
+    await run(() => {
+      const el = document.querySelector('.ph-fin-search input');
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      setter.call(el, '#104');
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await wait(() => document.body.innerText.includes('1 transaction') && document.body.innerText.includes('Coffee Roasters') && !document.body.innerText.includes('City Clinic'), 'search matches raw bank wording');
+    await run(() => {
+      const el = document.querySelector('.ph-fin-search input');
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      setter.call(el, 'no-such-merchant');
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await wait(() => document.body.innerText.includes('Nothing matches'), 'empty search state shown');
+    await run(() => document.querySelector('.ph-empty .ph-more-link').click());
+    await wait(() => document.body.innerText.includes('City Clinic') && document.body.innerText.includes('Coffee Roasters'), 'Clear filters restores transactions');
+
+    // Open purchase sheet: showBalances persists, raw bank wording shown, opt-in agent draft works
     await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Coffee Roasters')).click());
     await wait(() => document.querySelector('.ph-sheet'), 'purchase sheet open');
-    assert.match(await run(() => document.querySelector('.ph-sheet').innerText), /\$16\.50/, 'eye toggle state persists into sheet');
+    const txSheetText = await run(() => document.querySelector('.ph-sheet').innerText);
+    assert.match(txSheetText, /\$16\.50/, 'eye toggle state persists into sheet');
+    assert.match(txSheetText, /COFFEE ROASTERS #104/, 'raw bank wording shown in sheet');
     await run(() => [...document.querySelectorAll('.ph-sheet button')].find((b) => b.innerText.includes('Ask an agent about this purchase')).click());
     await wait(() => window.agentDrafts.length === 1, 'opt-in agent draft recorded');
     assert.match(await run(() => window.agentDrafts[0].draft), /Coffee Roasters for \$16\.50/);
 
-    // In-app sheet (BankSignInPlugin): asks for the in-app return, opens the sheet, checks once, no Safari card.
+    // Switch to Accounts tab
+    await run(() => [...document.querySelectorAll('.ph-fin-tabs [role="radio"]')].find((b) => b.textContent === 'Accounts').click());
+    await wait(() => document.body.innerText.includes('Credit cards') && document.body.innerText.includes('Travel Card ••4242'), 'Accounts tab rendered');
+    assert.match(await run(() => document.body.innerText), /Credit cards · \$535\.75 owed/);
+
+    // In-app sheet (BankSignInPlugin) via Link a bank sheet: asks for in-app return, checks once, no Safari card
     await run(() => {
       window.events.length = 0;
       window.sheetImpl = async (url) => { window.events.push({ kind: 'sheet', url }); return 'completed'; };
       document.querySelector('[aria-label="Link a bank"]').click();
     });
+    await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('Sign in on this iPhone'), 'Link a bank sheet open');
+    await run(() => [...document.querySelectorAll('.ph-sheet .ph-srow')].find((b) => b.innerText.includes('Sign in on this iPhone')).click());
     await wait(() => document.body.innerText.includes('Bank sign-in closed before a bank was linked.'), 'sheet exit without a bank reported');
     assert.deepEqual(
       await run(() => window.events.filter((e) => ['linkBegin', 'sheet', 'linkComplete'].includes(e.kind))),
@@ -505,21 +599,26 @@ async function uiScenario(url) {
       ],
     );
     assert.equal(await run(() => !!document.querySelector('a.ph-fin-safari-link')), false, 'no Safari waiting card for the sheet');
-    // Dismissing the sheet checks silently: no notice.
+
+    // Dismissing the sheet checks silently: no notice
     await run(() => {
       window.events.length = 0;
       window.sheetImpl = async () => 'cancelled';
       document.querySelector('[aria-label="Link a bank"]').click();
     });
+    await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('Sign in on this iPhone'), 'Link sheet open for cancel test');
+    await run(() => [...document.querySelectorAll('.ph-sheet .ph-srow')].find((b) => b.innerText.includes('Sign in on this iPhone')).click());
     await wait(() => window.events.some((e) => e.kind === 'linkComplete'), 'cancelled sheet still checked once');
     await wait(() => !document.body.innerText.includes('Bank sign-in closed before'), 'cancel shows no notice');
     await run(() => { window.sheetImpl = null; window.events.length = 0; });
 
-    // Verify Hosted Link fallback renders explicit <a href> tap-to-open Safari link in pending card
+    // Hosted Link fallback renders explicit <a href> tap-to-open Safari link in pending card
     await run(() => {
       window.open = () => null; // Simulate iOS WKWebView blocking async window.open
       document.querySelector('[aria-label="Link a bank"]').click();
     });
+    await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('Sign in on this iPhone'), 'Link sheet open for Safari fallback');
+    await run(() => [...document.querySelectorAll('.ph-sheet .ph-srow')].find((b) => b.innerText.includes('Sign in on this iPhone')).click());
     await wait(() => document.querySelector('a.ph-fin-safari-link'), 'Safari tap-to-open fallback link rendered');
     const safariHref = await run(() => document.querySelector('a.ph-fin-safari-link')?.getAttribute('href'));
     assert.equal(safariHref, 'https://secure.plaid.com/link/hosted-test-session');
@@ -527,8 +626,10 @@ async function uiScenario(url) {
     await run(() => [...document.querySelectorAll('.ph-card button')].find((b) => b.textContent === 'Cancel').click());
     await wait(() => !document.querySelector('a.ph-fin-safari-link'), 'pending Hosted Link dismissed');
 
-    // Verify linking a 2nd bank on Mac keeps waiting banner visible (no premature "Bank linked and synced.")
-    await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Link another bank on MacBook Pro')).click());
+    // Linking a 2nd bank on Mac keeps waiting banner visible, then groups Cash + Loans with owed label
+    await run(() => document.querySelector('[aria-label="Link a bank"]').click());
+    await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('Open sign-in on MacBook Pro'), 'Link sheet open for Mac browser');
+    await run(() => [...document.querySelectorAll('.ph-sheet .ph-srow')].find((b) => b.innerText.includes('Open sign-in on MacBook Pro')).click());
     await wait(() => document.body.innerText.includes('Complete bank sign-in in the browser window opened on MacBook Pro'), 'Mac browser waiting banner visible with 1 bank already linked');
     assert.equal(
       await run(() => document.body.innerText.includes('Bank linked and synced.')),
@@ -536,21 +637,29 @@ async function uiScenario(url) {
       'must not prematurely report Bank linked and synced while waiting for 2nd bank',
     );
     await run(() => window.simulateMacBankLinked());
-    await wait(() => document.body.innerText.includes('Bank linked and synced.') && document.body.innerText.includes('Freedom ••7777'), '2nd bank linked clears waiting banner and updates list');
+    await wait(() => document.body.innerText.includes('Bank linked and synced.') && document.body.innerText.includes('Auto Loan ••7731'), '2nd bank linked clears waiting banner and updates grouped accounts');
+    const groupedAccountsText = await run(() => document.body.innerText);
+    assert.match(groupedAccountsText, /Cash · \$3,204\.18/);
+    assert.match(groupedAccountsText, /Loans · \$18,420\.66 owed/);
 
-    // Unlink Chase first, then open Unlink sheet for Example Bank: verify 1-of-10 permanent Trial slot warning
-    await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Unlink Chase…')).click());
-    await wait(() => document.querySelector('.ph-sheet'), 'unlink Chase sheet');
-    await run(() => [...document.querySelectorAll('.ph-sheet .ph-fin-danger')][0].click());
-    await wait(() => !document.body.innerText.includes('Freedom ••7777'), 'Chase unlinked');
+    // Unlink Chase via its Account sheet (Unlink now lives inside each account's sheet)
+    await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Auto Loan ••7731')).click());
+    await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('Unlink Chase…'), 'Chase account sheet open');
+    assert.match(await run(() => document.querySelector('.ph-sheet').innerText), /\$18,420\.66 owed/, 'Loan sheet marks balance as owed');
+    await run(() => document.querySelector('.ph-sheet .ph-fin-danger').click());
+    await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('Unlink Chase?'), 'unlink Chase confirmation sheet');
+    await run(() => document.querySelector('.ph-sheet .ph-fin-danger').click());
+    await wait(() => !document.body.innerText.includes('Auto Loan ••7731'), 'Chase unlinked');
 
-    // Open Unlink sheet from Connection section: verify 1-of-10 permanent Trial slot warning
-    await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Unlink Example Bank…')).click());
-    await wait(() => document.querySelector('.ph-sheet'), 'unlink confirmation sheet');
+    // Open Travel Card account sheet: verify Recent purchases and Unlink Trial slot warning
+    await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Travel Card ••4242')).click());
+    await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('Coffee Roasters'), 'account sheet shows recent purchases');
+    await run(() => document.querySelector('.ph-sheet .ph-fin-danger').click());
+    await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('Unlink Example Bank?'), 'unlink Example Bank confirmation sheet');
     const unlinkText = await run(() => document.querySelector('.ph-sheet').innerText);
-    assert.match(unlinkText, /Permanent Trial limit/);
-    assert.match(unlinkText, /1 of your 10 free Plaid Trial slots/);
-    await run(() => [...document.querySelectorAll('.ph-sheet .ph-fin-danger')][0].click());
+    assert.match(unlinkText, /You won’t get this Trial slot back/);
+    assert.match(unlinkText, /another of your 10 slots/);
+    await run(() => document.querySelector('.ph-sheet .ph-fin-danger').click());
     await wait(() => window.events.some((e) => e.kind === 'unlink' && e.itemId === 'item-1'), 'item unlinked');
     await wait(() => document.body.innerText.includes('No banks linked yet'), 'transitioned to empty linked state with monotonic slot counter');
     assert.match(await run(() => document.body.innerText), /2 of 10 Trial slots used in Deck/);

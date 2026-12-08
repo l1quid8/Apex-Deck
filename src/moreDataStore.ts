@@ -340,6 +340,61 @@ export function isCreditAccount(account: Pick<FinanceAccount, "kind" | "subtype"
   return account.kind.toLowerCase() === "credit" || (account.subtype ?? "").toLowerCase().includes("credit");
 }
 
+export function isLoanAccount(account: Pick<FinanceAccount, "kind" | "subtype">): boolean {
+  const kind = account.kind.toLowerCase();
+  const sub = (account.subtype ?? "").toLowerCase();
+  return kind === "loan" || sub.includes("loan") || sub.includes("mortgage");
+}
+
+export function isOwedAccount(account: Pick<FinanceAccount, "kind" | "subtype">): boolean {
+  return isCreditAccount(account) || isLoanAccount(account);
+}
+
+export type FinanceAccountGroup = "cash" | "credit" | "loan" | "investment" | "other";
+
+export function financeAccountGroup(account: Pick<FinanceAccount, "kind" | "subtype">): FinanceAccountGroup {
+  if (isCreditAccount(account)) return "credit";
+  if (isLoanAccount(account)) return "loan";
+  const kind = account.kind.toLowerCase();
+  if (kind === "depository") return "cash";
+  if (kind === "investment") return "investment";
+  return "other";
+}
+
+/** Mirrors host `compute_category_spending`: positive, non-reversed purchases excluding money movement. */
+export function isFinanceSpendTransaction(tx: Pick<FinanceTransaction, "amount" | "reversed" | "category">): boolean {
+  if (!(tx.amount > 0) || !Number.isFinite(tx.amount)) return false;
+  if (tx.reversed) return false;
+  const cat = tx.category.trim().toLowerCase();
+  return cat !== "loan payments" && cat !== "card payment" && cat !== "transfer in" && cat !== "transfer out";
+}
+
+export function localIsoDate(nowMs = Date.now()): string {
+  const d = new Date(nowMs);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export function formatFinanceDay(iso: string | null | undefined, todayIso?: string): string {
+  if (!iso) return "";
+  const trimmed = iso.trim();
+  if (todayIso && trimmed === todayIso) return "Today";
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!match) return formatShortIsoDate(trimmed);
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const day = Number(match[3]);
+  if (!y || m < 1 || m > 12 || day < 1 || day > 31) return trimmed;
+  return new Date(Date.UTC(y, m - 1, day)).toLocaleDateString("en-US", {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  });
+}
+
 export function accountTitleWithMask(account: Pick<FinanceAccount, "name" | "mask">): string {
   return account.mask ? `${account.name} ••${account.mask}` : account.name;
 }
@@ -378,7 +433,7 @@ export function buildAccountAgentPrompt(account: FinanceAccount): string {
   const title = accountTitleWithMask(account);
   const kind = accountKindWords(account).toLowerCase();
   const bal = account.currentBalance != null
-    ? `${formatFinanceMoney(account.currentBalance, account.currency, true)}${isCreditAccount(account) ? " owed" : " balance"}`
+    ? `${formatFinanceMoney(account.currentBalance, account.currency, true)}${isOwedAccount(account) ? " owed" : " balance"}`
     : "balance not reported";
   const limit = account.limit != null ? `, limit ${formatFinanceMoney(account.limit, account.currency, true)}` : "";
   return `Looking at my ${account.institutionName} ${title} (${kind}: ${bal}${limit}): `;
