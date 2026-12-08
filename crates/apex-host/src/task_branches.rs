@@ -993,7 +993,13 @@ mod tests {
             assert_eq!(git(&folder.path, &["symbolic-ref", "--short", "HEAD"]), branch);
             // The worktree is registered in the checkout it was made from, not its sibling.
             let registered = git(&folder.root, &["worktree", "list", "--porcelain"]);
-            assert!(registered.contains(folder.path.to_str().unwrap()), "{registered}");
+            // Git prints C:/ paths on Windows, so match the branch and folder name, not the path text.
+            let leaf = format!("/{}", folder.path.file_name().unwrap().to_str().unwrap());
+            assert!(
+                registered.lines().any(|line| line.starts_with("worktree ") && line.ends_with(&leaf))
+                    && registered.contains(&format!("branch refs/heads/{branch}")),
+                "{registered}"
+            );
             assert_eq!(several.store.get("t", agent).unwrap(), Some(folder.clone()));
         }
         // The other checkout never saw a branch of the first one's.
