@@ -223,14 +223,18 @@ jobs:
         shell: bash
         run: |
           cargo test --locked -p apex-daemon --features remote --test stdio --no-run
-          fails=0
-          for i in $(seq 1 400); do
-            if ! cargo test --locked -p apex-daemon --features remote --test stdio > run.log 2>&1; then
-              fails=$((fails+1)); echo "=== run $i failed ==="; cat run.log
-              [ $fails -ge 3 ] && break
-            fi
-          done
-          echo "failures: $fails of $i runs"
+          exe="$PWD/$(find target -name 'stdio-*.exe' | head -1)"; echo "running $exe"
+          loop() {
+            for i in $(seq 1 400); do
+              [ -e stop ] && return
+              if ! (cd crates/apex-daemon && "$exe") > run-$1.log 2>&1; then
+                touch stop; echo "=== loop $1 run $i failed ==="; cat run-$1.log; return
+              fi
+            done
+            echo "loop $1: no failures in 400 runs"
+          }
+          for n in 1 2 3 4; do loop $n & done
+          wait
       - name: Test apex-daemon
         run: cargo test --locked --no-fail-fast -p apex-daemon --features remote
 
