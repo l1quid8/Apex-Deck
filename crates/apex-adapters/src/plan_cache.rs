@@ -361,4 +361,53 @@ mod tests {
         assert_eq!(slot_key(Some(" Gemini-4-Argon ")), "gemini-4-argon");
         assert_eq!(slot_key(Some("  ")), "");
     }
+
+    #[tokio::test]
+    async fn account_wide_providers_share_the_unnamed_slot_with_remember_and_last() {
+        assert!(crate::plan_usage_is_per_model(AgentTool::Gemini));
+        for tool in [AgentTool::ClaudeCode, AgentTool::Codex, AgentTool::Grok, AgentTool::Muse] {
+            assert!(!crate::plan_usage_is_per_model(tool));
+            assert_eq!(crate::plan_cache_model(tool, Some("any-model")), None);
+        }
+        assert_eq!(
+            slot_key(crate::plan_cache_model(AgentTool::Gemini, Some(" Gemini-4-Argon "))),
+            "gemini-4-argon"
+        );
+
+        let provider = Provider::new();
+        let reads = AtomicUsize::new(0);
+        let first_key = slot_key(crate::plan_cache_model(AgentTool::ClaudeCode, Some("claude-opus-4-7")));
+        let second_key = slot_key(crate::plan_cache_model(AgentTool::ClaudeCode, Some("claude-sonnet-4-6")));
+        assert_eq!(first_key, "");
+        assert_eq!(second_key, "");
+
+        let first = provider
+            .get(&first_key, FRESH, || async {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Ok(plan(62, false))
+            })
+            .await
+            .unwrap();
+        let second = provider
+            .get(&second_key, FRESH, || async {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Ok(plan(99, false))
+            })
+            .await
+            .unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(first, Some(plan(62, false)));
+        assert_eq!(second, Some(plan(62, false)));
+        // `use_plan_reset` reads from `provider.last()` (the unnamed slot).
+        assert_eq!(provider.last(), Some(plan(62, false)));
+
+        // After `use_plan_reset` writes to the unnamed slot via `note`, named-model
+        // callers immediately see the post-reset plan instead of stale data.
+        provider.note(Instant::now(), &plan(0, false));
+        let after_reset = provider
+            .get(&second_key, FRESH, || async { panic!("must reuse post-reset plan") })
+            .await
+            .unwrap();
+        assert_eq!(after_reset, Some(plan(0, false)));
+    }
 }

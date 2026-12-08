@@ -1141,9 +1141,21 @@ impl Host {
         let mut reads: Vec<(AgentTool, Option<String>)> = Vec::new();
         for config in configs {
             if let apex_core::Backend::Agent { tool, model } = &config.backend {
-                let read = (*tool, model.clone());
-                if !reads.contains(&read) {
-                    reads.push(read);
+                let model = apex_adapters::plan_usage_is_per_model(*tool)
+                    .then(|| {
+                        model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .flatten();
+                if !reads.iter().any(|(t, m)| {
+                    *t == *tool
+                        && m.as_deref().map(str::to_lowercase)
+                            == model.as_deref().map(str::to_lowercase)
+                }) {
+                    reads.push((*tool, model));
                 }
             }
         }
