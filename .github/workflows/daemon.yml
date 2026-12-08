@@ -224,8 +224,8 @@ jobs:
         run: |
           cargo test --locked -p apex-daemon --features remote --test stdio --no-run
           fails=0
-          for i in $(seq 1 300); do
-            if ! cargo test --locked -p apex-daemon --features remote --test stdio a_chat_a_terminal > run.log 2>&1; then
+          for i in $(seq 1 400); do
+            if ! cargo test --locked -p apex-daemon --features remote --test stdio > run.log 2>&1; then
               fails=$((fails+1)); echo "=== run $i failed ==="; cat run.log
               [ $fails -ge 3 ] && break
             fi
