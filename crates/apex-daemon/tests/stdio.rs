@@ -19,7 +19,7 @@ fn in_process_stdio_supports_data_paths_too_long_for_a_socket() {
 #[test]
 fn a_chat_a_terminal_an_approval_and_a_restart_over_stdio() {
     let data = temp_dir();
-    let mut first = StdioClient::spawn(&["--stdio"], &data.0);
+    let mut first = StdioClient::spawn_with(&["--stdio"], &data.0, &[("APEX_DECK_LOG", "debug".to_string())]);
     let hello = first.hello(None);
     assert_eq!((hello["protocol"].clone(), hello["resumed"].clone()), (json!(1), json!(false)));
     assert_eq!(hello["host_id"].as_str().unwrap().len(), 32);
@@ -29,7 +29,7 @@ fn a_chat_a_terminal_an_approval_and_a_restart_over_stdio() {
     assert!(first.stderr().contains("stops when this connection closes"));
 
     // A restart brings the chat and the session back, under a new boot id.
-    let mut second = StdioClient::spawn(&["--stdio"], &data.0);
+    let mut second = StdioClient::spawn_with(&["--stdio"], &data.0, &[("APEX_DECK_LOG", "debug".to_string())]);
     let again = second.hello(Some(json!({ "boot_id": hello["boot_id"], "seq": 0 })));
     assert_eq!(again["host_id"], hello["host_id"]);
     assert_ne!(again["boot_id"], hello["boot_id"]);

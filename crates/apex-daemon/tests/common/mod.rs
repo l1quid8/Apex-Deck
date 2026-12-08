@@ -213,7 +213,15 @@ impl Process {
                 }
                 return status;
             }
-            assert!(start.elapsed() < PATIENCE, "the daemon did not exit");
+            if start.elapsed() >= PATIENCE {
+                // DIAGNOSTIC (temporary): keep waiting to learn whether it is slow or stuck.
+                let late = loop {
+                    if let Some(status) = self.child.try_wait().unwrap() { break format!("exited late ({status}) after {:?}", start.elapsed()); }
+                    if start.elapsed() > Duration::from_secs(90) { break "still running after 90 s".to_string(); }
+                    std::thread::sleep(Duration::from_millis(20));
+                };
+                panic!("the daemon did not exit within {PATIENCE:?}: {late}; it said:\n{}", self.stderr());
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
