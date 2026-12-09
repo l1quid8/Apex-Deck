@@ -8,7 +8,7 @@ import path from 'node:path';
 /** The .app that contains the Electron executable, or null off macOS. */
 export function electronApp(executable, platform = process.platform) {
   if (platform !== 'darwin') return null;
-  const app = path.resolve(executable, '..', '..', '..');
+  const app = path.posix.resolve(executable, '..', '..', '..');
   return app.endsWith('.app') ? app : null;
 }
 
