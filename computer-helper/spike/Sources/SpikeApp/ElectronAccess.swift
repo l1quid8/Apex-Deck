@@ -1,9 +1,10 @@
 import AppKit
 import ApplicationServices
 
-/// Electron apps (Deck, VS Code, Slack, Discord...) build their accessibility tree only
-/// after an assistive tool sets `AXManualAccessibility`; until then a window reads as its
-/// three title-bar buttons. The switch costs the app some speed, so it is turned on for an
+/// Electron apps (Deck, VS Code, Slack, Discord...) and Chromium browsers (Brave, Chrome,
+/// Edge...) build their web accessibility tree only after an assistive tool sets
+/// `AXManualAccessibility`; until then an Electron window reads as its three title-bar
+/// buttons and a browser as its toolbar, with no page. The switch costs the app some speed, so it is turned on for an
 /// app while a turn works in it, and off when the last such turn ends. An app that already
 /// had its tree (VoiceOver, another tool) is never touched: its getter always reads false,
 /// so "already on" is told by a web area already being present.
@@ -83,13 +84,28 @@ final class ElectronAccess {
 
   static func bundled(_ app: NSRunningApplication) -> Bool {
     guard !app.isTerminated, let url = app.bundleURL else { return false }
-    return FileManager.default.fileExists(atPath: url.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path)
+    return chromiumBundle(url)
+  }
+
+  /// Electron, or a Chromium browser: its framework (named after the browser) carries
+  /// Chromium's crash handler.
+  static func chromiumBundle(_ url: URL) -> Bool {
+    let frameworks = url.appendingPathComponent("Contents/Frameworks")
+    let files = FileManager.default
+    if files.fileExists(atPath: frameworks.appendingPathComponent("Electron Framework.framework").path) { return true }
+    let names = (try? files.contentsOfDirectory(atPath: frameworks.path)) ?? []
+    return names.contains { name in
+      name.hasSuffix(" Framework.framework")
+        && files.fileExists(atPath: frameworks.appendingPathComponent("\(name)/Versions/Current/Helpers/chrome_crashpad_handler").path)
+    }
   }
 
   static func write(_ pid: pid_t, _ on: Bool) -> Bool {
     let root = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(root, 0.5)
-    return AXUIElementSetAttributeValue(root, attribute as CFString, on ? kCFBooleanTrue : kCFBooleanFalse) == .success
+    let result = AXUIElementSetAttributeValue(root, attribute as CFString, on ? kCFBooleanTrue : kCFBooleanFalse)
+    // Chromium browsers act on the switch but answer "unsupported" (seen on Brave 2026-12-08).
+    return result == .success || result == .attributeUnsupported
   }
 
   /// Breadth-first over the app's windows, bounded so a large live tree stays cheap.

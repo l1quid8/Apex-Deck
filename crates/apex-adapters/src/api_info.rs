@@ -340,8 +340,24 @@ pub async fn models(base_url: &str, api_key_env: Option<&str>) -> Result<Vec<Api
             });
         }
     }
+    if is_direct_deepseek(base) {
+        for model in &mut models {
+            // DeepSeek's /models lists only IDs. V4.1 Flash reads images natively since 2026-09-10;
+            // the old vision preview name now resolves to it.
+            // https://api-docs.deepseek.com/guides/vision
+            model.image_input = model.image_input.or(deepseek_image_input(&model.id));
+        }
+    }
     cache.lock().unwrap().insert(key, (Instant::now(), models.clone()));
     Ok(models)
+}
+
+fn deepseek_image_input(id: &str) -> Option<bool> {
+    matches!(id, "deepseek-flash" | "deepseek-v4-flash-vision-exp").then_some(true)
+}
+
+fn is_direct_deepseek(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).ok().and_then(|url| url.host_str().map(str::to_lowercase)).as_deref() == Some("api.deepseek.com")
 }
 
 /// Whether `base_url` is Venice's API, the one provider with image and
@@ -449,6 +465,15 @@ mod tests {
         ]}));
         assert_eq!(models.iter().map(|m| m.image_input).collect::<Vec<_>>(),
             vec![Some(false), Some(true), Some(false), None, None]);
+    }
+
+    #[test]
+    fn deepseek_flash_reads_images_and_other_ids_stay_unknown() {
+        assert!(is_direct_deepseek("https://api.deepseek.com/v1"));
+        assert!(!is_direct_deepseek("https://api.venice.ai/api/v1"));
+        assert_eq!(deepseek_image_input("deepseek-flash"), Some(true));
+        assert_eq!(deepseek_image_input("deepseek-v4-flash-vision-exp"), Some(true));
+        assert_eq!(deepseek_image_input("deepseek-v4-pro"), None);
     }
 
     fn venice_glm() -> Value {
