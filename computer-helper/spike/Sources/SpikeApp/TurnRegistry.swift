@@ -140,8 +140,14 @@ final class TurnRegistry {
     if let identity = turn.grants[bundle] { return identity }
     // A read-only approval never carries over to a turn that can control the app.
     guard let shared = threadGrants[turn.thread], shared.scope == turn.grantScope,
-      let grant = shared.apps[bundle], grant.control || turn.access == "read" else { throw Refusal("app_grant_required") }
+      let grant = shared.apps[bundle], grant.control || turn.access == "read" else { throw Self.grantRequired(bundle) }
     return grant.identity
+  }
+  /// App access lasts one reply unless the person allowed the whole thread, so an agent
+  /// that carries on in its next reply must ask again. Say so, rather than a bare code.
+  static func grantRequired(_ bundle: String) -> Refusal {
+    let app = Policy.target(bundle, fullAccess: true) ? " with app \"\(bundle)\"" : ""
+    return Refusal("app_grant_required; call request_app\(app) first. App access lasts one reply unless the person allowed the whole thread, so ask again in each new reply")
   }
   /// Prompt-free turns may send foreground shortcuts. Protected targets still apply.
   func isPromptFree(_ token: String?) -> Bool {

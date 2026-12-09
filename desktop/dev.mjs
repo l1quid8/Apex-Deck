@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import * as devTest from './dev-test/profile.mjs';
 import { createServer } from 'vite';
 import { developmentDataDir, developmentHostDataDir } from './sidecar.mjs';
+import { electronApp, ensureVerifiableSignature } from './devElectronSignature.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const server = await createServer();
@@ -37,6 +38,7 @@ if (process.platform === 'darwin' && fs.existsSync(hmrBin) &&
   env.APEX_DECK_DATA_DIR = devTest.folder;
   env.APEX_DAEMON_BIN = devTest.daemon;
 }
+ensureVerifiableSignature(electronApp(electron));
 const app = spawn(electron, ['.'], { stdio: 'inherit', env });
 app.on('exit', async (code) => {
   await server.close();
