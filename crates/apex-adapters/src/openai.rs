@@ -431,8 +431,12 @@ impl Participant for OpenAiCompatParticipant {
                 let access = request.access.unwrap_or(self.config.access);
                 let turn = api_tools::Turn::new(tools, access, request.plan, self.config.access, approver, on_progress)
                     .with_computer(request.computer.as_ref()).with_cwd(request.cwd);
+                // Screenshots unless the model list says this model takes no
+                // pictures, the same rule as an attached image. A server
+                // that says nothing gets tried; if it refuses, the picture
+                // becomes a note and screenshots stay off for this reply.
                 let supports_images = turn.has_computer_server() && crate::api_info::model(base_url, api_key_env.as_deref(), model)
-                    .await.is_some_and(|m| m.image_input == Some(true));
+                    .await.is_none_or(|m| m.image_input != Some(false));
                 Some(turn.with_can_read_images(supports_images))
             }
             _ if signed => return Err(ParticipantError::NotConfigured(format!(
@@ -572,6 +576,7 @@ impl Participant for OpenAiCompatParticipant {
                 if !latest_upload && !images_off && matches!(status.as_u16(), 400 | 404 | 415 | 422 | 501) && refuses_images(&lower) && drop_images(&mut messages) {
                     images_off = true;
                     computer_images.clear();
+                    turn = turn.map(|turn| turn.with_can_read_images(false));
                     continue;
                 }
                 let snippet = provider_text(&text, 300, computer_content);
@@ -1045,6 +1050,15 @@ mod tests {
     // protocol order, over-broad pruning or missing opt-in breaks these tests.
     #[cfg(unix)]
     async fn screenshot_roundtrip(can_read_images: bool, server: &str) -> (Vec<Value>, Vec<String>, String) {
+        screenshot_roundtrip_with(Some(can_read_images), false, server).await
+    }
+
+    /// `vision` is what the model list says (None: nothing); `refuse` makes
+    /// the server turn down any request carrying a picture, as a text-only
+    /// local server does. A refusing run sends no uploaded picture, so the
+    /// only pictures are screenshots.
+    #[cfg(unix)]
+    async fn screenshot_roundtrip_with(vision: Option<bool>, refuse: bool, server: &str) -> (Vec<Value>, Vec<String>, String) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1076,11 +1090,21 @@ mod tests {
                     bytes.extend_from_slice(&buffer[..n]);
                 }
                 if models {
-                    let body = json!({"data":[{"id":"fixture-vision","model_spec":{"capabilities":{"supportsVision":can_read_images}}}]}).to_string();
+                    let body = match vision {
+                        Some(vision) => json!({"data":[{"id":"fixture-vision","model_spec":{"capabilities":{"supportsVision":vision}}}]}),
+                        None => json!({"data":[{"id":"fixture-vision"}]}),
+                    }.to_string();
                     socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
                     continue;
                 }
-                received.lock().unwrap().push(serde_json::from_slice::<Value>(&bytes[header_end..header_end + length]).unwrap());
+                let request: Value = serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
+                let has_image = request.to_string().contains("\"image_url\"");
+                received.lock().unwrap().push(request);
+                if refuse && has_image {
+                    let body = r#"{"error":{"message":"vision is not supported by this model","type":"invalid_request_error"}}"#;
+                    socket.write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                    continue;
+                }
                 let delta = if round < 3 {
                     let count = if round == 0 { 2 } else { 1 };
                     json!({"tool_calls": (0..count).map(|index| json!({"index":index,"id":format!("shot-{round}-{index}"),"type":"function","function":{
@@ -1113,7 +1137,7 @@ done
 "#;
         let config: ParticipantConfig = serde_json::from_value(json!({"id":"vision", "display_name":"Vision", "backend":{
             "kind":"open_ai_compatible", "base_url":format!("http://{address}/v1"),"model":"fixture-vision"
-        }, "can_read_images":!can_read_images})).unwrap();
+        }, "can_read_images":vision != Some(true)})).unwrap();
         let tools = ToolBox {
             mcp: api_tools::mcp_client::fixture_pool(vec![api_tools::mcp_client::ServerSpec { name:server.into(), transport:api_tools::mcp_client::Transport::Stdio{
                 command:"sh".into(), args:vec!["-c".into(),script.into()],env:vec![]
@@ -1122,11 +1146,11 @@ done
         };
         let mut bot = OpenAiCompatParticipant::new(config);
         bot.tools = Some(Arc::new(tools));
-        let path = std::env::temp_dir().join(format!("apex-tool-upload-{}-{}-{server}-{can_read_images}.png",std::process::id(),address.port()));
+        let path = std::env::temp_dir().join(format!("apex-tool-upload-{}-{}-{server}-{vision:?}-{refuse}.png",std::process::id(),address.port()));
         std::fs::write(&path,b"\x89PNG\r\n\x1a\nupload").unwrap();
         bot = bot.with_attachment_roots(vec![path.parent().unwrap().to_path_buf()]);
         let request = TurnRequest { computer: None, effort_override:None,access:None,system:"test".into(),turns:vec![apex_core::ViewTurn{
-            role:Role::User,content:format!("Attached image: {}",path.display())
+            role:Role::User,content:if refuse { "Look at the screen.".into() } else { format!("Attached image: {}",path.display()) }
         }],unseen:vec![],plan:false,cwd:None, ..Default::default() };
         let work = Mutex::new(Vec::new());
         let reply = bot.respond_with_progress(request,&|progress| if let Progress::Work(step)=progress {
@@ -1193,6 +1217,30 @@ done
         assert!(!bodies[3].to_string().contains("SCREEN_SECRET"),"capture must be refused");
         let images = messages.iter().filter_map(|m|m["content"].as_array()).flatten().filter(|p|p["type"]=="image_url").count();
         assert_eq!(images,1,"only the ordinary uploaded attachment remains");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn model_list_that_says_nothing_still_gets_screenshots() {
+        let (bodies,_,reply) = screenshot_roundtrip_with(None,false,"apex-computer").await;
+        assert_eq!(reply,"done");
+        let messages = bodies[1]["messages"].as_array().unwrap();
+        let images: Vec<_> = messages[5]["content"].as_array().unwrap().iter().filter_map(|p|p["image_url"]["url"].as_str()).collect();
+        assert_eq!(images,["data:image/png;base64,AQ==","data:image/png;base64,Ag=="]);
+        assert!(messages.iter().filter(|m|m["role"]=="tool").all(|m|!m["content"].as_str().unwrap().contains("can't read screenshots")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn server_that_refuses_a_screenshot_falls_back_to_text_for_the_reply() {
+        let (bodies,_,reply) = screenshot_roundtrip_with(None,true,"apex-computer").await;
+        assert_eq!(reply,"done","a refused picture must not fail the reply");
+        let last = bodies.last().unwrap();
+        assert!(!last.to_string().contains("\"image_url\""),"no picture is sent again after the refusal");
+        assert!(last.to_string().contains("not sent: this model's server does not accept images"),"the refused picture becomes a note");
+        let tool_results: Vec<_> = last["messages"].as_array().unwrap().iter().filter(|m|m["role"]=="tool").collect();
+        assert!(tool_results.last().unwrap()["content"].as_str().unwrap().contains("This model can't read screenshots"),
+            "later screenshots in the reply are refused up front");
     }
 
     #[cfg(unix)]
