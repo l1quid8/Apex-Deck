@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>03 · Finance · Net worth details</title>
+<style>
+html,body{margin:0;background:#000}
+button:focus-visible,a:focus-visible{outline:2px solid #3def91;outline-offset:1px}
+.glass{background:rgba(24,24,24,.78);-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px);border:1px solid rgba(42,42,42,.9)}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+
+.card{display:block;background:#181818;border-radius:18px;padding:14px;color:#f2f2f2;text-decoration:none}
+.section-title{font-size:14px;font-weight:600;color:#9a9a9a;margin:23px 4px 8px}
+.label{font-size:13px;color:#9a9a9a}
+.amount{font-variant-numeric:tabular-nums;white-space:nowrap}
+.net-total{font-size:32px;font-weight:650;letter-spacing:-1px;margin:3px 0 2px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.chevron{color:#9a9a9a;font-size:24px;line-height:1}
+.split{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;border-top:1px solid #2a2a2a;margin-top:16px;padding-top:12px}
+.split dt{font-size:12px;color:#9a9a9a}
+.split dd{font-size:14px;font-weight:600;margin:3px 0 0}
+
+.stage{position:relative;width:min(100vw,402px);height:874px}
+.scrim{position:absolute;inset:0;background:rgba(0,0,0,.62)}
+.sheet{position:absolute;inset:auto 0 0;max-height:calc(100% - 105px);box-sizing:border-box;overflow:auto;padding:8px 20px 28px;background:#181818;color:#f2f2f2;border:1px solid #2a2a2a;border-bottom:0;border-radius:28px 28px 0 0;font:17px/1.3 -apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;-webkit-font-smoothing:antialiased;color-scheme:dark}
+.handle{width:34px;height:4px;margin:0 auto 7px;background:#606060;border-radius:2px}
+.sheet-head{display:grid;grid-template-columns:52px 1fr 52px;align-items:center;min-height:44px;margin-bottom:8px}
+.sheet h2{grid-column:2;margin:0;text-align:center;font-size:17px;font-weight:650}
+.done{display:grid;place-items:center;min-height:44px;color:#3def91;text-decoration:none;font-size:15px;font-weight:600}
+.snapshot{margin:0;color:#9a9a9a;font-size:13px}
+.ranges{display:grid;grid-template-columns:repeat(4,1fr);gap:3px;padding:3px;margin:16px 0 12px;background:#0f0f0f;border-radius:12px}
+.ranges button{border:0;border-radius:9px;min-height:44px;background:transparent;color:#b5b5b5;font:600 13px/1 system-ui;cursor:pointer}
+.ranges button[aria-pressed=true]{background:#2a2a2a;color:#f2f2f2}
+.plot{position:relative;height:98px;border-bottom:1px solid #404040;background:repeating-linear-gradient(0deg,transparent 0 31px,#292929 31px 32px)}
+.plot::after{content:"";position:absolute;inset:13px 19px 0 auto;border-right:1px dashed #666;pointer-events:none}
+.point{position:absolute;z-index:1;right:-2px;top:28px;width:44px;height:44px;border:0;border-radius:50%;background:transparent;color:#3def91;cursor:pointer}
+.point::after{content:"";display:block;width:10px;height:10px;margin:auto;border-radius:50%;background:currentColor;box-shadow:0 0 0 4px #244b36}
+.point[aria-pressed=true]::after{box-shadow:0 0 0 4px #356e50,0 0 0 6px #181818}
+.axis{display:flex;justify-content:space-between;color:#9a9a9a;font-size:11px;margin-top:7px}
+.readout{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:38px;margin-top:8px;padding:0 10px;border-radius:8px;background:#222;color:#b5b5b5;font-size:12px}
+.readout strong{color:#f2f2f2;font-size:14px}
+.history{font-size:12px;color:#9a9a9a;margin:8px 0 18px}
+.breakdown-title{font-size:14px;margin:0 0 2px;font-weight:650}
+.breakdown{margin:0}
+.group{border-bottom:1px solid #2a2a2a}
+.group:last-child{border-bottom:0}
+.group summary{display:flex;list-style:none;justify-content:space-between;gap:8px;align-items:center;min-height:44px;cursor:pointer;font-size:14px}
+.group summary::-webkit-details-marker{display:none}
+.group summary::before{content:"›";color:#9a9a9a;font-size:18px}
+.group[open] summary::before{transform:rotate(90deg)}
+.group summary span:first-child{margin-right:auto}
+.group p{display:flex;justify-content:space-between;gap:4px;margin:0 0 7px;padding-left:14px;font-size:12px;color:#a9a9a9}
+summary:focus-visible{outline:2px solid #3def91;outline-offset:1px}
+</style>
+</head>
+<body>
+<div class="stage">
+<div inert aria-hidden="true" style="width:min(100vw,402px);height:874px;box-sizing:border-box;background:#000;color:#f2f2f2;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;-webkit-font-smoothing:antialiased;font-size:17px;line-height:1.3;overflow:hidden;position:relative;display:flex;flex-direction:column">
+
+  <!-- top bar -->
+  <header style="flex:none;height:112px;display:flex;align-items:flex-end;padding:0 20px 8px;box-sizing:border-box">
+    <a href="01-Overview-Spending-Trend.dc.html" aria-label="Back to spending overview" style="display:flex;align-items:center;gap:2px;color:#3def91;text-decoration:none;font-size:17px;letter-spacing:-.2px;min-height:44px">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 5L8 12l6.5 7"></path></svg>More
+    </a>
+    <h1 style="flex:1;margin:0;text-align:center;font-size:17px;font-weight:600;letter-spacing:-.2px">Finance</h1>
+    <button class="glass" aria-label="Settings" style="width:44px;height:44px;border-radius:22px;color:#f2f2f2;display:flex;align-items:center;justify-content:center;padding:0">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"></circle><path d="M12 3l1.6 2.6 3-.4.9 2.9 2.7 1.4-1.2 2.5 1.2 2.5-2.7 1.4-.9 2.9-3-.4L12 21l-1.6-2.6-3 .4-.9-2.9-2.7-1.4L5 12 3.8 9.5l2.7-1.4.9-2.9 3 .4z"></path></svg>
+    </button>
+  </header>
+
+  <!-- pinned tabs -->
+  <div style="flex:none;padding:4px 16px 8px">
+    <div role="tablist" aria-label="Finance sections" style="display:flex;gap:4px;background:#181818;border-radius:12px;padding:3px">
+      <button role="tab" aria-selected="true" style="flex:1;min-height:36px;border:0;border-radius:9px;background:#2a2a2a;color:#f2f2f2;font:inherit;font-size:14px;font-weight:600">Overview</button>
+      <a role="tab" aria-selected="false" href="04-Accounts-Currency-Guard.dc.html" style="flex:1;min-height:36px;border:0;border-radius:9px;background:transparent;color:#9a9a9a;font:inherit;font-size:14px;font-weight:600;display:flex;align-items:center;justify-content:center;text-decoration:none">Accounts</a>
+      <button role="tab" aria-selected="false" style="flex:1;min-height:36px;border:0;border-radius:9px;background:transparent;color:#9a9a9a;font:inherit;font-size:14px;font-weight:600">Transactions</button>
+    </div>
+  </div>
+
+
+  <div style="flex:1;min-height:0;overflow:auto;padding:4px 16px 112px;box-sizing:border-box">
+
+    <!-- sync row -->
+    <div style="display:flex;align-items:center;gap:8px;margin:4px 4px 10px;color:#9a9a9a;font-size:13px">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#3def91" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"></path></svg>
+      <span>Synced 2 minutes ago · 3 banks</span>
+      <span style="flex:1"></span>
+      <button style="border:0;background:transparent;color:#3def91;font:inherit;font-size:13px;font-weight:600;display:flex;align-items:center;gap:5px;min-height:32px;padding:0">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5"></path></svg>Sync
+      </button>
+    </div>
+
+    <!-- Cash / Owed -->
+    <a href="04-Accounts-Currency-Guard.dc.html" data-layer-name="Cash / Owed totals" style="width:100%;display:flex;align-items:center;gap:12px;padding:14px;border:0;border-radius:18px;background:#181818;color:#f2f2f2;font:inherit;text-align:left;box-sizing:border-box;text-decoration:none">
+      <span style="display:flex;flex-direction:column;flex:1;gap:2px;min-width:0">
+        <small style="color:#9a9a9a;font-size:13px">Cash</small>
+        <b style="font-size:20px;letter-spacing:-.3px">$18,420.55</b>
+      </span>
+      <span style="display:flex;flex-direction:column;flex:1;gap:2px;min-width:0">
+        <small style="color:#9a9a9a;font-size:13px">Owed</small>
+        <b style="font-size:20px;letter-spacing:-.3px">$4,310.12</b>
+      </span>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9a9a9a" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5l7 7-7 7"></path></svg>
+    </a>
+
+    <h2 class="section-title">Net worth</h2>
+    <a class="card" href="03-Net-Worth-Sheet.dc.html" data-layer-name="Net worth summary" aria-label="View net worth details, $26,610.43">
+      <div class="row">
+        <div>
+          <div class="label"><span style="color:#3def91" aria-hidden="true">●</span> Dec 18 snapshot · USD</div>
+          <div class="net-total amount">$26,610.43</div>
+        </div>
+        <span class="chevron" aria-hidden="true">›</span>
+      </div>
+      <dl class="split" style="margin-bottom:0">
+        <div><dt>Cash</dt><dd class="amount">$18,420.55</dd></div>
+        <div><dt>Investments</dt><dd class="amount">$12,500.00</dd></div>
+        <div><dt>Debt</dt><dd class="amount">−$4,310.12</dd></div>
+      </dl>
+    </a>
+
+    <h2 class="section-title">Spending trend</h2>
+    <a class="card row" href="01-Overview-Spending-Trend.dc.html" data-layer-name="Spending trend link">
+      <div><div class="label">December so far</div><strong class="amount" style="font-size:22px">$2,470.18</strong></div>
+      <span class="chevron" aria-hidden="true">›</span>
+    </a>
+  </div>
+
+  <div aria-hidden="true" style="flex:none;position:absolute;left:0;right:0;bottom:0;height:96px;background:linear-gradient(rgba(0,0,0,0),#000 55%);pointer-events:none"></div>
+  <nav aria-label="Sections" style="flex:none;position:absolute;left:0;right:0;bottom:22px;display:flex;justify-content:center;gap:20px">
+    <a aria-label="Alfred" style="width:66px;height:44px;border-radius:22px;border:1px solid transparent;color:#9a9a9a;display:flex;align-items:center;justify-content:center;text-decoration:none"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.2"></circle><path d="M12 7.6v4.9l3.2 1.9"></path></svg></a>
+    <a aria-label="Threads" style="width:66px;height:44px;border-radius:22px;border:1px solid transparent;color:#9a9a9a;display:flex;align-items:center;justify-content:center;text-decoration:none"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-5 4v-4H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"></path></svg></a>
+    <a aria-label="More" aria-current="page" style="width:66px;height:44px;border-radius:22px;background:rgba(42,42,42,.92);border:1px solid rgba(154,154,154,.16);color:#f2f2f2;display:flex;align-items:center;justify-content:center;text-decoration:none"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="7.5" cy="7.5" r="3"></circle><circle cx="16.5" cy="7.5" r="3"></circle><circle cx="7.5" cy="16.5" r="3"></circle><circle cx="16.5" cy="16.5" r="3"></circle></svg></a>
+  </nav>
+</div>
+
+  <div class="scrim" aria-hidden="true"></div>
+  <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" data-layer-name="Net worth detail sheet">
+    <div class="handle" aria-hidden="true"></div>
+    <header class="sheet-head">
+      <h2 id="sheet-title">Net worth</h2>
+      <a class="done" href="02-Overview-Net-Worth.dc.html">Done</a>
+    </header>
+    <p class="snapshot">Latest snapshot · USD</p>
+    <p class="net-total amount">$26,610.43</p>
+    <div class="ranges" role="group" aria-label="Net worth time range">
+      <button type="button" aria-pressed="false" data-start="Dec 11" aria-label="1 week">1W</button>
+      <button type="button" aria-pressed="true" data-start="Nov 18" aria-label="1 month">1M</button>
+      <button type="button" aria-pressed="false" data-start="Sep 18" aria-label="3 months">3M</button>
+      <button type="button" aria-pressed="false" data-start="" aria-label="All available history">MAX</button>
+    </div>
+    <div class="plot" role="group" aria-label="Net worth chart with one recorded balance">
+      <button type="button" class="point" aria-label="Dec 18, $26,610.43" aria-pressed="true" aria-controls="point-readout"></button>
+    </div>
+    <div class="axis" aria-hidden="true"><span id="range-start">Nov 18</span><span>Dec 18</span></div>
+    <div class="readout" id="point-readout" aria-live="polite"><span>Dec 18 · Recorded snapshot</span><strong class="amount">$26,610.43</strong></div>
+    <p class="history" id="range-note" aria-live="polite">One snapshot in the past month. Change is available after a second snapshot.</p>
+    <h3 class="breakdown-title">Account breakdown</h3>
+    <div class="breakdown">
+      <details class="group" open>
+        <summary><span>Cash</span><strong class="amount">$18,420.55</strong></summary>
+        <p><span>Checking</span><span class="amount">$9,880.22</span></p>
+        <p><span>Savings</span><span class="amount">$8,540.33</span></p>
+      </details>
+      <details class="group">
+        <summary><span>Investments</span><strong class="amount">$12,500.00</strong></summary>
+        <p><span>Investment account</span><span class="amount">$12,500.00</span></p>
+      </details>
+      <details class="group">
+        <summary><span>Debt</span><strong class="amount">−$4,310.12</strong></summary>
+        <p><span>Credit card</span><span class="amount">−$3,180.50</span></p>
+        <p><span>Loan</span><span class="amount">−$1,129.62</span></p>
+      </details>
+    </div>
+  </section>
+</div>
+<script>
+const rangeButtons = [...document.querySelectorAll(".ranges button")];
+const historyLabels = [
+  "One snapshot in the past week.",
+  "One snapshot in the past month.",
+  "One snapshot in the past three months.",
+  "One snapshot in all available history."
+];
+const point = document.querySelector(".point");
+const readout = document.querySelector("#point-readout");
+
+function selectPoint(selected) {
+  point.setAttribute("aria-pressed", String(selected));
+  readout.innerHTML = selected
+    ? '<span>Dec 18 · Recorded snapshot</span><strong class="amount">$26,610.43</strong>'
+    : '<span>Select the chart point to see its date and value.</span>';
+}
+
+rangeButtons.forEach((button, index) => {
+  button.addEventListener("click", () => {
+    rangeButtons.forEach(item => item.setAttribute("aria-pressed", String(item === button)));
+    document.querySelector("#range-start").textContent = button.dataset.start;
+    document.querySelector("#range-note").textContent =
+      historyLabels[index] + " Change is available after a second snapshot.";
+    selectPoint(true);
+  });
+});
+point.addEventListener("click", () => selectPoint(point.getAttribute("aria-pressed") === "false"));
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") window.location.href = document.querySelector(".done").href;
+});
+</script>
+</body>
+</html>
