@@ -36,6 +36,8 @@ test("copies sit under their original", () => {
   assert.deepEqual(copiesUnderOriginals(crew).map((p) => p.id), ["thadious", "thadious-copy2-a1b2c3", "forge"]);
   const orphan = [{ id: "gone-copy2-a1b2c3", display_name: "Gone 2" }, crew[1]];
   assert.deepEqual(copiesUnderOriginals(orphan).map((p) => p.id), ["gone-copy2-a1b2c3", "forge"]);
+  const scrambled = [crew[1], crew[2], crew[0]];
+  assert.deepEqual(copiesUnderOriginals(scrambled).map((p) => p.id), ["forge", "thadious", "thadious-copy2-a1b2c3"], "a copy listed before its original still sits under it");
 });
 test("the @ list offers only agents that are here, never an unstarted copy", () => {
   // The @ menu is the live roster, so a copy that the host has not started has no entry.

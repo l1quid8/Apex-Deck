@@ -4860,7 +4860,7 @@ function ThreadView(props: {
   onRetryLoad?(): void;
   /** Where /compact cut in, drawn as a line the person can open to read the summary. */
   compaction: Room["compaction"];
-  /** Who the @ list offers, with any new-copy entries; the participants when absent. */
+  /** Who the @ list offers: the roster, copies under their originals. The participants when absent. */
   mentionPeople?: ReadonlyArray<{ id: string; display_name: string; mention?: string }>;
   participants: Person[]; working: PhoneWorking; progress?: TurnProgress; cut: PhoneCuts;
   paneId: string; stepsIndex: import("../types").StepsIndex | null; loadedSteps: Map<number, import("../types").ReplySteps>; loadSteps(seq: number): Promise<import("../types").ReplySteps | null>; draft: Draft; imageNotice?: string; gate: { enabled: boolean; reason: string };
