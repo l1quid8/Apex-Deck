@@ -6,7 +6,7 @@
 <title>03 · Finance · Net worth details</title>
 <style>
 html,body{margin:0;background:#000}
-button:focus-visible,a:focus-visible{outline:2px solid #3def91;outline-offset:1px}
+button:focus-visible,a:focus-visible,.plot:focus-visible{outline:2px solid #3def91;outline-offset:1px}
 .glass{background:rgba(24,24,24,.78);-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px);border:1px solid rgba(42,42,42,.9)}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 
@@ -32,11 +32,14 @@ button:focus-visible,a:focus-visible{outline:2px solid #3def91;outline-offset:1p
 .ranges{display:grid;grid-template-columns:repeat(4,1fr);gap:3px;padding:3px;margin:16px 0 12px;background:#0f0f0f;border-radius:12px}
 .ranges button{border:0;border-radius:9px;min-height:44px;background:transparent;color:#b5b5b5;font:600 13px/1 system-ui;cursor:pointer}
 .ranges button[aria-pressed=true]{background:#2a2a2a;color:#f2f2f2}
-.plot{position:relative;height:98px;border-bottom:1px solid #404040;background:repeating-linear-gradient(0deg,transparent 0 31px,#292929 31px 32px)}
-.plot::after{content:"";position:absolute;inset:13px 19.5px 0 auto;border-right:1px dashed #666;pointer-events:none}
-.point{position:absolute;z-index:1;right:-2px;top:28px;width:44px;height:44px;border:0;border-radius:50%;background:transparent;color:#3def91;cursor:pointer}
-.point::after{content:"";display:block;width:10px;height:10px;margin:auto;border-radius:50%;background:currentColor;box-shadow:0 0 0 4px #244b36}
-.point[aria-pressed=true]::after{box-shadow:0 0 0 4px #356e50,0 0 0 6px #181818}
+.plot{position:relative;height:112px;cursor:ew-resize;touch-action:pan-y;border-bottom:1px solid #404040;background:repeating-linear-gradient(0deg,transparent 0 36px,#292929 36px 37px)}
+.plot svg{display:block;width:100%;height:100%;pointer-events:none}
+.plot path,.plot line{vector-effect:non-scaling-stroke}
+.estimated-line{stroke:#aaa;stroke-dasharray:4 4}
+.snapshot-line{stroke:#3def91}
+.selection-line{stroke:#777;stroke-dasharray:3 3}
+.selection-point{fill:#3def91;stroke:#181818;stroke-width:2}
+.selection-point[data-estimated]{fill:#ddd}
 .axis{display:flex;justify-content:space-between;color:#9a9a9a;font-size:11px;margin-top:7px}
 .readout{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:38px;margin-top:8px;padding:0 10px;border-radius:8px;background:#222;color:#b5b5b5;font-size:12px}
 .readout strong{color:#f2f2f2;font-size:14px}
@@ -113,6 +116,11 @@ summary:focus-visible{outline:2px solid #3def91;outline-offset:1px}
         </div>
         <span class="chevron" aria-hidden="true">›</span>
       </div>
+      <svg viewBox="0 0 320 50" width="100%" height="50" aria-hidden="true" style="display:block;margin-top:8px" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <polyline stroke="#aaa" stroke-dasharray="4 4" points="3.00,46.00 13.47,44.37 23.93,45.84 34.40,41.44 44.87,41.28 55.33,39.82 65.80,42.58 76.27,38.51 86.73,37.21 97.20,39.00 107.67,37.54 118.13,32.66 128.60,32.98 139.07,35.26 149.53,30.54 160.00,29.73 170.47,32.00 180.93,29.08 191.40,27.12 201.87,26.15 212.33,28.42 222.80,24.52 233.27,22.08"/>
+        <polyline stroke="#3def91" points="233.27,22.08 243.73,23.38 254.20,20.29 264.67,21.26 275.13,17.68 285.60,15.73 296.07,17.36 306.53,13.77 317.00,4.00"/>
+      </svg>
+      <div class="label" style="font-size:12px">Sample data · Tracking since Dec 10<br>Dashed line shows estimated history</div>
       <dl class="split" style="margin-bottom:0">
         <div><dt>Cash</dt><dd class="amount">$18,420.55</dd></div>
         <div><dt>Investments</dt><dd class="amount">$12,500.00</dd></div>
@@ -145,18 +153,25 @@ summary:focus-visible{outline:2px solid #3def91;outline-offset:1px}
     <p class="snapshot">Latest snapshot · USD</p>
     <p class="net-total amount">$26,610.43</p>
     <div class="ranges" role="group" aria-label="Net worth time range">
-      <button type="button" aria-pressed="false" data-start="Dec 11" aria-label="1 week">1W</button>
-      <button type="button" aria-pressed="true" data-start="Nov 18" aria-label="1 month">1M</button>
-      <button type="button" aria-pressed="false" data-start="Sep 18" aria-label="3 months">3M</button>
-      <button type="button" aria-pressed="false" data-start="" aria-label="All available history">MAX</button>
+      <button type="button" aria-pressed="false" data-days="7" aria-label="1 week">1W</button>
+      <button type="button" aria-pressed="true" data-days="30" aria-label="1 month">1M</button>
+      <button type="button" aria-pressed="false" data-days="91" aria-label="3 months">3M</button>
+      <button type="button" aria-pressed="false" data-days="30" aria-label="All available history">MAX</button>
     </div>
-    <div class="plot" role="group" aria-label="Net worth chart with one recorded balance">
-      <button type="button" class="point" aria-label="Dec 18, $26,610.43" aria-pressed="true" aria-controls="point-readout"></button>
+    <div class="plot" role="slider" tabindex="0" aria-label="Net worth by day" aria-valuemin="0" aria-valuemax="30" aria-valuenow="30" aria-describedby="range-note">
+      <svg viewBox="0 0 360 112" preserveAspectRatio="none" aria-hidden="true">
+        <line class="selection-line" y1="0" y2="112"/>
+        <g fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path class="estimated-line"/>
+          <path class="snapshot-line"/>
+        </g>
+        <circle class="selection-point" r="5"/>
+      </svg>
     </div>
     <div class="axis" aria-hidden="true"><span id="range-start">Nov 18</span><span>Dec 18</span></div>
-    <div class="readout" id="point-readout" aria-live="polite"><span>Dec 18 · Recorded snapshot</span><strong class="amount">$26,610.43</strong></div>
-    <p class="history" id="range-note" aria-live="polite">One snapshot in the past month. Change is available after a second snapshot.</p>
-    <h3 class="breakdown-title">Account breakdown</h3>
+    <div class="readout" id="point-readout" aria-live="polite"><span>Dec 18 · Sample snapshot</span><strong class="amount">$26,610.43</strong></div>
+    <p class="history" id="range-note">Illustrative data. Dashed line shows estimated backfill. Solid line shows sample snapshots from Dec 10.</p>
+    <h3 class="breakdown-title">Dec 18 account breakdown</h3>
     <div class="breakdown">
       <details class="group" open>
         <summary><span>Cash</span><strong class="amount">$18,420.55</strong></summary>
@@ -176,33 +191,114 @@ summary:focus-visible{outline:2px solid #3def91;outline-offset:1px}
   </section>
 </div>
 <script>
-const rangeButtons = [...document.querySelectorAll(".ranges button")];
-const historyLabels = [
-  "One snapshot in the past week.",
-  "One snapshot in the past month.",
-  "One snapshot in the past three months.",
-  "One snapshot in all available history."
+// Illustrative daily USD totals, Nov 18 through Dec 18.
+const amounts = [
+  25320, 25370, 25325, 25460, 25465, 25510, 25425,
+  25550, 25590, 25535, 25580, 25730, 25720, 25650,
+  25795, 25820, 25750, 25840, 25900, 25930, 25860,
+  25980, 26055, 26015, 26110, 26080, 26190, 26250,
+  26200, 26310.1, 26610.43
 ];
-const point = document.querySelector(".point");
+const firstSnapshot = 22; // Dec 10
+const date = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+const plot = document.querySelector(".plot");
+const estimatedLine = plot.querySelector(".estimated-line");
+const snapshotLine = plot.querySelector(".snapshot-line");
+const selectionLine = plot.querySelector(".selection-line");
+const marker = plot.querySelector(".selection-point");
 const readout = document.querySelector("#point-readout");
+const rangeButtons = [...document.querySelectorAll(".ranges button")];
+const latest = amounts.length - 1;
+let first = 0;
+let selected = latest;
+let low;
+let high;
+let activePointer = null;
 
-function selectPoint(selected) {
-  point.setAttribute("aria-pressed", String(selected));
-  readout.innerHTML = selected
-    ? '<span>Dec 18 · Recorded snapshot</span><strong class="amount">$26,610.43</strong>'
-    : '<span>Select the chart point to see its date and value.</span>';
+function dateLabel(index) {
+  return date.format(Date.UTC(2026, 10, 18 + index));
 }
 
-rangeButtons.forEach((button, index) => {
-  button.addEventListener("click", () => {
-    rangeButtons.forEach(item => item.setAttribute("aria-pressed", String(item === button)));
-    document.querySelector("#range-start").textContent = button.dataset.start;
-    document.querySelector("#range-note").textContent =
-      historyLabels[index] + " Change is available after a second snapshot.";
-    selectPoint(true);
-  });
+function x(index) {
+  return 12 + (index - first) * 336 / (latest - first);
+}
+
+function y(index) {
+  return 98 - (amounts[index] - low) * 84 / (high - low);
+}
+
+function path(start, end) {
+  return amounts.slice(start, end + 1).map((_, offset) => {
+    const index = start + offset;
+    return `${offset === 0 ? "M" : "L"}${x(index)} ${y(index)}`;
+  }).join(" ");
+}
+
+function select(index) {
+  selected = Math.max(first, Math.min(latest, index));
+  const estimated = selected < firstSnapshot;
+  const label = estimated ? "Estimated backfill" : "Sample snapshot";
+  const day = dateLabel(selected);
+  const amount = usd.format(amounts[selected]);
+  marker.setAttribute("cx", x(selected));
+  marker.setAttribute("cy", y(selected));
+  marker.toggleAttribute("data-estimated", estimated);
+  selectionLine.setAttribute("x1", x(selected));
+  selectionLine.setAttribute("x2", x(selected));
+  plot.setAttribute("aria-valuenow", selected - first);
+  plot.setAttribute("aria-valuetext", `${day}, ${amount}, ${label}`);
+  readout.querySelector("span").textContent = `${day} · ${label}`;
+  readout.querySelector("strong").textContent = amount;
+}
+
+function setRange(button) {
+  rangeButtons.forEach(item => item.setAttribute("aria-pressed", String(item === button)));
+  first = Math.max(0, latest - Number(button.dataset.days));
+  const visible = amounts.slice(first);
+  low = Math.min(...visible);
+  high = Math.max(...visible);
+  estimatedLine.setAttribute("d", first < firstSnapshot ? path(first, firstSnapshot) : "");
+  snapshotLine.setAttribute("d", path(Math.max(first, firstSnapshot), latest));
+  plot.setAttribute("aria-valuemax", latest - first);
+  document.querySelector("#range-start").textContent = dateLabel(first);
+  document.querySelector("#range-note").textContent = first < firstSnapshot
+    ? "Illustrative data. Dashed line shows estimated backfill. Solid line shows sample snapshots from Dec 10."
+    : "Illustrative data. Solid line shows sample snapshots.";
+  select(selected);
+}
+
+function scrub(event) {
+  const rect = plot.getBoundingClientRect();
+  const chartX = (event.clientX - rect.left) * 360 / rect.width;
+  select(first + Math.round((chartX - 12) * (latest - first) / 336));
+}
+
+plot.addEventListener("pointerdown", event => {
+  if (event.button !== 0 || activePointer !== null) return;
+  plot.focus({ preventScroll: true });
+  activePointer = event.pointerId;
+  plot.setPointerCapture(event.pointerId);
+  scrub(event);
 });
-point.addEventListener("click", () => selectPoint(point.getAttribute("aria-pressed") === "false"));
+plot.addEventListener("pointermove", event => {
+  if (event.pointerId === activePointer) scrub(event);
+});
+plot.addEventListener("lostpointercapture", event => {
+  if (event.pointerId === activePointer) activePointer = null;
+});
+plot.addEventListener("keydown", event => {
+  const targets = {
+    ArrowLeft: selected - 1, ArrowDown: selected - 1,
+    ArrowRight: selected + 1, ArrowUp: selected + 1,
+    Home: first, End: latest
+  };
+  if (!Object.hasOwn(targets, event.key)) return;
+  event.preventDefault();
+  select(targets[event.key]);
+});
+rangeButtons.forEach(button => button.addEventListener("click", () => setRange(button)));
+setRange(document.querySelector('.ranges [aria-pressed="true"]'));
 document.addEventListener("keydown", event => {
   if (event.key === "Escape") window.location.href = document.querySelector(".done").href;
 });
