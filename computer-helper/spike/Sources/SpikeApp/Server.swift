@@ -67,6 +67,8 @@ final class Server {
     try turns.check(state.token); try state.latch.check(request)
   }
   func start() {
+    // Set before any connection is accepted, so every thread sees it.
+    electron.isLive = { [unowned self] token in (try? self.turns.check(token)) != nil }
     activity.start()
     DispatchQueue.global().async { self.listen() }
   }

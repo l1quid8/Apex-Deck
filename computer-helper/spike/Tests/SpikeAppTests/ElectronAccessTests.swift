@@ -7,8 +7,9 @@ final class ElectronAccessTests: XCTestCase {
     var electron = true
     var tree = false
     var writes = [(pid_t, Bool)]()
+    var live = true
     lazy var access = ElectronAccess(isElectron: { _ in self.electron }, hasTree: { _ in self.tree },
-      set: { pid, on in self.writes.append((pid, on)); self.tree = on; return true }, settle: 0)
+      set: { pid, on in self.writes.append((pid, on)); self.tree = on; return true }, settle: 0, isLive: { _ in self.live })
   }
   private let app = NSRunningApplication.current
   private var pid: pid_t { app.processIdentifier }
@@ -41,6 +42,13 @@ final class ElectronAccessTests: XCTestCase {
     fake.tree = false
     fake.access.ensure(app, token: "b")
     XCTAssertEqual(fake.writes.map(\.1), [true])
+  }
+
+  func testATurnThatEndedMidSwitchLeavesNothingOn() {
+    let fake = Fake(); fake.live = false
+    fake.access.ensure(app, token: "a")
+    XCTAssertEqual(fake.writes.map(\.1), [true, false])
+    XCTAssertTrue(fake.access.switchedOn.isEmpty)
   }
 
   func testIgnoresNonElectronApps() {

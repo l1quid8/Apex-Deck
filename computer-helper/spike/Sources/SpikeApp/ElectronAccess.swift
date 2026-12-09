@@ -21,26 +21,38 @@ final class ElectronAccess {
   private let hasTree: (pid_t) -> Bool
   private let set: (pid_t, Bool) -> Bool
   private let settle: Double
+  /// Whether the turn is still running. A turn can end while its action is on the way here.
+  /// Set once by `Server.start`, before any connection.
+  var isLive: (String) -> Bool
 
   init(isElectron: @escaping (NSRunningApplication) -> Bool = ElectronAccess.bundled,
     hasTree: @escaping (pid_t) -> Bool = ElectronAccess.webAreaPresent,
-    set: @escaping (pid_t, Bool) -> Bool = ElectronAccess.write, settle: Double = 1.0) {
-    self.isElectron = isElectron; self.hasTree = hasTree; self.set = set; self.settle = settle
+    set: @escaping (pid_t, Bool) -> Bool = ElectronAccess.write, settle: Double = 1.0,
+    isLive: @escaping (String) -> Bool = { _ in true }) {
+    self.isElectron = isElectron; self.hasTree = hasTree; self.set = set; self.settle = settle; self.isLive = isLive
   }
 
   /// Makes the app's tree readable for this turn. Never throws: a failure leaves the
-  /// app as it was, and reading falls back to what it already shows.
+  /// app as it was, and reading falls back to what it already shows. Called only from the
+  /// serial action queue; `release` may run on any thread. The lock never spans a call
+  /// into the app, so a hung app can't hold up Stop.
   func ensure(_ app: NSRunningApplication, token: String) {
     let pid = app.processIdentifier
-    // Held across the switch so a turn ending meanwhile can't miss switching it back off.
     lock.lock()
-    if holders[pid] != nil { holders[pid]?.insert(token); lock.unlock(); return }
-    guard !plain.contains(pid), foreign[pid]?.contains(token) != true else { lock.unlock(); return }
-    guard isElectron(app) else { plain.insert(pid); lock.unlock(); return }
-    guard !hasTree(pid) else { foreign[pid, default: []].insert(token); lock.unlock(); return }
-    guard set(pid, true) else { lock.unlock(); return }
-    holders[pid] = [token]
+    if holders[pid] != nil {
+      holders[pid]?.insert(token); lock.unlock()
+      if !isLive(token) { release(token) }
+      return
+    }
+    let skip = plain.contains(pid) || foreign[pid]?.contains(token) == true
     lock.unlock()
+    guard !skip else { return }
+    guard isElectron(app) else { lock.lock(); plain.insert(pid); lock.unlock(); return }
+    guard !hasTree(pid) else { lock.lock(); foreign[pid, default: []].insert(token); lock.unlock(); return }
+    guard set(pid, true) else { return }
+    lock.lock(); holders[pid, default: []].insert(token); lock.unlock()
+    // If the turn ended while switching on, its release found nothing to do; undo it now.
+    if !isLive(token) { release(token); return }
     // Chromium builds the tree asynchronously after the switch.
     let deadline = ProcessInfo.processInfo.systemUptime + settle
     while !hasTree(pid), ProcessInfo.processInfo.systemUptime < deadline { Thread.sleep(forTimeInterval: 0.05) }
@@ -87,7 +99,9 @@ final class ElectronAccess {
     // visited nodes and the (large) menu bar are skipped.
     var queue = BackgroundSupport.allWindows(root: root)
     var seen = Set<AXUIElement>([root])
-    while !queue.isEmpty, seen.count < 400 {
+    // Each read already times out at 0.1 s; this caps a slow or hung app overall.
+    let deadline = ProcessInfo.processInfo.systemUptime + 0.3
+    while !queue.isEmpty, seen.count < 400, ProcessInfo.processInfo.systemUptime < deadline {
       let next = queue.removeFirst()
       guard seen.insert(next).inserted else { continue }
       let role = string(next, kAXRoleAttribute)
