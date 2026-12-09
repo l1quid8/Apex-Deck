@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>04 · Finance · Accounts by currency</title>
+<title>04 · Finance · Accounts</title>
 <style>
 html, body { margin: 0; background: #000; }
 a:focus-visible, button:focus-visible { outline: 2px solid #3def91; outline-offset: 2px; }
@@ -33,9 +33,6 @@ h2 { margin: 18px 4px 8px; color: #9a9a9a; font-size: 14px; font-weight: 600; }
   display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 46px;
   border-top: 1px solid #2a2a2a; color: #3def91; font-size: 14px; font-weight: 600; text-decoration: none;
 }
-.foreign { border: 1px solid #2a2a2a; }
-.foreign .balance-row { padding: 14px 0 10px; }
-.note { margin: 0; padding: 0 0 14px; color: #9a9a9a; font-size: 13px; line-height: 1.4; }
 </style>
 </head>
 <body>
@@ -56,11 +53,11 @@ h2 { margin: 18px 4px 8px; color: #9a9a9a; font-size: 14px; font-weight: 600; }
     <span aria-current="page">Accounts</span>
     <span aria-disabled="true">Transactions</span>
   </nav>
-  <main aria-label="Account balances by currency">
+  <main aria-label="Account balances">
     <p class="caption">Illustrative data</p>
     <section aria-labelledby="usd-heading">
-      <h2 id="usd-heading">USD-only totals</h2>
-      <div class="card" data-layer-name="USD-only totals">
+      <h2 id="usd-heading">Totals in USD</h2>
+      <div class="card" data-layer-name="Totals in USD">
         <dl class="balances">
           <div class="balance-row"><dt>Cash</dt><dd class="amount">$18,420.55</dd></div>
           <div class="balance-row"><dt>Investments</dt><dd class="amount">$12,500.00</dd></div>
@@ -73,15 +70,6 @@ h2 { margin: 18px 4px 8px; color: #9a9a9a; font-size: 14px; font-weight: 600; }
       </div>
     </section>
 
-    <section aria-labelledby="cad-heading">
-      <h2 id="cad-heading">CAD accounts</h2>
-      <div class="card foreign" data-layer-name="CAD balance">
-        <dl class="balances">
-          <div class="balance-row"><dt>CAD savings</dt><dd class="amount">CAD 710.18</dd></div>
-        </dl>
-        <p class="note">Shown in its original currency and excluded from USD totals.</p>
-      </div>
-    </section>
   </main>
   <div aria-hidden="true" style="flex:none;position:absolute;left:0;right:0;bottom:0;height:96px;background:linear-gradient(rgba(0,0,0,0),#000 55%);pointer-events:none"></div>
   <nav aria-label="Sections" style="flex:none;position:absolute;left:0;right:0;bottom:22px;display:flex;justify-content:center;gap:20px">

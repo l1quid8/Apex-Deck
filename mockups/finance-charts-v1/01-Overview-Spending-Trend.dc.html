@@ -71,21 +71,23 @@ button:focus-visible,a:focus-visible{outline:2px solid #3def91;outline-offset:1p
         <small style="font-size:11px;color:#9a9a9a">Illustrative data</small>
       </div>
       <p id="spending-help" style="margin:5px 0 8px;color:#b8b8b8;font-size:12px">December is 29.7% above November through day 18.</p>
+      <p id="spending-coverage" style="margin:0 0 8px;color:#3def91;font-size:11px">December data through Dec 18</p>
       <div style="display:grid;grid-template-columns:32px 1fr;align-items:start">
         <div aria-hidden="true" style="height:112px;display:flex;flex-direction:column;justify-content:space-between;color:#9a9a9a;font-size:10px"><span>$3.2k</span><span>$1.6k</span><span>$0</span></div>
         <div>
           <div class="spending-plot">
             <svg viewBox="0 0 300 112" preserveAspectRatio="none" aria-hidden="true">
               <path d="M0 4H300 M0 56H300 M0 108H300" stroke="#353535" fill="none"/>
+              <line id="current-cutoff" y1="4" y2="108" stroke="#3def91" stroke-opacity=".55" stroke-dasharray="3 4" vector-effect="non-scaling-stroke"/>
               <polyline id="previous-line" fill="none" stroke="#a8aaae" stroke-width="2" vector-effect="non-scaling-stroke"/>
               <polyline id="current-line" fill="none" stroke="#3def91" stroke-width="2.5" vector-effect="non-scaling-stroke"/>
               <line id="spending-marker" y1="4" y2="108" stroke="#f2f2f2" stroke-width="1" vector-effect="non-scaling-stroke"/>
               <circle id="previous-dot" r="4" fill="#a8aaae"/>
               <circle id="current-dot" r="4" fill="#3def91"/>
             </svg>
-            <input id="spending-day" type="range" min="1" max="31" value="18" aria-label="Day of month" aria-describedby="spending-help">
+            <input id="spending-day" type="range" min="1" max="30" value="18" aria-label="Day of month" aria-describedby="spending-help spending-coverage">
           </div>
-          <div aria-hidden="true" style="display:flex;justify-content:space-between;color:#9a9a9a;font-size:11px;margin-top:3px"><span>1</span><span>15</span><span>31</span></div>
+          <div aria-hidden="true" style="display:flex;justify-content:space-between;color:#9a9a9a;font-size:11px;margin-top:3px"><span>1</span><span>15</span><span>30</span></div>
         </div>
       </div>
       <div id="spending-readout" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;border-top:1px solid #333;margin-top:9px;padding-top:8px;font-size:12px">
@@ -152,9 +154,13 @@ const currentSpend = [106, 188, 256, 274, 398, 522, 740, 813, 956, 1161, 1210, 1
 const previousSpend = [48, 120, 281, 290, 345, 436, 550, 601, 710, 944, 1008, 1024, 1117, 1295, 1430, 1603, 1726, 1905, 1952, 2103, 2187, 2210, 2420, 2520, 2573, 2691, 2803, 2844, 2980, 3015];
 const currency = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
 const find = id => document.getElementById(id);
-const chartX = index => index * 10;
+const chartX = index => index * 300 / (previousSpend.length - 1);
 const chartY = amount => 108 - amount * 104 / 3200;
 const slider = find('spending-day');
+const cutoff = find('current-cutoff');
+const cutoffX = chartX(currentSpend.length - 1);
+cutoff.setAttribute('x1', cutoffX);
+cutoff.setAttribute('x2', cutoffX);
 
 for (const [prefix, series] of [['current', currentSpend], ['previous', previousSpend]]) {
   find(prefix + '-line').setAttribute('points', series.map((amount, index) => chartX(index) + ',' + chartY(amount)).join(' '));
@@ -167,14 +173,14 @@ function showDay() {
   marker.setAttribute('x1', chartX(index));
   marker.setAttribute('x2', chartX(index));
   const label = [];
-  for (const [prefix, month, days, series] of [
-    ['current', 'Dec', 31, currentSpend],
-    ['previous', 'Nov', 30, previousSpend],
+  for (const [prefix, month, series] of [
+    ['current', 'Dec', currentSpend],
+    ['previous', 'Nov', previousSpend],
   ]) {
     const amount = series[index];
     const dot = find(prefix + '-dot');
-    const date = day <= days ? month + ' ' + day : month;
-    const value = amount === undefined ? (day > days ? 'Month ended' : 'No data yet') : currency.format(amount);
+    const date = month + ' ' + day;
+    const value = amount === undefined ? 'No data yet' : currency.format(amount);
     find(prefix + '-date').textContent = date;
     find(prefix + '-amount').textContent = value;
     dot.setAttribute('visibility', amount === undefined ? 'hidden' : 'visible');
