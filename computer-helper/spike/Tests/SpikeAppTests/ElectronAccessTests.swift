@@ -70,6 +70,25 @@ final class ElectronAccessTests: XCTestCase {
     XCTAssertFalse(ElectronAccess.bundled(NSRunningApplication.current))
   }
 
+  func testDetectsElectronAndChromiumBrowsersByTheirBundles() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("chromium-detect-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    func bundle(_ name: String, _ file: String?) throws -> URL {
+      let app = root.appendingPathComponent("\(name).app")
+      try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents/Frameworks"), withIntermediateDirectories: true)
+      if let file {
+        let path = app.appendingPathComponent("Contents/Frameworks/\(file)")
+        try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: path.path, contents: Data())
+      }
+      return app
+    }
+    XCTAssertTrue(ElectronAccess.chromiumBundle(try bundle("Deck", "Electron Framework.framework/Info.plist")))
+    XCTAssertTrue(ElectronAccess.chromiumBundle(try bundle("Brave", "Brave Browser Framework.framework/Versions/Current/Helpers/chrome_crashpad_handler")))
+    XCTAssertFalse(ElectronAccess.chromiumBundle(try bundle("Notes", nil)))
+    XCTAssertFalse(ElectronAccess.chromiumBundle(try bundle("Other", "Sparkle.framework/Versions/Current/Helpers/chrome_crashpad_handler")))
+  }
+
   func testGrantRefusalTellsTheAgentWhatToDo() {
     let refusal = TurnRegistry.grantRequired("dev.apexdeck.assistant-browser")
     XCTAssertTrue(refusal.code.hasPrefix("app_grant_required; call request_app with app \"dev.apexdeck.assistant-browser\""))
