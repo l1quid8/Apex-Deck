@@ -422,13 +422,18 @@ pub(super) async fn probe(shell: &impl Shell, w: &Workflow, data: &Path) -> Resu
     })
 }
 #[cfg(test)]
-static FAKE_CHECKS: std::sync::Mutex<Vec<(String, Checks)>> = std::sync::Mutex::new(Vec::new());
+static FAKE_CHECKS: std::sync::Mutex<Vec<(String, preflight::Readiness)>> = std::sync::Mutex::new(Vec::new());
 /// Tests: what `checks` answers for commit `head`, instead of asking GitHub.
 #[cfg(test)]
 pub(crate) fn fake_checks(head: &str, answer: Checks) {
+    fake_readiness(head, preflight::Readiness::of(answer));
+}
+/// Tests: the whole reading `readiness` gives for commit `head`.
+#[cfg(test)]
+pub(crate) fn fake_readiness(head: &str, ready: preflight::Readiness) {
     let mut fakes = FAKE_CHECKS.lock().unwrap();
     fakes.retain(|(seen, _)| seen != head);
-    fakes.push((head.to_owned(), answer));
+    fakes.push((head.to_owned(), ready));
 }
 /// Why git refused to fast-forward the main folder, read from its own output
 /// (`run` wraps it as `git failed:\n<stdout>\n<stderr>`).
@@ -459,7 +464,7 @@ pub(crate) fn refusal(output: &str) -> Deferral {
 pub async fn checks(data: &Path, w: &Workflow) -> Checks {
     #[cfg(test)]
     if let Some((_, answer)) = FAKE_CHECKS.lock().unwrap().iter().find(|(head, _)| *head == w.head) {
-        return answer.clone();
+        return answer.checks.clone();
     }
     probe(&ProjectShell, w, data)
         .await
@@ -916,7 +921,7 @@ pub(crate) mod preflight;
 pub async fn readiness(data: &Path, w: &Workflow) -> preflight::Readiness {
     #[cfg(test)]
     if let Some((_, answer)) = FAKE_CHECKS.lock().unwrap().iter().find(|(head, _)| *head == w.head) {
-        return preflight::Readiness::of(answer.clone());
+        return answer.clone();
     }
     preflight::read(&ProjectShell, w, data)
         .await

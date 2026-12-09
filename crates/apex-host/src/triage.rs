@@ -233,9 +233,10 @@ fn summary(
         Some("SUCCESS") => "passed",
         Some("FAILURE" | "ERROR") => "failed",
         Some("PENDING" | "EXPECTED") => "pending",
-        // No check has reported on this commit. GitHub calls the PR CLEAN then
-        // only when main requires none, so there is nothing to wait for.
-        None if commit.is_object() && rollup.is_null() => "none",
+        // No check has reported on this commit, and GitHub calls the PR CLEAN:
+        // main requires none, so there is nothing to wait for. Otherwise the
+        // checks main requires may simply not have reported yet.
+        None if commit.is_object() && rollup.is_null() && pr.merge_state_status == "CLEAN" => "none",
         _ => "unknown",
     };
     let review = pr.review_decision.as_deref().unwrap_or("");
@@ -1114,11 +1115,11 @@ mod tests {
         assert_eq!((row["mergeReady"].as_bool(), row["needsAttention"].as_bool()), (Some(true), Some(true)));
         // The builder's thread merges it the same way.
         assert_eq!(summary(bare(), "o/r", Some("main"), Some("ADMIN"), &[linked()], &HashSet::new(), &[])["mergeReady"], true);
-        // Checks main requires have not reported: GitHub blocks it.
+        // Checks main requires have not reported: GitHub blocks it, and it is not "no checks".
         let mut waiting = bare();
         waiting.merge_state_status = "BLOCKED".into();
         let row = summary(waiting, "o/r", Some("main"), Some("ADMIN"), &[], &HashSet::new(), &[]);
-        assert_eq!((row["checks"].as_str(), row["mergeReady"].as_bool()), (Some("none"), Some(false)));
+        assert_eq!((row["checks"].as_str(), row["mergeReady"].as_bool()), (Some("unknown"), Some(false)));
         // No commit to read is not "no checks".
         let mut unread = pull();
         unread.commits = json!({"nodes":[]});

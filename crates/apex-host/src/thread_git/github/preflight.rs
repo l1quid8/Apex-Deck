@@ -37,11 +37,14 @@ pub struct Readiness {
     pub blocker: Option<String>,
     /// Nothing is wrong; GitHub just hasn't finished. A merge asked for now waits.
     pub waiting: bool,
+    /// GitHub requires no checks on main, so only the person's tap on what
+    /// they saw can merge it.
+    pub unguarded: bool,
 }
 impl Readiness {
     pub fn unknown(why: impl Into<String>) -> Self {
         let why = why.into();
-        Self { pr: None, checks: Checks::Unknown(why.clone()), lines: Vec::new(), blocker: (!why.is_empty()).then_some(why), waiting: false }
+        Self { pr: None, checks: Checks::Unknown(why.clone()), lines: Vec::new(), blocker: (!why.is_empty()).then_some(why), waiting: false, unguarded: false }
     }
     /// A merge asked for now would go through at once.
     pub fn ready(&self) -> bool {
@@ -59,7 +62,7 @@ impl Readiness {
                 (Some(*pr), vec![line("Checks", first.clone(), Light::Bad)], Some(first), false)
             }
         };
-        Self { pr, checks, lines, blocker, waiting }
+        Self { pr, checks, lines, blocker, waiting, unguarded: false }
     }
 }
 
@@ -199,7 +202,7 @@ pub(crate) async fn read(shell: &impl Shell, w: &Workflow, data: &Path) -> Resul
         (Checks::Running, Some("GitHub is blocking this merge".to_owned()), false)
     };
     let waiting = waiting && !unguarded;
-    Ok(Readiness { pr: Some(number), checks, lines, blocker, waiting })
+    Ok(Readiness { pr: Some(number), checks, lines, blocker, waiting, unguarded })
 }
 
 #[cfg(test)]
@@ -261,6 +264,7 @@ mod tests {
         let ready = reading(pull(|_| {}), &["all-checks-passed"]).await;
         assert_eq!((ready.pr, &ready.checks, &ready.blocker, ready.waiting), (Some(84), &Checks::Passed { pr: 84 }, &None, false));
         assert!(ready.ready());
+        assert!(!ready.unguarded, "main requires a check");
         assert_eq!(row(&ready, "Checks"), ("3 passed", Light::Ok));
         assert_eq!(row(&ready, "Required checks"), ("passed", Light::Ok));
         assert_eq!(row(&ready, "Conflicts"), ("none", Light::Ok));
@@ -279,6 +283,7 @@ mod tests {
         // A repository without CI: no check ever reports.
         let bare = reading(pull(|pull| pull["statusCheckRollup"] = json!([])), &[]).await;
         assert!(bare.ready());
+        assert!(ready.unguarded && bare.unguarded, "only a tap may merge these");
         assert_eq!(row(&bare, "Checks"), ("none on this commit", Light::Unknown));
 
         // Nothing waits on checks nobody requires: a merge goes now, on what the person saw, or is asked for again.
