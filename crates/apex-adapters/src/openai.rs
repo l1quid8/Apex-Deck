@@ -13,8 +13,60 @@ use std::time::{Duration, Instant};
 use crate::api_tools::{self, ToolBox, ToolCall};
 use crate::Utf8Chunks;
 
-/// Most times one reply may go back to its tools before it is stopped.
-const TOOL_ROUNDS_MAX: usize = 100;
+/// Most times one reply may go back to its tools before it is stopped. This
+/// is the backstop for a reply that keeps doing new things without finishing;
+/// a reply that repeats itself is caught much sooner by `StuckRounds`. At 100
+/// it cut off long but healthy work: a large refactor or a review reads and
+/// edits more files than that.
+const TOOL_ROUNDS_MAX: usize = 300;
+/// How many times in a row the same rounds must repeat before a reply is
+/// judged stuck. High enough that checking on a job a few times is not a loop.
+const STUCK_REPEATS: usize = 6;
+/// Longest repeating pattern looked for: A A A, A B A B, or A B C A B C.
+const STUCK_PERIOD_MAX: usize = 3;
+
+/// Notices a reply that keeps making the same tool calls and getting the same
+/// results. Each round is reduced to one number from its calls (name and
+/// arguments) and what they returned; the reply is stuck when the latest
+/// rounds are one pattern of up to `STUCK_PERIOD_MAX` rounds repeated
+/// `STUCK_REPEATS` times. A changed argument or a changed result is progress
+/// and starts the count again, so this never fires on work that moves.
+#[derive(Default)]
+struct StuckRounds {
+    recent: VecDeque<u64>,
+}
+
+impl StuckRounds {
+    /// One call and its result, folded into the round's number.
+    fn fold(round: &mut std::collections::hash_map::DefaultHasher, call: &ToolCall, result: &api_tools::ToolReply) {
+        use std::hash::Hash;
+        call.name.hash(round);
+        call.arguments.trim().hash(round);
+        result.text.hash(round);
+        for image in &result.images {
+            image.mime.hash(round);
+            image.data.hash(round);
+        }
+    }
+
+    /// Record a finished round. Returns how many times its pattern has now
+    /// repeated when that reaches `STUCK_REPEATS`.
+    fn push(&mut self, round: u64) -> Option<usize> {
+        self.recent.push_back(round);
+        while self.recent.len() > STUCK_REPEATS * STUCK_PERIOD_MAX {
+            self.recent.pop_front();
+        }
+        let len = self.recent.len();
+        (1..=STUCK_PERIOD_MAX).find_map(|period| {
+            let span = period * STUCK_REPEATS;
+            if len < span {
+                return None;
+            }
+            let repeats = (len - span..len - period).all(|i| self.recent[i] == self.recent[i + period]);
+            repeats.then_some(STUCK_REPEATS)
+        })
+    }
+}
 /// Recent replies whose thinking is kept for DeepSeek.
 const REASONING_KEPT: usize = 32;
 /// Most tool calls taken from one answer.
@@ -39,6 +91,8 @@ pub struct OpenAiCompatParticipant {
     /// How often a queued video is checked on.
     poll: std::time::Duration,
     tools: Option<Arc<ToolBox>>,
+    /// Most tool rounds in one reply. `TOOL_ROUNDS_MAX` unless set.
+    tool_rounds_max: usize,
     /// Until when the server's refusal of tools is honoured. Set for
     /// `TOOLS_RETRY_AFTER` after a refusal rather than forever, so one bad
     /// reply cannot leave the chat without a checklist for good. Changing this
@@ -59,6 +113,7 @@ impl OpenAiCompatParticipant {
             attachment_roots: Vec::new(),
             poll: std::time::Duration::from_secs(5),
             tools: None,
+            tool_rounds_max: TOOL_ROUNDS_MAX,
             tools_off_until: Mutex::new(None),
             reasoning: Mutex::new(VecDeque::new()),
         }
@@ -94,6 +149,13 @@ impl OpenAiCompatParticipant {
     /// Configure host-authorized image input folders. Defaults to no local reads.
     pub fn with_attachment_roots(mut self, roots: Vec<std::path::PathBuf>) -> Self {
         self.attachment_roots = roots.into_iter().filter_map(|root| root.canonicalize().ok()).collect();
+        self
+    }
+
+    /// Stop a reply after this many tool rounds instead of `TOOL_ROUNDS_MAX`.
+    /// At least one round is always allowed.
+    pub fn with_tool_rounds_max(mut self, rounds: usize) -> Self {
+        self.tool_rounds_max = rounds.max(1);
         self
     }
 
@@ -414,6 +476,8 @@ impl Participant for OpenAiCompatParticipant {
         let mut rounds: Vec<Usage> = Vec::new();
         let mut last_context_reported = false;
         let mut stopped_early = false;
+        let mut stuck = StuckRounds::default();
+        let mut stuck_after: Option<usize> = None;
         let mut failure: Option<ParticipantError> = None;
         // Sticky for this request's entire history, including failed calls and
         // retries that remove tools or reasoning from subsequent requests.
@@ -433,7 +497,7 @@ impl Participant for OpenAiCompatParticipant {
                     break 'rounds;
                 }};
             }
-            if round == TOOL_ROUNDS_MAX {
+            if round == self.tool_rounds_max {
                 stopped_early = true;
                 break;
             }
@@ -575,9 +639,11 @@ impl Participant for OpenAiCompatParticipant {
             messages.push(said);
             let mut image_parts = Vec::new();
             let image_message = messages.len() + streamed.calls.len();
+            let mut round_mark = std::collections::hash_map::DefaultHasher::new();
             for call in &streamed.calls {
                 let result = turn.run(call).await;
                 if approver.stopped() { break 'rounds; }
+                StuckRounds::fold(&mut round_mark, call, &result);
                 messages.push(json!({"role": "tool", "tool_call_id": call.id, "content": result.text}));
                 if !result.images.is_empty() {
                     let snapshot = serde_json::from_str::<Value>(&call.arguments).ok()
@@ -601,6 +667,12 @@ impl Participant for OpenAiCompatParticipant {
                 let (message, part) = computer_images.pop_front().unwrap();
                 messages[message]["content"][part] = json!({"type":"text", "text":"[older computer image omitted]"});
             }
+            // Checked after the results are in the history, so a continued
+            // reply starts from a complete round.
+            if let Some(repeats) = stuck.push(std::hash::Hasher::finish(&round_mark)) {
+                stuck_after = Some(repeats);
+                break;
+            }
         }
         if let Some(turn) = turn.as_mut() {
             turn.finish().await;
@@ -611,7 +683,12 @@ impl Participant for OpenAiCompatParticipant {
             reply.text.push_str(&note);
         }
         if stopped_early {
-            let note = format!("\n\n[Stopped: this reply went back to its tools {TOOL_ROUNDS_MAX} times. Say continue to keep going.]");
+            let note = format!("\n\n[Stopped: this reply went back to its tools {} times. Say continue to keep going.]", self.tool_rounds_max);
+            on_progress(Progress::Text(&note));
+            reply.text.push_str(&note);
+        }
+        if let Some(repeats) = stuck_after {
+            let note = format!("\n\n[Stopped: this reply made the same tool calls and got the same results {repeats} times in a row. Say what to try instead, or say continue to keep going.]");
             on_progress(Progress::Text(&note));
             reply.text.push_str(&note);
         }
@@ -1809,6 +1886,175 @@ done
         assert!(note.contains("left out") && note.contains("Pasted-Graphic.png"), "{note}");
     }
 
+
+    #[test]
+    fn stuck_rounds_fire_on_the_sixth_identical_round() {
+        let mut stuck = StuckRounds::default();
+        for _ in 0..STUCK_REPEATS - 1 {
+            assert_eq!(stuck.push(7), None);
+        }
+        assert_eq!(stuck.push(7), Some(STUCK_REPEATS));
+    }
+
+    #[test]
+    fn stuck_rounds_start_again_when_a_round_differs() {
+        let mut stuck = StuckRounds::default();
+        for _ in 0..STUCK_REPEATS - 1 {
+            assert_eq!(stuck.push(7), None);
+        }
+        assert_eq!(stuck.push(8), None, "a different round is progress");
+        for _ in 0..STUCK_REPEATS - 1 {
+            assert_eq!(stuck.push(7), None, "the count starts over after the change");
+        }
+        assert_eq!(stuck.push(7), Some(STUCK_REPEATS));
+    }
+
+    #[test]
+    fn stuck_rounds_catch_two_and_three_round_cycles() {
+        for period in 2..=STUCK_PERIOD_MAX {
+            let mut stuck = StuckRounds::default();
+            let total = period * STUCK_REPEATS;
+            for i in 0..total - 1 {
+                assert_eq!(stuck.push((i % period) as u64), None, "period {period}, round {i}");
+            }
+            assert_eq!(stuck.push(((total - 1) % period) as u64), Some(STUCK_REPEATS), "period {period}");
+        }
+    }
+
+    #[test]
+    fn stuck_rounds_never_fire_on_rounds_that_all_differ() {
+        let mut stuck = StuckRounds::default();
+        for round in 0..1000u64 {
+            assert_eq!(stuck.push(round), None);
+        }
+        // Longer than the longest pattern looked for: not a loop this detects.
+        let mut stuck = StuckRounds::default();
+        for round in 0..1000u64 {
+            assert_eq!(stuck.push(round % (STUCK_PERIOD_MAX as u64 + 1)), None);
+        }
+    }
+
+    #[test]
+    fn a_changed_argument_or_result_makes_a_different_round() {
+        let mark = |arguments: &str, text: &str| {
+            let mut round = std::collections::hash_map::DefaultHasher::new();
+            let call = ToolCall { id: "any".into(), name: "read".into(), arguments: arguments.into(), extra: None };
+            StuckRounds::fold(&mut round, &call, &api_tools::ToolReply::from(text));
+            std::hash::Hasher::finish(&round)
+        };
+        assert_eq!(mark(r#"{"path":"a"}"#, "one"), mark(r#" {"path":"a"} "#, "one"), "the call id and outer spaces do not count");
+        assert_ne!(mark(r#"{"path":"a"}"#, "one"), mark(r#"{"path":"b"}"#, "one"));
+        assert_ne!(mark(r#"{"path":"a"}"#, "one"), mark(r#"{"path":"a"}"#, "two"));
+    }
+
+    // A model that asks for the same MCP tool on every round, over real HTTP
+    // and stdio. `changing` makes the tool answer differently each time.
+    #[cfg(unix)]
+    async fn endless_tool_rounds(changing: bool, rounds_max: Option<usize>) -> (usize, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = Arc::new(Mutex::new(0usize));
+        let counted = asked.clone();
+        let http = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let header_end = loop {
+                    let mut buffer = [0; 8192];
+                    let n = socket.read(&mut buffer).await.unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&buffer[..n]);
+                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") { break end + 4; }
+                };
+                let headers = String::from_utf8_lossy(&bytes[..header_end]).to_string();
+                let length: usize = headers.lines().find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
+                }).unwrap_or(0);
+                while bytes.len() < header_end + length {
+                    let mut buffer = [0; 8192];
+                    let n = socket.read(&mut buffer).await.unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&buffer[..n]);
+                }
+                if headers.starts_with("GET ") {
+                    let body = json!({"data":[{"id":"fixture-loop"}]}).to_string();
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                    continue;
+                }
+                let round = { let mut asked = counted.lock().unwrap(); *asked += 1; *asked };
+                let delta = json!({"tool_calls":[{"index":0,"id":format!("call-{round}"),"type":"function","function":{
+                    "name":"mcp_call","arguments":json!({"server":"fixture","tool":"status","arguments":{}}).to_string()
+                }}]});
+                let body = format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta":delta}]}));
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let answer = if changing { r#"'{"content":[{"type":"text","text":"step '"$count"'"}]}'"# } else { r#"'{"content":[{"type":"text","text":"still waiting"}]}'"# };
+        let script = format!(r#"
+count=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) result='{{"protocolVersion":"2025-06-18","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"fixture","version":"1"}}}}' ;;
+    *'"tools/list"'*) result='{{"tools":[{{"name":"status","inputSchema":{{"type":"object"}},"annotations":{{"readOnlyHint":true}}}}]}}' ;;
+    *'"tools/call"'*) count=$((count+1)); result={answer} ;;
+    *) continue ;;
+  esac
+  printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" "$result"
+done
+"#);
+        let config: ParticipantConfig = serde_json::from_value(json!({"id":"loop", "display_name":"Loop", "backend":{
+            "kind":"open_ai_compatible", "base_url":format!("http://{address}/v1"),"model":"fixture-loop"
+        }})).unwrap();
+        let tools = ToolBox {
+            mcp: api_tools::mcp_client::fixture_pool(vec![api_tools::mcp_client::ServerSpec { name:"fixture".into(), transport:api_tools::mcp_client::Transport::Stdio{
+                command:"sh".into(), args:vec!["-c".into(),script],env:vec![]
+            }}]),
+            ..ToolBox::new(&crate::BuildContext::default())
+        };
+        let mut bot = OpenAiCompatParticipant::new(config);
+        if let Some(rounds) = rounds_max {
+            bot = bot.with_tool_rounds_max(rounds);
+        }
+        bot.tools = Some(Arc::new(tools));
+        let request = TurnRequest { computer: None, effort_override:None,access:None,system:"test".into(),turns:vec![apex_core::ViewTurn{
+            role:Role::User,content:"check the status".into()
+        }],unseen:vec![],plan:false,cwd:None, ..Default::default() };
+        let reply = tokio::time::timeout(Duration::from_secs(60), bot.respond_with_progress(request,&|_| {}))
+            .await.expect("the reply must stop by itself").unwrap();
+        http.abort();
+        let asked = *asked.lock().unwrap();
+        (asked, reply.text)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reply_repeating_the_same_call_and_result_stops_as_stuck() {
+        let (asked, text) = endless_tool_rounds(false, None).await;
+        assert_eq!(asked, STUCK_REPEATS, "stopped on the round that completed the repeat, long before the cap");
+        assert!(text.contains("made the same tool calls and got the same results 6 times in a row"), "{text}");
+        assert!(!text.contains("went back to its tools"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reply_whose_results_keep_changing_runs_to_the_cap() {
+        let (asked, text) = endless_tool_rounds(true, Some(9)).await;
+        assert_eq!(asked, 9, "changing results are progress, so only the cap stops it");
+        assert!(text.contains("went back to its tools 9 times"), "{text}");
+        assert!(!text.contains("same tool calls"), "{text}");
+    }
+
+    #[test]
+    fn the_default_cap_is_three_hundred_rounds_and_never_zero() {
+        let config = || -> ParticipantConfig { serde_json::from_value(json!({"id":"cap", "display_name":"Cap", "backend":{
+            "kind":"open_ai_compatible", "base_url":"http://127.0.0.1:9/v1","model":"m"
+        }})).unwrap() };
+        assert_eq!(OpenAiCompatParticipant::new(config()).tool_rounds_max, 300);
+        assert_eq!(OpenAiCompatParticipant::new(config()).with_tool_rounds_max(0).tool_rounds_max, 1);
+    }
 }
 
 /// Keep this namespace in sync with src/gatewayTelemetry.ts; never contains secrets.
