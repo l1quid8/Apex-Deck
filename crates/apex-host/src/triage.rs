@@ -227,11 +227,15 @@ fn summary(
         room.participants.iter().find(|p| p.id.as_str() == workflow.builder)
             .map(|p| p.display_name.as_str())
     });
-    let rollup = &pr.commits["nodes"][0]["commit"]["statusCheckRollup"];
+    let commit = &pr.commits["nodes"][0]["commit"];
+    let rollup = &commit["statusCheckRollup"];
     let checks = match rollup["state"].as_str() {
         Some("SUCCESS") => "passed",
         Some("FAILURE" | "ERROR") => "failed",
         Some("PENDING" | "EXPECTED") => "pending",
+        // No check has reported on this commit. GitHub calls the PR CLEAN then
+        // only when main requires none, so there is nothing to wait for.
+        None if commit.is_object() && rollup.is_null() => "none",
         _ => "unknown",
     };
     let review = pr.review_decision.as_deref().unwrap_or("");
@@ -240,7 +244,7 @@ fn summary(
     // A linked workflow already records whether a builder was asked to fix
     // this commit, or a merge is running. GitHub authorship must not reopen it.
     let github_ready = !pr.is_draft
-        && checks == "passed"
+        && matches!(checks, "passed" | "none")
         && pr.merge_state_status == "CLEAN"
         && !matches!(review, "REVIEW_REQUIRED" | "CHANGES_REQUESTED");
     let workflow_available = linked.is_none_or(|(_, w)| {
@@ -823,9 +827,11 @@ impl Host {
             }
             _ => {}
         }
-        let rollup_state = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str();
-        match rollup_state {
+        let commit = &pr["commits"]["nodes"][0]["commit"];
+        match commit["statusCheckRollup"]["state"].as_str() {
             Some("SUCCESS") => {}
+            // No check has reported. CLEAN, required below, means main requires none.
+            None if commit.is_object() && commit["statusCheckRollup"].is_null() => {}
             Some("PENDING" | "EXPECTED") => return Err("Checks are still running.".into()),
             _ => return Err("Merge requires passing checks.".into()),
         }
@@ -1092,6 +1098,31 @@ mod tests {
             );
         }
         assert!(summary(pull(), "o/r", Some("main"), Some("ADMIN"), &[link.clone(), link], &HashSet::new(), &[])["roomId"].is_null());
+    }
+
+    #[test]
+    fn a_commit_without_checks_reports_none_and_merges_when_github_calls_it_clean() {
+        // A repository without CI: GitHub has no rollup for the commit.
+        let bare = || {
+            let mut pr = pull();
+            pr.commits = json!({"nodes":[{"commit":{"statusCheckRollup":null}}]});
+            pr
+        };
+        let row = summary(bare(), "o/r", Some("main"), Some("ADMIN"), &[], &HashSet::new(), &[]);
+        assert_eq!(row["checks"], "none");
+        assert!(row["checkDetails"].is_null());
+        assert_eq!((row["mergeReady"].as_bool(), row["needsAttention"].as_bool()), (Some(true), Some(true)));
+        // The builder's thread merges it the same way.
+        assert_eq!(summary(bare(), "o/r", Some("main"), Some("ADMIN"), &[linked()], &HashSet::new(), &[])["mergeReady"], true);
+        // Checks main requires have not reported: GitHub blocks it.
+        let mut waiting = bare();
+        waiting.merge_state_status = "BLOCKED".into();
+        let row = summary(waiting, "o/r", Some("main"), Some("ADMIN"), &[], &HashSet::new(), &[]);
+        assert_eq!((row["checks"].as_str(), row["mergeReady"].as_bool()), (Some("none"), Some(false)));
+        // No commit to read is not "no checks".
+        let mut unread = pull();
+        unread.commits = json!({"nodes":[]});
+        assert_eq!(summary(unread, "o/r", Some("main"), Some("ADMIN"), &[], &HashSet::new(), &[])["checks"], "unknown");
     }
 
     #[test]

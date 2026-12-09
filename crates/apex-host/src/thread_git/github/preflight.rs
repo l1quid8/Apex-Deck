@@ -132,6 +132,9 @@ pub(crate) async fn read(shell: &impl Shell, w: &Workflow, data: &Path) -> Resul
         }
     }
     let protection = required(shell, w, &pr, data, root).await?;
+    // Nothing on GitHub guards main, so Deck cannot tell when checks are
+    // complete: a merge goes now, on what the person saw, or not at all.
+    let unguarded = matches!(protection, Required::None);
 
     let rollup = &pr.status_check_rollup;
     let failed: Vec<&str> = rollup.iter().filter(|c| FAILED_CHECK_STATES.contains(&result(c))).map(name).collect();
@@ -143,13 +146,15 @@ pub(crate) async fn read(shell: &impl Shell, w: &Workflow, data: &Path) -> Resul
         line("Checks", format!("{first}{more} failed"), Light::Bad)
     } else if pending > 0 {
         line("Checks", format!("{} still running, {passed} passed", pending), Light::Wait)
+    } else if rollup.is_empty() && unguarded {
+        line("Checks", "none on this commit", Light::Unknown)
     } else if rollup.is_empty() {
         line("Checks", "none have reported yet", Light::Wait)
     } else {
         line("Checks", format!("{passed} passed"), Light::Ok)
     });
     lines.push(match &protection {
-        Required::None => line("Required checks", "main has none set on GitHub", Light::Bad),
+        Required::None => line("Required checks", "main has none set on GitHub", Light::Unknown),
         Required::Waiting(check) => line("Required checks", format!("waiting for {check}"), Light::Wait),
         Required::Passed => line("Required checks", "passed", Light::Ok),
     });
@@ -174,15 +179,13 @@ pub(crate) async fn read(shell: &impl Shell, w: &Workflow, data: &Path) -> Resul
     } else if let Decision::Finish(_, detail) = &decision {
         let first = failed.first().copied().unwrap_or("A check");
         (Checks::Failed { pr: number, detail: detail.clone() }, Some(format!("{first} failed")), false)
-    } else if matches!(protection, Required::None) {
-        (Checks::Unknown("GitHub reports no required status checks for main.".into()), Some("main has no required checks on GitHub".to_owned()), false)
     } else if extra.review_decision == "CHANGES_REQUESTED" {
         (Checks::Running, Some("A review asked for changes".to_owned()), false)
     } else if extra.review_decision == "REVIEW_REQUIRED" {
         (Checks::Running, Some("It needs an approving review".to_owned()), false)
     } else if pr.merge_state_status == "BEHIND" {
         (Checks::Running, Some("The branch is behind main".to_owned()), false)
-    } else if pending > 0 || rollup.is_empty() {
+    } else if pending > 0 || (rollup.is_empty() && !unguarded) {
         let what = if pending > 0 { format!("{} still running", plural(pending, "check is", "checks are")) } else { "Checks haven't reported yet".to_owned() };
         (Checks::Running, Some(what), true)
     } else if let Required::Waiting(check) = &protection {
@@ -195,6 +198,7 @@ pub(crate) async fn read(shell: &impl Shell, w: &Workflow, data: &Path) -> Resul
     } else {
         (Checks::Running, Some("GitHub is blocking this merge".to_owned()), false)
     };
+    let waiting = waiting && !unguarded;
     Ok(Readiness { pr: Some(number), checks, lines, blocker, waiting })
 }
 
@@ -264,14 +268,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn main_without_required_checks_is_said_before_anyone_approves() {
+    async fn main_without_required_checks_is_said_and_a_finished_pr_can_merge_now() {
         // PR #84: every check green, GitHub calls it clean, and main requires nothing.
         let ready = reading(pull(|_| {}), &[]).await;
-        assert_eq!(ready.blocker.as_deref(), Some("main has no required checks on GitHub"));
-        assert!(!ready.waiting && !ready.ready());
-        assert_eq!(ready.checks, Checks::Unknown("GitHub reports no required status checks for main.".into()));
-        assert_eq!(row(&ready, "Required checks"), ("main has none set on GitHub", Light::Bad));
+        assert_eq!((ready.pr, &ready.checks, &ready.blocker, ready.waiting), (Some(84), &Checks::Passed { pr: 84 }, &None, false));
+        assert!(ready.ready());
+        assert_eq!(row(&ready, "Required checks"), ("main has none set on GitHub", Light::Unknown));
         assert_eq!(row(&ready, "Checks"), ("3 passed", Light::Ok));
+
+        // A repository without CI: no check ever reports.
+        let bare = reading(pull(|pull| pull["statusCheckRollup"] = json!([])), &[]).await;
+        assert!(bare.ready());
+        assert_eq!(row(&bare, "Checks"), ("none on this commit", Light::Unknown));
+
+        // Nothing waits on checks nobody requires: a merge goes now, on what the person saw, or is asked for again.
+        let running = reading(pull(|pull| {
+            pull["mergeStateStatus"] = json!("UNSTABLE");
+            pull["statusCheckRollup"] = json!([{"name": "test", "status": "IN_PROGRESS", "conclusion": ""}]);
+        }), &[]).await;
+        assert_eq!((running.blocker.as_deref(), running.waiting, running.ready()), (Some("1 check is still running"), false, false));
+        let unknown = reading(pull(|pull| { pull["mergeStateStatus"] = json!("UNKNOWN"); pull["mergeable"] = json!("UNKNOWN"); }), &[]).await;
+        assert_eq!((unknown.blocker.as_deref(), unknown.waiting), (Some("GitHub is still working out whether it can merge"), false));
+        let failed = reading(pull(|pull| pull["statusCheckRollup"] = json!([{"name": "test", "conclusion": "FAILURE"}])), &[]).await;
+        assert_eq!((failed.blocker.as_deref(), failed.ready()), (Some("test failed"), false));
     }
 
     #[tokio::test]
@@ -369,8 +388,7 @@ mod tests {
 
         // Evaluate-only rulesets do not enforce checks on GitHub.
         let evaluate = reading_with_policy(pull(|_| {}), ruleset("EVALUATE", &["all-checks-passed"])).await;
-        assert!(!evaluate.ready());
-        assert_eq!(evaluate.blocker.as_deref(), Some("main has no required checks on GitHub"));
+        assert_eq!(row(&evaluate, "Required checks"), ("main has none set on GitHub", Light::Unknown));
 
         // Combined classic branch protection and active ruleset enforce checks from both.
         let combined = json!({

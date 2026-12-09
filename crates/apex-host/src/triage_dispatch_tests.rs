@@ -766,6 +766,38 @@ async fn triage_merge_lands_green_unlinked_pr_without_deck_review_and_enforces_c
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn triage_merge_lands_a_clean_pr_whose_commit_reports_no_checks() {
+    let (repo, host, base, head) = review_project();
+    let root = repo.root().to_str().unwrap();
+    let fixture = host.triage.github_fixture.get().unwrap();
+    // A repository without CI: GitHub has no rollup for the commit.
+    let response = |merge_state: &str| json!({"data": {"repository": {
+        "viewerPermission": "ADMIN", "mergeCommitAllowed": true, "squashMergeAllowed": true, "rebaseMergeAllowed": true,
+        "pullRequest": {
+            "number": 8, "state": "OPEN", "isDraft": false, "headRefOid": head, "baseRefName": "main", "baseRefOid": base,
+            "mergeable": "MERGEABLE", "mergeStateStatus": merge_state, "reviewDecision": null,
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": null}}]}
+        }
+    }}});
+    let args = json!({"root": root, "repository": "test/repo", "number": 8, "baseHead": base, "head": head});
+
+    // Checks main requires have not reported: GitHub blocks it, and so does Deck.
+    fixture.merge.lock().unwrap().graphql = Some(response("BLOCKED"));
+    let err = wire(&host, "project_triage_merge", args.clone()).await.unwrap_err();
+    assert!(err.contains("GitHub is blocking this merge"), "got: {err}");
+    assert!(fixture.merge.lock().unwrap().merge_calls.is_empty());
+
+    // Main requires nothing and GitHub calls it clean: it merges, pinned to the head shown.
+    fixture.merge.lock().unwrap().graphql = Some(response("CLEAN"));
+    let merged = wire(&host, "project_triage_merge", args).await.unwrap();
+    assert_eq!(merged["message"], "Merged PR #8 into main at 99999999.");
+    let calls = fixture.merge.lock().unwrap().merge_calls.clone();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].contains(&format!("sha={head}")));
+    host.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn triage_ready_takes_the_shown_revision_out_of_draft() {
     let (repo, host, base, head) = review_project();
     let root = repo.root().to_str().unwrap();
