@@ -356,6 +356,21 @@ async fn reviewer_commands_dispatch_once_to_the_selected_model_in_linked_and_ded
         requests.try_recv().is_err(),
         "retry sent an extra provider turn"
     );
+    // Let the read-only reply finish recording before corrupting the ledger;
+    // a save still in flight would overwrite the corrupt bytes.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let queue = wire(&host, "project_triage_queue", json!({"root":root})).await.unwrap();
+            let row = queue["items"].as_array().unwrap().iter().find(|r| r["number"] == 8).unwrap();
+            let requests = row["reviewRequests"].as_array().cloned().unwrap_or_default();
+            if requests.len() == 2 && requests.iter().all(|r| r["status"] == "passed") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the read-only review reply is recorded");
     server.abort();
     let ledger = crate::test_support::protected_fixture_path(
         &host.data_dir().join("triage-reviews-v1.json"),
