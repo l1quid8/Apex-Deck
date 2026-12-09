@@ -108,7 +108,7 @@ extension Accessibility {
   /// List all windows for current target bundle with minimized state.
   func listWindowInfos() throws -> [WindowInfo] {
     guard trusted() else { throw Refusal("accessibility_not_trusted") }
-    guard Policy.target(targetBundle) else { throw Refusal("app_grant_required") }
+    guard Policy.target(targetBundle) else { throw Refusal(Accessibility.noAppChosen) }
     let app = try running(targetBundle)
     try verifyIdentity?(app)
     let root = AXUIElementCreateApplication(app.processIdentifier)

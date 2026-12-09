@@ -1,0 +1,114 @@
+import AppKit
+import ApplicationServices
+
+/// Electron apps (Deck, VS Code, Slack, Discord...) build their accessibility tree only
+/// after an assistive tool sets `AXManualAccessibility`; until then a window reads as its
+/// three title-bar buttons. The switch costs the app some speed, so it is turned on for an
+/// app while a turn works in it, and off when the last such turn ends. An app that already
+/// had its tree (VoiceOver, another tool) is never touched: its getter always reads false,
+/// so "already on" is told by a web area already being present.
+final class ElectronAccess {
+  static let attribute = "AXManualAccessibility"
+  private let lock = NSLock()
+  /// Apps this helper switched on, and the turns still working in each.
+  private var holders = [pid_t: Set<String>]()
+  /// Not Electron: never checked again.
+  private var plain = Set<pid_t>()
+  /// Tree already on when this turn looked. Checked again by the next turn, because a
+  /// tree this helper just switched off can linger for a moment.
+  private var foreign = [pid_t: Set<String>]()
+  private let isElectron: (NSRunningApplication) -> Bool
+  private let hasTree: (pid_t) -> Bool
+  private let set: (pid_t, Bool) -> Bool
+  private let settle: Double
+  /// Whether the turn is still running. A turn can end while its action is on the way here.
+  /// Set once by `Server.start`, before any connection.
+  var isLive: (String) -> Bool
+
+  init(isElectron: @escaping (NSRunningApplication) -> Bool = ElectronAccess.bundled,
+    hasTree: @escaping (pid_t) -> Bool = ElectronAccess.webAreaPresent,
+    set: @escaping (pid_t, Bool) -> Bool = ElectronAccess.write, settle: Double = 1.0,
+    isLive: @escaping (String) -> Bool = { _ in true }) {
+    self.isElectron = isElectron; self.hasTree = hasTree; self.set = set; self.settle = settle; self.isLive = isLive
+  }
+
+  /// Makes the app's tree readable for this turn. Never throws: a failure leaves the
+  /// app as it was, and reading falls back to what it already shows. Called only from the
+  /// serial action queue; `release` may run on any thread. The lock never spans a call
+  /// into the app, so a hung app can't hold up Stop.
+  func ensure(_ app: NSRunningApplication, token: String) {
+    let pid = app.processIdentifier
+    lock.lock()
+    if holders[pid] != nil {
+      holders[pid]?.insert(token); lock.unlock()
+      if !isLive(token) { release(token) }
+      return
+    }
+    let skip = plain.contains(pid) || foreign[pid]?.contains(token) == true
+    lock.unlock()
+    guard !skip else { return }
+    guard isElectron(app) else { lock.lock(); plain.insert(pid); lock.unlock(); return }
+    guard !hasTree(pid) else { lock.lock(); foreign[pid, default: []].insert(token); lock.unlock(); return }
+    guard set(pid, true) else { return }
+    lock.lock(); holders[pid, default: []].insert(token); lock.unlock()
+    // If the turn ended while switching on, its release found nothing to do; undo it now.
+    if !isLive(token) { release(token); return }
+    // Chromium builds the tree asynchronously after the switch.
+    let deadline = ProcessInfo.processInfo.systemUptime + settle
+    while !hasTree(pid), ProcessInfo.processInfo.systemUptime < deadline { Thread.sleep(forTimeInterval: 0.05) }
+  }
+
+  /// The turn ended: switch off apps no other turn still needs.
+  func release(_ token: String) {
+    lock.lock()
+    var off = [pid_t]()
+    for (pid, tokens) in foreign where tokens.contains(token) {
+      if tokens.count == 1 { foreign.removeValue(forKey: pid) } else { foreign[pid]?.remove(token) }
+    }
+    for (pid, tokens) in holders where tokens.contains(token) {
+      var rest = tokens; rest.remove(token)
+      if rest.isEmpty { holders.removeValue(forKey: pid); off.append(pid) } else { holders[pid] = rest }
+    }
+    lock.unlock()
+    off.forEach { _ = set($0, false) }
+  }
+
+  /// Stop, takeover, or the helper quitting.
+  func releaseAll() {
+    lock.lock(); let off = Array(holders.keys); holders.removeAll(); foreign.removeAll(); lock.unlock()
+    off.forEach { _ = set($0, false) }
+  }
+
+  var switchedOn: [pid_t] { lock.lock(); defer { lock.unlock() }; return Array(holders.keys) }
+
+  static func bundled(_ app: NSRunningApplication) -> Bool {
+    guard !app.isTerminated, let url = app.bundleURL else { return false }
+    return FileManager.default.fileExists(atPath: url.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path)
+  }
+
+  static func write(_ pid: pid_t, _ on: Bool) -> Bool {
+    let root = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(root, 0.5)
+    return AXUIElementSetAttributeValue(root, attribute as CFString, on ? kCFBooleanTrue : kCFBooleanFalse) == .success
+  }
+
+  /// Breadth-first over the app's windows, bounded so a large live tree stays cheap.
+  static func webAreaPresent(_ pid: pid_t) -> Bool {
+    let root = AXUIElementCreateApplication(pid)
+    // A locked or half-built Electron app can list itself as its own window, so
+    // visited nodes and the (large) menu bar are skipped.
+    var queue = BackgroundSupport.allWindows(root: root)
+    var seen = Set<AXUIElement>([root])
+    // Each read already times out at 0.1 s; this caps a slow or hung app overall.
+    let deadline = ProcessInfo.processInfo.systemUptime + 0.3
+    while !queue.isEmpty, seen.count < 400, ProcessInfo.processInfo.systemUptime < deadline {
+      let next = queue.removeFirst()
+      guard seen.insert(next).inserted else { continue }
+      let role = string(next, kAXRoleAttribute)
+      if role == "AXWebArea" { return true }
+      if role == kAXMenuBarRole as String { continue }
+      queue += attr(next, kAXChildrenAttribute) as? [AXUIElement] ?? []
+    }
+    return false
+  }
+}

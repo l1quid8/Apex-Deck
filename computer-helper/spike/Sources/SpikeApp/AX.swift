@@ -182,6 +182,8 @@ private struct Reader {
   }
 }
 final class Accessibility {
+  /// Each reply starts with no app chosen, even one used in an earlier reply.
+  static let noAppChosen = "app_grant_required; no app chosen in this reply. Call request_app with the app's bundle ID (list_apps shows them) first"
   var targetBundle = ""
   var verifyIdentity: ((NSRunningApplication) throws -> Void)?
   let system = AXUIElementCreateSystemWide()
@@ -216,7 +218,7 @@ final class Accessibility {
   func window() throws -> WindowTarget {
     guard trusted() else { throw Refusal("accessibility_not_trusted") }
     // Only the format is checked here; the self-app rule is enforced by the caller.
-    guard Policy.target(targetBundle, fullAccess: true) else { throw Refusal("app_grant_required") }
+    guard Policy.target(targetBundle, fullAccess: true) else { throw Refusal(Accessibility.noAppChosen) }
     let app = try running(targetBundle)
     try verifyIdentity?(app)
     let root = AXUIElementCreateApplication(app.processIdentifier)

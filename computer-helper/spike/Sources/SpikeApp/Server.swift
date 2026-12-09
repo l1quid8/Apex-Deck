@@ -27,6 +27,7 @@ final class Server {
   let turns = TurnRegistry(sessionAvailable: Server.sessionAvailable)
   let promptsDisplay = AppPromptsDisplay()
   let browser = BrowserBroker()
+  let electron = ElectronAccess()
   lazy var activity = ActivityTap(latch)
   var input: Input { Input(ax: ax, latch: latch, fullAccess: turns.isFullAccess(activeState.token)) }
   let queue = DispatchQueue(label: "unified-computer.actions")
@@ -46,6 +47,7 @@ final class Server {
       let app = try ax.running(activeState.target)
       try identity.validate(app)
       latch.setTarget(app.processIdentifier)
+      electron.ensure(app, token: token)
     }
   }
   func startIsolatedRun() -> Bool { false } // Session authority always comes from the signed daemon.
@@ -54,6 +56,7 @@ final class Server {
     CursorOverlayIntegration.cleanupOnStop()
     activity.stopAll()
     lease.releaseAll()
+    electron.releaseAll()
     for turn in takeover ? turns.takeover() : turns.stopAll() {
       guard let fd = turn["control"] as? Int32, fd >= 0, let params = turn["params"] as? [String: Any] else { continue }
       DispatchQueue.global().async { self.send(["jsonrpc": "2.0", "method": "unified/stop", "params": params], fd); close(fd) }
@@ -64,6 +67,8 @@ final class Server {
     try turns.check(state.token); try state.latch.check(request)
   }
   func start() {
+    // Set before any connection is accepted, so every thread sees it.
+    electron.isLive = { [unowned self] token in (try? self.turns.check(token)) != nil }
     activity.start()
     DispatchQueue.global().async { self.listen() }
   }
@@ -122,7 +127,7 @@ final class Server {
     let authenticated = TurnRegistry.authenticatedDaemon(client)
     var protocolStarted = false
     defer {
-      if let token = controlToken { turns.end(token); if lease.release(token) { activity.invalidateObservations() } }
+      if let token = controlToken { turns.end(token); electron.release(token); if lease.release(token) { activity.invalidateObservations() } }
       state.latch.stop()
       if let token = state.token { _ = lease.release(token) }
       activity.remove(listener)
@@ -152,7 +157,7 @@ final class Server {
       }
       if method == "unified/end-turn" {
         guard authenticated, let token = controlToken, params["turnToken"] as? String == token else { self.fail(id, "authenticated_turn_required", client); return }
-        self.turns.end(token); if self.lease.release(token) { self.activity.invalidateObservations() }
+        self.turns.end(token); self.electron.release(token); if self.lease.release(token) { self.activity.invalidateObservations() }
         CursorOverlayIntegration.hideAfterAction()
         self.response(id, ["ended": true], client); return
       }
@@ -478,6 +483,7 @@ final class Server {
     }
     if name == "request_app" {
       let launchTookFocus = try requestApp(args, token: token, id: id, fullAccess: full)
+      electron.ensure(try ax.running(activeState.target), token: token)
       let target = try ax.window()
       activeState.clearObservations()
       let reading = ax.read(target)
