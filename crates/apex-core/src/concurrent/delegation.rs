@@ -174,10 +174,10 @@ impl ConcurrentRoom {
         self.begin_delegation_with_copies(sender, turn, target, assignment, commit, sink, None).await
     }
 
-    /// As `begin_delegation`, but when the target is busy or already holds a
-    /// different assignment from this turn, `make_copy` builds a temporary copy
-    /// of it (see `crate::agent_copies`) that takes the job instead. The copy
-    /// joins the roster in the same save as the assignment note.
+    /// As `begin_delegation`, but `make_copy` can build a temporary copy for a
+    /// new numbered handle, a busy original, or an original already assigned a
+    /// different job this turn. The copy joins the roster in the same save as
+    /// the assignment note.
     #[allow(clippy::too_many_arguments)]
     pub async fn begin_delegation_with_copies(
         &self,
@@ -219,10 +219,17 @@ impl ConcurrentRoom {
         let mut matches = roster.iter().filter(|p| {
             crate::mention_for(p) == handle || (!target.starts_with('@') && p.id.as_str() == target)
         });
-        let recipient = matches.next().ok_or("Unknown participant in this thread.")?.clone();
-        if matches.next().is_some() {
-            return Err("That participant name is ambiguous. Use an exact @mention.".into());
-        }
+        let (recipient, requested_number) = if let Some(recipient) = matches.next() {
+            if matches.next().is_some() {
+                return Err("That participant name is ambiguous. Use an exact @mention.".into());
+            }
+            (recipient.clone(), None)
+        } else {
+            let (original, number) = crate::agent_copies::requested_copy(&room, &handle)
+                .ok_or("Unknown participant in this thread.")?;
+            let recipient = roster.iter().find(|p| p.id == original).ok_or("Unknown participant in this thread.")?;
+            (recipient.clone(), Some(number))
+        };
         if &recipient.id == sender {
             return Err("Choose a different participant for the assignment.".into());
         }
@@ -231,9 +238,13 @@ impl ConcurrentRoom {
             return Err("Give the participant a short, nonempty assignment (up to 16384 bytes).".into());
         }
         // The same job sent again, to the original or any of its copies, is a no-op.
-        let family = |id: &ParticipantId| id == &recipient.id || room.copy_of(id) == Some(&recipient.id);
+        let family_root = room.copy_of(&recipient.id).unwrap_or(&recipient.id);
+        let family = |id: &ParticipantId| room.copy_of(id).unwrap_or(id) == family_root;
         if active.assigned.iter().any(|(id, previous)| family(id) && previous == assignment) {
             return Ok(None);
+        }
+        if requested_number.is_some() && make_copy.is_none() {
+            return Err("Agent copies are off on this machine. Turn them on in Settings.".into());
         }
         let can_copy = make_copy.is_some() && !room.is_agent_copy(&recipient.id);
         if active.assigned.contains_key(&recipient.id) && !can_copy {
@@ -252,14 +263,17 @@ impl ConcurrentRoom {
         if active.roster_generations.get(&recipient.id) != Some(&generation) {
             return Err("This participant was stopped or added after the sender's turn began.".into());
         }
-        // Busy, or already given another job this turn: a copy takes it.
+        // Explicit request, busy original, or already given another job this turn.
         let original = recipient.clone();
         let mut recipient = recipient;
         let mut generation = generation;
         let mut copied = false;
-        if can_copy && (active.assigned.contains_key(&recipient.id) || self.participant_slot_busy(&recipient.id)) {
+        if can_copy && (requested_number.is_some()
+            || active.assigned.contains_key(&recipient.id)
+            || self.participant_slot_busy(&recipient.id))
+        {
             let (make, max_per_agent) = make_copy.unwrap();
-            let config = crate::agent_copies::plan_copy_limited(&room, &recipient.id, None, max_per_agent)?;
+            let config = crate::agent_copies::plan_copy_limited(&room, &recipient.id, requested_number, max_per_agent)?;
             let participant = make(config)?;
             let config = participant.config().clone();
             if !room.add_agent_copy(participant, &original.id) {
