@@ -74,3 +74,61 @@ test('iPhone CI workflow builds both Stable and Nightly schemes', () => {
   assert.ok(workflow.includes('-scheme "App Nightly"'));
   assert.ok(workflow.includes('-configuration Release-Nightly'));
 });
+
+// `iphone` is a required check on main. A required check must report on every
+// pull request, so the workflow cannot use an `on.pull_request.paths` filter:
+// a workflow that never runs creates no check run and blocks the PR forever.
+// It gates the job instead and lets the check report `skipped`.
+test('iPhone CI skips the Mac build when no phone-related files changed', () => {
+  const workflow = read('.github/workflows/iphone-build.yml');
+  assert.ok(workflow.includes('phone: ${{ steps.filter.outputs.phone }}'));
+  assert.ok(workflow.includes('needs: changes'));
+  assert.ok(
+    workflow.includes("if: needs.changes.outputs.phone == 'true'"),
+    'the iphone job must be gated on the changes filter',
+  );
+
+  // Read the shell patterns back out of the workflow so a typo in a glob fails here.
+  const block = workflow.split('case "$file" in')[1]?.split('esac')[0] ?? '';
+  const patterns = [...block.matchAll(/^\s*([^)\n]+)\)\s*phone=true\s*;;/gm)]
+    .flatMap((match) => match[1].split('|').map((glob) => glob.trim()).filter(Boolean));
+  assert.ok(patterns.length > 0, 'the changes job must classify changed files');
+
+  const globToRegExp = (glob) =>
+    new RegExp(
+      '^' +
+        glob
+          .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+          .replace(/\*/g, '.*')
+          .replace(/\?/g, '.') +
+        '$',
+    );
+  const buildsIPhone = (file) => patterns.some((glob) => globToRegExp(glob).test(file));
+
+  for (const file of [
+    'iphone/App/App/Info.plist',
+    'src/phone/PhoneApp.tsx',
+    'crates/iroh-mobile/src/lib.rs',
+    'tests/phone-computer-use.test.mjs',
+    'tests/fixtures/phone-thread-git.html',
+    'scripts/build-phone.mjs',
+    'scripts/iphone-dev-hmr.mjs',
+    'package.json',
+    'package-lock.json',
+  ]) {
+    assert.ok(buildsIPhone(file), `${file} must run the iPhone build`);
+  }
+
+  for (const file of [
+    'receipt-test.txt',
+    'README.md',
+    'docs/superpowers/plans/2026-11-24-ship-it.md',
+    'crates/apex-host/src/host.rs',
+    'src/ChatPane.tsx',
+    // Deliberately not self-gating: a fix to this workflow must be able to land
+    // while macOS runners are scarce, which is exactly when the gate matters.
+    '.github/workflows/iphone-build.yml',
+  ]) {
+    assert.ok(!buildsIPhone(file), `${file} must not wait for a Mac runner`);
+  }
+});

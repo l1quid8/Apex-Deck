@@ -8,7 +8,43 @@ permissions:
   contents: read
 
 jobs:
+  # `iphone` is required on main, so this workflow has to report on every pull
+  # request. It cannot use an `on.pull_request.paths` filter for that: a workflow
+  # that never runs creates no check run, and the required check then waits
+  # forever, blocking every pull request that touches nothing phone-related.
+  # Decide here instead and let `iphone` report a skipped status, which satisfies
+  # a required check ("successful, skipped, or neutral").
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      phone: ${{ steps.filter.outputs.phone }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          phone=true
+          if [ "$EVENT" = "pull_request" ] && files=$(git diff --name-only "$BASE...$HEAD") && [ -n "$files" ]; then
+            phone=false
+            while IFS= read -r file; do
+              echo "$file"
+              case "$file" in
+                iphone/*|src/phone/*|crates/iroh-mobile/*|tests/phone-*|tests/fixtures/phone-*|scripts/build-phone.mjs|scripts/build-iroh-mobile.sh|scripts/iphone-*|package.json|package-lock.json) phone=true ;;
+              esac
+            done <<< "$files"
+          fi
+          echo "phone=$phone"
+          echo "phone=$phone" >> "$GITHUB_OUTPUT"
+
   iphone:
+    needs: changes
+    if: needs.changes.outputs.phone == 'true'
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
