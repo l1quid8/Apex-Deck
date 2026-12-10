@@ -438,6 +438,75 @@ export type FileChange = {
   removed: number;
 };
 
+export type FinanceAccount = {
+  accountId: string;
+  availableBalance?: number | null;
+  currency: string;
+  currentBalance?: number | null;
+  institutionName: string;
+  itemId: string;
+  /** Plaid `type`, e.g. `"credit"`, `"depository"`, `"investment"`, `"loan"`. */
+  kind: string;
+  limit?: number | null;
+  mask?: string | null;
+  name: string;
+  officialName?: string | null;
+  subtype?: string | null;
+};
+
+export type FinanceCategorySpend = {
+  amount: number;
+  category: string;
+  count: number;
+};
+
+export type FinanceItem = {
+  cursor?: string | null;
+  error?: string | null;
+  institutionId?: string | null;
+  institutionName: string;
+  itemId: string;
+  lastSyncedAt?: number | null;
+  linkedAt: number;
+};
+
+export type FinanceKeySource = "saved" | "environment" | "missing";
+
+/** Spending for one calendar month (`YYYY-MM`), newest month first in the snapshot. */
+export type FinanceMonthSpend = {
+  categories: Array<FinanceCategorySpend>;
+  month: string;
+  total: number;
+};
+
+export type FinanceNetWorthDay = {
+  date: string;
+  /** False when recorded from a successful balance sync that day. */
+  estimated: boolean;
+  netWorth: number;
+};
+
+export type FinanceTransaction = {
+  accountId: string;
+  /** Plaid convention: positive = outflow / purchase; negative = inflow / credit / payment. */
+  amount: number;
+  category: string;
+  currency: string;
+  /** ISO date `YYYY-MM-DD`. */
+  date: string;
+  itemId: string;
+  logoUrl?: string | null;
+  merchantName?: string | null;
+  name: string;
+  pending: boolean;
+  /**
+   * A card payment the bank later returned, or the return itself. Worked
+   * out when the snapshot is built; never stored.
+   */
+  reversed?: boolean;
+  transactionId: string;
+};
+
 export type GatewayConfig = {
   bind: string;
   enabled: boolean;
@@ -3349,6 +3418,24 @@ export type DevicesRequest = {
     id: string;
   };
   cmd: "devices_revoke";
+};
+
+export type FinanceSnapshot = {
+  accounts: Array<FinanceAccount>;
+  categories: Array<FinanceCategorySpend>;
+  clientIdHint?: string | null;
+  configured: boolean;
+  items: Array<FinanceItem>;
+  keySource: FinanceKeySource;
+  lastSyncedAt?: number | null;
+  lifetimeSlotsUsed: number;
+  months?: Array<FinanceMonthSpend>;
+  /** Daily portfolio totals, oldest first. Estimates fill gaps between observed balances. */
+  netWorthHistory?: Array<FinanceNetWorthDay>;
+  spendFromDate?: string | null;
+  spendToDate?: string | null;
+  transactions: Array<FinanceTransaction>;
+  trialSlotLimit: number;
 };
 
 export type GatewayAdminRequest = {

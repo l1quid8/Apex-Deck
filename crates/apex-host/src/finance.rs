@@ -26,6 +26,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod net_worth;
+use net_worth::{net_worth_history, record_net_worth};
+
 use crate::events::HostEvent;
 use crate::Host;
 
@@ -136,6 +139,15 @@ pub struct FinanceMonthSpend {
 
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FinanceNetWorthDay {
+    pub date: String,
+    pub net_worth: f64,
+    /// False when recorded from a successful balance sync that day.
+    pub estimated: bool,
+}
+
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FinanceSnapshot {
     pub configured: bool,
     pub key_source: FinanceKeySource,
@@ -155,6 +167,9 @@ pub struct FinanceSnapshot {
     pub spend_to_date: Option<String>,
     #[serde(default)]
     pub months: Vec<FinanceMonthSpend>,
+    #[serde(default)]
+    /// Daily portfolio totals, oldest first. Estimates fill gaps between observed balances.
+    pub net_worth_history: Vec<FinanceNetWorthDay>,
 }
 
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +200,8 @@ struct FinanceState {
     counted_item_hashes: Vec<String>,
     #[serde(default)]
     merchant_logos_synced: HashSet<String>,
+    #[serde(default)]
+    net_worth_days: BTreeMap<String, f64>,
     #[serde(default)]
     items: Vec<FinanceItem>,
     #[serde(default)]
@@ -957,7 +974,10 @@ impl Finance {
             compute_category_spending(&state.transactions);
         let months = compute_monthly_spending(&state.transactions);
 
+        let net_worth_history = net_worth_history(&state, jiff::Zoned::now().date());
+
         Ok(FinanceSnapshot {
+            net_worth_history,
             configured,
             key_source,
             client_id_hint,
@@ -1423,6 +1443,12 @@ impl Finance {
             if target_item_id.is_some() {
                 return Err(err);
             }
+        } else {
+            let now = jiff::Zoned::now();
+            let observed = record_net_worth(&mut self.state.lock().unwrap(), now.date(), now.time_zone().clone());
+            if observed {
+                self.persist_current()?;
+            }
         }
 
         self.snapshot().await
@@ -1696,6 +1722,7 @@ impl Finance {
             let mut state = self.state.lock().unwrap();
             state.items.retain(|i| i.item_id != item_id);
             state.merchant_logos_synced.remove(&item_id);
+            state.net_worth_days.clear();
             state.accounts.retain(|a| a.item_id != item_id);
             state.transactions.retain(|t| t.item_id != item_id);
             // `lifetime_slots_used` and `counted_item_hashes` stay monotonic: Plaid Trial
@@ -2055,6 +2082,135 @@ mod tests {
         assert_eq!(iso_day_number("2026-03-01").unwrap() - iso_day_number("2026-02-28").unwrap(), 1);
         assert_eq!(iso_day_number("2024-03-01").unwrap() - iso_day_number("2024-02-28").unwrap(), 2);
         assert_eq!(iso_day_number("nope"), None);
+    }
+
+    fn account_with_balance(id: &str, kind: &str, balance: f64) -> FinanceAccount {
+        FinanceAccount {
+            current_balance: Some(balance),
+            ..ledger_account(id, kind)
+        }
+    }
+
+    fn linked_item() -> FinanceItem {
+        FinanceItem {
+            item_id: "item".into(),
+            institution_name: "Test Bank".into(),
+            institution_id: None,
+            linked_at: 0,
+            cursor: None,
+            last_synced_at: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn net_worth_history_reconstructs_end_of_day_from_posted_cash_and_card_activity() {
+        let mut pending = ledger_tx("pending", "checking", "2026-11-18", 900.0, "Food and drink");
+        pending.pending = true;
+        let state = FinanceState {
+            items: vec![linked_item()],
+            accounts: vec![
+                account_with_balance("checking", "depository", 900.0),
+                account_with_balance("card", "credit", 200.0),
+                account_with_balance("brokerage", "investment", 500.0),
+                account_with_balance("loan", "loan", 450.0),
+            ],
+            transactions: vec![
+                ledger_tx("deposit", "checking", "2026-11-14", -100.0, "Income"),
+                ledger_tx("groceries", "checking", "2026-11-15", 10.50, "Food and drink"),
+                ledger_tx("purchase", "card", "2026-11-16", 25.0, "General merchandise"),
+                ledger_tx("payment", "checking", "2026-11-17", 50.0, "Transfer out"),
+                ledger_tx("payment-received", "card", "2026-11-17", -50.0, "Loan payments"),
+                ledger_tx("refund", "card", "2026-11-18", -8.25, "General merchandise"),
+                ledger_tx("trade", "brokerage", "2026-11-18", 95.0, "Transfer out"),
+                ledger_tx("principal", "loan", "2026-11-18", -42.0, "Loan payments"),
+                pending,
+            ],
+            ..Default::default()
+        };
+        let history = net_worth_history(&state, "2026-11-18".parse().unwrap());
+        let days: Vec<_> = history.iter().map(|p| (p.date.as_str(), p.net_worth)).collect();
+        assert_eq!(days, [
+            ("2026-11-14", 777.25),
+            ("2026-11-15", 766.75),
+            ("2026-11-16", 741.75),
+            ("2026-11-17", 741.75),
+            ("2026-11-18", 750.0),
+        ]);
+        assert!(history.iter().all(|day| day.estimated));
+    }
+
+    #[test]
+    fn net_worth_history_anchors_estimates_to_the_next_recorded_balance() {
+        let state = FinanceState {
+            items: vec![linked_item()],
+            accounts: vec![account_with_balance("checking", "depository", 500.0)],
+            transactions: vec![
+                ledger_tx("early", "checking", "2026-11-14", 7.0, "Food and drink"),
+                ledger_tx("on-anchor", "checking", "2026-11-15", 30.0, "Food and drink"),
+                ledger_tx("latest", "checking", "2026-11-18", 20.0, "Food and drink"),
+            ],
+            net_worth_days: BTreeMap::from([("2026-11-15".into(), 420.0)]),
+            ..Default::default()
+        };
+        let history = net_worth_history(&state, "2026-11-18".parse().unwrap());
+        let days: Vec<_> = history.iter().map(|p| (p.date.as_str(), p.net_worth, p.estimated)).collect();
+        assert_eq!(days, [
+            ("2026-11-14", 450.0, true),
+            ("2026-11-15", 420.0, false),
+            ("2026-11-16", 520.0, true),
+            ("2026-11-17", 520.0, true),
+            ("2026-11-18", 500.0, true),
+        ]);
+    }
+
+    #[test]
+    fn net_worth_history_includes_exactly_the_most_recent_730_calendar_days() {
+        let state = FinanceState {
+            items: vec![linked_item()],
+            accounts: vec![account_with_balance("checking", "depository", 123.0)],
+            transactions: vec![ledger_tx("old", "checking", "2020-01-01", 1.0, "Bank fees")],
+            ..Default::default()
+        };
+        let history = net_worth_history(&state, "2024-03-02".parse().unwrap());
+        assert_eq!(history.len(), 730);
+        assert_eq!(history.last().unwrap().date, "2024-03-02");
+        let mut expected: jiff::civil::Date = history[0].date.parse().unwrap();
+        for point in history {
+            assert_eq!(point.date, expected.to_string());
+            assert_eq!(point.net_worth, 123.0);
+            expected = expected.tomorrow().unwrap();
+        }
+    }
+
+    #[test]
+    fn net_worth_observations_use_the_syncs_local_date_and_replace_that_days_total() {
+        let zone = jiff::tz::offset(-8).to_time_zone();
+        let today = "2026-11-17".parse().unwrap();
+        let sync_time: jiff::Timestamp = "2026-11-18T03:00:00Z".parse().unwrap();
+        let mut state = FinanceState {
+            items: vec![FinanceItem {
+                last_synced_at: Some(sync_time.as_millisecond()),
+                ..linked_item()
+            }],
+            accounts: vec![account_with_balance("checking", "depository", 900.0)],
+            net_worth_days: BTreeMap::from([
+                ("2020-01-01".into(), 200.0),
+                ("2026-11-16".into(), 400.0),
+            ]),
+            ..Default::default()
+        };
+        assert!(record_net_worth(&mut state, today, zone.clone()));
+        state.accounts[0].current_balance = Some(950.25);
+        assert!(record_net_worth(&mut state, today, zone.clone()));
+        assert_eq!(state.net_worth_days, BTreeMap::from([
+            ("2026-11-16".into(), 400.0),
+            ("2026-11-17".into(), 950.25),
+        ]));
+        state.items[0].error = Some("Sync interrupted".into());
+        state.accounts[0].current_balance = Some(800.0);
+        assert!(!record_net_worth(&mut state, today, zone));
+        assert_eq!(state.net_worth_days["2026-11-17"], 950.25);
     }
 
     #[test]
@@ -2490,6 +2646,9 @@ mod tests {
             assert_eq!(snap.accounts.len(), 2);
             assert_eq!(snap.transactions.len(), 3); // tx_1, tx_dup (deduped!), tx_payment
             assert!(!mock.balance_get_called.load(Ordering::SeqCst), "must never call /accounts/balance/get");
+            let observed = snap.net_worth_history.iter().find(|day| !day.estimated).unwrap();
+            assert_eq!(observed.net_worth, -535.75);
+            let recorded_day = observed.date.clone();
 
             assert_eq!(snap.transactions.iter().find(|tx| tx.transaction_id == "tx_1").unwrap().logo_url.as_deref(),
                 Some("https://plaid-merchant-logos.plaid.com/coffee.png"));
@@ -2516,6 +2675,8 @@ mod tests {
             // 4. Secret isolation & 0600 permissions check on finance.json.
             let finance_path = dir.path().join(FINANCE_FILE);
             let raw_disk = std::fs::read_to_string(&finance_path).unwrap();
+            let persisted: FinanceState = serde_json::from_str(&raw_disk).unwrap();
+            assert_eq!(persisted.net_worth_days.get(&recorded_day), Some(&-535.75));
             assert!(!raw_disk.contains(&mock.prod_client_id));
             assert!(!raw_disk.contains(&mock.prod_secret));
             assert!(!raw_disk.contains("access-production-super-secret-token"));
@@ -2526,8 +2687,24 @@ mod tests {
                 assert_eq!(mode, 0o600);
             }
 
-            // Load a pre-logo cache and exercise interrupted historical enrichment across restarts.
+            // Refreshing one bank cannot produce a household observation while a second bank is stale.
+            let reload = || Finance::with_endpoints(dir.path().to_path_buf(), finance.prod_url.clone(), finance.sandbox_url.clone(), false);
+            let partial = reload();
+            {
+                let mut state = partial.state.lock().unwrap();
+                state.net_worth_days.clear();
+                let mut stale = linked_item();
+                stale.last_synced_at = Some(1_000);
+                state.items.push(stale);
+                state.accounts.push(account_with_balance("stale-cash", "depository", 900.0));
+            }
+            let partial_snap = partial.sync(Some("item-example-1".into())).await.unwrap();
+            assert!(partial_snap.net_worth_history.iter().all(|point| point.estimated));
+            assert!(load_state_file(&finance_path).net_worth_days.is_empty());
+
+            // Load a cache from before daily observations and merchant logos existed.
             let mut legacy: Value = serde_json::from_str(&raw_disk).unwrap();
+            legacy.as_object_mut().unwrap().remove("netWorthDays");
             legacy.as_object_mut().unwrap().remove("merchantLogosSynced");
             for row in legacy["transactions"].as_array_mut().unwrap() {
                 row.as_object_mut().unwrap().remove("logoUrl");
@@ -2536,8 +2713,12 @@ mod tests {
                 }
             }
             std::fs::write(&finance_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-            let reload = || Finance::with_endpoints(dir.path().to_path_buf(), finance.prod_url.clone(), finance.sandbox_url.clone(), false);
             let upgraded = reload();
+            let old_disk = upgraded.snapshot().await.unwrap();
+            assert_eq!(old_disk.accounts.len(), 2);
+            assert_eq!(old_disk.net_worth_history.last().unwrap().net_worth, -535.75);
+            assert!(old_disk.net_worth_history.iter().all(|point| point.estimated));
+            assert!(load_state_file(&finance_path).net_worth_days.is_empty());
             mock.fail_replay_once.store(true, Ordering::SeqCst);
             let synced = upgraded.sync(Some("item-example-1".into())).await.unwrap();
             assert!(synced.items[0].error.is_none());
@@ -2579,6 +2760,8 @@ mod tests {
             assert!(after_unlink.items.is_empty());
             assert!(after_unlink.accounts.is_empty());
             assert!(after_unlink.transactions.is_empty());
+            assert!(after_unlink.net_worth_history.is_empty());
+            assert!(load_state_file(&finance_path).net_worth_days.is_empty());
             assert_eq!(after_unlink.lifetime_slots_used, 1);
             assert!(apex_adapters::keys::lookup(&item_token_key("item-example-1")).is_none());
 
@@ -2642,11 +2825,14 @@ mod tests {
             assert_eq!(snap_pending_tx.accounts.len(), 2, "accounts from /accounts/get are already visible");
             assert!(snap_pending_tx.items[0].cursor.is_none());
             assert!(snap_pending_tx.items[0].error.as_deref().unwrap().contains("preparing initial purchases"));
+            assert!(snap_pending_tx.net_worth_history.iter().all(|point| point.estimated));
+            assert!(load_state_file(&finance_path).net_worth_days.is_empty());
 
             // Follow-up sync clears PRODUCT_NOT_READY error and commits cursor_final_v1.
             let synced_snap = finance.sync(None).await.unwrap();
             assert!(synced_snap.items[0].error.is_none());
             assert_eq!(synced_snap.items[0].cursor.as_deref(), Some("cursor_final_v1"));
+            assert!(synced_snap.net_worth_history.iter().any(|point| !point.estimated && point.net_worth == -535.75));
 
             // 9. MAX_SYNC_PAGES overflow must never commit a partial mid-pagination cursor!
             mock.endless_pagination.store(true, Ordering::SeqCst);
