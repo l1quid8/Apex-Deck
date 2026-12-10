@@ -1505,8 +1505,7 @@
 .ph-app .ph-jump.fresh { width: auto; padding: 0 16px 0 13px; color: var(--mint); font-size: 14px; font-weight: 600; }
 
 /* ---- A thread: the Worktrees pane, in from the right ---- */
-.ph-app .ph-wt-btn { position: relative; color: var(--text); }
-.ph-app .ph-wt-btn.on { color: var(--mint); }
+.ph-app .ph-menu-btn { position: relative; }
 .ph-wt-badge { position: absolute; top: 9px; right: 9px; width: 8px; height: 8px; border-radius: 50%; background: var(--amber); box-shadow: 0 0 0 2px var(--bg); }
 .ph-wt-back { position: absolute; inset: 0; z-index: 15; background: #0009; animation: ph-fade 160ms ease-out; }
 .ph-wt-pane { position: absolute; top: 0; right: 0; bottom: 0; z-index: 16; width: 86%; display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); background: var(--bg); border-left: 1px solid var(--line); box-shadow: -18px 0 40px rgba(0, 0, 0, .5); touch-action: pan-y; transition: transform 200ms ease-out; animation: ph-wt-in 220ms cubic-bezier(.2, .8, .2, 1); }

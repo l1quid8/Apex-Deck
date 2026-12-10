@@ -179,7 +179,7 @@ import { planKey, planOf } from "../plans";
 import type { Access, AgentTool, ApiModel, AppSession, FolderListing, Message, ModelChoice, NextStep, Pane, ParticipantConfig, PlanWindow, ResetCredits, RoomEvent, RoomOptions, RoomSnapshot, RoomState, Speed, TokenTotals, ToolServer, TurnPolicy, Workspace } from "../types";
 import { addFolders } from "../workspaces";
 import {
-  ArrowDown, ArrowLeft, ArrowUp, Check, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Eye, EyeOff, Folder, GitBranch, Globe, Laptop, Lock, MessageSquare,
+  ArrowDown, ArrowLeft, ArrowUp, Check, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Eye, EyeOff, Folder, Globe, Laptop, Lock, MessageSquare,
   SectionGrid, SectionThread, More, Paperclip, Plug, Plus, Settings, X,
 } from "./icons";
 import { PhoneResets } from "./PhoneResets";
@@ -3258,8 +3258,8 @@ export function PhoneApp() {
     setNotice("This thread is still updating. Try again in a moment.");
     return true;
   };
-  // The title bar's Worktrees pane: read when the thread opens and when a reply
-  // finishes, for the icon's amber dot; the folder in use comes from the thread already loaded.
+  // The Worktrees pane, opened from the thread's ⋯ menu: read when the thread opens and when a reply
+  // finishes, for the amber dot on ⋯; the folder in use comes from the thread already loaded.
   const [worktreesOpen, setWorktreesOpen] = useState(false);
   useEffect(() => { setWorktreesOpen(false); }, [openId, openHostId]);
   const suggestionHost = phoneHost(openHostId);
@@ -3683,7 +3683,7 @@ export function PhoneApp() {
             places={readingPlaces.current}
             onResized={(chat) => { if (stuckRef.current) chat.scrollTop = chat.scrollHeight; }}
             covered={covered}
-            worktrees={worktreesShown ? { needsYou: copyNeedsYou(worktreeState.listing), open: worktreesOpen, onOpen: () => setWorktreesOpen(true) } : undefined}
+            worktreesNeedYou={worktreesShown && copyNeedsYou(worktreeState.listing)}
             backLabel={fromAlfred ? `Back to ${alfredName}` : undefined}
             onBack={() => {
               setOpenId(null);
@@ -4230,6 +4230,9 @@ export function PhoneApp() {
               <MenuRow label="Rename…" onClick={() => setMenu({ kind: "rename", id: menuPane.id, text: menuPane.title })} />
               {!menuPane.unread && <MenuRow label="Mark as unread" onClick={() => { patchPane(menuPane, { unread: true }); setMenu(null); if (openId === menuPane.id) setOpenId(null); }} />}
               {workspace?.path && <MenuRow label="Copy folder path" onClick={() => { copyPath(workspace.path); setMenu(null); }} />}
+              {menuPane.id === openId && worktreesShown && (
+                <MenuRow label="Worktrees" detail={copyNeedsYou(worktreeState.listing) ? "An agent copy needs you" : "Branches and agent copies for this project"} onClick={() => { setMenu(null); setWorktreesOpen(true); }} />
+              )}
               <MenuRow label="Artifacts" detail="Pages, drawings and documents its replies made" onClick={() => setMenu({ kind: "artifacts", id: menuPane.id })} />
               <MenuRow label="Archive" danger onClick={() => { patchPane(menuPane, { archived: true, pinned: false }); setMenu(null); if (openId === menuPane.id) setOpenId(null); }} />
               <MenuRow label="Delete thread…" danger onClick={() => setMenu({ kind: "delete", id: menuPane.id })} />
@@ -4931,8 +4934,8 @@ function ThreadView(props: {
   goingBack: GoingBack | null; onGoingBack(next: GoingBack | null): void; onAnswerGoBack(always: boolean): void;
   /** Set for a talk-only chat: no folder, no files, and its own outbox that outlives the app. */
   chat?: ChatThreadExtras;
-  /** The branch icon left of ⋯ that opens the Worktrees pane; absent where the pane can't open. */
-  worktrees?: { needsYou: boolean; open: boolean; onOpen(): void };
+  /** An agent copy in the Worktrees pane (opened from ⋯) needs you: ⋯ wears an amber dot. */
+  worktreesNeedYou?: boolean;
 }) {
   const paused = props.link.status !== "online";
   const decisionBackend = props.suggestionHost?.backend ?? null;
@@ -5300,14 +5303,9 @@ function ThreadView(props: {
             {props.participants.length > 3 && <b>+{props.participants.length - 3}</b>}
           </button>
         )}
-        {props.worktrees && !props.draftThread && (
-          <button type="button" className={`ph-icon ph-wt-btn${props.worktrees.open ? " on" : ""}`} aria-label={`Worktrees${props.worktrees.needsYou ? ". An agent copy needs you" : ""}`} onClick={() => { inputRef.current?.blur(); props.worktrees?.onOpen(); }}>
-            <GitBranch size={20} />{props.worktrees.needsYou && <i className="ph-wt-badge" />}
-          </button>
-        )}
         {props.draftThread
           ? <span className="ph-nav-spacer" />
-          : <button type="button" className="ph-icon" aria-label="Thread actions" onClick={props.onMenu}><More size={20} /></button>}
+          : <button type="button" className="ph-icon ph-menu-btn" aria-label={`Thread actions${props.worktreesNeedYou ? ". An agent copy needs you" : ""}`} onClick={props.onMenu}><More size={20} />{props.worktreesNeedYou && <i className="ph-wt-badge" />}</button>}
       </header>
       {/* The thread's bots, pinned under the title: tap to @tag, hold or pull down for details. Folds into the title bar, and while the keyboard is up. */}
       {(props.participants.length > 0 || props.draftThread) && (

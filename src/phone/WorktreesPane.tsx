@@ -1,5 +1,5 @@
-// The thread's Worktrees pane: in from the right over the thread, opened by the branch icon in the title
-// bar (a swipe from the edge already moves between open threads). Agent copies first, then the project's
+// The thread's Worktrees pane: in from the right over the thread, opened from Worktrees in the thread's ⋯
+// menu (a swipe from the edge already moves between open threads). Agent copies first, then the project's
 // worktrees, each with the phone's bottom sheet for what you can do with it. The commands are the ones the
 // Mac's Worktrees tab sends, so both always agree.
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
