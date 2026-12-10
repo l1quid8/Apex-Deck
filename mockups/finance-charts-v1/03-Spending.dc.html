@@ -219,13 +219,15 @@ function drawCategories() {
   const rows = find("cat-rows");
   split.replaceChildren();
   rows.replaceChildren();
+  const shownCount = showAllCategories ? month.categories.length : Math.min(4, month.categories.length);
+  const rest = month.categories.slice(shownCount).reduce((sum, [, amount]) => sum + amount, 0);
   month.categories.forEach(([name, amount], index) => {
+    if (index >= shownCount) return;
     const color = categoryColors[index] || "#9a9a9a";
     const part = document.createElement("i");
     part.style.flexGrow = amount;
     part.style.background = color;
     split.append(part);
-    if (!showAllCategories && index >= 4) return;
     const row = document.createElement("div");
     row.className = "cat";
     const swatch = document.createElement("i");
@@ -238,6 +240,13 @@ function drawCategories() {
     row.insertAdjacentHTML("beforeend", '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9a9a9a" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5l7 7-7 7"></path></svg>');
     rows.append(row);
   });
+  if (rest > 0) {
+    const other = document.createElement("i");
+    other.style.flexGrow = rest;
+    other.style.background = "#9a9a9a";
+    other.dataset.other = "true";
+    split.append(other);
+  }
   find("cat-more").textContent = showAllCategories ? "Show fewer" : `Show all ${month.categories.length}`;
   find("cat-more").setAttribute("aria-expanded", String(showAllCategories));
 }
