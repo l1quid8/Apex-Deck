@@ -26,6 +26,28 @@ import {
   refreshUsageIfStale,
   usageTileSummary,
 } from '../src/moreDataStore.ts';
+import { financeTxAvatarKind, merchantInitials, merchantLogoUrl } from '../src/financeMerchant.ts';
+
+test('merchant marks: initials, safe logo addresses, and fixed icons for money movement', () => {
+  assert.equal(merchantInitials('Coffee Roasters'), 'CR');
+  assert.equal(merchantInitials('COFFEE ROASTERS #104 SEATTLE'), 'CR');
+  assert.equal(merchantInitials('  7-Eleven  '), '7');
+  assert.equal(merchantInitials('# - trader joe’s'), 'TJ');
+  assert.equal(merchantInitials('émile & co'), 'ÉC');
+  assert.equal(merchantInitials('*** ###'), '');
+  assert.equal(merchantInitials(null), '');
+
+  assert.equal(merchantLogoUrl('https://plaid-merchant-logos.plaid.com/starbucks_956.png'), 'https://plaid-merchant-logos.plaid.com/starbucks_956.png');
+  for (const bad of [null, undefined, '', 'not a url', 'https://other.example/shop.png', 'http://plaid-merchant-logos.plaid.com/a.png', 'data:image/png;base64,AAAA', 'javascript:alert(1)', 'file:///etc/hosts', 'https://user:pass@logos.example/a.png']) {
+    assert.equal(merchantLogoUrl(bad), null, String(bad));
+  }
+
+  assert.equal(financeTxAvatarKind({ category: 'Food and drink' }), 'merchant');
+  assert.equal(financeTxAvatarKind({ category: 'Transfer in' }), 'transfer');
+  assert.equal(financeTxAvatarKind({ category: 'Transfer out' }), 'transfer');
+  assert.equal(financeTxAvatarKind({ category: 'Loan payments' }, 'loan'), 'merchant');
+  assert.equal(financeTxAvatarKind({ category: 'Loan payments' }, 'credit'), 'card-payment');
+});
 
 test('finance month, account grouping, and day helpers format and classify cleanly', () => {
   const tx = (date, amount = 1, category = 'Food and drink', reversed = false) => ({
@@ -287,10 +309,11 @@ const uiFixture = `<div id="root"></div><script type="module">
       { month: '2026-11', total: 142.00, categories: [{ category: 'Groceries', amount: 100.00, count: 1 }, { category: 'Entertainment', amount: 42.00, count: 1 }] },
     ],
     transactions: [
-      { transactionId: 'tx-1', itemId: 'item-1', accountId: 'acc-1', name: 'COFFEE ROASTERS #104', merchantName: 'Coffee Roasters', amount: 16.50, currency: 'USD', date: '2026-12-05', pending: false, category: 'Food and drink' },
-      { transactionId: 'tx-2', itemId: 'item-1', accountId: 'acc-2', name: 'City Clinic', merchantName: 'City Clinic', amount: 210.00, currency: 'USD', date: '2026-12-04', pending: false, category: 'Medical' },
+      { transactionId: 'tx-1', itemId: 'item-1', accountId: 'acc-1', name: 'COFFEE ROASTERS #104', merchantName: 'Coffee Roasters', logoUrl: 'https://plaid-merchant-logos.plaid.com/coffee.svg', amount: 16.50, currency: 'USD', date: '2026-12-05', pending: false, category: 'Food and drink' },
+      { transactionId: 'tx-2', itemId: 'item-1', accountId: 'acc-2', name: 'City Clinic', merchantName: 'City Clinic', logoUrl: 'https://plaid-merchant-logos.plaid.com/gone.svg', amount: 210.00, currency: 'USD', date: '2026-12-04', pending: false, category: 'Medical' },
       { transactionId: 'tx-3', itemId: 'item-1', accountId: 'acc-1', name: 'Hardware Depot refund', merchantName: 'Hardware Depot refund', amount: -18.61, currency: 'USD', date: '2026-12-03', pending: false, category: 'Shopping' },
-      { transactionId: 'tx-nov-film', itemId: 'item-1', accountId: 'acc-1', name: 'Film Club', amount: 42.00, currency: 'USD', date: '2026-11-20', pending: false, category: 'Entertainment' },
+      { transactionId: 'tx-move', itemId: 'item-1', accountId: 'acc-2', name: 'Transfer to savings', logoUrl: 'https://plaid-merchant-logos.plaid.com/coffee.svg', amount: 300.00, currency: 'USD', date: '2026-12-02', pending: false, category: 'Transfer out' },
+      { transactionId: 'tx-nov-film', itemId: 'item-1', accountId: 'acc-1', name: 'Film Club', logoUrl: 'https://other.example/film.svg', amount: 42.00, currency: 'USD', date: '2026-11-20', pending: false, category: 'Entertainment' },
       { transactionId: 'tx-nov-market', itemId: 'item-1', accountId: 'acc-2', name: 'Corner Market', amount: 100.00, currency: 'USD', date: '2026-11-03', pending: false, category: 'Groceries' },
       { transactionId: 'tx-nov-return', itemId: 'item-1', accountId: 'acc-1', name: 'Returned card payment', amount: 1234.56, currency: 'USD', date: '2026-11-10', pending: false, category: 'Loan payments', reversed: true },
       { transactionId: 'tx-nov-pay', itemId: 'item-1', accountId: 'acc-1', name: 'Autopay payment', amount: -1234.56, currency: 'USD', date: '2026-11-05', pending: false, category: 'Loan payments', reversed: true },
@@ -447,6 +470,14 @@ async function uiScenario(url) {
     }
     throw new Error(`Timed out ${label}: ` + await run(() => document.body.innerText));
   }
+  // Merchant logos never leave this machine in the test: one address answers with a picture, the rest are missing.
+  const imageRequests = new Set();
+  win.webContents.session.protocol.handle('https', (request) => {
+    imageRequests.add(request.url);
+    return request.url === 'https://plaid-merchant-logos.plaid.com/coffee.svg'
+      ? new Response('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#0a7"/></svg>', { headers: { 'content-type': 'image/svg+xml' } })
+      : new Response('', { status: 404 });
+  });
   try {
     await win.loadURL(url);
     await wait(() => document.querySelectorAll('.ph-more-tile').length === 7, '7 More tiles');
@@ -523,8 +554,54 @@ async function uiScenario(url) {
     // Open a refund's detail sheet while balances are hidden: must not leak "received" or money-in color
     await tab('Transactions');
     await wait(() => document.body.innerText.includes('Hardware Depot refund'), 'Transactions tab');
+
+    // Each row leads with a round mark: the merchant's logo, initials when there is none or it fails,
+    // and a fixed icon for a transfer whatever logo the bank attached.
+    const marks = () => Object.fromEntries([...document.querySelectorAll('.ph-fin-tx')].map((row) => {
+      const mark = row.firstElementChild;
+      const box = mark.getBoundingClientRect();
+      return [row.querySelector('strong').textContent, {
+        kind: mark.dataset.kind,
+        isMark: mark.classList.contains('ph-fin-logo') && row.querySelectorAll('.ph-fin-logo').length === 1,
+        hidden: mark.getAttribute('aria-hidden'),
+        text: mark.textContent,
+        img: mark.querySelector('img') ? [mark.querySelector('img').alt, mark.querySelector('img').naturalWidth > 0] : null,
+        icon: Boolean(mark.querySelector('svg')),
+        box: [Math.round(box.left), Math.round(box.width), Math.round(box.height)],
+        amountRight: Math.round(row.querySelector('.ph-fin-amt').getBoundingClientRect().right),
+        rowRight: Math.round(row.getBoundingClientRect().right),
+        // What a screen reader says: everything in the row except what is hidden from it.
+        name: (() => { const copy = row.cloneNode(true); copy.querySelectorAll('[aria-hidden="true"]').forEach((n) => n.remove()); return copy.textContent; })(),
+      }];
+    }));
+    await wait(() => {
+      const kind = (name) => [...document.querySelectorAll('.ph-fin-tx')].find((row) => row.querySelector('strong').textContent === name)?.firstElementChild.dataset.kind;
+      return kind('Coffee Roasters') === 'logo' && kind('City Clinic') === 'initials' && !document.querySelector('.ph-fin-tx img[src$="gone.svg"]');
+    }, 'logo loaded and the missing one fell back');
+    assert.ok(imageRequests.has('https://plaid-merchant-logos.plaid.com/coffee.svg'));
+    const decMarks = await run(marks);
+    assert.deepEqual(Object.keys(decMarks), ['Coffee Roasters', 'City Clinic', 'Hardware Depot refund', 'Transfer to savings']);
+    for (const [name, mark] of Object.entries(decMarks)) {
+      assert.equal(mark.isMark, true, `${name} leads with exactly one mark`);
+      assert.equal(mark.hidden, 'true', `${name}'s mark is hidden from screen readers`);
+      assert.deepEqual(mark.box, decMarks['Coffee Roasters'].box, `${name}'s mark is the same size on the same left edge`);
+      assert.equal(mark.amountRight, mark.rowRight - 20, `${name}'s amount still ends at the right edge`);
+      assert.ok(mark.name.startsWith(name), `${name}'s row still reads its name first: ${mark.name}`);
+    }
+    assert.deepEqual(decMarks['Coffee Roasters'].box.slice(1), [36, 36]);
+    assert.deepEqual([decMarks['Coffee Roasters'].kind, decMarks['Coffee Roasters'].text, decMarks['Coffee Roasters'].img], ['logo', '', ['', true]], 'a loaded logo replaces the initials and has no alt text');
+    assert.deepEqual([decMarks['City Clinic'].kind, decMarks['City Clinic'].text, decMarks['City Clinic'].img], ['initials', 'CC', null], 'a logo that fails to load becomes initials');
+    assert.deepEqual([decMarks['Hardware Depot refund'].kind, decMarks['Hardware Depot refund'].text, decMarks['Hardware Depot refund'].img], ['initials', 'HD', null], 'no logo means initials');
+    assert.deepEqual([decMarks['Transfer to savings'].kind, decMarks['Transfer to savings'].icon, decMarks['Transfer to savings'].img], ['transfer', true, null], 'a transfer shows its own icon, never a logo');
+    assert.equal(decMarks['Coffee Roasters'].name.includes('$'), false, 'marks do not change masking');
+
     await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Hardware Depot refund')).click());
     await wait(() => document.querySelector('.ph-sheet'), 'refund sheet in masked mode');
+    assert.deepEqual(
+      await run(() => { const m = document.querySelector('.ph-sheet .ph-fin-big .ph-fin-logo'); return [m.dataset.kind, m.textContent, m.getAttribute('aria-hidden'), Math.round(m.getBoundingClientRect().width)]; }),
+      ['initials', 'HD', 'true', 44],
+      'the detail sheet carries the same mark, larger',
+    );
     const maskedRefundSheet = await run(() => document.querySelector('.ph-sheet').innerText);
     assert.ok(maskedRefundSheet.includes('••••'), 'refund sheet masks amount when hidden');
     assert.equal(maskedRefundSheet.includes('$'), false, 'refund sheet exposes no dollar sign when hidden');
@@ -686,6 +763,15 @@ async function uiScenario(url) {
     assert.ok(novTx.includes('Returned'), 'returned payment labelled');
 
     // Open returned payment sheet: mounts on .phone-frame above tab bar, closes with ×
+    assert.deepEqual(
+      await run(() => ['Autopay payment', 'Returned card payment', 'Film Club'].map((name) => {
+        const mark = [...document.querySelectorAll('.ph-fin-tx')].find((row) => row.querySelector('strong').textContent === name).firstElementChild;
+        return [mark.dataset.kind, mark.textContent, Boolean(mark.querySelector('svg')), Boolean(mark.querySelector('img'))];
+      })),
+      [['card-payment', '', true, false], ['card-payment', '', true, false], ['initials', 'FC', false, false]],
+      'card payments show a card icon; an off-host logo falls back to initials',
+    );
+    assert.equal(imageRequests.has('https://other.example/film.svg'), false, 'off-host merchant logo never requested');
     await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Autopay payment')).click());
     await wait(() => document.querySelector('.ph-sheet'), 'returned payment sheet');
     assert.match(await run(() => document.querySelector('.ph-sheet').innerText), /bank returned this payment/);
@@ -867,6 +953,7 @@ async function uiScenario(url) {
       'stalled financeKeysSave times out cleanly and re-enables Test and save',
     );
   } finally {
+    win.webContents.session.protocol.unhandle('https');
     win.destroy();
   }
 }

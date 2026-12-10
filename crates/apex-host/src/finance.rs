@@ -102,6 +102,8 @@ pub struct FinanceTransaction {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merchant_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo_url: Option<String>,
     /// Plaid convention: positive = outflow / purchase; negative = inflow / credit / payment.
     pub amount: f64,
     pub currency: String,
@@ -181,6 +183,8 @@ struct FinanceState {
     lifetime_slots_used: u32,
     #[serde(default)]
     counted_item_hashes: Vec<String>,
+    #[serde(default)]
+    merchant_logos_synced: HashSet<String>,
     #[serde(default)]
     items: Vec<FinanceItem>,
     #[serde(default)]
@@ -367,6 +371,22 @@ fn parse_account(raw: &Value, item_id: &str, institution_name: &str) -> Option<F
     })
 }
 
+// Keep merchant artwork on Plaid's image service and bound the phone snapshot size.
+fn merchant_logo_url(value: &Value) -> Option<String> {
+    let raw = value.as_str()?.trim();
+    if raw.len() > 512 {
+        return None;
+    }
+    let url = reqwest::Url::parse(raw).ok()?;
+    (url.scheme() == "https"
+        && url.host_str() == Some("plaid-merchant-logos.plaid.com")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.as_str().len() <= 512)
+        .then(|| url.to_string())
+}
+
 fn parse_transaction(raw: &Value, item_id: &str) -> Option<FinanceTransaction> {
     let transaction_id = raw["transaction_id"].as_str()?.trim();
     let account_id = raw["account_id"].as_str()?.trim();
@@ -408,6 +428,7 @@ fn parse_transaction(raw: &Value, item_id: &str) -> Option<FinanceTransaction> {
         account_id: account_id.to_string(),
         name,
         merchant_name,
+        logo_url: merchant_logo_url(&raw["logo_url"]),
         amount,
         currency,
         date,
@@ -1467,88 +1488,16 @@ impl Finance {
             (current_cursor, txs)
         };
 
-        let mut mutation_attempt = 0usize;
-        let (final_cursor, staged_txs) = 'retry: loop {
-            let mut cursor = initial_cursor.clone();
-            let mut staged = base_item_txs.clone();
-            let mut page_count = 0usize;
-
-            loop {
-                page_count += 1;
-                if page_count > MAX_SYNC_PAGES {
-                    return Err(format!(
-                        "{} transaction sync exceeded {} pages without finishing; kept previous sync cursor intact.",
-                        item.institution_name, MAX_SYNC_PAGES
-                    ));
-                }
-
-                let mut req = json!({
-                    "client_id": client_id,
-                    "secret": secret,
-                    "access_token": access_token,
-                    "count": 500,
-                });
-                if let Some(ref c) = cursor.as_ref().filter(|s| !s.is_empty()) {
-                    req["cursor"] = json!(c);
-                }
-
-                let page = match self.plaid_post("/transactions/sync", &req).await {
-                    Ok(body) => body,
-                    Err(err) if err.is_sync_mutation() && mutation_attempt < MAX_MUTATION_RETRIES => {
-                        mutation_attempt += 1;
-                        continue 'retry;
-                    }
-                    Err(err) if err.error_code.as_deref() == Some("PRODUCT_NOT_READY") => {
-                        return Err(format!(
-                            "{} connected — Plaid is still preparing initial purchases ({}). Tap Sync in a minute.",
-                            item.institution_name, err.error_message
-                        ));
-                    }
-                    Err(err) => {
-                        return Err(format!(
-                            "{} transaction sync failed: {}",
-                            item.institution_name, err.error_message
-                        ));
-                    }
-                };
-
-                // If `/accounts/get` returned empty but `/transactions/sync` includes accounts, capture them.
-                if latest_accounts.is_empty() {
-                    if let Some(sync_accounts) = page["accounts"].as_array() {
-                        latest_accounts = sync_accounts
-                            .iter()
-                            .filter_map(|raw| parse_account(raw, &item.item_id, &item.institution_name))
-                            .collect();
-                    }
-                }
-
-                for added in page["added"].as_array().into_iter().flatten() {
-                    if let Some(tx) = parse_transaction(added, &item.item_id) {
-                        staged.insert(tx.transaction_id.clone(), tx);
-                    }
-                }
-                for modified in page["modified"].as_array().into_iter().flatten() {
-                    if let Some(tx) = parse_transaction(modified, &item.item_id) {
-                        staged.insert(tx.transaction_id.clone(), tx);
-                    }
-                }
-                for removed in page["removed"].as_array().into_iter().flatten() {
-                    if let Some(tx_id) = removed["transaction_id"].as_str() {
-                        staged.remove(tx_id);
-                    }
-                }
-
-                if let Some(next_cursor) = page["next_cursor"].as_str().filter(|s| !s.is_empty()) {
-                    cursor = Some(next_cursor.to_string());
-                }
-
-                let has_more = page["has_more"].as_bool().unwrap_or(false);
-                if !has_more {
-                    break 'retry (cursor, staged);
-                }
-            }
-        };
-
+        let sync_request = json!({
+            "client_id": client_id,
+            "secret": secret,
+            "access_token": access_token,
+            "count": 500,
+        });
+        let (final_cursor, staged_txs) = self
+            .transaction_pages(&sync_request, item, initial_cursor.as_deref(), &base_item_txs, &mut latest_accounts)
+            .await?;
+        let needs_backfill;
         // Commit cursor, accounts, and deduplicated capped transactions atomically.
         let synced_at = now_ms();
         {
@@ -1580,8 +1529,122 @@ impl Finance {
             });
             all_txs.truncate(MAX_TRANSACTIONS);
             state.transactions = all_txs;
+            if initial_cursor.is_none() {
+                // New links already fetched the full history with logo support.
+                state.merchant_logos_synced.insert(item.item_id.clone());
+            }
+            needs_backfill = !state.merchant_logos_synced.contains(&item.item_id);
         }
-        self.persist_current()
+        self.persist_current()?;
+
+        if needs_backfill {
+            // Keep the live cursor and ledger authoritative. Replay only to decorate rows
+            // that survived the incremental sync, even if Plaid's history window changed.
+            let Ok((_, historical)) = self
+                .transaction_pages(&sync_request, item, None, &BTreeMap::new(), &mut Vec::new())
+                .await
+            else {
+                // The ledger synced successfully. Leave the replay pending for the next sync.
+                return Ok(());
+            };
+            {
+                let mut state = self.state.lock().unwrap();
+                for tx in state.transactions.iter_mut().filter(|tx| tx.item_id == item.item_id && tx.logo_url.is_none()) {
+                    if let Some(previous) = historical.get(&tx.transaction_id) {
+                        tx.logo_url.clone_from(&previous.logo_url);
+                    }
+                }
+                state.merchant_logos_synced.insert(item.item_id.clone());
+            }
+            self.persist_current()?;
+        }
+        Ok(())
+    }
+
+    async fn transaction_pages(
+        &self,
+        sync_request: &Value,
+        item: &FinanceItem,
+        initial_cursor: Option<&str>,
+        base_item_txs: &BTreeMap<String, FinanceTransaction>,
+        latest_accounts: &mut Vec<FinanceAccount>,
+    ) -> Result<(Option<String>, BTreeMap<String, FinanceTransaction>), String> {
+        let mut mutation_attempt = 0usize;
+        'retry: loop {
+            let mut cursor = initial_cursor.map(str::to_owned);
+            let mut staged = base_item_txs.clone();
+            let mut page_count = 0usize;
+
+            loop {
+                page_count += 1;
+                if page_count > MAX_SYNC_PAGES {
+                    return Err(format!(
+                        "{} transaction sync exceeded {} pages without finishing; kept previous sync cursor intact.",
+                        item.institution_name, MAX_SYNC_PAGES
+                    ));
+                }
+
+                let mut req = sync_request.clone();
+                if let Some(ref c) = cursor.as_ref().filter(|s| !s.is_empty()) {
+                    req["cursor"] = json!(c);
+                }
+
+                let page = match self.plaid_post("/transactions/sync", &req).await {
+                    Ok(body) => body,
+                    Err(err) if err.is_sync_mutation() && mutation_attempt < MAX_MUTATION_RETRIES => {
+                        mutation_attempt += 1;
+                        continue 'retry;
+                    }
+                    Err(err) if err.error_code.as_deref() == Some("PRODUCT_NOT_READY") => {
+                        return Err(format!(
+                            "{} connected — Plaid is still preparing initial purchases ({}). Tap Sync in a minute.",
+                            item.institution_name, err.error_message
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "{} transaction sync failed: {}",
+                            item.institution_name, err.error_message
+                        ));
+                    }
+                };
+
+                // If `/accounts/get` returned empty but `/transactions/sync` includes accounts, capture them.
+                if latest_accounts.is_empty() {
+                    if let Some(sync_accounts) = page["accounts"].as_array() {
+                        *latest_accounts = sync_accounts
+                            .iter()
+                            .filter_map(|raw| parse_account(raw, &item.item_id, &item.institution_name))
+                            .collect();
+                    }
+                }
+
+                for added in page["added"].as_array().into_iter().flatten() {
+                    if let Some(tx) = parse_transaction(added, &item.item_id) {
+                        staged.insert(tx.transaction_id.clone(), tx);
+                    }
+                }
+                for modified in page["modified"].as_array().into_iter().flatten() {
+                    if let Some(tx) = parse_transaction(modified, &item.item_id) {
+                        staged.insert(tx.transaction_id.clone(), tx);
+                    }
+                }
+                for removed in page["removed"].as_array().into_iter().flatten() {
+                    if let Some(tx_id) = removed["transaction_id"].as_str() {
+                        staged.remove(tx_id);
+                    }
+                }
+
+                if let Some(next_cursor) = page["next_cursor"].as_str().filter(|s| !s.is_empty()) {
+                    cursor = Some(next_cursor.to_string());
+                }
+
+                let has_more = page["has_more"].as_bool().unwrap_or(false);
+                if !has_more {
+                    return Ok((cursor, staged));
+                }
+            }
+        }
     }
 
     pub async fn unlink_item(&self, item_id: String) -> Result<FinanceSnapshot, String> {
@@ -1632,6 +1695,7 @@ impl Finance {
         {
             let mut state = self.state.lock().unwrap();
             state.items.retain(|i| i.item_id != item_id);
+            state.merchant_logos_synced.remove(&item_id);
             state.accounts.retain(|a| a.item_id != item_id);
             state.transactions.retain(|t| t.item_id != item_id);
             // `lifetime_slots_used` and `counted_item_hashes` stay monotonic: Plaid Trial
@@ -1927,6 +1991,7 @@ mod tests {
             account_id: "acc".into(),
             name: "x".into(),
             merchant_name: None,
+            logo_url: None,
             amount,
             currency: "USD".into(),
             date: "2026-11-10".into(),
@@ -1974,6 +2039,7 @@ mod tests {
             account_id: account.into(),
             name: id.into(),
             merchant_name: None,
+            logo_url: None,
             amount,
             currency: "USD".into(),
             date: date.into(),
@@ -2058,6 +2124,20 @@ mod tests {
     }
 
 
+    #[test]
+    fn merchant_logo_accepts_only_bounded_plaid_https_urls() {
+        let logo = "https://plaid-merchant-logos.plaid.com/shop.png";
+        assert_eq!(merchant_logo_url(&json!(logo)).as_deref(), Some(logo));
+        for value in [
+            Value::Null, json!(""), json!("http://plaid-merchant-logos.plaid.com/shop.png"),
+            json!("https://plaid-merchant-logos.plaid.com.example/shop.png"),
+            json!("https://user@plaid-merchant-logos.plaid.com/shop.png"),
+            json!(format!("{logo}{}", "x".repeat(512))),
+        ] {
+            assert!(merchant_logo_url(&value).is_none());
+        }
+    }
+
     struct MockPlaidState {
         prod_client_id: String,
         prod_secret: String,
@@ -2068,6 +2148,7 @@ mod tests {
         balance_get_called: AtomicBool,
         hosted_ready: AtomicBool,
         product_not_ready_once: AtomicBool,
+        fail_replay_once: AtomicBool,
         endless_pagination: AtomicBool,
         hosted_link_requests: std::sync::Mutex<Vec<Value>>,
         reject_completion_redirect: AtomicBool,
@@ -2170,7 +2251,9 @@ mod tests {
                         "/transactions/sync" => {
                             let call_num = mock.sync_calls.fetch_add(1, Ordering::SeqCst);
                             let cursor = body["cursor"].as_str().unwrap_or("");
-                            if mock.product_not_ready_once.swap(false, Ordering::SeqCst) {
+                            if mock.product_not_ready_once.swap(false, Ordering::SeqCst)
+                                || (cursor == "cursor_page_1" && mock.fail_replay_once.swap(false, Ordering::SeqCst))
+                            {
                                 ("400 Bad Request", json!({
                                     "error_type": "ITEM_ERROR",
                                     "error_code": "PRODUCT_NOT_READY",
@@ -2192,6 +2275,7 @@ mod tests {
                                             "account_id": "acc_card_a",
                                             "name": "Coffee Roasters",
                                             "merchant_name": "Coffee Roasters",
+                                            "logo_url": "https://plaid-merchant-logos.plaid.com/old.png",
                                             "amount": 14.50,
                                             "iso_currency_code": "USD",
                                             "date": "2026-12-01",
@@ -2228,6 +2312,7 @@ mod tests {
                                                 "transaction_id": "tx_dup",
                                                 "account_id": "acc_card_b",
                                                 "name": "Bookshop",
+                                                "logo_url": "https://plaid-merchant-logos.plaid.com/books.png",
                                                 "amount": 22.00,
                                                 "iso_currency_code": "USD",
                                                 "date": "2026-12-02",
@@ -2251,6 +2336,7 @@ mod tests {
                                                 "account_id": "acc_card_a",
                                                 "name": "Coffee Roasters",
                                                 "merchant_name": "Coffee Roasters",
+                                                "logo_url": "https://plaid-merchant-logos.plaid.com/coffee.png",
                                                 "amount": 16.50,
                                                 "iso_currency_code": "USD",
                                                 "date": "2026-12-02",
@@ -2341,6 +2427,7 @@ mod tests {
                 balance_get_called: AtomicBool::new(false),
                 hosted_ready: AtomicBool::new(false),
                 product_not_ready_once: AtomicBool::new(false),
+                fail_replay_once: AtomicBool::new(false),
                 endless_pagination: AtomicBool::new(false),
                 hosted_link_requests: std::sync::Mutex::new(Vec::new()),
                 reject_completion_redirect: AtomicBool::new(false),
@@ -2404,6 +2491,11 @@ mod tests {
             assert_eq!(snap.transactions.len(), 3); // tx_1, tx_dup (deduped!), tx_payment
             assert!(!mock.balance_get_called.load(Ordering::SeqCst), "must never call /accounts/balance/get");
 
+            assert_eq!(snap.transactions.iter().find(|tx| tx.transaction_id == "tx_1").unwrap().logo_url.as_deref(),
+                Some("https://plaid-merchant-logos.plaid.com/coffee.png"));
+            assert_eq!(snap.transactions.iter().find(|tx| tx.transaction_id == "tx_dup").unwrap().logo_url.as_deref(),
+                Some("https://plaid-merchant-logos.plaid.com/books.png"));
+
             // Positive spend categories exclude the -$100 payment.
             assert_eq!(snap.categories.len(), 2);
             assert_eq!(snap.categories[0].category, "General merchandise");
@@ -2433,6 +2525,39 @@ mod tests {
                 let mode = std::fs::metadata(&finance_path).unwrap().permissions().mode() & 0o777;
                 assert_eq!(mode, 0o600);
             }
+
+            // Load a pre-logo cache and exercise interrupted historical enrichment across restarts.
+            let mut legacy: Value = serde_json::from_str(&raw_disk).unwrap();
+            legacy.as_object_mut().unwrap().remove("merchantLogosSynced");
+            for row in legacy["transactions"].as_array_mut().unwrap() {
+                row.as_object_mut().unwrap().remove("logoUrl");
+                if row["transactionId"] == "tx_1" {
+                    row["amount"] = json!(18.75);
+                }
+            }
+            std::fs::write(&finance_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            let reload = || Finance::with_endpoints(dir.path().to_path_buf(), finance.prod_url.clone(), finance.sandbox_url.clone(), false);
+            let upgraded = reload();
+            mock.fail_replay_once.store(true, Ordering::SeqCst);
+            let synced = upgraded.sync(Some("item-example-1".into())).await.unwrap();
+            assert!(synced.items[0].error.is_none());
+            let interrupted = load_state_file(&finance_path);
+            assert!(interrupted.items[0].error.is_none());
+            assert!(interrupted.merchant_logos_synced.is_empty());
+            assert!(interrupted.transactions.iter().all(|tx| tx.logo_url.is_none()));
+            assert_eq!(interrupted.items[0].cursor.as_deref(), Some("cursor_final_v2"));
+
+            let upgraded = reload();
+            let result = upgraded.sync(None).await.unwrap();
+            assert!(result.items[0].error.is_none());
+            assert_eq!(result.transactions.len(), 2, "must not reintroduce removed tx_dup");
+            let coffee = result.transactions.iter().find(|tx| tx.transaction_id == "tx_1").unwrap();
+            assert_eq!(coffee.amount, 18.75, "historical data must not overwrite today's ledger");
+            assert_eq!(coffee.logo_url.as_deref(), Some("https://plaid-merchant-logos.plaid.com/coffee.png"));
+            assert_eq!(result.items[0].cursor.as_deref(), Some("cursor_final_v2"));
+            let calls = mock.sync_calls.load(Ordering::SeqCst);
+            reload().sync(None).await.unwrap();
+            assert_eq!(mock.sync_calls.load(Ordering::SeqCst), calls + 1, "no second backfill after restart");
 
             // 5. Block changing PLAID_CLIENT_ID or removing keys while items are linked.
             let change_err = finance

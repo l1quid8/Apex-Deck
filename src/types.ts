@@ -458,6 +458,7 @@ export interface FinanceTransaction {
   accountId: string;
   name: string;
   merchantName?: string | null;
+  logoUrl?: string | null;
   /** Positive = purchase / outflow; negative = credit / payment / refund. */
   amount: number;
   currency: string;
