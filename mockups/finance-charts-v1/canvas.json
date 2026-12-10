@@ -1,12 +1,12 @@
 {
-  "name": "Finance — Spending & Net Worth charts",
+  "name": "Finance — Overview, Net worth & Spending",
   "pages": [
     { "id": "finance-charts", "name": "Finance charts v1" }
   ],
   "artboards": [
     {
-      "id": "fc-1-overview-trend",
-      "file": "01-Overview-Spending-Trend.dc.html",
+      "id": "fc-1-overview",
+      "file": "01-Overview.dc.html",
       "page": "finance-charts",
       "x": 0,
       "y": 0,
@@ -15,8 +15,8 @@
       "interactive": true
     },
     {
-      "id": "fc-2-overview-networth",
-      "file": "02-Overview-Net-Worth.dc.html",
+      "id": "fc-2-net-worth",
+      "file": "02-Net-Worth.dc.html",
       "page": "finance-charts",
       "x": 462,
       "y": 0,
@@ -25,8 +25,8 @@
       "interactive": true
     },
     {
-      "id": "fc-3-networth-sheet",
-      "file": "03-Net-Worth-Sheet.dc.html",
+      "id": "fc-3-spending",
+      "file": "03-Spending.dc.html",
       "page": "finance-charts",
       "x": 924,
       "y": 0,
@@ -35,8 +35,8 @@
       "interactive": true
     },
     {
-      "id": "fc-4-accounts-currency",
-      "file": "04-Accounts-Currency-Guard.dc.html",
+      "id": "fc-4-accounts",
+      "file": "04-Accounts.dc.html",
       "page": "finance-charts",
       "x": 1386,
       "y": 0,

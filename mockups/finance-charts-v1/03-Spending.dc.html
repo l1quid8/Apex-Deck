@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>03 · Finance · Spending page</title>
+<style>
+html,body{margin:0;background:#000}
+a:focus-visible,button:focus-visible,.plot:focus-visible{outline:2px solid #3def91;outline-offset:2px}
+.phone{width:min(100vw,402px);height:874px;box-sizing:border-box;background:#000;color:#f2f2f2;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;-webkit-font-smoothing:antialiased;font-size:17px;line-height:1.3;overflow:hidden;position:relative;display:flex;flex-direction:column}
+.fin-body{flex:1;min-height:0;overflow:auto;padding:0 16px 112px;box-sizing:border-box}
+.back{display:flex;align-items:center;gap:2px;color:#3def91;text-decoration:none;font-size:17px;letter-spacing:-.2px;min-height:44px}
+
+/* Month stepper: the same control today's Overview spending card has. */
+.month{display:flex;align-items:center;justify-content:space-between;margin:0 -6px}
+.month button{border:0;background:transparent;color:#f2f2f2;font:inherit;min-height:44px;padding:0;display:flex;align-items:center;justify-content:center}
+.month .step{width:44px}
+.month .step:disabled{opacity:.3}
+.month-name{gap:6px;font-size:16px;font-weight:600}
+
+.hero{margin:2px 4px 14px;text-align:center}
+.hero-value{margin:0;color:#9a9a9a;font-size:15px}
+.hero-value b{font-size:36px;font-weight:650;letter-spacing:-1.2px;color:#f2f2f2;white-space:nowrap}
+.hero-note{margin:4px 0 0;font-size:13px;color:#9a9a9a}
+.hero-note b{font-weight:600;color:#f2f2f2}
+
+.card{background:#181818;border-radius:18px;padding:14px}
+.legend{display:flex;gap:16px;margin:0 0 12px;padding:0;list-style:none;font-size:12px;color:#b5b5b5}
+.legend li{display:flex;align-items:center;gap:7px}
+.chart{display:grid;grid-template-columns:34px 1fr}
+.y-axis{position:relative;height:150px;color:#9a9a9a;font-size:10px;font-variant-numeric:tabular-nums}
+.y-axis span{position:absolute;left:0;transform:translateY(-50%);white-space:nowrap}
+.plot{position:relative;height:150px;cursor:ew-resize;touch-action:pan-y;border-radius:4px}
+.plot svg{display:block;width:100%;height:100%;pointer-events:none;overflow:visible}
+.grid line{stroke:#2c2c2c;stroke-width:1}
+.series{fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.previous-line{stroke:#a8aaae}
+.current-line{stroke:#3def91;stroke-width:2.5}
+.today-line{stroke:#3def91;stroke-opacity:.6;stroke-width:1;stroke-dasharray:3 4}
+.crosshair{stroke:#f2f2f2;stroke-opacity:.35;stroke-width:1}
+.dot{stroke:#181818;stroke-width:2}
+.dot.current,.end-dot{fill:#3def91}
+.dot.previous{fill:#a8aaae}
+.today-tag{position:absolute;top:-7px;transform:translateX(-50%);padding:1px 6px;border-radius:7px;background:#181818;color:#b5b5b5;font-size:10px;font-weight:600;line-height:1.3;pointer-events:none}
+.x-axis{position:relative;height:16px;margin:5px 0 0 34px;color:#9a9a9a;font-size:11px;font-variant-numeric:tabular-nums}
+.x-axis span{position:absolute;top:0;transform:translateX(-50%)}
+
+.readout{display:grid;grid-template-columns:1fr 1fr;gap:8px;border-top:1px solid #2a2a2a;margin-top:10px;padding-top:10px;font-size:12px;color:#b5b5b5}
+.readout-key{display:flex;align-items:center;gap:7px}
+.readout-key i{width:9px;height:9px;border-radius:50%}
+.readout b{display:block;margin:3px 0 0 16px;color:#f2f2f2;font-size:15px;font-weight:600;font-variant-numeric:tabular-nums}
+
+.section-title{font-size:14px;font-weight:600;color:#9a9a9a;margin:20px 4px 8px}
+.cats{padding:14px 14px 4px}
+.split{display:flex;gap:2px;height:8px;border-radius:4px;overflow:hidden;margin-bottom:6px}
+.split i{display:block;min-width:3px}
+.cat{display:flex;align-items:center;gap:10px;min-height:44px;border-bottom:1px solid #2a2a2a;font-size:16px}
+.cat:last-child{border-bottom:0}
+.cat i{width:9px;height:9px;border-radius:50%;flex:none}
+.cat span{flex:1;min-width:0}
+.cat b{font-weight:500;font-variant-numeric:tabular-nums}
+.more{width:100%;min-height:44px;border:0;border-top:1px solid #2a2a2a;background:transparent;color:#3def91;font:inherit;font-size:14px;font-weight:600}
+.mock-note{margin:16px 4px 0;font-size:12px;color:#808080}
+</style>
+</head>
+<body>
+<div class="phone">
+
+  <!-- top bar: a pushed page, so Back returns to Finance and the Overview / Accounts / Transactions tabs are not shown -->
+  <header style="flex:none;height:112px;display:flex;align-items:flex-end;padding:0 20px 8px;box-sizing:border-box">
+    <a class="back" href="01-Overview.dc.html" aria-label="Back to Finance">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 5L8 12l6.5 7"></path></svg>Finance
+    </a>
+    <h1 style="flex:1;margin:0 0 11px;text-align:center;font-size:17px;font-weight:600;letter-spacing:-.2px">Spending</h1>
+    <span class="back" aria-hidden="true" style="visibility:hidden"><svg width="20" height="20" viewBox="0 0 24 24"></svg>Finance</span>
+  </header>
+
+  <div class="fin-body">
+
+    <div class="month" role="group" aria-label="Month" data-layer-name="Month stepper">
+      <button type="button" class="step" id="month-prev" aria-label="Previous month">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"></path></svg>
+      </button>
+      <button type="button" class="month-name" title="Opens the month list (not part of this prototype)"><span id="month-name">December</span>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9a9a9a" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
+      </button>
+      <button type="button" class="step" id="month-next" aria-label="Next month" disabled>
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5l7 7-7 7"></path></svg>
+      </button>
+    </div>
+
+    <section class="hero" aria-live="polite" data-layer-name="Spending total">
+      <p class="hero-value"><b id="total">$2,470.18</b> <span id="total-caption">spent so far</span></p>
+      <p class="hero-note" id="summary"><b>$565.18 more</b> than Nov 1–18 (+29.7%)</p>
+    </section>
+
+    <section class="card" aria-label="Spending by day" data-layer-name="Spending chart">
+      <ul class="legend" aria-label="Lines">
+        <li><svg width="22" height="6" viewBox="0 0 22 6" aria-hidden="true"><path d="M1 3H21" stroke="#3def91" stroke-width="2.5" stroke-linecap="round"/></svg><span id="legend-current">December</span></li>
+        <li><svg width="22" height="6" viewBox="0 0 22 6" aria-hidden="true"><path d="M1 3H21" stroke="#a8aaae" stroke-width="2" stroke-linecap="round"/></svg><span id="legend-previous">November</span></li>
+      </ul>
+      <div class="chart">
+        <div class="y-axis" aria-hidden="true"></div>
+        <div class="plot" role="slider" tabindex="0" aria-label="Day of the month" aria-valuemin="1" aria-valuemax="31" aria-valuenow="18">
+          <svg aria-hidden="true">
+            <g class="grid"></g>
+            <line class="today-line"/>
+            <polyline class="series previous-line"/>
+            <polyline class="series current-line"/>
+            <circle class="end-dot" r="3"/>
+            <line class="crosshair"/>
+            <circle class="dot previous" r="4.5"/>
+            <circle class="dot current" r="4.5"/>
+          </svg>
+          <span class="today-tag" aria-hidden="true">Today</span>
+        </div>
+      </div>
+      <div class="x-axis" aria-hidden="true"></div>
+
+      <div class="readout">
+        <div><span class="readout-key"><i style="background:#3def91" aria-hidden="true"></i><span id="current-date">Dec 18</span></span><b id="current-amount">$2,470.18</b></div>
+        <div><span class="readout-key"><i style="background:#a8aaae" aria-hidden="true"></i><span id="previous-date">Nov 18</span></span><b id="previous-amount">$1,905.00</b></div>
+      </div>
+    </section>
+
+    <h2 class="section-title">Categories</h2>
+    <div class="card cats" data-layer-name="Spending categories">
+      <span class="split" aria-hidden="true"></span>
+      <div id="cat-rows"></div>
+      <button type="button" class="more" id="cat-more" aria-expanded="false">Show all 9</button>
+    </div>
+
+    <p class="mock-note">Sample data</p>
+  </div>
+
+  <!-- tab bar -->
+  <div aria-hidden="true" style="flex:none;position:absolute;left:0;right:0;bottom:0;height:96px;background:linear-gradient(rgba(0,0,0,0),#000 55%);pointer-events:none"></div>
+  <nav aria-label="Sections" style="flex:none;position:absolute;left:0;right:0;bottom:22px;display:flex;justify-content:center;gap:20px">
+    <a aria-label="Alfred" style="width:66px;height:44px;border-radius:22px;border:1px solid transparent;color:#9a9a9a;display:flex;align-items:center;justify-content:center;text-decoration:none"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.2"></circle><path d="M12 7.6v4.9l3.2 1.9"></path></svg></a>
+    <a aria-label="Threads" style="width:66px;height:44px;border-radius:22px;border:1px solid transparent;color:#9a9a9a;display:flex;align-items:center;justify-content:center;text-decoration:none"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-5 4v-4H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"></path></svg></a>
+    <a aria-label="More" aria-current="page" style="width:66px;height:44px;border-radius:22px;background:rgba(42,42,42,.92);border:1px solid rgba(154,154,154,.16);color:#f2f2f2;display:flex;align-items:center;justify-content:center;text-decoration:none"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="7.5" cy="7.5" r="3"></circle><circle cx="16.5" cy="7.5" r="3"></circle><circle cx="7.5" cy="16.5" r="3"></circle><circle cx="16.5" cy="16.5" r="3"></circle></svg></a>
+  </nav>
+</div>
+<script>
+// Sample running totals in USD, one value per day of the month. December stops
+// at day 18 ("today" in this sample); November and October are full months.
+const months = {
+  "2026-12": {
+    name: "December", short: "Dec", days: 31, through: 18, compare: "2026-11",
+    series: [106, 188, 256, 274, 398, 522, 740, 813, 956, 1161, 1210, 1352, 1529, 1750, 1898, 2030, 2315, 2470.18],
+    categories: [["Groceries", 742.10], ["Dining", 468.22], ["Gas & auto", 331.40], ["Utilities", 268.06], ["Shopping", 214.35], ["Health", 158.20], ["Entertainment", 121.90], ["Travel", 96.45], ["Other", 69.50]]
+  },
+  "2026-11": {
+    name: "November", short: "Nov", days: 30, through: 30, compare: "2026-10",
+    series: [48, 120, 281, 290, 345, 436, 550, 601, 710, 944, 1008, 1024, 1117, 1295, 1430, 1603, 1726, 1905, 1952, 2103, 2187, 2210, 2420, 2520, 2573, 2691, 2803, 2844, 2980, 3015],
+    categories: [["Groceries", 880.40], ["Dining", 540.15], ["Gas & auto", 398.20], ["Shopping", 322.10], ["Utilities", 301.75], ["Travel", 214.00], ["Entertainment", 188.40], ["Health", 96.00], ["Other", 74.00]]
+  },
+  "2026-10": {
+    name: "October", short: "Oct", days: 31, through: 31,
+    series: [62, 131, 150, 268, 349, 402, 518, 640, 688, 795, 921, 1004, 1043, 1180, 1262, 1391, 1475, 1522, 1688, 1760, 1834, 1975, 2051, 2098, 2230, 2334, 2402, 2517, 2630, 2702, 2788.4]
+  }
+};
+const shownOrder = ["2026-12", "2026-11"];                       // newest first; October is only a comparison line
+const categoryColors = ["#3def91", "#1ed7ee", "#f7b74f", "#c9d1d9"]; // the app's first four; the rest are gray
+const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+const find = id => document.getElementById(id);
+
+const plot = document.querySelector(".plot");
+const svg = plot.querySelector("svg");
+const grid = svg.querySelector(".grid");
+const yAxis = document.querySelector(".y-axis");
+const xAxis = document.querySelector(".x-axis");
+const todayLine = svg.querySelector(".today-line");
+const todayTag = plot.querySelector(".today-tag");
+const endDot = svg.querySelector(".end-dot");
+const crosshair = svg.querySelector(".crosshair");
+const PAD = { left: 6, right: 8, top: 10, bottom: 6 };
+let shown = "2026-12";
+let showAllCategories = false;
+let width = 300;
+let height = 150;
+let days = 31;
+let ceiling = 3200;             // the amount at the top edge of the plot
+let day = 18;
+let activePointer = null;
+
+const x = dayOfMonth => PAD.left + (dayOfMonth - 1) * (width - PAD.left - PAD.right) / (days - 1);
+const y = amount => PAD.top + (ceiling - amount) * (height - PAD.top - PAD.bottom) / ceiling;
+const points = month => month.series.slice(0, month.through).map((amount, index) => `${x(index + 1).toFixed(2)},${y(amount).toFixed(2)}`).join(" ");
+
+function readSeries(prefix, month) {
+  const dot = svg.querySelector(".dot." + prefix);
+  const waiting = day > month.through && month.through < month.days;   // a day of this month that has not happened yet
+  const shownDay = Math.min(day, month.through);                       // a shorter month reads its last day
+  const amount = month.series[shownDay - 1];
+  find(prefix + "-date").textContent = `${month.short} ${waiting ? day : shownDay}`;
+  find(prefix + "-amount").textContent = waiting ? "No data yet" : usd.format(amount);
+  dot.setAttribute("visibility", waiting ? "hidden" : "visible");
+  dot.setAttribute("cx", x(shownDay));
+  dot.setAttribute("cy", y(amount));
+  return `${month.short} ${waiting ? day : shownDay}: ${waiting ? "no data yet" : usd.format(amount)}`;
+}
+
+function select(nextDay) {
+  const month = months[shown];
+  day = Math.max(1, Math.min(days, nextDay));
+  crosshair.setAttribute("x1", x(day));
+  crosshair.setAttribute("x2", x(day));
+  crosshair.setAttribute("y1", PAD.top);
+  crosshair.setAttribute("y2", height - PAD.bottom);
+  const spoken = [readSeries("current", month), readSeries("previous", months[month.compare])];
+  plot.setAttribute("aria-valuenow", day);
+  plot.setAttribute("aria-valuetext", `Day ${day}. ${spoken.join(". ")}.`);
+}
+
+function drawCategories() {
+  const month = months[shown];
+  const split = document.querySelector(".split");
+  const rows = find("cat-rows");
+  split.replaceChildren();
+  rows.replaceChildren();
+  month.categories.forEach(([name, amount], index) => {
+    const color = categoryColors[index] || "#9a9a9a";
+    const part = document.createElement("i");
+    part.style.flexGrow = amount;
+    part.style.background = color;
+    split.append(part);
+    if (!showAllCategories && index >= 4) return;
+    const row = document.createElement("div");
+    row.className = "cat";
+    const swatch = document.createElement("i");
+    swatch.style.background = color;
+    const label = document.createElement("span");
+    label.textContent = name;
+    const value = document.createElement("b");
+    value.textContent = usd.format(amount);
+    row.append(swatch, label, value);
+    row.insertAdjacentHTML("beforeend", '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9a9a9a" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5l7 7-7 7"></path></svg>');
+    rows.append(row);
+  });
+  find("cat-more").textContent = showAllCategories ? "Show fewer" : `Show all ${month.categories.length}`;
+  find("cat-more").setAttribute("aria-expanded", String(showAllCategories));
+}
+
+function draw() {
+  const month = months[shown];
+  const previous = months[month.compare];
+  const partial = month.through < month.days;
+  const total = month.series[month.through - 1];
+  const compareDay = partial ? Math.min(month.through, previous.days) : previous.days;
+  const compared = previous.series[compareDay - 1];
+  const change = total - compared;
+  const percent = Math.abs(change / compared * 100).toFixed(1);
+
+  // Words: the same-day comparison for a month in progress, month against month once it is over.
+  find("month-name").textContent = month.name;
+  find("total").textContent = usd.format(total);
+  find("total-caption").textContent = partial ? "spent so far" : "spent";
+  find("summary").replaceChildren();
+  const strong = document.createElement("b");
+  strong.textContent = `${usd.format(Math.abs(change))} ${change >= 0 ? "more" : "less"}`;
+  find("summary").append(strong, ` than ${partial ? `${previous.short} 1–${compareDay}` : previous.name} (${change >= 0 ? "+" : "−"}${percent}%)`);
+  find("legend-current").textContent = month.name;
+  find("legend-previous").textContent = previous.name;
+  const position = shownOrder.indexOf(shown);
+  find("month-prev").disabled = position === shownOrder.length - 1;
+  find("month-next").disabled = position === 0;
+
+  // Chart: the horizontal axis is as long as the longer of the two months.
+  width = plot.clientWidth || 300;
+  height = plot.clientHeight || 150;
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  days = Math.max(month.days, previous.days);
+  const highest = Math.max(total, previous.series[previous.days - 1]);
+  const step = [250, 500, 1000, 2000, 5000].find(size => highest / size <= 4) || 10000;
+  ceiling = highest * 1.06;
+  grid.replaceChildren();
+  yAxis.replaceChildren();
+  for (let tick = 0; tick <= ceiling; tick += step) {
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+    line.setAttribute("x1", 0);
+    line.setAttribute("x2", width);
+    line.setAttribute("y1", y(tick));
+    line.setAttribute("y2", y(tick));
+    grid.append(line);
+    const label = document.createElement("span");
+    label.style.top = `${y(tick)}px`;
+    label.textContent = tick === 0 ? "$0" : `$${tick / 1000}K`;
+    yAxis.append(label);
+  }
+  xAxis.replaceChildren();
+  for (let tick = 1; tick <= days; tick += 7) {
+    const label = document.createElement("span");
+    label.style.left = `${x(tick)}px`;
+    label.textContent = tick;
+    xAxis.append(label);
+  }
+  svg.querySelector(".current-line").setAttribute("points", points(month));
+  svg.querySelector(".previous-line").setAttribute("points", points(previous));
+  for (const mark of [todayLine, endDot]) mark.setAttribute("visibility", partial ? "visible" : "hidden");
+  todayTag.hidden = !partial;
+  if (partial) {
+    todayLine.setAttribute("x1", x(month.through));
+    todayLine.setAttribute("x2", x(month.through));
+    todayLine.setAttribute("y1", PAD.top);
+    todayLine.setAttribute("y2", height - PAD.bottom);
+    endDot.setAttribute("cx", x(month.through));
+    endDot.setAttribute("cy", y(total));
+    todayTag.style.left = `${x(month.through)}px`;
+  }
+  plot.setAttribute("aria-valuemax", days);
+  drawCategories();
+  select(day);
+}
+
+function showMonth(key) {
+  shown = key;
+  showAllCategories = false;
+  day = months[key].through;      // today for the month in progress, the last day for a finished month
+  draw();
+}
+
+function scrub(event) {
+  const rect = plot.getBoundingClientRect();
+  const chartX = (event.clientX - rect.left) * width / rect.width;
+  select(1 + Math.round((chartX - PAD.left) * (days - 1) / (width - PAD.left - PAD.right)));
+}
+
+plot.addEventListener("pointerdown", event => {
+  if (event.button !== 0 || activePointer !== null) return;
+  plot.focus({ preventScroll: true });
+  activePointer = event.pointerId;
+  plot.setPointerCapture(event.pointerId);
+  scrub(event);
+});
+plot.addEventListener("pointermove", event => {
+  if (event.pointerId === activePointer) scrub(event);
+});
+plot.addEventListener("lostpointercapture", event => {
+  if (event.pointerId === activePointer) activePointer = null;
+});
+plot.addEventListener("keydown", event => {
+  const targets = {
+    ArrowLeft: day - 1, ArrowDown: day - 1,
+    ArrowRight: day + 1, ArrowUp: day + 1,
+    PageDown: day - 7, PageUp: day + 7,
+    Home: 1, End: days
+  };
+  if (!Object.hasOwn(targets, event.key)) return;
+  event.preventDefault();
+  select(targets[event.key]);
+});
+find("month-prev").addEventListener("click", () => showMonth(shownOrder[shownOrder.indexOf(shown) + 1]));
+find("month-next").addEventListener("click", () => showMonth(shownOrder[shownOrder.indexOf(shown) - 1]));
+find("cat-more").addEventListener("click", () => {
+  showAllCategories = !showAllCategories;
+  drawCategories();
+});
+// Redraw at the plot's real size, including when a hidden board is first shown.
+new ResizeObserver(() => {
+  if (plot.clientWidth && (plot.clientWidth !== width || plot.clientHeight !== height)) draw();
+}).observe(plot);
+draw();
+</script>
+</body>
+</html>

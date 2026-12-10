@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>02 · Finance · Net worth page</title>
+<style>
+html,body{margin:0;background:#000}
+a:focus-visible,button:focus-visible,summary:focus-visible,.plot:focus-visible{outline:2px solid #3def91;outline-offset:2px}
+.phone{width:min(100vw,402px);height:874px;box-sizing:border-box;background:#000;color:#f2f2f2;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;-webkit-font-smoothing:antialiased;font-size:17px;line-height:1.3;overflow:hidden;position:relative;display:flex;flex-direction:column}
+.fin-body{flex:1;min-height:0;overflow:auto;padding:0 16px 112px;box-sizing:border-box}
+.back{display:flex;align-items:center;gap:2px;color:#3def91;text-decoration:none;font-size:17px;letter-spacing:-.2px;min-height:44px}
+
+.hero{margin:6px 4px 14px;text-align:center}
+.hero-label{margin:0;font-size:13px;color:#9a9a9a}
+.hero-value{margin:4px 0 3px;font-size:36px;font-weight:650;letter-spacing:-1.2px;white-space:nowrap}
+.hero-note{margin:0;font-size:13px;color:#9a9a9a}
+.hero-note b{font-weight:600;color:#3def91}
+
+.card{background:#181818;border-radius:18px;padding:12px 14px 14px}
+.ranges{display:grid;grid-template-columns:repeat(4,1fr);gap:3px;padding:3px;margin-bottom:14px;background:#0f0f0f;border-radius:12px}
+.ranges button{border:0;border-radius:9px;min-height:44px;background:transparent;color:#b5b5b5;font:600 13px/1 system-ui;cursor:pointer}
+.ranges button[aria-pressed=true]{background:#2a2a2a;color:#f2f2f2}
+
+.chart{display:grid;grid-template-columns:42px 1fr}
+.y-axis{position:relative;height:168px;color:#9a9a9a;font-size:10px;font-variant-numeric:tabular-nums}
+.y-axis span{position:absolute;left:0;transform:translateY(-50%);white-space:nowrap}
+.plot{position:relative;height:168px;cursor:ew-resize;touch-action:pan-y;border-radius:4px}
+.plot svg{display:block;width:100%;height:100%;pointer-events:none;overflow:visible}
+.grid line{stroke:#2c2c2c;stroke-width:1}
+.series{fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.estimated-line{stroke:#a8aaae;stroke-dasharray:4 4}
+.recorded-line{stroke:#3def91}
+.crosshair{stroke:#f2f2f2;stroke-opacity:.35;stroke-width:1}
+.point{fill:#3def91;stroke:#181818;stroke-width:2}
+.point[data-estimated]{fill:#c9c9c9}
+.x-axis{display:flex;justify-content:space-between;margin:6px 0 0 42px;color:#9a9a9a;font-size:11px}
+
+.readout{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:40px;margin-top:10px;padding:0 12px;border-radius:10px;background:#222;color:#c4c4c4;font-size:13px}
+.readout-key{display:flex;align-items:center;gap:7px}
+.readout-key i{width:9px;height:9px;border-radius:50%;background:#3def91}
+.readout-key i[data-estimated]{background:#c9c9c9}
+.readout strong{color:#f2f2f2;font-size:15px;font-variant-numeric:tabular-nums}
+
+.legend{display:flex;flex-direction:column;gap:5px;margin:12px 0 0;padding:0;list-style:none;font-size:12px;color:#b5b5b5}
+.legend li{display:flex;align-items:center;gap:8px}
+.legend svg{flex:none}
+.footnote{margin:9px 0 0;font-size:12px;line-height:1.45;color:#8c8c8c}
+
+.section-title{font-size:14px;font-weight:600;color:#9a9a9a;margin:20px 4px 8px}
+.breakdown{padding:2px 14px}
+.group{border-bottom:1px solid #2a2a2a}
+.group:last-child{border-bottom:0}
+.group summary{display:flex;list-style:none;justify-content:space-between;gap:8px;align-items:center;min-height:46px;cursor:pointer;font-size:15px}
+.group summary::-webkit-details-marker{display:none}
+.group summary::before{content:"›";color:#9a9a9a;font-size:18px;line-height:1}
+.group[open] summary::before{transform:rotate(90deg)}
+.group summary span:first-child{margin-right:auto}
+.group summary strong{font-weight:600}
+.group p{display:flex;justify-content:space-between;gap:4px;margin:0 0 9px;padding-left:15px;font-size:13px;color:#a9a9a9}
+.amount{font-variant-numeric:tabular-nums;white-space:nowrap}
+.mock-note{margin:16px 4px 0;font-size:12px;color:#808080}
+</style>
+</head>
+<body>
+<div class="phone">
+
+  <!-- top bar: a pushed page, so Back returns to Finance and the Overview / Accounts / Transactions tabs are not shown -->
+  <header style="flex:none;height:112px;display:flex;align-items:flex-end;padding:0 20px 8px;box-sizing:border-box">
+    <a class="back" href="01-Overview.dc.html" aria-label="Back to Finance">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 5L8 12l6.5 7"></path></svg>Finance
+    </a>
+    <h1 style="flex:1;margin:0 0 11px;text-align:center;font-size:17px;font-weight:600;letter-spacing:-.2px">Net worth</h1>
+    <span class="back" aria-hidden="true" style="visibility:hidden"><svg width="20" height="20" viewBox="0 0 24 24"></svg>Finance</span>
+  </header>
+
+  <div class="fin-body">
+
+    <section class="hero" aria-label="Net worth today" data-layer-name="Net worth total">
+      <p class="hero-label">As of Dec 18 · USD</p>
+      <p class="hero-value">$26,610.43</p>
+      <p class="hero-note"><b>+$300.33 (+1.14%)</b> since yesterday</p>
+    </section>
+
+    <section class="card" aria-label="Net worth over time" data-layer-name="Net worth chart">
+      <div class="ranges" role="group" aria-label="Time range">
+        <button type="button" aria-pressed="false" data-days="7" aria-label="1 week">1W</button>
+        <button type="button" aria-pressed="true" data-days="30" aria-label="1 month">1M</button>
+        <button type="button" aria-pressed="false" data-days="91" aria-label="3 months">3M</button>
+        <button type="button" aria-pressed="false" data-days="max" aria-label="All history">MAX</button>
+      </div>
+
+      <div class="chart">
+        <div class="y-axis" aria-hidden="true"></div>
+        <div class="plot" role="slider" tabindex="0" aria-label="Net worth by day" aria-valuemin="0" aria-valuemax="30" aria-valuenow="30" aria-describedby="history-note">
+          <svg aria-hidden="true">
+            <g class="grid"></g>
+            <line class="crosshair"/>
+            <path class="series estimated-line"/>
+            <path class="series recorded-line"/>
+            <circle class="point" r="5"/>
+          </svg>
+        </div>
+      </div>
+      <div class="x-axis" aria-hidden="true"><span id="range-start">Nov 18</span><span>Dec 18</span></div>
+
+      <div class="readout" aria-live="polite">
+        <span class="readout-key"><i id="readout-dot" aria-hidden="true"></i><span id="readout-label">Dec 18 · Recorded</span></span>
+        <strong id="readout-amount">$26,610.43</strong>
+      </div>
+
+      <ul class="legend" aria-label="Line styles">
+        <li><svg width="26" height="6" viewBox="0 0 26 6" aria-hidden="true"><path d="M1 3H25" stroke="#3def91" stroke-width="2" stroke-linecap="round"/></svg>Recorded daily since Dec 10</li>
+        <li id="legend-estimated"><svg width="26" height="6" viewBox="0 0 26 6" aria-hidden="true"><path d="M1 3H25" stroke="#a8aaae" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/></svg>Estimated from your transactions</li>
+      </ul>
+      <p class="footnote" id="history-note">Balances are saved once a day, starting Dec 10. Earlier days are worked out from your transactions; investments and loans stay at today's value.</p>
+    </section>
+
+    <h2 class="section-title">Breakdown · Dec 18</h2>
+    <div class="card breakdown" data-layer-name="Account breakdown">
+      <details class="group" open>
+        <summary><span>Cash</span><strong class="amount">$18,420.55</strong></summary>
+        <p><span>Checking</span><span class="amount">$9,880.22</span></p>
+        <p><span>Savings</span><span class="amount">$8,540.33</span></p>
+      </details>
+      <details class="group">
+        <summary><span>Investments</span><strong class="amount">$12,500.00</strong></summary>
+        <p><span>Investment account</span><span class="amount">$12,500.00</span></p>
+      </details>
+      <details class="group">
+        <summary><span>Debt</span><strong class="amount">−$4,310.12</strong></summary>
+        <p><span>Credit card</span><span class="amount">−$3,180.50</span></p>
+        <p><span>Loan</span><span class="amount">−$1,129.62</span></p>
+      </details>
+    </div>
+
+    <p class="mock-note">Sample data</p>
+  </div>
+
+  <!-- tab bar -->
+  <div aria-hidden="true" style="flex:none;position:absolute;left:0;right:0;bottom:0;height:96px;background:linear-gradient(rgba(0,0,0,0),#000 55%);pointer-events:none"></div>
+  <nav aria-label="Sections" style="flex:none;position:absolute;left:0;right:0;bottom:22px;display:flex;justify-content:center;gap:20px">
+    <a aria-label="Alfred" style="width:66px;height:44px;border-radius:22px;border:1px solid transparent;color:#9a9a9a;display:flex;align-items:center;justify-content:center;text-decoration:none"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.2"></circle><path d="M12 7.6v4.9l3.2 1.9"></path></svg></a>
+    <a aria-label="Threads" style="width:66px;height:44px;border-radius:22px;border:1px solid transparent;color:#9a9a9a;display:flex;align-items:center;justify-content:center;text-decoration:none"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-5 4v-4H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"></path></svg></a>
+    <a aria-label="More" aria-current="page" style="width:66px;height:44px;border-radius:22px;background:rgba(42,42,42,.92);border:1px solid rgba(154,154,154,.16);color:#f2f2f2;display:flex;align-items:center;justify-content:center;text-decoration:none"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="7.5" cy="7.5" r="3"></circle><circle cx="16.5" cy="7.5" r="3"></circle><circle cx="7.5" cy="16.5" r="3"></circle><circle cx="16.5" cy="16.5" r="3"></circle></svg></a>
+  </nav>
+</div>
+<script>
+// Sample daily totals in USD. `recent` is Nov 18 through Dec 18 and ends on the
+// agreed figures: $26,310.10 on Dec 17 and $26,610.43 on Dec 18. Older days are
+// made up by a fixed-seed walk so every range button has something to show.
+const recent = [
+  25320, 25370, 25325, 25460, 25465, 25510, 25425,
+  25550, 25590, 25535, 25580, 25730, 25720, 25650,
+  25795, 25820, 25750, 25840, 25900, 25930, 25860,
+  25980, 26055, 26015, 26110, 26080, 26190, 26250,
+  26200, 26310.1, 26610.43
+];
+function olderValues(count, next) {
+  const values = new Array(count);
+  let seed = 20261218;
+  let value = next;
+  for (let i = count - 1; i >= 0; i--) {
+    seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
+    value -= Math.round(16 + (seed / 0x7fffffff - 0.5) * 150);
+    values[i] = value;
+  }
+  return values;
+}
+const amounts = olderValues(152, recent[0]).concat(recent);
+const latest = amounts.length - 1;          // Dec 18
+const firstRecorded = latest - 8;           // Dec 10: the first day a balance was saved
+const lastDay = Date.UTC(2026, 11, 18);
+const dayFormat = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+
+const plot = document.querySelector(".plot");
+const svg = plot.querySelector("svg");
+const grid = svg.querySelector(".grid");
+const yAxis = document.querySelector(".y-axis");
+const estimatedLine = svg.querySelector(".estimated-line");
+const recordedLine = svg.querySelector(".recorded-line");
+const crosshair = svg.querySelector(".crosshair");
+const point = svg.querySelector(".point");
+const rangeButtons = [...document.querySelectorAll(".ranges button")];
+const PAD = { left: 6, right: 8, top: 8, bottom: 8 };
+let width = 300;
+let height = 168;
+let first = latest - 30;
+let selected = latest;
+let scale = { lo: 0, hi: 1, ticks: [] };
+let activePointer = null;
+
+const dateLabel = index => dayFormat.format(lastDay - (latest - index) * 86400000);
+const x = index => PAD.left + (index - first) * (width - PAD.left - PAD.right) / (latest - first);
+const y = value => PAD.top + (scale.hi - value) * (height - PAD.top - PAD.bottom) / (scale.hi - scale.lo);
+
+function niceScale(low, high) {
+  const step = [50, 100, 200, 250, 500, 1000, 2000, 2500, 5000, 10000].find(size => (high - low) / size <= 3.2) || 20000;
+  const lo = Math.floor(low / step) * step;
+  const hi = Math.ceil(high / step) * step;
+  const ticks = [];
+  for (let tick = lo; tick <= hi; tick += step) ticks.push(tick);
+  return { lo, hi, step, ticks };
+}
+
+function linePath(start, end) {
+  let d = "";
+  for (let index = start; index <= end; index++) d += `${index === start ? "M" : "L"}${x(index).toFixed(2)} ${y(amounts[index]).toFixed(2)}`;
+  return d;
+}
+
+function select(index) {
+  selected = Math.max(first, Math.min(latest, index));
+  const estimated = selected < firstRecorded;
+  const kind = estimated ? "Estimated" : "Recorded";
+  const day = dateLabel(selected);
+  const amount = usd.format(amounts[selected]);
+  point.setAttribute("cx", x(selected));
+  point.setAttribute("cy", y(amounts[selected]));
+  point.toggleAttribute("data-estimated", estimated);
+  crosshair.setAttribute("x1", x(selected));
+  crosshair.setAttribute("x2", x(selected));
+  crosshair.setAttribute("y1", PAD.top);
+  crosshair.setAttribute("y2", height - PAD.bottom);
+  plot.setAttribute("aria-valuenow", selected - first);
+  plot.setAttribute("aria-valuetext", `${day}, ${amount}, ${kind.toLowerCase()}`);
+  document.querySelector("#readout-dot").toggleAttribute("data-estimated", estimated);
+  document.querySelector("#readout-label").textContent = `${day} · ${kind}`;
+  document.querySelector("#readout-amount").textContent = amount;
+}
+
+function draw() {
+  width = plot.clientWidth || 300;
+  height = plot.clientHeight || 168;
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  const visible = amounts.slice(first);
+  scale = niceScale(Math.min(...visible), Math.max(...visible));
+  grid.replaceChildren();
+  yAxis.replaceChildren();
+  for (const tick of scale.ticks) {
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+    line.setAttribute("x1", 0);
+    line.setAttribute("x2", width);
+    line.setAttribute("y1", y(tick));
+    line.setAttribute("y2", y(tick));
+    grid.append(line);
+    const label = document.createElement("span");
+    label.style.top = `${y(tick)}px`;
+    label.textContent = `$${scale.step < 1000 ? (tick / 1000).toFixed(1) : tick / 1000}K`;
+    yAxis.append(label);
+  }
+  const hasEstimate = first < firstRecorded;
+  estimatedLine.setAttribute("d", hasEstimate ? linePath(first, firstRecorded) : "");
+  recordedLine.setAttribute("d", linePath(Math.max(first, firstRecorded), latest));
+  document.querySelector("#legend-estimated").style.visibility = hasEstimate ? "visible" : "hidden";
+  document.querySelector("#range-start").textContent = dateLabel(first);
+  plot.setAttribute("aria-valuemax", latest - first);
+  select(selected);
+}
+
+function setRange(button) {
+  rangeButtons.forEach(item => item.setAttribute("aria-pressed", String(item === button)));
+  first = button.dataset.days === "max" ? 0 : Math.max(0, latest - Number(button.dataset.days));
+  if (selected < first) selected = latest;
+  draw();
+}
+
+function scrub(event) {
+  const rect = plot.getBoundingClientRect();
+  const chartX = (event.clientX - rect.left) * width / rect.width;
+  select(first + Math.round((chartX - PAD.left) * (latest - first) / (width - PAD.left - PAD.right)));
+}
+
+plot.addEventListener("pointerdown", event => {
+  if (event.button !== 0 || activePointer !== null) return;
+  plot.focus({ preventScroll: true });
+  activePointer = event.pointerId;
+  plot.setPointerCapture(event.pointerId);
+  scrub(event);
+});
+plot.addEventListener("pointermove", event => {
+  if (event.pointerId === activePointer) scrub(event);
+});
+plot.addEventListener("lostpointercapture", event => {
+  if (event.pointerId === activePointer) activePointer = null;
+});
+plot.addEventListener("keydown", event => {
+  const targets = {
+    ArrowLeft: selected - 1, ArrowDown: selected - 1,
+    ArrowRight: selected + 1, ArrowUp: selected + 1,
+    PageDown: selected - 7, PageUp: selected + 7,
+    Home: first, End: latest
+  };
+  if (!Object.hasOwn(targets, event.key)) return;
+  event.preventDefault();
+  select(targets[event.key]);
+});
+rangeButtons.forEach(button => button.addEventListener("click", () => setRange(button)));
+// Redraw at the plot's real size, including when a hidden board is first shown.
+new ResizeObserver(() => {
+  if (plot.clientWidth && (plot.clientWidth !== width || plot.clientHeight !== height)) draw();
+}).observe(plot);
+draw();
+</script>
+</body>
+</html>
