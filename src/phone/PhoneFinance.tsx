@@ -18,15 +18,23 @@ import {
   isFinanceSpendTransaction,
   isOwedAccount,
   localIsoDate,
-  MASKED_AMOUNT,
   updateFinanceCache,
   useFinanceSnapshot,
   withFinanceTimeout,
   type FinanceAccountGroup,
 } from "../moreDataStore";
+import {
+  compareSpend,
+  monthSpendCategories,
+  monthSpendSeries,
+  netWorthNow,
+  netWorthSeries,
+  previousFinanceMonth,
+} from "../financeCharts";
 import type { PhoneHost } from "../phoneBackend";
 import type { FinanceAccount, FinanceItem, FinanceTransaction } from "../types";
-import { ChevronDown, ChevronLeft, ChevronRight, Plus, RefreshCw, X } from "./icons";
+import { ChevronDown, ChevronRight, Coins, CreditCard, Plus, RefreshCw, X } from "./icons";
+import { FinanceNetWorthPage, FinanceSpendingPage, formatChange, formatOwed } from "./PhoneFinancePages";
 import { nativeBankSignIn, type BankSignInOpener } from "./bankSignIn";
 
 export interface FinanceHostLink {
@@ -43,6 +51,8 @@ const overTabBar = (sheet: ReactNode) =>
   );
 
 type FinanceTab = "overview" | "accounts" | "transactions";
+/** Finance itself, or one of the two full pages its Overview cards open. */
+export type FinancePage = "home" | "net-worth" | "spending";
 
 type ActiveSheet =
   | { kind: "account"; account: FinanceAccount }
@@ -51,9 +61,6 @@ type ActiveSheet =
   | { kind: "unlink"; item: FinanceItem }
   | { kind: "pick"; what: "month" | "account" | "category" }
   | null;
-
-const CATEGORY_COLORS = ["var(--mint)", "var(--brand-cyan)", "var(--amber)", "#c9d1d9"];
-const categoryColor = (idx: number) => CATEGORY_COLORS[idx] ?? "var(--muted)";
 
 const ACCOUNT_GROUPS: ReadonlyArray<{ key: FinanceAccountGroup; label: string; owed: boolean }> = [
   { key: "cash", label: "Cash", owed: false },
@@ -237,6 +244,9 @@ export function PhoneFinance({
   rpcTimeoutMs = FINANCE_RPC_TIMEOUT_MS,
   slowHintMs = 3_500,
   getBankSignIn = nativeBankSignIn,
+  page: controlledPage,
+  onPageChange,
+  nowMs: fixedNowMs,
 }: {
   hosts: PhoneHost[];
   links?: FinanceHostLink[];
@@ -247,8 +257,17 @@ export function PhoneFinance({
   slowHintMs?: number;
   /** The in-app sign-in sheet, or null when this build has none (Safari hand-off). */
   getBankSignIn?: () => BankSignInOpener | null;
+  /** Which page is showing. The app owns it so the top bar can say "Back to Finance". */
+  page?: FinancePage;
+  onPageChange?: (page: FinancePage) => void;
+  /** A fixed clock for tests. */
+  nowMs?: number;
 }) {
-  const nowMs = useNowMs();
+  const liveNowMs = useNowMs();
+  const nowMs = fixedNowMs ?? liveNowMs;
+  const [ownPage, setOwnPage] = useState<FinancePage>("home");
+  const page = controlledPage ?? ownPage;
+  const setPage = onPageChange ?? setOwnPage;
   const todayIso = useMemo(() => localIsoDate(nowMs), [nowMs]);
 
   const isHostOnline = (host: PhoneHost) => {
@@ -291,7 +310,6 @@ export function PhoneFinance({
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [showAllCategories, setShowAllCategories] = useState(false);
 
   const activeHostId = activeHost?.machine.id ?? "";
   const backend = activeHost?.backend ?? null;
@@ -303,13 +321,18 @@ export function PhoneFinance({
     setSelectedAccountId(null);
     setSelectedCategory(null);
     setSearchQuery("");
-    setShowAllCategories(false);
     setSheet(null);
   }, [activeHostId]);
 
+  // The two chart pages exist only while a bank is linked. Anything else (another Mac picked, the
+  // last bank unlinked, keys being replaced) goes back to Finance itself.
+  const hasLinkedBank = Boolean(snapshot && snapshot.configured && !editingKeys && snapshot.items.length > 0);
+  const pageHostId = useRef(activeHostId);
   useEffect(() => {
-    setShowAllCategories(false);
-  }, [selectedMonth]);
+    const hostChanged = pageHostId.current !== activeHostId;
+    pageHostId.current = activeHostId;
+    if (page !== "home" && (hostChanged || (!hasLinkedBank && !loading))) setPage("home");
+  }, [activeHostId, hasLinkedBank, loading, page, setPage]);
 
   useEffect(() => {
     if (busy !== "saving-keys") {
@@ -667,7 +690,7 @@ export function PhoneFinance({
     </div>
   );
 
-  const showTabbed = Boolean(snapshot && snapshot.configured && !editingKeys && snapshot.items.length > 0);
+  const showTabbed = hasLinkedBank;
 
   if (!showTabbed) {
     return (
@@ -836,44 +859,33 @@ export function PhoneFinance({
   const itemsById = new Map(snap.items.map((item) => [item.itemId, item]));
   const accountById = new Map(accounts.map((acc) => [acc.accountId, acc]));
 
-  const spendWindow =
-    snap.spendFromDate && snap.spendToDate
-      ? snap.spendFromDate === snap.spendToDate
-        ? formatShortIsoDate(snap.spendToDate)
-        : `${formatShortIsoDate(snap.spendFromDate)} to ${formatShortIsoDate(snap.spendToDate)}`
-      : "";
-
-  // Hosts that send `months` get a month-by-month view; older hosts keep the all-time view.
-  const monthView = Array.isArray(snap.months);
-  const monthKeys = monthView ? financeMonthKeys(transactions) : [];
+  // Months, newest first. The current month is always offered, even before its first purchase.
+  const currentMonth = todayIso.slice(0, 7);
+  const txMonthKeys = financeMonthKeys(transactions);
+  const monthKeys = txMonthKeys.includes(currentMonth)
+    ? txMonthKeys
+    : [currentMonth, ...txMonthKeys].sort().reverse();
+  const oldestMonth = txMonthKeys[txMonthKeys.length - 1] ?? currentMonth;
   // Track the month by key, not position, so a sync that adds a newer month keeps you where you were.
-  const selectedMonthIdx = selectedMonth ? monthKeys.indexOf(selectedMonth) : -1;
-  const shownMonthIdx = selectedMonthIdx >= 0 ? selectedMonthIdx : 0;
-  const shownMonth = monthKeys[shownMonthIdx];
-  const shownMonthSpend = shownMonth ? snap.months?.find((m) => m.month === shownMonth) : undefined;
-  const shownCategories = monthView ? (shownMonthSpend?.categories ?? []) : snap.categories;
-  const shownTotalSpent = monthView
-    ? (shownMonthSpend?.total ?? 0)
-    : snap.categories.reduce((sum, cat) => sum + cat.amount, 0);
+  const shownMonth = selectedMonth && monthKeys.includes(selectedMonth) ? selectedMonth : currentMonth;
   const spendCurrency = accounts[0]?.currency ?? transactions[0]?.currency ?? "USD";
+  // Hosts that send `months` supply the totals; for older hosts they are worked out here.
+  const monthSpend = (month: string) => {
+    const series = monthSpendSeries(transactions, month, todayIso);
+    const fromHost = Array.isArray(snap.months) ? snap.months.find((m) => m.month === month) : undefined;
+    const earlier = previousFinanceMonth(month);
+    return {
+      series,
+      total: fromHost?.total ?? series.total,
+      categories: fromHost?.categories ?? monthSpendCategories(transactions, month),
+      previous: earlier >= oldestMonth ? monthSpendSeries(transactions, earlier, todayIso) : null,
+    };
+  };
 
-  const monthTransactions = monthView && shownMonth
-    ? transactions.filter((tx) => tx.date.startsWith(`${shownMonth}-`))
-    : transactions;
+  const monthTransactions = transactions.filter((tx) => tx.date.startsWith(`${shownMonth}-`));
 
-  // Accounts grouped by type
-  const cashAccounts = accounts.filter((a) => financeAccountGroup(a) === "cash");
-  const owedAccounts = accounts.filter(isOwedAccount);
-  const cashTotal = cashAccounts.reduce((sum, a) => sum + (a.currentBalance ?? 0), 0);
-  const owedTotal = owedAccounts.reduce((sum, a) => sum + (a.currentBalance ?? 0), 0);
-  const cashCurrency = cashAccounts[0]?.currency ?? spendCurrency;
-  const owedCurrency = owedAccounts[0]?.currency ?? spendCurrency;
-  const cashDisplay = showBalances
-    ? (cashAccounts.length > 0 ? formatFinanceMoney(cashTotal, cashCurrency, true) : "—")
-    : MASKED_AMOUNT;
-  const owedDisplay = showBalances
-    ? (owedAccounts.length > 0 ? formatFinanceMoney(owedTotal, owedCurrency, true) : "—")
-    : MASKED_AMOUNT;
+  const worth = netWorthNow(accounts);
+  const worthSeries = netWorthSeries(snap.netWorthHistory, accounts, todayIso);
 
   // Transactions tab filters
   const activeAccountFilter = selectedAccountId && accountById.has(selectedAccountId) ? selectedAccountId : null;
@@ -922,17 +934,16 @@ export function PhoneFinance({
     setSelectedAccountId(null);
     setSearchQuery("");
     setActiveTab("transactions");
+    setPage("home");
   };
 
   const openAccountInTransactions = (accountId: string) => {
-    if (monthView && shownMonth) {
-      const hasInShownMonth = transactions.some(
-        (tx) => tx.accountId === accountId && tx.date.startsWith(`${shownMonth}-`),
-      );
-      if (!hasInShownMonth) {
-        const accountMonths = financeMonthKeys(transactions.filter((tx) => tx.accountId === accountId));
-        if (accountMonths[0]) setSelectedMonth(accountMonths[0]);
-      }
+    const hasInShownMonth = transactions.some(
+      (tx) => tx.accountId === accountId && tx.date.startsWith(`${shownMonth}-`),
+    );
+    if (!hasInShownMonth) {
+      const accountMonths = financeMonthKeys(transactions.filter((tx) => tx.accountId === accountId));
+      if (accountMonths[0]) setSelectedMonth(accountMonths[0]);
     }
     setSelectedAccountId(accountId);
     setSelectedCategory(null);
@@ -978,13 +989,42 @@ export function PhoneFinance({
     );
   };
 
-  const visibleCategories = showAllCategories ? shownCategories : shownCategories.slice(0, 4);
   const accountIdsWithAccounts = new Set(accounts.map((a) => a.itemId));
   const orphanItems = snap.items.filter((item) => !accountIdsWithAccounts.has(item.itemId));
   const hasNativeSignIn = Boolean(backend?.financeLinkComplete && getBankSignIn());
 
   return (
     <main className="ph-content ph-finance ph-fin-tabbed" inert={covered}>
+      {page === "net-worth" && (
+        <FinanceNetWorthPage
+          points={worthSeries.points}
+          fromHost={worthSeries.fromHost}
+          now={worth}
+          accounts={accounts}
+          currency={spendCurrency}
+          showBalances={showBalances}
+          todayIso={todayIso}
+        />
+      )}
+      {page === "spending" && (() => {
+        const shown = monthSpend(shownMonth);
+        return (
+          <FinanceSpendingPage
+            monthKeys={monthKeys}
+            current={shown.series}
+            previous={shown.previous}
+            total={shown.total}
+            categories={shown.categories}
+            currency={spendCurrency}
+            showBalances={showBalances}
+            onMonth={setSelectedMonth}
+            onPickMonth={() => setSheet({ kind: "pick", what: "month" })}
+            onCategory={openCategoryInTransactions}
+          />
+        );
+      })()}
+      {page === "home" && (
+      <>
       <div className="ph-fin-tabs">
         {machinePicker}
         <div className="ph-segment" role="radiogroup" aria-label="Finance sections">
@@ -1011,150 +1051,144 @@ export function PhoneFinance({
           </p>
         )}
 
-        {activeTab === "overview" && (
-          <>
-            <div className="ph-fin-intro-row">
-              <p className="ph-intro">
-                <span>
-                  Read-only via your Plaid Trial keys.{" "}
-                  {snap.lastSyncedAt ? `Synced ${formatSyncAge(snap.lastSyncedAt, nowMs)}` : "Not synced yet"}
+        {activeTab === "overview" && (() => {
+          const bankCount = snap.items.length;
+          const previousDay = worthSeries.points.length > 1 ? worthSeries.points[worthSeries.points.length - 2] : null;
+          const lastDay = worthSeries.points[worthSeries.points.length - 1];
+          const worthChange = previousDay ? worth.netWorth - previousDay.netWorth : 0;
+          const since = previousDay ? (lastDay.date === todayIso ? "yesterday" : formatShortIsoDate(previousDay.date)) : "";
+          const hasInvestments = accounts.some((a) => !isOwedAccount(a) && financeAccountGroup(a) === "investment");
+          const hasOther = accounts.some((a) => !isOwedAccount(a) && financeAccountGroup(a) === "other");
+          const worthStats = [
+            { label: "Cash", value: formatFinanceMoney(worth.cash, spendCurrency, showBalances) },
+            ...(hasInvestments ? [{ label: "Investments", value: formatFinanceMoney(worth.investments, spendCurrency, showBalances) }] : []),
+            ...(hasOther ? [{ label: "Other", value: formatFinanceMoney(worth.other, spendCurrency, showBalances) }] : []),
+            { label: "Owed", value: formatOwed(worth.owed, spendCurrency, showBalances) },
+          ];
+
+          const thisMonth = monthSpend(currentMonth);
+          const lastMonth = thisMonth.previous;
+          const pace = lastMonth ? compareSpend(thisMonth.series, lastMonth) : null;
+          const monthWord = formatFinanceMonth(currentMonth).split(" ")[0];
+          const lastMonthWord = lastMonth ? formatFinanceMonth(lastMonth.month).split(" ")[0] : "";
+          const lastShort = lastMonth ? formatShortIsoDate(`${lastMonth.month}-01`).split(" ")[0] : "";
+          const daysLeft = thisMonth.series.daysInMonth - thisMonth.series.through;
+          const showPace = Boolean(pace && lastMonth && lastMonth.total > 0);
+          const paceShare = showPace && lastMonth ? thisMonth.total / lastMonth.total : 0;
+          const tickShare = showPace && lastMonth && pace ? pace.compared / lastMonth.total : 0;
+          const percentWords = (share: number) => `${Math.round(share * 100)}%`;
+
+          return (
+            <>
+              <div className="ph-fin-intro-row">
+                <p className="ph-intro">
+                  <span>
+                    {snap.lastSyncedAt ? `Synced ${formatSyncAge(snap.lastSyncedAt, nowMs)}` : "Not synced yet"}
+                    {" · "}
+                    {bankCount} {bankCount === 1 ? "bank" : "banks"}
+                  </span>
+                </p>
+                <button
+                  type="button"
+                  className="ph-fin-sync-btn"
+                  disabled={Boolean(busy) || !activeOnline}
+                  aria-label="Sync accounts and purchases"
+                  onClick={() => void syncAll()}
+                >
+                  <RefreshCw size={14} />
+                  <span>{busy === "syncing" ? "Syncing…" : "Sync"}</span>
+                </button>
+              </div>
+
+              <button type="button" className="ph-fin-total-card" data-fin-card="net-worth" onClick={() => setPage("net-worth")}>
+                <span className="ph-fin-tc-head">
+                  <span className="ph-fin-tc-icon ph-fin-tc-mint"><Coins size={19} /></span>
+                  <span className="ph-fin-tc-label">Net worth</span>
+                  <ChevronRight size={16} />
                 </span>
-              </p>
+                <span className="ph-fin-tc-value ph-fin-amt">{formatFinanceMoney(worth.netWorth, spendCurrency, showBalances)}</span>
+                <span className="ph-fin-tc-note">
+                  {previousDay && showBalances ? (
+                    <>
+                      <b className={worthChange < 0 ? undefined : "ph-fin-up"}>
+                        {formatChange(worthChange, previousDay.netWorth, spendCurrency)}
+                      </b>{" "}
+                      since {since}
+                    </>
+                  ) : (
+                    `Across ${accounts.length} ${accounts.length === 1 ? "account" : "accounts"}`
+                  )}
+                </span>
+                <span className="ph-fin-tc-foot ph-fin-tc-stats">
+                  {worthStats.map((stat) => (
+                    <span key={stat.label}>
+                      <small>{stat.label}</small>
+                      <b className="ph-fin-amt">{stat.value}</b>
+                    </span>
+                  ))}
+                </span>
+              </button>
+
               <button
                 type="button"
-                className="ph-fin-sync-btn"
-                disabled={Boolean(busy) || !activeOnline}
-                aria-label="Sync accounts and purchases"
-                onClick={() => void syncAll()}
+                className="ph-fin-total-card ph-fin-total-second"
+                data-fin-card="spending"
+                onClick={() => {
+                  setSelectedMonth(null);
+                  setPage("spending");
+                }}
               >
-                <RefreshCw size={14} />
-                <span>{busy === "syncing" ? "Syncing…" : "Sync"}</span>
-              </button>
-            </div>
-
-            <button
-              type="button"
-              className="ph-card ph-fin-totals"
-              onClick={() => setActiveTab("accounts")}
-            >
-              <span>
-                <small>Cash</small>
-                <b className="ph-fin-amt">{cashDisplay}</b>
-              </span>
-              <span>
-                <small>Owed</small>
-                <b className="ph-fin-amt">{owedDisplay}</b>
-              </span>
-              <ChevronRight size={16} />
-            </button>
-
-            <div className="ph-section">
-              Spending{!monthView && spendWindow ? ` · ${spendWindow}` : ""}
-            </div>
-            <div className="ph-card ph-fin-spend">
-              {monthView && shownMonth && (
-                <div className="ph-fin-month" role="group" aria-label="Month">
-                  <button
-                    type="button"
-                    className="ph-icon"
-                    aria-label="Previous month"
-                    disabled={shownMonthIdx >= monthKeys.length - 1}
-                    onClick={() => setSelectedMonth(monthKeys[shownMonthIdx + 1] ?? null)}
-                  >
-                    <ChevronLeft size={22} />
-                  </button>
-                  <button
-                    type="button"
-                    className="ph-fin-month-name"
-                    onClick={() => setSheet({ kind: "pick", what: "month" })}
-                  >
-                    {formatFinanceMonth(shownMonth)}
-                    <ChevronDown size={16} />
-                  </button>
-                  <button
-                    type="button"
-                    className="ph-icon"
-                    aria-label="Next month"
-                    disabled={shownMonthIdx === 0}
-                    onClick={() => setSelectedMonth(monthKeys[shownMonthIdx - 1] ?? null)}
-                  >
-                    <ChevronRight size={22} />
-                  </button>
-                </div>
-              )}
-
-              <p className="ph-fin-spent">
-                <b className="ph-fin-amt">{formatFinanceMoney(shownTotalSpent, spendCurrency, showBalances)}</b> spent
-              </p>
-
-              {shownCategories.length > 0 ? (
-                <>
-                  <span className="ph-fin-split" aria-hidden="true">
-                    {shownCategories.map((cat, idx) => (
-                      <i
-                        key={cat.category}
-                        style={{ flexGrow: Math.max(0.01, cat.amount), background: categoryColor(idx) }}
-                      />
-                    ))}
-                  </span>
-                  <div className="ph-fin-cats">
-                    {visibleCategories.map((cat, idx) => (
-                      <button
-                        key={cat.category}
-                        type="button"
-                        className="ph-fin-cat"
-                        onClick={() => openCategoryInTransactions(cat.category)}
-                      >
-                        <i style={{ background: categoryColor(idx) }} />
-                        <span className="ph-grow">{cat.category}</span>
-                        <b className="ph-fin-amt">{formatFinanceMoney(cat.amount, spendCurrency, showBalances)}</b>
-                        <ChevronRight size={16} />
-                      </button>
-                    ))}
-                  </div>
-                  {shownCategories.length > 4 && (
-                    <button
-                      type="button"
-                      className="ph-fin-more"
-                      onClick={() => setShowAllCategories((v) => !v)}
-                    >
-                      {showAllCategories ? "Show fewer" : `Show all ${shownCategories.length}`}
-                    </button>
+                <span className="ph-fin-tc-head">
+                  <span className="ph-fin-tc-icon ph-fin-tc-cyan"><CreditCard size={19} /></span>
+                  <span className="ph-fin-tc-label">Spending <small>in {monthWord}</small></span>
+                  <ChevronRight size={16} />
+                </span>
+                <span className="ph-fin-tc-value ph-fin-amt">{formatFinanceMoney(thisMonth.total, spendCurrency, showBalances)}</span>
+                <span className="ph-fin-tc-note">
+                  {pace && pace.percent !== null && pace.change !== 0 ? (
+                    <>
+                      <b>{pace.percent.toFixed(1)}% {pace.change > 0 ? "more" : "less"}</b> than this time last month
+                    </>
+                  ) : pace && pace.change === 0 && pace.compared > 0 ? (
+                    "Same as this time last month"
+                  ) : pace && pace.change > 0 ? (
+                    "Nothing spent by this time last month"
+                  ) : transactions.length === 0 ? (
+                    "No purchases synced yet"
+                  ) : (
+                    "Nothing from last month to compare"
                   )}
-                </>
-              ) : (
-                <p className="ph-sheet-text ph-fin-empty-spend">
-                  {transactions.length === 0
-                    ? "No purchases synced yet. Tap Sync once Plaid finishes preparing initial purchases."
-                    : "No spending recorded for this month."}
-                </p>
-              )}
-            </div>
-
-            {monthTransactions.length > 0 && (
-              <>
-                <div className="ph-section">
-                  Latest
-                  <button
-                    type="button"
-                    className="ph-section-action"
-                    onClick={() => {
-                      setSelectedCategory(null);
-                      setSelectedAccountId(null);
-                      setSearchQuery("");
-                      setActiveTab("transactions");
-                    }}
-                  >
-                    See all
-                  </button>
-                </div>
-                <div className="ph-list">
-                  {monthTransactions.slice(0, 4).map((tx) => renderTxRow(tx, true))}
-                </div>
-              </>
-            )}
-          </>
-        )}
+                </span>
+                <span className="ph-fin-tc-foot">
+                  {showPace && lastMonth && pace && (
+                    <span className="ph-fin-pace" aria-hidden="true">
+                      <span className="ph-fin-pace-tick-label" style={{ left: `${Math.min(88, Math.max(12, tickShare * 100))}%` }}>
+                        {lastShort} {pace.compareDay}
+                        {showBalances ? ` · ${formatFinanceMoney(pace.compared, spendCurrency, true)}` : ""}
+                      </span>
+                      <span className="ph-fin-pace-track">
+                        <span className="ph-fin-pace-fill" style={{ width: `${Math.min(100, paceShare * 100)}%` }} />
+                        <span className="ph-fin-pace-tick" style={{ left: `${Math.min(100, tickShare * 100)}%` }} />
+                      </span>
+                    </span>
+                  )}
+                  <span className="ph-fin-pace-words">
+                    {showPace && lastMonth ? (
+                      <span>
+                        <b>{percentWords(paceShare)}</b> of {lastMonthWord}’s {formatFinanceMoney(lastMonth.total, spendCurrency, showBalances)}
+                      </span>
+                    ) : (
+                      <span>Day {thisMonth.series.through} of {thisMonth.series.daysInMonth}</span>
+                    )}
+                    <span>
+                      <b>{daysLeft}</b> {daysLeft === 1 ? "day" : "days"} left
+                    </span>
+                  </span>
+                </span>
+              </button>
+            </>
+          );
+        })()}
 
         {activeTab === "accounts" && (
           <>
@@ -1288,7 +1322,7 @@ export function PhoneFinance({
             </form>
 
             <div className="ph-fin-chips">
-              {monthView && shownMonth && (
+              {(
                 <button
                   type="button"
                   className="ph-fin-sync-btn ph-fin-chip"
@@ -1357,6 +1391,8 @@ export function PhoneFinance({
           </>
         )}
       </div>
+      </>
+      )}
 
       {sheet?.kind === "account" && (() => {
         const acc = accountById.get(sheet.account.accountId) ?? sheet.account;

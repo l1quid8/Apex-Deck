@@ -478,6 +478,14 @@ export interface FinanceCategorySpend {
   amount: number;
   count: number;
 }
+/** One day of net worth (cash + investments − owed). */
+export interface FinanceNetWorthDay {
+  /** `YYYY-MM-DD` */
+  date: string;
+  netWorth: number;
+  /** True when worked out backwards from transactions, false when saved from real balances that day. */
+  estimated: boolean;
+}
 export interface FinanceSnapshot {
   configured: boolean;
   keySource: FinanceKeySource;
@@ -493,6 +501,8 @@ export interface FinanceSnapshot {
   spendToDate?: string | null;
   /** Newest month first. Missing from hosts older than the month view. */
   months?: FinanceMonthSpend[];
+  /** One entry per day, oldest first, no gaps. Missing from hosts older than the net-worth page. */
+  netWorthHistory?: FinanceNetWorthDay[];
 }
 export interface FinanceLinkSession {
   linkToken?: string | null;

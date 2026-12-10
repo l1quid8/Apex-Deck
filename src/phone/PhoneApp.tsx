@@ -186,7 +186,7 @@ import { PhoneResets } from "./PhoneResets";
 import { resolveMessage, type MergedHit, type MessageTarget } from "../globalSearch";
 import { PhoneMore } from "./PhoneMore";
 import { PhoneUsage } from "./PhoneUsage";
-import { PhoneFinance } from "./PhoneFinance";
+import { PhoneFinance, type FinancePage } from "./PhoneFinance";
 import { placeToRestore, type ReadingPlace } from "./readingPlace";
 import { agentLabel, copiesUnderOriginals, copyOriginalId } from "../copyNames";
 
@@ -551,8 +551,12 @@ export function PhoneApp() {
   });
   const [tab, setTab] = useState<Tab>(() => scanAtLaunch ? "machines" : startsOnAlfred && machines.length > 0 ? "alfred" : "threads");
   const [showFinanceBalances, setShowFinanceBalances] = useState(false);
+  const [financePage, setFinancePage] = useState<FinancePage>("home");
   useEffect(() => {
-    if (tab !== "finance") setShowFinanceBalances(false);
+    if (tab !== "finance") {
+      setShowFinanceBalances(false);
+      setFinancePage("home");
+    }
   }, [tab]);
   const toggleAlfredStartScreen = () => {
     try {
@@ -3497,6 +3501,8 @@ export function PhoneApp() {
               ? <BackButton label="Code" onClick={() => setTerminalHomeSignal((n) => n + 1)} />
               : tab === "tasks"
               ? <><BackButton label={tasksReturn.current === "alfred" ? alfredName : "More"} onClick={() => setTab(tasksReturn.current)} /><h1 className="ph-head-title">{tabName(tab)}</h1></>
+              : tab === "finance" && financePage !== "home"
+              ? <><BackButton label="Finance" onClick={() => setFinancePage("home")} /><h1 className="ph-head-title">{financePage === "net-worth" ? "Net worth" : "Spending"}</h1></>
               : tab === "agents" || tab === "library" || tab === "code" || tab === "usage" || tab === "finance"
               ? <><BackButton label="More" onClick={() => setTab("more")} /><h1 className="ph-head-title">{tabName(tab)}</h1></>
               : <h1 className="ph-large"><img className="ph-mark" src="/branding/mark.svg" alt="" width="26" height="26" />{tabName(tab)}</h1>}
@@ -3808,7 +3814,7 @@ export function PhoneApp() {
         ) : tab === "usage" ? (
           <PhoneUsage hosts={hosts} links={links} covered={covered} />
         ) : tab === "finance" ? (
-          <PhoneFinance hosts={hosts} links={links} covered={covered} showBalances={showFinanceBalances}
+          <PhoneFinance hosts={hosts} links={links} covered={covered} showBalances={showFinanceBalances} page={financePage} onPageChange={setFinancePage}
             onAskAgent={(hostId, prompt) => { void askAgentFromFinance(hostId, prompt).catch((error) => setNotice(words(error))); }} />
         ) : tab === "settings" ? (
           <main className="ph-content" inert={covered}>
