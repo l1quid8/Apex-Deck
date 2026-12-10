@@ -1,0 +1,48 @@
+{
+  "name": "Finance — Overview, Net worth & Spending",
+  "pages": [
+    { "id": "finance-charts", "name": "Finance charts v1" }
+  ],
+  "artboards": [
+    {
+      "id": "fc-1-overview",
+      "file": "01-Overview.dc.html",
+      "page": "finance-charts",
+      "x": 0,
+      "y": 0,
+      "w": 402,
+      "h": 874,
+      "interactive": true
+    },
+    {
+      "id": "fc-2-net-worth",
+      "file": "02-Net-Worth.dc.html",
+      "page": "finance-charts",
+      "x": 462,
+      "y": 0,
+      "w": 402,
+      "h": 874,
+      "interactive": true
+    },
+    {
+      "id": "fc-3-spending",
+      "file": "03-Spending.dc.html",
+      "page": "finance-charts",
+      "x": 924,
+      "y": 0,
+      "w": 402,
+      "h": 874,
+      "interactive": true
+    },
+    {
+      "id": "fc-4-accounts",
+      "file": "04-Accounts.dc.html",
+      "page": "finance-charts",
+      "x": 1386,
+      "y": 0,
+      "w": 402,
+      "h": 874,
+      "interactive": true
+    }
+  ]
+}
