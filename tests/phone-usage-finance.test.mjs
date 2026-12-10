@@ -257,16 +257,23 @@ const uiFixture = `<div id="root"></div><script type="module">
     ],
   };
 
+  // A fixed "today" (Dec 9, 2026) so the month in progress and its pace do not move with the real clock.
+  const FIN_NOW = new Date(2026, 11, 9, 12).getTime();
+  const netWorthHistory = Array.from({ length: 40 }, (_, i) => {
+    const date = new Date(Date.UTC(2026, 11, 9 - (39 - i))).toISOString().slice(0, 10);
+    return { date, netWorth: i === 39 ? -535.75 : i === 38 ? -500 : -900 + i * 10, estimated: date < '2026-12-01' };
+  });
   let financeState = {
+    netWorthHistory,
     configured: true,
     keySource: 'saved',
     clientIdHint: '••••899a',
     lifetimeSlotsUsed: 1,
     trialSlotLimit: 10,
-    lastSyncedAt: Date.now() - 240000,
+    lastSyncedAt: FIN_NOW - 240000,
     spendFromDate: '2026-12-01',
     spendToDate: '2026-12-05',
-    items: [{ itemId: 'item-1', institutionId: 'ins_1', institutionName: 'Example Bank', linkedAt: Date.now() - 86400000, lastSyncedAt: Date.now() - 240000 }],
+    items: [{ itemId: 'item-1', institutionId: 'ins_1', institutionName: 'Example Bank', linkedAt: FIN_NOW - 86400000, lastSyncedAt: FIN_NOW - 240000 }],
     accounts: [
       { accountId: 'acc-1', itemId: 'item-1', institutionName: 'Example Bank', name: 'Travel Card', mask: '4242', kind: 'credit', subtype: 'credit card', currentBalance: 410.25, limit: 5000, currency: 'USD' },
       { accountId: 'acc-2', itemId: 'item-1', institutionName: 'Example Bank', name: 'Dining Card', mask: '8899', kind: 'credit', subtype: 'credit card', currentBalance: 125.50, limit: 3000, currency: 'USD' },
@@ -277,13 +284,14 @@ const uiFixture = `<div id="root"></div><script type="module">
     ],
     months: [
       { month: '2026-12', total: 226.50, categories: [{ category: 'Medical', amount: 210.00, count: 1 }, { category: 'Food and drink', amount: 16.50, count: 1 }] },
-      { month: '2026-11', total: 42.00, categories: [{ category: 'Entertainment', amount: 42.00, count: 1 }] },
+      { month: '2026-11', total: 142.00, categories: [{ category: 'Groceries', amount: 100.00, count: 1 }, { category: 'Entertainment', amount: 42.00, count: 1 }] },
     ],
     transactions: [
       { transactionId: 'tx-1', itemId: 'item-1', accountId: 'acc-1', name: 'COFFEE ROASTERS #104', merchantName: 'Coffee Roasters', amount: 16.50, currency: 'USD', date: '2026-12-05', pending: false, category: 'Food and drink' },
       { transactionId: 'tx-2', itemId: 'item-1', accountId: 'acc-2', name: 'City Clinic', merchantName: 'City Clinic', amount: 210.00, currency: 'USD', date: '2026-12-04', pending: false, category: 'Medical' },
       { transactionId: 'tx-3', itemId: 'item-1', accountId: 'acc-1', name: 'Hardware Depot refund', merchantName: 'Hardware Depot refund', amount: -18.61, currency: 'USD', date: '2026-12-03', pending: false, category: 'Shopping' },
       { transactionId: 'tx-nov-film', itemId: 'item-1', accountId: 'acc-1', name: 'Film Club', amount: 42.00, currency: 'USD', date: '2026-11-20', pending: false, category: 'Entertainment' },
+      { transactionId: 'tx-nov-market', itemId: 'item-1', accountId: 'acc-2', name: 'Corner Market', amount: 100.00, currency: 'USD', date: '2026-11-03', pending: false, category: 'Groceries' },
       { transactionId: 'tx-nov-return', itemId: 'item-1', accountId: 'acc-1', name: 'Returned card payment', amount: 1234.56, currency: 'USD', date: '2026-11-10', pending: false, category: 'Loan payments', reversed: true },
       { transactionId: 'tx-nov-pay', itemId: 'item-1', accountId: 'acc-1', name: 'Autopay payment', amount: -1234.56, currency: 'USD', date: '2026-11-05', pending: false, category: 'Loan payments', reversed: true },
     ],
@@ -378,18 +386,23 @@ const uiFixture = `<div id="root"></div><script type="module">
   function Harness() {
     const [screen, setScreen] = useState('more');
     const [showBalances, setShowBalances] = useState(false);
+    // Same as PhoneApp: the app owns the Finance page so the top bar can say "Back to Finance".
+    const [financePage, setFinancePage] = useState('home');
+    const onChartPage = screen === 'finance' && financePage !== 'home';
     const [mountRaceCard, setMountRaceCard] = useState(true);
     window.triggerUnmountRace = () => {
       setMountRaceCard(false);
       setTimeout(() => resolveDelayedSub && resolveDelayedSub(), 20);
     };
-    window.go = (next) => { if (next !== 'finance') setShowBalances(false); setScreen(next); };
+    window.go = (next) => { if (next !== 'finance') { setShowBalances(false); setFinancePage('home'); } setScreen(next); };
     return React.createElement('div', { className: 'ph-app' },
       React.createElement('div', { className: 'phone-frame' },
         mountRaceCard && React.createElement('div', { hidden: true }, React.createElement(PlaidSettingsCard, { backend: raceBackend, highlight: false })),
         screen !== 'more' && React.createElement('header', { className: 'ph-head' },
-          React.createElement('button', { type: 'button', className: 'ph-back', onClick: () => window.go('more') }, '‹ More'),
-          React.createElement('h1', { className: 'ph-head-title' }, screen === 'finance' ? 'Finance' : 'Usage'),
+          onChartPage
+            ? React.createElement('button', { type: 'button', className: 'ph-back', onClick: () => setFinancePage('home') }, '‹ Finance')
+            : React.createElement('button', { type: 'button', className: 'ph-back', onClick: () => window.go('more') }, '‹ More'),
+          React.createElement('h1', { className: 'ph-head-title' }, onChartPage ? (financePage === 'net-worth' ? 'Net worth' : 'Spending') : screen === 'finance' ? 'Finance' : 'Usage'),
           screen === 'finance' && React.createElement('button', {
             type: 'button',
             className: 'ph-icon ph-fin-toggle',
@@ -406,6 +419,9 @@ const uiFixture = `<div id="root"></div><script type="module">
               hosts: [host],
               covered: false,
               showBalances,
+              page: financePage,
+              onPageChange: setFinancePage,
+              nowMs: FIN_NOW,
               slowHintMs: 40,
               rpcTimeoutMs: 180,
               onAskAgent: (hostId, draft) => window.agentDrafts.push({ hostId, draft }),
@@ -469,15 +485,44 @@ async function uiScenario(url) {
     await run(() => document.querySelector('.ph-back').click());
     await wait(() => document.querySelectorAll('.ph-more-tile').length === 7, 'back to More');
     await run(() => [...document.querySelectorAll('.ph-more-tile')].find((t) => t.querySelector('strong').textContent === 'Finance').click());
-    await wait(() => document.querySelector('.ph-fin-tabs') && document.body.innerText.includes('Coffee Roasters'), 'Finance Overview screen');
+    await wait(() => document.querySelector('.ph-fin-tabs') && document.querySelector('[data-fin-card="spending"]'), 'Finance Overview screen');
+    const tab = async (name) => {
+      await win.webContents.executeJavaScript(`[...document.querySelectorAll('.ph-fin-tabs [role="radio"]')].find((b) => b.textContent === ${JSON.stringify(name)}).click()`);
+      await win.webContents.executeJavaScript(`new Promise((r) => requestAnimationFrame(() => r(true)))`);
+    };
+    const card = (name) => win.webContents.executeJavaScript(`document.querySelector('[data-fin-card="${name}"]').click()`);
+    const slider = () => run(() => {
+      const plot = document.querySelector('.ph-fin-plot');
+      return { now: Number(plot.getAttribute('aria-valuenow')), max: Number(plot.getAttribute('aria-valuemax')), text: plot.getAttribute('aria-valuetext') };
+    });
+    const key = (name) => win.webContents.executeJavaScript(`document.querySelector('.ph-fin-plot').dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(name)}, bubbles: true }))`);
 
+    // Overview is two cards and nothing else: no chart, no category list, no purchases.
+    assert.equal(await run(() => document.querySelectorAll('.ph-fin-total-card').length), 2, 'Overview shows exactly two cards');
+    assert.equal(await run(() => document.querySelectorAll('.ph-fin-body svg.ph-fin-series, .ph-fin-plot, .ph-fin-cat, .ph-fin-tx').length), 0, 'no chart, categories or purchases on Overview');
     const maskedBody = await run(() => document.body.innerText);
     assert.equal(maskedBody.includes('$'), false, 'zero dollar amounts exposed before tapping eye toggle');
     assert.ok(maskedBody.includes('••••'), 'amounts masked as •••• by default');
-    assert.ok(maskedBody.includes('Synced '), 'synced timestamp shown');
+    assert.ok(maskedBody.includes('Synced 4m ago · 1 bank'), 'synced line shown');
     assert.equal(await run(() => document.querySelectorAll('.ph-fin-in').length), 0, 'masked mode does not leak green money-in color');
 
+    // Both chart pages keep every dollar amount hidden while balances are hidden.
+    await card('net-worth');
+    await wait(() => document.querySelector('[data-fin-page="net-worth"]'), 'Net worth page (masked)');
+    assert.equal(await run(() => document.body.innerText.includes('$')), false, 'masked Net worth page shows no dollar amount');
+    assert.equal((await slider()).text.includes('$'), false, 'masked Net worth chart reads out no amount');
+    await run(() => document.querySelector('.ph-back').click());
+    await wait(() => document.querySelector('.ph-fin-tabs'), 'back to Finance from masked Net worth');
+    await card('spending');
+    await wait(() => document.querySelector('[data-fin-page="spending"]'), 'Spending page (masked)');
+    assert.equal(await run(() => document.body.innerText.includes('$')), false, 'masked Spending page shows no dollar amount');
+    assert.equal((await slider()).text.includes('$'), false, 'masked Spending chart reads out no amount');
+    await run(() => document.querySelector('.ph-back').click());
+    await wait(() => document.querySelector('.ph-fin-tabs'), 'back to Finance from masked Spending');
+
     // Open a refund's detail sheet while balances are hidden: must not leak "received" or money-in color
+    await tab('Transactions');
+    await wait(() => document.body.innerText.includes('Hardware Depot refund'), 'Transactions tab');
     await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Hardware Depot refund')).click());
     await wait(() => document.querySelector('.ph-sheet'), 'refund sheet in masked mode');
     const maskedRefundSheet = await run(() => document.querySelector('.ph-sheet').innerText);
@@ -491,26 +536,135 @@ async function uiScenario(url) {
 
     // Toggle eye button ON
     await run(() => document.querySelector('.ph-fin-toggle').click());
-    await wait(() => document.body.innerText.includes('$535.75') && document.body.innerText.includes('$226.50') && document.body.innerText.includes('$16.50'), 'Overview amounts revealed');
-    assert.ok(await run(() => document.querySelector('.ph-fin-in')?.innerText.includes('+$18.61')), 'refund shown in green with +');
+    await wait(() => document.querySelector('.ph-fin-in')?.innerText.includes('+$18.61'), 'refund shown in green with +');
     await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Hardware Depot refund')).click());
     await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('+$18.61'), 'refund sheet in revealed mode');
     assert.match(await run(() => document.querySelector('.ph-sheet').innerText), /\+\$18\.61 received/, 'refund sheet shows "received" once balances are revealed');
     await run(() => document.querySelector('.ph-sheet [aria-label="Close"]').click());
     await wait(() => !document.querySelector('.ph-sheet'), 'revealed refund sheet closed');
 
-    // Month stepper on Overview Spending card: newest month first, step back to November, step forward again
-    assert.match(await run(() => document.querySelector('.ph-fin-spend').innerText), /December 2026[\s\S]*\$226\.50 spent/);
-    assert.equal(await run(() => document.body.innerText.includes('Film Club')), false, 'November purchases hidden while December is shown');
+    // Overview cards, revealed: net worth with its split, spending with its pace against last month.
+    await tab('Overview');
+    await wait(() => document.querySelector('[data-fin-card="net-worth"]')?.innerText.includes('$535.75'), 'Overview amounts revealed');
+    const worthCard = await run(() => document.querySelector('[data-fin-card="net-worth"]').innerText.replace(/\s+/g, ' '));
+    assert.match(worthCard, /Net worth -\$535\.75 −\$35\.75 \(−7\.15%\) since yesterday Cash \$0\.00 Owed −\$535\.75/);
+    const spendCard = await run(() => document.querySelector('[data-fin-card="spending"]').innerText.replace(/\s+/g, ' '));
+    assert.match(spendCard, /Spending in December \$226\.50 126\.5% more than this time last month Nov 9 · \$100\.00 160% of November’s \$142\.00 22 days left/);
+    assert.deepEqual(
+      await run(() => [document.querySelector('.ph-fin-pace-fill').style.width, document.querySelector('.ph-fin-pace-tick').style.left.slice(0, 5)]),
+      ['100%', '70.42'],
+      'pace fill is capped at the whole track; the tick sits at last month on the same day',
+    );
+
+    // Net worth card opens a full page: Back says Finance, the Overview tabs are gone.
+    await card('net-worth');
+    await wait(() => document.querySelector('[data-fin-page="net-worth"]'), 'Net worth page');
+    assert.deepEqual(
+      await run(() => [document.querySelector('.ph-back').textContent, document.querySelector('.ph-head-title').textContent, Boolean(document.querySelector('.ph-fin-tabs')), Boolean(document.querySelector('.ph-sheet'))]),
+      ['‹ Finance', 'Net worth', false, false],
+      'Net worth is a page of its own, not a sheet over Overview',
+    );
+    const worthPage = await run(() => document.body.innerText.replace(/\s+/g, ' '));
+    assert.match(worthPage, /As of Dec 9 · USD -\$535\.75 −\$35\.75 \(−7\.15%\) since yesterday/);
+    assert.match(worthPage, /Dec 9 · Recorded -\$535\.75/);
+    assert.match(worthPage, /Recorded daily since Dec 1 Estimated from your transactions/);
+    assert.match(worthPage, /Breakdown · Dec 9 Debt −\$535\.75 Travel Card ••4242 −\$410\.25 Dining Card ••8899 −\$125\.50/);
+    assert.deepEqual(
+      await run(() => [...document.querySelectorAll('.ph-fin-ranges button')].map((b) => [b.textContent, b.getAttribute('aria-pressed'), b.disabled])),
+      [['1W', 'false', false], ['1M', 'true', false], ['3M', 'false', false], ['MAX', 'false', true]],
+      '40 days of history: MAX would repeat 3M, so it is not offered',
+    );
+    assert.deepEqual(await slider(), { now: 30, max: 30, text: 'Dec 9, -$535.75, recorded' });
+    const pathLengths = () => run(() => ['.ph-fin-plot .ph-fin-line-estimated', '.ph-fin-plot .ph-fin-line-recorded'].map((q) => (document.querySelector(q).getAttribute('d').match(/M/g) || []).length));
+    assert.deepEqual(await pathLengths(), [22, 8], '1 month: 22 dashed day-to-day stretches up to Dec 1, then 8 solid ones');
+    await key('Home');
+    assert.deepEqual(await slider(), { now: 0, max: 30, text: 'Nov 9, -$810.00, estimated' });
+    assert.equal(await run(() => document.querySelector('.ph-fin-point').hasAttribute('data-estimated')), true, 'marker turns grey on an estimated day');
+    await key('ArrowLeft');
+    assert.equal((await slider()).now, 0, 'cannot step before the first day shown');
+    // Drag: a press three quarters of the way across lands on the matching day.
+    await run(() => {
+      const plot = document.querySelector('.ph-fin-plot');
+      const rect = plot.getBoundingClientRect();
+      const at = (type, share) => plot.dispatchEvent(new PointerEvent(type, { pointerId: 7, button: 0, clientX: rect.left + rect.width * share, clientY: rect.top + 20, bubbles: true }));
+      at('pointerdown', 0.25);
+      at('pointermove', 0.75);
+      at('pointerup', 0.75);
+    });
+    const dragged = await slider();
+    assert.ok(dragged.now >= 22 && dragged.now <= 23, `drag to three quarters selects day ${dragged.now} of 30`);
+    await run(() => [...document.querySelectorAll('.ph-fin-ranges button')].find((b) => b.textContent === '1W').click());
+    await wait(() => document.querySelector('.ph-fin-plot').getAttribute('aria-valuemax') === '7', '1 week range');
+    assert.deepEqual(await pathLengths(), [0, 7], '1 week is all recorded days: no dashed line');
+    assert.equal(await run(() => document.body.innerText.includes('Estimated from your transactions')), false, 'no estimate legend when nothing shown is estimated');
+    assert.equal(await run(() => document.querySelector('.ph-fin-xaxis-ends').innerText.replace(/\s+/g, ' ')), 'Dec 2 Dec 9');
+    await run(() => [...document.querySelectorAll('.ph-fin-ranges button')].find((b) => b.textContent === '3M').click());
+    await wait(() => document.querySelector('.ph-fin-plot').getAttribute('aria-valuemax') === '39', '3 month range shows all 40 days');
+    await run(() => document.querySelector('.ph-back').click());
+    await wait(() => document.querySelector('.ph-fin-tabs') && document.querySelector('.ph-head-title').textContent === 'Finance', 'Back returns to Finance Overview');
+
+    // Spending card opens the Spending page: December so far against all of November.
+    await card('spending');
+    await wait(() => document.querySelector('[data-fin-page="spending"]'), 'Spending page');
+    assert.deepEqual(
+      await run(() => [document.querySelector('.ph-back').textContent, document.querySelector('.ph-head-title').textContent, Boolean(document.querySelector('.ph-fin-tabs'))]),
+      ['‹ Finance', 'Spending', false],
+    );
+    const spendPage = await run(() => document.body.innerText.replace(/\s+/g, ' '));
+    assert.match(spendPage, /December 2026 \$226\.50 spent so far \$126\.50 more than Nov 1–9 \(\+126\.5%\)/);
+    assert.match(spendPage, /Dec 9 \$226\.50 Nov 9 \$100\.00/);
+    assert.equal(spendPage.includes('Film Club'), false, 'no purchase list on the Spending page');
     assert.equal(await run(() => document.querySelector('[aria-label="Next month"]').disabled), true, 'cannot step past the newest month');
+    assert.deepEqual(await slider(), { now: 9, max: 31, text: 'Day 9. Dec 9: $226.50. Nov 9: $100.00.' });
+    assert.deepEqual(
+      await run(() => ['.ph-fin-plot .ph-fin-line-current', '.ph-fin-plot .ph-fin-line-previous'].map((q) => document.querySelector(q).getAttribute('points').split(' ').length)),
+      [9, 30],
+      'December is drawn through today, November for the whole month',
+    );
+    assert.equal(await run(() => document.querySelector('.ph-fin-today-tag')?.textContent), 'Today');
+    await key('ArrowRight');
+    assert.deepEqual(await slider(), { now: 10, max: 31, text: 'Day 10. Dec 10: no data yet. Nov 10: $100.00.' });
+    assert.match(await run(() => document.querySelector('.ph-fin-readout-pair').innerText.replace(/\s+/g, ' ')), /Dec 10 No data yet Nov 10 \$100\.00/);
+    await key('End');
+    assert.deepEqual(await slider(), { now: 31, max: 31, text: 'Day 31. Dec 31: no data yet. Nov 30: $142.00.' });
+    await key('Home');
+    await key('PageUp');
+    assert.deepEqual(await slider(), { now: 8, max: 31, text: 'Day 8. Dec 8: $226.50. Nov 8: $100.00.' });
+    await run(() => {
+      const plot = document.querySelector('.ph-fin-plot');
+      const rect = plot.getBoundingClientRect();
+      plot.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 9, button: 0, clientX: rect.left + rect.width * 0.12, clientY: rect.top + 20, bubbles: true }));
+      plot.dispatchEvent(new PointerEvent('pointerup', { pointerId: 9, button: 0, clientX: rect.left + rect.width * 0.12, clientY: rect.top + 20, bubbles: true }));
+    });
+    assert.deepEqual(await slider(), { now: 4, max: 31, text: 'Day 4. Dec 4: $210.00. Nov 4: $100.00.' }, 'a tap about an eighth of the way across reads day 4; the Dec 3 refund is not spending');
+
+    // Month stepper: November is a finished month with nothing earlier to compare against.
     await run(() => document.querySelector('[aria-label="Previous month"]').click());
-    await wait(() => document.querySelector('.ph-fin-spend').innerText.includes('November 2026'), 'stepped back to November');
-    const novOverview = await run(() => document.body.innerText);
-    assert.ok(novOverview.includes('Film Club') && novOverview.includes('Entertainment'), 'November purchases and categories shown');
-    assert.equal(novOverview.includes('Coffee Roasters'), false, 'December purchases hidden in November');
-    assert.equal(novOverview.includes('Medical'), false, 'December categories hidden in November');
+    await wait(() => document.querySelector('.ph-fin-month').innerText.includes('November 2026'), 'stepped back to November');
+    const novPage = await run(() => document.body.innerText.replace(/\s+/g, ' '));
+    assert.match(novPage, /November 2026 \$142\.00 spent Nov/, 'finished month says "spent" and has no comparison line');
+    assert.ok(novPage.includes('Groceries') && novPage.includes('Entertainment'), 'November categories shown');
+    assert.equal(novPage.includes('Medical'), false, 'December categories hidden in November');
+    assert.equal(await run(() => document.querySelectorAll('.ph-fin-readout-pair > div').length), 1, 'one readout when there is no earlier month');
+    assert.equal(await run(() => Boolean(document.querySelector('.ph-fin-today-tag'))), false, 'no Today mark on a finished month');
+    assert.deepEqual(await slider(), { now: 30, max: 30, text: 'Day 30. Nov 30: $142.00.' });
+    assert.equal(await run(() => document.querySelector('[aria-label="Previous month"]').disabled), true, 'cannot step before the oldest month');
+
+    // A November category opens Transactions on November; clearing it shows the returned payment.
+    await run(() => [...document.querySelectorAll('.ph-fin-cat')].find((b) => b.innerText.includes('Entertainment')).click());
+    await wait(
+      () => document.querySelector('[role="radio"][aria-checked="true"]')?.textContent === 'Transactions' && document.body.innerText.includes('Film Club'),
+      'November category opened Transactions',
+    );
+    assert.equal(await run(() => document.querySelector('.ph-head-title').textContent), 'Finance', 'the category tap left the Spending page');
+    await run(() => document.querySelector('.ph-fin-chip.on').click());
+    await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('All categories'), 'category picker sheet (November)');
+    await run(() => [...document.querySelectorAll('.ph-sheet .ph-srow')].find((b) => b.innerText.trim() === 'All categories').click());
+    await wait(() => !document.querySelector('.ph-sheet') && document.body.innerText.includes('Autopay payment'), 'all November transactions');
+    const novTx = await run(() => document.body.innerText);
+    assert.equal(novTx.includes('Coffee Roasters'), false, 'December purchases hidden in November');
     assert.equal(await run(() => document.querySelectorAll('.ph-fin-reversed').length), 2, 'both halves of the returned payment are struck through');
-    assert.ok(novOverview.includes('Returned'), 'returned payment labelled');
+    assert.ok(novTx.includes('Returned'), 'returned payment labelled');
 
     // Open returned payment sheet: mounts on .phone-frame above tab bar, closes with ×
     await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Autopay payment')).click());
@@ -528,10 +682,19 @@ async function uiScenario(url) {
     );
     await run(() => document.querySelector('.ph-sheet [aria-label="Close"]').click());
     await wait(() => !document.querySelector('.ph-sheet'), 'sheet closed via ×');
-    await run(() => document.querySelector('[aria-label="Next month"]').click());
-    await wait(() => document.querySelector('.ph-fin-spend').innerText.includes('December 2026'), 'back to December');
 
-    // Tapping a category on Overview opens Transactions pre-filtered to that category
+    // Back on Overview the Spending card always opens the month in progress.
+    await tab('Overview');
+    await wait(() => document.querySelector('[data-fin-card="spending"]'), 'Overview again');
+    await card('spending');
+    await wait(() => document.querySelector('.ph-fin-month')?.innerText.includes('December 2026'), 'Spending page reopens on December');
+    // The month name opens the month list.
+    await run(() => document.querySelector('.ph-fin-month-name').click());
+    await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('November 2026'), 'month picker sheet over the Spending page');
+    await run(() => document.querySelector('.ph-sheet [aria-label="Close"]').click());
+    await wait(() => !document.querySelector('.ph-sheet'), 'month picker closed');
+
+    // Tapping a category on the Spending page opens Transactions pre-filtered to that category
     await run(() => [...document.querySelectorAll('.ph-fin-cat')].find((b) => b.innerText.includes('Food and drink')).click());
     await wait(
       () =>
