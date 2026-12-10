@@ -101,7 +101,7 @@
 .ph-fin-reversed { text-decoration: line-through; opacity: 0.6; }
 
 /* Overview: two cards, each a total with one comparison line and a quiet footer. The charts live on
-   their own pages (mockups/finance-charts-v1). */
+   their own pages. */
 .ph-app .ph-fin-total-card {
   display: block;
   width: 100%;

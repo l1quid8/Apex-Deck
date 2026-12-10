@@ -1,5 +1,5 @@
-// The two full pages behind the Finance Overview cards: Net worth and Spending
-// (mockups/finance-charts-v1, boards 02 and 03). PhoneFinance works out the data; these draw it.
+// The two full pages behind the Finance Overview cards: Net worth and Spending.
+// PhoneFinance works out the data; these draw it.
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import {
   compareSpend,
