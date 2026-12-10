@@ -187,6 +187,7 @@ import { resolveMessage, type MergedHit, type MessageTarget } from "../globalSea
 import { PhoneMore } from "./PhoneMore";
 import { PhoneUsage } from "./PhoneUsage";
 import { PhoneFinance, type FinancePage } from "./PhoneFinance";
+import { loadFinanceShowBalances, saveFinanceShowBalances } from "./financePrivacy";
 import { placeToRestore, type ReadingPlace } from "./readingPlace";
 import { agentLabel, copiesUnderOriginals, copyOriginalId } from "../copyNames";
 
@@ -550,14 +551,24 @@ export function PhoneApp() {
     catch { return false; }
   });
   const [tab, setTab] = useState<Tab>(() => scanAtLaunch ? "machines" : startsOnAlfred && machines.length > 0 ? "alfred" : "threads");
-  const [showFinanceBalances, setShowFinanceBalances] = useState(false);
+  const [showFinanceBalances, setShowFinanceBalances] = useState(() => {
+    try { return loadFinanceShowBalances(localStorage); }
+    catch { return false; }
+  });
   const [financePage, setFinancePage] = useState<FinancePage>("home");
   useEffect(() => {
     if (tab !== "finance") {
-      setShowFinanceBalances(false);
       setFinancePage("home");
     }
   }, [tab]);
+  const toggleFinanceBalances = () => {
+    setShowFinanceBalances((prev) => {
+      const next = !prev;
+      try { saveFinanceShowBalances(localStorage, next); }
+      catch { /* lasts this session */ }
+      return next;
+    });
+  };
   const toggleAlfredStartScreen = () => {
     try {
       if (startsOnAlfred) localStorage.removeItem(ALFRED_START_SCREEN_KEY);
@@ -3508,7 +3519,7 @@ export function PhoneApp() {
               : <h1 className="ph-large"><img className="ph-mark" src="/branding/mark.svg" alt="" width="26" height="26" />{tabName(tab)}</h1>}
             <span className="ph-head-actions">
               {tab === "tasks" && <button type="button" className="ph-icon ph-task-alfred" aria-label={`Open ${alfredName}`} onClick={openAlfred}>{alfredAvatar}<span className="ph-ellipsis">{alfredName}</span></button>}
-              {tab === "finance" && <button type="button" className="ph-icon ph-fin-toggle" aria-pressed={showFinanceBalances} aria-label={showFinanceBalances ? "Hide balances" : "Show balances"} onClick={() => setShowFinanceBalances((v) => !v)}>{showFinanceBalances ? <Eye size={20} /> : <EyeOff size={20} />}</button>}
+              {tab === "finance" && <button type="button" className="ph-icon ph-fin-toggle" aria-pressed={showFinanceBalances} aria-label={showFinanceBalances ? "Hide balances" : "Show balances"} onClick={toggleFinanceBalances}>{showFinanceBalances ? <Eye size={20} /> : <EyeOff size={20} />}</button>}
               {tab === "threads" && <button type="button" className="ph-icon" aria-label="New chat or thread" onClick={() => { setQuery(""); setChatSheet({ kind: "new" }); }}><Plus size={22} /></button>}
               {/* Machines is part of Settings, so it has no way back into Settings of its own. */}
               {tab !== "settings" && tab !== "appearance" && tab !== "log" && !inMachinesFlow && <button type="button" className="ph-icon" aria-label="Settings" onClick={() => { settingsReturn.current = tab; setTab("settings"); setOpenId(null); }}><Settings size={20} /></button>}
