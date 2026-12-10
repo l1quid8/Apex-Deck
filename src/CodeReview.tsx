@@ -95,7 +95,7 @@ function ProjectReview({ backend, cwd, mobile, onClose, onSwitchProject, onOpenR
           const rows = filtered.filter(item => isReadyToMerge(item) === ready);
           return rows.length > 0 && <section key={String(ready)}><strong>{ready ? "Ready to merge" : "Other open PRs"} · {rows.length}</strong>
             {rows.map(item => <button type="button" className="cr-pick-card" key={item.number} aria-current={item.number === pr.number} onClick={() => pick(item.number)}>
-              <i className={`cr-dot cr-check-${item.checks}`} aria-label={`Checks ${item.checks}`} />
+              <i className={`cr-dot cr-check-${item.checks}`} aria-label={item.checks === "none" ? "No checks" : `Checks ${item.checks}`} />
               <span className="cr-pick-body">
                 <span className="cr-pick-head">{queue?.repository} #{item.number}<Stats added={item.additions} deleted={item.deletions} /></span>
                 <span className="cr-pick-title">{item.title}</span>
@@ -153,7 +153,14 @@ function updateAge(date: string) {
   return `· ${Math.floor(minutes / 1440)}d ago`;
 }
 
+/** Checks are no reason to hold a merge: they passed, or none reported and
+ * GitHub (CLEAN) requires none. */
+function checksClear(pr: TriagePull) {
+  return pr.checks === "passed" || pr.checks === "none";
+}
+
 function checkLabel(pr: TriagePull, mobile: boolean) {
+  if (pr.checks === "none") return "No checks";
   const details = pr.checkDetails;
   if (details && pr.checks === "passed" && details.total > 0) {
     return `Checks ${details.passed}/${details.total}`;
@@ -262,13 +269,14 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, onNotice, curr
     && flow.branch === pr.branch && (!flow.pr || flow.pr === pr.number);
   const showAuthor = !(mobile && threadLink && pr.viewerIsAuthor);
   const pending = flow && ["preparing", "checks", "submitting", "cancelling", "syncing"].includes(flow.phase);
-  const failed = pr.checks === "failed" || (flow?.phase === "failed" && (flow.local_check_failed || pr.checks !== "passed"));
+  const clear = checksClear(pr);
+  const failed = pr.checks === "failed" || (flow?.phase === "failed" && (flow.local_check_failed || !clear));
   const fixAction = flow?.phase === "failed" ? "ask_fix" : "fix_checks";
   const gitBlocked = pending ? ["syncing","cancelling"].includes(flow!.phase)
-    : failed ? flow?.fix_requested : flow?.fix_requested || pr.draft || pr.checks !== "passed" || !["ready","cancelled","blocked","failed"].includes(flow?.phase ?? "") || pr.mergeState !== "CLEAN" || ["REVIEW_REQUIRED","CHANGES_REQUESTED"].includes(pr.review);
+    : failed ? flow?.fix_requested : flow?.fix_requested || pr.draft || !clear || !["ready","cancelled","blocked","failed"].includes(flow?.phase ?? "") || pr.mergeState !== "CLEAN" || ["REVIEW_REQUIRED","CHANGES_REQUESTED"].includes(pr.review);
   const reviewed = current && !!diff && !readError;
   const canDirectMerge = !linked && (pr.canMerge ?? pr.viewerIsAuthor);
-  const directBlocked = pr.draft || pr.checks !== "passed" || pr.mergeState !== "CLEAN" || ["REVIEW_REQUIRED", "CHANGES_REQUESTED"].includes(pr.review);
+  const directBlocked = pr.draft || !clear || pr.mergeState !== "CLEAN" || ["REVIEW_REQUIRED", "CHANGES_REQUESTED"].includes(pr.review);
   const mergeDisabled = linked
     ? pr.base !== "main" || busy || failed || !!gitBlocked || !reviewed
     : !canDirectMerge || busy || failed || directBlocked || !reviewed;
@@ -359,8 +367,8 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, onNotice, curr
         {onOpenRoom && <button onClick={() => onOpenRoom(request.roomId)}>Open thread ↗</button>}
       </div>)}
       {linked && pr.base !== "main" && <small>Deck’s merge workflow targets main. Open this PR on GitHub to merge into {pr.base}.</small>}
-      {(linked || canDirectMerge) && !pending && pr.checks !== "passed" && <small>Merge requires passing checks. Current checks: {pr.checks}.</small>}
-      {canDirectMerge && pr.checks === "passed" && directBlocked && <small>{directMergeReason(pr)}</small>}
+      {(linked || canDirectMerge) && !pending && !clear && <small>Merge requires passing checks. Current checks: {pr.checks}.</small>}
+      {canDirectMerge && clear && directBlocked && <small>{directMergeReason(pr)}</small>}
       {linked && failed && flow!.detail && <details><summary>Show workflow details</summary><pre>{flow!.detail}</pre></details>}
       {pending && <small>{flow?.detail.split("\n")[0]}</small>}
       <div role="status">{status}</div>

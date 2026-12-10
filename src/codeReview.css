@@ -83,7 +83,7 @@
 .cr-state-ready { background: #102a24; color: #80ceca; }
 .cr-state-conflict { background: #33201a; color: #f0b28f; }
 .cr-check-pending { color: #f7b74f; }
-.cr-check-unknown { color: #b2b2b2; }
+.cr-check-unknown, .cr-check-none { color: #b2b2b2; }
 .cr-dot, .cr-check::before { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .cr-dot { margin-top: 4px; flex: none; }
 .cr-check::before { content: ""; margin-right: 5px; }

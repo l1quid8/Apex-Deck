@@ -105,6 +105,8 @@ struct Github {
     pause: AtomicBool,
     required: Option<Vec<String>>,
     ruleset_required: Option<Vec<String>>,
+    /// The repository has no CI: no check ever reports on the commit.
+    no_checks: bool,
     /// The builder already opened the pull request.
     listed: bool,
     dispatch: tokio::sync::Notify,
@@ -132,7 +134,8 @@ impl Shell for Github {
             }
             ["pr", "view"] => {
                 let actual = git(data, cwd, None, &["rev-parse", "HEAD"])?;
-                Ok(serde_json::json!({"number":42,"state":if self.merged.load(Ordering::SeqCst){"MERGED"}else{"OPEN"},"headRefOid":actual.trim(),"headRefName":"task","baseRefName":"main","isCrossRepository":false,"mergeCommit":{"oid":"a".repeat(40)},"mergeStateStatus":"CLEAN","statusCheckRollup":[{"name":"Windows","conclusion":if self.fail.load(Ordering::SeqCst){"FAILURE"}else{"SUCCESS"}}]}).to_string())
+                let rollup = if self.no_checks { serde_json::json!([]) } else { serde_json::json!([{"name":"Windows","conclusion":if self.fail.load(Ordering::SeqCst){"FAILURE"}else{"SUCCESS"}}]) };
+                Ok(serde_json::json!({"number":42,"state":if self.merged.load(Ordering::SeqCst){"MERGED"}else{"OPEN"},"headRefOid":actual.trim(),"headRefName":"task","baseRefName":"main","isCrossRepository":false,"mergeCommit":{"oid":"a".repeat(40)},"mergeStateStatus":"CLEAN","statusCheckRollup":rollup}).to_string())
             }
             ["api", "graphql"] => {
                 if let Some(contexts) = &self.ruleset_required {
@@ -340,6 +343,32 @@ async fn a_green_check_requires_a_complete_nonempty_required_set() {
         f.tick(&f.store, &remote).await;
         assert_eq!(remote.puts.load(Ordering::SeqCst), 0);
         assert_eq!(f.store.get("r").unwrap().unwrap().phase, expected);
+    }
+}
+
+#[tokio::test]
+async fn without_required_checks_only_a_merge_the_person_confirmed_goes_ahead() {
+    // main requires no checks: the repository runs checks nobody requires, or none at all.
+    for no_checks in [false, true] {
+        let github = || Github { required: Some(vec![]), no_checks, ..Github::default() };
+        // Nobody confirms what lands when Deck merges on its own (Deck ship, a merge left to wait).
+        let f = Fixture::new();
+        let remote = github();
+        f.store.admit("r", &f.reviewed_key()).unwrap();
+        f.tick(&f.store, &remote).await;
+        f.tick(&f.store, &remote).await;
+        let stopped = f.store.get("r").unwrap().unwrap();
+        assert_eq!((stopped.phase, remote.puts.load(Ordering::SeqCst)), (Phase::Blocked, 0), "no_checks={no_checks}");
+        assert!(stopped.detail.contains("Merge it from Code Review"), "{}", stopped.detail);
+        // The person tapped Merge on the state they saw: it lands, and the Mac updates.
+        let f = Fixture::new();
+        let remote = github();
+        f.store.admit_ready("r", &f.reviewed_key()).unwrap();
+        f.tick(&f.store, &remote).await;
+        f.tick(&f.store, &remote).await;
+        assert_eq!(remote.puts.load(Ordering::SeqCst), 1, "no_checks={no_checks}");
+        f.tick(&f.store, &remote).await;
+        assert_eq!(f.store.get("r").unwrap().unwrap().phase, Phase::Syncing, "no_checks={no_checks}");
     }
 }
 

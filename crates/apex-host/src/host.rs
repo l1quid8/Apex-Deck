@@ -4492,7 +4492,7 @@ impl Host {
         self.thread_git_action_for(id, action, None).await
     }
 
-    pub(crate) async fn thread_git_action_for(self: &Arc<Self>, id: String, action: crate::thread_git::ThreadGitAction, relay: Option<(u64, &str)>) -> Result<crate::git_changes::Outcome, String> {
+    pub(crate) async fn thread_git_action_for(self: &Arc<Self>, id: String, action: crate::thread_git::ThreadGitAction, relay: Option<(u64, &str, bool)>) -> Result<crate::git_changes::Outcome, String> {
         use crate::thread_git::ThreadGitAction as Action;
         let _decision = match &action {
             Action::MergeReady { .. } | Action::RequestMerge { .. } | Action::FixChecks { .. } | Action::AskFix { .. }
@@ -4543,12 +4543,12 @@ impl Host {
             Action::MergeReady { expected } | Action::FixChecks { expected } | Action::AskFix { expected } => {
                 let selected_pr = match expected {
                     crate::thread_git::Shown::Reviewed { pr, .. } => {
-                        if relay.is_some_and(|(relayed, _)| relayed != *pr) {
+                        if relay.is_some_and(|(relayed, _, _)| relayed != *pr) {
                             return Err("The relayed pull request differs from the reviewed pull request.".into());
                         }
                         Some(*pr)
                     }
-                    _ => relay.map(|(pr, _)| pr),
+                    _ => relay.map(|(pr, _, _)| pr),
                 };
                 let expected = &expected.key()?;
                 // A second Merge tap on the merge it started shares it (admit_ready checks the generation).
@@ -4572,6 +4572,11 @@ impl Host {
                             let ready = crate::thread_git::readiness(data, &target).await;
                             if selected_pr.is_some_and(|pr| ready.pr.is_some_and(|number| number != pr)) { return Err("The pull request changed. Refresh the card.".into()); }
                             self.reply_suggestions.observe(&id, &w.head, ready.clone());
+                            // Words name a pull request whose state the person hasn't seen. With
+                            // nothing on GitHub guarding main, only a tap on what they saw merges it.
+                            if ready.unguarded && relay.is_some_and(|(_, _, by_words)| by_words) {
+                                return Err("GitHub requires no checks on main, so Deck won't merge on words said here. Tap Ship it on the card or merge it from Code Review.".into());
+                            }
                             // Whatever GitHub would refuse is said now, before anything is asked of it.
                             match &ready.blocker {
                                 Some(why) if !ready.waiting => return Err(format!("{}. Nothing was merged.", why.trim_end_matches('.'))),
@@ -4581,7 +4586,7 @@ impl Host {
                             }
                         }
                         // Asked while checks were still running: the merge waits for them.
-                        if let Some(pr) = selected_pr { self.thread_git.admit_reviewed(&id, expected, !wait, pr, relay.map(|(_, assistant)| assistant))? } else if wait { self.thread_git.admit_waiting(&id, expected)? } else { self.thread_git.admit_ready(&id, expected)? }
+                        if let Some(pr) = selected_pr { self.thread_git.admit_reviewed(&id, expected, !wait, pr, relay.map(|(_, assistant, _)| assistant))? } else if wait { self.thread_git.admit_waiting(&id, expected)? } else { self.thread_git.admit_ready(&id, expected)? }
                     }
                     Action::FixChecks { .. } => {
                         if w.pending() { return Err("The failed check has changed.".into()); }
@@ -8328,7 +8333,9 @@ done
         let t = ship_thread("command-wake-plan", &[], &[("a", Access::Full, &["Should not run."])]);
         t.host.room_set_plan("r".into(), true).unwrap();
         run_in_background(&t, "echo done");
-        t.until(|| t.host.command_wake.pending().is_empty());
+        // An empty queue is also true before the command even starts, so wait for
+        // the note the finish posts and for its record to be delivered.
+        t.until(|| !t.notes().is_empty() && t.host.command_wake.pending().is_empty());
         let notes = t.notes();
         assert_eq!(notes.len(), 1);
         assert!(notes[0].starts_with("Your background command finished: exit 0") && !notes[0].contains("Carry on"), "{}", notes[0]);
@@ -8709,13 +8716,37 @@ done
         t.say("a", "@a fix the alert");
         alfred(&t, "full", "full");
         open_pull(9002, "a", t.sha("a"));
-        crate::thread_git::fake_checks(t.sha("a"), Checks::Unknown("GitHub reports no required status checks for main.".into()));
+        crate::thread_git::fake_checks(t.sha("a"), Checks::Unknown("This pull request is still a draft".into()));
         t.host.relay_ship_later("alfred", "pe-1", "merge 9002, then continue");
         t.until(|| told(&t).len() == 1);
-        assert_eq!(told(&t), vec!["Couldn't ship PR #9002: GitHub reports no required status checks for main. Nothing was merged.".to_string()]);
+        assert_eq!(told(&t), vec!["Couldn't ship PR #9002: This pull request is still a draft. Nothing was merged.".to_string()]);
         let w = t.workflow().unwrap();
         assert_eq!((w.phase, w.generation, w.relayed_by), (Phase::Ready, 0, None), "no merge was started");
         assert!(t.notes().is_empty());
+        t.finish();
+    }
+
+    #[test]
+    fn where_github_requires_no_checks_words_never_merge_but_the_cards_tap_does() {
+        use crate::thread_git::{Checks, Phase, Readiness};
+        let t = ship_thread("relay-unguarded", &["a"], &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}"])]);
+        t.say("a", "@a fix the alert");
+        alfred(&t, "full", "full");
+        open_pull(9006, "a", t.sha("a"));
+        // What preflight reads for a clean pull request when nothing on GitHub guards main.
+        crate::thread_git::fake_readiness(t.sha("a"), Readiness { unguarded: true, ..Readiness::of(Checks::Passed { pr: 9006 }) });
+        t.host.relay_ship_later("alfred", "pe-1", "ship PR 9006");
+        t.until(|| told(&t).len() == 1);
+        assert_eq!(told(&t), vec!["Couldn't ship PR #9006: GitHub requires no checks on main, so Deck won't merge on words said here. Tap Ship it on the card or merge it from Code Review.".to_string()]);
+        let w = t.workflow().unwrap();
+        assert_eq!((w.phase, w.generation, w.relayed_by), (Phase::Ready, 0, None), "no merge was started");
+        assert!(t.notes().is_empty());
+        // The card's tap is the person's go-ahead on what they saw.
+        let head = t.sha("a").to_owned();
+        let said = t.runtime.block_on(t.host.personal_ship("alfred".into(), 9006, "test/repo".into(), head.clone())).unwrap();
+        assert_eq!(said["message"].as_str(), Some(format!("Deck is merging PR #9006 (commit {} on fix/a). The result will be posted here.", &head[..8]).as_str()));
+        let merging = t.workflow().unwrap();
+        assert!(merging.pending() && merging.relayed_by.as_deref() == Some("alfred"), "{merging:?}");
         t.finish();
     }
 
@@ -8774,7 +8805,7 @@ done
         let t = ship_thread("relay-card", &["a"], &[("a", apex_core::Access::Full, &[])]);
         alfred(&t, "ask", "ask");
         open_pull(9005, "a", t.sha("a"));
-        crate::thread_git::fake_checks(t.sha("a"), Checks::Unknown("GitHub reports no required status checks for main.".into()));
+        crate::thread_git::fake_checks(t.sha("a"), Checks::Unknown("This pull request is still a draft".into()));
         t.host.change_assistant("alfred", |a| {
             a.post("assistant", "chat", "PR #9005 is up, and issue #7 is closed.".into(), None, None, 0);
             Ok(())
@@ -8784,11 +8815,11 @@ done
         assert_eq!(shown.len(), 1, "{shown:?}");
         let message = t.host.personal_get("alfred").unwrap().messages[0].id.clone();
         assert_eq!((shown[0]["pr"].as_u64(), shown[0]["messageId"].as_str(), shown[0]["state"].as_str(), shown[0]["room"].as_str()), (Some(9005), Some(message.as_str()), Some("blocked"), Some("r")));
-        assert_eq!(shown[0]["card"]["blocked"].as_str(), Some("GitHub reports no required status checks for main."));
+        assert_eq!(shown[0]["card"]["blocked"].as_str(), Some("This pull request is still a draft"));
         assert_eq!(t.workflow(), None, "looking saves nothing");
         let head = t.sha("a").to_owned();
         let refused = t.runtime.block_on(t.host.personal_ship("alfred".into(), 9005, "test/repo".into(), head.clone())).unwrap_err();
-        assert_eq!(refused, "Couldn't ship PR #9005: GitHub reports no required status checks for main. Nothing was merged.");
+        assert_eq!(refused, "Couldn't ship PR #9005: This pull request is still a draft. Nothing was merged.");
         // Once nothing is in the way, the tap is the go-ahead: no saved Full access needed.
         crate::thread_git::fake_checks(&head, Checks::Passed { pr: 9005 });
         t.host.reply_suggestions.observe("r", &head, crate::thread_git::Readiness::of(Checks::Passed { pr: 9005 }));
@@ -8906,7 +8937,7 @@ done
             assert!(error.contains("addressing feedback"),"{error}");
             assert!(card_result.err().unwrap().contains("addressing feedback"));
             let wrong_relay = t.host.thread_git_action_for("r".into(),
-                MergeReady { expected: Shown::Reviewed { checkout: shown.clone(), pr: 42 } }, Some((41, "assistant"))).await;
+                MergeReady { expected: Shown::Reviewed { checkout: shown.clone(), pr: 42 } }, Some((41, "assistant", false))).await;
             assert!(wrong_relay.err().unwrap().contains("differs"));
             assert!(!t.workflow().unwrap().pending());
         });

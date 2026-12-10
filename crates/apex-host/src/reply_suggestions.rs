@@ -182,10 +182,12 @@ pub fn ship_card(room: &str, seq: usize, w: &Workflow, ready: &Readiness) -> Opt
     };
     let mut card = git_card(room, seq, w, Kind::Merge, "merge", question, Some(label), 0, None);
     // A different model's review is the author's job now; shown when there was one.
+    // Where main requires no checks, Deck can't vouch for them; the rows below say what ran.
+    let checks = if ready.unguarded { "no required checks" } else { "checks passed" };
     card.context = match (&ready.blocker, &w.reviewer) {
         (Some(why), _) => format!("PR #{pr} · {why}"),
-        (None, Some(_)) => format!("PR #{pr} · checks passed · review passed for {}", short(&w.head)),
-        (None, None) => format!("PR #{pr} · checks passed"),
+        (None, Some(_)) => format!("PR #{pr} · {checks} · review passed for {}", short(&w.head)),
+        (None, None) => format!("PR #{pr} · {checks}"),
     };
     card.pr = Some(pr);
     card.blocked = ready.blocker.clone().filter(|_| !ready.waiting);
@@ -519,8 +521,17 @@ mod tests {
         assert_eq!(reviewed.context, "PR #42 · checks passed · review passed for aaaaaaaa");
     }
 
+    #[test]
+    fn where_main_requires_no_checks_the_card_says_so_instead_of_checks_passed() {
+        let unguarded = Readiness { unguarded: true, ..reading(42, Checks::Passed { pr: 42 }, None, false) };
+        let card = shown(&workflow(Phase::Ready, false), &unguarded, "Done.", &[]).unwrap();
+        assert_eq!((card.kind, card.context.as_str(), card.primary.as_deref()), (Kind::Merge, "PR #42 · no required checks", Some("Ship it")));
+        let reviewed = shown(&workflow(Phase::Ready, true), &unguarded, "Done.", &[]).unwrap();
+        assert_eq!(reviewed.context, "PR #42 · no required checks · review passed for aaaaaaaa");
+    }
+
     fn reading(pr: u64, checks: Checks, blocker: Option<&str>, waiting: bool) -> Readiness {
-        Readiness { pr: Some(pr), checks, lines: vec![Line { label: "Conflicts".into(), text: "none".into(), state: crate::thread_git::Light::Ok }], blocker: blocker.map(str::to_owned), waiting }
+        Readiness { pr: Some(pr), checks, lines: vec![Line { label: "Conflicts".into(), text: "none".into(), state: crate::thread_git::Light::Ok }], blocker: blocker.map(str::to_owned), waiting, unguarded: false }
     }
     fn shown(w: &Workflow, ready: &Readiness, text: &str, dismissed: &[String]) -> Option<Decision> {
         let head = "a".repeat(40);
@@ -533,7 +544,7 @@ mod tests {
     #[test]
     fn a_pull_request_that_cant_merge_says_why_before_anyone_taps() {
         let w = workflow(Phase::Ready, false);
-        for why in ["main has no required checks on GitHub", "It conflicts with main", "It needs an approving review"] {
+        for why in ["This pull request is still a draft", "It conflicts with main", "It needs an approving review"] {
             let card = shown(&w, &reading(42, Checks::Running, Some(why), false), "Done.", &[]).unwrap();
             assert_eq!((card.kind, card.blocked.as_deref(), card.primary.as_deref(), card.turns), (Kind::Merge, Some(why), Some("Ship it"), 0), "{why}");
             assert_eq!(card.context, format!("PR #42 · {why}"));
@@ -560,7 +571,7 @@ mod tests {
     fn a_merge_github_refused_can_be_asked_again() {
         let blocked = workflow(Phase::Blocked, false);
         assert_eq!(shown(&blocked, &reading(42, Checks::Passed { pr: 42 }, None, false), "Done.", &[]).unwrap().primary.as_deref(), Some("Ship it"));
-        assert_eq!(shown(&blocked, &reading(42, Checks::Unknown("x".into()), Some("main has no required checks on GitHub"), false), "Done.", &[]).unwrap().blocked.as_deref(), Some("main has no required checks on GitHub"));
+        assert_eq!(shown(&blocked, &reading(42, Checks::Running, Some("GitHub is blocking this merge"), false), "Done.", &[]).unwrap().blocked.as_deref(), Some("GitHub is blocking this merge"));
     }
 
     #[test]

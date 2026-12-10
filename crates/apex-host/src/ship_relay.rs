@@ -387,7 +387,7 @@ impl Host {
             workflow = self.thread_git.get(&room)?.filter(|w| w.head == workflow.head).ok_or("its thread moved on. Nothing was merged.")?;
         }
         let key = WorkflowKey::of(&workflow);
-        self.thread_git_action_for(room.clone(), ThreadGitAction::MergeReady { expected: Shown::Key(key) }, Some((pr, assistant_id))).await?;
+        self.thread_git_action_for(room.clone(), ThreadGitAction::MergeReady { expected: Shown::Key(key) }, Some((pr, assistant_id, by_words))).await?;
         self.ship_relay.finds.lock().unwrap().retain(|(owner, number, _), _| !(owner == assistant_id && *number == pr));
         let how = if by_words { format!("You told {} to ship", assistant.name) } else { format!("In {}'s conversation you tapped Ship it for", assistant.name) };
         let commit = short(&workflow.head);

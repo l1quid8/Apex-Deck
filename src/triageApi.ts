@@ -36,7 +36,8 @@ export interface TriagePull {
   head: string;
   author: string;
   draft: boolean;
-  checks: 'passed' | 'failed' | 'pending' | 'unknown';
+  /** `none`: no check reported on the head commit; GitHub requires none when it calls the PR CLEAN. */
+  checks: 'passed' | 'failed' | 'pending' | 'unknown' | 'none';
   checkDetails?: { total: number; passed: number; failed: number; firstFailedName: string | null } | null;
   review: string;
   reviewRequested?: boolean;

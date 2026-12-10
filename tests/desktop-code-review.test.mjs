@@ -45,6 +45,15 @@ function installFixture(backend) {
         item.review = "APPROVED"; // Another reviewer has approved; the viewer may still submit a review.
         item.viewerIsAuthor = false;
       }
+      if (window.noCi) {
+        // A repository without CI: GitHub reports no checks on either commit and calls both clean.
+        Object.assign(item, { checks: "none", checkDetails: null, mergeReady: phase !== "checks" });
+        const bare = { number: 13, updatedAt: "2026-12-09", title: "No CI PR", roomId: null, workflow: null,
+          head: "3".repeat(40), branch: "feat/no-ci", base: "main", baseHead: "e".repeat(40),
+          checks: "none", checkDetails: null, mergeState: "CLEAN", mergeReady: true, needsAttention: true, review: "",
+          reviewRequested: false, canMerge: true, viewerIsAuthor: true, author: "builder", additions: 1, deletions: 0 };
+        return { repository: checkout.repo, items: window.directMerge?.number === 13 ? [item] : [bare, item], truncated: false };
+      }
       if (window.unlinkedPr && !window.unlinkedMerged) {
         const unlinked = { number: 8, updatedAt: "2026-12-03", title: "Unlinked green PR", roomId: null, workflow: null,
           head: "d".repeat(40), branch: "feat/unlinked", base: "main", baseHead: "e".repeat(40),
@@ -276,5 +285,43 @@ test("desktop project menu uses cached eligibility and sends linked merge and ca
     await click('.cr-actions .git-primary');
     await until("window.directMerge?.number === 8 && document.querySelector('.cr-notice')?.textContent.includes('Merged PR #8 into main at 99999999.')");
     assert.deepEqual(await run("window.directMerge"), { root: '/fixture/Deck', repository: 'fixture/deck', number: 8, baseHead: 'e'.repeat(40), head: 'd'.repeat(40) });
+  `, { plugins: [fixture] });
+});
+
+test("Code Review merges pull requests in a repository without CI checks", async () => {
+  const fixture = {
+    name: "desktop-review-fixture", enforce: "pre",
+    transform(code, id) {
+      if (id.endsWith("/src/main.tsx")) return `import { getBackend } from "./backend";
+        (${installFixture.toString()})(await getBackend());
+        ${code}`;
+    },
+  };
+  await withAppearanceApp("desktop-code-review-no-ci", String.raw`
+    const click = selector => run('document.querySelector('+JSON.stringify(selector)+').click()');
+    await run("window.noCi = true");
+    await until("window.reads.length === 3 && document.querySelector('.project-review-count')");
+    await click('[aria-label="More for Deck"]');
+    await click('[role="menuitem"][data-key="code-review"]');
+    await click('[aria-label="Refresh pull requests"]');
+    await until("document.querySelector('[aria-label=\"Choose pull request\"]')?.textContent.includes('of 2')");
+    await click('[aria-label="Choose pull request"]');
+    await run("[...document.querySelectorAll('.cr-pick-card')].find(el => el.textContent.includes('No CI PR')).click()");
+    await until("document.querySelector('.cr-content h2')?.textContent === 'No CI PR'");
+    assert.equal(await run("document.querySelector('.cr-check').textContent"), "No checks");
+    assert.equal(await run("document.querySelector('.cr-state').textContent"), "Ready to merge");
+    await until("document.querySelector('.cr-actions .git-primary:not(:disabled)')?.textContent === 'Merge to main'");
+    assert.equal(await run("[...document.querySelectorAll('.code-review small')].some(el => /passing checks/.test(el.textContent))"), false);
+    await click('.cr-actions .git-primary');
+    await until("window.directMerge?.number === 13 && document.querySelector('.cr-notice')?.textContent.includes('Merged PR #13 into main')");
+    assert.deepEqual(await run("window.directMerge"), { root: '/fixture/Deck', repository: 'fixture/deck', number: 13, baseHead: 'e'.repeat(40), head: '3'.repeat(40) });
+    // The agent's pull request in the same repository merges through its thread.
+    await until("document.querySelector('.cr-content h2')?.textContent === 'first'");
+    assert.equal(await run("document.querySelector('.cr-check').textContent"), "No checks");
+    await until("document.querySelector('.cr-actions .git-primary:not(:disabled)')?.textContent === 'Merge to main'");
+    await click('.cr-actions .git-primary');
+    await until("window.writes.length === 1");
+    const checkout = {root:'/fixture/Deck',branch:'feature',repo:'fixture/deck',head:'a'.repeat(40),generation:9};
+    assert.deepEqual(await run("window.writes"), [{id:'room', action:{kind:'merge_ready', expected:{checkout, pr:7}}}]);
   `, { plugins: [fixture] });
 });

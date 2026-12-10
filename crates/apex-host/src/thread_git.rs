@@ -811,6 +811,6 @@ pub(crate) use github::{check_state_passed, find_pr, observe_pr, FAILED_CHECK_ST
 pub use github::preflight::{Light, Line, Readiness};
 pub use github::readiness;
 #[cfg(test)]
-pub(crate) use github::fake_checks;
+pub(crate) use github::{fake_checks, fake_readiness};
 #[cfg(test)]
 mod tests;
