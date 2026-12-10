@@ -577,6 +577,25 @@ async function uiScenario(url) {
     assert.deepEqual(await slider(), { now: 30, max: 30, text: 'Dec 9, -$535.75, recorded' });
     const pathLengths = () => run(() => ['.ph-fin-plot .ph-fin-line-estimated', '.ph-fin-plot .ph-fin-line-recorded'].map((q) => (document.querySelector(q).getAttribute('d').match(/M/g) || []).length));
     assert.deepEqual(await pathLengths(), [22, 8], '1 month: 22 dashed day-to-day stretches up to Dec 1, then 8 solid ones');
+    // The dashed line ends on the first recorded day (Dec 1, day 22 of 30) and the solid line starts there.
+    const seam = await run(() => {
+      const d = (q) => document.querySelector(q).getAttribute('d');
+      const plot = document.querySelector('.ph-fin-plot svg').viewBox.baseVal.width;
+      const [dashEnd] = d('.ph-fin-plot .ph-fin-line-estimated').match(/L[\d.-]+ [\d.-]+$/);
+      const [solidStart] = d('.ph-fin-plot .ph-fin-line-recorded').match(/^M[\d.-]+ [\d.-]+/);
+      const [solidEnd] = d('.ph-fin-plot .ph-fin-line-recorded').match(/L[\d.-]+ [\d.-]+$/);
+      const first = Number(d('.ph-fin-plot .ph-fin-line-estimated').match(/^M([\d.-]+)/)[1]);
+      const x = (text) => Number(text.slice(1).split(' ')[0]);
+      return { joined: dashEnd.slice(1) === solidStart.slice(1), share: (x(solidStart) - first) / (x(solidEnd) - first), plot };
+    });
+    assert.equal(seam.joined, true, 'dashed and solid lines meet at one point, no gap');
+    assert.ok(Math.abs(seam.share - 22 / 30) < 0.002, `solid line starts on Dec 1, the day the legend names (${seam.share})`);
+    assert.deepEqual(
+      await run(() => [...document.querySelectorAll('.ph-fin-ranges button')].map((b) => b.getAttribute('aria-label'))),
+      ['1 week', '1 month', '3 months', 'All history, not enough history yet'],
+      'a greyed-out range says why',
+    );
+    assert.match(worthPage, /Longer ranges unlock as more days of history build up\./);
     await key('Home');
     assert.deepEqual(await slider(), { now: 0, max: 30, text: 'Nov 9, -$810.00, estimated' });
     assert.equal(await run(() => document.querySelector('.ph-fin-point').hasAttribute('data-estimated')), true, 'marker turns grey on an estimated day');

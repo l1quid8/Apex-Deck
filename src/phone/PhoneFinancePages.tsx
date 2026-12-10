@@ -196,7 +196,8 @@ export function FinanceNetWorthPage({
     latest === first ? width / 2 : PAD.left + ((index - first) * (width - PAD.left - PAD.right)) / (latest - first);
   const y = (value: number) => PAD.top + ((scale.hi - value) * (height - PAD.top - PAD.bottom)) / (scale.hi - scale.lo);
 
-  // A stretch of line is solid only where both of its days were saved from real balances.
+  // A stretch of line is solid only where both of its days were saved from real balances, so the solid
+  // line begins exactly on the first recorded day and the dashed line runs up to it.
   let recordedPath = "";
   let estimatedPath = "";
   for (let index = first; index < latest; index++) {
@@ -247,7 +248,7 @@ export function FinanceNetWorthPage({
               key={item.key}
               type="button"
               aria-pressed={activeRange === item.key}
-              aria-label={item.label}
+              aria-label={netWorthRangeEnabled(points.length, item.key) ? item.label : `${item.label}, not enough history yet`}
               disabled={!netWorthRangeEnabled(points.length, item.key)}
               onClick={() => setRange(item.key)}
             >
@@ -322,6 +323,7 @@ export function FinanceNetWorthPage({
             : hasEstimate || points.some((p) => p.estimated)
               ? `Balances are saved once a day${firstRecorded ? `, starting ${formatShortIsoDate(firstRecorded.date)}` : ""}. Other days are worked out from your transactions; investments and loans stay at today’s value.`
               : `Balances are saved once a day${firstRecorded ? `, starting ${formatShortIsoDate(firstRecorded.date)}` : ""}.`}
+          {fromHost && !netWorthRangeEnabled(points.length, "MAX") && " Longer ranges unlock as more days of history build up."}
         </p>
       </section>
 
