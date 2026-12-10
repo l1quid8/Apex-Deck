@@ -27,6 +27,37 @@ import {
   usageTileSummary,
 } from '../src/moreDataStore.ts';
 import { financeTxAvatarKind, merchantInitials, merchantLogoUrl } from '../src/financeMerchant.ts';
+import { FINANCE_SHOW_BALANCES_KEY, loadFinanceShowBalances, saveFinanceShowBalances } from '../src/phone/financePrivacy.ts';
+
+test('finance balance visibility defaults hidden, never writes on load, and remembers explicit choices', () => {
+  const store = new Map();
+  let writes = 0;
+  const storage = {
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => { writes += 1; store.set(key, String(value)); },
+  };
+  assert.equal(loadFinanceShowBalances(storage), false);
+  assert.equal(writes, 0, 'loading default preference never writes to storage');
+
+  assert.equal(saveFinanceShowBalances(storage, true), true);
+  assert.equal(store.get(FINANCE_SHOW_BALANCES_KEY), 'shown');
+  assert.equal(loadFinanceShowBalances(storage), true);
+
+  assert.equal(saveFinanceShowBalances(storage, false), true);
+  assert.equal(store.get(FINANCE_SHOW_BALANCES_KEY), 'hidden');
+  assert.equal(loadFinanceShowBalances(storage), false);
+
+  for (const unexpected of ['', 'true', '1', 'SHOWN', 'yes']) {
+    store.set(FINANCE_SHOW_BALANCES_KEY, unexpected);
+    assert.equal(loadFinanceShowBalances(storage), false, `unexpected value ${JSON.stringify(unexpected)} stays hidden`);
+  }
+
+  assert.equal(loadFinanceShowBalances(null), false);
+  assert.equal(loadFinanceShowBalances(undefined), false);
+  assert.equal(saveFinanceShowBalances(null, true), false);
+  assert.equal(loadFinanceShowBalances({ getItem() { throw new Error('blocked'); } }), false);
+  assert.equal(saveFinanceShowBalances({ setItem() { throw new Error('quota'); } }, true), false);
+});
 
 test('merchant marks: initials, safe logo addresses, and fixed icons for money movement', () => {
   assert.equal(merchantInitials('Coffee Roasters'), 'CR');
@@ -224,6 +255,7 @@ const uiFixture = `<div id="root"></div><script type="module">
   import { PhoneMore } from '/src/phone/PhoneMore.tsx';
   import { PhoneUsage } from '/src/phone/PhoneUsage.tsx';
   import { PhoneFinance } from '/src/phone/PhoneFinance.tsx';
+  import { loadFinanceShowBalances, saveFinanceShowBalances } from '/src/phone/financePrivacy.ts';
   import { PlaidSettingsCard } from '/src/SettingsPage.tsx';
   // Same order as src/phone/main.tsx: phone-more.css (via the screens) loads before phone.css.
   import '/src/phone/phone-more.css';
@@ -408,7 +440,7 @@ const uiFixture = `<div id="root"></div><script type="module">
 
   function Harness() {
     const [screen, setScreen] = useState('more');
-    const [showBalances, setShowBalances] = useState(false);
+    const [showBalances, setShowBalances] = useState(() => loadFinanceShowBalances(localStorage));
     // Same as PhoneApp: the app owns the Finance page so the top bar can say "Back to Finance".
     const [financePage, setFinancePage] = useState('home');
     const onChartPage = screen === 'finance' && financePage !== 'home';
@@ -417,7 +449,12 @@ const uiFixture = `<div id="root"></div><script type="module">
       setMountRaceCard(false);
       setTimeout(() => resolveDelayedSub && resolveDelayedSub(), 20);
     };
-    window.go = (next) => { if (next !== 'finance') { setShowBalances(false); setFinancePage('home'); } setScreen(next); };
+    window.go = (next) => { if (next !== 'finance') { setFinancePage('home'); } setScreen(next); };
+    const toggleBalances = () => {
+      const next = !showBalances;
+      setShowBalances(next);
+      saveFinanceShowBalances(localStorage, next);
+    };
     return React.createElement('div', { className: 'ph-app' },
       React.createElement('div', { className: 'phone-frame' },
         mountRaceCard && React.createElement('div', { hidden: true }, React.createElement(PlaidSettingsCard, { backend: raceBackend, highlight: false })),
@@ -431,7 +468,7 @@ const uiFixture = `<div id="root"></div><script type="module">
             className: 'ph-icon ph-fin-toggle',
             'aria-pressed': showBalances,
             'aria-label': showBalances ? 'Hide balances' : 'Show balances',
-            onClick: () => setShowBalances((v) => !v),
+            onClick: toggleBalances,
           }, showBalances ? 'Hide' : 'Show'),
         ),
         screen === 'more'
@@ -623,6 +660,11 @@ async function uiScenario(url) {
     // Overview cards, revealed: net worth with its split, spending with its pace against last month.
     await tab('Overview');
     await wait(() => document.querySelector('[data-fin-card="net-worth"]')?.innerText.includes('$535.75'), 'Overview amounts revealed');
+    // Leaving Finance and returning remembers the revealed eye state.
+    await run(() => document.querySelector('.ph-back').click());
+    await wait(() => document.querySelectorAll('.ph-more-tile').length === 7, 'back to More after revealing balances');
+    await run(() => [...document.querySelectorAll('.ph-more-tile')].find((t) => t.querySelector('strong').textContent === 'Finance').click());
+    await wait(() => document.querySelector('[data-fin-card="net-worth"]')?.innerText.includes('$535.75'), 're-entering Finance keeps balances revealed');
     const worthCard = await run(() => document.querySelector('[data-fin-card="net-worth"]').innerText.replace(/\s+/g, ' '));
     assert.match(worthCard, /Net worth -\$535\.75 −\$35\.75 \(−7\.15%\) since yesterday Cash \$0\.00 Owed −\$535\.75/);
     const spendCard = await run(() => document.querySelector('[data-fin-card="spending"]').innerText.replace(/\s+/g, ' '));
@@ -984,6 +1026,86 @@ test('PhoneMore, PhoneUsage, and PhoneFinance UI flows enforce privacy masking, 
       `(${uiScenario.toString()})(${JSON.stringify(url)}).then(() => require('electron').app.exit(0), error => { console.error(error); require('electron').app.exit(1); });`,
     );
     const result = await runElectronScenario(electron, main, temp, { timeoutMs: 45000 });
+    assert.equal(result.code, 0, result.output);
+  } finally {
+    await server.close();
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test('PhoneApp remembers the Finance eye toggle across navigation and reload', { timeout: 120000 }, async () => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'apex-phone-finance-eye-'));
+  const server = await createServer({ cacheDir: path.join(temp, 'cache'), server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
+  try {
+    await server.listen();
+    const main = path.join(temp, 'main.cjs');
+    const url = `http://localhost:${server.httpServer.address().port}/phone.html`;
+    await writeFile(main, `
+      const { app, BrowserWindow } = require('electron');
+      const assert = require('node:assert/strict');
+      app.whenReady().then(async () => {
+        try {
+          const win = new BrowserWindow({ show: false, width: 393, height: 852, webPreferences: { backgroundThrottling: false } });
+          const run = (code) => win.webContents.executeJavaScript(code);
+          const wait = async (code, label) => {
+            for (let i = 0; i < 400; i++) {
+              if (await run(code)) return;
+              await new Promise((r) => setTimeout(r, 25));
+            }
+            throw new Error('Timed out: ' + label);
+          };
+          const openFinance = async () => {
+            await wait('!!document.querySelector("nav.ph-tabs button[aria-label^=More]")', 'More tab');
+            await run('document.querySelector("nav.ph-tabs button[aria-label^=More]").click()');
+            await wait('[...document.querySelectorAll(".ph-more-tile strong")].some((el) => el.textContent === "Finance")', 'Finance tile');
+            await run('[...document.querySelectorAll(".ph-more-tile")].find((t) => t.querySelector("strong")?.textContent === "Finance").click()');
+            await wait('!!document.querySelector(".ph-fin-toggle")', 'Finance eye button');
+          };
+          const eyePressed = () => run('document.querySelector(".ph-fin-toggle")?.getAttribute("aria-pressed")');
+          const stored = () => run('localStorage.getItem(' + JSON.stringify(${JSON.stringify(FINANCE_SHOW_BALANCES_KEY)}) + ')');
+
+          await win.loadURL(${JSON.stringify(url)});
+          await openFinance();
+          assert.equal(await eyePressed(), 'false', 'defaults hidden before any choice');
+          assert.equal(await stored(), null, 'opening Finance without toggling writes nothing');
+
+          // Toggle ON -> persists across leaving Finance and reloading the phone app.
+          await run('document.querySelector(".ph-fin-toggle").click()');
+          await wait('document.querySelector(".ph-fin-toggle")?.getAttribute("aria-pressed") === "true"', 'eye toggled on');
+          assert.equal(await stored(), 'shown');
+          await run('document.querySelector(".ph-back").click()');
+          await wait('[...document.querySelectorAll(".ph-more-tile strong")].some((el) => el.textContent === "Finance")', 'returned to More');
+          await run('[...document.querySelectorAll(".ph-more-tile")].find((t) => t.querySelector("strong")?.textContent === "Finance").click()');
+          await wait('!!document.querySelector(".ph-fin-toggle")', 'returned to Finance');
+          assert.equal(await eyePressed(), 'true', 'shown choice survives tab navigation');
+
+          await win.webContents.reload();
+          await openFinance();
+          assert.equal(await eyePressed(), 'true', 'shown choice survives reload');
+
+          // Toggle OFF -> persists across leaving Finance and reloading the phone app.
+          await run('document.querySelector(".ph-fin-toggle").click()');
+          await wait('document.querySelector(".ph-fin-toggle")?.getAttribute("aria-pressed") === "false"', 'eye toggled off');
+          assert.equal(await stored(), 'hidden');
+          await run('document.querySelector(".ph-back").click()');
+          await wait('[...document.querySelectorAll(".ph-more-tile strong")].some((el) => el.textContent === "Finance")', 'returned to More after hiding');
+          await run('[...document.querySelectorAll(".ph-more-tile")].find((t) => t.querySelector("strong")?.textContent === "Finance").click()');
+          await wait('!!document.querySelector(".ph-fin-toggle")', 'returned to Finance after hiding');
+          assert.equal(await eyePressed(), 'false', 'hidden choice survives tab navigation');
+
+          await win.webContents.reload();
+          await openFinance();
+          assert.equal(await eyePressed(), 'false', 'hidden choice survives reload');
+
+          win.destroy();
+          app.exit(0);
+        } catch (error) {
+          console.error(error?.stack || error);
+          app.exit(1);
+        }
+      });
+    `);
+    const result = await runElectronScenario(electron, main, temp, { timeoutMs: 45000, attempts: 1 });
     assert.equal(result.code, 0, result.output);
   } finally {
     await server.close();
