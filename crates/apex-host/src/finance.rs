@@ -1540,10 +1540,13 @@ impl Finance {
         if needs_backfill {
             // Keep the live cursor and ledger authoritative. Replay only to decorate rows
             // that survived the incremental sync, even if Plaid's history window changed.
-            let (_, historical) = self
+            let Ok((_, historical)) = self
                 .transaction_pages(&sync_request, item, None, &BTreeMap::new(), &mut Vec::new())
                 .await
-                .map_err(|e| format!("Transactions synced. Merchant logos will retry on the next sync. {e}"))?;
+            else {
+                // The ledger synced successfully. Leave the replay pending for the next sync.
+                return Ok(());
+            };
             {
                 let mut state = self.state.lock().unwrap();
                 for tx in state.transactions.iter_mut().filter(|tx| tx.item_id == item.item_id && tx.logo_url.is_none()) {
@@ -2536,8 +2539,10 @@ mod tests {
             let reload = || Finance::with_endpoints(dir.path().to_path_buf(), finance.prod_url.clone(), finance.sandbox_url.clone(), false);
             let upgraded = reload();
             mock.fail_replay_once.store(true, Ordering::SeqCst);
-            assert!(upgraded.sync(Some("item-example-1".into())).await.unwrap_err().contains("Merchant logos will retry"));
+            let synced = upgraded.sync(Some("item-example-1".into())).await.unwrap();
+            assert!(synced.items[0].error.is_none());
             let interrupted = load_state_file(&finance_path);
+            assert!(interrupted.items[0].error.is_none());
             assert!(interrupted.merchant_logos_synced.is_empty());
             assert!(interrupted.transactions.iter().all(|tx| tx.logo_url.is_none()));
             assert_eq!(interrupted.items[0].cursor.as_deref(), Some("cursor_final_v2"));

@@ -38,7 +38,7 @@ test('merchant marks: initials, safe logo addresses, and fixed icons for money m
   assert.equal(merchantInitials(null), '');
 
   assert.equal(merchantLogoUrl('https://plaid-merchant-logos.plaid.com/starbucks_956.png'), 'https://plaid-merchant-logos.plaid.com/starbucks_956.png');
-  for (const bad of [null, undefined, '', 'not a url', 'https://other.example/shop.png', 'http://logos.example/a.png', 'data:image/png;base64,AAAA', 'javascript:alert(1)', 'file:///etc/hosts', 'https://user:pass@logos.example/a.png']) {
+  for (const bad of [null, undefined, '', 'not a url', 'https://other.example/shop.png', 'http://plaid-merchant-logos.plaid.com/a.png', 'data:image/png;base64,AAAA', 'javascript:alert(1)', 'file:///etc/hosts', 'https://user:pass@logos.example/a.png']) {
     assert.equal(merchantLogoUrl(bad), null, String(bad));
   }
 
@@ -313,7 +313,7 @@ const uiFixture = `<div id="root"></div><script type="module">
       { transactionId: 'tx-2', itemId: 'item-1', accountId: 'acc-2', name: 'City Clinic', merchantName: 'City Clinic', logoUrl: 'https://plaid-merchant-logos.plaid.com/gone.svg', amount: 210.00, currency: 'USD', date: '2026-12-04', pending: false, category: 'Medical' },
       { transactionId: 'tx-3', itemId: 'item-1', accountId: 'acc-1', name: 'Hardware Depot refund', merchantName: 'Hardware Depot refund', amount: -18.61, currency: 'USD', date: '2026-12-03', pending: false, category: 'Shopping' },
       { transactionId: 'tx-move', itemId: 'item-1', accountId: 'acc-2', name: 'Transfer to savings', logoUrl: 'https://plaid-merchant-logos.plaid.com/coffee.svg', amount: 300.00, currency: 'USD', date: '2026-12-02', pending: false, category: 'Transfer out' },
-      { transactionId: 'tx-nov-film', itemId: 'item-1', accountId: 'acc-1', name: 'Film Club', logoUrl: 'http://plaid-merchant-logos.plaid.com/coffee.svg', amount: 42.00, currency: 'USD', date: '2026-11-20', pending: false, category: 'Entertainment' },
+      { transactionId: 'tx-nov-film', itemId: 'item-1', accountId: 'acc-1', name: 'Film Club', logoUrl: 'https://other.example/film.svg', amount: 42.00, currency: 'USD', date: '2026-11-20', pending: false, category: 'Entertainment' },
       { transactionId: 'tx-nov-market', itemId: 'item-1', accountId: 'acc-2', name: 'Corner Market', amount: 100.00, currency: 'USD', date: '2026-11-03', pending: false, category: 'Groceries' },
       { transactionId: 'tx-nov-return', itemId: 'item-1', accountId: 'acc-1', name: 'Returned card payment', amount: 1234.56, currency: 'USD', date: '2026-11-10', pending: false, category: 'Loan payments', reversed: true },
       { transactionId: 'tx-nov-pay', itemId: 'item-1', accountId: 'acc-1', name: 'Autopay payment', amount: -1234.56, currency: 'USD', date: '2026-11-05', pending: false, category: 'Loan payments', reversed: true },
@@ -471,11 +471,13 @@ async function uiScenario(url) {
     throw new Error(`Timed out ${label}: ` + await run(() => document.body.innerText));
   }
   // Merchant logos never leave this machine in the test: one address answers with a picture, the rest are missing.
-  win.webContents.session.protocol.handle('https', (request) => (
-    request.url === 'https://plaid-merchant-logos.plaid.com/coffee.svg'
+  const imageRequests = new Set();
+  win.webContents.session.protocol.handle('https', (request) => {
+    imageRequests.add(request.url);
+    return request.url === 'https://plaid-merchant-logos.plaid.com/coffee.svg'
       ? new Response('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#0a7"/></svg>', { headers: { 'content-type': 'image/svg+xml' } })
-      : new Response('', { status: 404 })
-  ));
+      : new Response('', { status: 404 });
+  });
   try {
     await win.loadURL(url);
     await wait(() => document.querySelectorAll('.ph-more-tile').length === 7, '7 More tiles');
@@ -576,6 +578,7 @@ async function uiScenario(url) {
       const kind = (name) => [...document.querySelectorAll('.ph-fin-tx')].find((row) => row.querySelector('strong').textContent === name)?.firstElementChild.dataset.kind;
       return kind('Coffee Roasters') === 'logo' && kind('City Clinic') === 'initials' && !document.querySelector('.ph-fin-tx img[src$="gone.svg"]');
     }, 'logo loaded and the missing one fell back');
+    assert.ok(imageRequests.has('https://plaid-merchant-logos.plaid.com/coffee.svg'));
     const decMarks = await run(marks);
     assert.deepEqual(Object.keys(decMarks), ['Coffee Roasters', 'City Clinic', 'Hardware Depot refund', 'Transfer to savings']);
     for (const [name, mark] of Object.entries(decMarks)) {
@@ -766,8 +769,9 @@ async function uiScenario(url) {
         return [mark.dataset.kind, mark.textContent, Boolean(mark.querySelector('svg')), Boolean(mark.querySelector('img'))];
       })),
       [['card-payment', '', true, false], ['card-payment', '', true, false], ['initials', 'FC', false, false]],
-      'card payments show a card icon; a logo address that is not https is never loaded',
+      'card payments show a card icon; an off-host logo falls back to initials',
     );
+    assert.equal(imageRequests.has('https://other.example/film.svg'), false, 'off-host merchant logo never requested');
     await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Autopay payment')).click());
     await wait(() => document.querySelector('.ph-sheet'), 'returned payment sheet');
     assert.match(await run(() => document.querySelector('.ph-sheet').innerText), /bank returned this payment/);
@@ -949,6 +953,7 @@ async function uiScenario(url) {
       'stalled financeKeysSave times out cleanly and re-enables Test and save',
     );
   } finally {
+    win.webContents.session.protocol.unhandle('https');
     win.destroy();
   }
 }
