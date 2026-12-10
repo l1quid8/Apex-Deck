@@ -1064,10 +1064,24 @@ test('PhoneApp remembers the Finance eye toggle across navigation and reload', {
           const eyePressed = () => run('document.querySelector(".ph-fin-toggle")?.getAttribute("aria-pressed")');
           const stored = () => run('localStorage.getItem(' + JSON.stringify(${JSON.stringify(FINANCE_SHOW_BALANCES_KEY)}) + ')');
 
+          const reloadFresh = async () => {
+            await run('window.__financeEyeReloadSentinel = 1');
+            await win.loadURL(${JSON.stringify(url)});
+            await wait('!!document.querySelector("nav.ph-tabs button[aria-label^=More]")', 'app mounted after reload');
+            assert.equal(await run('window.__financeEyeReloadSentinel'), undefined, 'reload created a fresh document');
+          };
+
           await win.loadURL(${JSON.stringify(url)});
+          await wait('!!document.querySelector("nav.ph-tabs button[aria-label^=More]")', 'initial app mount');
+          assert.equal(await stored(), null, 'initial mount writes nothing before any choice');
           await openFinance();
           assert.equal(await eyePressed(), 'false', 'defaults hidden before any choice');
           assert.equal(await stored(), null, 'opening Finance without toggling writes nothing');
+
+          // Rapid double-tap stays in sync between UI state and storage (hidden -> shown -> hidden).
+          await run('(() => { const b = document.querySelector(".ph-fin-toggle"); b.click(); b.click(); })()');
+          await wait('localStorage.getItem(' + JSON.stringify(${JSON.stringify(FINANCE_SHOW_BALANCES_KEY)}) + ') === "hidden" && document.querySelector(".ph-fin-toggle")?.getAttribute("aria-pressed") === "false"', 'rapid double-tap returns to hidden and syncs storage');
+          assert.equal(await stored(), 'hidden', 'rapid double-tap keeps storage aligned with UI');
 
           // Toggle ON -> persists across leaving Finance and reloading the phone app.
           await run('document.querySelector(".ph-fin-toggle").click()');
@@ -1079,9 +1093,10 @@ test('PhoneApp remembers the Finance eye toggle across navigation and reload', {
           await wait('!!document.querySelector(".ph-fin-toggle")', 'returned to Finance');
           assert.equal(await eyePressed(), 'true', 'shown choice survives tab navigation');
 
-          await win.webContents.reload();
+          await reloadFresh();
+          assert.equal(await stored(), 'shown', 'mount after reload does not reset stored shown choice');
           await openFinance();
-          assert.equal(await eyePressed(), 'true', 'shown choice survives reload');
+          assert.equal(await eyePressed(), 'true', 'shown choice survives reload on first Finance frame');
 
           // Toggle OFF -> persists across leaving Finance and reloading the phone app.
           await run('document.querySelector(".ph-fin-toggle").click()');
@@ -1093,9 +1108,10 @@ test('PhoneApp remembers the Finance eye toggle across navigation and reload', {
           await wait('!!document.querySelector(".ph-fin-toggle")', 'returned to Finance after hiding');
           assert.equal(await eyePressed(), 'false', 'hidden choice survives tab navigation');
 
-          await win.webContents.reload();
+          await reloadFresh();
+          assert.equal(await stored(), 'hidden', 'mount after reload does not reset stored hidden choice');
           await openFinance();
-          assert.equal(await eyePressed(), 'false', 'hidden choice survives reload');
+          assert.equal(await eyePressed(), 'false', 'hidden choice survives reload on first Finance frame');
 
           win.destroy();
           app.exit(0);

@@ -562,10 +562,12 @@ export function PhoneApp() {
     }
   }, [tab]);
   const toggleFinanceBalances = () => {
-    const next = !showFinanceBalances;
-    setShowFinanceBalances(next);
-    try { saveFinanceShowBalances(localStorage, next); }
-    catch { /* lasts this session */ }
+    setShowFinanceBalances((prev) => {
+      const next = !prev;
+      try { saveFinanceShowBalances(localStorage, next); }
+      catch { /* lasts this session */ }
+      return next;
+    });
   };
   const toggleAlfredStartScreen = () => {
     try {
