@@ -25,6 +25,10 @@ const EFFORT_LABELS: Record<string, string> = {
   xhigh: "Extra high",
   max: "Max",
   ultra: "Ultra",
+  // Some providers offer reasoning modes, not graded levels.
+  disabled: "Off",
+  adaptive: "Auto",
+  enabled: "On",
 };
 
 export function effortLabel(level: string): string {
@@ -211,9 +215,10 @@ export function modelGroups(tool: AgentTool, reported: ModelChoice[], toolLabel:
 /**
  * Least reasoning first. The slider and the picker both read left to right,
  * and low to high. A level not listed here stays after these, in the order
- * it was given.
+ * it was given. The three modes sit beside their nearest level: off with
+ * none, auto just above medium, on just above high.
  */
-const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const EFFORT_ORDER = ["none", "disabled", "minimal", "low", "medium", "adaptive", "high", "enabled", "xhigh", "max", "ultra"];
 
 function leastReasoningFirst(levels: readonly string[]): string[] {
   const rank = (level: string) => {

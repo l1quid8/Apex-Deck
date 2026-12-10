@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AGENT_EFFORTS, AGENT_MODELS, apiModelGroups, apiModelList, contextSize, defaultEffortFor, effortsFor, modelGroups } from '../src/models.ts';
+import { AGENT_EFFORTS, AGENT_MODELS, apiModelGroups, apiModelList, contextSize, defaultEffortFor, effortLabel, effortsFor, modelGroups } from '../src/models.ts';
 
 test('grok catalog order is shown least reasoning first', () => {
   const reported = [
@@ -93,4 +93,15 @@ test('antigravity/gemini models include argon shortcut and argon group', () => {
   assert(argonGroup);
   assert(argonGroup.models.some(m => m.id === 'gemini-4-argon'));
   assert(argonGroup.models.some(m => m.id === 'gemini-4-argon-preview'));
+});
+
+test('a provider that reports on, off and auto reasoning modes gets a plain three-step control', () => {
+  // Some servers offer modes, not graded levels, and may list them in any order.
+  const groups = apiModelGroups([{ id: 'thinker', efforts: ['enabled', 'disabled', 'adaptive'] }]);
+  const levels = effortsFor(['none', 'minimal', 'low', 'medium', 'high', 'xhigh'], groups, 'thinker');
+  assert.deepEqual(levels, ['disabled', 'adaptive', 'enabled']);
+  assert.deepEqual(levels.map(effortLabel), ['Off', 'Auto', 'On']);
+  // A new pick starts on Auto, the nearest step to medium.
+  assert.equal(defaultEffortFor(levels), 'adaptive');
+  assert.equal(defaultEffortFor(['disabled', 'enabled']), 'enabled');
 });
