@@ -270,11 +270,45 @@
 .ph-fin-count b { color: var(--text); }
 .ph-section.ph-fin-day { margin-top: 14px; font-size: 13px; }
 .ph-app .ph-list > .ph-fin-tx.ph-srow { padding-right: 20px; }
+/* The round mark beside a transaction: merchant logo, initials, or a fixed icon for transfers and card payments. */
+.ph-fin-logo {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  overflow: hidden;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  line-height: 1;
+  user-select: none;
+}
+.ph-fin-logo img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+}
+/* Logos are drawn for a white page; a white disc keeps dark marks readable on the dark theme. */
+.ph-fin-logo-loaded { background: #fff; }
+.ph-fin-logo-loaded img { opacity: 1; }
+.ph-fin-logo-lg { width: 44px; height: 44px; font-size: 15px; }
+.ph-fin-tx > .ph-srow-value { flex: none; }
 
 /* Finance detail sheets */
 .ph-fin-big { color: var(--muted); margin: 0 0 12px !important; }
 .ph-fin-big b { font-size: 30px; letter-spacing: -0.7px; color: var(--text); }
 .ph-fin-big b.ph-fin-in { color: var(--mint); }
+/* Inline, so "+$18.61 received" still reads as one line of text beside the mark. */
+.ph-fin-big .ph-fin-logo { vertical-align: middle; margin: -4px 12px 0 0; }
 .ph-fin-lines { margin-bottom: 6px; }
 .ph-fin-line {
   display: flex;
