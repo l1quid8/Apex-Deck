@@ -428,83 +428,10 @@ export interface UsageResetReply {
 }
 
 /** BYOK Plaid Trial Finance subsystem (`crates/apex-host/src/finance.rs`). */
-export type FinanceKeySource = "saved" | "environment" | "missing";
-export interface FinanceItem {
-  itemId: string;
-  institutionId?: string | null;
-  institutionName: string;
-  cursor?: string | null;
-  linkedAt: number;
-  lastSyncedAt?: number | null;
-  error?: string | null;
-}
-export interface FinanceAccount {
-  accountId: string;
-  itemId: string;
-  institutionName: string;
-  name: string;
-  officialName?: string | null;
-  mask?: string | null;
-  kind: string;
-  subtype?: string | null;
-  currentBalance?: number | null;
-  availableBalance?: number | null;
-  limit?: number | null;
-  currency: string;
-}
-export interface FinanceTransaction {
-  transactionId: string;
-  itemId: string;
-  accountId: string;
-  name: string;
-  merchantName?: string | null;
-  logoUrl?: string | null;
-  /** Positive = purchase / outflow; negative = credit / payment / refund. */
-  amount: number;
-  currency: string;
-  date: string;
-  pending: boolean;
-  category: string;
-  /** A card payment the bank returned, or the return itself. Not a real payment. */
-  reversed?: boolean;
-}
-export interface FinanceMonthSpend {
-  /** `YYYY-MM` */
-  month: string;
-  total: number;
-  categories: FinanceCategorySpend[];
-}
-export interface FinanceCategorySpend {
-  category: string;
-  amount: number;
-  count: number;
-}
-/** One day of net worth (cash + investments − owed). */
-export interface FinanceNetWorthDay {
-  /** `YYYY-MM-DD` */
-  date: string;
-  netWorth: number;
-  /** True when worked out backwards from transactions, false when saved from real balances that day. */
-  estimated: boolean;
-}
-export interface FinanceSnapshot {
-  configured: boolean;
-  keySource: FinanceKeySource;
-  clientIdHint?: string | null;
-  lifetimeSlotsUsed: number;
-  trialSlotLimit: number;
-  lastSyncedAt?: number | null;
-  items: FinanceItem[];
-  accounts: FinanceAccount[];
-  transactions: FinanceTransaction[];
-  categories: FinanceCategorySpend[];
-  spendFromDate?: string | null;
-  spendToDate?: string | null;
-  /** Newest month first. Missing from hosts older than the month view. */
-  months?: FinanceMonthSpend[];
-  /** One entry per day, oldest first, no gaps. Missing from hosts older than the net-worth page. */
-  netWorthHistory?: FinanceNetWorthDay[];
-}
+export type {
+  FinanceAccount, FinanceCategorySpend, FinanceItem, FinanceKeySource, FinanceMonthSpend,
+  FinanceNetWorthDay, FinanceSnapshot, FinanceTransaction,
+} from "./generated/protocol.ts";
 export interface FinanceLinkSession {
   linkToken?: string | null;
   hostedLinkUrl?: string | null;
@@ -512,7 +439,7 @@ export interface FinanceLinkSession {
 }
 export interface FinanceLinkCompleteReply {
   completed: boolean;
-  snapshot: FinanceSnapshot;
+  snapshot: Wire.FinanceSnapshot;
 }
 
 export type { MainView, AssistantSection } from "./assistantWorkspaceModel";
