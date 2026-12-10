@@ -35,6 +35,7 @@ import type { PhoneHost } from "../phoneBackend";
 import type { FinanceAccount, FinanceItem, FinanceTransaction } from "../types";
 import { ChevronDown, ChevronRight, Coins, CreditCard, Plus, RefreshCw, X } from "./icons";
 import { FinanceNetWorthPage, FinanceSpendingPage, formatChange, formatOwed } from "./PhoneFinancePages";
+import { FinanceTxAvatar } from "./FinanceTxAvatar";
 import { nativeBankSignIn, type BankSignInOpener } from "./bankSignIn";
 
 export interface FinanceHostLink {
@@ -975,6 +976,7 @@ export function PhoneFinance({
         className="ph-srow ph-wt-row ph-fin-tx"
         onClick={() => setSheet({ kind: "transaction", tx })}
       >
+        <FinanceTxAvatar tx={tx} />
         <span className="ph-grow">
           <strong>{tx.merchantName || tx.name}</strong>
           <small>
@@ -1504,6 +1506,7 @@ export function PhoneFinance({
         return (
           <FinanceSheet title={title} onClose={() => setSheet(null)}>
             <p className="ph-fin-big">
+              <FinanceTxAvatar tx={tx} large />
               <b className={`ph-fin-amt${tx.reversed ? " ph-fin-reversed" : ""}${showBalances && isMoneyIn ? " ph-fin-in" : ""}`}>
                 {amtText}
               </b>

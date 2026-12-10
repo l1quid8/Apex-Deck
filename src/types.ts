@@ -458,6 +458,8 @@ export interface FinanceTransaction {
   accountId: string;
   name: string;
   merchantName?: string | null;
+  /** The merchant's logo, when the bank data has one. An https address. */
+  logoUrl?: string | null;
   /** Positive = purchase / outflow; negative = credit / payment / refund. */
   amount: number;
   currency: string;
