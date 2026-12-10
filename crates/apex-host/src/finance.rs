@@ -64,6 +64,8 @@ pub struct FinanceItem {
     pub institution_id: Option<String>,
     pub institution_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
     pub linked_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -200,6 +202,8 @@ struct FinanceState {
     counted_item_hashes: Vec<String>,
     #[serde(default)]
     merchant_logos_synced: HashSet<String>,
+    #[serde(default)]
+    institution_logos_synced: HashSet<String>,
     #[serde(default)]
     net_worth_days: BTreeMap<String, f64>,
     #[serde(default)]
@@ -402,6 +406,42 @@ fn merchant_logo_url(value: &Value) -> Option<String> {
         && url.password().is_none()
         && url.as_str().len() <= 512)
         .then(|| url.to_string())
+}
+
+/// Cap stored bank logos to 64 KiB base64 (~48 KiB PNG) so snapshots stay compact.
+const MAX_INSTITUTION_LOGO_B64_LEN: usize = 65_536;
+const MAX_INSTITUTION_LOGO_BYTES: usize = 49_152;
+/// PNG 8-byte signature followed by the mandatory 13-byte IHDR chunk header.
+const PNG_IHDR_PREFIX: &[u8; 16] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+/// Minimum byte length of PNG signature (8) + complete IHDR chunk (4 len + 4 type + 13 data + 4 CRC).
+const MIN_PNG_BYTES: usize = 33;
+
+/// Validate Plaid's base64-encoded institution PNG logo and return a canonical `data:` URL.
+fn institution_logo_data_url(value: &Value) -> Option<String> {
+    use base64::Engine as _;
+
+    let raw = value.as_str()?;
+    if raw.is_empty() || raw.len() > MAX_INSTITUTION_LOGO_B64_LEN * 2 {
+        return None;
+    }
+    let cleaned: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() || cleaned.len() > MAX_INSTITUTION_LOGO_B64_LEN {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(cleaned.as_bytes())
+        .ok()?;
+    if decoded.len() < MIN_PNG_BYTES
+        || decoded.len() > MAX_INSTITUTION_LOGO_BYTES
+        || !decoded.starts_with(PNG_IHDR_PREFIX)
+    {
+        return None;
+    }
+    let canonical = base64::engine::general_purpose::STANDARD.encode(&decoded);
+    if canonical.len() > MAX_INSTITUTION_LOGO_B64_LEN {
+        return None;
+    }
+    Some(format!("data:image/png;base64,{canonical}"))
 }
 
 fn parse_transaction(raw: &Value, item_id: &str) -> Option<FinanceTransaction> {
@@ -1299,7 +1339,7 @@ impl Finance {
         let token_for_save = access_token.clone();
         blocking_keys(move || apex_adapters::keys::save(&token_key, &token_for_save)).await?;
 
-        let (resolved_inst_id, resolved_inst_name) = self
+        let (resolved_inst_id, resolved_inst_name, resolved_logo, logo_synced) = self
             .resolve_institution_metadata(&client_id, &secret, &access_token, institution_id, institution_name)
             .await;
 
@@ -1315,17 +1355,24 @@ impl Finance {
                     existing.institution_id = resolved_inst_id;
                 }
                 existing.institution_name = resolved_inst_name;
+                if logo_synced {
+                    existing.logo = resolved_logo;
+                }
                 existing.error = None;
             } else {
                 state.items.push(FinanceItem {
                     item_id: item_id.clone(),
                     institution_id: resolved_inst_id,
                     institution_name: resolved_inst_name,
+                    logo: resolved_logo,
                     cursor: None,
                     linked_at: now_ms(),
                     last_synced_at: None,
                     error: None,
                 });
+            }
+            if logo_synced {
+                state.institution_logos_synced.insert(item_id.clone());
             }
         }
         self.persist_current()?;
@@ -1346,7 +1393,7 @@ impl Finance {
         access_token: &str,
         institution_id: Option<String>,
         institution_name: Option<String>,
-    ) -> (Option<String>, String) {
+    ) -> (Option<String>, String, Option<String>, bool) {
         let clean_id = institution_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -1354,7 +1401,7 @@ impl Finance {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            return (clean_id, name);
+            return (clean_id, name, None, false);
         }
 
         // Fall back to `/accounts/get` `item.institution_id` -> `/institutions/get_by_id`.
@@ -1387,17 +1434,23 @@ impl Finance {
                         "secret": secret,
                         "institution_id": id,
                         "country_codes": ["US"],
+                        "options": { "include_optional_metadata": true },
                     }),
                 )
                 .await
             {
-                if let Some(name) = inst["institution"]["name"].as_str().filter(|s| !s.is_empty()) {
-                    return (inst_id, name.trim().to_string());
-                }
+                let logo = institution_logo_data_url(&inst["institution"]["logo"]);
+                let name = inst["institution"]["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Linked bank")
+                    .to_string();
+                return (inst_id, name, logo, true);
             }
         }
 
-        (inst_id, "Linked bank".to_string())
+        (inst_id, "Linked bank".to_string(), None, false)
     }
 
     /// Incrementally sync one linked item (or all linked items when `None`) via
@@ -1483,6 +1536,19 @@ impl Finance {
             .await
             .map_err(|e| format!("{} sync failed: {}", item.institution_name, e.error_message))?;
 
+        let accounts_inst_id = accounts_res["item"]["institution_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let effective_inst_id = item
+            .institution_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| accounts_inst_id.clone());
+
         let mut latest_accounts: Vec<FinanceAccount> = accounts_res["accounts"]
             .as_array()
             .into_iter()
@@ -1490,10 +1556,19 @@ impl Finance {
             .filter_map(|raw| parse_account(raw, &item.item_id, &item.institution_name))
             .collect();
 
-        if !latest_accounts.is_empty() {
+        if !latest_accounts.is_empty() || accounts_inst_id.is_some() {
             let mut state = self.state.lock().unwrap();
-            state.accounts.retain(|a| a.item_id != item.item_id);
-            state.accounts.extend(latest_accounts.clone());
+            if let Some(ref inst_id) = accounts_inst_id {
+                if let Some(stored) = state.items.iter_mut().find(|i| i.item_id == item.item_id) {
+                    if stored.institution_id.is_none() {
+                        stored.institution_id = Some(inst_id.clone());
+                    }
+                }
+            }
+            if !latest_accounts.is_empty() {
+                state.accounts.retain(|a| a.item_id != item.item_id);
+                state.accounts.extend(latest_accounts.clone());
+            }
         }
 
         // Snapshot pre-sync cursor and pre-sync transactions for this item so we only commit
@@ -1520,9 +1595,19 @@ impl Finance {
             "access_token": access_token,
             "count": 500,
         });
-        let (final_cursor, staged_txs) = self
+        let (final_cursor, staged_txs) = match self
             .transaction_pages(&sync_request, item, initial_cursor.as_deref(), &base_item_txs, &mut latest_accounts)
-            .await?;
+            .await
+        {
+            Ok(ok) => ok,
+            Err(err) => {
+                // Run after `/transactions/sync` returns so even `PRODUCT_NOT_READY` links get bank logos
+                // without delaying balances/transactions or masking the sync result.
+                self.sync_institution_logo_if_needed(client_id, secret, &item.item_id, effective_inst_id.as_deref())
+                    .await;
+                return Err(err);
+            }
+        };
         let needs_backfill;
         // Commit cursor, accounts, and deduplicated capped transactions atomically.
         let synced_at = now_ms();
@@ -1566,25 +1651,76 @@ impl Finance {
         if needs_backfill {
             // Keep the live cursor and ledger authoritative. Replay only to decorate rows
             // that survived the incremental sync, even if Plaid's history window changed.
-            let Ok((_, historical)) = self
+            if let Ok((_, historical)) = self
                 .transaction_pages(&sync_request, item, None, &BTreeMap::new(), &mut Vec::new())
                 .await
-            else {
-                // The ledger synced successfully. Leave the replay pending for the next sync.
-                return Ok(());
-            };
             {
-                let mut state = self.state.lock().unwrap();
-                for tx in state.transactions.iter_mut().filter(|tx| tx.item_id == item.item_id && tx.logo_url.is_none()) {
-                    if let Some(previous) = historical.get(&tx.transaction_id) {
-                        tx.logo_url.clone_from(&previous.logo_url);
+                {
+                    let mut state = self.state.lock().unwrap();
+                    for tx in state.transactions.iter_mut().filter(|tx| tx.item_id == item.item_id && tx.logo_url.is_none()) {
+                        if let Some(previous) = historical.get(&tx.transaction_id) {
+                            tx.logo_url.clone_from(&previous.logo_url);
+                        }
+                    }
+                    state.merchant_logos_synced.insert(item.item_id.clone());
+                }
+                self.persist_current()?;
+            }
+        }
+
+        // Best-effort once-per-item bank logo fetch after balances & transactions finish.
+        self.sync_institution_logo_if_needed(client_id, secret, &item.item_id, effective_inst_id.as_deref())
+            .await;
+        Ok(())
+    }
+
+    async fn sync_institution_logo_if_needed(
+        &self,
+        client_id: &str,
+        secret: &str,
+        item_id: &str,
+        institution_id: Option<&str>,
+    ) {
+        let Some(inst_id) = institution_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if self.state.lock().unwrap().institution_logos_synced.contains(item_id) {
+            return;
+        }
+        match self
+            .plaid_post(
+                "/institutions/get_by_id",
+                &json!({
+                    "client_id": client_id,
+                    "secret": secret,
+                    "institution_id": inst_id,
+                    "country_codes": ["US"],
+                    "options": { "include_optional_metadata": true },
+                }),
+            )
+            .await
+        {
+            Ok(inst) => {
+                let logo = institution_logo_data_url(&inst["institution"]["logo"]);
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(stored) = state.items.iter_mut().find(|i| i.item_id == item_id) {
+                        stored.logo = logo;
+                        state.institution_logos_synced.insert(item_id.to_string());
                     }
                 }
-                state.merchant_logos_synced.insert(item.item_id.clone());
+                if let Err(err) = self.persist_current() {
+                    eprintln!("[apex-deck] could not save bank logo for {item_id}: {err}");
+                }
             }
-            self.persist_current()?;
+            Err(err) => {
+                eprintln!(
+                    "[apex-deck] Plaid institution logo fetch failed for {inst_id}: {} {}",
+                    err.error_code.as_deref().unwrap_or("-"),
+                    err.error_message
+                );
+            }
         }
-        Ok(())
     }
 
     async fn transaction_pages(
@@ -1722,6 +1858,7 @@ impl Finance {
             let mut state = self.state.lock().unwrap();
             state.items.retain(|i| i.item_id != item_id);
             state.merchant_logos_synced.remove(&item_id);
+            state.institution_logos_synced.remove(&item_id);
             state.net_worth_days.clear();
             state.accounts.retain(|a| a.item_id != item_id);
             state.transactions.retain(|t| t.item_id != item_id);
@@ -2096,6 +2233,7 @@ mod tests {
             item_id: "item".into(),
             institution_name: "Test Bank".into(),
             institution_id: None,
+            logo: None,
             linked_at: 0,
             cursor: None,
             last_synced_at: None,
@@ -2294,6 +2432,52 @@ mod tests {
         }
     }
 
+    /// Valid 1×1 transparent PNG (67 bytes).
+    const TINY_PNG_B64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+    #[test]
+    fn institution_logo_validates_png_bounds_and_canonicalizes_base64() {
+        use base64::Engine as _;
+
+        let expected = format!("data:image/png;base64,{TINY_PNG_B64}");
+        assert_eq!(institution_logo_data_url(&json!(TINY_PNG_B64)).as_deref(), Some(expected.as_str()));
+
+        let wrapped = format!("  {}\n{}\r\n ", &TINY_PNG_B64[..24], &TINY_PNG_B64[24..]);
+        assert_eq!(institution_logo_data_url(&json!(wrapped)).as_deref(), Some(expected.as_str()));
+
+        // Exact boundary: 49,152 raw bytes -> 65,536 canonical base64 chars is accepted; +1 byte rejected.
+        let mut at_limit = vec![0u8; MAX_INSTITUTION_LOGO_BYTES];
+        at_limit[..PNG_IHDR_PREFIX.len()].copy_from_slice(PNG_IHDR_PREFIX);
+        let at_limit_b64 = base64::engine::general_purpose::STANDARD.encode(&at_limit);
+        assert_eq!(at_limit_b64.len(), MAX_INSTITUTION_LOGO_B64_LEN);
+        assert!(institution_logo_data_url(&json!(at_limit_b64)).is_some());
+
+        let mut over_limit = at_limit;
+        over_limit.push(0);
+        let over_limit_b64 = base64::engine::general_purpose::STANDARD.encode(&over_limit);
+        assert!(institution_logo_data_url(&json!(over_limit_b64)).is_none());
+
+        let svg_b64 = base64::engine::general_purpose::STANDARD
+            .encode(b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>");
+        let magic_only_b64 = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\n");
+        let short_ihdr_b64 = base64::engine::general_purpose::STANDARD.encode(PNG_IHDR_PREFIX);
+        let jpeg_b64 = base64::engine::general_purpose::STANDARD.encode([0xffu8; 64]);
+
+        for bad in [
+            Value::Null,
+            json!(""),
+            json!("not valid base64!!!"),
+            json!(format!("data:image/png;base64,{TINY_PNG_B64}")),
+            json!(svg_b64),
+            json!(magic_only_b64),
+            json!(short_ihdr_b64),
+            json!(jpeg_b64),
+        ] {
+            assert!(institution_logo_data_url(&bad).is_none(), "expected rejection for {bad}");
+        }
+    }
+
     struct MockPlaidState {
         prod_client_id: String,
         prod_secret: String,
@@ -2308,6 +2492,10 @@ mod tests {
         endless_pagination: AtomicBool,
         hosted_link_requests: std::sync::Mutex<Vec<Value>>,
         reject_completion_redirect: AtomicBool,
+        institution_logo: std::sync::Mutex<Option<String>>,
+        institution_get_by_id_calls: AtomicUsize,
+        fail_institution_logo_once: AtomicBool,
+        institution_logo_options: std::sync::Mutex<Vec<Value>>,
     }
 
     async fn spawn_mock_plaid(mock: Arc<MockPlaidState>) -> (String, String, tokio::task::JoinHandle<()>) {
@@ -2341,6 +2529,26 @@ mod tests {
 
                     let (status, resp) = match req.path.as_str() {
                         "/institutions/get" => ("200 OK", json!({ "institutions": [{ "institution_id": "ins_1", "name": "Example Bank" }], "total": 1 })),
+                        "/institutions/get_by_id" => {
+                            mock.institution_get_by_id_calls.fetch_add(1, Ordering::SeqCst);
+                            mock.institution_logo_options.lock().unwrap().push(body["options"].clone());
+                            if mock.fail_institution_logo_once.swap(false, Ordering::SeqCst) {
+                                ("500 Internal Server Error", json!({
+                                    "error_type": "API_ERROR",
+                                    "error_code": "INTERNAL_SERVER_ERROR",
+                                    "error_message": "institution lookup unavailable"
+                                }))
+                            } else {
+                                let logo = mock.institution_logo.lock().unwrap().clone();
+                                ("200 OK", json!({
+                                    "institution": {
+                                        "institution_id": body["institution_id"].as_str().unwrap_or("ins_example1"),
+                                        "name": "Example Bank",
+                                        "logo": logo,
+                                    }
+                                }))
+                            }
+                        }
                         "/link/token/create" => {
                             if let Some(hosted) = body.get("hosted_link") {
                                 mock.hosted_link_requests.lock().unwrap().push(hosted.clone());
@@ -2587,6 +2795,10 @@ mod tests {
                 endless_pagination: AtomicBool::new(false),
                 hosted_link_requests: std::sync::Mutex::new(Vec::new()),
                 reject_completion_redirect: AtomicBool::new(false),
+                institution_logo: std::sync::Mutex::new(Some(TINY_PNG_B64.into())),
+                institution_get_by_id_calls: AtomicUsize::new(0),
+                fail_institution_logo_once: AtomicBool::new(false),
+                institution_logo_options: std::sync::Mutex::new(Vec::new()),
             });
             let (prod_url, sb_url, server_handle) = spawn_mock_plaid(Arc::clone(&mock)).await;
             let finance = Finance::with_endpoints(dir.path().to_path_buf(), prod_url, sb_url, false);
@@ -2864,6 +3076,125 @@ mod tests {
                 stalled.contains("macOS Keychain") && stalled.contains("did not respond"),
                 "unexpected timeout message: {stalled}"
             );
+
+            server_handle.abort();
+        });
+    }
+
+    #[test]
+    fn institution_logo_backfill_caching_null_retry_product_not_ready_and_unlink() {
+        let _guard = crate::KEYS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        apex_adapters::keys::use_file(dir.path());
+        std::env::remove_var(KEY_CLIENT_ID);
+        std::env::remove_var(KEY_SECRET);
+
+        rt.block_on(async {
+            let expected_logo = format!("data:image/png;base64,{TINY_PNG_B64}");
+            let mock = Arc::new(MockPlaidState {
+                prod_client_id: "65f0c112233445566778899a".into(),
+                prod_secret: "prod_trial_secret_998877665544".into(),
+                sandbox_secret: "sandbox_secret_112233445566".into(),
+                mutation_once: AtomicBool::new(false),
+                sync_calls: AtomicUsize::new(0),
+                fail_unlink: AtomicBool::new(false),
+                balance_get_called: AtomicBool::new(false),
+                hosted_ready: AtomicBool::new(false),
+                product_not_ready_once: AtomicBool::new(false),
+                fail_replay_once: AtomicBool::new(false),
+                endless_pagination: AtomicBool::new(false),
+                hosted_link_requests: std::sync::Mutex::new(Vec::new()),
+                reject_completion_redirect: AtomicBool::new(false),
+                institution_logo: std::sync::Mutex::new(Some(format!("{}\n{}", &TINY_PNG_B64[..20], &TINY_PNG_B64[20..]))),
+                institution_get_by_id_calls: AtomicUsize::new(0),
+                fail_institution_logo_once: AtomicBool::new(false),
+                institution_logo_options: std::sync::Mutex::new(Vec::new()),
+            });
+            let (prod_url, sb_url, server_handle) = spawn_mock_plaid(Arc::clone(&mock)).await;
+            let reload = || Finance::with_endpoints(dir.path().to_path_buf(), prod_url.clone(), sb_url.clone(), false);
+            let finance = reload();
+            let finance_path = dir.path().join(FINANCE_FILE);
+
+            finance
+                .save_keys(mock.prod_client_id.clone(), mock.prod_secret.clone())
+                .await
+                .unwrap();
+
+            // 1. Linking without an institution_name calls /institutions/get_by_id in resolve_institution_metadata,
+            // captures the logo once, and does not double-fetch during the immediate initial sync.
+            let snap = finance
+                .link_exchange("public-production-abc".into(), None, None)
+                .await
+                .unwrap();
+            assert_eq!(snap.items[0].institution_name, "Example Bank");
+            assert_eq!(snap.items[0].institution_id.as_deref(), Some("ins_example1"));
+            assert_eq!(snap.items[0].logo.as_deref(), Some(expected_logo.as_str()));
+            assert_eq!(mock.institution_get_by_id_calls.load(Ordering::SeqCst), 1, "no double fetch on link_exchange");
+            assert_eq!(
+                mock.institution_logo_options.lock().unwrap().last(),
+                Some(&json!({ "include_optional_metadata": true }))
+            );
+
+            // 2. Subsequent sync after reload skips /institutions/get_by_id completely.
+            let reloaded = reload();
+            let snap2 = reloaded.sync(None).await.unwrap();
+            assert_eq!(snap2.items[0].logo.as_deref(), Some(expected_logo.as_str()));
+            assert_eq!(mock.institution_get_by_id_calls.load(Ordering::SeqCst), 1, "cached logo must not re-fetch");
+
+            // 3. Simulate a legacy finance.json missing institutionId, logo, and institutionLogosSynced.
+            // A transient /institutions/get_by_id failure must NOT fail sync or set item.error,
+            // still backfills institutionId from /accounts/get, and retries on the next sync.
+            let mut legacy: Value = serde_json::from_str(&std::fs::read_to_string(&finance_path).unwrap()).unwrap();
+            legacy.as_object_mut().unwrap().remove("institutionLogosSynced");
+            legacy["items"][0].as_object_mut().unwrap().remove("institutionId");
+            legacy["items"][0].as_object_mut().unwrap().remove("logo");
+            std::fs::write(&finance_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+            mock.fail_institution_logo_once.store(true, Ordering::SeqCst);
+            let upgraded = reload();
+            let after_transient = upgraded.sync(None).await.unwrap();
+            assert!(after_transient.items[0].error.is_none(), "logo failure must never fail sync");
+            assert_eq!(after_transient.items[0].institution_id.as_deref(), Some("ins_example1"));
+            assert!(after_transient.items[0].logo.is_none());
+            assert!(load_state_file(&finance_path).institution_logos_synced.is_empty(), "transient error leaves retry pending");
+            assert_eq!(mock.institution_get_by_id_calls.load(Ordering::SeqCst), 2);
+
+            // Retry succeeds and caches the canonical logo.
+            let after_retry = reload().sync(None).await.unwrap();
+            assert_eq!(after_retry.items[0].logo.as_deref(), Some(expected_logo.as_str()));
+            assert!(load_state_file(&finance_path).institution_logos_synced.contains("item-example-1"));
+            assert_eq!(mock.institution_get_by_id_calls.load(Ordering::SeqCst), 3);
+
+            // 4. A bank whose logo is null is still marked synced so we don't re-fetch on every Sync.
+            let mut no_logo_legacy: Value = serde_json::from_str(&std::fs::read_to_string(&finance_path).unwrap()).unwrap();
+            no_logo_legacy.as_object_mut().unwrap().remove("institutionLogosSynced");
+            no_logo_legacy["items"][0].as_object_mut().unwrap().remove("logo");
+            std::fs::write(&finance_path, serde_json::to_vec(&no_logo_legacy).unwrap()).unwrap();
+            *mock.institution_logo.lock().unwrap() = None;
+
+            let null_logo_snap = reload().sync(None).await.unwrap();
+            assert!(null_logo_snap.items[0].logo.is_none());
+            assert!(load_state_file(&finance_path).institution_logos_synced.contains("item-example-1"));
+            assert_eq!(mock.institution_get_by_id_calls.load(Ordering::SeqCst), 4);
+            reload().sync(None).await.unwrap();
+            assert_eq!(mock.institution_get_by_id_calls.load(Ordering::SeqCst), 4, "null logo must not re-fetch");
+
+            // 5. Unlink clears institution_logos_synced.
+            let finance = reload();
+            finance.unlink_item("item-example-1".into()).await.unwrap();
+            assert!(load_state_file(&finance_path).institution_logos_synced.is_empty());
+
+            // 6. PRODUCT_NOT_READY on /transactions/sync still fetches and persists the bank logo.
+            *mock.institution_logo.lock().unwrap() = Some(TINY_PNG_B64.into());
+            mock.product_not_ready_once.store(true, Ordering::SeqCst);
+            let pnr_snap = finance
+                .link_exchange("public-production-abc".into(), Some("ins_example1".into()), Some("Example Bank".into()))
+                .await
+                .unwrap();
+            assert!(pnr_snap.items[0].error.as_deref().unwrap().contains("preparing initial purchases"));
+            assert_eq!(pnr_snap.items[0].logo.as_deref(), Some(expected_logo.as_str()));
+            assert_eq!(mock.institution_get_by_id_calls.load(Ordering::SeqCst), 5);
 
             server_handle.abort();
         });

@@ -468,6 +468,7 @@ export type FinanceItem = {
   itemId: string;
   lastSyncedAt?: number | null;
   linkedAt: number;
+  logo?: string | null;
 };
 
 export type FinanceKeySource = "saved" | "environment" | "missing";

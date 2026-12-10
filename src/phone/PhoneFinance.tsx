@@ -36,6 +36,7 @@ import type { FinanceAccount, FinanceItem, FinanceTransaction } from "../types";
 import { ChevronDown, ChevronRight, Coins, CreditCard, Plus, RefreshCw, X } from "./icons";
 import { FinanceNetWorthPage, FinanceSpendingPage, formatChange, formatOwed } from "./PhoneFinancePages";
 import { FinanceTxAvatar } from "./FinanceTxAvatar";
+import { FinanceBankAvatar } from "./FinanceBankAvatar";
 import { nativeBankSignIn, type BankSignInOpener } from "./bankSignIn";
 
 export interface FinanceHostLink {
@@ -1241,9 +1242,10 @@ export function PhoneFinance({
                         <button
                           key={acc.accountId}
                           type="button"
-                          className="ph-srow ph-wt-row"
+                          className="ph-srow ph-wt-row ph-fin-acc"
                           onClick={() => setSheet({ kind: "account", account: acc })}
                         >
+                          <FinanceBankAvatar name={acc.institutionName} logo={item?.logo} />
                           <span className="ph-grow">
                             <strong>{accountTitleWithMask(acc)}</strong>
                             <small>
@@ -1407,6 +1409,7 @@ export function PhoneFinance({
         return (
           <FinanceSheet title={title} onClose={() => setSheet(null)}>
             <p className="ph-fin-big">
+              <FinanceBankAvatar name={acc.institutionName} logo={item?.logo} large />
               <b className="ph-fin-amt">{formatFinanceMoney(acc.currentBalance, acc.currency, showBalances)}</b>{" "}
               {owed ? "owed" : "balance"}
             </p>

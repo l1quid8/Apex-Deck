@@ -26,7 +26,7 @@ import {
   refreshUsageIfStale,
   usageTileSummary,
 } from '../src/moreDataStore.ts';
-import { financeTxAvatarKind, merchantInitials, merchantLogoUrl } from '../src/financeMerchant.ts';
+import { bankInitials, financeTxAvatarKind, institutionLogoDataUrl, merchantInitials, merchantLogoUrl } from '../src/financeMerchant.ts';
 import { FINANCE_SHOW_BALANCES_KEY, loadFinanceShowBalances, saveFinanceShowBalances } from '../src/phone/financePrivacy.ts';
 
 test('finance balance visibility defaults hidden, never writes on load, and remembers explicit choices', () => {
@@ -78,6 +78,43 @@ test('merchant marks: initials, safe logo addresses, and fixed icons for money m
   assert.equal(financeTxAvatarKind({ category: 'Transfer out' }), 'transfer');
   assert.equal(financeTxAvatarKind({ category: 'Loan payments' }, 'loan'), 'merchant');
   assert.equal(financeTxAvatarKind({ category: 'Loan payments' }, 'credit'), 'card-payment');
+});
+
+test('bank marks: two-letter initials floor and strict PNG data URL validation', () => {
+  assert.equal(bankInitials('Chase'), 'CH');
+  assert.equal(bankInitials('SoFi'), 'SO');
+  assert.equal(bankInitials('Example Bank'), 'EB');
+  assert.equal(bankInitials('Wells Fargo'), 'WF');
+  assert.equal(bankInitials('  7-Eleven  '), '7E');
+  assert.equal(bankInitials('émile'), 'ÉM');
+  assert.equal(bankInitials('A'), 'A');
+  assert.equal(bankInitials('*** ###'), '');
+  assert.equal(bankInitials(null), '');
+
+  const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+  assert.equal(institutionLogoDataUrl(tinyPng), tinyPng);
+
+  const atLimit = 'data:image/png;base64,iVBORw0KGgo' + 'A'.repeat(65536 - 11);
+  assert.equal(institutionLogoDataUrl(atLimit), atLimit);
+  const overLimit = atLimit + 'A';
+  assert.equal(institutionLogoDataUrl(overLimit), null);
+
+  for (const bad of [
+    null,
+    undefined,
+    '',
+    ` ${tinyPng}`,
+    `${tinyPng}\n`,
+    tinyPng.slice(0, 40) + '\n' + tinyPng.slice(40),
+    'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciLz4=',
+    'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQg=',
+    'data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==',
+    'data:image/png;base64,iVBORw0KGgoAAAA',
+    'https://plaid-merchant-logos.plaid.com/bank.png',
+    'javascript:alert(1)',
+  ]) {
+    assert.equal(institutionLogoDataUrl(bad), null, String(bad));
+  }
 });
 
 test('finance month, account grouping, and day helpers format and classify cleanly', () => {
@@ -327,7 +364,7 @@ const uiFixture = `<div id="root"></div><script type="module">
     lastSyncedAt: FIN_NOW - 240000,
     spendFromDate: '2026-12-01',
     spendToDate: '2026-12-05',
-    items: [{ itemId: 'item-1', institutionId: 'ins_1', institutionName: 'Example Bank', linkedAt: FIN_NOW - 86400000, lastSyncedAt: FIN_NOW - 240000 }],
+    items: [{ itemId: 'item-1', institutionId: 'ins_1', institutionName: 'Example Bank', logo: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', linkedAt: FIN_NOW - 86400000, lastSyncedAt: FIN_NOW - 240000 }],
     accounts: [
       { accountId: 'acc-1', itemId: 'item-1', institutionName: 'Example Bank', name: 'Travel Card', mask: '4242', kind: 'credit', subtype: 'credit card', currentBalance: 410.25, limit: 5000, currency: 'USD' },
       { accountId: 'acc-2', itemId: 'item-1', institutionName: 'Example Bank', name: 'Dining Card', mask: '8899', kind: 'credit', subtype: 'credit card', currentBalance: 125.50, limit: 3000, currency: 'USD' },
@@ -359,7 +396,8 @@ const uiFixture = `<div id="root"></div><script type="module">
       lifetimeSlotsUsed: financeState.lifetimeSlotsUsed + 1,
       items: [
         ...financeState.items,
-        { itemId: 'item-2', institutionId: 'ins_2', institutionName: 'Chase', linkedAt: Date.now(), lastSyncedAt: Date.now() },
+        // Passes the PNG data-URL header regex but has zeroed/corrupt IHDR+CRC so the browser fires onError.
+        { itemId: 'item-2', institutionId: 'ins_2', institutionName: 'Chase', logo: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', linkedAt: Date.now(), lastSyncedAt: Date.now() },
       ],
       accounts: [
         ...financeState.accounts,
@@ -890,6 +928,27 @@ async function uiScenario(url) {
     await run(() => [...document.querySelectorAll('.ph-fin-tabs [role="radio"]')].find((b) => b.textContent === 'Accounts').click());
     await wait(() => document.body.innerText.includes('Credit cards') && document.body.innerText.includes('Travel Card ••4242'), 'Accounts tab rendered');
     assert.match(await run(() => document.body.innerText), /Credit cards · \$535\.75 owed/);
+    await wait(() => {
+      const marks = [...document.querySelectorAll('.ph-fin-acc .ph-fin-bank-logo')];
+      return marks.length === 2 && marks.every((m) => m.dataset.kind === 'logo');
+    }, 'Example Bank account rows loaded their PNG bank logo');
+    const exampleAccMarks = await run(() => [...document.querySelectorAll('.ph-fin-acc')].map((row) => {
+      const mark = row.firstElementChild;
+      const img = mark.querySelector('img');
+      const box = mark.getBoundingClientRect();
+      const style = img ? getComputedStyle(img) : null;
+      return {
+        title: row.querySelector('strong').textContent,
+        kind: mark.dataset.kind,
+        hidden: mark.getAttribute('aria-hidden'),
+        box: [Math.round(box.width), Math.round(box.height)],
+        img: img ? [img.alt, img.naturalWidth > 0, style.objectFit, style.paddingTop] : null,
+      };
+    }));
+    assert.deepEqual(exampleAccMarks, [
+      { title: 'Travel Card ••4242', kind: 'logo', hidden: 'true', box: [36, 36], img: ['', true, 'contain', '3px'] },
+      { title: 'Dining Card ••8899', kind: 'logo', hidden: 'true', box: [36, 36], img: ['', true, 'contain', '3px'] },
+    ]);
 
     // In-app sheet (BankSignInPlugin) via Link a bank sheet: asks for in-app return, checks once, no Safari card
     await run(() => {
@@ -951,19 +1010,54 @@ async function uiScenario(url) {
     const groupedAccountsText = await run(() => document.body.innerText);
     assert.match(groupedAccountsText, /Cash · \$3,204\.18/);
     assert.match(groupedAccountsText, /Loans · \$18,420\.66 owed/);
+    // Chase carries a corrupt PNG payload: browser fires onError, drops <img>, and falls back to 2-letter "CH" initials.
+    await wait(() => {
+      const chaseMarks = [...document.querySelectorAll('.ph-fin-acc')]
+        .filter((row) => row.innerText.includes('Chase'))
+        .map((row) => row.firstElementChild);
+      return chaseMarks.length === 2 && chaseMarks.every((m) => m.dataset.kind === 'initials' && !m.querySelector('img'));
+    }, 'corrupt Chase PNG falls back to initials');
+    const chaseRowMarks = await run(() => [...document.querySelectorAll('.ph-fin-acc')]
+      .filter((row) => row.innerText.includes('Chase'))
+      .map((row) => {
+        const mark = row.firstElementChild;
+        return [row.querySelector('strong').textContent, mark.dataset.kind, mark.textContent, Boolean(mark.querySelector('img'))];
+      }));
+    assert.deepEqual(chaseRowMarks, [
+      ['Checking ••1180', 'initials', 'CH', false],
+      ['Auto Loan ••7731', 'initials', 'CH', false],
+    ]);
 
     // Unlink Chase via its Account sheet (Unlink now lives inside each account's sheet)
     await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Auto Loan ••7731')).click());
     await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('Unlink Chase…'), 'Chase account sheet open');
+    assert.deepEqual(
+      await run(() => {
+        const m = document.querySelector('.ph-sheet .ph-fin-big .ph-fin-bank-logo');
+        return [m.dataset.kind, m.textContent, m.getAttribute('aria-hidden'), Math.round(m.getBoundingClientRect().width), Boolean(m.querySelector('img'))];
+      }),
+      ['initials', 'CH', 'true', 44, false],
+      'Account detail sheet falls back to 44px two-letter bank initials when logo is invalid',
+    );
     assert.match(await run(() => document.querySelector('.ph-sheet').innerText), /\$18,420\.66 owed/, 'Loan sheet marks balance as owed');
     await run(() => document.querySelector('.ph-sheet .ph-fin-danger').click());
     await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('Unlink Chase?'), 'unlink Chase confirmation sheet');
     await run(() => document.querySelector('.ph-sheet .ph-fin-danger').click());
     await wait(() => !document.body.innerText.includes('Auto Loan ••7731'), 'Chase unlinked');
 
-    // Open Travel Card account sheet: verify Recent purchases and Unlink Trial slot warning
+    // Open Travel Card account sheet: verify 44px bank logo with 4px inset, Recent purchases, and Unlink Trial slot warning
     await run(() => [...document.querySelectorAll('.ph-srow')].find((b) => b.innerText.includes('Travel Card ••4242')).click());
-    await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('Coffee Roasters'), 'account sheet shows recent purchases');
+    await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('Coffee Roasters') && document.querySelector('.ph-sheet .ph-fin-big .ph-fin-bank-logo')?.dataset.kind === 'logo', 'account sheet shows 44px bank logo and recent purchases');
+    assert.deepEqual(
+      await run(() => {
+        const m = document.querySelector('.ph-sheet .ph-fin-big .ph-fin-bank-logo');
+        const img = m.querySelector('img');
+        const style = getComputedStyle(img);
+        return [m.dataset.kind, m.getAttribute('aria-hidden'), Math.round(m.getBoundingClientRect().width), img.naturalWidth > 0, style.objectFit, style.paddingTop];
+      }),
+      ['logo', 'true', 44, true, 'contain', '4px'],
+      'Account detail sheet shows 44px bank PNG with contain fit and 4px padding',
+    );
     await run(() => document.querySelector('.ph-sheet .ph-fin-danger').click());
     await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('Unlink Example Bank?'), 'unlink Example Bank confirmation sheet');
     const unlinkText = await run(() => document.querySelector('.ph-sheet').innerText);
