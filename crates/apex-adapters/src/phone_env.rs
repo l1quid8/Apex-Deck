@@ -97,7 +97,7 @@ pub(crate) fn add_delegation_hint(request: &mut TurnRequest, deck: Option<&DeckE
         return;
     }
     request.notes.push_str(&format!(
-        "\nFor independent tasks that should start while you keep working, run \"$APEX_DECK_BIN\" task delegate --turn {turn} '@handle' 'complete assignment' once for each idle teammate. Use their handle from this thread and give them the full instructions. For a review of unpublished edits, include a commit the teammate can access. Once Deck accepts the assignment, continue your own work. The ID expires when this turn ends. Keep it out of chat replies.\n"
+        "\nFor independent tasks that should start while you keep working, run \"$APEX_DECK_BIN\" task delegate --turn {turn} '@handle' 'complete assignment' for each job. Use handles from this thread and give each worker the full instructions. When agent copies are enabled, assigning a different job to a busy or already assigned original starts a copy. Use the next available numbered handle (such as @handle-2 or @handle-3) to start a copy directly. For a review of unpublished edits, include a commit the teammate can access. Once Deck accepts the assignment, continue your own work. The ID expires when this turn ends. Keep it out of chat replies.\n"
     ));
     if cfg!(windows) {
         request.notes.push_str("In PowerShell, invoke the executable with & $env:APEX_DECK_BIN.\n");

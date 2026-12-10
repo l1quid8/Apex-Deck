@@ -392,6 +392,54 @@ fn delegate_copying(
 }
 
 #[test]
+fn delegation_resolves_uncreated_numbered_copies_and_preserves_guards() {
+    let (lead, _release_lead) = HeldAgent::new("lead");
+    let (worker, _release_worker) = HeldAgent::new("worker");
+    let runtime = room(vec![lead.clone(), worker.clone()], TurnPolicy::Mention, &CheckoutWriteGate::new());
+    let mut pool = LocalPool::new();
+    start_lead(&mut pool, &runtime);
+    let turn = lead.started_request(&mut pool).delegation_turn.unwrap();
+    let made = Copies::default();
+    let ok = |_: &RoomSnapshot| Ok(());
+    let assign = |target, job| delegate_copying(&runtime, &lead, &turn, target, job, &made, &ok);
+
+    assert!(matches!(assign("@worker-4", "too early"), Err(error) if error.contains("next copy of worker is @worker-2")));
+    assert!(matches!(
+        delegate(&runtime, &lead, &turn, "@worker-2", "disabled", &ok),
+        Err(error) if error == "Agent copies are off on this machine. Turn them on in Settings."
+    ));
+    assert!(matches!(assign("@lead-2", "self"), Err(error) if error.contains("Choose a different participant")));
+
+    let idle_copy = assign("@worker-2", "first copy").unwrap().unwrap();
+    assert!(!runtime.participant_slot_busy(&worker.config.id));
+    let original = assign("@worker", "original").unwrap().unwrap();
+    assert!(runtime.participant_slot_busy(&worker.config.id));
+    assert!(assign("@worker-3", "original").unwrap().is_none());
+    assert!(assign("@worker-2", "original").unwrap().is_none());
+    assert_eq!(made.lock().unwrap().len(), 1);
+    let busy_copy = assign("@worker-3", "second copy").unwrap().unwrap();
+    assert!(assign("@worker-2", "second copy").unwrap().is_none());
+    assert!(matches!(
+        assign("@worker-2", "another job for existing copy"),
+        Err(error) if error == "This participant already has a different assignment from this turn."
+    ));
+    assert!(assign("@worker-2-2", "nested copy").is_err());
+
+    runtime.room().try_lock().unwrap().update_participant_holds(|holds| {
+        holds.pause(worker.config.id.clone(), "pause".into());
+        Ok(())
+    }, &ok).unwrap();
+    assert!(matches!(assign("@worker-4", "paused"), Err(error) if error == "This participant is paused."));
+    let copies = made.lock().unwrap();
+    assert_eq!(copies.len(), 2);
+    assert_eq!(copies[0].0.config.display_name, "worker 2");
+    assert_eq!(copies[1].0.config.display_name, "worker 3");
+    assert_eq!(idle_copy.recipients(), vec![copies[0].0.config.id.clone()]);
+    assert_eq!(busy_copy.recipients(), vec![copies[1].0.config.id.clone()]);
+    assert_eq!(original.recipients(), vec![worker.config.id.clone()]);
+}
+
+#[test]
 fn three_jobs_for_one_agent_run_at_once_on_copies() {
     let (lead, release_lead) = HeldAgent::new("lead");
     let (worker, release_worker) = HeldAgent::new("worker");
