@@ -140,10 +140,20 @@ app.whenReady().then(async () => {
       } else if (review === 'focus-interruptions') {
         const order = ['p5', ...Array.from({length:14}, (_,i)=>'p'+i).filter(id=>id!=='p5')];
         await reset({active:['p5']});
-        await run(`fixture.setOrder(${JSON.stringify(order)});fixture.setMode('right')`);await frame();await sleep(60);
-        const xBefore=(await snapshot()).panes.p5.x;
-        assert.ok(xBefore>302&&xBefore<509,'interrupt an in-progress incoming Focus glide');
-        const positions=await run(`new Promise(resolve=>{fixture.setMode('left');const xs=[],start=performance.now();const tick=t=>{const slot=document.querySelector('[data-pane-id=p5]');if(slot.style.marginLeft==='0px')xs.push(slot.getBoundingClientRect().x);if(t-start<360)requestAnimationFrame(tick);else resolve(xs)};requestAnimationFrame(tick)})`);
+        await run(`fixture.setOrder(${JSON.stringify(order)});fixture.setMode('right')`);
+        // Reverse the glide on the first frame that shows it under way. A fixed sleep samples
+        // wherever a loaded runner happens to land: the commit can take 130 ms or more, and a
+        // stalled frame can skip the middle of the travel, so a guessed delay reads as an
+        // interruption that never happened.
+        const glide=await run(`new Promise(resolve=>{
+          const slot=()=>document.querySelector('[data-pane-id=p5]');
+          const started=performance.now();
+          const sample=()=>{const xs=[],from=performance.now();const tick=()=>{const el=slot();if(el.style.marginLeft==='0px')xs.push(el.getBoundingClientRect().x);if(performance.now()-from<360)requestAnimationFrame(tick);else resolve({seen:true,xs})};requestAnimationFrame(tick)};
+          const wait=()=>{const x=slot().getBoundingClientRect().x;if(x>302&&x<509){fixture.setMode('left');sample();return}if(performance.now()-started<3000)requestAnimationFrame(wait);else resolve({seen:false,xs:[]})};
+          requestAnimationFrame(wait);
+        })`);
+        assert.ok(glide.seen,'interrupt an in-progress incoming Focus glide');
+        const positions=glide.xs;
         assert.ok(positions.some(x=>x>5),'reversal draws intermediate positions');
         for(let i=1;i<positions.length;i++) assert.ok(positions[i]<=positions[i-1]+1,'after the left-side commit the glide never continues toward the stale right-hand destination: '+JSON.stringify(positions));
         near(positions.at(-1),0,'interrupted glide ends at new Focus side');
