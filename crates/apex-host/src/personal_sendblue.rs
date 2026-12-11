@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::personal::{now, EventSource, EventState, Notice, PersonalAssistant};
+use crate::personal::{now, EventSource, EventState, Notice, PersonalAssistant, PersonalMessage, TaskStatus};
 use crate::Host;
 
 pub const KEY_ID: &str = "SENDBLUE_API_KEY_ID";
@@ -874,9 +874,10 @@ pub(crate) struct Outgoing {
     pub text: String,
 }
 
-/// What the phone should hear next: answers to its own questions, and a note
-/// when one of them stopped at an approval. Nothing older than the moment the
-/// bridge was switched on, and nothing already texted or given up on.
+/// What the phone should hear next: answers to its own questions, a note when
+/// one of them stopped at an approval, and a note when the work never started.
+/// Nothing older than the moment the bridge was switched on, and nothing
+/// already texted or given up on.
 pub(crate) fn pending(assistant: &PersonalAssistant, tracked: &HashSet<String>, state: &State) -> Vec<Outgoing> {
     let mut out = Vec::new();
     for message in &assistant.messages {
@@ -905,15 +906,10 @@ pub(crate) fn pending(assistant: &PersonalAssistant, tracked: &HashSet<String>, 
             // Work a text started that stopped at an approval: say so on the
             // phone whatever the notice setting, or the phone just goes quiet.
             ("system", "approval") => format!("Waiting for your OK in Deck: {}", message.text),
-            // A request that ended in failure — a refused event, a model that
-            // errored. Deck shows the reason and the phone would hear nothing
-            // at all, which is the one case where being away from the Mac
-            // leaves you with no idea what happened.
-            //
-            // Routine updates ("Running `ls` without asking", "Sent a helper to
-            // look into this") are posted the same way, so only a failed event
-            // earns a text.
-            ("system", "update") if event_failed(assistant, event) => message.text.clone(),
+            // News that the work didn't happen. Deck shows it; the phone would
+            // otherwise sit on "On it" while nothing started, which is the one
+            // case where being away from the Mac leaves you with no idea.
+            ("system", "update") if worth_a_text(assistant, message, event) => message.text.clone(),
             _ => continue,
         };
         out.push(Outgoing { id: message.id.clone(), text });
@@ -921,8 +917,38 @@ pub(crate) fn pending(assistant: &PersonalAssistant, tracked: &HashSet<String>, 
     out
 }
 
-/// Whether the request behind a message ended in failure. Only then is a
-/// `system`/`update` note worth a text.
+/// Whether a `system`/`update` note is worth a buzz on the phone.
+///
+/// Three kinds are, and they are all "the work did not happen": a request whose
+/// event ended in failure, a note saying the host refused to make the task or
+/// schedule at all, and a note posted against a task alone whose task ended
+/// `Failed` or `Blocked`.
+///
+/// The refusal is the odd one — the event behind it finishes `Done`, because
+/// nothing went wrong and nothing happened — which is exactly why it used to
+/// go silent: Alfred says "On it", the host declines, and Deck says "No task
+/// was made" to nobody but the Mac.
+///
+/// A note that names both its task and its event is left alone: "Running `ls`
+/// without asking" is posted that way, and the task reports its own ending
+/// through the message it posts for itself.
+fn worth_a_text(assistant: &PersonalAssistant, message: &PersonalMessage, event: &str) -> bool {
+    const REFUSED: [&str; 2] = ["No task was made:", "No schedule was made:"];
+    if REFUSED.iter().any(|start| message.text.starts_with(start)) {
+        return true;
+    }
+    if event_failed(assistant, event) {
+        return true;
+    }
+    if message.event_id.is_some() {
+        return false;
+    }
+    message.task_id.as_deref().is_some_and(|id| {
+        assistant.tasks.iter().any(|task| task.id == id && matches!(task.status, TaskStatus::Failed | TaskStatus::Blocked))
+    })
+}
+
+/// Whether the request behind a message ended in failure.
 fn event_failed(assistant: &PersonalAssistant, event_id: &str) -> bool {
     assistant.events.iter().any(|event| event.id == event_id && event.state == EventState::Failed)
 }
@@ -2523,6 +2549,85 @@ mod tests {
         let tracked = tracked(&assistant, &state, no_delegations);
         let queued: Vec<String> = pending(&assistant, &tracked, &state).into_iter().map(|out| out.text).collect();
         assert_eq!(queued, ["I couldn't answer that: the model errored."], "the phone hears about the failure and nothing else");
+    }
+
+    #[test]
+    fn a_refused_task_or_schedule_is_texted_even_though_nothing_failed() {
+        // The host declines and the event behind the reply finishes `Done`,
+        // because nothing went wrong — nothing happened. Deck says "No task was
+        // made" and, before this, the phone said nothing at all.
+        let from_phone = request_for("msg-40");
+        let mut no_task = message_from("m-refused", "pe-1", "system", "No task was made: it had no clear finish.");
+        no_task.kind = "update".into();
+        no_task.at = 1;
+        let mut no_schedule = message_from("m-late", "pe-1", "system", "No schedule was made: that time has passed.");
+        no_schedule.kind = "update".into();
+        no_schedule.at = 2;
+        let assistant = assistant_with(
+            vec![event("pe-1", &from_phone, EventSource::Human { text: "Build it nightly".into(), view_context: None })],
+            vec![],
+            vec![no_task, no_schedule],
+        );
+        let tracked = tracked(&assistant, &state_owning(&from_phone), no_delegations);
+        let queued: Vec<String> = pending(&assistant, &tracked, &State::default()).into_iter().map(|out| out.text).collect();
+        assert_eq!(
+            queued,
+            ["No task was made: it had no clear finish.", "No schedule was made: that time has passed."],
+            "the phone must not sit on \"On it\" when nothing started"
+        );
+    }
+
+    #[test]
+    fn a_task_that_blocked_or_died_without_an_event_reaches_the_phone() {
+        let from_phone = request_for("msg-41");
+        let blocked: crate::personal::PersonalTask = serde_json::from_value(json!({
+            "id":"t-blocked","goal":"Ship the release","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
+            "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"write","kind":"helper","runsDone":0,"receipts":[],"status":"blocked"
+        })).unwrap();
+        let failed: crate::personal::PersonalTask = serde_json::from_value(json!({
+            "id":"t-failed","goal":"Check the logs","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
+            "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"read","kind":"helper","runsDone":0,"receipts":[],"status":"failed"
+        })).unwrap();
+        // A task-level ending names the task and no event: the worker posts it
+        // that way for a deadline, a block, and a failure before the work ran.
+        let stopped: PersonalMessage = serde_json::from_value(json!({
+            "id":"m-blocked","role":"system","kind":"update","at":1,"taskId":"t-blocked",
+            "text":"Missed its deadline, so I stopped it."
+        })).unwrap();
+        let died: PersonalMessage = serde_json::from_value(json!({
+            "id":"m-failed","role":"system","kind":"update","at":2,"taskId":"t-failed",
+            "text":"Couldn't start it: the folder is gone."
+        })).unwrap();
+        let assistant = assistant_with(
+            vec![event("pe-1", &from_phone, EventSource::Human { text: "Ship it and check the logs".into(), view_context: None })],
+            vec![blocked, failed],
+            vec![stopped, died],
+        );
+        let tracked = tracked(&assistant, &state_owning(&from_phone), no_delegations);
+        let queued: Vec<String> = pending(&assistant, &tracked, &State::default()).into_iter().map(|out| out.text).collect();
+        assert_eq!(queued, ["Missed its deadline, so I stopped it.", "Couldn't start it: the folder is gone."]);
+    }
+
+    #[test]
+    fn a_routine_note_stays_quiet_even_after_its_task_fails() {
+        // "Running `ls` without asking" names both its task and its event, so it
+        // is not the note that reports an ending — the task reports its own.
+        let from_phone = request_for("msg-42");
+        let task: crate::personal::PersonalTask = serde_json::from_value(json!({
+            "id":"t-run","goal":"List the builds","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
+            "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"read","kind":"helper","runsDone":0,"receipts":[],"status":"failed"
+        })).unwrap();
+        let running: PersonalMessage = serde_json::from_value(json!({
+            "id":"m-running","role":"system","kind":"update","at":1,"taskId":"t-run","eventId":"pe-1",
+            "text":"Running `ls` without asking: it's a read, and your rules let it run."
+        })).unwrap();
+        let assistant = assistant_with(
+            vec![event("pe-1", &from_phone, EventSource::Human { text: "List the builds".into(), view_context: None })],
+            vec![task],
+            vec![running],
+        );
+        let tracked = tracked(&assistant, &state_owning(&from_phone), no_delegations);
+        assert!(pending(&assistant, &tracked, &State::default()).is_empty(), "a routine note is not news");
     }
 
     #[tokio::test]

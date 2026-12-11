@@ -416,6 +416,27 @@ async fn full_access_uncertain_command_blocks_without_replay_or_card_while_ask_k
 }
 
 #[tokio::test]
+async fn an_endpoint_refusal_is_said_out_loud_not_only_failed() {
+    let f=Fixture::new();
+    let source=f.host.personal_send(&f.id,"endpoint-source","Ask me anything.").unwrap();
+    f.host.change_assistant(&f.id,|a|{a.events.iter_mut().find(|event|event.id==source.event_id).unwrap().state=EventState::Processing;
+        a.privacy.allowed_endpoints=vec!["https://somewhere-else.example".into()];Ok(())}).unwrap();
+    let profile=f.get().profile.unwrap();
+    assert!(!f.host.personal_model_event_admission(&f.id,&source.event_id,&profile).unwrap(),"the call must be refused");
+    let after=f.get();
+    let failed=after.events.iter().find(|event|event.id==source.event_id).unwrap();
+    assert_eq!(failed.state,EventState::Failed);
+    let reason=failed.error.clone().expect("the reason is kept on the event");
+    assert!(reason.contains("allowed model endpoints"),"{reason}");
+    // Before this the reason lived only on the event, so a request that came in
+    // by text stopped with nothing shown and nothing sent. A note is what the
+    // bridge can text, and what Deck puts in front of the user.
+    let note=after.messages.iter().find(|message|message.kind=="update"&&message.event_id.as_deref()==Some(source.event_id.as_str()))
+        .expect("a note both Deck and the phone can see");
+    assert_eq!((note.role.as_str(),note.text.as_str()),("system",reason.as_str()));
+}
+
+#[tokio::test]
 async fn full_delegated_budget_reservations_block_reply_helper_and_final_provider_admission() {
     for phase in ["reply","helper","final"] {
         let f=Fixture::new();let project=f.project_chat(crate::personal_workspace::ProjectTools::Full);f.full_access();

@@ -980,7 +980,12 @@ impl Host {
         self.change_assistant(id,|a| {
             let Some(event)=a.events.iter().find(|e|e.id==event_id&&e.state==EventState::Processing).cloned() else {return Ok(false)};
             if let Some(why)=endpoint_refusal(a,profile) {
-                if let Some(saved)=a.events.iter_mut().find(|e|e.id==event_id) {saved.state=EventState::Failed;saved.error=Some(why);}
+                if let Some(saved)=a.events.iter_mut().find(|e|e.id==event_id) {saved.state=EventState::Failed;saved.error=Some(why.clone());}
+                // The reason lived only on the event, so a request that came in
+                // by text would stop with nothing shown and nothing sent. Post
+                // it as a note: Deck displays it, and the bridge texts notes for
+                // events that ended in failure.
+                a.post("system","update",why,None,Some(event_id.to_owned()),now());
                 return Ok(false)
             }
             if let Some(prompt)=spend_hold(a,profile,&event,self.effective_personal_spent_today(a,now())) {if hold {hold_for_spend(a,event_id,prompt,now());}return Ok(false)}
