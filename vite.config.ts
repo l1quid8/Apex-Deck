@@ -23,8 +23,35 @@ const dirty = process.env.APEX_BUILD_DIRTY !== undefined
   : commit !== "unknown" && !!git(["status", "--porcelain", "--untracked-files=no"]);
 const build = { commit, dirty };
 
+// DIAGNOSTIC (temporary): APEX_VITE_TRACE=1 makes each dev server say which
+// address it listens on and name any request still unanswered after 5 s, for
+// the Windows Electron test hangs.
+const viteTrace = process.env.APEX_VITE_TRACE ? [{
+  name: "apex-vite-trace",
+  configureServer(server: import("vite").ViteDevServer) {
+    const t0 = Date.now();
+    const pending = new Map<number, { url: string; at: number }>();
+    let next = 0;
+    const say = (text: string) => process.stdout.write(`[vite-trace +${((Date.now() - t0) / 1000).toFixed(1)}s] ${text}\n`);
+    server.httpServer?.once("listening", () => say(`listening on ${JSON.stringify(server.httpServer?.address())}`));
+    const info = server.config.logger.info;
+    server.config.logger.info = (msg, opts) => { if (/optimiz|reload/i.test(msg)) say(msg); info(msg, opts); };
+    server.middlewares.use((req, res, nextMiddleware) => {
+      const id = ++next;
+      pending.set(id, { url: req.url ?? "", at: Date.now() });
+      res.on("close", () => pending.delete(id));
+      nextMiddleware();
+    });
+    const timer = setInterval(() => {
+      for (const p of pending.values()) if (Date.now() - p.at > 5000) say(`unanswered ${Math.round((Date.now() - p.at) / 1000)}s: ${p.url}`);
+    }, 10000);
+    timer.unref();
+    server.httpServer?.once("close", () => clearInterval(timer));
+  },
+}] : [];
+
 export default defineConfig({
-  plugins: [react(), {
+  plugins: [react(), ...viteTrace, {
     name: "release-channel",
     generateBundle() {
       const channel = checkedChannel(process.env.APEX_CHANNEL ?? "stable");

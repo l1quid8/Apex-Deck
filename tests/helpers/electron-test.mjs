@@ -14,7 +14,16 @@ const short = (text) => { text = String(text).replace(/\s+/g, ' '); return text.
 const pending = new Map();
 let next = 0;
 const contents = new Set();
-app.on('ready', () => log('app ready'));
+let netstatDone = false;
+app.on('ready', () => {
+  log('app ready');
+  const { session } = require('electron');
+  const f = { urls: ['http://*/*'] };
+  const main = (d) => d.resourceType === 'mainFrame' || d.resourceType === 'subFrame';
+  session.defaultSession.webRequest.onBeforeSendHeaders(f, (d, cb) => { if (main(d)) log('request', d.resourceType, short(d.url)); cb({}); });
+  session.defaultSession.webRequest.onResponseStarted(f, (d) => { if (main(d)) log('response', d.statusCode, 'from', d.ip || '?', short(d.url)); });
+  session.defaultSession.webRequest.onErrorOccurred(f, (d) => { if (main(d)) log('request error', d.error, 'ip', d.ip || '?', short(d.url)); });
+});
 app.on('child-process-gone', (_e, d) => log('child process gone', d.type, d.reason, d.exitCode));
 app.on('render-process-gone', (_e, wc, d) => log('renderer gone wc' + wc.id, d.reason, d.exitCode));
 app.on('web-contents-created', (_e, wc) => {
@@ -39,7 +48,19 @@ app.on('web-contents-created', (_e, wc) => {
 setInterval(() => {
   const now = Date.now();
   for (const p of pending.values()) if (now - p.at > 5000) log(p.id, 'executeJavaScript waiting ' + Math.round((now - p.at) / 1000) + 's:', short(p.code));
-  for (const wc of contents) if (!wc.isDestroyed()) log('wc' + wc.id, 'state', 'loading=' + wc.isLoading(), 'crashed=' + wc.isCrashed(), short(wc.getURL()));
+  for (const wc of contents) if (!wc.isDestroyed()) {
+    log('wc' + wc.id, 'state', 'loading=' + wc.isLoading(), 'crashed=' + wc.isCrashed(), short(wc.getURL()));
+    // A page stuck loading: show who holds the port it is waiting on.
+    if (!netstatDone && wc.isLoading() && now - t0 > 15000) {
+      netstatDone = true;
+      try {
+        const cmd = process.platform === 'win32' ? 'netstat -ano -p TCP & netstat -ano -p TCPv6' : 'netstat -an';
+        const out = require('node:child_process').execSync(cmd, { encoding: 'utf8', timeout: 5000, shell: process.platform === 'win32' ? 'cmd.exe' : '/bin/sh' });
+        log('netstat (LISTENING and this process):');
+        for (const line of out.split(/\r?\n/)) if (/LISTEN/i.test(line)) process.stdout.write('  ' + line.trim() + '\n');
+      } catch (e) { log('netstat failed', e.message); }
+    }
+  }
 }, 10000).unref();
 `;
 
