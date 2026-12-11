@@ -146,7 +146,7 @@ fn checks_passed(pr: &Pull) -> bool {
     rollup.is_empty()
         || (rollup.iter().any(succeeded)
             && rollup.iter().all(|check| {
-                succeeded(check) || check["conclusion"] == "SKIPPED" || check["conclusion"] == "NEUTRAL"
+                succeeded(check) || check["conclusion"].as_str().is_some_and(check_state_passed)
             }))
 }
 enum Required {
