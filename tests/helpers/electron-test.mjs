@@ -19,7 +19,6 @@ app.on('ready', () => {
   log('app ready');
   // DIAGNOSTIC: webRequest hooks removed for this run (do they hide the hang?)
 });
-});
 app.on('child-process-gone', (_e, d) => log('child process gone', d.type, d.reason, d.exitCode));
 app.on('render-process-gone', (_e, wc, d) => log('renderer gone wc' + wc.id, d.reason, d.exitCode));
 app.on('web-contents-created', (_e, wc) => {
