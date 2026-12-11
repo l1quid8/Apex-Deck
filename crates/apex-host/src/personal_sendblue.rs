@@ -35,6 +35,9 @@ use sha2::{Digest, Sha256};
 use crate::personal::{now, EventSource, EventState, Notice, PersonalAssistant, PersonalMessage, TaskStatus};
 use crate::Host;
 
+/// The live event stream: a doorbell for the poll, plus delivery and line health.
+pub(crate) mod stream;
+
 pub const KEY_ID: &str = "SENDBLUE_API_KEY_ID";
 pub const KEY_SECRET: &str = "SENDBLUE_API_SECRET_KEY";
 
@@ -121,6 +124,14 @@ pub struct Status {
     pub last_ignored: Option<String>,
     /// Replies one of whose parts may not have arrived. Never resent.
     pub undelivered: u32,
+    /// Sendblue's live stream is open, so texts arrive in about a second.
+    pub stream_connected: bool,
+    /// What Sendblue last said about the line: `ONLINE`, `BLOCKED`, …
+    pub line_status: Option<String>,
+    /// Set when the line is anything but online, in the panel's words.
+    pub line_health_note: Option<String>,
+    /// The newest delivery update for a reply: `DELIVERED`, `READ`, `ERROR`, …
+    pub last_delivery_status: Option<String>,
 }
 
 /// The outcome of a test text, so the panel can show Sendblue's own words.
@@ -190,6 +201,9 @@ pub(crate) struct State {
     /// Consecutive failures, for the backoff curve.
     #[serde(default)]
     misses: u32,
+    /// Replies Sendblue accepted, waiting for its delivery updates.
+    #[serde(default)]
+    delivery: stream::Deliveries,
 }
 
 fn push_bounded(list: &mut Vec<String>, value: String, cap: usize) {
@@ -997,14 +1011,20 @@ impl Host {
         let cfg = Configure::load(assistant);
         let state = read_state(&self.sendblue_path(&assistant.id));
         let host_id = assistant.host_id.clone();
+        let here = local.is_some_and(|local| local == host_id);
+        let line = self.sendblue_stream.line(&cfg.sendblue_number).filter(|_| here && cfg.enabled);
         Status {
+            stream_connected: here && cfg.enabled && self.sendblue_stream.connected(),
+            line_status: line.as_ref().map(|line| line.status.clone()),
+            line_health_note: line.and_then(|line| line.note),
+            last_delivery_status: state.delivery.last_status.clone(),
             configured: cfg.ready(),
             enabled: cfg.enabled,
             connected: Keys::load().is_some(),
             sendblue_number: cfg.sendblue_number.clone(),
             owner_number: cfg.owner_number.clone(),
             notices: cfg.notices,
-            polling_here: local.is_some_and(|local| local == host_id),
+            polling_here: here,
             host_id,
             last_poll_at: state.last_poll_at,
             last_error: state.last_error,
@@ -1098,6 +1118,9 @@ impl Host {
         let path = self.sendblue_path(assistant_id);
         let mut state = read_state(&path);
         state.last_error = None;
+        if let Some(handle) = &handle {
+            stream::record(&mut state, handle, None, 1, now());
+        }
         write_state(&path, &state)?;
         Ok(TestReceipt { number: cfg.owner_number, message_handle: handle })
     }
@@ -1112,6 +1135,10 @@ impl Host {
         // poll after one bad pass.
         let _running = Running(&self.sendblue);
         let at = now();
+        self.sendblue_stream.begin_pass();
+        // With the live stream up, texts ring the doorbell and this fetch is
+        // only a safety net; replies still go out on every pass.
+        let fetch = self.sendblue_stream.fetch_due(at);
         let assistants = match self.personal_list() {
             Ok(assistants) => assistants,
             Err(error) => {
@@ -1132,15 +1159,17 @@ impl Host {
             if read_state(&path).retry_at > at {
                 continue;
             }
-            if let Err(error) = self.sendblue_poll(&assistant, &path).await {
-                eprintln!("Sendblue: {error}");
+            if fetch {
+                if let Err(error) = self.sendblue_poll(&assistant, &path).await {
+                    eprintln!("Sendblue: {error}");
+                }
             }
             if let Err(error) = self.sendblue_deliver(&assistant, &path).await {
                 eprintln!("Sendblue: {error}");
             }
         }
         // Nothing switched on: one look a minute is enough to notice a change.
-        self.sendblue.defer(if enabled == 0 { at + 60_000 } else { at + POLL_MS });
+        self.sendblue.defer(if enabled == 0 { at + 60_000 } else { self.sendblue_stream.next_pass(now(), at + POLL_MS) });
     }
 
     /// Why this machine won't poll right now, if it won't.
@@ -1368,6 +1397,7 @@ impl Host {
             }
             remaining = remaining.saturating_sub(1);
             let parts = chunks(&text);
+            let count = u32::try_from(parts.len()).unwrap_or(u32::MAX);
             let tokens: Vec<String> = (0..parts.len()).map(|index| format!("{}#{index}", outgoing.id)).collect();
             // A part recorded with no result means the last pass died mid-send.
             // Sending the rest would deliver a reply with a hole in it, so the
@@ -1385,11 +1415,16 @@ impl Host {
                 push_bounded(&mut state.attempted, tokens[index].clone(), MAX_ATTEMPTED);
                 write_state(path, &state)?;
                 let key = format!("apex-{}-{}-{index}", safe_name(&assistant.id), safe_name(&outgoing.id));
-                if let Err(error) = send_text(&base(), &keys, &cfg, &cfg.owner_number, &part, &key).await {
-                    push_bounded(&mut state.unclear, outgoing.id.clone(), MAX_SENT);
-                    state.last_error = Some(format!("{error} That reply may not have arrived."));
-                    failed = true;
-                    break;
+                match send_text(&base(), &keys, &cfg, &cfg.owner_number, &part, &key).await {
+                    // Kept so `message.updated` can say whether it arrived.
+                    Ok(Some(handle)) => stream::record(&mut state, &handle, Some(&outgoing.id), count, now()),
+                    Ok(None) => {}
+                    Err(error) => {
+                        push_bounded(&mut state.unclear, outgoing.id.clone(), MAX_SENT);
+                        state.last_error = Some(format!("{error} That reply may not have arrived."));
+                        failed = true;
+                        break;
+                    }
                 }
             }
             if failed {

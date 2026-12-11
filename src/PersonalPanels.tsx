@@ -28,6 +28,16 @@ const CLASSES: ToolClass[] = ['read', 'write', 'send', 'spend'];
 const MODES: ActionMode[] = ['auto', 'onRequest', 'ask', 'handOff'];
 const DEFAULT_MODES: Record<ToolClass, ActionMode> = { read: 'auto', write: 'ask', send: 'ask', spend: 'ask' };
 const SPEND_NOTE = "Spending can't run without asking unless you set a budget";
+/** A Sendblue delivery status in the panel's words. */
+function deliveryLabel(status: string): string {
+  const upper = status.toUpperCase();
+  if (upper === 'DELIVERED') return 'Delivered';
+  if (upper === 'READ') return 'Read';
+  if (upper === 'ERROR' || upper === 'DECLINED' || upper === 'FAILED') return 'Failed';
+  if (upper === 'SENT') return 'Sent';
+  return upper.charAt(0) + upper.slice(1).toLowerCase();
+}
+
 /** Sendblue's two keys, saved on the assistant's machine like every other connector's. */
 const SENDBLUE_KEY_ID = 'SENDBLUE_API_KEY_ID';
 const SENDBLUE_KEY_SECRET = 'SENDBLUE_API_SECRET_KEY';
@@ -664,9 +674,11 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
           <>
             <p className="personal-panels-muted">
               {!sendblueStatus.configured ? 'No numbers saved yet.' : sendblueStatus.enabled ? 'Texting is on.' : 'Texting is off.'}{' '}
-              {sendblueStatus.hostId ? (sendblueHere ? `Polling here on ${LOCAL_HOST_NAME}.` : 'Another machine answers this line.') : ''}
+              {sendblueStatus.hostId ? (sendblueHere ? (sendblueStatus.enabled && sendblueStatus.streamConnected ? `Live stream connected on ${LOCAL_HOST_NAME}.` : `Polling fallback on ${LOCAL_HOST_NAME}.`) : 'Another machine answers this line.') : ''}
               {sendblueStatus.lastPollAt ? ` Last check ${Math.max(0, Math.round((now - sendblueStatus.lastPollAt) / 1000))}s ago.` : ''}
+              {sendblueStatus.lastDeliveryStatus ? ` Last reply: ${deliveryLabel(sendblueStatus.lastDeliveryStatus)}.` : ''}
             </p>
+            {sendblueStatus.lineHealthNote && <p role="alert" className="personal-panels-alert">{sendblueStatus.lineHealthNote}</p>}
             {sendblueStatus.lastError && <p role="alert" className="personal-panels-alert">{sendblueStatus.lastError}</p>}
             {!!sendblueStatus.undelivered && (
               <p role="alert" className="personal-panels-alert">
