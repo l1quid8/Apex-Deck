@@ -102,9 +102,13 @@ delegate without `app.agent.list` (`admin.rs:450` strips delegations when `step 
 - "Read the chat. Its saved messages are in Tasks." folds into the grey steps line only for **succeeded inline** reads
   whose reply has `stepCount > 0` (`assistantConversation.ts:18`). Failed, standalone and scheduled reads stay visible.
 
-## Open decision (Wiseup2Riseup)
-Clean request in your own words: start right away with Stop (recommended), or always tap Start? Anything after Alfred
-read a thread always needs a tap either way.
+## Decisions (Wiseup2Riseup, 2026-12-10)
+- Clean request in your own words (no thread read in context): **start right away** with Stop on the job chip.
+  Anything after Alfred read a thread still needs a tap on Start or "go".
+- Agents named but no project: **ask one line** ("Which project: apex-deck or hem?"). Never guess.
+- A named agent can't run isolated: **suggest an eligible agent and wait** for "yes" or a name. No silent swap,
+  no read-only fallback.
+- Mock-up (4 screens, no pickers) approved: build it.
 
 ## Out of scope
 Thread read limits (PR #208). The Tasks-screen "Delegate a task" form stays. Mid-turn steer from Alfred's chat (dropped).
