@@ -3110,12 +3110,12 @@ async fn restart_partial_delegation_batch_uses_saved_reply() {
     for index in 0..3 {
         let delegation_id=format!("{}:{index}",accepted.event_id);
         let reference=crate::personal_workspace::AssistantRef {host_id:f.get().host_id,assistant_id:f.id.clone()};
-        prepared.delegations.push(crate::personal::FrozenDelegation {request_id:crate::assistant_delegation::delegation_request_id(&reference,&delegation_id),delegation_id,brief:format!("Authorized ordinary brief {index}"),destination:TaskDestination {thread_id:Some(THREAD.into()),workers:vec!["jigga".into()],new_thread:false,new_thread_title:None},mode:TaskMode::ReadOnly,review_criteria:vec![],project:project.clone(),announcement_id:format!("partial-ann-{index}"),owner:owner.clone(),revision:monitor.revision,standing_allowed:false});
+        prepared.delegations.push(crate::personal::FrozenDelegation {request_id:crate::assistant_delegation::delegation_request_id(&reference,&delegation_id),delegation_id,brief:format!("Authorized ordinary brief {index}"),destination:TaskDestination {thread_id:Some(THREAD.into()),workers:vec!["jigga".into()],new_thread:false,new_thread_title:None},mode:TaskMode::ReadOnly,review_criteria:vec![],project:project.clone(),announcement_id:format!("partial-ann-{index}"),owner:owner.clone(),revision:monitor.revision,standing_allowed:false,human_confirmed:false});
     }
     prepared.helpers=vec!["PRIVATE_HELPER_SENTINEL".into()];prepared.remember=vec![serde_json::json!({"text":"PRIVATE_MEMORY_SENTINEL","explicit":true})];
     f.host.change_assistant(&f.id,|a|{let e=a.events.iter_mut().find(|e|e.id==accepted.event_id).unwrap();e.state=EventState::Processing;e.computer_started=true;e.saved_reply=Some(prepared.clone());Ok(())}).unwrap();
     let frozen=&prepared.delegations[0];
-    f.host.prepare_personal_delegation_with_preparation(crate::assistant_delegation::DelegationInput {assistant_id:f.id.clone(),project:project.clone(),source_event_id:accepted.event_id.clone(),delegation_id:frozen.delegation_id.clone(),brief:frozen.brief.clone(),destination:frozen.destination.clone(),mode:frozen.mode,review_criteria:vec![],expected_revision:f.get().revision},Some(123),owner.clone(),monitor.revision).unwrap();
+    f.host.prepare_personal_delegation_with_preparation(crate::assistant_delegation::DelegationInput {assistant_id:f.id.clone(),project:project.clone(),source_event_id:accepted.event_id.clone(),delegation_id:frozen.delegation_id.clone(),brief:frozen.brief.clone(),destination:frozen.destination.clone(),mode:frozen.mode,review_criteria:vec![],expected_revision:f.get().revision},Some(123),owner.clone(),monitor.revision, false).unwrap();
     let before=f.host.assistant_tasks.list(None).unwrap();assert_eq!(before.len(),1);assert!(before[0].announcement_gate.as_ref().unwrap().released_at_ms.is_none());
     f.restart();let fake=Fake::new(true);f.host.personal_step(&fake.tools()).await.unwrap();
     let tasks=f.host.assistant_tasks.list(None).unwrap();assert_eq!(tasks.len(),3);assert!(tasks.iter().all(|t|t.attempts.is_empty() && t.announcement_gate.as_ref().unwrap().released_at_ms.is_some()));
@@ -3224,7 +3224,7 @@ async fn partial_admission_failure_still_announces_the_successful_child() {
     for (index,worker) in ["jigga","missing-worker"].iter().enumerate() {
         let delegation_id=format!("{}:{index}",accepted.event_id);
         let reference=crate::personal_workspace::AssistantRef {host_id:f.get().host_id,assistant_id:f.id.clone()};
-        prepared.delegations.push(crate::personal::FrozenDelegation {request_id:crate::assistant_delegation::delegation_request_id(&reference,&delegation_id),delegation_id,brief:format!("Inspect item {index}"),destination:TaskDestination {thread_id:Some(THREAD.into()),workers:vec![(*worker).into()],new_thread:false,new_thread_title:None},mode:TaskMode::ReadOnly,review_criteria:vec![],project:project.clone(),announcement_id:format!("partial-failure-{index}"),owner:owner.clone(),revision:monitor.revision,standing_allowed:false});
+        prepared.delegations.push(crate::personal::FrozenDelegation {request_id:crate::assistant_delegation::delegation_request_id(&reference,&delegation_id),delegation_id,brief:format!("Inspect item {index}"),destination:TaskDestination {thread_id:Some(THREAD.into()),workers:vec![(*worker).into()],new_thread:false,new_thread_title:None},mode:TaskMode::ReadOnly,review_criteria:vec![],project:project.clone(),announcement_id:format!("partial-failure-{index}"),owner:owner.clone(),revision:monitor.revision,standing_allowed:false,human_confirmed:false});
     }
     f.host.change_assistant(&f.id,|a|{let e=a.events.iter_mut().find(|e|e.id==accepted.event_id).unwrap();e.saved_reply=Some(prepared.clone());Ok(())}).unwrap();
     f.host.personal_step(&Fake::new(true).tools()).await.unwrap();
@@ -4819,4 +4819,117 @@ fn a_room_action_written_as_the_program_moves_into_tool() {
     let task = reply.task.unwrap();
     assert_eq!(task.tool.as_deref(), Some("room.assign"));
     assert_eq!(task.argv, vec!["room-alfred", "forge", "Please review"]);
+}
+
+/// Saved agents as on Wiseup2Riseup's Mac: old ids, current names, and Negron on Gemini.
+fn phone_agents(f: &Fixture) -> crate::personal_workspace::ProjectRef {
+    let project = f.project_chat(crate::personal_workspace::ProjectTools::Full);
+    f.full_access();
+    let mut session = f.host.store().session().unwrap().unwrap();
+    session["profiles"] = serde_json::json!([
+        {"id":"jigga","display_name":"Opussy","backend":{"kind":"agent","tool":"claude_code"}},
+        {"id":"mythos","display_name":"Methos","backend":{"kind":"agent","tool":"claude_code"}},
+        {"id":"forge","display_name":"Negron","backend":{"kind":"agent","tool":"gemini"}},
+    ]);
+    f.host.store().save_session(&session).unwrap();
+    // A clean conversation: no outside text in Alfred's context.
+    f.host.change_assistant(&f.id, |a| { a.messages.retain(|m| m.outside.is_none()); Ok(()) }).unwrap();
+    project
+}
+
+fn alfred_says(fake: &Fake, value: serde_json::Value) { fake.say(&value.to_string()); }
+
+fn last_reply(f: &Fixture) -> String {
+    f.get().messages.iter().rev().find(|m| m.role == "assistant").map(|m| m.text.clone()).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn phone_6_14_the_agent_you_name_wins_over_alfreds_pick() {
+    let f = Fixture::new(); let project = phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"reply":"Handing it over.","delegations":[{"project":project,"brief":"Build option 2","destination":{"threadId":null,"workers":["forge","mythos"],"newThread":true,"newThreadTitle":"Option 2"},"mode":"isolated"}]}));
+    f.host.personal_send(&f.id, "six-fourteen", "create a new thread with opussy. Build the #2 option").unwrap();
+    f.drain(&fake.tools()).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1, "{:?}", f.get().messages.iter().map(|m| &m.text).collect::<Vec<_>>());
+    assert_eq!(tasks[0].workers, vec!["jigga"], "Opussy only; Negron and Methos were Alfred's guess");
+    assert!(f.get().pending_handoffs.is_empty());
+    assert!(f.get().messages.iter().any(|m| m.text == "Starting **Option 2** in slice with Opussy · can edit files"));
+}
+
+#[tokio::test]
+async fn phone_dec_6_name_the_thread_in_a_second_message() {
+    let f = Fixture::new(); let project = phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"reply":"Which title?","handoffDraft":{"brief":"Start a thread","project":project,"destination":{"threadId":null,"workers":["jigga","mythos"],"newThread":true},"mode":"isolated"}}));
+    f.host.personal_send(&f.id, "dec-6-a", "Lets start a new thread with opussy and methos").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(last_reply(&f), "What should I call the new thread?");
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    f.host.personal_send(&f.id, "dec-6-b", "Call it bug#4").unwrap();
+    f.drain(&fake.tools()).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1, "{:?}", f.get().messages.iter().map(|m| &m.text).collect::<Vec<_>>());
+    assert_eq!(tasks[0].workers, vec!["jigga", "mythos"]);
+    assert_eq!(tasks[0].destination.as_ref().unwrap().new_thread_title.as_deref(), Some("bug#4"));
+    assert!(f.get().pending_handoffs.is_empty());
+}
+
+#[tokio::test]
+async fn an_agent_that_cant_use_a_separate_copy_gets_one_suggestion_and_yes_starts_it() {
+    let f = Fixture::new(); let project = phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"reply":"On it.","delegations":[{"project":project,"brief":"Fix bug 5","destination":{"threadId":null,"workers":["forge"],"newThread":true,"newThreadTitle":"Bug #5"},"mode":"isolated"}]}));
+    f.host.personal_send(&f.id, "negron", "put negron on bug #5 in a new thread").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(last_reply(&f), "Negron can't work in a separate copy of slice. Use Opussy instead?");
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty(), "nothing starts until you say yes");
+    let draft = f.get().pending_handoffs[0].clone();
+    assert_eq!(draft.missing, crate::personal_handoff::HandoffSlot::Confirm);
+    assert_eq!(draft.plan.as_deref(), Some("Start **Bug #5** in slice with Opussy · can edit files"));
+    f.host.personal_send(&f.id, "negron-yes", "yes").unwrap();
+    f.drain(&fake.tools()).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].workers, vec!["jigga"]);
+}
+
+#[tokio::test]
+async fn naming_another_agent_answers_the_suggestion() {
+    let f = Fixture::new(); let project = phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"reply":"On it.","delegations":[{"project":project,"brief":"Fix bug 5","destination":{"threadId":null,"workers":["forge"],"newThread":true,"newThreadTitle":"Bug #5"},"mode":"isolated"}]}));
+    f.host.personal_send(&f.id, "negron-2", "put negron on bug #5 in a new thread").unwrap();
+    f.drain(&fake.tools()).await;
+    f.host.personal_send(&f.id, "methos-instead", "Methos").unwrap();
+    f.drain(&fake.tools()).await;
+    // A name changes the plan; it still waits for yes because a swap was offered.
+    let draft = f.get().pending_handoffs[0].clone();
+    assert_eq!(draft.plan.as_deref(), Some("Start **Bug #5** in slice with Methos · can edit files"));
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_bare_yes_with_nothing_open_goes_to_alfred() {
+    let f = Fixture::new(); phone_agents(&f);
+    let sent = f.host.personal_send(&f.id, "six-oh-one", "Yes").unwrap();
+    let a = f.get(); let event = a.events.iter().find(|e| e.id == sent.event_id).unwrap().clone();
+    assert!(!f.host.personal_handoff_human_reply(&a, &event, "Yes").await.unwrap(), "no 'no single active task' error");
+}
+
+#[tokio::test]
+async fn one_question_in_words_then_the_answer_starts_it_and_keeps_no_file_changes() {
+    let f = Fixture::new(); let project = phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"reply":"Sure.","handoffDraft":{"brief":"Look at the attachment previews","project":project,"destination":{"threadId":null,"workers":["jigga"],"newThread":false},"mode":"isolated"}}));
+    f.host.personal_send(&f.id, "previews", "get opussy on the attachment previews, no file changes").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(last_reply(&f), "New thread, or add it to Checkout fix?");
+    f.host.personal_send(&f.id, "previews-answer", "new one, call it bug #5").unwrap();
+    f.drain(&fake.tools()).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1, "{:?}", f.get().messages.iter().map(|m| &m.text).collect::<Vec<_>>());
+    assert_eq!(tasks[0].workers, vec!["jigga"]);
+    assert_eq!(tasks[0].mode, crate::assistant_tasks::TaskMode::ReadOnly, "the cap from the first message survives the follow-up");
+    assert_eq!(tasks[0].destination.as_ref().unwrap().new_thread_title.as_deref(), Some("bug #5"));
 }

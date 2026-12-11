@@ -106,18 +106,6 @@ fn join_names(names: &[String], last: &str) -> String {
     }
 }
 
-fn first_words(text: &str) -> String {
-    let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-    let mut title = line.chars().take(60).collect::<String>();
-    if line.chars().count() > 60 {
-        if let Some(cut) = title.rfind(' ') {
-            title.truncate(cut);
-        }
-        title.push('…');
-    }
-    if title.is_empty() { "New job".into() } else { title }
-}
-
 impl crate::Host {
     fn handoff_choices(&self, assistant: &PersonalAssistant) -> Result<Choices, String> {
         let projects = assistant.projects.iter().filter(|b| self.checked_handoff_project(assistant, &b.project).is_ok())
@@ -188,20 +176,21 @@ impl crate::Host {
 
         let threads = choices.threads_in(project.as_ref());
         let model_title = clean.as_ref().and_then(|p| p.destination.as_ref()).and_then(|d| d.new_thread_title.clone()).filter(|t| !t.trim().is_empty());
-        let title = || intent::new_title(&text).or_else(|| intent::topic_title(&text)).or_else(|| model_title.clone()).unwrap_or_else(|| first_words(&text));
+        // No typed title, no "on X" and no clean model title: Alfred asks for one.
+        let title = || intent::new_title(&text).or_else(|| intent::topic_title(&text)).or_else(|| model_title.clone());
         let mut destination = match intent::thread_pick(&text, &threads).or(named_thread) {
             Some(ThreadPick::Existing(id)) if choices.thread(&id).is_some_and(|t| project.as_ref() == Some(&t.0)) =>
                 Some(TaskDestination { thread_id: Some(id), workers: vec![], new_thread: false, new_thread_title: None }),
             Some(ThreadPick::New { title: typed }) =>
-                Some(TaskDestination { thread_id: None, workers: vec![], new_thread: true, new_thread_title: Some(typed.unwrap_or_else(title)) }),
+                Some(TaskDestination { thread_id: None, workers: vec![], new_thread: true, new_thread_title: typed.or_else(title) }),
             // With no outside text in context, Alfred's own thread choice stands.
             _ => clean.as_ref().and_then(|p| p.destination.clone()).filter(|d| {
                 d.new_thread || d.thread_id.as_ref().is_some_and(|id| threads.iter().any(|t| t.id == *id))
-            }).map(|mut d| { if d.new_thread && d.new_thread_title.as_deref().is_none_or(|t| t.trim().is_empty()) { d.new_thread_title = Some(title()); } d }),
+            }).map(|mut d| { if d.new_thread && d.new_thread_title.as_deref().is_none_or(|t| t.trim().is_empty()) { d.new_thread_title = title(); } d }),
         };
         // A project with no threads yet can only take a new one.
         if destination.is_none() && project.is_some() && threads.is_empty() {
-            destination = Some(TaskDestination { thread_id: None, workers: vec![], new_thread: true, new_thread_title: Some(title()) });
+            destination = Some(TaskDestination { thread_id: None, workers: vec![], new_thread: true, new_thread_title: title() });
         }
 
         let mut workers = intent::named_workers(&text, &choices.agent_names(), false);
@@ -297,6 +286,11 @@ impl crate::Host {
             return Settled::Wait(draft, format!("New thread, or add it to {}?", join_names(&recent, "or")));
         };
 
+        if destination.new_thread && destination.new_thread_title.as_deref().is_none_or(|t| t.trim().is_empty()) {
+            draft.destination = Some(destination);
+            draft.missing = HandoffSlot::Thread;
+            return Settled::Wait(draft, "What should I call the new thread?".into());
+        }
         // Existing thread: the job runs with that thread's participants.
         let room = destination.thread_id.as_deref().and_then(|id| choices.thread(id)).cloned();
         if let Some((_, _, title, members)) = &room {
@@ -416,8 +410,8 @@ impl crate::Host {
             }
             Some(ThreadPick::New { title }) => {
                 let title = title.or_else(|| next.destination.as_ref().and_then(|d| d.new_thread_title.clone()))
-                    .or_else(|| intent::topic_title(&next.original_request)).unwrap_or_else(|| first_words(&next.original_request));
-                next.destination = Some(TaskDestination { thread_id: None, workers: workers_now.clone(), new_thread: true, new_thread_title: Some(title) });
+                    .or_else(|| intent::topic_title(&next.original_request));
+                next.destination = Some(TaskDestination { thread_id: None, workers: workers_now.clone(), new_thread: true, new_thread_title: title });
                 changed = true;
             }
             None => {}
@@ -427,6 +421,14 @@ impl crate::Host {
         if capped != next.mode {
             next.mode = capped;
             changed = true;
+        }
+        // "What should I call it?" accepts a bare name ("bug #4").
+        let naming = draft.missing == HandoffSlot::Thread && draft.destination.as_ref().is_some_and(|d| d.new_thread && d.new_thread_title.is_none());
+        if naming && !changed && !intent::clearly_not_work(text) && text.trim().chars().count() <= 100 && !text.contains('\n') {
+            if let Some(destination) = next.destination.as_mut() {
+                destination.new_thread_title = Some(text.trim().trim_end_matches(['.', '!']).trim_matches(['"', '\'', '“', '”']).to_owned());
+                changed = true;
+            }
         }
         let bare = matches!(draft.missing, HandoffSlot::Workers | HandoffSlot::Confirm);
         let named = intent::named_workers(text, &choices.agent_names(), bare);

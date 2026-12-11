@@ -1151,7 +1151,7 @@ impl Host {
                 Ok((owner,revision,standing_allowed))=>frozen.push(crate::personal::FrozenDelegation {
                     request_id:crate::assistant_delegation::delegation_request_id(&reference,&delegation_id),delegation_id,
                     brief,destination,mode,review_criteria:vec![],project,announcement_id:format!("ann-{event_id}:0"),
-                    owner,revision,standing_allowed,
+                    owner,revision,standing_allowed,human_confirmed:false,
                 }),
                 Err(error)=>{handoff_failed=true;reply.reply=format!("I couldn't start that job: {error}");}
             }
@@ -1170,7 +1170,7 @@ impl Host {
                 brief:proposed.brief.clone(),destination,mode:human_request.map_or(proposed.mode,|text|crate::assistant_delegation::human_handoff_mode(text,proposed.mode)),
                 review_criteria:proposed.review_criteria.clone(),project:proposed.project.clone(),
                 announcement_id:format!("ann-{event_id}:{index}"),
-                owner,revision,standing_allowed,
+                owner,revision,standing_allowed,human_confirmed:false,
             });
         }
         let mut text=reply.reply.trim().to_owned();
@@ -1223,7 +1223,7 @@ impl Host {
                 assistant_id:assistant_id.into(),project:frozen.project.clone(),source_event_id:event_id.into(),delegation_id:frozen.delegation_id.clone(),
                 brief:frozen.brief.clone(),destination:frozen.destination.clone(),mode:frozen.mode,review_criteria:frozen.review_criteria.clone(),expected_revision:current.revision,
             };
-            match self.prepare_personal_delegation_with_preparation(input,Some(prepared.cost.micros.unwrap_or(0)),frozen.owner.clone(),frozen.revision) {
+            match self.prepare_personal_delegation_with_preparation(input,Some(prepared.cost.micros.unwrap_or(0)),frozen.owner.clone(),frozen.revision,frozen.human_confirmed) {
                 Ok(receipt)=> {
                     let task_id=receipt["taskId"].as_str().filter(|s|!s.is_empty()).ok_or("Delegation receipt is missing its task.")?.to_owned();
                     admitted.push((frozen.clone(),task_id,receipt["standingTrust"]==true));
@@ -1384,7 +1384,7 @@ impl Host {
             return self.assistant_tasks.handoff_for_request(&request_id).map_err(|e|e.to_string())?.map(|(_,task)|task.id).ok_or("The saved handoff could not be admitted.".into());
         }
         let (owner,revision,standing_allowed)=self.capture_personal_handoff(&a,event_id,&project,false,false)?;
-        let prepared=crate::personal::PreparedPersonalReply {reply:reply_text,step_count:None,next_steps:vec![],cost:CostEntry {at:now(),purpose:"handoff".into(),kind:"text".into(),source:crate::personal::CostSource::Reported,micros:Some(0),input_tokens:None,output_tokens:None,bytes_out:0,endpoint:String::new()},remember:vec![],forget:vec![],helpers:vec![],proposed_task:None,proposed_schedule:None,screen:false,outside:false,handoff_failed:false,read_outside:false,delegated_request_ids:vec![request_id.clone()],delegations:vec![crate::personal::FrozenDelegation {delegation_id,request_id:request_id.clone(),brief,destination,mode,review_criteria:vec![],project,announcement_id:format!("ann-{event_id}:0"),owner,revision,standing_allowed}]};
+        let prepared=crate::personal::PreparedPersonalReply {reply:reply_text,step_count:None,next_steps:vec![],cost:CostEntry {at:now(),purpose:"handoff".into(),kind:"text".into(),source:crate::personal::CostSource::Reported,micros:Some(0),input_tokens:None,output_tokens:None,bytes_out:0,endpoint:String::new()},remember:vec![],forget:vec![],helpers:vec![],proposed_task:None,proposed_schedule:None,screen:false,outside:false,handoff_failed:false,read_outside:false,delegated_request_ids:vec![request_id.clone()],delegations:vec![crate::personal::FrozenDelegation {delegation_id,request_id:request_id.clone(),brief,destination,mode,review_criteria:vec![],project,announcement_id:format!("ann-{event_id}:0"),owner,revision,standing_allowed,human_confirmed:true}]};
         self.change_assistant(assistant_id,|a| {
             if reply_stopped(a,event_id) {return Err("Reply stopped by you.".into());}
             let e=a.events.iter_mut().find(|e|e.id==event_id).ok_or("Original request unavailable.")?;

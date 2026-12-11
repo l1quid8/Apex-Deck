@@ -538,6 +538,10 @@ pub struct FrozenDelegation {
     /// Recovery may tighten this saved admission ceiling, never raise it.
     #[serde(default)]
     pub standing_allowed: bool,
+    /// The human started this exact plan (a tap on Start, or answering the
+    /// one question Deck asked), so admission needn't re-read work intent.
+    #[serde(default)]
+    pub human_confirmed: bool,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

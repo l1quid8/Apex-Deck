@@ -257,7 +257,7 @@ fn plan_delegation_internal(assistant:&PersonalAssistant,input:&DelegationInput,
     let EventSource::Human { text, .. } = &event.source else {
         return Err("Only a human conversation event may propose work.".into());
     };
-    if !explicit_ui && !human_requests_work(text) { return Err("Only an explicit human action request may delegate new work.".into()); }
+    if !explicit_ui && !crate::personal_handoff::intent::requests_work(text) { return Err("Only an explicit human action request may delegate new work.".into()); }
     if !assistant.messages.iter().any(|m| m.role == "human" && m.event_id.as_deref() == Some(event.id.as_str()) && m.legacy.is_none() && m.text == *text) {
         return Err("Only a verified human conversation message may propose new project work.".into());
     }
@@ -547,8 +547,9 @@ impl crate::host::Host {
 
     /// Recovery must use the private source record's captured coordinator
     /// identity, including a crash before the first project child was saved.
-    pub(crate) fn prepare_personal_delegation_with_preparation(&self, input: DelegationInput, pending_cost: Option<u64>, owner: TaskOwner, revision: u64) -> Result<Value, String> {
-        self.prepare_personal_delegation_internal(input,pending_cost,false,Some((owner,revision)))
+    /// `human_confirmed` is set only on a plan the human started themselves.
+    pub(crate) fn prepare_personal_delegation_with_preparation(&self, input: DelegationInput, pending_cost: Option<u64>, owner: TaskOwner, revision: u64, human_confirmed: bool) -> Result<Value, String> {
+        self.prepare_personal_delegation_scoped(input,pending_cost,false,Some((owner,revision)),human_confirmed)
     }
 
     fn prepare_personal_delegation_internal(&self, input: DelegationInput, returned_reply_cost: Option<u64>, force_proposal: bool, preparation: Option<(TaskOwner,u64)>) -> Result<Value, String> {
