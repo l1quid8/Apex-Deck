@@ -929,7 +929,7 @@ impl Host {
             output=async {
                 if !computing && snapshot.workspace_config_version==Some(4) {
                     self.admin_conversation(tools,&snapshot.id,&event.id,&text,profile.clone(),request,attachment_roots,turn_outside).await
-                } else {(tools.reason)(profile.clone(),request,attachment_roots).await.map(|out| (out, false, false))}
+                } else {(tools.reason)(profile.clone(),request,attachment_roots).await.map(|out| (out, admin::AdminTurn::default()))}
             }=>Some(output),
         };
         drop(lease);
@@ -939,7 +939,8 @@ impl Host {
             return Ok(());
         };
         match answer {
-            Ok((out, admin_acted, read_outside)) => {
+            Ok((out, turn)) => {
+                let (admin_acted, read_outside) = (turn.acted, turn.read_outside);
                 // Text Alfred read this turn shapes this reply, so the reply
                 // counts as outside for as long as it stays in his context.
                 if read_outside { seen.report = true; }
@@ -965,6 +966,7 @@ impl Host {
                     steps: Some(&steps),
                     next_steps,
                     read_outside,
+                    tried_change: turn.tried_change,
                 };
                 self.commit_reply(tools, &snapshot.id, &event.id, &text, reply, cost, seen, out.computer_used, details)
             }
@@ -1154,6 +1156,16 @@ impl Host {
                 Ok(crate::personal_handoff::HandoffResolution::Start{project,destination,brief,mode,sentence})=>{reply.reply=sentence;resolved=Some((project,destination,brief,mode));}
                 Ok(crate::personal_handoff::HandoffResolution::Reply(text))=>{handoff_failed=text.starts_with("I didn't start");reply.reply=text;}
                 Err(error)=>{handoff_failed=true;reply.reply=format!("I couldn't set that up: {error}");}
+            }
+        } else if !wants_work && human_turn && reply.task.is_none() && reply.schedule.is_none()
+            && reply.helpers.is_empty() && !screen && !details.tried_change {
+            // Alfred asked his own question about a job you clearly asked for:
+            // Deck keeps the job so your answer can finish it. If he already
+            // acted (made the thread, sent the message, used the computer),
+            // his reply reports that and nothing is held.
+            if let Ok(Some(question))=self.hold_unproposed_handoff(&initial,event_id,seen.any()) {
+                next_steps.clear();
+                reply.reply=question;
             }
         }
         // Normalize once before saving; recovery consumes exactly this payload.

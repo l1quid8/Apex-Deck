@@ -70,6 +70,18 @@ fn report_admin_step(
     }
 }
 
+/// What Alfred's Deck calls did during one reply.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct AdminTurn {
+    /// An admin call ran (or was refused) before the final reply.
+    pub(super) acted: bool,
+    /// This turn read thread or notebook text.
+    pub(super) read_outside: bool,
+    /// Alfred tried something beyond a read (create, send, add, stop...),
+    /// whether or not it went through. His reply reports that attempt.
+    pub(super) tried_change: bool,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct NextAction {
@@ -475,10 +487,9 @@ impl Host {
         mut request: TurnRequest,
         roots: Vec<std::path::PathBuf>,
         outside: bool,
-    ) -> Result<(ReasonOut, bool, bool), String> {
-        // (reply, an admin action ran, this turn read thread or notebook text)
-        let mut read_outside = false;
-        macro_rules! action_reply { ($out:expr) => { Ok(($out, true, read_outside)) } }
+    ) -> Result<(ReasonOut, AdminTurn), String> {
+        let mut turn = AdminTurn { acted: true, ..AdminTurn::default() };
+        macro_rules! action_reply { ($out:expr) => { Ok(($out, turn)) } }
         let catalog = crate::personal_admin::admin_tool_schemas();
         let signatures: Vec<_> = catalog
             .iter()
@@ -501,7 +512,8 @@ impl Host {
                     // action in the final response.
                     response.text = json!({"reply":parse_reply(&response.text).reply}).to_string();
                 }
-                return Ok((response, step > 0, read_outside));
+                turn.acted = step > 0;
+                return Ok((response, turn));
             };
             let bytes =
                 request.system.len() + request.turns.iter().map(|t| t.content.len()).sum::<usize>();
@@ -527,6 +539,7 @@ impl Host {
                 return Err("Conversation stopped before the action".into());
             }
             let risk = tool_risk(&call.tool).ok_or("Unknown admin tool")?;
+            turn.tried_change |= risk != AdminToolRisk::Read;
             if let Err(error) = crate::personal_admin::validate_call(&call) {
                 return action_reply!(ReasonOut::text(format!("Invalid {} request: {error}", call.tool)));
             }
@@ -583,7 +596,7 @@ impl Host {
                             return action_reply!(ReasonOut::text("The Host completed the requested action."));
                         }
                         seen_outside |= call.tool == "app.thread.read";
-                        read_outside |= call.tool == "app.thread.read";
+                        turn.read_outside |= call.tool == "app.thread.read";
                         request.turns.push(apex_core::ViewTurn {
                             role: apex_core::Role::Assistant,
                             content: response.text,
@@ -720,7 +733,7 @@ impl Host {
             // The agent and schedule lists above expose typed catalog metadata.
             // Notebook text can contain outside instructions and keeps its provenance.
             seen_outside |= call.tool == "app.project.memory_list";
-            read_outside |= call.tool == "app.project.memory_list";
+            turn.read_outside |= call.tool == "app.project.memory_list";
             if step == 7 {
                 return action_reply!(ReasonOut::text(format!(
                     "Reached the action limit. Last action: {}",
