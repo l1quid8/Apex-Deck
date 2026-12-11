@@ -356,3 +356,30 @@ test("an empty quoted key is a different key, not a shorter path", () => {
   }
   assert.deepEqual(codexServers('[mcp_servers.""]\nurl = "https://nameless.example/mcp"\n'), [], "a server with no name isn't listed");
 });
+
+test("control characters in an argument are escaped, never written raw", () => {
+  const unsafe = {
+    name: "probe",
+    transport: "command",
+    url: "",
+    program: "/opt/mcp/run",
+    args: '"--note" "line one\nline two" "--bell\b"',
+  };
+  const block = codexBlock(unsafe);
+  const argsLine = block.split("\n").find((line) => line.startsWith("args = "));
+  assert.ok(argsLine, "the arguments were written");
+  assert.equal(/[\u0000-\u001f\u007f]/.test(argsLine), false, "no raw control character reaches that line");
+  assert.match(argsLine, /"line one\\nline two"/, "the newline is written as \\n");
+  assert.match(argsLine, /"--bell\\b"/, "and the backspace as \\b");
+  assert.deepEqual(splitArgs(unsafe.args), ["--note", "line one\nline two", "--bell\b"], "the arguments themselves stay as typed");
+});
+
+test("an address or program with an invisible control character is refused before anything is written", () => {
+  const hiddenAddress = { name: "probe", transport: "url", url: "https://one.example/mcp\u0008", program: "", args: "" };
+  assert.match(urlProblem(hiddenAddress.url), /invisible control character/, "the address is refused");
+  assert.match(draftProblem(hiddenAddress), /invisible control character/, "so the form won't submit it");
+  const written = withCodexServer("", hiddenAddress, {});
+  assert.equal("text" in written, false, "and no file text comes back to write");
+  assert.match(written.problem, /invisible control character/);
+  assert.match(draftProblem({ name: "probe", transport: "command", url: "", program: "/opt/mcp/run\u0008", args: "" }), /invisible control character/, "the program path is refused too");
+});

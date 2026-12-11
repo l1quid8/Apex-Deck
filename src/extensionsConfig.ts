@@ -47,6 +47,7 @@ export function serverNameProblem(name: string): string {
 
 export function urlProblem(url: string): string {
   const trimmed = url.trim();
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return "The address has an invisible control character in it. Paste it again.";
   if (!/^https?:\/\/[^\s]+$/i.test(trimmed)) return "Use the server's full http:// or https:// address.";
   return "";
 }
@@ -54,6 +55,7 @@ export function urlProblem(url: string): string {
 export function programProblem(program: string): string {
   const trimmed = program.trim();
   if (!trimmed) return "Give the program to run.";
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return "The program's path has an invisible control character in it.";
   if (/\s/.test(trimmed)) return "Put the program's path in the program box and everything after it in the arguments box.";
   return "";
 }
@@ -496,8 +498,19 @@ export function withoutClaudeServer(text: string, name: string): { text: string 
   return { text: `${JSON.stringify({ ...settings, mcpServers: servers }, null, 2)}\n` };
 }
 
+/** A TOML basic string: quotes, backslashes and every control character escaped. */
 function tomlString(value: string): string {
-  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  const escaped = value.replace(/[\u0000-\u001f\u007f"\\]/g, (char) => {
+    if (char === '"') return '\\"';
+    if (char === "\\") return "\\\\";
+    if (char === "\b") return "\\b";
+    if (char === "\t") return "\\t";
+    if (char === "\n") return "\\n";
+    if (char === "\f") return "\\f";
+    if (char === "\r") return "\\r";
+    return `\\u${char.charCodeAt(0).toString(16).padStart(4, "0").toUpperCase()}`;
+  });
+  return `"${escaped}"`;
 }
 
 /** One Codex server as TOML, exactly as `codex mcp add` would write it. */
