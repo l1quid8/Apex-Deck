@@ -931,7 +931,7 @@ impl<'a> Turn<'a> {
         }
         let timeout = args["timeout_seconds"].as_u64().map(Duration::from_secs).unwrap_or(MCP_DEFAULT).clamp(Duration::from_secs(1), COMMAND_MAX);
         (self.progress)(Progress::Activity(&label));
-        let result = connection.call(&tool_name, arguments, timeout).await.map(|result| Done {
+        let result = connection.call(&tool_name, arguments, timeout, self.can_read_images).await.map(|result| Done {
             text: if result.text.trim().is_empty() { "(no content)".into() } else { result.text },
             images: if self.can_read_images { result.images } else { Vec::new() },
             failed: result.is_error,
@@ -1237,6 +1237,7 @@ done
         let (reply,steps,_,activities) = computer_run("apex-computer","read_screen",Decision::Approve).await;
         assert_eq!(reply.images.len(),1);
         assert_eq!(reply.images[0].data,"AQ==");
+        assert!(reply.text.contains("attached") && !reply.text.contains("not shown"));
         let saved = serde_json::to_string(&steps).unwrap();
         assert!(!saved.contains("AQ==") && !saved.contains("SCREEN_SECRET"));
         assert!(activities.iter().all(|activity| !activity.contains("AQ==")));
@@ -1247,6 +1248,7 @@ done
     async fn unexpected_images_from_other_computer_tools_are_dropped_for_text_bots() {
         let (reply,_,_,_) = computer_run_options("apex-computer","read_screen",Decision::Approve,false).await;
         assert!(reply.images.is_empty());
+        assert!(reply.text.contains("not shown") && !reply.text.contains("attached"));
         assert!(reply.text.contains("SCREEN_SECRET"),"accessibility text still reaches the bot");
     }
 
