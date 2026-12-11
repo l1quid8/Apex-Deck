@@ -50,9 +50,10 @@ func pid(_ e: AXUIElement) -> pid_t {
   return p
 }
 func safe(_ e: AXUIElement) -> Bool {
-  let expectedPID = pid(e)
-  return Policy.safeAncestry(e) { current in
-    guard pid(current) == expectedPID, let role = string(current, kAXRoleAttribute) else { return nil }
+  // One process change is allowed, and only up through a sheet, dialog or popover of the
+  // window: macOS owns those controls in an XPC service.
+  Policy.safeOwnedAncestry(e, process: pid) { current in
+    guard let role = string(current, kAXRoleAttribute) else { return nil }
     guard let subrole = string(current, kAXSubroleAttribute), role != kAXUnknownRole else { return nil }
     // Only a verified application root terminates ancestry. A failed parent
     // read on an ordinary control cannot establish that its ancestry is safe.
@@ -102,6 +103,10 @@ struct ElementRef {
   let frame: CGRect
   let role: String
   let label: String
+  /// The element and the process that owns it, kept so `set_value` can write straight into
+  /// it. Never kept for a protected field, so a password box cannot be named later.
+  var element: AXUIElement? = nil
+  var ownerPID: pid_t? = nil
 }
 struct Snapshot {
   let id: String
@@ -118,8 +123,9 @@ private func oneLine(_ s: String, limit: Int) -> String {
     .replacingOccurrences(of: "\"", with: "'")
 }
 
-/// Bounded depth-first reader. It only names elements and their frames; agents click with
-/// real mouse events, so nothing here is kept for later action.
+/// Bounded depth-first reader. It names elements and their frames, and keeps each element
+/// only so `set_value` can write into the exact control that was read; agents click with
+/// real mouse events.
 private struct Reader {
   static let maxNodes = 2_000, maxElements = 500, maxBytes = 24_000, maxDepth = 40
   static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox"]
@@ -131,6 +137,8 @@ private struct Reader {
   var bytes = 0
   var truncated = false
   var visited = Set<AXUIElement>()
+  /// Above zero while inside a sheet or popover whose controls another process owns.
+  var ownedDepth = 0
 
   mutating func walk(_ e: AXUIElement, depth: Int) {
     guard !truncated else { return }
@@ -139,10 +147,22 @@ private struct Reader {
     else { truncated = true; return }
     guard visited.insert(e).inserted else { return }
     nodes += 1
-    // Foreign surfaces (another app's sheet or popover) are skipped without comment.
-    guard pid(e) == targetPID else { return }
+    let elementPID = pid(e)
     let role = string(e, kAXRoleAttribute) ?? ""
     let subrole = string(e, kAXSubroleAttribute) ?? ""
+    var owned = false
+    // Another app's window or menu is skipped without comment. A sheet, dialog or popover
+    // this window put up may keep its controls in an XPC service of its own — macOS runs
+    // Open/Save panels and app extensions that way — so those are read as part of the window.
+    if elementPID != targetPID {
+      guard ownedDepth > 0 || Policy.ownedSurface(role, subrole) else { return }
+      ownedDepth += 1
+      owned = true
+    }
+    body(e, depth: depth, elementPID: elementPID, role: role, subrole: subrole)
+    if owned { ownedDepth -= 1 }
+  }
+  private mutating func body(_ e: AXUIElement, depth: Int, elementPID: pid_t, role: String, subrole: String) {
     if !role.isEmpty, Policy.protectedRole(role, subrole) {
       if let f = rect(e) { add(ElementRef(frame: f, role: "protected field", label: ""), "protected field frame=\(frameText(f))") }
       return
@@ -161,7 +181,7 @@ private struct Reader {
         var line = "\(n). \(role) \"\(oneLine(label, limit: 200))\""
         if !value.isEmpty { line += " value=\"\(oneLine(value, limit: 200))\"" }
         line += " frame=\(frameText(f))"
-        add(ElementRef(frame: f, role: role, label: oneLine(label, limit: 200)), line)
+        add(ElementRef(frame: f, role: role, label: oneLine(label, limit: 200), element: e, ownerPID: elementPID), line)
         if truncated { return }
       }
     }
@@ -243,6 +263,31 @@ final class Accessibility {
       "snapshot: \(id)\napp: \(t.app.bundleIdentifier ?? "")\nwindow: \"\(oneLine(t.title, limit: 200))\" frame=\(frameText(t.frame))\n"
       + reader.lines.joined(separator: "\n") + (reader.truncated ? "\ntruncated" : "")
     return Snapshot(id: id, target: t, elements: reader.elements, output: output)
+  }
+  /// Writes straight into a field with AXSetValue: no pointer and no keystrokes, so it also
+  /// works in a background window that ignores synthetic input, and one that isn't in front.
+  /// A password box is never written to, and a field that won't take a value is refused so the
+  /// agent can fall back to `type_text`.
+  func setValue(_ t: WindowTarget, _ ref: ElementRef, text: String) throws -> String {
+    let role = ref.element.map { string($0, kAXRoleAttribute) ?? ref.role } ?? ref.role
+    let subrole = ref.element.flatMap { string($0, kAXSubroleAttribute) } ?? ""
+    guard ref.role != "protected field", !Policy.protectedRole(role, subrole) else {
+      throw Refusal("protected_field; password fields never take typed or written text")
+    }
+    guard let e = ref.element else { throw Refusal("element_not_in_reading; read_screen the field first") }
+    try verify(t)
+    guard safe(e) else { throw Refusal("element_not_safe; read_screen the window again") }
+    var settable = DarwinBoolean(false)
+    let asked = withDeadline(1.5) { AXUIElementIsAttributeSettable(e, kAXValueAttribute as CFString, &settable) }
+    guard asked == .success, settable.boolValue else { throw Refusal("attribute_not_settable; use type_text instead") }
+    AXUIElementSetMessagingTimeout(e, 2)
+    let error = AXUIElementSetAttributeValue(e, kAXValueAttribute as CFString, text as CFString)
+    guard error == .success else { throw axRefusal("set_value_failed", error) }
+    // A control can accept the call and keep its old value, so read back what it now holds.
+    guard let stored = string(e, kAXValueAttribute) else { return "set value (\(text.count) characters)" }
+    return stored == text
+      ? "set value (\(text.count) characters); the field reads it back"
+      : "set value (\(text.count) characters); the field still reports another value"
   }
   /// The accessibility half of an action check: what is in front, and what has focus in the app.
   /// Bounded like `window()`; a slow app yields a partial view rather than a stall.

@@ -381,12 +381,23 @@ final class Server {
     return (try scope.point(x: px, y: py), target)
   }
   private func elementPoint(_ args: [String: Any]) throws -> (CGPoint, WindowTarget) {
+    let (ref, target) = try elementRef(args)
+    guard ref.frame.width > 0, ref.frame.height > 0 else { throw Refusal("element_has_no_frame; use get_screenshot and click_point") }
+    return (CGPoint(x: ref.frame.midX, y: ref.frame.midY), target)
+  }
+  /// The numbered element a reading named, and the window that reading belongs to.
+  private func elementRef(_ args: [String: Any]) throws -> (ElementRef, WindowTarget) {
     guard let s = activeState.snapshot, args["snapshot"] as? String == s.id else { throw Refusal("reading_required; call read_screen and use its snapshot") }
     guard let number = args["element"] as? Int, number >= 1, number <= s.elements.count else { throw Refusal("invalid_element") }
-    let frame = s.elements[number - 1].frame
-    guard frame.width > 0, frame.height > 0 else { throw Refusal("element_has_no_frame; use get_screenshot and click_point") }
-    return (CGPoint(x: frame.midX, y: frame.midY), s.target)
+    return (s.elements[number - 1], s.target)
   }
+  /// Optional "include_screenshot": absent means yes. Must be a JSON bool if present.
+  private func wantScreenshot(_ args: [String: Any]) throws -> Bool {
+    guard let raw = args["include_screenshot"] else { return true }
+    guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { throw Refusal("invalid_arguments") }
+    return number.boolValue
+  }
+  private func text(_ body: String) -> [String: Any] { ["content": [["type": "text", "text": body]]] }
   private func done(_ text: String, _ extra: String = "") -> [String: Any] {
     CursorOverlayIntegration.hideAfterAction()
     return ["content": [["type": "text", "text": text + extra + "\nTake a screenshot or read_screen before acting on anything that may have changed."]]]
@@ -490,6 +501,10 @@ final class Server {
       activeState.snapshot = reading
       return ["content": [["type": "text", "text": reading.output + (launchTookFocus ? "\nlaunch_took_focus" : "")]]]
     }
+    // Deck's browser has no window and no accessibility tree to write into.
+    if activeState.usingBrowser, BrowserBroker.nativeOnly(name) {
+      throw Refusal("browser_target; Deck's browser has no window or accessibility tree. Use read_screen and get_screenshot there, and type_text or press_key to change something")
+    }
     try checkProofHost()
     switch name {
     case "list_windows":
@@ -504,17 +519,62 @@ final class Server {
       let bytes = try JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys])
       return ["content": [["type": "text", "text": String(data: bytes, encoding: .utf8) ?? "[]"]]]
     case "get_screenshot":
-      guard args.isEmpty else { throw Refusal("unexpected_arguments") }
+      guard Set(args.keys).isSubset(of: ["window_id"]) else { throw Refusal("invalid_arguments") }
       guard #available(macOS 14.2, *) else { throw Refusal("screenshot_requires_macOS_14_2") }
-      let target = try ax.window()
+      let target = try ax.window(id: try WindowChoice.parse(args["window_id"]).id)
       let (result, scope) = try WindowScreenshot(latch: latch).capture(id: id, target: target, snapshot: UUID().uuidString)
       activeState.imageScope = scope; activeState.imageTarget = target
       return result
     case "read_screen":
-      guard args.isEmpty else { throw Refusal("unexpected_arguments") }
-      let reading = ax.read(try ax.window())
+      guard Set(args.keys).isSubset(of: ["window_id"]) else { throw Refusal("invalid_arguments") }
+      let reading = ax.read(try ax.window(id: try WindowChoice.parse(args["window_id"]).id))
       activeState.snapshot = reading
       return ["content": [["type": "text", "text": reading.output]]]
+    case "get_app_state":
+      guard Set(args.keys).isSubset(of: ["app", "window_id", "include_screenshot"]) else { throw Refusal("invalid_arguments") }
+      let wanted = try wantScreenshot(args)
+      var launchNote = ""
+      if let raw = args["app"] {
+        guard let app = raw as? String, !app.isEmpty else { throw Refusal("invalid_arguments") }
+        if app == BrowserBroker.resource {
+          throw Refusal("browser_target; Deck's browser has no window or accessibility tree. Use read_screen and get_screenshot there")
+        }
+        if app != activeState.target {
+          // The same grant prompt and identity check request_app runs: attaching to another
+          // app never skips the person's answer.
+          if try requestApp(["app": app], token: token, id: id, fullAccess: full) { launchNote = "\nlaunch_took_focus" }
+          try checkProofHost()
+          activeState.clearObservations()
+        }
+      }
+      let target = try ax.window(id: try WindowChoice.parse(args["window_id"]).id)
+      let reading = ax.read(target)
+      activeState.snapshot = reading
+      guard wanted else {
+        return text(reading.output + launchNote + "\nscreenshot: skipped (include_screenshot is false)")
+      }
+      guard #available(macOS 14.2, *) else {
+        return text(reading.output + launchNote + "\nscreenshot_unavailable: screenshot_requires_macOS_14_2")
+      }
+      do {
+        let (shot, scope) = try WindowScreenshot(latch: latch).capture(id: id, target: target, snapshot: UUID().uuidString)
+        activeState.imageScope = scope; activeState.imageTarget = target
+        var content: [[String: Any]] = [["type": "text", "text": reading.output + launchNote]]
+        content.append(contentsOf: shot["content"] as? [[String: Any]] ?? [])
+        return ["content": content]
+      } catch let refusal as Refusal {
+        // A stop or cancellation still ends the reply; a missing permission or a minimized
+        // window must not cost the agent the reading it already has.
+        try replyCheck(activeState, id)
+        return text(reading.output + launchNote + "\nscreenshot_unavailable: \(refusal.code)")
+      }
+    case "set_value":
+      _ = try controlToken()
+      guard Set(args.keys) == ["snapshot", "element", "value"], let value = args["value"] as? String else { throw Refusal("invalid_arguments") }
+      guard Policy.text(value) else { throw Refusal("text_rejected") }
+      let (ref, target) = try elementRef(args)
+      let written = try ax.setValue(target, ref, text: value)
+      return done(written, "\nset_value writes through the accessibility API: no pointer, no keystrokes, and the app stays where it is. It only works on controls that accept a value; use type_text when this is refused.")
     case "click_point":
       _ = try controlToken()
       guard Set(args.keys).isSubset(of: ["snapshot", "x", "y", "button", "clicks", "foreground"]) else { throw Refusal("invalid_arguments") }
@@ -643,6 +703,7 @@ final class Server {
     let element: [String: Any] = ["type": "integer", "minimum": 1]
     let pixel: [String: Any] = ["type": "number", "minimum": 0]
     let fg: [String: Any] = ["foreground": ["type": "boolean"]]
+    let windowArg: [String: Any] = ["window_id": ScreenshotPolicy.windowIDProperty]
     let button: [String: Any] = ["button": ["type": "string", "enum": ["left", "right", "middle"]], "clicks": ["type": "integer", "minimum": 1, "maximum": 3]]
     return [tool("list_apps", "List running native apps an agent can use, plus \(BrowserBroker.resource), Deck's own background browser.", [:], [], true),
       tool("request_app", "Ask for one app by bundle ID and make it the target of the tools below. Returns a reading of its window. For websites, request \(BrowserBroker.resource). Native apps are driven in the background by default: input goes to the app's process and the person's pointer, keyboard and front app are left alone. Pass foreground: true on an action only if an app ignores background input; that brings it forward and uses the real pointer.", ["app": str], ["app"]),
@@ -651,12 +712,15 @@ final class Server {
       tool("browser_new_tab", "Open a new tab in Deck's browser for this thread and work in it. The url is optional.", ["url": str], []),
       tool("browser_use_tab", "Switch to working in another tab this thread may use. If another bot holds it, you can read it but not act on it.", ["tab": str], ["tab"]),
       tool("browser_close_tab", "Close a tab this thread may use, unless someone else holds it.", ["tab": str], ["tab"]),
-      tool("read_screen", "Read the target window as text: numbered elements with role, label, value and frame. Fast and bounded; large windows end with truncated. Use the numbers with click, scroll or type_text and this reading's snapshot id. For anything drawn rather than labelled, use get_screenshot.", [:], [], true),
+      tool("read_screen", "Read the target window as text: numbered elements with role, label, value and frame. Fast and bounded; large windows end with truncated. Use the numbers with click, scroll, type_text or set_value and this reading's snapshot id. Sheets, dialogs and popovers shown by the window are included even when another process draws them. Pass window_id to read another window of the same app. For anything drawn rather than labelled, use get_screenshot.", windowArg, [], true),
+      tool("get_app_state", "Read a window and, when this Mac allows it, capture it, in one call: the numbered text reading plus the JPEG. Optionally name an app to attach to first; that asks for app access exactly as request_app does. If Screen Recording is off or the window is minimized the reading still comes back, with a screenshot_unavailable note.",
+        ["app": str].merging(windowArg) { $1 }.merging(["include_screenshot": ["type": "boolean"]]) { $1 }, [], true),
       tool("list_windows", "List windows of the granted app with minimized/focused state.", [:], [], true),
       ScreenshotPolicy.tool,
       tool("click", "Click the middle of a numbered element from read_screen. Runs in the background by default; foreground: true brings the app forward and uses the real pointer and keyboard, so use it only when background input had no effect.", snap.merging(["element": element]) { $1 }.merging(button) { $1 }.merging(fg) { $1 }, ["snapshot", "element"]),
       tool("click_point", "Click at x/y image pixels of the current screenshot. button is left, right or middle; clicks is 1 to 3 (2 = double-click). Works on canvases and custom-drawn controls. Runs in the background by default; foreground: true brings the app forward and uses the real pointer and keyboard, so use it only when background input had no effect.", snap.merging(["x": pixel, "y": pixel]) { $1 }.merging(button) { $1 }.merging(fg) { $1 }, ["snapshot", "x", "y"]),
       tool("drag", "Press at one image point of the current screenshot, move to another and release. Runs in the background by default; foreground: true brings the app forward and uses the real pointer and keyboard, so use it only when background input had no effect.", snap.merging(["from_x": pixel, "from_y": pixel, "to_x": pixel, "to_y": pixel]) { $1 }.merging(fg) { $1 }, ["snapshot", "from_x", "from_y", "to_x", "to_y"]),
+      tool("set_value", "Write text straight into a numbered field from read_screen with the accessibility API: no pointer, no keystrokes, and the app needn't be in front. Steadier than type_text where background typing goes astray, and it replaces what the field holds. A control that only takes keystrokes is refused, so fall back to type_text. Password fields never take it.", snap.merging(["element": element, "value": ["type": "string", "maxLength": 65536]]) { $1 }, ["snapshot", "element", "value"]),
       tool("type_text", "Type text into the focused control. With element, clicks that read_screen element first. A newline presses Return. macOS blocks typing into password fields. Runs in the background by default; foreground: true brings the app forward and uses the real pointer and keyboard, so use it only when background input had no effect.", snap.merging(["text": ["type": "string", "maxLength": 65536], "element": element]) { $1 }.merging(fg) { $1 }, ["snapshot", "text"]),
       tool("press_key", "Press a key or shortcut, such as Return, Tab, PageDown, Shift-Tab or Cmd-L. Quit and force-quit are blocked. snapshot is the latest screenshot or reading. Runs in the background by default; foreground: true brings the app forward and uses the real pointer and keyboard, so use it only when background input had no effect.", snap.merging(["key": str]) { $1 }.merging(fg) { $1 }, ["snapshot", "key"]),
       tool("scroll", "Scroll at x/y image pixels of the current screenshot, or over a numbered read_screen element. amount is 1 to 20 steps. Runs in the background by default; foreground: true brings the app forward and uses the real pointer and keyboard, so use it only when background input had no effect.", snap.merging(["element": element, "x": pixel, "y": pixel, "direction": ["type": "string", "enum": ["up", "down", "left", "right"]], "amount": ["type": "integer", "minimum": 1, "maximum": 20]]) { $1 }.merging(fg) { $1 }, ["snapshot", "direction", "amount"]),

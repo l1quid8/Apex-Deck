@@ -83,13 +83,19 @@ final class ScreenshotTests: XCTestCase {
     XCTAssertEqual(Data(base64Encoded: content[1]["data"] as? String ?? ""), jpeg)
   }
   // Catches read-only tools being mislabeled and arbitrary screenshot targets/coordinates.
-  func testScreenshotSchemaIsReadOnlyAndTakesNoArguments() throws {
+  func testScreenshotSchemaIsReadOnlyAndTakesOnlyAWindow() throws {
     let schema = ScreenshotPolicy.tool
     XCTAssertEqual(schema["name"] as? String, "get_screenshot")
     XCTAssertEqual((schema["annotations"] as? [String: Any])?["readOnlyHint"] as? Bool, true)
+    XCTAssertEqual((schema["annotations"] as? [String: Any])?["destructiveHint"] as? Bool, false)
     let input = try XCTUnwrap(schema["inputSchema"] as? [String: Any])
-    XCTAssertEqual((input["properties"] as? [String: Any])?.count, 0)
     XCTAssertEqual(input["additionalProperties"] as? Bool, false)
+    XCTAssertEqual(input["required"] as? [String], [])
+    // One optional window choice, either spelling the agent already has: "w-N" or N.
+    let properties = try XCTUnwrap(input["properties"] as? [String: Any])
+    XCTAssertEqual(Set(properties.keys), ["window_id"])
+    let window = try XCTUnwrap(properties["window_id"] as? [String: Any])
+    XCTAssertEqual(window["type"] as? [String], ["string", "integer"])
   }
   // Catches image release after cancellation, tap loss, or disconnected/Stopped run.
   func testReadGuardRejectsBeforeAndAfterCapture() throws {
