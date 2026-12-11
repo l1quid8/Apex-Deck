@@ -250,7 +250,7 @@ fn remember_message(history: &mut Vec<CachedMessage>, handle: &str, sender: &str
     if excerpt.is_empty() {
         return;
     }
-    if let Some(pos) = history.iter().position(|entry| entry.handle == handle) {
+    if let Some(pos) = history.iter().position(|entry| entry.handle.eq_ignore_ascii_case(handle)) {
         history.remove(pos);
     }
     history.push(CachedMessage { handle: handle.to_owned(), sender: sender.to_owned(), text: excerpt });
@@ -261,12 +261,15 @@ fn remember_message(history: &mut Vec<CachedMessage>, handle: &str, sender: &str
 }
 
 fn cached_message<'a>(history: &'a [CachedMessage], handle: &str) -> Option<&'a CachedMessage> {
-    history.iter().rev().find(|entry| entry.handle == handle)
+    let handle = handle.trim();
+    history.iter().rev().find(|entry| entry.handle.eq_ignore_ascii_case(handle))
 }
 
 /// Parent `message_handle` of an inline quote-reply, if this message is one.
-/// Prefers `reply_to.message_handle` (immediate parent) and falls back to
-/// `thread_originator.message_handle` (thread root). Ignores self-references.
+/// In Sendblue's live payload, `thread_originator` is the bubble the sender
+/// actually swiped on (with `part: "0:0:<len>"`), while `reply_to` points to
+/// the latest message in the thread before theirs. Prefer `thread_originator`
+/// and fall back to `reply_to` only when it is absent. Ignores self-references.
 pub(crate) fn reply_target(message: &Value) -> Option<String> {
     let own = message.get("message_handle").and_then(Value::as_str).map(str::trim);
     let extract = |field: &str| -> Option<String> {
@@ -276,13 +279,25 @@ pub(crate) fn reply_target(message: &Value) -> Option<String> {
             .and_then(Value::as_str)
             .or_else(|| value.as_str())?;
         let trimmed = raw.trim();
-        if trimmed.is_empty() || own == Some(trimmed) {
+        if trimmed.is_empty() || own.is_some_and(|me| me.eq_ignore_ascii_case(trimmed)) {
             None
         } else {
             Some(trimmed.to_owned())
         }
     };
-    extract("reply_to").or_else(|| extract("thread_originator"))
+    extract("thread_originator").or_else(|| extract("reply_to"))
+}
+
+const UNRESOLVED_REPLY_PREFIX: &str = "[Replying to an earlier message I couldn't load]\n";
+
+/// Mark an inline quote-reply whose parent could not be loaded (cache miss +
+/// failed/rejected API lookup) so the assistant knows it was a reply and can
+/// ask instead of treating a short fragment as standalone.
+pub(crate) fn with_unresolved_reply_context(text: &str) -> String {
+    if UNRESOLVED_REPLY_PREFIX.len() + text.len() > crate::personal::MAX_TEXT_BYTES {
+        return text.to_owned();
+    }
+    format!("{UNRESOLVED_REPLY_PREFIX}{text}")
 }
 
 /// Prepend quoted parent context to an inbound reply while keeping the final
@@ -1546,9 +1561,10 @@ impl Host {
                                         fetched
                                     }
                                 };
-                                if let Some(parent) = resolved {
-                                    forwarded = with_reply_context(&text, &parent, &assistant.name);
-                                }
+                                forwarded = match resolved {
+                                    Some(parent) => with_reply_context(&text, &parent, &assistant.name),
+                                    None => with_unresolved_reply_context(&text),
+                                };
                             }
                             let request = request_for(&handle);
                             match self.personal_send_with_context(&assistant.id, &request, &forwarded, None) {
@@ -2975,31 +2991,32 @@ mod tests {
     // --------------------------------------------------- inline quote-replies
 
     #[test]
-    fn reply_target_prefers_immediate_parent_and_ignores_self() {
-        // Live Sendblue payload carries both `reply_to` (immediate parent) and
-        // `thread_originator` (root of the thread).
+    fn reply_target_prefers_thread_originator_and_ignores_self() {
+        // Live Sendblue payload: `thread_originator` is the bubble actually
+        // swiped on (with `part: "0:0:<len>"`), while `reply_to` is just the
+        // most recent message in the conversation before this one.
         let both = message(json!({
-            "message_handle": "msg-3",
-            "reply_to": { "message_handle": "msg-2", "part_index": 0 },
-            "thread_originator": { "message_handle": "msg-1", "part": "0:0:42" },
+            "message_handle": "MSG-3",
+            "reply_to": { "message_handle": "msg-latest", "part_index": 0 },
+            "thread_originator": { "message_handle": "msg-quoted", "part": "0:0:165" },
         }));
-        assert_eq!(reply_target(&both).as_deref(), Some("msg-2"));
+        assert_eq!(reply_target(&both).as_deref(), Some("msg-quoted"));
 
-        // Falls back to thread_originator when reply_to is null or empty.
-        let root_only = message(json!({
-            "message_handle": "msg-3",
-            "reply_to": null,
-            "thread_originator": { "message_handle": "msg-1" },
+        // Falls back to reply_to only when thread_originator is null or empty.
+        let reply_only = message(json!({
+            "message_handle": "MSG-3",
+            "thread_originator": null,
+            "reply_to": { "message_handle": "msg-2" },
         }));
-        assert_eq!(reply_target(&root_only).as_deref(), Some("msg-1"));
+        assert_eq!(reply_target(&reply_only).as_deref(), Some("msg-2"));
 
-        // Self-reference and blank handles are ignored.
+        // Self-reference (case-insensitive) and blank handles are ignored.
         let self_ref = message(json!({
-            "message_handle": "msg-3",
-            "reply_to": { "message_handle": "msg-3" },
+            "message_handle": "MSG-3",
+            "thread_originator": { "message_handle": "msg-3" },
         }));
         assert_eq!(reply_target(&self_ref), None);
-        assert_eq!(reply_target(&message(json!({ "reply_to": { "message_handle": "  " } }))), None);
+        assert_eq!(reply_target(&message(json!({ "thread_originator": { "message_handle": "  " } }))), None);
     }
 
     #[test]
@@ -3024,12 +3041,18 @@ mod tests {
             "[Replying to your message: \"Check PR #214\"]\nActually skip it"
         );
 
+        assert_eq!(
+            with_unresolved_reply_context("Fix it now"),
+            "[Replying to an earlier message I couldn't load]\nFix it now"
+        );
+
         // Even a reply right up against MAX_TEXT_BYTES is never pushed over.
         let long_parent = CachedMessage { handle: "out-2".into(), sender: "assistant".into(), text: "a".repeat(800) };
         let big_reply = "b".repeat(crate::personal::MAX_TEXT_BYTES - 10);
         let combined = with_reply_context(&big_reply, &long_parent, "Alfred");
         assert!(combined.len() <= crate::personal::MAX_TEXT_BYTES, "{} bytes", combined.len());
         assert_eq!(combined, big_reply);
+        assert_eq!(with_unresolved_reply_context(&big_reply), big_reply);
 
         let tight_reply = "b".repeat(crate::personal::MAX_TEXT_BYTES - 60);
         let combined = with_reply_context(&tight_reply, &long_parent, "Alfred");
@@ -3120,11 +3143,17 @@ mod tests {
             fixture.state().history
         );
 
-        // Pass 2: Owner quote-replies to `out-1`. Must resolve locally with zero single-message GETs.
+        // Pass 2: Owner quote-replies to `out-1` while `reply_to` points to a
+        // newer message (live Sendblue shape). Must pick `thread_originator`
+        // and resolve locally with zero single-message GETs.
         let reply_msg = with(
-            inbound("msg-reply-1", "Fix it now"),
+            with(
+                inbound("MSG-REPLY-1", "Fix it now"),
+                "thread_originator",
+                json!({ "message_handle": "out-1", "part": "0:0:25" }),
+            ),
             "reply_to",
-            json!({ "message_handle": "out-1", "part_index": 0 }),
+            json!({ "message_handle": "out-latest", "part_index": 0 }),
         );
         let second = server(vec![reply(200, &[], listing(json!([reply_msg])))]).await;
         std::env::set_var("SENDBLUE_API_BASE", &second.base);
@@ -3142,7 +3171,7 @@ mod tests {
         // The inbound reply's own cached entry stores the raw reply text so a
         // nested quote-reply doesn't re-wrap the previous quote prefix.
         assert!(
-            fixture.state().history.iter().any(|entry| entry.handle == "msg-reply-1" && entry.sender == "you" && entry.text == "Fix it now"),
+            fixture.state().history.iter().any(|entry| entry.handle == "MSG-REPLY-1" && entry.sender == "you" && entry.text == "Fix it now"),
             "{:?}",
             fixture.state().history
         );
@@ -3152,11 +3181,16 @@ mod tests {
     #[tokio::test]
     async fn quote_reply_to_earlier_owner_text_in_same_poll_resolves_locally() {
         let at = now();
-        let first_msg = inbound_at("msg-a", "Check PR #214", at);
+        // Inbound handles arrive upper-case; verify lookup matches regardless of case.
+        let first_msg = inbound_at("MSG-A", "Check PR #214", at);
         let second_msg = with(
-            inbound_at("msg-b", "Actually check #215", at + 1),
+            with(
+                inbound_at("MSG-B", "Actually check #215", at + 1),
+                "thread_originator",
+                json!({ "message_handle": "msg-a", "part": "0:0:13" }),
+            ),
             "reply_to",
-            json!({ "message_handle": "msg-a" }),
+            json!({ "message_handle": "out-latest" }),
         );
         let mock = server(vec![reply(200, &[], listing(json!([first_msg, second_msg])))]).await;
         let fixture = bridge_to(&mock.base, true, false).await;
@@ -3177,9 +3211,13 @@ mod tests {
     #[tokio::test]
     async fn quote_reply_falls_back_to_api_and_caches_for_reuse() {
         let reply_1 = with(
-            inbound("msg-r1", "Ship to prod"),
+            with(
+                inbound("MSG-R1", "Ship to prod"),
+                "thread_originator",
+                json!({ "message_handle": "old-99", "part": "0:0:27" }),
+            ),
             "reply_to",
-            json!({ "message_handle": "old-99" }),
+            json!({ "message_handle": "newer-100" }),
         );
         let fetched_parent = json!({
             "status": "OK",
@@ -3217,11 +3255,15 @@ mod tests {
             events[0].source
         );
 
-        // A second quote-reply to `old-99` hits the cache with no extra GET.
+        // A second quote-reply to `old-99` (even upper-cased) hits the cache with no extra GET.
         let reply_2 = with(
-            inbound("msg-r2", "Also tag v1.2"),
+            with(
+                inbound("MSG-R2", "Also tag v1.2"),
+                "thread_originator",
+                json!({ "message_handle": "OLD-99", "part": "0:0:27" }),
+            ),
             "reply_to",
-            json!({ "message_handle": "old-99" }),
+            json!({ "message_handle": "newer-101" }),
         );
         let second = server(vec![reply(200, &[], listing(json!([reply_2])))]).await;
         std::env::set_var("SENDBLUE_API_BASE", &second.base);
@@ -3239,14 +3281,22 @@ mod tests {
     #[tokio::test]
     async fn quote_reply_degrades_gracefully_when_parent_missing_or_untrusted() {
         let missing_parent = with(
-            inbound("msg-miss", "Sounds good"),
+            with(
+                inbound("MSG-MISS", "Sounds good"),
+                "thread_originator",
+                json!({ "message_handle": "gone-404", "part": "0:0:20" }),
+            ),
             "reply_to",
-            json!({ "message_handle": "gone-404" }),
+            json!({ "message_handle": "latest-1" }),
         );
         let foreign_parent = with(
-            inbound("msg-foreign", "Yes"),
+            with(
+                inbound("MSG-FOREIGN", "Yes"),
+                "thread_originator",
+                json!({ "message_handle": "other-user-1", "part": "0:0:32" }),
+            ),
             "reply_to",
-            json!({ "message_handle": "other-user-1" }),
+            json!({ "message_handle": "latest-2" }),
         );
         let foreign_body = json!({
             "status": "OK",
@@ -3273,8 +3323,14 @@ mod tests {
 
         let events = fixture.events();
         assert_eq!(events.len(), 2, "both replies still deliver cleanly: {events:?}");
-        assert!(matches!(&events[0].source, EventSource::Human { text, .. } if text == "Sounds good"));
-        assert!(matches!(&events[1].source, EventSource::Human { text, .. } if text == "Yes"));
+        assert!(matches!(
+            &events[0].source,
+            EventSource::Human { text, .. } if text == "[Replying to an earlier message I couldn't load]\nSounds good"
+        ));
+        assert!(matches!(
+            &events[1].source,
+            EventSource::Human { text, .. } if text == "[Replying to an earlier message I couldn't load]\nYes"
+        ));
         assert!(fixture.state().last_error.is_none(), "parent lookup failure must not taint bridge error");
         drop(fixture);
     }
