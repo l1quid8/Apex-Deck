@@ -40,6 +40,12 @@ func perform(_ e: AXUIElement, _ action: String, failure: String) throws {
   guard error == .success else { throw axRefusal(failure, error) }
 }
 func actions(_ e: AXUIElement) -> [String] {
+  if let deadline = Thread.current.threadDictionary["axDeadline"] as? Double,
+    ProcessInfo.processInfo.systemUptime >= deadline
+  {
+    return []
+  }
+  AXUIElementSetMessagingTimeout(e, 0.1)
   var names: CFArray?
   guard AXUIElementCopyActionNames(e, &names) == .success else { return [] }
   return names as? [String] ?? []
@@ -118,62 +124,226 @@ private func oneLine(_ s: String, limit: Int) -> String {
     .replacingOccurrences(of: "\"", with: "'")
 }
 
+enum AXTruncationReason: String, Equatable {
+  case depth
+  case nodes
+  case elements
+  case bytes
+  case timeout
+}
+
+struct AXNodeInfo<Node: Hashable> {
+  let pid: pid_t
+  let role: String
+  let subrole: String
+  let frame: CGRect?
+  let title: String
+  let description: String
+  let value: () -> String
+  let pressable: () -> Bool
+  let children: () -> [Node]
+}
+
+private let readerAttributes: CFArray = [
+  kAXRoleAttribute,
+  kAXSubroleAttribute,
+  kAXTitleAttribute,
+  kAXDescriptionAttribute,
+  kAXPositionAttribute,
+  kAXSizeAttribute,
+  kAXChildrenAttribute,
+] as [CFString] as CFArray
+
+private let valueLessContainerRoles: Set<String> = [
+  "AXGroup", "AXWebArea", "AXScrollArea", "AXWindow", "AXToolbar", "AXSplitGroup",
+]
+
+private func unpackRect(_ position: CFTypeRef?, _ size: CFTypeRef?) -> CGRect? {
+  guard let p = position, let s = size,
+    CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID()
+  else { return nil }
+  var point = CGPoint.zero
+  var cgSize = CGSize.zero
+  guard AXValueGetValue(p as! AXValue, .cgPoint, &point),
+    AXValueGetValue(s as! AXValue, .cgSize, &cgSize)
+  else { return nil }
+  return CGRect(origin: point, size: cgSize)
+}
+
+private func batchAttrs(_ e: AXUIElement) -> [CFTypeRef?]? {
+  if let deadline = Thread.current.threadDictionary["axDeadline"] as? Double,
+    ProcessInfo.processInfo.systemUptime >= deadline
+  {
+    return nil
+  }
+  AXUIElementSetMessagingTimeout(e, 0.1)
+  var raw: CFArray?
+  guard AXUIElementCopyMultipleAttributeValues(e, readerAttributes, [], &raw) == .success,
+    let values = raw as? [AnyObject], values.count == 7
+  else { return nil }
+  return values.map { item in
+    let cf = item as CFTypeRef
+    if CFGetTypeID(cf) == AXValueGetTypeID(), AXValueGetType(cf as! AXValue) == .axError {
+      return nil
+    }
+    return cf
+  }
+}
+
+private func axValueString(_ e: AXUIElement) -> String {
+  guard let v = attr(e, kAXValueAttribute) else { return "" }
+  if let s = v as? String { return s }
+  if let n = v as? NSNumber { return "\(n)" }
+  return ""
+}
+
+private func inspectAXElement(_ e: AXUIElement, targetPID: pid_t) -> AXNodeInfo<AXUIElement> {
+  let elementPID = pid(e)
+  guard elementPID == targetPID else {
+    return AXNodeInfo(
+      pid: elementPID, role: "", subrole: "", frame: nil, title: "", description: "",
+      value: { "" }, pressable: { false }, children: { [] })
+  }
+  if let batch = batchAttrs(e) {
+    let role = batch[0] as? String ?? ""
+    let subrole = batch[1] as? String ?? ""
+    let title = batch[2] as? String ?? ""
+    let desc = batch[3] as? String ?? ""
+    let frame = unpackRect(batch[4], batch[5])
+    let kids = batch[6] as? [AXUIElement] ?? []
+    return AXNodeInfo(
+      pid: elementPID,
+      role: role,
+      subrole: subrole,
+      frame: frame,
+      title: title,
+      description: desc,
+      value: { valueLessContainerRoles.contains(role) ? "" : axValueString(e) },
+      pressable: { actions(e).contains(kAXPressAction) },
+      children: { kids }
+    )
+  }
+  let role = string(e, kAXRoleAttribute) ?? ""
+  let subrole = string(e, kAXSubroleAttribute) ?? ""
+  let frame = rect(e)
+  let title = string(e, kAXTitleAttribute) ?? ""
+  let desc = string(e, kAXDescriptionAttribute) ?? ""
+  return AXNodeInfo(
+    pid: elementPID,
+    role: role,
+    subrole: subrole,
+    frame: frame,
+    title: title,
+    description: desc,
+    value: { valueLessContainerRoles.contains(role) ? "" : axValueString(e) },
+    pressable: { actions(e).contains(kAXPressAction) },
+    children: { attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? [] }
+  )
+}
+
 /// Bounded depth-first reader. It only names elements and their frames; agents click with
 /// real mouse events, so nothing here is kept for later action.
-private struct Reader {
-  static let maxNodes = 2_000, maxElements = 500, maxBytes = 24_000, maxDepth = 40
-  static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox"]
+struct AXTreeReader<Node: Hashable> {
+  static var defaultMaxNodes: Int { 6_000 }
+  static var defaultMaxElements: Int { 500 }
+  static var defaultMaxBytes: Int { 24_000 }
+  static var defaultMaxDepth: Int { 128 }
+  static var textRoles: Set<String> { ["AXTextField", "AXTextArea", "AXComboBox"] }
+
   let targetPID: pid_t
   let deadline: Double
+  let maxNodes: Int
+  let maxElements: Int
+  let maxBytes: Int
+  let maxDepth: Int
+  let now: () -> Double
+  let inspect: (Node) -> AXNodeInfo<Node>
+
   var nodes = 0
   var elements = [ElementRef]()
   var lines = [String]()
   var bytes = 0
-  var truncated = false
-  var visited = Set<AXUIElement>()
+  var stopped = false
+  var truncationReasons = [AXTruncationReason]()
+  var visited = Set<Node>()
 
-  mutating func walk(_ e: AXUIElement, depth: Int) {
-    guard !truncated else { return }
-    guard depth <= Reader.maxDepth, nodes < Reader.maxNodes,
-      ProcessInfo.processInfo.systemUptime < deadline
-    else { truncated = true; return }
-    guard visited.insert(e).inserted else { return }
-    nodes += 1
-    // Foreign surfaces (another app's sheet or popover) are skipped without comment.
-    guard pid(e) == targetPID else { return }
-    let role = string(e, kAXRoleAttribute) ?? ""
-    let subrole = string(e, kAXSubroleAttribute) ?? ""
-    if !role.isEmpty, Policy.protectedRole(role, subrole) {
-      if let f = rect(e) { add(ElementRef(frame: f, role: "protected field", label: ""), "protected field frame=\(frameText(f))") }
-      return
-    }
-    if !role.isEmpty, let f = rect(e) {
-      let press = actions(e).contains(kAXPressAction)
-      let title = string(e, kAXTitleAttribute) ?? ""
-      let desc = string(e, kAXDescriptionAttribute) ?? ""
-      var value = ""
-      if let v = attr(e, kAXValueAttribute) {
-        if let s = v as? String { value = s } else if let n = v as? NSNumber { value = "\(n)" }
-      }
-      let label = title.isEmpty ? desc : title
-      if press || Reader.textRoles.contains(role) || !label.isEmpty || !value.isEmpty {
-        let n = elements.count + 1
-        var line = "\(n). \(role) \"\(oneLine(label, limit: 200))\""
-        if !value.isEmpty { line += " value=\"\(oneLine(value, limit: 200))\"" }
-        line += " frame=\(frameText(f))"
-        add(ElementRef(frame: f, role: role, label: oneLine(label, limit: 200)), line)
-        if truncated { return }
-      }
-    }
-    guard let children = attr(e, kAXChildrenAttribute) as? [AXUIElement] else { return }
-    for child in children {
-      walk(child, depth: depth + 1)
-      if truncated { return }
+  var truncated: Bool { !truncationReasons.isEmpty }
+
+  var truncationLine: String? {
+    guard !truncationReasons.isEmpty else { return nil }
+    return "truncated (" + truncationReasons.map(\.rawValue).joined(separator: ", ") + ")"
+  }
+
+  init(
+    targetPID: pid_t,
+    deadline: Double,
+    maxNodes: Int = Self.defaultMaxNodes,
+    maxElements: Int = Self.defaultMaxElements,
+    maxBytes: Int = Self.defaultMaxBytes,
+    maxDepth: Int = Self.defaultMaxDepth,
+    now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime },
+    inspect: @escaping (Node) -> AXNodeInfo<Node>
+  ) {
+    self.targetPID = targetPID
+    self.deadline = deadline
+    self.maxNodes = maxNodes
+    self.maxElements = maxElements
+    self.maxBytes = maxBytes
+    self.maxDepth = maxDepth
+    self.now = now
+    self.inspect = inspect
+  }
+
+  private mutating func record(_ reason: AXTruncationReason) {
+    if !truncationReasons.contains(reason) {
+      truncationReasons.append(reason)
     }
   }
+
+  mutating func walk(_ e: Node, depth: Int) {
+    guard !stopped else { return }
+    guard now() < deadline else { record(.timeout); stopped = true; return }
+    guard nodes < maxNodes else { record(.nodes); stopped = true; return }
+    // Depth limits clip only the over-deep branch so sibling subtrees still walk.
+    guard depth <= maxDepth else { record(.depth); return }
+    guard visited.insert(e).inserted else { return }
+    nodes += 1
+    let info = inspect(e)
+    // Foreign surfaces (another app's sheet or popover) are skipped without comment.
+    guard info.pid == targetPID else { return }
+    if !info.role.isEmpty, Policy.protectedRole(info.role, info.subrole) {
+      if let f = info.frame {
+        add(ElementRef(frame: f, role: "protected field", label: ""), "protected field frame=\(frameText(f))")
+      }
+      return
+    }
+    if !info.role.isEmpty, let f = info.frame {
+      let label = info.title.isEmpty ? info.description : info.title
+      let value = info.value()
+      if Self.textRoles.contains(info.role) || !label.isEmpty || !value.isEmpty || info.pressable() {
+        let n = elements.count + 1
+        var line = "\(n). \(info.role) \"\(oneLine(label, limit: 200))\""
+        if !value.isEmpty { line += " value=\"\(oneLine(value, limit: 200))\"" }
+        line += " frame=\(frameText(f))"
+        add(ElementRef(frame: f, role: info.role, label: oneLine(label, limit: 200)), line)
+        if stopped { return }
+      }
+    }
+    for child in info.children() {
+      walk(child, depth: depth + 1)
+      if stopped { return }
+    }
+  }
+
   private mutating func add(_ ref: ElementRef, _ line: String) {
-    guard elements.count < Reader.maxElements, bytes + line.utf8.count + 1 <= Reader.maxBytes else {
-      truncated = true
+    if elements.count >= maxElements {
+      record(.elements)
+      stopped = true
+      return
+    }
+    if bytes + line.utf8.count + 1 > maxBytes {
+      record(.bytes)
+      stopped = true
       return
     }
     elements.append(ref)
@@ -233,15 +403,19 @@ final class Accessibility {
         title: string(window, kAXTitleAttribute) ?? "")
     }
   }
-  /// Never throws. A spent budget ends the listing with `truncated`.
+  /// Never throws. A spent budget ends the listing with `truncated (<reason>)`.
   func read(_ t: WindowTarget) -> Snapshot {
     let id = UUID().uuidString
+    let budget = 1.5
     let started = ProcessInfo.processInfo.systemUptime
-    var reader = Reader(targetPID: t.app.processIdentifier, deadline: started + 0.75)
-    withDeadline(0.75) { reader.walk(t.window, depth: 0) }
+    let targetPID = t.app.processIdentifier
+    var reader = AXTreeReader<AXUIElement>(targetPID: targetPID, deadline: started + budget) { e in
+      inspectAXElement(e, targetPID: targetPID)
+    }
+    withDeadline(budget) { reader.walk(t.window, depth: 0) }
     let output =
       "snapshot: \(id)\napp: \(t.app.bundleIdentifier ?? "")\nwindow: \"\(oneLine(t.title, limit: 200))\" frame=\(frameText(t.frame))\n"
-      + reader.lines.joined(separator: "\n") + (reader.truncated ? "\ntruncated" : "")
+      + reader.lines.joined(separator: "\n") + (reader.truncationLine.map { "\n" + $0 } ?? "")
     return Snapshot(id: id, target: t, elements: reader.elements, output: output)
   }
   /// The accessibility half of an action check: what is in front, and what has focus in the app.
