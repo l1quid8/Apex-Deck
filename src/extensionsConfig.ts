@@ -202,7 +202,6 @@ function closingQuote(line: string, start: number, quote: string): number {
 function tomlKeys(body: string): string[] {
   const keys: string[] = [];
   let current = "";
-  let quoted = false;
   let index = 0;
   while (index < body.length) {
     const char = body[index];
@@ -210,27 +209,27 @@ function tomlKeys(body: string): string[] {
       const read = readBasicKey(body, index + 1);
       current += read.value;
       index = read.next;
-      quoted = true;
       continue;
     }
     if (char === "'") {
       const end = body.indexOf("'", index + 1);
       current += body.slice(index + 1, end === -1 ? body.length : end);
       index = end === -1 ? body.length : end + 1;
-      quoted = true;
       continue;
     }
     if (char === ".") {
-      keys.push(quoted ? current : current.trim());
+      keys.push(current);
       current = "";
-      quoted = false;
       index += 1;
       continue;
     }
-    current += char;
+    // Whitespace around a dotted key is punctuation. Bare keys can't hold it,
+    // and quoted text went in above, so dropping it here keeps `"probe" ` as
+    // `probe` without touching a space that's inside the quotes.
+    if (!/\s/.test(char)) current += char;
     index += 1;
   }
-  keys.push(quoted ? current : current.trim());
+  keys.push(current);
   return keys.filter((key) => key.length > 0);
 }
 

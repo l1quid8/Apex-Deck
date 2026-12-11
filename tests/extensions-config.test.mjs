@@ -248,3 +248,25 @@ test("an escaped key name is the same server: Replace, not a second table", () =
   assert.equal((replaced.match(/two\.example/g) || []).length, 1, "and it carries the new address");
   assert.equal(withoutCodexServer(text, "probe").text.trim(), "", "an escaped name can be removed too");
 });
+
+test("space around a quoted header key is punctuation, not part of the name", () => {
+  const text = '[mcp_servers."probe" ]\nurl = "https://one.example/mcp"\n\n[projects."/Users/x"]\ntrust_level = "trusted"\n';
+  assert.deepEqual(codexServers(text), [{ name: "probe", kind: "url", target: "https://one.example/mcp" }], "the space after the quotes isn't part of the name");
+  const draft = { name: "probe", transport: "url", url: "https://two.example/mcp", program: "", args: "" };
+  assert.match(withCodexServer(text, draft, {}).problem, /already configured/, "Add is refused instead of appending a second table");
+  const replaced = withCodexServer(text, draft, { overwrite: true }).text;
+  assert.equal((replaced.match(/\[mcp_servers/g) || []).length, 1, "exactly one probe table remains");
+  assert.equal(replaced.includes('[projects."/Users/x"]'), true, "the neighbouring table is untouched");
+  assert.equal(withoutCodexServer(text, "probe").text.includes("mcp_servers"), false, "removal matches the same name");
+});
+
+test("quoted parent keys read the same, and spaces inside quotes stay", () => {
+  const parent = '[ "mcp_servers" . "probe" ]\nurl = "https://one.example/mcp"\n';
+  assert.deepEqual(codexServers(parent), [{ name: "probe", kind: "url", target: "https://one.example/mcp" }], "spaces around the dots are ignored");
+  const draft = { name: "probe", transport: "url", url: "https://two.example/mcp", program: "", args: "" };
+  assert.match(withCodexServer(parent, draft, {}).problem, /already configured/, "quoting the parent doesn't hide the duplicate");
+  assert.equal(withoutCodexServer(parent, "probe").text.trim(), "", "the quoted parent form can be removed");
+  const inner = '[mcp_servers." pro be "]\nurl = "https://one.example/mcp"\n';
+  assert.deepEqual(codexServers(inner).map((server) => server.name), [" pro be "], "spaces inside the quotes are the name");
+  assert.equal(withoutCodexServer(inner, " pro be ").text.trim(), "", "and removal uses that exact name");
+});
