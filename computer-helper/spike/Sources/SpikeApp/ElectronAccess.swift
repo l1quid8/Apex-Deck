@@ -10,6 +10,11 @@ import ApplicationServices
 /// so "already on" is told by a web area already being present.
 final class ElectronAccess {
   static let attribute = "AXManualAccessibility"
+  static let enhancedAttribute = "AXEnhancedUserInterface"
+  private static let enhancedLock = NSLock()
+  /// PIDs where this helper itself turned `AXEnhancedUserInterface` on, so we never disable
+  /// it for an app that already had enhanced accessibility enabled (e.g. VoiceOver).
+  private static var enhancedEnabled = Set<pid_t>()
   private let lock = NSLock()
   /// Apps this helper switched on, and the turns still working in each.
   private var holders = [pid_t: Set<String>]()
@@ -100,12 +105,60 @@ final class ElectronAccess {
     }
   }
 
+  /// Pure dual-attribute writer for unit testing: writes `AXManualAccessibility` and, unless
+  /// already enabled externally, `AXEnhancedUserInterface`. Only turns `AXEnhancedUserInterface`
+  /// back off on release when this helper enabled it.
+  static func applyAccessibilityAttributes(
+    on: Bool,
+    readEnhanced: () -> Bool?,
+    write: (String, Bool) -> AXError,
+    weEnabledEnhanced: inout Bool
+  ) -> Bool {
+    if on {
+      let manual = write(attribute, true)
+      // Chromium browsers act on the switch but answer "unsupported" (seen on Brave 2026-12-08).
+      let manualOK = manual == .success || manual == .attributeUnsupported
+      var enhancedOK = false
+      if readEnhanced() != true {
+        let enhanced = write(enhancedAttribute, true)
+        if enhanced == .success {
+          weEnabledEnhanced = true
+          enhancedOK = true
+        }
+      }
+      return manualOK || enhancedOK
+    } else {
+      let manual = write(attribute, false)
+      if weEnabledEnhanced {
+        _ = write(enhancedAttribute, false)
+        weEnabledEnhanced = false
+      }
+      return manual == .success || manual == .attributeUnsupported
+    }
+  }
+
   static func write(_ pid: pid_t, _ on: Bool) -> Bool {
     let root = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(root, 0.5)
-    let result = AXUIElementSetAttributeValue(root, attribute as CFString, on ? kCFBooleanTrue : kCFBooleanFalse)
-    // Chromium browsers act on the switch but answer "unsupported" (seen on Brave 2026-12-08).
-    return result == .success || result == .attributeUnsupported
+    enhancedLock.lock()
+    var enabledByUs = enhancedEnabled.contains(pid)
+    enhancedLock.unlock()
+    let ok = applyAccessibilityAttributes(
+      on: on,
+      readEnhanced: {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(root, enhancedAttribute as CFString, &raw) == .success else { return nil }
+        return raw as? Bool
+      },
+      write: { name, value in
+        AXUIElementSetAttributeValue(root, name as CFString, value ? kCFBooleanTrue : kCFBooleanFalse)
+      },
+      weEnabledEnhanced: &enabledByUs
+    )
+    enhancedLock.lock()
+    if enabledByUs { enhancedEnabled.insert(pid) } else { enhancedEnabled.remove(pid) }
+    enhancedLock.unlock()
+    return ok
   }
 
   /// Breadth-first over the app's windows, bounded so a large live tree stays cheap.

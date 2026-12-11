@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import XCTest
@@ -113,5 +114,29 @@ final class SkyLightTests: XCTestCase {
         XCTAssertTrue(($0 as? Refusal)?.code.hasPrefix("background_focus_failed") == true)
       }
     }
+  }
+
+  func testSyntheticActivationAndKeyFocusEventsCarryExpectedMetadataAndTag() throws {
+    let activated = try XCTUnwrap(SkyLight.appActivatedEvent(windowID: 77))
+    XCTAssertEqual(activated.type.rawValue, BackgroundFocusPolicy.appKitDefinedType)
+    XCTAssertEqual(activated.getIntegerValueField(.eventSourceUserData), SkyLight.syntheticFocusEventTag)
+    XCTAssertEqual(activated.getIntegerValueField(BackgroundFocusPolicy.appKitSubtypeField), Int64(NSEvent.EventSubtype.applicationActivated.rawValue))
+    XCTAssertEqual(activated.getIntegerValueField(CGEventField(rawValue: 51)!), 77)
+    XCTAssertEqual(activated.getIntegerValueField(CGEventField(rawValue: 59)!), Int64(SkyLight.activationWindowModifierFlags))
+
+    let deactivated = try XCTUnwrap(SkyLight.appDeactivatedEvent())
+    XCTAssertEqual(deactivated.type.rawValue, BackgroundFocusPolicy.appKitDefinedType)
+    XCTAssertEqual(deactivated.getIntegerValueField(.eventSourceUserData), SkyLight.syntheticFocusEventTag)
+    XCTAssertEqual(deactivated.getIntegerValueField(BackgroundFocusPolicy.appKitSubtypeField), Int64(NSEvent.EventSubtype.applicationDeactivated.rawValue))
+
+    let returned = try XCTUnwrap(SkyLight.keyFocusEvent(returned: true))
+    XCTAssertEqual(returned.type.rawValue, BackgroundFocusPolicy.cpsNotificationType)
+    XCTAssertEqual(returned.getIntegerValueField(.eventSourceUserData), SkyLight.syntheticFocusEventTag)
+    XCTAssertEqual(UInt16(truncatingIfNeeded: returned.getIntegerValueField(BackgroundFocusPolicy.cpsSubtypeField)), UInt16(bitPattern: SkyLight.CPSSubtype.keyFocusReturned))
+
+    let taken = try XCTUnwrap(SkyLight.keyFocusEvent(returned: false))
+    XCTAssertEqual(taken.type.rawValue, BackgroundFocusPolicy.cpsNotificationType)
+    XCTAssertEqual(taken.getIntegerValueField(.eventSourceUserData), SkyLight.syntheticFocusEventTag)
+    XCTAssertEqual(UInt16(truncatingIfNeeded: taken.getIntegerValueField(BackgroundFocusPolicy.cpsSubtypeField)), UInt16(bitPattern: SkyLight.CPSSubtype.keyFocusTaken))
   }
 }
