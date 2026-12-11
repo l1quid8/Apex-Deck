@@ -47,10 +47,18 @@ test('CLI signing uses its separate hardened identity', () => {
 });
 
 test('electron-builder notarizes only when the plan says so', () => {
-  assert.deepEqual(builderArgs('-', { notarize: false }, ['--dir']), ['--mac', '--dir']);
-  assert.deepEqual(builderArgs(a, { notarize: false }), ['--mac', `-c.mac.identity=${a}`]);
-  assert.deepEqual(builderArgs(a, { notarize: true }), ['--mac', `-c.mac.identity=${a}`, '-c.mac.notarize=true']);
-  assert.deepEqual(builderArgs(a, { notarize: false }, ['--dir'], { configPath: '/tmp/n.json' }), ['--mac', '--config', '/tmp/n.json', '--dir', `-c.mac.identity=${a}`]);
+  assert.deepEqual(builderArgs('-', { notarize: false }, ['--dir']), ['--mac', '--publish', 'never', '--dir']);
+  assert.deepEqual(builderArgs(a, { notarize: false }), ['--mac', '--publish', 'never', `-c.mac.identity=${a}`]);
+  assert.deepEqual(builderArgs(a, { notarize: true }), ['--mac', '--publish', 'never', `-c.mac.identity=${a}`, '-c.mac.notarize=true']);
+  assert.deepEqual(builderArgs(a, { notarize: false }, ['--dir'], { configPath: '/tmp/n.json' }), ['--mac', '--publish', 'never', '--config', '/tmp/n.json', '--dir', `-c.mac.identity=${a}`]);
+});
+
+// In CI electron-builder publishes to GitHub on its own and fails without a
+// token. The Nightly workflow publishes the DMG itself in a later step.
+test('electron-builder never publishes on its own', () => {
+  for (const args of [builderArgs(a, { notarize: true }), builderArgs('-', { notarize: false }, ['--dir'], { configPath: '/tmp/n.json' })]) {
+    assert.equal(args[args.indexOf('--publish') + 1], 'never');
+  }
 });
 
 test('Nightly packaging builds isolated app identity, bundleVersion, dated DMG name and stamped updater resources', () => {
