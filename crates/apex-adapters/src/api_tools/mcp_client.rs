@@ -159,29 +159,30 @@ pub struct CallResult {
     pub images: Vec<ToolImage>,
 }
 
-/// The text projection of a tool result. Pictures and sounds keep their
-/// existing stubs; validated computer images travel separately.
-pub(crate) fn content_text(result: &Value) -> String {
-    let mut parts = Vec::new();
-    for item in result["content"].as_array().into_iter().flatten() {
-        match item["type"].as_str() {
-            Some("text") => parts.push(item["text"].as_str().unwrap_or("").to_string()),
-            Some(kind @ ("image" | "audio")) => parts.push(format!(
-                "[{kind} ({}, {} bytes) not shown]",
-                item["mimeType"].as_str().unwrap_or("unknown type"),
-                item["data"].as_str().map_or(0, |d| d.len() * 3 / 4)
-            )),
-            Some("resource") => {
-                let resource = &item["resource"];
-                parts.push(match resource["text"].as_str() {
-                    Some(text) => text.to_string(),
-                    None => format!("[resource {}]", resource["uri"].as_str().unwrap_or("")),
-                });
+fn content_item_text(item: &Value) -> String {
+    match item["type"].as_str() {
+        Some("text") => item["text"].as_str().unwrap_or("").to_string(),
+        Some(kind @ ("image" | "audio")) => format!(
+            "[{kind} ({}, {} bytes) not shown]",
+            item["mimeType"].as_str().unwrap_or("unknown type"),
+            item["data"].as_str().map_or(0, |d| d.len() * 3 / 4)
+        ),
+        Some("resource") => {
+            let resource = &item["resource"];
+            match resource["text"].as_str() {
+                Some(text) => text.to_string(),
+                None => format!("[resource {}]", resource["uri"].as_str().unwrap_or("")),
             }
-            Some("resource_link") => parts.push(format!("[link {}]", item["uri"].as_str().unwrap_or(""))),
-            _ => parts.push(item.to_string()),
         }
+        Some("resource_link") => format!("[link {}]", item["uri"].as_str().unwrap_or("")),
+        _ => item.to_string(),
     }
+}
+
+/// The text projection of a tool result. Pictures and sounds keep their
+/// existing stubs when they are not attached separately.
+pub(crate) fn content_text(result: &Value) -> String {
+    let parts: Vec<String> = result["content"].as_array().into_iter().flatten().map(content_item_text).collect();
     if parts.iter().all(|p| p.trim().is_empty()) {
         if let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null()) {
             return serde_json::to_string_pretty(structured).unwrap_or_default();
@@ -190,39 +191,51 @@ pub(crate) fn content_text(result: &Value) -> String {
     parts.join("\n")
 }
 
-/// Collect only the configured computer server's raster input. Validate the
-/// encoded bound before decoding so an oversized payload cannot allocate a
-/// second unbounded buffer. Text keeps the existing stubs for all consumers.
-fn call_result(result: &Value, computer: bool) -> CallResult {
+/// Collect raster input only when the computer server and target model both
+/// support images. Validate the encoded bound before decoding so an oversized
+/// payload cannot allocate a second unbounded buffer. Attached images are
+/// described as attached instead of "not shown" so models do not think the
+/// screenshot was dropped.
+fn call_result(result: &Value, attach_images: bool) -> CallResult {
     use base64::Engine;
     const MAX_BYTES: usize = 5 * 1024 * 1024;
     const MAX_ENCODED: usize = ((MAX_BYTES + 2) / 3) * 4;
-    let mut text = content_text(result);
+    if !attach_images {
+        return CallResult { text: content_text(result), is_error: result["isError"] == true, images: Vec::new() };
+    }
+    let mut parts = Vec::new();
     let mut images = Vec::new();
-    if computer {
-        for item in result["content"].as_array().into_iter().flatten().filter(|item| item["type"] == "image") {
+    for item in result["content"].as_array().into_iter().flatten() {
+        if item["type"] == "image" {
             let mime = item["mimeType"].as_str().unwrap_or("");
             let data = item["data"].as_str().unwrap_or("");
-            let note = if !matches!(mime, "image/png" | "image/jpeg" | "image/webp" | "image/gif") {
-                Some("[image omitted: unsupported raster MIME type]")
+            if !matches!(mime, "image/png" | "image/jpeg" | "image/webp" | "image/gif") {
+                parts.push("[image omitted: unsupported raster MIME type]".to_string());
             } else if data.len() > MAX_ENCODED {
-                Some("[image omitted: exceeds 5 MiB limit]")
+                parts.push("[image omitted: exceeds 5 MiB limit]".to_string());
             } else {
                 match base64::engine::general_purpose::STANDARD.decode(data) {
-                    Ok(bytes) if bytes.len() > MAX_BYTES => Some("[image omitted: exceeds 5 MiB limit]"),
+                    Ok(bytes) if bytes.len() > MAX_BYTES => parts.push("[image omitted: exceeds 5 MiB limit]".to_string()),
                     Ok(bytes) if !bytes.is_empty() => {
+                        parts.push(format!("[image ({mime}, {} bytes) attached]", bytes.len()));
                         images.push(ToolImage { mime: mime.into(), data: data.into() });
-                        None
-                    },
-                    _ => Some("[image omitted: invalid base64 data]"),
+                    }
+                    _ => parts.push("[image omitted: invalid base64 data]".to_string()),
                 }
-            };
-            if let Some(note) = note {
-                if !text.is_empty() { text.push('\n'); }
-                text.push_str(note);
             }
+        } else {
+            parts.push(content_item_text(item));
         }
     }
+    let text = if parts.iter().all(|p| p.trim().is_empty()) && images.is_empty() {
+        result
+            .get("structuredContent")
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::to_string_pretty(v).ok())
+            .unwrap_or_default()
+    } else {
+        parts.join("\n")
+    };
     CallResult { text, is_error: result["isError"] == true, images }
 }
 
@@ -614,9 +627,9 @@ impl Connection {
         Ok(tools)
     }
 
-    pub async fn call(&self, tool: &str, arguments: Value, timeout: Duration) -> Result<CallResult, String> {
+    pub async fn call(&self, tool: &str, arguments: Value, timeout: Duration, attach_images: bool) -> Result<CallResult, String> {
         let result = self.request("tools/call", json!({"name": tool, "arguments": arguments}), timeout).await?;
-        Ok(call_result(&result, crate::mcp::is_computer_server(&self.spec.name)))
+        Ok(call_result(&result, attach_images && crate::mcp::is_computer_server(&self.spec.name)))
     }
 
     pub async fn clear_cached_tools(&self) {
@@ -850,13 +863,15 @@ mod tests {
             {"type":"text","text":"snapshot 12"},
             {"type":"image","mimeType":"image/png","data":"AQ=="}
         ]}), true);
-        assert_eq!(result.text,"snapshot 12\n[image (image/png, 3 bytes) not shown]");
-        assert_eq!(result.images.len(),1);
-        assert_eq!(result.images[0].mime,"image/png");
-        assert_eq!(result.images[0].data,"AQ==");
-        assert!(!format!("{result:?}").contains("AQ=="),"image data must stay out of diagnostics");
-        let other = call_result(&json!({"content":[{"type":"image","mimeType":"image/png","data":"AQ=="}]}),false);
+        assert_eq!(result.text, "snapshot 12\n[image (image/png, 1 bytes) attached]");
+        assert!(!result.text.contains("not shown"));
+        assert_eq!(result.images.len(), 1);
+        assert_eq!(result.images[0].mime, "image/png");
+        assert_eq!(result.images[0].data, "AQ==");
+        assert!(!format!("{result:?}").contains("AQ=="), "image data must stay out of diagnostics");
+        let other = call_result(&json!({"content":[{"type":"image","mimeType":"image/png","data":"AQ=="}]}), false);
         assert!(other.images.is_empty());
+        assert_eq!(other.text, "[image (image/png, 3 bytes) not shown]");
     }
 
     #[test]
@@ -876,6 +891,7 @@ mod tests {
             let result = call_result(&json!({"content":[{"type":"image","mimeType":mime,"data":data}]}),true);
             assert!(result.images.is_empty());
             assert!(result.text.contains("image omitted"));
+            assert!(!result.text.contains("not shown"));
             assert!(!result.text.contains("INVALID_SECRET"));
         }
     }
@@ -910,7 +926,7 @@ done
         let connection = pool.connect("bot", &spec, None, None, None, None).await.unwrap();
         let tools = connection.tools().await.unwrap();
         assert_eq!(tools[0]["name"], "get_weather");
-        let result = connection.call("get_weather", json!({}), Duration::from_secs(10)).await.unwrap();
+        let result = connection.call("get_weather", json!({}), Duration::from_secs(10), false).await.unwrap();
         assert_eq!(result, CallResult { text: "sunny".into(), is_error: false, images: Vec::new() });
         let again = pool.connect("bot", &spec, None, None, None, None).await.unwrap();
         assert!(Arc::ptr_eq(&connection, &again), "a running server is reused for the same bot and level");

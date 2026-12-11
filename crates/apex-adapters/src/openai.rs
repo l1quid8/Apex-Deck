@@ -1169,9 +1169,11 @@ done
         assert_eq!(reply,"done");
         let messages = bodies[1]["messages"].as_array().unwrap();
         assert_eq!(messages[3]["role"],"tool");
-        assert!(messages[3]["content"].is_string());
+        assert!(messages[3]["content"].as_str().unwrap().contains("[image (image/png, 1 bytes) attached]"));
+        assert!(!messages[3]["content"].as_str().unwrap().contains("not shown"));
         assert_eq!(messages[4]["role"],"tool");
-        assert!(messages[4]["content"].is_string());
+        assert!(messages[4]["content"].as_str().unwrap().contains("[image (image/png, 1 bytes) attached]"));
+        assert!(!messages[4]["content"].as_str().unwrap().contains("not shown"));
         assert_eq!(messages.len(),6,"tool round must add one image user message");
         assert_eq!(messages[5]["role"],"user");
         let images: Vec<_> = messages[5]["content"].as_array().unwrap().iter().filter_map(|p|p["image_url"]["url"].as_str()).collect();

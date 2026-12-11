@@ -59,7 +59,9 @@ export function cliSigningArgs(identity, target = activeChannel) {
 // electron-builder.yml keeps `notarize: false` so a bare electron-builder run
 // never notarizes by surprise; this turns its notarize-and-staple step on.
 export function builderArgs(identity, plan, extra = [], { configPath = null } = {}) {
-  const args = ['--mac', ...(configPath ? ['--config', configPath] : []), ...extra];
+  // On CI electron-builder publishes to GitHub by itself and fails without a
+  // token. Releases are published by the workflow, never by the packager.
+  const args = ['--mac', '--publish', 'never', ...(configPath ? ['--config', configPath] : []), ...extra];
   if (identity !== '-') args.push(`-c.mac.identity=${identity}`);
   if (plan.notarize) args.push('-c.mac.notarize=true');
   return args;

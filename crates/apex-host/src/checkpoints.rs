@@ -102,6 +102,7 @@ pub struct Snapshots {
     root: PathBuf,
     threads: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     lists: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    epochs: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicU64>>>,
     stores: Mutex<HashMap<PathBuf, StoreState>>,
 }
 
@@ -234,7 +235,7 @@ pub fn irreversible(command: &str) -> bool {
 }
 
 impl Snapshots {
-    pub fn new(root: PathBuf) -> Self { Snapshots { root, threads: Mutex::default(), lists: Mutex::default(), stores: Mutex::default() } }
+    pub fn new(root: PathBuf) -> Self { Snapshots { root, threads: Mutex::default(), lists: Mutex::default(), epochs: Mutex::default(), stores: Mutex::default() } }
 
     fn empty_dir(&self) -> PathBuf {
         let empty = self.root.join("empty");
@@ -313,6 +314,19 @@ impl Snapshots {
     /// holds `thread_lock` takes this one second.
     fn list_lock(&self, thread: &str) -> Arc<Mutex<()>> {
         Arc::clone(self.lists.lock().unwrap().entry(thread.to_string()).or_default())
+    }
+
+    fn epoch_cell(&self, thread: &str) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(self.epochs.lock().unwrap().entry(thread.to_string()).or_default())
+    }
+
+    /// Current checkpoint mutation generation for `thread`.
+    pub(crate) fn epoch(&self, thread: &str) -> u64 {
+        self.epoch_cell(thread).load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn bump_epoch(&self, thread: &str) {
+        self.epoch_cell(thread).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Tests stand in for a slow snapshot by holding a thread's lock.
@@ -397,10 +411,36 @@ impl Snapshots {
 
     /// A host room may retire while its background snapshot waits to start.
     pub(crate) fn take_if_live(&self, thread: &str, cwd: &Path, seq: usize, kind: Kind, by: Option<ParticipantId>, retired: &std::sync::atomic::AtomicBool) -> Result<Checkpoint, String> {
+        self.take_checked(thread, cwd, seq, kind, by, retired, None)
+    }
+
+    /// Deferred open snapshot: discarded if the room retired or a newer
+    /// checkpoint mutation already ran for `thread` before this job ran.
+    pub(crate) fn take_open_if_live(&self, thread: &str, cwd: &Path, seq: usize, retired: &std::sync::atomic::AtomicBool, expected_epoch: u64) -> Result<Checkpoint, String> {
+        self.take_checked(thread, cwd, seq, Kind::Open, None, retired, Some(expected_epoch))
+    }
+
+    fn take_checked(
+        &self,
+        thread: &str,
+        cwd: &Path,
+        seq: usize,
+        kind: Kind,
+        by: Option<ParticipantId>,
+        retired: &std::sync::atomic::AtomicBool,
+        expected_epoch: Option<u64>,
+    ) -> Result<Checkpoint, String> {
         // Check under the same lock as delete: a job either completes before
         // Mount clears the old list, or observes retirement and writes nothing.
         let lock = self.thread_lock(thread); let _guard = lock.lock().unwrap();
         if retired.load(std::sync::atomic::Ordering::SeqCst) { return Err("The chat folder changed; discard the old snapshot.".into()); }
+        let epoch = self.epoch_cell(thread);
+        if let Some(expected) = expected_epoch {
+            if epoch.load(std::sync::atomic::Ordering::SeqCst) != expected {
+                return Err("A newer checkpoint already ran; discard the deferred open snapshot.".into());
+            }
+        }
+        epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (tree, skipped) = self.write_tree(cwd, thread)?;
         let list = self.list_lock(thread); let _list = list.lock().unwrap();
         let mut file = self.load(thread)?;
@@ -524,6 +564,7 @@ impl Snapshots {
     pub fn rewind(&self, thread: &str, cwd: &Path, at: usize, bot: Option<&ParticipantId>, kind: Kind) -> Result<(), String> {
         {
             let lock = self.thread_lock(thread); let _guard = lock.lock().unwrap();
+            self.bump_epoch(thread);
             let list = self.list_lock(thread); let _list = list.lock().unwrap();
             let mut file = self.load(thread)?;
             if let Some(k) = Self::point(&file.checkpoints, at, bot) {
@@ -541,6 +582,7 @@ impl Snapshots {
     pub fn clear(&self, thread: &str, cwd: Option<&Path>) {
         {
             let lock = self.thread_lock(thread); let _guard = lock.lock().unwrap();
+            self.bump_epoch(thread);
             let list = self.list_lock(thread); let _list = list.lock().unwrap();
             let _ = std::fs::remove_file(self.thread_path(thread));
         }
@@ -549,6 +591,7 @@ impl Snapshots {
 
     pub fn delete(&self, thread: &str) {
         let lock = self.thread_lock(thread); let _guard = lock.lock().unwrap();
+        self.bump_epoch(thread);
         let list = self.list_lock(thread); let _list = list.lock().unwrap();
         if let Ok(file) = self.load(thread) {
             if !file.cwd.is_empty() { let _ = std::fs::remove_file(self.index(Path::new(&file.cwd), thread)); }
@@ -563,6 +606,7 @@ impl Snapshots {
         let (first, second) = (self.thread_lock(first), self.thread_lock(second));
         let _first = first.lock().unwrap();
         let _second = (!Arc::ptr_eq(&first, &second)).then(|| second.lock().unwrap());
+        self.bump_epoch(target);
         let source_file = { let list = self.list_lock(source); let _list = list.lock().unwrap(); self.load(source) };
         let Ok(mut file) = source_file else { return };
         if let Some(upto) = upto {
@@ -682,6 +726,26 @@ mod tests {
         assert_eq!(snapshots.load("r").unwrap().cwd, new.to_string_lossy());
         assert_eq!(snapshots.load("r").unwrap().checkpoints.len(), 1);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn late_open_snapshot_does_not_overwrite_newer_send_checkpoint() {
+        let (cwd, snaps) = folder("late-open");
+        let file = cwd.join("work.txt");
+        let retired = std::sync::atomic::AtomicBool::new(false);
+        let open_epoch = snaps.epoch("r");
+        std::fs::write(&file, "at acceptance").unwrap();
+        snaps.take("r", &cwd, 0, Kind::Send, None).unwrap();
+        std::fs::write(&file, "changed by turn").unwrap();
+        let late = snaps.take_open_if_live("r", &cwd, 0, &retired, open_epoch);
+        assert!(late.is_err(), "deferred open snapshot must be discarded after a Send checkpoint");
+        let plan = snaps.plan("r", &cwd, 0, None);
+        assert!(plan.available);
+        assert!(plan.files.iter().any(|entry| entry.path == "work.txt"));
+        let skipped = snaps.restore("r", &cwd, 0, None, &["work.txt".into()]).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "at acceptance");
+        std::fs::remove_dir_all(cwd.parent().unwrap()).unwrap();
     }
 
     #[cfg(unix)]

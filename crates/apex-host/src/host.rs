@@ -1562,9 +1562,10 @@ impl Host {
             // Taken now so the first message doesn't wait on it. Anything that
             // changed while the thread was closed isn't this thread's work.
             let (snapshots, thread, seq) = (Arc::clone(&self.snapshots), id.clone(), snapshot.transcript.len());
+            let expected_epoch = snapshots.epoch(&thread);
             let retired = Arc::clone(&deleted);
             let maintenance = self.maintenance.enter()?;
-            std::thread::spawn(move || { let _maintenance = maintenance; let _ = snapshots.take_if_live(&thread, &cwd, seq, checkpoints::Kind::Open, None, &retired); });
+            std::thread::spawn(move || { let _maintenance = maintenance; let _ = snapshots.take_open_if_live(&thread, &cwd, seq, &retired, expected_epoch); });
         }
         let journal = if kind.is_chat() { None } else { Some(crate::journal::path_for(&self.paths.data.join("attachments"), &id)?) };
         if let Err(error) = self.store.save_room_with_chat_project(&id, &SavedRoom { mounts: mounts.clone(), cwd: context.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()), snapshot: snapshot.clone() }, chat_project) {
