@@ -354,6 +354,16 @@ fn reply_json(text: &str) -> Option<ModelReply> {
     Some(parsed)
 }
 
+/// A chat read is oldest first, so the receipt keeps its header and the newest end.
+fn read_excerpt(text: &str) -> String {
+    if text.len() <= EXCERPT_BYTES { return text.to_owned(); }
+    let head_end = text.match_indices('\n').nth(3).map_or(0, |(i, _)| i + 1);
+    let (head, rest) = text.split_at(head_end);
+    let mut start = rest.len().saturating_sub(EXCERPT_BYTES.saturating_sub(head.len() + 16));
+    while !rest.is_char_boundary(start) { start += 1; }
+    format!("{head}… (older cut)\n{}", &rest[start..])
+}
+
 fn excerpt(text: &str) -> String {
     if text.len() <= EXCERPT_BYTES {
         return text.to_owned();
@@ -1370,6 +1380,10 @@ impl Host {
         // mid-post could call a delivered message stopped.
         if rooms::known(&operation.tool) {
             let result = self.personal_room_op(assistant_id, task_id, &operation).await;
+            // The model's own read gets the whole output; the receipt keeps its excerpt.
+            if let (rooms::READ, Ok(run)) = (operation.tool.as_str(), &result) {
+                if self.personal_admin.is_inline_read(assistant_id, task_id) { self.personal_admin.put_inline_output(assistant_id, task_id, run.output.clone()); }
+            }
             return self.change_assistant(assistant_id, |assistant| {
                 finish_run(assistant, task_id, &op_id, &operation, Some(result), now());
                 if matches!(operation.tool.as_str(),rooms::READ|rooms::READ_FILE|rooms::STATUS) && !self.personal_admin.is_inline_read(assistant_id, task_id) { queue_report(assistant, task_id, &op_id, now()); }
@@ -1692,7 +1706,7 @@ fn finish_run(assistant: &mut PersonalAssistant, task_id: &str, op_id: &str, ope
         }
         Some(Ok(run)) => {
             receipt.exit_code = Some(run.exit_code);
-            receipt.output_excerpt = excerpt(&run.output);
+            receipt.output_excerpt = if operation.tool == rooms::READ { read_excerpt(&run.output) } else { excerpt(&run.output) };
             let hash = output_hash(&run.output);
             receipt.output_hash = Some(hash.clone());
             receipt.phase = if run.exit_code == 0 || repeating { OpPhase::Verified } else { OpPhase::Failed };
