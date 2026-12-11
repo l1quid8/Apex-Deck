@@ -140,6 +140,37 @@ impl crate::Host {
     /// Turn the human's message (and Alfred's proposal, when clean) into a
     /// start, one question, or a plan to confirm. Saves the draft it needs.
     pub(crate) fn resolve_personal_handoff(&self, assistant: &PersonalAssistant, event_id: &str, proposal: Option<Proposal>, seen_outside: bool) -> Result<HandoffResolution, String> {
+        self.resolve_handoff(assistant, event_id, proposal, seen_outside, false)
+    }
+
+    /// Alfred answered in words, but your message clearly asked for a job: it
+    /// names an agent or asks for a new thread. Keep the half-set-up job so
+    /// your next reply ("call it bug #4", "apex-deck") can finish it. Alfred
+    /// never proposed it, so it always waits for Start. Returns the one
+    /// question (or plan) to show instead of Alfred's reply, or None to keep
+    /// his reply.
+    pub(crate) fn hold_unproposed_handoff(&self, assistant: &PersonalAssistant, event_id: &str, seen_outside: bool) -> Result<Option<String>, String> {
+        let Ok((text, _)) = Self::handoff_human_text(assistant, event_id) else { return Ok(None) };
+        if !intent::requests_work(&text) {
+            return Ok(None);
+        }
+        let choices = self.handoff_choices(assistant)?;
+        let names_agent = !intent::named_workers(&text, &choices.agent_names(), false).is_empty();
+        let new_thread = matches!(intent::thread_pick(&text, &[]), Some(ThreadPick::New { .. }));
+        if !names_agent && !new_thread {
+            return Ok(None);
+        }
+        match self.resolve_handoff(assistant, event_id, None, seen_outside, true)? {
+            HandoffResolution::Reply(reply) => {
+                let held = self.personal_get(&assistant.id)?.pending_handoffs.iter().any(|d| d.source_event_id == event_id);
+                Ok(held.then_some(reply))
+            }
+            // Unreachable: a held job always waits for Start.
+            HandoffResolution::Start { .. } => Ok(None),
+        }
+    }
+
+    fn resolve_handoff(&self, assistant: &PersonalAssistant, event_id: &str, proposal: Option<Proposal>, seen_outside: bool, hold: bool) -> Result<HandoffResolution, String> {
         let (text, focused) = match Self::handoff_human_text(assistant, event_id) {
             Ok(found) => found,
             Err(why) => return Ok(HandoffResolution::Reply(format!("I didn't start anything. {why}"))),
@@ -154,7 +185,7 @@ impl crate::Host {
         // Alfred's own fields count only with no outside text in context, and
         // a request that wasn't clearly for work always waits for Start.
         let clean = proposal.filter(|_| !seen_outside);
-        let confirm_required = seen_outside || !work;
+        let confirm_required = seen_outside || !work || hold;
         let choices = self.handoff_choices(assistant)?;
 
         let named_thread = intent::thread_pick(&text, &choices.threads_in(None));

@@ -314,3 +314,35 @@ test('Connections folder Browse fills the local folder input from the native pic
   const folderInput = find(tree, node => node.type === 'input' && /Folder on /.test(node.props?.['aria-label'] ?? ''));
   assert.equal(folderInput.props.value, '/Users/tyler/Projects');
 });
+
+test('Connections shows the live Sendblue stream, a line alert and the last delivery', async (t) => {
+  const status = {
+    configured: true, enabled: true, connected: true, sendblueNumber: '+15551234567', ownerNumber: '+15559876543', notices: 'off',
+    hostId: 'vps-1', pollingHere: true, undelivered: 0, streamConnected: true, lineStatus: 'BLOCKED',
+    lineHealthNote: 'Sendblue reports +15551234567 is blocked, so texts may not get through.', lastDeliveryStatus: 'DELIVERED',
+  };
+  const { lane } = fakeLane({ localHostId: 'vps-1', sendblue: async () => status });
+  // The panel refreshes the status on a timer; this test reads it by hand.
+  const hadWindow = 'window' in globalThis;
+  globalThis.window ??= { setInterval: () => 0, clearInterval() {} };
+  t.after(() => { if (!hadWindow) delete globalThis.window; });
+  const h = mount({ lane, initial: 'connections' });
+  h.render();
+  await settle();
+  let tree = h.render();
+  const text = textOf(tree);
+  assert.match(text, /Live stream connected on /);
+  assert.match(text, /Last reply: Delivered\./);
+  const alerts = findAll(tree, node => node.props?.role === 'alert').map(textOf);
+  assert.ok(alerts.some(alert => alert.includes('is blocked')), alerts.join(' | '));
+  // The stream drops: the panel says it is polling instead, and a healthy line says nothing.
+  status.streamConnected = false;
+  status.lineStatus = 'ONLINE';
+  status.lineHealthNote = null;
+  const fallback = mount({ lane, initial: 'connections' });
+  fallback.render();
+  await settle();
+  tree = fallback.render();
+  assert.match(textOf(tree), /Polling fallback on /);
+  assert.ok(!findAll(tree, node => node.props?.role === 'alert').some(node => textOf(node).includes('blocked')));
+});

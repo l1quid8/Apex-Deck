@@ -248,6 +248,8 @@ pub struct Host {
     /// One lock per assistant around its Sendblue polling state, so a poll, a
     /// notice and a test text can't write over each other.
     pub(crate) sendblue_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Sendblue's live event stream, open only while a line here wants it.
+    pub(crate) sendblue_stream: crate::personal_sendblue::stream::Stream,
 }
 
 /// Counts one running chain for as long as it lives.
@@ -446,6 +448,7 @@ impl Host {
             finance,
             sendblue: Default::default(),
             sendblue_locks: Mutex::default(),
+            sendblue_stream: Default::default(),
         });
 
         let _ = host.me.set(Arc::downgrade(&host));
@@ -5982,7 +5985,10 @@ mod tests {
         let sink = |event| events.lock().unwrap().push(event);
         runtime.block_on(async {
             let batch = handle.runtime.begin_post("work", None, &sink).await.unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(10), handle.runtime.run(batch, &sink)).await
+            // The task never releases its hold, so a gated writer would wait
+            // forever. 60 s only needs to beat that: 10 s failed on loaded
+            // Windows runners, where each turn's Start snapshot runs Git.
+            tokio::time::timeout(std::time::Duration::from_secs(60), handle.runtime.run(batch, &sink)).await
                 .expect("ordinary chat writers must not wait for the checkout gate");
         });
         let mut started: Vec<_> = events.lock().unwrap().iter().filter_map(|event| match event {

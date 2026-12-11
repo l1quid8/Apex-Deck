@@ -12,6 +12,8 @@ pub(super) struct CompletedReply<'a> {
     pub(super) next_steps: Vec<String>,
     /// This turn read thread or notebook text itself (not just older context).
     pub(super) read_outside: bool,
+    /// Alfred tried a Deck change this turn (not just a read).
+    pub(super) tried_change: bool,
 }
 
 pub(super) fn listen(
