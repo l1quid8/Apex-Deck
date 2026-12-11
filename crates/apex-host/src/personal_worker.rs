@@ -1155,6 +1155,13 @@ impl Host {
                 Ok(crate::personal_handoff::HandoffResolution::Reply(text))=>{handoff_failed=text.starts_with("I didn't start");reply.reply=text;}
                 Err(error)=>{handoff_failed=true;reply.reply=format!("I couldn't set that up: {error}");}
             }
+        } else if !wants_work && human_turn && reply.task.is_none() && reply.schedule.is_none() {
+            // Alfred asked his own question about a job you clearly asked for:
+            // Deck keeps the job so your answer can finish it.
+            if let Ok(Some(question))=self.hold_unproposed_handoff(&initial,event_id,seen.any()) {
+                next_steps.clear();
+                reply.reply=question;
+            }
         }
         // Normalize once before saving; recovery consumes exactly this payload.
         let bulk_error=reply.task.as_mut().and_then(|task|self.personal_normalize_bulk_delete(&initial,task).err());

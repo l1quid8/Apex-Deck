@@ -4896,6 +4896,43 @@ async fn phone_dec_6_name_the_thread_in_a_second_message() {
     assert!(f.get().pending_handoffs.is_empty());
 }
 
+/// Live on the 13 Pro (Dev, 2026-12-11): Alfred asked his own question and
+/// proposed no job, so "Call it WDA bug 5" had nothing to finish.
+#[tokio::test]
+async fn phone_dec_6_alfred_asks_in_words_and_the_answer_still_finishes_the_job() {
+    let f = Fixture::new(); phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"reply":"Sure. What should I call the new thread, and what should they work on?"}));
+    f.host.personal_send(&f.id, "ask-a", "Lets start a new thread with opussy and methos").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(last_reply(&f), "What should I call the new thread?");
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    f.host.personal_send(&f.id, "ask-b", "Call it bug#4").unwrap();
+    f.drain(&fake.tools()).await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty(), "Alfred never proposed it, so it waits for Start");
+    assert_eq!(last_reply(&f), "Start bug#4 in slice with Opussy + Methos · can edit files. Tap Start or say go.");
+    f.host.personal_send(&f.id, "ask-c", "go").unwrap();
+    f.drain(&fake.tools()).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1, "{:?}", f.get().messages.iter().map(|m| &m.text).collect::<Vec<_>>());
+    assert_eq!(tasks[0].workers, vec!["jigga", "mythos"]);
+    assert_eq!(tasks[0].destination.as_ref().unwrap().new_thread_title.as_deref(), Some("bug#4"));
+    assert!(f.get().pending_handoffs.is_empty());
+}
+
+#[tokio::test]
+async fn a_wish_with_no_agent_or_thread_keeps_alfreds_own_reply() {
+    let f = Fixture::new(); phone_agents(&f);
+    let fake = Fake::new(true);
+    for (id, text) in [("wish-a", "I'd like a coffee"), ("wish-b", "we need a better name for the app")] {
+        alfred_says(&fake, serde_json::json!({"reply":"Noted."}));
+        f.host.personal_send(&f.id, id, text).unwrap();
+        f.drain(&fake.tools()).await;
+        assert_eq!(last_reply(&f), "Noted.", "{text}");
+        assert!(f.get().pending_handoffs.is_empty(), "{text}");
+    }
+}
+
 #[tokio::test]
 async fn an_agent_that_cant_use_a_separate_copy_gets_one_suggestion_and_yes_starts_it() {
     let f = Fixture::new(); let project = phone_agents(&f);
