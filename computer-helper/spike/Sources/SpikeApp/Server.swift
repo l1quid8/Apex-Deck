@@ -501,6 +501,30 @@ final class Server {
       activeState.snapshot = reading
       return ["content": [["type": "text", "text": reading.output + (launchTookFocus ? "\nlaunch_took_focus" : "")]]]
     }
+    // Naming an app on get_app_state attaches before either guard below: a target that has
+    // quit, or Deck's browser being active, must not refuse the switch that call is asking
+    // for. requestApp runs the same grant prompt and identity check as request_app, and the
+    // arguments are checked first so a malformed call never asks the person for anything.
+    var attached = ""
+    if name == "get_app_state", args["app"] != nil {
+      guard Set(args.keys).isSubset(of: ["app", "window_id", "include_screenshot"]),
+        let app = args["app"] as? String, !app.isEmpty
+      else { throw Refusal("invalid_arguments") }
+      guard app != BrowserBroker.resource else {
+        throw Refusal("browser_target; Deck's browser has no window or accessibility tree. Use read_screen and get_screenshot there")
+      }
+      _ = try WindowChoice.parse(args["window_id"])
+      _ = try wantScreenshot(args)
+      // Deck's browser leaves the last native app in `target`, so the flag decides as well.
+      if activeState.usingBrowser || app != activeState.target {
+        if try requestApp(["app": app], token: token, id: id, fullAccess: full) { attached = "\nlaunch_took_focus" }
+        activeLock.lock()
+        activeState.usingBrowser = false
+        activeLock.unlock()
+        // The old app's reading and screenshot no longer describe anything.
+        activeState.clearObservations()
+      }
+    }
     // Deck's browser has no window and no accessibility tree to write into.
     if activeState.usingBrowser, BrowserBroker.nativeOnly(name) {
       throw Refusal("browser_target; Deck's browser has no window or accessibility tree. Use read_screen and get_screenshot there, and type_text or press_key to change something")
@@ -533,20 +557,7 @@ final class Server {
     case "get_app_state":
       guard Set(args.keys).isSubset(of: ["app", "window_id", "include_screenshot"]) else { throw Refusal("invalid_arguments") }
       let wanted = try wantScreenshot(args)
-      var launchNote = ""
-      if let raw = args["app"] {
-        guard let app = raw as? String, !app.isEmpty else { throw Refusal("invalid_arguments") }
-        if app == BrowserBroker.resource {
-          throw Refusal("browser_target; Deck's browser has no window or accessibility tree. Use read_screen and get_screenshot there")
-        }
-        if app != activeState.target {
-          // The same grant prompt and identity check request_app runs: attaching to another
-          // app never skips the person's answer.
-          if try requestApp(["app": app], token: token, id: id, fullAccess: full) { launchNote = "\nlaunch_took_focus" }
-          try checkProofHost()
-          activeState.clearObservations()
-        }
-      }
+      let launchNote = attached
       let target = try ax.window(id: try WindowChoice.parse(args["window_id"]).id)
       let reading = ax.read(target)
       activeState.snapshot = reading

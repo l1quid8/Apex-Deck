@@ -8,9 +8,9 @@ final class OwnedSurfacesTests: XCTestCase {
     let pid: Int
     let parent: Int?
   }
-  private func safe(_ nodes: [Node], from start: Int = 0) -> Bool {
+  private func safe(_ nodes: [Node], from start: Int = 0, root: Int? = nil) -> Bool {
     guard nodes.indices.contains(start) else { return false }
-    return Policy.safeOwnedAncestry(start, process: { nodes[$0].pid }) { n in
+    return Policy.safeOwnedAncestry(start, process: { nodes[$0].pid }, root: root) { n in
       // A parent that isn't in the tree is a parent that couldn't be read.
       guard nodes.indices.contains(n) else { return nil }
       let node = nodes[n]
@@ -83,6 +83,62 @@ final class OwnedSurfacesTests: XCTestCase {
       app(12),
     ]
     XCTAssertFalse(safe(tree))
+  }
+
+  // Catches the AppKit shape where the window owns the sheet element and the XPC service owns
+  // its controls: the crossing step is a sheet on the window's side of the change.
+  func testHostOwnedSheetWithServiceControlsIsSafe() {
+    let tree = [
+      Node(role: "AXTextField", subrole: "", pid: 77, parent: 1),
+      Node(role: "AXGroup", subrole: "", pid: 77, parent: 2),
+      Node(role: "AXSheet", subrole: "AXSheet", pid: 12, parent: 3),
+      hostWindow(12, parent: 4),
+      app(12),
+    ]
+    XCTAssertTrue(safe(tree), "the service controls belong to the sheet the window shows")
+    XCTAssertTrue(safe(tree, root: 12), "the chain ends at the granted app")
+  }
+
+  // Catches a chain that looks safe but terminates in some other app's root.
+  func testChainMustEndAtTheNamedApplication() {
+    let tree = [Node(role: "AXButton", subrole: "", pid: 12, parent: 1), hostWindow(12, parent: 2), app(12)]
+    XCTAssertTrue(safe(tree, root: 12))
+    XCTAssertFalse(safe(tree, root: 99), "another app's root never stands in for the granted one")
+  }
+
+  // Catches a reader descending into a third process nested under a sheet.
+  func testOwnedReadingAllowsOneForeignProcessInsideASurface() {
+    var reading = OwnedReading()
+    XCTAssertTrue(reading.enter(12, target: 12, role: "AXWindow", subrole: "AXStandardWindow"))
+    XCTAssertFalse(reading.surface)
+    // The foreign controls of a window with no surface above them stay out.
+    XCTAssertFalse(reading.enter(77, target: 12, role: "AXGroup", subrole: ""))
+
+    var sheet = OwnedReading()
+    XCTAssertTrue(sheet.enter(12, target: 12, role: "AXSheet", subrole: "AXSheet"), "the window owns the sheet")
+    XCTAssertTrue(sheet.surface)
+    XCTAssertTrue(sheet.enter(77, target: 12, role: "AXGroup", subrole: ""), "the service owns its controls")
+    XCTAssertEqual(sheet.pid, 77)
+    XCTAssertTrue(sheet.enter(77, target: 12, role: "AXTextField", subrole: ""))
+    XCTAssertFalse(sheet.enter(55, target: 12, role: "AXButton", subrole: ""), "a third process stays out")
+
+    var foreign = OwnedReading()
+    XCTAssertTrue(foreign.enter(12, target: 12, role: "AXWindow", subrole: "AXStandardWindow"))
+    XCTAssertTrue(foreign.enter(77, target: 12, role: "AXSheet", subrole: "AXSheet"), "a service-owned surface")
+    XCTAssertTrue(foreign.enter(77, target: 12, role: "AXButton", subrole: ""))
+    XCTAssertEqual(foreign.pid, 77)
+  }
+
+  // Each surface gets its own allowance, so the next sheet isn't refused by the last one.
+  func testANewSurfaceStartsAFreshAllowance() {
+    var reading = OwnedReading()
+    XCTAssertTrue(reading.enter(12, target: 12, role: "AXSheet", subrole: "AXSheet"))
+    XCTAssertTrue(reading.enter(77, target: 12, role: "AXGroup", subrole: ""))
+    XCTAssertEqual(reading.pid, 77)
+    XCTAssertTrue(reading.enter(12, target: 12, role: "AXSheet", subrole: "AXSheet"))
+    XCTAssertNil(reading.pid)
+    XCTAssertTrue(reading.enter(88, target: 12, role: "AXGroup", subrole: ""))
+    XCTAssertEqual(reading.pid, 88)
   }
 
   // Catches typing into a password box that sits inside a sheet.

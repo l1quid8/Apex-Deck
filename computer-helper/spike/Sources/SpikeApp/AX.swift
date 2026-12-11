@@ -49,12 +49,39 @@ func pid(_ e: AXUIElement) -> pid_t {
   AXUIElementGetPid(e, &p)
   return p
 }
-func safe(_ e: AXUIElement) -> Bool {
+/// One attribute read, where "the app has no such attribute" is told apart from "the read
+/// failed". Most controls, and the application root itself, carry no subrole at all, so a
+/// failed subrole read must not pass for one.
+enum AttributeRead: Equatable {
+  case value(String), empty, failed
+}
+func readString(_ e: AXUIElement, _ key: String) -> AttributeRead {
+  if let deadline = Thread.current.threadDictionary["axDeadline"] as? Double,
+    ProcessInfo.processInfo.systemUptime >= deadline
+  {
+    return .failed
+  }
+  AXUIElementSetMessagingTimeout(e, 0.1)
+  var out: CFTypeRef?
+  switch AXUIElementCopyAttributeValue(e, key as CFString, &out) {
+  case .success: return (out as? String).map(AttributeRead.value) ?? .empty
+  case .attributeUnsupported, .noValue: return .empty
+  default: return .failed
+  }
+}
+/// Whether ancestry proves an element safe to act on, for the app that owns `root`.
+func safe(_ e: AXUIElement, root: pid_t? = nil) -> Bool {
   // One process change is allowed, and only up through a sheet, dialog or popover of the
-  // window: macOS owns those controls in an XPC service.
-  Policy.safeOwnedAncestry(e, process: pid) { current in
-    guard let role = string(current, kAXRoleAttribute) else { return nil }
-    guard let subrole = string(current, kAXSubroleAttribute), role != kAXUnknownRole else { return nil }
+  // window: macOS keeps those controls in an XPC service.
+  Policy.safeOwnedAncestry(e, process: pid, root: root) { current in
+    guard let role = string(current, kAXRoleAttribute), role != kAXUnknownRole else { return nil }
+    // No subrole is normal and means "none"; a failed read cannot establish anything.
+    let subrole: String
+    switch readString(current, kAXSubroleAttribute) {
+    case .value(let text): subrole = text
+    case .empty: subrole = ""
+    case .failed: return nil
+    }
     // Only a verified application root terminates ancestry. A failed parent
     // read on an ordinary control cannot establish that its ancestry is safe.
     let parent = role == kAXApplicationRole ? nil : element(current, kAXParentAttribute)
@@ -137,10 +164,8 @@ private struct Reader {
   var bytes = 0
   var truncated = false
   var visited = Set<AXUIElement>()
-  /// Above zero while inside a sheet or popover whose controls another process owns.
-  var ownedDepth = 0
 
-  mutating func walk(_ e: AXUIElement, depth: Int) {
+  mutating func walk(_ e: AXUIElement, depth: Int, owned: OwnedReading = OwnedReading()) {
     guard !truncated else { return }
     guard depth <= Reader.maxDepth, nodes < Reader.maxNodes,
       ProcessInfo.processInfo.systemUptime < deadline
@@ -150,19 +175,18 @@ private struct Reader {
     let elementPID = pid(e)
     let role = string(e, kAXRoleAttribute) ?? ""
     let subrole = string(e, kAXSubroleAttribute) ?? ""
-    var owned = false
+    var owned = owned
     // Another app's window or menu is skipped without comment. A sheet, dialog or popover
     // this window put up may keep its controls in an XPC service of its own — macOS runs
-    // Open/Save panels and app extensions that way — so those are read as part of the window.
-    if elementPID != targetPID {
-      guard ownedDepth > 0 || Policy.ownedSurface(role, subrole) else { return }
-      ownedDepth += 1
-      owned = true
+    // Open/Save panels and app extensions that way — so it is read as part of the window.
+    guard owned.enter(Int32(elementPID), target: Int32(targetPID), role: role, subrole: subrole) else {
+      return
     }
-    body(e, depth: depth, elementPID: elementPID, role: role, subrole: subrole)
-    if owned { ownedDepth -= 1 }
+    body(e, depth: depth, elementPID: elementPID, role: role, subrole: subrole, owned: owned)
   }
-  private mutating func body(_ e: AXUIElement, depth: Int, elementPID: pid_t, role: String, subrole: String) {
+  private mutating func body(
+    _ e: AXUIElement, depth: Int, elementPID: pid_t, role: String, subrole: String, owned: OwnedReading
+  ) {
     if !role.isEmpty, Policy.protectedRole(role, subrole) {
       if let f = rect(e) { add(ElementRef(frame: f, role: "protected field", label: ""), "protected field frame=\(frameText(f))") }
       return
@@ -187,7 +211,7 @@ private struct Reader {
     }
     guard let children = attr(e, kAXChildrenAttribute) as? [AXUIElement] else { return }
     for child in children {
-      walk(child, depth: depth + 1)
+      walk(child, depth: depth + 1, owned: owned)
       if truncated { return }
     }
   }
@@ -269,16 +293,28 @@ final class Accessibility {
   /// A password box is never written to, and a field that won't take a value is refused so the
   /// agent can fall back to `type_text`.
   func setValue(_ t: WindowTarget, _ ref: ElementRef, text: String) throws -> String {
-    let role = ref.element.map { string($0, kAXRoleAttribute) ?? ref.role } ?? ref.role
-    let subrole = ref.element.flatMap { string($0, kAXSubroleAttribute) } ?? ""
+    guard let e = ref.element else { throw Refusal("element_not_in_reading; read_screen the field first") }
+    let role = string(e, kAXRoleAttribute) ?? ref.role
+    // A failed subrole read cannot pass for "no subrole" on the one check that keeps text
+    // out of a password box.
+    let subrole: String
+    switch readString(e, kAXSubroleAttribute) {
+    case .value(let held): subrole = held
+    case .empty: subrole = ""
+    case .failed: throw Refusal("element_not_readable; read_screen the field again")
+    }
     guard ref.role != "protected field", !Policy.protectedRole(role, subrole) else {
       throw Refusal("protected_field; password fields never take typed or written text")
     }
-    guard let e = ref.element else { throw Refusal("element_not_in_reading; read_screen the field first") }
     try verify(t)
-    guard safe(e) else { throw Refusal("element_not_safe; read_screen the window again") }
+    // The walk is bounded by the deadline, and each call below by the messaging timeout:
+    // withDeadline only stops the attribute reads inside safe().
+    guard withDeadline(1.5, { safe(e, root: t.app.processIdentifier) }) else {
+      throw Refusal("element_not_safe; read_screen the window again")
+    }
+    AXUIElementSetMessagingTimeout(e, 1.5)
     var settable = DarwinBoolean(false)
-    let asked = withDeadline(1.5) { AXUIElementIsAttributeSettable(e, kAXValueAttribute as CFString, &settable) }
+    let asked = AXUIElementIsAttributeSettable(e, kAXValueAttribute as CFString, &settable)
     guard asked == .success, settable.boolValue else { throw Refusal("attribute_not_settable; use type_text instead") }
     AXUIElementSetMessagingTimeout(e, 2)
     let error = AXUIElementSetAttributeValue(e, kAXValueAttribute as CFString, text as CFString)
