@@ -1103,8 +1103,11 @@ mod host_integration_tests {
     use serde_json::json;
     use std::sync::Arc;
 
+    static TEMP_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
     fn fixture() -> (Arc<crate::Host>, std::path::PathBuf, crate::assistant_tasks::AssistantTask) {
-        let root = std::env::temp_dir().join(format!("handoff-control-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("handoff-control-{}-{}-{seq}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let host=crate::Host::new(crate::HostPaths{data:root.join("data"),downloads:None},tokio::runtime::Handle::current());
         std::fs::write(root.join("data/host-id"),"h").unwrap();
         let cwd=root.canonicalize().unwrap().to_string_lossy().into_owned();
@@ -1206,5 +1209,53 @@ mod host_integration_tests {
         assert!(host.personal_handoff_control_impl(input).await.is_err(),"a task status is not evidence of an answerable question");
         assert_eq!(host.assistant_tasks.get(&task.id).unwrap().unwrap(),task);
         drop(host);let _=std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn resolve_personal_handoff_strips_trailing_project_from_called_thread_title() {
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("handoff-title-{}-{}-{seq}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let host = crate::Host::new(crate::HostPaths{data:root.join("data"),downloads:None},tokio::runtime::Handle::current());
+        std::fs::write(root.join("data/host-id"),"h").unwrap();
+        let project_dir = root.join("apex-deck");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let cwd = project_dir.canonicalize().unwrap().to_string_lossy().into_owned();
+        host.session_save(json!({
+            "version": 1,
+            "workspaces": [{"id": "w-apex", "hostId": "h", "name": "apex-deck", "path": cwd}],
+            "profiles": [
+                {"id": "jigga", "display_name": "Opussy", "persona": "", "backend": {"kind": "agent", "tool": "claude_code"}, "access": "full"},
+                {"id": "forge", "display_name": "Negron", "persona": "", "backend": {"kind": "agent", "tool": "gemini"}, "access": "full"}
+            ]
+        })).unwrap();
+        let assistant: PersonalAssistant = serde_json::from_value(json!({
+            "id": "a", "hostId": "h", "name": "Alfred", "style": "",
+            "workspaceConfigVersion": 4,
+            "profile": {"id": "alfred", "display_name": "Alfred", "persona": "", "backend": {"kind": "scripted", "lines": []}, "access": "full"},
+            "projects": [{"project": {"hostId": "h", "workspaceId": "w-apex", "cwd": cwd}, "tools": "full"}],
+            "allowedFolders": [cwd], "paused": false, "revision": 1, "createdAt": 0,
+            "counters": {"message": 0, "event": 0, "task": 0, "decision": 0},
+            "messages": [], "events": [], "tasks": []
+        })).unwrap();
+        host.store().save_personal(&PersonalDocument{version:1,assistants:vec![assistant],extra:Default::default()}).unwrap();
+
+        let text = "put negron on a new thread called WDA bug 6 in apex-deck, just say hi";
+        let sent = host.personal_send("a", "wda-bug-6", text).unwrap();
+        let state = host.personal_get("a").unwrap();
+        let resolution = host.resolve_personal_handoff(&state, &sent.event_id, None, false).unwrap();
+        let resolve::HandoffResolution::Reply(reply) = resolution else { panic!("expected Negron swap question") };
+        assert_eq!(reply, "Negron can't work in a separate copy of apex-deck. Use Opussy instead?");
+        let draft = host.personal_get("a").unwrap().pending_handoffs[0].clone();
+        assert_eq!(draft.plan.as_deref(), Some("Start WDA bug 6 in apex-deck with Opussy · can edit files"));
+        assert_eq!(draft.destination.as_ref().and_then(|d| d.new_thread_title.as_deref()), Some("WDA bug 6"));
+
+        let text2 = "put opussy on a new thread called WDA bug 7 FOR APEX-DECK, no file changes";
+        let sent2 = host.personal_send("a", "wda-bug-7", text2).unwrap();
+        let state2 = host.personal_get("a").unwrap();
+        let resolution2 = host.resolve_personal_handoff(&state2, &sent2.event_id, None, false).unwrap();
+        let resolve::HandoffResolution::Start { destination, sentence, .. } = resolution2 else { panic!("expected immediate start") };
+        assert_eq!(destination.new_thread_title.as_deref(), Some("WDA bug 7"));
+        assert_eq!(sentence, "Starting **WDA bug 7** in apex-deck with Opussy · read-only");
+        drop(host); let _ = std::fs::remove_dir_all(root);
     }
 }

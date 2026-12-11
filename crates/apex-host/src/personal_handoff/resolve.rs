@@ -167,15 +167,18 @@ impl crate::Host {
             project = None;
         }
 
+        let project_names = project.as_ref()
+            .map(|p| choices.project_names().into_iter().filter(|n| n.id == p.workspace_id).collect::<Vec<_>>())
+            .unwrap_or_default();
         let threads = choices.threads_in(project.as_ref());
         let model_title = clean.as_ref().and_then(|p| p.destination.as_ref()).and_then(|d| d.new_thread_title.clone()).filter(|t| !t.trim().is_empty());
         // No typed title, no "on X" and no clean model title: Alfred asks for one.
-        let title = || intent::new_title(&text).or_else(|| intent::topic_title(&text)).or_else(|| model_title.clone());
+        let title = || intent::new_title_in(&text, &project_names).or_else(|| intent::topic_title(&text)).or_else(|| model_title.clone());
         let mut destination = match intent::thread_pick(&text, &threads).or(named_thread) {
             Some(ThreadPick::Existing(id)) if choices.thread(&id).is_some_and(|t| project.as_ref() == Some(&t.0)) =>
                 Some(TaskDestination { thread_id: Some(id), workers: vec![], new_thread: false, new_thread_title: None }),
             Some(ThreadPick::New { title: typed }) =>
-                Some(TaskDestination { thread_id: None, workers: vec![], new_thread: true, new_thread_title: typed.or_else(title) }),
+                Some(TaskDestination { thread_id: None, workers: vec![], new_thread: true, new_thread_title: typed.and_then(|t| intent::trim_project_tail(&t, &project_names)).or_else(title) }),
             // With no outside text in context, Alfred's own thread choice stands.
             _ => clean.as_ref().and_then(|p| p.destination.clone()).filter(|d| {
                 d.new_thread || d.thread_id.as_ref().is_some_and(|id| threads.iter().any(|t| t.id == *id))
@@ -310,11 +313,12 @@ impl crate::Host {
             return Settled::Wait(draft, format!("Which project: {}?", join_names(&labels, "or")));
         };
         let label = choices.project_label(&project);
+        let project_names = choices.project_names().into_iter().filter(|n| n.id == project.workspace_id).collect::<Vec<_>>();
         let threads = choices.threads_in(Some(&project));
         // A project with no threads yet can only take a new one; agents named so far come along.
         if threads.is_empty() && draft.destination.as_ref().is_none_or(|d| !d.new_thread && d.thread_id.is_none()) {
             let workers = draft.destination.take().map(|d| d.workers).unwrap_or_default();
-            draft.destination = Some(TaskDestination { thread_id: None, workers, new_thread: true, new_thread_title: intent::new_title(&draft.original_request).or_else(|| intent::topic_title(&draft.original_request)) });
+            draft.destination = Some(TaskDestination { thread_id: None, workers, new_thread: true, new_thread_title: intent::new_title_in(&draft.original_request, &project_names).or_else(|| intent::topic_title(&draft.original_request)) });
         }
         let Some(mut destination) = draft.destination.clone().filter(|d| d.new_thread || d.thread_id.is_some()) else {
             draft.missing = HandoffSlot::Thread;
@@ -322,6 +326,9 @@ impl crate::Host {
             return Settled::Wait(draft, format!("New thread, or add it to {}?", join_names(&recent, "or")));
         };
 
+        if destination.new_thread {
+            destination.new_thread_title = destination.new_thread_title.as_deref().and_then(|t| intent::trim_project_tail(t, &project_names));
+        }
         if destination.new_thread && destination.new_thread_title.as_deref().is_none_or(|t| t.trim().is_empty()) {
             draft.destination = Some(destination);
             draft.missing = HandoffSlot::Thread;

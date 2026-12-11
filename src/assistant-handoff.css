@@ -3,6 +3,13 @@
   display: inline;
   line-height: 1.5;
 }
+.assistant-handoff-attached {
+  margin-top: 4px;
+}
+.apex-agent-message-body + .assistant-handoff-attached,
+.assistant-handoff-attached + .assistant-handoff-attached {
+  margin-top: 6px;
+}
 .assistant-handoff-sentence {
   color: var(--text);
 }
