@@ -94,20 +94,35 @@ fn typing_after_a_text_waits_three_seconds_after_it_stops() {
 }
 
 #[test]
-fn a_text_that_lands_while_typing_is_held_and_released_on_stop() {
+fn a_text_ends_the_typing_that_produced_it() {
+    // Sendblue may never send "stopped typing" when the text goes out. The
+    // text itself must end that typing, or every text waits out the ceiling.
     let mut line = Typing::default();
     assert_eq!(line.typing(0, true), Wake::Nothing, "typing with nothing waiting holds nothing");
-    assert_eq!(line.received(5_000), Wake::At(13_000));
-    assert_eq!(line.typing(6_000, false), Wake::At(9_000));
+    assert_eq!(line.received(5_000), Wake::Now);
+    assert_eq!(line.held_until(5_000), None);
+    // Even a typing flag from long ago, never stopped, can't hold a text.
+    let mut stale = Typing::default();
+    stale.typing(0, true);
+    assert_eq!(stale.received(120_000), Wake::Now);
+}
+
+#[test]
+fn a_new_text_while_held_releases_the_hold() {
+    let mut line = Typing::default();
+    line.received(1_000);
+    assert_eq!(line.typing(2_000, true), Wake::At(9_000));
+    // The follow-up arrives: its typing is over, pick both up now.
+    assert_eq!(line.received(4_000), Wake::Now);
+    assert_eq!(line.held_until(4_000), None);
 }
 
 #[test]
 fn a_lost_stop_event_never_holds_past_eight_seconds() {
     let mut line = Typing::default();
-    line.typing(0, true);
-    assert_eq!(line.received(1_000), Wake::At(9_000));
-    // More texts and more typing don't move the ceiling.
-    assert_eq!(line.received(4_000), Wake::At(9_000));
+    line.received(1_000);
+    assert_eq!(line.typing(1_500, true), Wake::At(9_000));
+    // More typing doesn't move the ceiling.
     assert_eq!(line.typing(8_000, true), Wake::At(9_000));
     // A stop near the end can't push past it either.
     assert_eq!(line.typing(8_500, false), Wake::At(9_000));
@@ -127,8 +142,8 @@ fn a_held_line_skips_the_fetch_and_sets_the_next_pass() {
     let stream = Stream::default();
     stream.connected.store(true, Ordering::SeqCst);
     stream.force_fetch.store(true, Ordering::SeqCst);
-    stream.typing.lock().unwrap().entry(LINE.into()).or_default().typing(0, true);
-    stream.typing.lock().unwrap().get_mut(LINE).unwrap().received(1_000);
+    stream.typing.lock().unwrap().entry(LINE.into()).or_default().received(1_000);
+    stream.typing.lock().unwrap().get_mut(LINE).unwrap().typing(1_500, true);
     assert!(!stream.fetch_due(2_000), "held while typing");
     assert_eq!(stream.next_pass(2_000, 7_000), 7_000.min(9_000));
     assert_eq!(stream.next_pass(2_000, 60_000), 9_000);
@@ -184,9 +199,16 @@ fn a_failed_reply_is_reported_and_never_resent() {
     record(&mut state, "h1", Some("m1"), 1, 1);
     assert!(apply_update(&mut state, "h1", "ERROR", Some("Recipient not on iMessage".into()), 2));
     assert_eq!(state.unclear, vec!["m1".to_owned()]);
-    let error = state.last_error.clone().unwrap();
+    let error = state.delivery.last_failure.clone().unwrap();
     assert!(error.contains("Recipient not on iMessage") && error.contains("not sent again"), "{error}");
     assert!(state.sent.is_empty() && state.attempted.is_empty(), "nothing queued to send");
+    // A good poll clears `last_error`; the failure must outlive it.
+    state.last_error = None;
+    assert!(state.delivery.last_failure.is_some());
+    // It goes once a later reply is delivered.
+    record(&mut state, "h2", Some("m2"), 1, 3);
+    assert!(apply_update(&mut state, "h2", "DELIVERED", None, 4));
+    assert_eq!(state.delivery.last_failure, None);
 }
 
 #[test]
@@ -198,7 +220,7 @@ fn a_late_sent_never_undoes_delivered_and_strangers_are_ignored() {
     assert!(!apply_update(&mut state, "h1", "DELIVERED", None, 4), "a repeat changes nothing");
     assert!(!apply_update(&mut state, "someone-else", "ERROR", None, 5));
     assert_eq!(state.delivery.outbound[0].status, "DELIVERED");
-    assert!(state.last_error.is_none());
+    assert!(state.last_error.is_none() && state.delivery.last_failure.is_none());
 }
 
 #[test]
@@ -207,7 +229,7 @@ fn a_failed_test_text_is_shown_without_touching_replies() {
     record(&mut state, "t1", None, 1, 1);
     assert!(apply_update(&mut state, "t1", "DECLINED", Some("Not opted in".into()), 2));
     assert!(state.unclear.is_empty());
-    assert!(state.last_error.unwrap().contains("test text: Not opted in"));
+    assert!(state.delivery.last_failure.unwrap().contains("test text: Not opted in"));
 }
 
 #[test]
@@ -284,6 +306,14 @@ fn line_events_only_move_their_own_line() {
     assert_eq!(back, LineHealth { status: "ONLINE".into(), note: None });
     assert!(health_from_event("line.status.changed", &json!({"sendblue_number": LINE}), LINE).is_none(), "no status, no verdict");
     assert_eq!(health_from_event("line.unassigned", &json!({"number": LINE}), LINE).unwrap().status, "UNASSIGNED");
+}
+
+#[test]
+fn a_snapshot_without_a_data_list_gives_no_verdict() {
+    assert!(health_from_snapshot(&json!({"status":"OK"}), &[LINE.into()]).is_empty());
+    assert!(health_from_snapshot(&json!({"status":"OK","data":null}), &[LINE.into()]).is_empty());
+    let empty = health_from_snapshot(&json!({"status":"OK","data":[]}), &[LINE.into()]);
+    assert_eq!(empty[0].1.status, "UNASSIGNED", "an empty list does name the line as gone");
 }
 
 // ----- the wire -----------------------------------------------------------
@@ -515,8 +545,8 @@ async fn typing_after_a_text_holds_pickup_and_its_stop_releases_it() {
     let lines = json!({"status":"OK","data":[{"sendblue_number":LINE,"status":"ONLINE"}]});
     let frames = vec![
         ": ready\n\n".to_owned(),
-        sse("typing.changed", json!({"number": OWNER, "from_number": LINE, "is_typing": true})),
         sse("message.received", json!({"from_number": OWNER, "sendblue_number": LINE})),
+        sse("typing.changed", json!({"number": OWNER, "from_number": LINE, "is_typing": true})),
     ];
     let wire = wire(vec![(frames, true)], lines).await;
     let setup = setup(&wire.base).await;
@@ -554,7 +584,7 @@ async fn a_reconnect_repairs_delivery_updates_the_stream_missed() {
     until("the missed delivery is repaired", || setup.state().unclear.is_empty()).await;
     let state = setup.state();
     assert_eq!(state.delivery.last_status.as_deref(), Some("DELIVERED"));
-    assert!(state.last_error.is_none(), "someone else's failed message is not ours to report");
+    assert!(state.delivery.last_failure.is_none(), "someone else's failed message is not ours to report");
     let seen = wire.seen.lock().unwrap().clone();
     let events = seen.iter().find(|seen| seen.path.starts_with("/api/v2/events")).unwrap();
     assert!(events.path.contains("types=message.received"), "{}", events.path);

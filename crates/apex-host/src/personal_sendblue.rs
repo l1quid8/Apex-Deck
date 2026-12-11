@@ -132,6 +132,8 @@ pub struct Status {
     pub line_health_note: Option<String>,
     /// The newest delivery update for a reply: `DELIVERED`, `READ`, `ERROR`, …
     pub last_delivery_status: Option<String>,
+    /// Why the newest failed reply didn't arrive; survives good polls.
+    pub delivery_failure: Option<String>,
 }
 
 /// The outcome of a test text, so the panel can show Sendblue's own words.
@@ -1018,6 +1020,7 @@ impl Host {
             line_status: line.as_ref().map(|line| line.status.clone()),
             line_health_note: line.and_then(|line| line.note),
             last_delivery_status: state.delivery.last_status.clone(),
+            delivery_failure: state.delivery.last_failure.clone(),
             configured: cfg.ready(),
             enabled: cfg.enabled,
             connected: Keys::load().is_some(),

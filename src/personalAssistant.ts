@@ -221,6 +221,8 @@ export type SendblueStatus = {
   lineHealthNote?: string | null;
   /** The newest delivery update for a reply: DELIVERED, READ, ERROR… */
   lastDeliveryStatus?: string | null;
+  /** Why the newest failed reply didn't arrive. Stays until a later reply is delivered. */
+  deliveryFailure?: string | null;
 };
 export type SendblueInput = { sendblueNumber: string; ownerNumber: string; enabled: boolean; notices: "off" | "urgent" };
 export type SendblueTestReceipt = { number: string; messageHandle?: string | null };

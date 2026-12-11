@@ -680,6 +680,7 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
             </p>
             {sendblueStatus.lineHealthNote && <p role="alert" className="personal-panels-alert">{sendblueStatus.lineHealthNote}</p>}
             {sendblueStatus.lastError && <p role="alert" className="personal-panels-alert">{sendblueStatus.lastError}</p>}
+            {sendblueStatus.deliveryFailure && <p role="alert" className="personal-panels-alert">{sendblueStatus.deliveryFailure}</p>}
             {!!sendblueStatus.undelivered && (
               <p role="alert" className="personal-panels-alert">
                 {sendblueStatus.undelivered === 1 ? 'A reply may not have arrived.' : `${sendblueStatus.undelivered} replies may not have arrived.`}{' '}

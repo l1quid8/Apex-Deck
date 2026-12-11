@@ -225,7 +225,6 @@ pub(crate) enum Wake {
 /// One line's typing state. Pure, so the timing rules can be tested exactly.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Typing {
-    typing: bool,
     received_at: u64,
     /// When the held text arrived; the eight-second ceiling counts from here.
     held_since: Option<u64>,
@@ -233,19 +232,18 @@ pub(crate) struct Typing {
 }
 
 impl Typing {
+    /// A text arriving ends the typing that produced it, so it is picked up
+    /// at once. Only typing that starts *after* a text holds it (see
+    /// [`Typing::typing`]); a "typing" flag left over from before the text can
+    /// never make every text wait out the ceiling when Sendblue sends no stop.
     pub(crate) fn received(&mut self, at: u64) -> Wake {
         self.received_at = at;
-        if self.typing {
-            let since = *self.held_since.get_or_insert(at);
-            self.release_at = since + CEILING_MS;
-            return Wake::At(self.release_at);
-        }
         self.held_since = None;
+        self.release_at = 0;
         Wake::Now
     }
 
     pub(crate) fn typing(&mut self, at: u64, on: bool) -> Wake {
-        self.typing = on;
         if on {
             if let Some(since) = self.held_since {
                 self.release_at = since + CEILING_MS;
@@ -313,6 +311,11 @@ pub(crate) struct Deliveries {
     outbound: Vec<OutboundDelivery>,
     #[serde(default)]
     pub last_status: Option<String>,
+    /// Why the newest failed reply didn't arrive. Kept apart from
+    /// `last_error`, which every good poll clears; this one stays until a
+    /// later reply is delivered.
+    #[serde(default)]
+    pub last_failure: Option<String>,
 }
 
 fn delivered(status: &str) -> bool {
@@ -375,6 +378,7 @@ pub(crate) fn apply_update(state: &mut State, handle: &str, status: &str, error:
     let parts = known.parts;
     state.delivery.last_status = Some(status.clone());
     if delivered(&status) {
+        state.delivery.last_failure = None;
         if let Some(id) = message_id {
             let confirmed = state.delivery.outbound.iter()
                 .filter(|part| part.message_id.as_deref() == Some(id.as_str()) && delivered(&part.status))
@@ -388,9 +392,9 @@ pub(crate) fn apply_update(state: &mut State, handle: &str, status: &str, error:
         match message_id {
             Some(id) => {
                 push_bounded(&mut state.unclear, id, MAX_SENT);
-                state.last_error = Some(format!("Sendblue couldn't deliver a reply{why}. It is not sent again."));
+                state.delivery.last_failure = Some(format!("Sendblue couldn't deliver a reply{why}. It is not sent again."));
             }
-            None => state.last_error = Some(format!("Sendblue couldn't deliver the test text{why}.")),
+            None => state.delivery.last_failure = Some(format!("Sendblue couldn't deliver the test text{why}.")),
         }
     }
     true
@@ -428,9 +432,13 @@ pub(crate) fn health(number: &str, status: &str, degraded_since: Option<&str>) -
 }
 
 /// The health of each of `lines` in a `GET /api/v2/lines/state` answer. A line
-/// the account no longer lists is unassigned.
+/// the account no longer lists is unassigned. An answer with no `data` list
+/// says nothing about any line, so it gives no verdict at all rather than
+/// calling every line unassigned.
 pub(crate) fn health_from_snapshot(body: &Value, lines: &[String]) -> Vec<(String, LineHealth)> {
-    let entries = body.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
+    let Some(entries) = body.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
     lines.iter().map(|line| {
         let entry = entries.iter().find(|entry| text(entry, "sendblue_number").and_then(e164).as_deref() == Some(line.as_str()));
         let found = match entry {
