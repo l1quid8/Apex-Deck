@@ -89,8 +89,8 @@ test("Codex's servers come from [mcp_servers.<name>] tables, sub-tables included
     "",
   ].join("\n");
   assert.deepEqual(codexServers(text), [
-    { name: "web", kind: "url", target: "https://mcp.example/mcp" },
-    { name: "local", kind: "command", target: "/opt/mcp/run --fast --quiet" },
+    { name: "web", form: "table", kind: "url", target: "https://mcp.example/mcp" },
+    { name: "local", form: "table", kind: "command", target: "/opt/mcp/run --fast --quiet" },
   ]);
 });
 
@@ -158,7 +158,7 @@ test("removing a Codex server keeps the array tables that come after it", () => 
 
 test("a quoted server name is the same server, so Replace edits it instead of duplicating the table", () => {
   const text = '[mcp_servers."probe"]\nurl = "https://mcp.example/mcp"\n';
-  assert.deepEqual(codexServers(text), [{ name: "probe", kind: "url", target: "https://mcp.example/mcp" }]);
+  assert.deepEqual(codexServers(text), [{ name: "probe", form: "table", kind: "url", target: "https://mcp.example/mcp" }]);
   const draft = { name: "probe", transport: "url", url: "https://other.example/mcp", program: "", args: "" };
   assert.match(withCodexServer(text, draft).problem, /already configured/);
   const replaced = withCodexServer(text, draft, { overwrite: true });
@@ -185,8 +185,8 @@ test("headers are read however they're spelled: quotes, dots inside quotes, arra
     '',
   ].join("\n");
   assert.deepEqual(codexServers(text), [
-    { name: "single", kind: "url", target: "https://one.example/mcp" },
-    { name: "last", kind: "command", target: "/usr/local/bin/tool --flag value" },
+    { name: "single", form: "table", kind: "url", target: "https://one.example/mcp" },
+    { name: "last", form: "table", kind: "command", target: "/usr/local/bin/tool --flag value" },
   ]);
   assert.equal(withoutCodexServer(text, "single").text.includes("single"), false, "a single-quoted name is the same server");
 });
@@ -239,7 +239,7 @@ test("a literal multiline string is text too, and a single-line one can't hide a
 
 test("an escaped key name is the same server: Replace, not a second table", () => {
   const text = '[mcp_servers."\\u0070robe"]\nurl = "https://one.example/mcp"\n';
-  assert.deepEqual(codexServers(text), [{ name: "probe", kind: "url", target: "https://one.example/mcp" }], "\\u0070 decodes to p");
+  assert.deepEqual(codexServers(text), [{ name: "probe", form: "table", kind: "url", target: "https://one.example/mcp" }], "\\u0070 decodes to p");
   const draft = { name: "probe", transport: "url", url: "https://two.example/mcp", program: "", args: "" };
   const refused = withCodexServer(text, draft, {});
   assert.match(refused.problem, /already configured/, "the duplicate is refused rather than appended");
@@ -251,7 +251,7 @@ test("an escaped key name is the same server: Replace, not a second table", () =
 
 test("space around a quoted header key is punctuation, not part of the name", () => {
   const text = '[mcp_servers."probe" ]\nurl = "https://one.example/mcp"\n\n[projects."/Users/x"]\ntrust_level = "trusted"\n';
-  assert.deepEqual(codexServers(text), [{ name: "probe", kind: "url", target: "https://one.example/mcp" }], "the space after the quotes isn't part of the name");
+  assert.deepEqual(codexServers(text), [{ name: "probe", form: "table", kind: "url", target: "https://one.example/mcp" }], "the space after the quotes isn't part of the name");
   const draft = { name: "probe", transport: "url", url: "https://two.example/mcp", program: "", args: "" };
   assert.match(withCodexServer(text, draft, {}).problem, /already configured/, "Add is refused instead of appending a second table");
   const replaced = withCodexServer(text, draft, { overwrite: true }).text;
@@ -262,11 +262,52 @@ test("space around a quoted header key is punctuation, not part of the name", ()
 
 test("quoted parent keys read the same, and spaces inside quotes stay", () => {
   const parent = '[ "mcp_servers" . "probe" ]\nurl = "https://one.example/mcp"\n';
-  assert.deepEqual(codexServers(parent), [{ name: "probe", kind: "url", target: "https://one.example/mcp" }], "spaces around the dots are ignored");
+  assert.deepEqual(codexServers(parent), [{ name: "probe", form: "table", kind: "url", target: "https://one.example/mcp" }], "spaces around the dots are ignored");
   const draft = { name: "probe", transport: "url", url: "https://two.example/mcp", program: "", args: "" };
   assert.match(withCodexServer(parent, draft, {}).problem, /already configured/, "quoting the parent doesn't hide the duplicate");
   assert.equal(withoutCodexServer(parent, "probe").text.trim(), "", "the quoted parent form can be removed");
   const inner = '[mcp_servers." pro be "]\nurl = "https://one.example/mcp"\n';
   assert.deepEqual(codexServers(inner).map((server) => server.name), [" pro be "], "spaces inside the quotes are the name");
   assert.equal(withoutCodexServer(inner, " pro be ").text.trim(), "", "and removal uses that exact name");
+});
+
+test("inline and dotted server definitions are read, and never duplicated", () => {
+  const draft = { name: "probe", transport: "url", url: "https://two.example/mcp", program: "", args: "" };
+  const cases = [
+    ["inline", '[mcp_servers]\nprobe = { url = "https://one.example/mcp" }\n\n[projects."/Users/x"]\ntrust_level = "trusted"\n', "inline"],
+    ["dotted", 'mcp_servers.probe.url = "https://one.example/mcp"\n\n[desktop]\nconversationDetailMode = "STEPS_COMMANDS"\n', "dotted"],
+  ];
+  for (const [label, text, form] of cases) {
+    assert.deepEqual(
+      codexServers(text).map((server) => [server.name, server.form, server.kind, server.target]),
+      [["probe", form, "url", "https://one.example/mcp"]],
+      `the ${label} spelling is listed`,
+    );
+    assert.match(withCodexServer(text, draft, {}).problem, /won't touch it there/, `${label}: Add is refused instead of appended`);
+    assert.match(withCodexServer(text, draft, { overwrite: true }).problem, /won't touch it there/, `${label}: Replace won't mix spellings`);
+    assert.match(withoutCodexServer(text, "probe").problem, /won't touch it there/, `${label}: Remove points at the file`);
+    const added = withCodexServer(text, { ...draft, name: "spare", url: "https://three.example/mcp" }, {});
+    assert.equal(
+      codexServers(added.text).map((server) => server.name).sort().join(","),
+      "probe,spare",
+      `${label}: a different server is still added beside it`,
+    );
+  }
+});
+
+test("a whole inline mcp_servers table stops edits instead of being guessed at", () => {
+  const whole = 'mcp_servers = { probe = { url = "https://one.example/mcp" } }\n';
+  const draft = { name: "probe", transport: "url", url: "https://two.example/mcp", program: "", args: "" };
+  assert.match(withCodexServer(whole, draft, {}).problem, /can't rewrite safely/, "Add is refused");
+  assert.match(withCodexServer(whole, draft, { overwrite: true }).problem, /can't rewrite safely/, "Replace is refused");
+  assert.match(withoutCodexServer(whole, "probe").problem, /can't rewrite safely/, "Remove is refused too, so the file is never half-changed");
+});
+
+test("an array of tables holds its name, so Add won't collide with it", () => {
+  const text = '[[mcp_servers.notaserver]]\nurl = "https://one.example/mcp"\n\n[model]\nname = "gpt-5"\n';
+  const draft = { name: "notaserver", transport: "url", url: "https://two.example/mcp", program: "", args: "" };
+  assert.deepEqual(codexServers(text), [], "an array of tables isn't listed as a server");
+  assert.match(withCodexServer(text, draft, {}).problem, /array of tables/, "but the name is taken, so Add is refused");
+  const added = withCodexServer(text, { ...draft, name: "spare" }, {});
+  assert.equal(codexServers(added.text).map((server) => server.name).join(","), "spare", "a different name is still added");
 });

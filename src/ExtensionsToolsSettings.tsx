@@ -272,7 +272,9 @@ function LocalExtensions({ backend }: { backend: Backend }) {
                   <li key={server.name}>
                     <span className="xt-name">{server.name}</span>
                     <span className="xt-target" title={server.target}>{server.target || "no address"}</span>
-                    <button type="button" className="ghost small" onClick={() => askRemoveServer("codex", server.name)}>Remove</button>
+                    {server.form === "table"
+                      ? <button type="button" className="ghost small" onClick={() => askRemoveServer("codex", server.name)}>Remove</button>
+                      : <span className="xt-tag">edit in the file</span>}
                   </li>
                 ))}
               </ul>

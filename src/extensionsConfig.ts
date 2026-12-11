@@ -4,11 +4,20 @@
 
 export type ServerKind = "url" | "command" | "sse" | "other";
 
+/**
+ * How `~/.codex/config.toml` spells a server. TOML has several ways to say the
+ * same thing and this panel only rewrites the first one; the others are listed
+ * and pointed at, never edited.
+ */
+export type ServerForm = "table" | "inline" | "dotted";
+
 export interface ListedServer {
   name: string;
   kind: ServerKind;
   /** The address, or the program and its arguments. */
   target: string;
+  /** Codex only: which spelling defines it. */
+  form?: ServerForm;
 }
 
 export interface ServerDraft {
@@ -269,37 +278,169 @@ function readEscape(text: string, index: number): { value: string; length: numbe
   return { value: next, length: 2 };
 }
 
-function tomlValue(line: string, key: string): string | null {
-  const match = new RegExp(`^\\s*${key}\\s*=\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(line);
-  return match ? match[1].replace(/\\(.)/g, "$1") : null;
+function unescapeString(text: string): string {
+  return text.replace(/\\(.)/g, "$1");
 }
 
-/** The names `[mcp_servers.<name>]` gives Codex, in the order the file lists them. */
-export function codexServers(text: string): ListedServer[] {
+function tomlValue(line: string, key: string): string | null {
+  const match = new RegExp(`^\\s*${key}\\s*=\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(line);
+  return match ? unescapeString(match[1]) : null;
+}
+
+/** `probe = { url = "…" }`: the value inside an inline table, not at line start. */
+function inlineValue(text: string, key: string): string | null {
+  const match = new RegExp(`[{,]\\s*${key}\\s*=\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(text);
+  return match ? unescapeString(match[1]) : null;
+}
+
+/** The key and value of one `a.b = value` line, or null for headers, blanks and comments. */
+function tomlAssignment(line: string): { keys: string[]; value: string } | null {
+  const text = line.trim();
+  if (!text || text.startsWith("#")) return null;
+  let quote: string | null = null;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (quote) {
+      if (quote === '"' && char === "\\") { index += 1; continue; }
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === '"' || char === "'") { quote = char; continue; }
+    if (char === "=") {
+      const keys = tomlKeys(text.slice(0, index));
+      return keys.length ? { keys, value: text.slice(index + 1).trim() } : null;
+    }
+    if (char === "#") return null;
+  }
+  return null;
+}
+
+/** The text a TOML value holds, with quotes off when it has them. */
+function unquote(value: string): string {
+  const text = value.trim();
+  if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
+    let out = "";
+    for (let index = 1; index < text.length - 1; index += 1) {
+      const char = text[index];
+      if (char === "\\") {
+        const escape = readEscape(text, index);
+        out += escape.value;
+        index += escape.length - 1;
+        continue;
+      }
+      out += char;
+    }
+    return out;
+  }
+  if (text.length >= 2 && text.startsWith("'") && text.endsWith("'")) return text.slice(1, -1);
+  return text;
+}
+
+function serverShape(url: string, command: string, args: string[] = []): { kind: ServerKind; target: string } {
+  if (url) return { kind: "url", target: url };
+  if (command) return { kind: "command", target: [command, ...args].join(" ") };
+  return { kind: "other", target: "" };
+}
+
+/** A `[mcp_servers.<name>]` table's address or program, read from its own keys. */
+function tableServer(lines: string[], scan: TomlScan, index: number, name: string): ListedServer {
+  let url = "";
+  let command = "";
+  let args: string[] = [];
+  for (let inner = index + 1; inner < lines.length; inner += 1) {
+    if (scan.headers[inner]) break;
+    if (scan.inside[inner]) continue;
+    const foundUrl = tomlValue(lines[inner], "url");
+    const foundCommand = tomlValue(lines[inner], "command");
+    const foundArgs = /^\s*args\s*=\s*\[(.*)\]\s*(?:#.*)?$/.exec(lines[inner]);
+    if (foundUrl !== null) url = foundUrl;
+    else if (foundCommand !== null) command = foundCommand;
+    else if (foundArgs) args = [...foundArgs[1].matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((match) => match[1]);
+  }
+  return { name, form: "table", ...serverShape(url, command, args) };
+}
+
+interface CodexScan {
+  servers: ListedServer[];
+  /** Names already used by something that isn't a server table, so a table here would clash. */
+  reserved: string[];
+  /** A definition this panel can't read, so no write to the file is safe. */
+  unknown: string;
+}
+
+/**
+ * Every way the file can name a server: a `[mcp_servers.<name>]` table, `name =
+ * { … }` under `[mcp_servers]`, or dotted `mcp_servers.<name>.url` keys. Missing
+ * one means Add appends a table TOML then refuses to parse, so a definition the
+ * scanner can't read stops all edits instead of being guessed at.
+ */
+function scanCodex(text: string): CodexScan {
   const lines = text.split(/\r?\n/);
   const scan = scanToml(lines);
   const servers: ListedServer[] = [];
+  const reserved: string[] = [];
+  const seen = new Set<string>();
+  let unknown = "";
+  let table: string[] = [];
+  const add = (server: ListedServer) => {
+    if (seen.has(server.name)) return;
+    seen.add(server.name);
+    servers.push(server);
+  };
   for (let index = 0; index < lines.length; index += 1) {
+    if (scan.inside[index]) continue;
     const header = scan.headers[index];
-    if (!header || header.array || header.keys.length !== 2 || header.keys[0] !== "mcp_servers") continue;
-    let url = "";
-    let command = "";
-    let args: string[] = [];
-    for (let inner = index + 1; inner < lines.length; inner += 1) {
-      if (scan.headers[inner]) break;
-      if (scan.inside[inner]) continue;
-      const foundUrl = tomlValue(lines[inner], "url");
-      const foundCommand = tomlValue(lines[inner], "command");
-      const foundArgs = /^\s*args\s*=\s*\[(.*)\]\s*(?:#.*)?$/.exec(lines[inner]);
-      if (foundUrl !== null) url = foundUrl;
-      else if (foundCommand !== null) command = foundCommand;
-      else if (foundArgs) args = [...foundArgs[1].matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((match) => match[1]);
+    if (header) {
+      table = header.array ? [] : header.keys;
+      if (header.array) {
+        // `[[mcp_servers.x]]` isn't a server Codex runs, but TOML gives it the
+        // name, so a table of the same name would collide. Only an array of the
+        // whole map is unreadable.
+        if (header.keys[0] === "mcp_servers" && header.keys.length >= 2) reserved.push(header.keys[1]);
+        else if (header.keys[0] === "mcp_servers" && !unknown) unknown = "an array of tables";
+        continue;
+      }
+      if (table[0] === "mcp_servers" && table.length === 2) add(tableServer(lines, scan, index, table[1]));
+      continue;
     }
-    if (url) servers.push({ name: header.keys[1], kind: "url", target: url });
-    else if (command) servers.push({ name: header.keys[1], kind: "command", target: [command, ...args].join(" ") });
-    else servers.push({ name: header.keys[1], kind: "other", target: "" });
+    // Inside one server's own table its keys belong to that server, not to a new one.
+    if (table[0] === "mcp_servers" && table.length >= 2) continue;
+    const statement = tomlAssignment(lines[index]);
+    if (!statement) continue;
+    const path = [...table, ...statement.keys];
+    if (path[0] !== "mcp_servers") continue;
+    if (path.length < 2) {
+      if (!unknown) unknown = "an inline mcp_servers table";
+      continue;
+    }
+    const name = path[1];
+    if (path.length === 2) {
+      // `probe = { url = "…" }`, whether under `[mcp_servers]` or spelled `mcp_servers.probe = { … }`.
+      if (!statement.value.startsWith("{")) {
+        if (!unknown) unknown = `a plain value for ${name}`;
+        continue;
+      }
+      add({ name, form: "inline", ...serverShape(inlineValue(lines[index], "url") ?? "", inlineValue(lines[index], "command") ?? "") });
+      continue;
+    }
+    // `mcp_servers.probe.url = "…"`: one dotted key per line, so later lines fill in the same server.
+    const key = path[2];
+    if (key !== "url" && key !== "command") { add({ name, form: "dotted", kind: "other", target: "" }); continue; }
+    const value = unquote(statement.value);
+    const listed = servers.find((server) => server.name === name);
+    if (listed) {
+      listed.kind = key === "url" ? "url" : "command";
+      listed.target = value;
+    } else {
+      add({ name, form: "dotted", kind: key === "url" ? "url" : "command", target: value });
+    }
   }
-  return servers;
+  return { servers, reserved, unknown };
+}
+
+/** The names Codex's file gives its servers, however it spells them. */
+export function codexServers(text: string): ListedServer[] {
+  return scanCodex(text).servers;
 }
 
 function claudeEntry(draft: ServerDraft): Record<string, unknown> {
@@ -355,22 +496,53 @@ export function codexBlock(draft: ServerDraft): string {
   return `[mcp_servers.${name}]\ncommand = ${tomlString(draft.program.trim())}\n${argsLine}`;
 }
 
+/** Why the file can't be changed at all, or "" when it can. */
+function codexProblem(scan: CodexScan): string {
+  if (!scan.unknown) return "";
+  return `~/.codex/config.toml defines MCP servers with ${scan.unknown}, which this panel can't rewrite safely. Use \`codex mcp add\` or edit the file by hand.`;
+}
+
+function describeForm(form: ServerForm | undefined): string {
+  return form === "inline" ? "an inline table" : "dotted keys";
+}
+
+/** Refuse a server whose own definition is a spelling this panel doesn't rewrite. */
+function formProblem(scan: CodexScan, name: string): string {
+  if (scan.reserved.includes(name)) {
+    return `${name} is an array of tables in ~/.codex/config.toml, not a server, so another definition would clash. Change it in the file itself.`;
+  }
+  const existing = scan.servers.find((server) => server.name === name);
+  if (!existing || existing.form === "table") return "";
+  return `${name} is defined with ${describeForm(existing.form)} in ~/.codex/config.toml, so the panel won't touch it there. Change it in the file itself.`;
+}
+
 /** The whole of `~/.codex/config.toml` with one server added, or why it wasn't. */
 export function withCodexServer(text: string, draft: ServerDraft, options: { overwrite?: boolean } = {}): { text: string } | { problem: string } {
   const problem = draftProblem(draft);
   if (problem) return { problem };
   const name = draft.name.trim();
-  const current = withoutCodexServer(text, name, { missingIsFine: true });
-  if ("problem" in current) return current;
-  if (!options.overwrite && codexServers(text).some((server) => server.name === name)) {
-    return { problem: `${name} is already configured in ~/.codex/config.toml. Turn on Replace to change it.` };
-  }
-  const base = current.text.replace(/\s*$/, "");
+  const scan = scanCodex(text);
+  const blocked = codexProblem(scan) || formProblem(scan, name);
+  if (blocked) return { problem: blocked };
+  const existing = scan.servers.some((server) => server.name === name);
+  if (existing && !options.overwrite) return { problem: `${name} is already configured in ~/.codex/config.toml. Turn on Replace to change it.` };
+  const base = stripServerBlock(text, name).replace(/\s*$/, "");
   return { text: `${base ? `${base}\n\n` : ""}${codexBlock(draft)}` };
 }
 
 /** The whole of `~/.codex/config.toml` without one server, sub-tables and all. */
-export function withoutCodexServer(text: string, name: string, options: { missingIsFine?: boolean } = {}): { text: string } | { problem: string } {
+export function withoutCodexServer(text: string, name: string): { text: string } | { problem: string } {
+  const scan = scanCodex(text);
+  const blocked = codexProblem(scan) || formProblem(scan, name);
+  if (blocked) return { problem: blocked };
+  const listed = scan.servers.some((server) => server.name === name);
+  const stripped = stripServerBlock(text, name);
+  if (stripped === text && !listed) return { problem: `${name} isn't in ~/.codex/config.toml.` };
+  return { text: stripped };
+}
+
+/** The file's text with a `[mcp_servers.<name>]` table and its sub-tables cut out. */
+function stripServerBlock(text: string, name: string): string {
   const lines = text.split(/\r?\n/);
   const scan = scanToml(lines);
   const kept: string[] = [];
@@ -388,13 +560,11 @@ export function withoutCodexServer(text: string, name: string, options: { missin
     if (skipping) continue;
     kept.push(lines[index]);
   }
-  if (!removed) {
-    return options.missingIsFine ? { text } : { problem: `${name} isn't in ~/.codex/config.toml.` };
-  }
+  if (!removed) return text;
   // Only the edges are tidied: a blank line left at the top goes, and the file
   // still ends with one newline. Blank lines inside typed text are left alone.
   const trimmed = kept.join("\n").replace(/^\n+/, "");
-  return { text: trimmed ? `${trimmed.replace(/\s*$/, "")}\n` : "" };
+  return trimmed ? `${trimmed.replace(/\s*$/, "")}\n` : "";
 }
 
 /** A skill's folder name: what the CLIs look for under their skills folder. */
