@@ -15,6 +15,8 @@ use crate::personal::PersonalAssistant;
 // Re-export classifier types from the dedicated reply module so there is a single truth.
 pub use crate::assistant_handoff_reply::{classify_plain_reply, PlainReply};
 
+pub(crate) mod intent;
+
 /// Which piece is still missing from a pending handoff.
 #[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
