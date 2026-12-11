@@ -658,6 +658,9 @@ export type NextStep = {
   prompt: string;
 };
 
+/** How notices reach the phone. */
+export type NoticeMode = "off" | "urgent";
+
 export type OperationSpec = {
   argv: Array<string>;
   cwd: string;
@@ -1960,6 +1963,34 @@ export type Command = {
     topic?: string | null;
   };
   cmd: "personal_push_register";
+} | {
+  args: {
+    assistantId: string;
+  };
+  cmd: "personal_sendblue_status";
+} | {
+  /**
+   * The assistant's own Sendblue settings. Not secret: both numbers, whether the
+   * bridge is on, and which notices get mirrored.
+   */
+  args: {
+    assistantId: string;
+    enabled?: boolean;
+    notices?: NoticeMode;
+    ownerNumber?: string;
+    sendblueNumber?: string;
+  };
+  cmd: "personal_sendblue_configure";
+} | {
+  args: {
+    assistantId: string;
+  };
+  cmd: "personal_sendblue_test";
+} | {
+  args: {
+    assistantId: string;
+  };
+  cmd: "personal_sendblue_disconnect";
 } | {
   args: {
     assistantId: string;
@@ -4685,6 +4716,22 @@ export interface Commands {
     requestId: string;
     text: string;
     viewContext?: PersonalViewContext | null;
+  };
+  personal_sendblue_configure: {
+    assistantId: string;
+    enabled?: boolean;
+    notices?: NoticeMode;
+    ownerNumber?: string;
+    sendblueNumber?: string;
+  };
+  personal_sendblue_disconnect: {
+    assistantId: string;
+  };
+  personal_sendblue_status: {
+    assistantId: string;
+  };
+  personal_sendblue_test: {
+    assistantId: string;
   };
   personal_ship: {
     assistantId: string;
