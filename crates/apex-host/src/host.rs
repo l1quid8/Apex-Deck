@@ -5982,7 +5982,10 @@ mod tests {
         let sink = |event| events.lock().unwrap().push(event);
         runtime.block_on(async {
             let batch = handle.runtime.begin_post("work", None, &sink).await.unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(10), handle.runtime.run(batch, &sink)).await
+            // The task never releases its hold, so a gated writer would wait
+            // forever. 60 s only needs to beat that: 10 s failed on loaded
+            // Windows runners, where each turn's Start snapshot runs Git.
+            tokio::time::timeout(std::time::Duration::from_secs(60), handle.runtime.run(batch, &sink)).await
                 .expect("ordinary chat writers must not wait for the checkout gate");
         });
         let mut started: Vec<_> = events.lock().unwrap().iter().filter_map(|event| match event {
