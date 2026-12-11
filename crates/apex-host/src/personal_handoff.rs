@@ -893,12 +893,6 @@ impl crate::Host {
         Ok(Some(participants.into_iter().filter(crate::assistant_service::task_worker_eligible).map(|p|WorkerChoice{id:p.id.to_string(),name:p.display_name}).collect()))
     }
 
-    /// Saved ids for Alfred's worker words, when every word names exactly one worker.
-    pub(crate) fn destination_worker_ids(&self, assistant:&PersonalAssistant, destination:&TaskDestination) -> Option<Vec<String>> {
-        let choices=self.destination_worker_choices(assistant,destination).ok()??;
-        resolve_worker_words(&choices,&destination.workers)
-    }
-
     /// Replace Alfred's worker words with saved ids. If any word is unknown or
     /// ambiguous the list is cleared, so the worker question is asked instead.
     pub(crate) fn settle_destination_workers(&self, assistant:&PersonalAssistant, destination:&mut TaskDestination) -> Result<(),String> {
