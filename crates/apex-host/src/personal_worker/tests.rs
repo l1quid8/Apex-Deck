@@ -609,6 +609,48 @@ async fn an_inline_thread_read_hands_the_model_the_whole_message_not_the_receipt
 }
 
 #[tokio::test]
+async fn a_queued_one_off_room_read_runs_inline_and_the_model_sees_the_whole_message() {
+    let f = Fixture::new();
+    f.project_chat(crate::personal_workspace::ProjectTools::Full);
+    f.full_access();
+    let mut saved = f.host.store().room(THREAD).unwrap().unwrap();
+    let long = format!("START {} END-OF-REPORT", "word ".repeat(600));
+    assert!(long.len() > 3_000);
+    for seq in 0..3 {
+        let text = if seq == 1 { long.clone() } else { format!("short {seq}") };
+        saved.snapshot.transcript.push(apex_core::Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, servers: vec![], seq, speaker: apex_core::Speaker::Human, text, at: None });
+    }
+    f.host.store().save_room(THREAD, &saved).unwrap();
+    let fake = Fake::new(true);
+    fake.say(&room_reply(rooms::READ, &[THREAD]));
+    fake.say(r#"{"reply":"Here it is."}"#);
+    f.host.start_personal_worker_with(fake.tools()).unwrap();
+    let turn = f.host.personal_send(&f.id, "queued-read", "Read Checkout fix and quote the longest message").unwrap();
+    f.until("read turn finishes", |a| a.events.iter().any(|e| e.id == turn.event_id && e.state == EventState::Done)).await;
+    let requests = fake.requests.lock().unwrap();
+    let seen = requests.last().unwrap().turns.iter().map(|t| t.content.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(seen.contains("END-OF-REPORT"), "the model sees the message to its last word");
+    let a = f.get();
+    let reply = a.messages.iter().find(|m| m.role == "assistant" && m.event_id.as_deref() == Some(&turn.event_id)).unwrap();
+    assert_eq!(reply.outside, Some(OutsideSource::Report), "an inline read keeps the outside taint");
+}
+
+#[test]
+fn only_a_one_off_room_read_becomes_an_inline_call() {
+    let one_off = room_reply(rooms::READ, &[THREAD]);
+    let call = admin::queued_read_call(&one_off).expect("one-off read runs inline");
+    assert_eq!(call.tool, "app.thread.read");
+    assert_eq!(call.args["id"], THREAD);
+    let paged = room_reply(rooms::READ, &[THREAD, r#"{"before":20,"last":10}"#]);
+    assert_eq!(admin::queued_read_call(&paged).unwrap().args["before"], 20);
+    for extra in [r#""everyMinutes":10"#, r#""startInMinutes":5"#, r#""maxRuns":3"#, r#""after":"x""#] {
+        let scheduled = format!(r#"{{"reply":"ok","task":{{"tool":"room.read","argv":["{THREAD}"],{extra}}}}}"#);
+        assert!(admin::queued_read_call(&scheduled).is_none(), "{extra} keeps the receipt behaviour");
+    }
+    assert!(admin::queued_read_call(&room_reply(rooms::STATUS, &[THREAD])).is_none());
+}
+
+#[tokio::test]
 async fn a_reply_written_after_a_thread_read_stays_outside_after_two_minutes() {
     let f = Fixture::new();
     f.project_chat(crate::personal_workspace::ProjectTools::Full);
@@ -4894,6 +4936,92 @@ async fn phone_dec_6_name_the_thread_in_a_second_message() {
     assert_eq!(tasks[0].workers, vec!["jigga", "mythos"]);
     assert_eq!(tasks[0].destination.as_ref().unwrap().new_thread_title.as_deref(), Some("bug#4"));
     assert!(f.get().pending_handoffs.is_empty());
+}
+
+/// Live on the 13 Pro (Dev, 2026-12-11): Alfred asked his own question and
+/// proposed no job, so "Call it WDA bug 5" had nothing to finish.
+#[tokio::test]
+async fn phone_dec_6_alfred_asks_in_words_and_the_answer_still_finishes_the_job() {
+    let f = Fixture::new(); phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"reply":"Sure. What should I call the new thread, and what should they work on?"}));
+    f.host.personal_send(&f.id, "ask-a", "Lets start a new thread with opussy and methos").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(last_reply(&f), "What should I call the new thread?");
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    f.host.personal_send(&f.id, "ask-b", "Call it bug#4").unwrap();
+    f.drain(&fake.tools()).await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty(), "Alfred never proposed it, so it waits for Start");
+    assert_eq!(last_reply(&f), "Start bug#4 in slice with Opussy + Methos · can edit files. Tap Start or say go.");
+    f.host.personal_send(&f.id, "ask-c", "go").unwrap();
+    f.drain(&fake.tools()).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1, "{:?}", f.get().messages.iter().map(|m| &m.text).collect::<Vec<_>>());
+    assert_eq!(tasks[0].workers, vec!["jigga", "mythos"]);
+    assert_eq!(tasks[0].destination.as_ref().unwrap().new_thread_title.as_deref(), Some("bug#4"));
+    assert!(f.get().pending_handoffs.is_empty());
+}
+
+/// Methos's probe on #219: Alfred made the thread himself, so Deck must not
+/// replace his reply with a plan that would start the same work again.
+#[tokio::test]
+async fn alfred_already_made_the_thread_so_nothing_is_held() {
+    let f = Fixture::new(); let project = phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"appCall":{"tool":"app.thread.create","args":{
+        "id":"installer-qa","title":"Installer QA","cwd":project.cwd,
+        "agents":["@jigga"],"initialMessage":"@jigga Please check the Windows installer."
+    }}}));
+    alfred_says(&fake, serde_json::json!({"reply":"Installer QA is open and Opussy has the brief."}));
+    f.host.personal_send(&f.id, "made-it", "create a new thread called Installer QA with opussy and send the Windows installer brief").unwrap();
+    f.drain(&fake.tools()).await;
+    let a = f.get();
+    assert!(a.admin_receipts.iter().any(|r| r.ok), "{:?}", a.admin_receipts);
+    assert!(f.host.store().room("installer-qa").unwrap().is_some());
+    assert_eq!(last_reply(&f), "Installer QA is open and Opussy has the brief.");
+    assert!(a.pending_handoffs.is_empty(), "nothing to Start: the thread already exists");
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+}
+
+/// A refused change is still Alfred's answer: he explains it, no plan replaces it.
+#[tokio::test]
+async fn a_refused_change_keeps_alfreds_reply_too() {
+    let f = Fixture::new(); phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"appCall":{"tool":"app.thread.add_agent","args":{"id":"no-such-thread","agent":"@jigga"}}}));
+    f.host.personal_send(&f.id, "add-it", "add opussy to Bug #4").unwrap();
+    f.drain(&fake.tools()).await;
+    assert!(f.get().pending_handoffs.is_empty(), "{:?}", last_reply(&f));
+    assert!(!last_reply(&f).contains("Tap Start"), "{}", last_reply(&f));
+}
+
+/// Looking up the agents first is only a read: the job is still held.
+#[tokio::test]
+async fn a_read_before_alfreds_question_still_holds_the_job() {
+    let f = Fixture::new(); phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"appCall":{"tool":"app.agent.list","args":{}}}));
+    alfred_says(&fake, serde_json::json!({"reply":"Sure. What should I call the new thread?"}));
+    f.host.personal_send(&f.id, "list-first", "Lets start a new thread with opussy and methos").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(last_reply(&f), "What should I call the new thread?");
+    assert_eq!(f.get().pending_handoffs.len(), 1);
+    f.host.personal_send(&f.id, "list-first-b", "Call it bug#4").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(last_reply(&f), "Start bug#4 in slice with Opussy + Methos · can edit files. Tap Start or say go.");
+}
+
+#[tokio::test]
+async fn a_wish_with_no_agent_or_thread_keeps_alfreds_own_reply() {
+    let f = Fixture::new(); phone_agents(&f);
+    let fake = Fake::new(true);
+    for (id, text) in [("wish-a", "I'd like a coffee"), ("wish-b", "we need a better name for the app")] {
+        alfred_says(&fake, serde_json::json!({"reply":"Noted."}));
+        f.host.personal_send(&f.id, id, text).unwrap();
+        f.drain(&fake.tools()).await;
+        assert_eq!(last_reply(&f), "Noted.", "{text}");
+        assert!(f.get().pending_handoffs.is_empty(), "{text}");
+    }
 }
 
 #[tokio::test]

@@ -121,7 +121,10 @@ final class WindowScreenshot {
       configuration.width = size[0]; configuration.height = size[1]
       configuration.showsCursor = false
       configuration.capturesAudio = false
-      configuration.includeChildWindows = false
+      // A sheet, popover or dropdown belongs to this window and is drawn over it; a capture
+      // that leaves it out shows a window the person never sees. The filter still captures
+      // exactly this window, so nothing else on screen is composited in.
+      configuration.includeChildWindows = true
       configuration.ignoreShadowsSingleWindow = true
       let image: CGImage = try wait(id, deadline: deadline) { done in
         SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { image, error in

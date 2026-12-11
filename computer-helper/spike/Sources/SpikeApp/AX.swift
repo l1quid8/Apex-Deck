@@ -55,11 +55,39 @@ func pid(_ e: AXUIElement) -> pid_t {
   AXUIElementGetPid(e, &p)
   return p
 }
-func safe(_ e: AXUIElement) -> Bool {
-  let expectedPID = pid(e)
-  return Policy.safeAncestry(e) { current in
-    guard pid(current) == expectedPID, let role = string(current, kAXRoleAttribute) else { return nil }
-    guard let subrole = string(current, kAXSubroleAttribute), role != kAXUnknownRole else { return nil }
+/// One attribute read, where "the app has no such attribute" is told apart from "the read
+/// failed". Most controls, and the application root itself, carry no subrole at all, so a
+/// failed subrole read must not pass for one.
+enum AttributeRead: Equatable {
+  case value(String), empty, failed
+}
+func readString(_ e: AXUIElement, _ key: String) -> AttributeRead {
+  if let deadline = Thread.current.threadDictionary["axDeadline"] as? Double,
+    ProcessInfo.processInfo.systemUptime >= deadline
+  {
+    return .failed
+  }
+  AXUIElementSetMessagingTimeout(e, 0.1)
+  var out: CFTypeRef?
+  switch AXUIElementCopyAttributeValue(e, key as CFString, &out) {
+  case .success: return (out as? String).map(AttributeRead.value) ?? .empty
+  case .attributeUnsupported, .noValue: return .empty
+  default: return .failed
+  }
+}
+/// Whether ancestry proves an element safe to act on, for the app that owns `root`.
+func safe(_ e: AXUIElement, root: pid_t? = nil) -> Bool {
+  // One process change is allowed, and only up through a sheet, dialog or popover of the
+  // window: macOS keeps those controls in an XPC service.
+  Policy.safeOwnedAncestry(e, process: pid, root: root) { current in
+    guard let role = string(current, kAXRoleAttribute), role != kAXUnknownRole else { return nil }
+    // No subrole is normal and means "none"; a failed read cannot establish anything.
+    let subrole: String
+    switch readString(current, kAXSubroleAttribute) {
+    case .value(let text): subrole = text
+    case .empty: subrole = ""
+    case .failed: return nil
+    }
     // Only a verified application root terminates ancestry. A failed parent
     // read on an ordinary control cannot establish that its ancestry is safe.
     let parent = role == kAXApplicationRole ? nil : element(current, kAXParentAttribute)
@@ -108,6 +136,10 @@ struct ElementRef {
   let frame: CGRect
   let role: String
   let label: String
+  /// The element and the process that owns it, kept so `set_value` can write straight into
+  /// it. Never kept for a protected field, so a password box cannot be named later.
+  var element: AXUIElement? = nil
+  var ownerPID: pid_t? = nil
 }
 struct Snapshot {
   let id: String
@@ -142,6 +174,9 @@ struct AXNodeInfo<Node: Hashable> {
   let value: () -> String
   let pressable: () -> Bool
   let children: () -> [Node]
+  /// The element itself, kept so `set_value` can write into the control that was read.
+  /// Nil for a node type that has no real element behind it.
+  var element: AXUIElement? = nil
 }
 
 private let readerAttributes: CFArray = [
@@ -197,13 +232,11 @@ private func axValueString(_ e: AXUIElement) -> String {
   return ""
 }
 
-private func inspectAXElement(_ e: AXUIElement, targetPID: pid_t) -> AXNodeInfo<AXUIElement> {
+private func inspectAXElement(_ e: AXUIElement) -> AXNodeInfo<AXUIElement> {
   let elementPID = pid(e)
-  guard elementPID == targetPID else {
-    return AXNodeInfo(
-      pid: elementPID, role: "", subrole: "", frame: nil, title: "", description: "",
-      value: { "" }, pressable: { false }, children: { [] })
-  }
+  // A foreign element is read like any other: only the walk can tell whether it belongs to
+  // this window, and it needs the role to do that. A sheet, dialog or popover the window put
+  // up may keep its controls in an XPC service, so those carry another process ID.
   if let batch = batchAttrs(e) {
     let role = batch[0] as? String ?? ""
     let subrole = batch[1] as? String ?? ""
@@ -220,7 +253,8 @@ private func inspectAXElement(_ e: AXUIElement, targetPID: pid_t) -> AXNodeInfo<
       description: desc,
       value: { valueLessContainerRoles.contains(role) ? "" : axValueString(e) },
       pressable: { actions(e).contains(kAXPressAction) },
-      children: { kids }
+      children: { kids },
+      element: e
     )
   }
   let role = string(e, kAXRoleAttribute) ?? ""
@@ -237,7 +271,8 @@ private func inspectAXElement(_ e: AXUIElement, targetPID: pid_t) -> AXNodeInfo<
     description: desc,
     value: { valueLessContainerRoles.contains(role) ? "" : axValueString(e) },
     pressable: { actions(e).contains(kAXPressAction) },
-    children: { attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? [] }
+    children: { attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? [] },
+    element: e
   )
 }
 
@@ -300,7 +335,7 @@ struct AXTreeReader<Node: Hashable> {
     }
   }
 
-  mutating func walk(_ e: Node, depth: Int) {
+  mutating func walk(_ e: Node, depth: Int, owned: OwnedReading = OwnedReading()) {
     guard !stopped else { return }
     guard now() < deadline else { record(.timeout); stopped = true; return }
     guard nodes < maxNodes else { record(.nodes); stopped = true; return }
@@ -309,8 +344,13 @@ struct AXTreeReader<Node: Hashable> {
     guard visited.insert(e).inserted else { return }
     nodes += 1
     let info = inspect(e)
-    // Foreign surfaces (another app's sheet or popover) are skipped without comment.
-    guard info.pid == targetPID else { return }
+    // Another app's window or menu is skipped without comment. A sheet, dialog or popover
+    // this window put up is read as part of the window even when an XPC service owns its
+    // controls, and one foreign process at a time is all any surface may bring in.
+    var owned = owned
+    guard owned.enter(info.pid, target: targetPID, role: info.role, subrole: info.subrole) else {
+      return
+    }
     if !info.role.isEmpty, Policy.protectedRole(info.role, info.subrole) {
       if let f = info.frame {
         add(ElementRef(frame: f, role: "protected field", label: ""), "protected field frame=\(frameText(f))")
@@ -325,12 +365,15 @@ struct AXTreeReader<Node: Hashable> {
         var line = "\(n). \(info.role) \"\(oneLine(label, limit: 200))\""
         if !value.isEmpty { line += " value=\"\(oneLine(value, limit: 200))\"" }
         line += " frame=\(frameText(f))"
-        add(ElementRef(frame: f, role: info.role, label: oneLine(label, limit: 200)), line)
+        add(
+          ElementRef(
+            frame: f, role: info.role, label: oneLine(label, limit: 200), element: info.element,
+            ownerPID: info.pid), line)
         if stopped { return }
       }
     }
     for child in info.children() {
-      walk(child, depth: depth + 1)
+      walk(child, depth: depth + 1, owned: owned)
       if stopped { return }
     }
   }
@@ -410,13 +453,50 @@ final class Accessibility {
     let started = ProcessInfo.processInfo.systemUptime
     let targetPID = t.app.processIdentifier
     var reader = AXTreeReader<AXUIElement>(targetPID: targetPID, deadline: started + budget) { e in
-      inspectAXElement(e, targetPID: targetPID)
+      inspectAXElement(e)
     }
     withDeadline(budget) { reader.walk(t.window, depth: 0) }
     let output =
       "snapshot: \(id)\napp: \(t.app.bundleIdentifier ?? "")\nwindow: \"\(oneLine(t.title, limit: 200))\" frame=\(frameText(t.frame))\n"
       + reader.lines.joined(separator: "\n") + (reader.truncationLine.map { "\n" + $0 } ?? "")
     return Snapshot(id: id, target: t, elements: reader.elements, output: output)
+  }
+  /// Writes straight into a field with AXSetValue: no pointer and no keystrokes, so it also
+  /// works in a background window that ignores synthetic input, and one that isn't in front.
+  /// A password box is never written to, and a field that won't take a value is refused so the
+  /// agent can fall back to `type_text`.
+  func setValue(_ t: WindowTarget, _ ref: ElementRef, text: String) throws -> String {
+    guard let e = ref.element else { throw Refusal("element_not_in_reading; read_screen the field first") }
+    let role = string(e, kAXRoleAttribute) ?? ref.role
+    // A failed subrole read cannot pass for "no subrole" on the one check that keeps text
+    // out of a password box.
+    let subrole: String
+    switch readString(e, kAXSubroleAttribute) {
+    case .value(let held): subrole = held
+    case .empty: subrole = ""
+    case .failed: throw Refusal("element_not_readable; read_screen the field again")
+    }
+    guard ref.role != "protected field", !Policy.protectedRole(role, subrole) else {
+      throw Refusal("protected_field; password fields never take typed or written text")
+    }
+    try verify(t)
+    // The walk is bounded by the deadline, and each call below by the messaging timeout:
+    // withDeadline only stops the attribute reads inside safe().
+    guard withDeadline(1.5, { safe(e, root: t.app.processIdentifier) }) else {
+      throw Refusal("element_not_safe; read_screen the window again")
+    }
+    AXUIElementSetMessagingTimeout(e, 1.5)
+    var settable = DarwinBoolean(false)
+    let asked = AXUIElementIsAttributeSettable(e, kAXValueAttribute as CFString, &settable)
+    guard asked == .success, settable.boolValue else { throw Refusal("attribute_not_settable; use type_text instead") }
+    AXUIElementSetMessagingTimeout(e, 2)
+    let error = AXUIElementSetAttributeValue(e, kAXValueAttribute as CFString, text as CFString)
+    guard error == .success else { throw axRefusal("set_value_failed", error) }
+    // A control can accept the call and keep its old value, so read back what it now holds.
+    guard let stored = string(e, kAXValueAttribute) else { return "set value (\(text.count) characters)" }
+    return stored == text
+      ? "set value (\(text.count) characters); the field reads it back"
+      : "set value (\(text.count) characters); the field still reports another value"
   }
   /// The accessibility half of an action check: what is in front, and what has focus in the app.
   /// Bounded like `window()`; a slow app yields a partial view rather than a stall.

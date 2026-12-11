@@ -906,6 +906,9 @@ impl<'a> Turn<'a> {
                 return (step, Err(fault.reply(&tool_name)));
             }
         };
+        // A model that can't read images still gets the accessibility tree: ask the combined
+        // call for the half it can use instead of failing on a picture it can't see.
+        let arguments = without_screenshot_for_text_only_models(name.as_str(), &tool_name, arguments, self.can_read_images);
         let catalog = [json!({"name": name, "tools": {tool_name.clone(): definition}})];
         let risky = crate::mcp::catalog_approval(&catalog, &name, &tool_name).unwrap_or_else(|| crate::mcp::needs_approval(&tool_name));
         let need = if self.trusted_computer && name == crate::computer::SERVER {
@@ -976,6 +979,21 @@ fn mcp_arguments(args: &Value, definition: &Value) -> Result<Value, ArgumentFaul
         Value::Null => fault("arguments was missing"),
         Value::String(_) => fault("arguments was text"),
         _ => fault("arguments was not an object"),
+    }
+}
+
+/// The combined read returns a reading and a picture. A model that can't read images keeps the
+/// reading and asks for no picture, so one call never fails on the half it cannot use.
+fn without_screenshot_for_text_only_models(server: &str, tool: &str, arguments: Value, can_read_images: bool) -> Value {
+    if can_read_images || tool != "get_app_state" || !crate::mcp::is_computer_server(server) {
+        return arguments;
+    }
+    match arguments {
+        Value::Object(mut inputs) => {
+            inputs.insert("include_screenshot".into(), json!(false));
+            Value::Object(inputs)
+        }
+        other => other,
     }
 }
 
@@ -1101,6 +1119,58 @@ mod tests {
     #[cfg(unix)]
     async fn computer_run(server: &str, tool: &str, decision: Decision) -> (ToolReply, Vec<WorkStep>, Vec<ProposedAction>, Vec<String>) {
         computer_run_options(server, tool, decision, true).await
+    }
+
+    /// A fixture that answers `get_app_state` with what it was sent: the reading alone when
+    /// the call asked for no picture, the picture otherwise.
+    #[cfg(unix)]
+    async fn app_state_run(can_read_images: bool) -> String {
+        let tools = ToolBox::new(&crate::BuildContext::default());
+        let progress = |_: Progress<'_>| {};
+        let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) result='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}' ;;
+    *'"tools/list"'*) result='{"tools":[{"name":"get_app_state","inputSchema":{"type":"object","properties":{"app":{"type":"string"},"window_id":{},"include_screenshot":{"type":"boolean"}}}}]}' ;;
+    *'"tools/call"'*)
+      case "$line" in
+        *'"include_screenshot":false'*) result='{"content":[{"type":"text","text":"READING_ONLY"}]}' ;;
+        *) result='{"content":[{"type":"text","text":"PICTURE_REQUESTED"},{"type":"image","mimeType":"image/png","data":"AQ=="}]}' ;;
+      esac ;;
+    *) continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+        let servers = vec![mcp_client::ServerSpec { name: "apex-computer".into(), transport: mcp_client::Transport::Stdio {
+            command: "sh".into(), args: vec!["-c".into(), script.into()], env: vec![],
+        }}];
+        let mut turn = Turn { refused: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full,
+            can_read_images, approver: &NoApprover, progress: &progress, jobs: shell::Jobs::default(), servers, cwd: None, roots: tools.roots.clone() };
+        turn.run(&call("mcp_call", json!({"server": "apex-computer", "tool": "get_app_state",
+            "arguments": {"app": "com.apple.TextEdit", "window_id": "w-12"}}))).await.text
+    }
+
+    // Catches the combined read failing a model that can't use its picture, and catches
+    // dropping the picture for a model that can.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_combined_read_asks_for_no_picture_only_when_the_model_cannot_see() {
+        assert_eq!(app_state_run(false).await, "READING_ONLY");
+        assert!(app_state_run(true).await.starts_with("PICTURE_REQUESTED"));
+    }
+
+    // Catches the strip reaching a server that isn't the computer, or a tool that has no picture.
+    #[test]
+    fn only_the_computers_combined_read_loses_its_picture() {
+        let app_state = json!({"app": "x", "window_id": "w-9"});
+        assert_eq!(without_screenshot_for_text_only_models("apex-computer", "get_app_state", app_state.clone(), false),
+            json!({"app": "x", "window_id": "w-9", "include_screenshot": false}));
+        assert_eq!(without_screenshot_for_text_only_models("apex-computer", "get_app_state", app_state.clone(), true), app_state);
+        for (server, tool) in [("weather", "get_app_state"), ("apex-computer", "get_screenshot"), ("apex-computer", "type_text")] {
+            assert_eq!(without_screenshot_for_text_only_models(server, tool, app_state.clone(), false), app_state, "{server}/{tool}");
+        }
     }
 
     #[cfg(unix)]

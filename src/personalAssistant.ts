@@ -213,6 +213,16 @@ export type SendblueStatus = {
   lastIgnored?: string | null;
   /** Replies Sendblue never confirmed. They are never resent. */
   undelivered: number;
+  /** Sendblue's live stream is open, so texts arrive in about a second. */
+  streamConnected?: boolean;
+  /** What Sendblue last said about the line: ONLINE, BLOCKED, DEGRADED, UNASSIGNED… */
+  lineStatus?: string | null;
+  /** Set when the line is anything but online. */
+  lineHealthNote?: string | null;
+  /** The newest delivery update for a reply: DELIVERED, READ, ERROR… */
+  lastDeliveryStatus?: string | null;
+  /** Why the newest failed reply didn't arrive. Stays until a later reply is delivered. */
+  deliveryFailure?: string | null;
 };
 export type SendblueInput = { sendblueNumber: string; ownerNumber: string; enabled: boolean; notices: "off" | "urgent" };
 export type SendblueTestReceipt = { number: string; messageHandle?: string | null };

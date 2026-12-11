@@ -3384,9 +3384,12 @@ mod tests {
         f.host.room_create("reader".into(), vec![profile("read-bot", Backend::Scripted { lines: vec!["Reading continued.".into()] }, Access::Read)], RoomOptions::default(), Some(f.owner.cwd.clone())).unwrap();
         f.runtime.block_on(async {
             let _integration = f.host.assistant_apply.lock().await;
-            let dispatch = tokio::time::timeout(std::time::Duration::from_secs(2), f.host.room_post_to("reader".into(), "Read the project.".into(), vec![ParticipantId::new("read-bot")])).await;
+            // `_integration` is held until this block ends, so a dispatch that
+            // waited on it would never finish. The bounds only need to beat
+            // "never": short ones failed on loaded Windows runners.
+            let dispatch = tokio::time::timeout(std::time::Duration::from_secs(60), f.host.room_post_to("reader".into(), "Read the project.".into(), vec![ParticipantId::new("read-bot")])).await;
             assert!(matches!(dispatch, Ok(Ok(()))), "A read chat must remain available during task integration: {dispatch:?}");
-            for _ in 0..100 {
+            for _ in 0..6000 {
                 if f.host.room_state("reader".into()).unwrap()["snapshot"]["transcript"].as_array().unwrap().iter().any(|message| message["text"] == "Reading continued.") { return; }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
