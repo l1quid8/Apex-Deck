@@ -59,6 +59,8 @@ const PER_PASS: usize = 6;
 const MAX_TEXTS_PER_PASS: usize = 10;
 /// Messages asked for per poll. Ascending order means the oldest come first.
 const PAGE: u64 = 50;
+/// Pages followed in one poll, so a backlog costs ten requests, not a loop.
+const MAX_PAGES: usize = 10;
 /// Nothing older than this is run at pickup. A machine that slept, or a bridge
 /// that was paused or local-only, must not replay a conversation hours late.
 const STALE_MS: u64 = 10 * 60_000;
@@ -297,11 +299,39 @@ pub(crate) fn request_for(handle: &str) -> String {
 /// the fallback for the ones Sendblue only half-labels.
 pub(crate) fn tapback(text: &str) -> bool {
     let text = text.trim();
-    ["Liked", "Loved", "Disliked", "Laughed at", "Emphasized", "Questioned"].iter().any(|verb| {
-        text.strip_prefix(verb).is_some_and(|rest| {
-            let rest = rest.trim_start();
-            rest.starts_with('"') || rest.starts_with('\u{201c}') || rest.starts_with('\u{201d}') || rest.starts_with('\u{300c}')
-        })
+    if ["Liked", "Loved", "Disliked", "Laughed at", "Emphasized", "Questioned"]
+        .iter()
+        .any(|verb| text.strip_prefix(verb).is_some_and(quotes))
+    {
+        return true;
+    }
+    // The emoji ones name no verb: `Removed a heart from "…"` and
+    // `Reacted 🎉 to "…"`. Only a short filler sits before the quote, so an
+    // ordinary sentence that happens to start with "Reacted" still counts.
+    if let Some(rest) = text.strip_prefix("Removed ") {
+        if reaction_tail(rest, &[" from ", " of "]) {
+            return true;
+        }
+    }
+    if let Some(rest) = text.strip_prefix("Reacted ") {
+        if reaction_tail(rest, &[" to "]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Does this start with a quote, curly or straight?
+fn quotes(rest: &str) -> bool {
+    let rest = rest.trim_start();
+    rest.starts_with('"') || rest.starts_with('\u{201c}') || rest.starts_with('\u{201d}') || rest.starts_with('\u{300c}')
+}
+
+/// `a like from "…"`: a short filler, a joining word, then the quoted text.
+fn reaction_tail(rest: &str, joins: &[&str]) -> bool {
+    joins.iter().any(|join| match rest.find(join) {
+        Some(at) => at <= 30 && quotes(&rest[at + join.len()..]),
+        None => false,
     })
 }
 
@@ -333,7 +363,10 @@ pub(crate) fn classify(message: &Value, owner: &str) -> Inbound {
         return Inbound::Drop;
     }
     // A tapback is not a message: it would answer "loved it" with an essay.
-    if flag("is_reaction") == Some(true) || text_field("reaction_type").is_some() || text_field("reaction_target_message_handle").is_some() {
+    // Sendblue's examples use `""` for a field it has nothing for, so an empty
+    // string counts as absent — otherwise every text would be dropped.
+    let said = |name: &str| text_field(name).is_some_and(|value| !value.trim().is_empty());
+    if flag("is_reaction") == Some(true) || said("reaction_type") || said("reaction_target_message_handle") {
         return Inbound::Drop;
     }
     match text_field("from_number").and_then(e164) {
@@ -351,18 +384,36 @@ pub(crate) fn classify(message: &Value, owner: &str) -> Inbound {
     Inbound::Text(text.to_owned())
 }
 
-/// A dropped sender, in the panel's words, so a text from an Apple ID email
-/// doesn't just vanish.
+/// A dropped message, in the panel's words, so nothing vanishes silently — not
+/// a text from an Apple ID email and not a green bubble from your own number.
+/// A tapback and our own outbound echo say nothing: neither is a surprise.
 pub(crate) fn ignored_note(message: &Value, owner: &str) -> Option<String> {
-    let from = message.get("from_number").and_then(Value::as_str)?.trim();
-    if from.is_empty() || e164(from).as_deref() == Some(owner) {
+    let text_field = |name: &str| message.get(name).and_then(Value::as_str);
+    let flag = |name: &str| message.get(name).and_then(Value::as_bool);
+    let from = text_field("from_number")?.trim();
+    // Our own echo coming back through the message list isn't news.
+    if from.is_empty() || flag("is_outbound") == Some(true) {
         return None;
     }
-    Some(if from.contains('@') {
-        format!("Ignored a message from {from}: that is an Apple ID email, not your number. Start the chat from your phone number.")
-    } else {
-        format!("Ignored a message from {from}: only your own number is answered.")
-    })
+    if e164(from).as_deref() != Some(owner) && from != owner {
+        return Some(if from.contains('@') {
+            format!("Ignored a message from {from}: that is an Apple ID email, not your number. Start the chat from your phone number.")
+        } else {
+            format!("Ignored a message from {from}: only your own number is answered.")
+        });
+    }
+    // Your number, and still dropped: say which rule did it.
+    if text_field("group_id").is_some_and(|group| !group.trim().is_empty()) || text_field("message_type") == Some("group") {
+        return Some("Ignored a message from your number: it came from a group chat. Text me one to one.".into());
+    }
+    if flag("was_downgraded") == Some(true) {
+        return Some("Ignored a message from your number: iMessage fell back to SMS on the way, so it can't be verified.".into());
+    }
+    if text_field("service") != Some("iMessage") {
+        let service = text_field("service").filter(|value| !value.trim().is_empty()).unwrap_or("SMS");
+        return Some(format!("Ignored a message from your number: it arrived as {service}, not iMessage. Green bubbles can be spoofed, so only blue ones are answered."));
+    }
+    None
 }
 
 /// One failed poll, in the words the panel should show.
@@ -432,22 +483,41 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     headers.get(reqwest::header::RETRY_AFTER).and_then(|value| value.to_str().ok()).and_then(|value| value.trim().parse::<u64>().ok())
 }
 
-/// Inbound texts since `watermark`, oldest first. A rate limit comes back as
-/// status 429 with the delay Sendblue asked for. No `offset` paging: ascending
-/// order plus the watermark walks the list a page at a time without repeating.
+/// Inbound texts since `watermark`, oldest first, page by page. A rate limit
+/// comes back as status 429 with the delay Sendblue asked for.
+///
+/// Pages are followed while `pagination.hasMore` says so. One page of fifty
+/// would otherwise pin the watermark: a burst of more messages than fit in the
+/// two-minute overlap would be re-read for ever and nothing newer would run.
 pub(crate) async fn list_inbound(base: &str, keys: &Keys, cfg: &Configure, watermark: &str) -> Result<Vec<Value>, Fetch> {
     let client = client().map_err(|error| Fetch { status: 0, retry_after: None, error })?;
+    let mut all: Vec<Value> = Vec::new();
+    let mut offset = 0u64;
+    for _ in 0..MAX_PAGES {
+        let (page, more) = one_page(&client, base, keys, cfg, watermark, offset).await?;
+        let count = page.len() as u64;
+        all.extend(page);
+        if !more || count == 0 {
+            return Ok(all);
+        }
+        offset += count;
+    }
+    Ok(all)
+}
+
+async fn one_page(client: &reqwest::Client, base: &str, keys: &Keys, cfg: &Configure, watermark: &str, offset: u64) -> Result<(Vec<Value>, bool), Fetch> {
     let response = client
         .get(format!("{base}/api/v2/messages"))
         .header("sb-api-key-id", &keys.id)
         .header("sb-api-secret-key", &keys.secret)
         .query(&[
-            ("is_outbound", "false"),
-            ("sendblue_number", cfg.sendblue_number.as_str()),
-            ("created_at_gte", watermark),
-            ("order_by", "createdAt"),
-            ("order_direction", "asc"),
-            ("limit", &PAGE.to_string()),
+            ("is_outbound", "false".to_owned()),
+            ("sendblue_number", cfg.sendblue_number.clone()),
+            ("created_at_gte", watermark.to_owned()),
+            ("order_by", "createdAt".to_owned()),
+            ("order_direction", "asc".to_owned()),
+            ("limit", PAGE.to_string()),
+            ("offset", offset.to_string()),
         ])
         .send()
         .await
@@ -464,7 +534,12 @@ pub(crate) async fn list_inbound(base: &str, keys: &Keys, cfg: &Configure, water
     let Some(data) = body.get("data").and_then(Value::as_array) else {
         return Err(Fetch { status, retry_after: wait, error: "Sendblue's answer had no message list.".into() });
     };
-    Ok(data.clone())
+    let more = body
+        .get("pagination")
+        .and_then(|pagination| pagination.get("hasMore").or_else(|| pagination.get("has_more")))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok((data.clone(), more))
 }
 
 /// One plain text. `Idempotency-Key` is derived from what is being sent. The
@@ -494,80 +569,44 @@ pub(crate) async fn send_text(base: &str, keys: &Keys, cfg: &Configure, number: 
 
 /// Markdown flattened into what iMessage actually shows: no asterisks, no
 /// backticks, no `#`, and a link's address kept in brackets where it can be read.
+///
+/// Code is left alone. A fenced block keeps its `#` and its `- `, and a
+/// filename stays a filename: an emphasis marker is only dropped when it has a
+/// partner, so `__init__.py`, `snake_case` and `*.log` all arrive intact.
 pub(crate) fn plain_text(markdown: &str) -> String {
-    let mut out = String::with_capacity(markdown.len());
+    let mut body = String::with_capacity(markdown.len());
+    let mut fenced = false;
     for line in markdown.lines() {
         let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            // Verbatim: a shell comment is not a heading and `- x` is not a bullet.
+            body.push_str(line);
+            body.push('\n');
+            continue;
+        }
         let kept = if trimmed.starts_with('#') {
             trimmed.trim_start_matches('#').trim_start()
         } else if let Some(rest) = trimmed.strip_prefix("> ") {
             rest
         } else if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
             let indent = &line[..line.len() - trimmed.len()];
-            out.push_str(indent);
-            out.push_str("• ");
+            body.push_str(indent);
+            body.push_str("• ");
             rest
         } else {
             line
         };
-        out.push_str(kept);
-        out.push('\n');
-    }
-    let chars: Vec<char> = out.chars().collect();
-    let mut flat = String::with_capacity(out.len());
-    let mut index = 0;
-    let mut code = false;
-    while index < chars.len() {
-        match chars[index] {
-            '`' => {
-                code = !code;
-                index += 1;
-            }
-            '*' if !code => index += 1,
-            '_' if !code => {
-                // Emphasis markers vanish; underscores inside a word stay.
-                let before = index.checked_sub(1).and_then(|i| chars.get(i)).is_some_and(|c| c.is_alphanumeric());
-                let after = chars.get(index + 1).is_some_and(|c| c.is_alphanumeric());
-                if before && after {
-                    flat.push('_');
-                }
-                index += 1;
-            }
-            '[' if !code => {
-                let mut end = index + 1;
-                while end < chars.len() && chars[end] != ']' {
-                    end += 1;
-                }
-                if end + 1 < chars.len() && chars[end + 1] == '(' {
-                    let mut close = end + 2;
-                    while close < chars.len() && chars[close] != ')' {
-                        close += 1;
-                    }
-                    if close < chars.len() {
-                        let label: String = chars[index + 1..end].iter().collect();
-                        let url: String = chars[end + 2..close].iter().collect();
-                        if label.trim() == url.trim() {
-                            flat.push_str(&url);
-                        } else {
-                            flat.push_str(&format!("{label} ({url})"));
-                        }
-                        index = close + 1;
-                        continue;
-                    }
-                }
-                flat.push('[');
-                index += 1;
-            }
-            c => {
-                flat.push(c);
-                index += 1;
-            }
-        }
+        body.push_str(&flatten_inline(kept));
+        body.push('\n');
     }
     // A quote's marker is gone; keep the blank lines between paragraphs.
-    let mut collapsed = String::with_capacity(flat.len());
+    let mut collapsed = String::with_capacity(body.len());
     let mut blanks = 0;
-    for line in flat.lines().map(str::trim_end) {
+    for line in body.lines().map(str::trim_end) {
         if line.trim().is_empty() {
             blanks += 1;
             continue;
@@ -582,6 +621,145 @@ pub(crate) fn plain_text(markdown: &str) -> String {
         collapsed.push_str(line);
     }
     collapsed.trim().to_owned()
+}
+
+/// One line: inline code kept as it was, links flattened, and only paired
+/// emphasis markers dropped.
+fn flatten_inline(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let code = inline_code(&chars);
+    let (open, close) = emphasis(&chars, &code);
+    let mut flat = String::with_capacity(line.len());
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '`' || open[index] || close[index] {
+            index += 1;
+            continue;
+        }
+        match chars[index] {
+            '[' if !code[index] => {
+                let mut end = index + 1;
+                while end < chars.len() && chars[end] != ']' {
+                    end += 1;
+                }
+                if end + 1 < chars.len() && chars[end + 1] == '(' {
+                    let mut after = end + 2;
+                    while after < chars.len() && chars[after] != ')' {
+                        after += 1;
+                    }
+                    if after < chars.len() {
+                        let label: String = chars[index + 1..end].iter().collect();
+                        let url: String = chars[end + 2..after].iter().collect();
+                        if label.trim() == url.trim() {
+                            flat.push_str(&url);
+                        } else {
+                            flat.push_str(&format!("{label} ({url})"));
+                        }
+                        index = after + 1;
+                        continue;
+                    }
+                }
+                flat.push('[');
+                index += 1;
+            }
+            c => {
+                flat.push(c);
+                index += 1;
+            }
+        }
+    }
+    flat
+}
+
+/// Characters inside a pair of backticks. They are code, so never emphasis.
+fn inline_code(chars: &[char]) -> Vec<bool> {
+    let mut inside = vec![false; chars.len()];
+    let mut start: Option<usize> = None;
+    for (index, c) in chars.iter().enumerate() {
+        if *c != '`' {
+            continue;
+        }
+        match start.take() {
+            None => start = Some(index),
+            Some(from) => inside[from + 1..index].iter_mut().for_each(|flag| *flag = true),
+        }
+    }
+    inside
+}
+
+/// How many identical markers start at `at`. Three is as wide as emphasis goes.
+fn marker_run(chars: &[char], at: usize, marker: char) -> usize {
+    let mut width = 0;
+    while width < 3 && chars.get(at + width) == Some(&marker) {
+        width += 1;
+    }
+    width
+}
+
+/// Which marker characters to drop, as `(open, close)`. A marker nobody closes
+/// is literal text, which is what keeps `*.log` a file name.
+fn emphasis(chars: &[char], code: &[bool]) -> (Vec<bool>, Vec<bool>) {
+    let mut open = vec![false; chars.len()];
+    let mut close = vec![false; chars.len()];
+    let mut index = 0;
+    while index < chars.len() {
+        let marker = chars[index];
+        if code[index] || open[index] || close[index] || (marker != '*' && marker != '_') {
+            index += 1;
+            continue;
+        }
+        let width = marker_run(chars, index, marker);
+        let before = index.checked_sub(1).map(|at| chars[at]);
+        let after = chars.get(index + width).copied();
+        // `snake_case` and `* item` are not emphasis: a marker opens only when
+        // something that isn't a word character sits before it and a word
+        // character sits after it.
+        let opens = before.is_none_or(|c| !c.is_alphanumeric() && c != marker)
+            && after.is_some_and(|c| !c.is_whitespace());
+        if opens {
+            if let Some(at) = closer(chars, code, index + width, marker, width) {
+                open[index..index + width].iter_mut().for_each(|flag| *flag = true);
+                close[at..at + width].iter_mut().for_each(|flag| *flag = true);
+            }
+        }
+        index += width.max(1);
+    }
+    (open, close)
+}
+
+/// The partner for an opener: same marker, same width, and not inside code. A
+/// closer that runs straight into a filename suffix (`__init__.py`) is not a
+/// closer, which is what keeps `__init__.py` whole.
+fn closer(chars: &[char], code: &[bool], from: usize, marker: char, width: usize) -> Option<usize> {
+    let mut at = from;
+    while at + width <= chars.len() {
+        if code[at] || chars[at] != marker {
+            at += 1;
+            continue;
+        }
+        let here = marker_run(chars, at, marker);
+        if here != width {
+            at += here;
+            continue;
+        }
+        let before = at.checked_sub(1).map(|previous| chars[previous]);
+        let after = chars.get(at + width).copied();
+        let ok = before.is_some_and(|c| !c.is_whitespace())
+            && (match after {
+                None => true,
+                Some(c) if c.is_whitespace() => true,
+                Some(c) if c.is_alphanumeric() => false,
+                // Punctuation that carries on into a word belongs to a name,
+                // not to the end of emphasis.
+                Some(c) => !(matches!(c, '.' | '-' | '_')
+                    && chars.get(at + width + 1).is_some_and(|next| next.is_alphanumeric())),
+            });
+        if ok {
+            return Some(at);
+        }
+        at += width;
+    }
+    None
 }
 
 /// Split a long answer into texts that arrive whole. The parts keep their
@@ -610,10 +788,14 @@ pub(crate) fn chunks(text: &str) -> Vec<String> {
 }
 
 /// Events whose answer belongs on the phone: the ones this bridge started, plus
-/// the follow-ups (`report:` and `consolidate:`) that finish them. A request id
-/// counts only when this bridge made it, so a Deck-typed id that happens to
-/// start with `sendblue:` is never texted.
-pub(crate) fn tracked(assistant: &PersonalAssistant, state: &State) -> HashSet<String> {
+/// the follow-ups (`report:`, `consolidate:` and `delegated-report:`) that
+/// finish them. A request id counts only when this bridge made it, so a
+/// Deck-typed id that happens to start with `sendblue:` is never texted.
+///
+/// `delegated` turns a delegated task's id into the event that asked for it.
+/// Those tasks live in the host's ledger rather than the assistant's own task
+/// list, so they can't be found here.
+pub(crate) fn tracked(assistant: &PersonalAssistant, state: &State, delegated: impl Fn(&str) -> Option<String>) -> HashSet<String> {
     let mut tracked: HashSet<String> = assistant
         .events
         .iter()
@@ -628,17 +810,28 @@ pub(crate) fn tracked(assistant: &PersonalAssistant, state: &State) -> HashSet<S
                 continue;
             }
             let EventSource::Internal { what } = &event.source else { continue };
-            let parent = what
-                .strip_prefix("consolidate:")
-                .or_else(|| what.strip_prefix("report:").and_then(|id| task_parent(assistant, id)))
-                .or_else(|| what.strip_prefix("delegated-report:").and_then(|id| task_parent(assistant, id)));
-            if parent.is_some_and(|parent| tracked.contains(parent)) {
+            let ours = if let Some(parent) = what.strip_prefix("consolidate:") {
+                tracked.contains(parent)
+            } else if let Some(task) = what.strip_prefix("report:") {
+                task_parent(assistant, task).is_some_and(|parent| tracked.contains(parent))
+            } else if let Some(rest) = what.strip_prefix("delegated-report:") {
+                // `delegated-report:{task}:{run}`: the run id rides along.
+                delegated_parent(rest, &delegated).is_some_and(|parent| tracked.contains(&parent))
+            } else {
+                false
+            };
+            if ours {
                 tracked.insert(event.id.clone());
                 grew = true;
             }
         }
     }
     tracked
+}
+
+fn delegated_parent(rest: &str, delegated: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    let (task_id, _run) = rest.split_once(':')?;
+    delegated(task_id)
 }
 
 fn task_parent<'a>(assistant: &'a PersonalAssistant, task_id: &str) -> Option<&'a str> {
@@ -665,7 +858,14 @@ pub(crate) fn pending(assistant: &PersonalAssistant, tracked: &HashSet<String>, 
         if message.at < state.started_at || message.text.trim().is_empty() {
             continue;
         }
-        let Some(event) = message.event_id.as_deref() else { continue };
+        // An answer usually names its event. A result or an approval from a
+        // command names only the task, so the task is asked which event it
+        // belongs to — otherwise the phone never hears how the work ended.
+        let event = message
+            .event_id
+            .as_deref()
+            .or_else(|| message.task_id.as_deref().and_then(|task| task_parent(assistant, task)));
+        let Some(event) = event else { continue };
         if !tracked.contains(event) {
             continue;
         }
@@ -693,6 +893,15 @@ fn safe_name(id: &str) -> String {
 /// wedging the bridge.
 fn read_state(path: &PathBuf) -> State {
     crate::plain_file::read::<State>(path).ok().flatten().unwrap_or_default()
+}
+
+/// The note to record for a paused bridge, or `None` when the panel is already
+/// saying it. A pause must not rewrite the state file every five seconds.
+fn paused_change(state: &State, why: &str) -> Option<String> {
+    if state.last_error.as_deref() == Some(why) {
+        return None;
+    }
+    Some(why.to_owned())
 }
 
 fn write_state(path: &PathBuf, state: &State) -> Result<(), String> {
@@ -854,7 +1063,7 @@ impl Host {
             if read_state(&path).retry_at > at {
                 continue;
             }
-            if let Err(error) = self.sendblue_poll(&assistant, &cfg, &path).await {
+            if let Err(error) = self.sendblue_poll(&assistant, &path).await {
                 eprintln!("Sendblue: {error}");
             }
             if let Err(error) = self.sendblue_deliver(&assistant, &path).await {
@@ -883,14 +1092,24 @@ impl Host {
         }
     }
 
-    async fn sendblue_poll(&self, assistant: &PersonalAssistant, cfg: &Configure, path: &PathBuf) -> Result<(), String> {
+    async fn sendblue_poll(&self, assistant: &PersonalAssistant, path: &PathBuf) -> Result<(), String> {
         let lock = self.sendblue_lock(&assistant.id);
         let _guard = lock.lock().await;
+        // Read the settings again under the lock: a number saved while this poll
+        // was queued must not be asked for with the old one.
+        let assistant = self.personal_get(&assistant.id)?;
+        let cfg = Configure::load(&assistant);
+        if !cfg.enabled {
+            return Ok(());
+        }
         let mut state = read_state(path);
-        if let Some(why) = self.sendblue_paused(assistant) {
+        if let Some(why) = self.sendblue_paused(&assistant) {
             // The watermark stays where it was: whatever arrives while we are
-            // away is judged by its age when the bridge is back, not run.
-            state.last_error = Some(why);
+            // away is judged by its age when the bridge is back, not run. The
+            // file is only written when the reason changes, not every five
+            // seconds for as long as the pause lasts.
+            let Some(note) = paused_change(&state, &why) else { return Ok(()) };
+            state.last_error = Some(note);
             return write_state(path, &state);
         }
         let Some(keys) = Keys::load() else {
@@ -908,7 +1127,7 @@ impl Host {
             state.last_error = None;
             return write_state(path, &state);
         };
-        let messages = match list_inbound(&base(), &keys, cfg, &watermark).await {
+        let messages = match list_inbound(&base(), &keys, &cfg, &watermark).await {
             Ok(messages) => messages,
             Err(fetch) => {
                 state.misses = state.misses.saturating_add(1);
@@ -962,6 +1181,14 @@ impl Host {
                 Inbound::Text(text) => {
                     if taken < MAX_TEXTS_PER_PASS {
                         taken += 1;
+                        if sent_at < state.started_at {
+                            // Older than the moment texting was switched on. The
+                            // window deliberately reaches back two minutes, so the
+                            // first poll after setup can turn up the conversation
+                            // from before it: that is history, not a request.
+                            push_bounded(&mut state.seen, handle, MAX_SEEN);
+                            continue;
+                        }
                         if sent_at.saturating_add(STALE_MS) < now() {
                             // Asleep, paused or local-only when it arrived: running
                             // it late at full access is worse than a short apology.
@@ -1002,16 +1229,16 @@ impl Host {
         write_state(path, &state)?;
         if stale && now().saturating_sub(state.offline_at) > STALE_MS {
             state.offline_at = now();
-            let _ = send_text(&base(), &keys, cfg, &owner, "I was offline, resend if you still want this.", &format!("apex-{}-offline-{}", safe_name(&assistant.id), state.offline_at)).await;
+            let _ = send_text(&base(), &keys, &cfg, &owner, "I was offline, resend if you still want this.", &format!("apex-{}-offline-{}", safe_name(&assistant.id), state.offline_at)).await;
             write_state(path, &state)?;
         }
         if media {
-            let _ = send_text(&base(), &keys, cfg, &owner, "Text only for now.", &format!("apex-{}-media-{}", safe_name(&assistant.id), now())).await;
+            let _ = send_text(&base(), &keys, &cfg, &owner, "Text only for now.", &format!("apex-{}-media-{}", safe_name(&assistant.id), now())).await;
         }
         if let Some(error) = refusal {
             // Never mark a refused text seen and say nothing: the phone would
             // just go quiet.
-            let _ = send_text(&base(), &keys, cfg, &owner, &format!("I couldn't take that: {error}"), &format!("apex-{}-refused-{}", safe_name(&assistant.id), now())).await;
+            let _ = send_text(&base(), &keys, &cfg, &owner, &format!("I couldn't take that: {error}"), &format!("apex-{}-refused-{}", safe_name(&assistant.id), now())).await;
             state.last_error = Some(error);
             write_state(path, &state)?;
         }
@@ -1032,7 +1259,12 @@ impl Host {
         let lock = self.sendblue_lock(&assistant.id);
         let _guard = lock.lock().await;
         let mut state = read_state(path);
-        let tracked = tracked(&assistant, &state);
+        // A delegated task lives in the host's ledger, so resolving its parent
+        // takes the ledger, not the assistant's own task list.
+        let tracked = tracked(&assistant, &state, |task_id| {
+            self.assistant_tasks.get(task_id).ok().flatten()
+                .and_then(|task| task.lineage.map(|lineage| lineage.source_event_id))
+        });
         if tracked.is_empty() {
             return Ok(());
         }
@@ -1048,15 +1280,22 @@ impl Host {
                 continue;
             }
             remaining = remaining.saturating_sub(1);
+            let parts = chunks(&text);
+            let tokens: Vec<String> = (0..parts.len()).map(|index| format!("{}#{index}", outgoing.id)).collect();
+            // A part recorded with no result means the last pass died mid-send.
+            // Sending the rest would deliver a reply with a hole in it, so the
+            // message is reported as unclear and left alone.
+            if tokens.iter().any(|token| state.attempted.iter().any(|tried| tried == token)) {
+                push_bounded(&mut state.unclear, outgoing.id.clone(), MAX_SENT);
+                state.last_error = Some("A reply was interrupted while it was being sent, so it may not have arrived. It is not sent again.".into());
+                write_state(path, &state)?;
+                continue;
+            }
             let mut failed = false;
-            for (index, part) in chunks(&text).into_iter().enumerate() {
-                let token = format!("{}#{index}", outgoing.id);
-                if state.attempted.iter().any(|tried| tried == &token) {
-                    continue;
-                }
+            for (index, part) in parts.into_iter().enumerate() {
                 // Recorded before the call: a crash or a timeout must not send
                 // the same words twice.
-                push_bounded(&mut state.attempted, token, MAX_ATTEMPTED);
+                push_bounded(&mut state.attempted, tokens[index].clone(), MAX_ATTEMPTED);
                 write_state(path, &state)?;
                 let key = format!("apex-{}-{}-{index}", safe_name(&assistant.id), safe_name(&outgoing.id));
                 if let Err(error) = send_text(&base(), &keys, &cfg, &cfg.owner_number, &part, &key).await {
@@ -1286,6 +1525,11 @@ mod tests {
         State { requests: vec![request.to_owned()], ..State::default() }
     }
 
+    /// No delegated tasks: most of these tests only have the assistant's own.
+    fn no_delegations(_: &str) -> Option<String> {
+        None
+    }
+
     #[test]
     fn only_the_phones_own_events_reply_back() {
         let from_phone = request_for("msg-1");
@@ -1307,7 +1551,7 @@ mod tests {
             ],
         );
         let state = state_owning(&from_phone);
-        let tracked = tracked(&assistant, &state);
+        let tracked = tracked(&assistant, &state, no_delegations);
         let queued: Vec<String> = pending(&assistant, &tracked, &state).into_iter().map(|out| out.id).collect();
         assert_eq!(queued, ["m-1", "m-3"]);
         // Already texted, or given up on, stays put.
@@ -1325,7 +1569,7 @@ mod tests {
             vec![],
             vec![message_from("m-1", "pe-1", "assistant", "On it.")],
         );
-        let tracked = tracked(&assistant, &state_owning(&from_phone));
+        let tracked = tracked(&assistant, &state_owning(&from_phone), no_delegations);
         assert_eq!(pending(&assistant, &tracked, &State::default()).len(), 1);
         // Every message here is stamped 0, so a bridge switched on now has
         // nothing of its own to text.
@@ -1345,7 +1589,7 @@ mod tests {
             vec![],
             vec![approval, other],
         );
-        let tracked = tracked(&assistant, &state_owning(&from_phone));
+        let tracked = tracked(&assistant, &state_owning(&from_phone), no_delegations);
         let queued = pending(&assistant, &tracked, &State::default());
         assert_eq!(queued.len(), 1, "{queued:?}");
         assert_eq!(queued[0].id, "m-9");
@@ -1370,7 +1614,7 @@ mod tests {
             vec![report],
         );
         let state = state_owning(&from_phone);
-        let tracked = tracked(&assistant, &state);
+        let tracked = tracked(&assistant, &state, no_delegations);
         assert!(tracked.contains("pe-2"));
         assert_eq!(pending(&assistant, &tracked, &State { started_at: 1, ..state }).len(), 1);
     }
@@ -1978,5 +2222,197 @@ mod tests {
         assert!(Arc::ptr_eq(&host.sendblue_lock("a"), &host.sendblue_lock("a")));
         assert!(!Arc::ptr_eq(&host.sendblue_lock("a"), &host.sendblue_lock("b")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------- the second review pass
+
+    #[test]
+    fn a_delegated_report_finds_the_text_that_asked_for_it() {
+        let from_phone = request_for("msg-11");
+        let mut report = message_from("m-r", "pe-2", "assistant", "The worker fixed the build.");
+        report.kind = "result".into();
+        report.task_id = Some("task-x".into());
+        report.at = 1;
+        let assistant = assistant_with(
+            vec![
+                event("pe-1", &from_phone, EventSource::Human { text: "Fix the build".into(), view_context: None }),
+                event("pe-2", "internal:delegated-report:task-x:run-1", EventSource::Internal { what: "delegated-report:task-x:run-1".into() }),
+            ],
+            vec![],
+            vec![report],
+        );
+        // A delegated task lives in the host's ledger, not in `assistant.tasks`,
+        // so the id alone can never match there. The run id rides along with it.
+        let ledger = |task: &str| if task == "task-x" { Some("pe-1".to_owned()) } else { None };
+        let state = state_owning(&from_phone);
+        let ours = tracked(&assistant, &state, ledger);
+        assert!(ours.contains("pe-2"), "{ours:?}");
+        let queued = pending(&assistant, &ours, &state);
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert_eq!(queued[0].id, "m-r");
+        assert_eq!(queued[0].text, "The worker fixed the build.");
+        // And an unknown task is simply not ours.
+        assert!(!tracked(&assistant, &state, no_delegations).contains("pe-2"));
+    }
+
+    #[test]
+    fn a_result_or_an_approval_without_an_event_still_reaches_the_phone() {
+        let from_phone = request_for("msg-12");
+        let task: crate::personal::PersonalTask = serde_json::from_value(json!({
+            "id":"t-9","goal":"Clean up","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
+            "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"write","kind":"helper","runsDone":0,"receipts":[],"status":"done"
+        })).unwrap();
+        let approval: PersonalMessage = serde_json::from_value(json!({
+            "id":"m-a","role":"system","kind":"approval","text":"Run `rm -rf build`?","at":1,"taskId":"t-9"
+        })).unwrap();
+        let result: PersonalMessage = serde_json::from_value(json!({
+            "id":"m-r","role":"assistant","kind":"result","text":"Done.","at":2,"taskId":"t-9"
+        })).unwrap();
+        let assistant = assistant_with(
+            vec![event("pe-1", &from_phone, EventSource::Human { text: "Clean up".into(), view_context: None })],
+            vec![task],
+            vec![approval, result],
+        );
+        let tracked = tracked(&assistant, &state_owning(&from_phone), no_delegations);
+        let queued: Vec<String> = pending(&assistant, &tracked, &State::default()).into_iter().map(|out| out.text).collect();
+        assert_eq!(queued.len(), 2, "a command's result and its approval both need a carriage: {queued:?}");
+        assert_eq!(queued[0], "Waiting for your OK in Deck: Run `rm -rf build`?");
+        assert_eq!(queued[1], "Done.");
+    }
+
+    #[tokio::test]
+    async fn a_text_from_before_the_bridge_was_switched_on_never_runs() {
+        // The window reaches back two minutes, so a first poll after setup can
+        // see the conversation from before it. That is history, not a request.
+        let switched_on = now() - 60_000;
+        let mock = server(vec![reply(200, &[], listing(json!([
+            inbound_at("msg-before", "Delete the old builds", switched_on - 1),
+            inbound("msg-after", "Ship it"),
+        ]))) ]).await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+        fixture.set_state(&State { started_at: switched_on, ..fixture.state() });
+
+        fixture.host.personal_sendblue_pass().await;
+
+        let events = fixture.events();
+        assert_eq!(events.len(), 1, "only the text from after setup runs: {events:?}");
+        assert!(matches!(&events[0].source, EventSource::Human { text, .. } if text == "Ship it"));
+        assert!(fixture.state().seen.contains(&"msg-before".to_owned()), "and it is never looked at twice");
+        assert!(mock.posts().is_empty(), "history gets no reply at all: {:?}", mock.posts());
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn a_busy_window_is_paged_so_the_watermark_keeps_moving() {
+        let at = now();
+        let first = json!({
+            "status": "OK",
+            "data": [inbound_at("msg-1", "one", at), inbound_at("msg-2", "two", at + 1)],
+            "pagination": { "hasMore": true, "total": 3 }
+        }).to_string();
+        let second = json!({
+            "status": "OK",
+            "data": [inbound_at("msg-3", "three", at + 2)],
+            "pagination": { "hasMore": false, "total": 3 }
+        }).to_string();
+        let mock = server(vec![reply(200, &[], first), reply(200, &[], second)]).await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+
+        fixture.host.personal_sendblue_pass().await;
+
+        let asked: Vec<String> = fixture.host.personal_get("a").unwrap().messages
+            .into_iter().filter(|message| message.role == "human").map(|message| message.text).collect();
+        assert_eq!(asked, ["one", "two", "three"], "oldest first, across both pages");
+        let gets = mock.gets();
+        assert_eq!(gets.len(), 2, "{gets:?}");
+        assert!(gets[1].path.contains("offset=2"), "{}", gets[1].path);
+        let watermark = fixture.state().watermark.expect("a watermark");
+        assert_eq!(millis(&watermark), Some(at + 2 - OVERLAP_MS), "the window follows the newest page, not the first");
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn a_half_sent_reply_is_reported_and_not_finished() {
+        let mock = server(vec![reply(200, &[], listing(json!([])))]).await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+        let request = request_for("msg-8");
+        fixture.host.personal_send_with_context("a", &request, "What broke?", None).unwrap();
+        fixture.set_state(&State { requests: vec![request], ..fixture.state() });
+        let event = fixture.events()[0].id.clone();
+        fixture.answer(&event, "The build failed.");
+        let said = fixture.host.personal_get("a").unwrap().messages.last().unwrap().id.clone();
+        // As if the last pass died after recording the part and before sending it.
+        fixture.set_state(&State { attempted: vec![format!("{said}#0")], ..fixture.state() });
+
+        fixture.host.personal_sendblue_pass().await;
+
+        assert!(mock.posts().is_empty(), "the rest of a broken reply is not sent: {:?}", mock.posts());
+        let state = fixture.state();
+        assert_eq!(state.unclear, [said], "reported as may not have arrived");
+        assert!(state.sent.is_empty(), "and never marked sent");
+        let status = fixture.host.personal_sendblue_status("a").unwrap();
+        assert_eq!(status.undelivered, 1);
+        drop(fixture);
+    }
+
+    #[test]
+    fn a_green_bubble_from_your_own_number_says_so() {
+        let note = ignored_note(&message(json!({ "service": "SMS" })), OWNER).expect("a note");
+        assert!(note.contains("SMS") && note.contains("iMessage"), "{note}");
+        let note = ignored_note(&message(json!({ "was_downgraded": true })), OWNER).expect("a note");
+        assert!(note.contains("SMS"), "{note}");
+        // Our own echo and a tapback are not worth a line in the panel.
+        assert!(ignored_note(&message(json!({ "is_outbound": true })), OWNER).is_none());
+    }
+
+    #[test]
+    fn tapbacks_with_no_verb_are_dropped_too() {
+        for tap in [
+            "Removed a heart from \u{201c}the deploy\u{201d}",
+            "Removed a like from \"delete the old builds\"",
+            "Removed an emoji from \"ship it\"",
+            "Reacted \u{1f389} to \"delete the old builds\"",
+        ] {
+            assert_eq!(classify(&message(json!({ "content": tap })), OWNER), Inbound::Drop, "{tap}");
+        }
+        // A sentence that happens to start the same way is still a sentence.
+        for words in ["Reacted badly to the alarm", "Removed the old build and restarted"] {
+            assert!(matches!(classify(&message(json!({ "content": words })), OWNER), Inbound::Text(_)), "{words}");
+        }
+    }
+
+    #[test]
+    fn an_empty_reaction_field_does_not_swallow_every_text() {
+        // Sendblue's own examples use "" for a field it has nothing for. Reading
+        // that as a reaction would drop every message the user sends.
+        let empty = message(json!({ "reaction_type": "", "reaction_target_message_handle": "" }));
+        assert_eq!(classify(&empty, OWNER), Inbound::Text("Hello".into()));
+        assert_eq!(classify(&message(json!({ "reaction_type": "love" })), OWNER), Inbound::Drop);
+    }
+
+    #[test]
+    fn filenames_and_code_are_left_alone() {
+        // `__init__` is a name, not bold, and `*.log` is not emphasis.
+        assert_eq!(plain_text("Check *.log and snake_case in __init__.py"), "Check *.log and snake_case in __init__.py");
+        assert_eq!(plain_text("Run `python __init__.py` next"), "Run python __init__.py next");
+        // Paired emphasis still goes.
+        assert_eq!(plain_text("a _really_ good idea"), "a really good idea");
+        assert_eq!(plain_text("**Done**."), "Done.");
+        assert_eq!(plain_text("2 * 3 * 4"), "2 * 3 * 4");
+        // A fence keeps its comment and its dash: they are code, not markdown.
+        let fenced = plain_text("```\n#!/bin/bash\n- not a bullet\n*x*\n```\nAfter");
+        assert!(fenced.contains("#!/bin/bash"), "{fenced}");
+        assert!(fenced.contains("- not a bullet"), "{fenced}");
+        assert!(fenced.contains("*x*"), "{fenced}");
+        assert!(fenced.ends_with("After"), "{fenced}");
+    }
+
+    #[test]
+    fn a_pause_is_written_once_not_every_pass() {
+        let mut state = State::default();
+        assert!(paused_change(&state, "Local-only mode is on.").is_some());
+        state.last_error = Some("Local-only mode is on.".into());
+        assert!(paused_change(&state, "Local-only mode is on.").is_none(), "the panel already says it");
+        assert!(paused_change(&state, "This assistant is paused.").is_some(), "a new reason is written");
     }
 }

@@ -175,12 +175,17 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
     const status = await lane.sendblue();
     if (connectorOwner.current === ownerKey) adoptSendblue(status);
   };
+  // The lane object is rebuilt on every render, so `lane.sendblue` is a new
+  // function each time: depending on it would clear the status, the note and the
+  // numbers being typed on every redraw. Hold the current one in a ref instead.
+  const sendblueCall = useRef(lane.sendblue);
+  sendblueCall.current = lane.sendblue;
   useEffect(() => {
-    if (panel !== 'connections' || !lane.sendblue) return;
+    if (panel !== 'connections' || !sendblueCall.current) return;
     let cancelled = false;
     setSendblueStatus(null);
     setSendblueNote('');
-    lane.sendblue().then(status => {
+    sendblueCall.current().then(status => {
       if (!cancelled && connectorOwner.current === ownerKey) {
         setSendblueStatus(status);
         setSendblueDraft({ sendblueNumber: status.sendblueNumber, ownerNumber: status.ownerNumber, enabled: status.enabled, notices: status.notices });
@@ -190,16 +195,20 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
     // answers all change while the panel is open, and none of them touch what
     // is being typed.
     const timer = window.setInterval(() => {
-      lane.sendblue!().then(status => {
+      sendblueCall.current?.().then(status => {
         if (!cancelled && connectorOwner.current === ownerKey) setSendblueStatus(status);
       }).catch(() => undefined);
     }, 5000);
     return () => { cancelled = true; window.clearInterval(timer); };
-  }, [panel, ownerKey, lane.sendblue]);
+  }, [panel, ownerKey]);
 
   const a = lane.assistant;
   const locked = busy || lane.offline;
   const now = Date.now();
+  // `pollingHere` is answered by whichever host replied, so it means "here" on
+  // that machine. The panel knows better: this line is answered here only when
+  // the assistant itself lives on this machine.
+  const sendblueHere = !!lane.localHostId && (lane.ref?.hostId ?? lane.assistant?.hostId) === lane.localHostId;
 
   const run = async (work: () => Promise<void>) => {
     const ticket = ++operation.current;
@@ -655,7 +664,7 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
           <>
             <p className="personal-panels-muted">
               {!sendblueStatus.configured ? 'No numbers saved yet.' : sendblueStatus.enabled ? 'Texting is on.' : 'Texting is off.'}{' '}
-              {sendblueStatus.hostId ? (sendblueStatus.pollingHere ? `Polling here on ${LOCAL_HOST_NAME}.` : 'Another machine answers this line.') : ''}
+              {sendblueStatus.hostId ? (sendblueHere ? `Polling here on ${LOCAL_HOST_NAME}.` : 'Another machine answers this line.') : ''}
               {sendblueStatus.lastPollAt ? ` Last check ${Math.max(0, Math.round((now - sendblueStatus.lastPollAt) / 1000))}s ago.` : ''}
             </p>
             {sendblueStatus.lastError && <p role="alert" className="personal-panels-alert">{sendblueStatus.lastError}</p>}
