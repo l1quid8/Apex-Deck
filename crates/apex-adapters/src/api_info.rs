@@ -148,48 +148,101 @@ fn link_media_siblings(models: &mut Vec<ApiModel>, items: &[Value]) {
     models.retain(|m| !animated.contains(&m.id));
 }
 
-/// Read one entry, trying the Venice shape first and then the OpenRouter,
-/// Groq and DeepSeek shapes.
+/// The kind an entry says it is, from either `type` (Venice, Together, etc.)
+/// or `kind` (OpenAI-compatible relays). An entry that says neither is text,
+/// matching the minimal OpenAI `/models` shape.
+fn entry_kind(item: &Value, spec: &Value) -> Option<ModelKind> {
+    let said = [item["type"].as_str(), item["kind"].as_str()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    match said.as_deref() {
+        None | Some("text" | "chat" | "completion" | "language" | "code" | "llm") => Some(ModelKind::Text),
+        Some("image" | "picture") => Some(ModelKind::Image),
+        // Clips made from words or a picture; Venice's upscalers and video
+        // editors mark `constraints.model_type` as something else and need a
+        // video to start from.
+        Some("video")
+            if matches!(
+                spec["constraints"]["model_type"].as_str(),
+                None | Some("text-to-video" | "image-to-video")
+            ) =>
+        {
+            Some(ModelKind::Video)
+        }
+        _ => None,
+    }
+}
+
+/// Read one entry across common OpenAI-compatible `/models` shapes:
+/// nested `model_spec` (Venice), top-level `capabilities`, OpenRouter,
+/// Together, Groq, DeepSeek, vLLM, and flat relay catalogs.
 fn parse_entry(item: &Value) -> Option<ApiModel> {
     let id = item["id"].as_str()?.to_string();
     let spec = &item["model_spec"];
-    let kind = match item["type"].as_str() {
-        None | Some("text") => ModelKind::Text,
-        Some("image") => ModelKind::Image,
-        // Only clips made from words or a picture; upscalers and the like
-        // need a video to start from.
-        Some("video") if matches!(spec["constraints"]["model_type"].as_str(), Some("text-to-video" | "image-to-video")) => ModelKind::Video,
-        _ => return None,
-    };
-    let capabilities = &spec["capabilities"];
-    let label = [spec["name"].as_str(), item["name"].as_str()]
+    let kind = entry_kind(item, spec)?;
+    let capabilities = if spec["capabilities"].is_object() { &spec["capabilities"] } else { &item["capabilities"] };
+    let label = [spec["name"].as_str(), item["name"].as_str(), item["display_name"].as_str()]
         .into_iter()
         .flatten()
         .map(str::trim)
         .find(|name| !name.is_empty() && *name != id)
         .map(str::to_string);
-    let efforts = if capabilities["supportsReasoningEffort"].as_bool() == Some(false) {
+    let effort_disabled = [
+        capabilities["supportsReasoningEffort"].as_bool(),
+        capabilities["supports_reasoning_effort"].as_bool(),
+        item["supports_reasoning_effort"].as_bool(),
+    ]
+    .into_iter()
+    .flatten()
+    .next() == Some(false);
+    let efforts = if effort_disabled {
         Some(Vec::new())
     } else {
-        // Venice lists the levels in its capabilities, DeepSeek under `effort`.
-        [&capabilities["reasoningEffortOptions"], &item["effort"]["supported_levels"]]
-            .into_iter()
-            .find_map(|levels| levels.as_array())
-            .and_then(|levels| levels.iter().map(Value::as_str).map(|level| level.map(str::to_string)).collect())
+        [
+            &capabilities["reasoningEffortOptions"],
+            &capabilities["reasoning_effort_options"],
+            &item["effort"]["supported_levels"],
+            &item["effort"]["levels"],
+            &item["reasoning_effort_options"],
+        ]
+        .into_iter()
+        .find_map(|levels| levels.as_array())
+        .and_then(|levels| {
+            levels
+                .iter()
+                .map(|level| level.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                .collect()
+        })
     };
     Some(ApiModel {
         id,
         label,
         efforts,
-        default_effort: [capabilities["defaultReasoningEffort"].as_str(), item["effort"]["default_level"].as_str()]
-            .into_iter()
-            .flatten()
-            .find(|s| !s.is_empty())
-            .map(str::to_string),
-        context_tokens: [item["context_length"].as_u64(), spec["availableContextTokens"].as_u64(), item["context_window"].as_u64()]
-            .into_iter()
-            .flatten()
-            .find(|tokens| *tokens > 0),
+        default_effort: [
+            capabilities["defaultReasoningEffort"].as_str(),
+            capabilities["default_reasoning_effort"].as_str(),
+            item["effort"]["default_level"].as_str(),
+            item["effort"]["default"].as_str(),
+            item["default_reasoning_effort"].as_str(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_string),
+        context_tokens: [
+            item["context_length"].as_u64(),
+            spec["availableContextTokens"].as_u64(),
+            item["context_window"].as_u64(),
+            item["max_context_length"].as_u64(),
+            item["max_model_len"].as_u64(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|tokens| *tokens > 0),
         price_in: venice_price(&spec["pricing"]["input"]).or_else(|| per_token_price(&item["pricing"]["prompt"])),
         price_cached_in: venice_price(&spec["pricing"]["cache_input"]).or_else(|| per_token_price(&item["pricing"]["input_cache_read"])),
         price_out: venice_price(&spec["pricing"]["output"]).or_else(|| per_token_price(&item["pricing"]["completion"])),
@@ -198,13 +251,32 @@ fn parse_entry(item: &Value) -> Option<ApiModel> {
             ModelKind::Image => Some(image_spec(spec)),
             ModelKind::Video => Some(video_spec(spec)),
         },
-        // Venice says so in its capabilities, OpenRouter in the parameters it takes.
-        image_input: capabilities["supportsVision"].as_bool().or_else(|| {
+        image_input: [
+            capabilities["supportsVision"].as_bool(),
+            capabilities["supports_vision"].as_bool(),
+            capabilities["vision"].as_bool(),
+            item["supports_vision"].as_bool(),
+        ]
+        .into_iter()
+        .flatten()
+        .next()
+        .or_else(|| {
             let inputs = item["architecture"]["input_modalities"].as_array().or_else(|| item["input_modalities"].as_array())?;
             if inputs.is_empty() || !inputs.iter().all(Value::is_string) { return None; }
             Some(inputs.iter().any(|input| input == "image"))
         }),
-        tools: capabilities["supportsFunctionCalling"].as_bool().or_else(|| {
+        tools: [
+            capabilities["supportsFunctionCalling"].as_bool(),
+            capabilities["supports_function_calling"].as_bool(),
+            capabilities["supports_tools"].as_bool(),
+            capabilities["tools"].as_bool(),
+            item["supports_tools"].as_bool(),
+            item["supports_function_calling"].as_bool(),
+        ]
+        .into_iter()
+        .flatten()
+        .next()
+        .or_else(|| {
             item["supported_parameters"].as_array().map(|params| params.iter().any(|p| p == "tools"))
         }),
         kind,
@@ -527,12 +599,101 @@ mod tests {
             { "id": "zeta" },
             { "object": "model" },
             { "id": "music-model", "type": "music" },
+            { "id": "speech-by-kind", "kind": "tts" },
+            { "id": "embed-by-type", "type": "embedding" },
             { "id": "upscaler", "type": "video", "model_spec": { "constraints": { "model_type": "video" } } },
             { "id": "alpha", "type": "text" },
             { "id": "alpha", "type": "text" }
         ] });
         let ids: Vec<String> = parse_models(&body).into_iter().map(|m| m.id).collect();
         assert_eq!(ids, ["alpha", "zeta"]);
+    }
+
+    #[test]
+    fn general_openai_compatible_shapes_parse_kind_efforts_and_capabilities() {
+        let body = json!({ "object": "list", "data": [
+            {
+                "id": "chat-relay",
+                "kind": "chat",
+                "name": "Chat Relay",
+                "context_length": 524288,
+                "supports_tools": true,
+                "supports_vision": true,
+                "effort": { "supported_levels": ["disabled", "adaptive", "enabled"], "default_level": "enabled" }
+            },
+            {
+                "id": "flat-caps",
+                "type": "Language",
+                "display_name": "Flat Caps",
+                "max_model_len": 131072,
+                "capabilities": {
+                    "vision": true,
+                    "tools": false,
+                    "reasoning_effort_options": ["low", "high"],
+                    "default_reasoning_effort": "high"
+                }
+            },
+            {
+                "id": "no-effort-flag",
+                "kind": "completion",
+                "max_context_length": 65536,
+                "supports_reasoning_effort": false,
+                "reasoning_effort_options": ["low"],
+                "supports_function_calling": true
+            },
+            {
+                "id": "relay-image",
+                "kind": "image",
+                "effort": { "supported_levels": [], "default_level": null }
+            },
+            {
+                "id": "relay-video",
+                "kind": "video",
+                "effort": { "supported_levels": [], "default_level": null }
+            },
+            { "id": "relay-tts", "kind": "tts" },
+            { "id": "together-code", "type": "code", "effort": { "levels": ["low", "max"], "default": "low" } }
+        ] });
+        let models = parse_models(&body);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["chat-relay", "flat-caps", "no-effort-flag", "relay-image", "relay-video", "together-code"]);
+
+        let chat = models.iter().find(|m| m.id == "chat-relay").unwrap();
+        assert_eq!(chat.kind, ModelKind::Text);
+        assert_eq!(chat.label.as_deref(), Some("Chat Relay"));
+        assert_eq!(chat.context_tokens, Some(524_288));
+        assert_eq!(chat.efforts.as_deref(), Some(&["disabled".to_string(), "adaptive".into(), "enabled".into()][..]));
+        assert_eq!(chat.default_effort.as_deref(), Some("enabled"));
+        assert_eq!(chat.tools, Some(true));
+        assert_eq!(chat.image_input, Some(true));
+
+        let flat = models.iter().find(|m| m.id == "flat-caps").unwrap();
+        assert_eq!(flat.kind, ModelKind::Text);
+        assert_eq!(flat.label.as_deref(), Some("Flat Caps"));
+        assert_eq!(flat.context_tokens, Some(131_072));
+        assert_eq!(flat.efforts.as_deref(), Some(&["low".to_string(), "high".into()][..]));
+        assert_eq!(flat.default_effort.as_deref(), Some("high"));
+        assert_eq!(flat.image_input, Some(true));
+        assert_eq!(flat.tools, Some(false));
+
+        let no_effort = models.iter().find(|m| m.id == "no-effort-flag").unwrap();
+        assert_eq!(no_effort.context_tokens, Some(65_536));
+        assert_eq!(no_effort.efforts, Some(Vec::new()));
+        assert_eq!(no_effort.tools, Some(true));
+
+        let image = models.iter().find(|m| m.id == "relay-image").unwrap();
+        assert_eq!(image.kind, ModelKind::Image);
+        assert_eq!(image.efforts, Some(Vec::new()));
+        assert!(image.media.is_some());
+
+        let video = models.iter().find(|m| m.id == "relay-video").unwrap();
+        assert_eq!(video.kind, ModelKind::Video);
+        assert!(video.media.is_some());
+
+        let code = models.iter().find(|m| m.id == "together-code").unwrap();
+        assert_eq!(code.kind, ModelKind::Text);
+        assert_eq!(code.efforts.as_deref(), Some(&["low".to_string(), "max".into()][..]));
+        assert_eq!(code.default_effort.as_deref(), Some("low"));
     }
 
     #[test]

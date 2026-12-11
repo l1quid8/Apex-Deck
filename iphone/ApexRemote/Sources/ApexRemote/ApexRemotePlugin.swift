@@ -26,6 +26,8 @@ final class EventSink {
     private var closing = Set<UInt64>()
     /// Handles whose "closed" was delivered: nothing more is.
     private var ended = Set<UInt64>()
+    /// Only if the bridge isn't Capacitor's own, which it always is.
+    private let fallback = DispatchQueue(label: "dev.apexdeck.remote.events")
 
     /// Forget every handle, once Rust has ended them all. Rust never reuses
     /// a handle number, so this only frees memory.
@@ -56,7 +58,18 @@ final class EventSink {
             lock.unlock()
             if drop { return }
         }
-        plugin?.notifyListeners("event", data: event)
+        // Never on the Rust thread that called us. Capacitor's listener list
+        // isn't thread-safe: it's changed on the bridge queue (addListener,
+        // removeListener), so it's read there too. And if Capacitor ever
+        // throws, an Objective-C exception crossing back into Rust aborts the
+        // app with no trace of the cause (TestFlight 1.1 (67), 2026-12-05);
+        // on this queue it's an ordinary crash report naming the exception.
+        // One serial queue keeps the events in order.
+        guard let plugin = plugin else { return }
+        let queue = (plugin.bridge as? CapacitorBridge)?.dispatchQueue ?? fallback
+        queue.async { [weak plugin] in
+            plugin?.notifyListeners("event", data: event)
+        }
     }
 }
 
