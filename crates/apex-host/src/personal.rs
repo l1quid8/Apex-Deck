@@ -570,6 +570,9 @@ pub struct PreparedPersonalReply {
     /// A job was asked for and nothing could start; tags the chat note.
     #[serde(default)]
     pub handoff_failed: bool,
+    /// This reply read thread or notebook text, so it is saved as outside.
+    #[serde(default)]
+    pub read_outside: bool,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1638,7 +1641,7 @@ pub(crate) mod tests {
     fn personal_api_omits_prepared_reply() {
         let cost = CostEntry { at: 0, purpose: "reply".into(), kind: "text".into(), source: CostSource::Reported, micros: Some(100), input_tokens: None, output_tokens: None, bytes_out: 10, endpoint: "test".into() };
         let prepared = PreparedPersonalReply {
-            reply: "Hello".into(), cost, step_count: None, next_steps: vec![], remember: vec![], forget: vec![], helpers: vec![], delegations: vec![], proposed_task: None, proposed_schedule: None, screen: false, outside: false, delegated_request_ids: vec![], handoff_failed: false,
+            reply: "Hello".into(), cost, step_count: None, next_steps: vec![], remember: vec![], forget: vec![], helpers: vec![], delegations: vec![], proposed_task: None, proposed_schedule: None, screen: false, outside: false, delegated_request_ids: vec![], handoff_failed: false, read_outside: false,
         };
         let event = PersonalEvent { id: "pe-1".into(), request_id: "req-1".into(), source: EventSource::Human { text: "Hi".into(), view_context: None }, received_at: 0, state: EventState::Done, attempts: 1, error: None, spend_approved: false, computer_started: false, admin_started:false, saved_reply: Some(prepared) };
         let assistant: PersonalAssistant = serde_json::from_value(serde_json::json!({"id":"a","name":"A","style":"","hostId":"h","profile":null,"allowedFolders":[],"paused":false,"revision":1,"createdAt":0,"counters":{"message":0,"event":0,"task":0,"decision":0},"messages":[],"events":[],"tasks":[]})).unwrap();

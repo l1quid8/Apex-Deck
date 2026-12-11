@@ -10,6 +10,8 @@ pub(super) const NEXT_STEPS_PROMPT: &str = "\nFor an ordinary chat reply, option
 pub(super) struct CompletedReply<'a> {
     pub(super) steps: Option<&'a ReplySteps>,
     pub(super) next_steps: Vec<String>,
+    /// This turn read thread or notebook text itself (not just older context).
+    pub(super) read_outside: bool,
 }
 
 pub(super) fn listen(

@@ -447,8 +447,10 @@ impl Host {
         mut request: TurnRequest,
         roots: Vec<std::path::PathBuf>,
         outside: bool,
-    ) -> Result<(ReasonOut, bool), String> {
-        let action_reply = |out| Ok((out, true));
+    ) -> Result<(ReasonOut, bool, bool), String> {
+        // (reply, an admin action ran, this turn read thread or notebook text)
+        let mut read_outside = false;
+        macro_rules! action_reply { ($out:expr) => { Ok(($out, true, read_outside)) } }
         let catalog = crate::personal_admin::admin_tool_schemas();
         let signatures: Vec<_> = catalog
             .iter()
@@ -471,7 +473,7 @@ impl Host {
                     // action in the final response.
                     response.text = json!({"reply":parse_reply(&response.text).reply}).to_string();
                 }
-                return Ok((response, step > 0));
+                return Ok((response, step > 0, read_outside));
             };
             let bytes =
                 request.system.len() + request.turns.iter().map(|t| t.content.len()).sum::<usize>();
@@ -498,10 +500,10 @@ impl Host {
             }
             let risk = tool_risk(&call.tool).ok_or("Unknown admin tool")?;
             if let Err(error) = crate::personal_admin::validate_call(&call) {
-                return action_reply(ReasonOut::text(format!("Invalid {} request: {error}", call.tool)));
+                return action_reply!(ReasonOut::text(format!("Invalid {} request: {error}", call.tool)));
             }
             if !a.admin_trust.allows(risk) {
-                return action_reply(ReasonOut::text(
+                return action_reply!(ReasonOut::text(
                     "The assistant’s current trust tier does not allow that action.",
                 ));
             }
@@ -550,9 +552,10 @@ impl Host {
                             elapsed_ms,
                         );
                         if step == 7 || !self.admit_model_call(owner, event_id, &profile, false)? {
-                            return action_reply(ReasonOut::text("The Host completed the requested action."));
+                            return action_reply!(ReasonOut::text("The Host completed the requested action."));
                         }
                         seen_outside |= call.tool == "app.thread.read";
+                        read_outside |= call.tool == "app.thread.read";
                         request.turns.push(apex_core::ViewTurn {
                             role: apex_core::Role::Assistant,
                             content: response.text,
@@ -589,7 +592,7 @@ impl Host {
                             status,
                             elapsed_ms,
                         );
-                        return action_reply(ReasonOut::text(reply_text));
+                        return action_reply!(ReasonOut::text(reply_text));
                     }
                     Err(error) if error == crate::personal_admin::ASSIGN_PROJECT => {
                         self.admin_assignment_offer(owner, event_id, &call.tool)?;
@@ -602,7 +605,7 @@ impl Host {
                             StepStatus::Failed,
                             elapsed_ms,
                         );
-                        return action_reply(ReasonOut::text(error));
+                        return action_reply!(ReasonOut::text(error));
                     }
                     Err(error) => {
                         report_admin_step(
@@ -614,18 +617,18 @@ impl Host {
                             StepStatus::Failed,
                             elapsed_ms,
                         );
-                        return action_reply(ReasonOut::text(error));
+                        return action_reply!(ReasonOut::text(error));
                     }
                 }
             }
             if risk != AdminToolRisk::Read {
                 if !crate::personal::permissions::full_access(&a) {
-                    return action_reply(ReasonOut::text(
+                    return action_reply!(ReasonOut::text(
                         "This action needs the assistant’s saved Full runtime access.",
                     ));
                 }
                 if seen_outside {
-                    return action_reply(ReasonOut::text(
+                    return action_reply!(ReasonOut::text(
                         "Blocked because untrusted content was read in this turn. Ask again directly to confirm.",
                     ));
                 }
@@ -638,7 +641,7 @@ impl Host {
                         .any(|k| !matches!(k.as_str(), "terminal" | "confirmSteer" | "preview"))
                 })
             {
-                return action_reply(ReasonOut::text(
+                return action_reply!(ReasonOut::text(
                     "Use the native settings control to change that preference.",
                 ));
             }
@@ -662,7 +665,7 @@ impl Host {
                     StepStatus::Failed,
                     elapsed_ms,
                 );
-                return action_reply(ReasonOut::text(result.receipt.summary));
+                return action_reply!(ReasonOut::text(result.receipt.summary));
             }
             let evidence = match call.tool.as_str() {
                 "app.agent.list" => {
@@ -689,14 +692,15 @@ impl Host {
             // The agent and schedule lists above expose typed catalog metadata.
             // Notebook text can contain outside instructions and keeps its provenance.
             seen_outside |= call.tool == "app.project.memory_list";
+            read_outside |= call.tool == "app.project.memory_list";
             if step == 7 {
-                return action_reply(ReasonOut::text(format!(
+                return action_reply!(ReasonOut::text(format!(
                     "Reached the action limit. Last action: {}",
                     result.receipt.summary
                 )));
             }
             if !self.admit_model_call(owner, event_id, &profile, false)? {
-                return action_reply(ReasonOut::text(format!(
+                return action_reply!(ReasonOut::text(format!(
                     "{}. A further model call needs approval.",
                     result.receipt.summary
                 )));
