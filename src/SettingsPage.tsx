@@ -23,6 +23,7 @@ import { LegacyImportPanel } from "./LegacyImportScreen";
 import { ModelGatewaySettings } from "./ModelGatewaySettings";
 import { gatewayOwner } from "./modelGateway";
 import { ModsSettings } from "./ModsSettings";
+import { ExtensionsToolsSettings } from "./ExtensionsToolsSettings";
 import { PhonesSettings } from "./PhonesSettings";
 import { PrintGrantSettings } from "./PrintGrantSettings";
 import { ComputerUseSettings } from "./ComputerUseSettings";
@@ -531,7 +532,10 @@ function GatewaySection({ backend, highlightId }: { backend: Backend; highlightI
 }
 
 function ExtensionsSection({ backend, highlightId }: { backend: Backend; highlightId: string | null }) {
-  return <div className={highlightId?.startsWith('extension') ? 'search-highlight' : ''} id="extension-list"><ModsSettings backend={backend} /></div>;
+  return <>
+    <div className={highlightId?.startsWith('extension') ? 'search-highlight' : ''} id="extension-list"><ModsSettings backend={backend} /></div>
+    <div className={highlightId==='extension-mcp' || highlightId==='extension-skills' ? 'search-highlight' : ''} id="extension-mcp"><ExtensionsToolsSettings backend={backend} /></div>
+  </>;
 }
 
 function DataSection({ backend }: { backend: Backend; settings: AppSettings; onChange: (s:AppSettings)=>void; onSection: (s:SettingsSection)=>void }) {

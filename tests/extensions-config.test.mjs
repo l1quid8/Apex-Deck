@@ -1,0 +1,141 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  claudeServers, codexBlock, codexServers, draftProblem, serverNameProblem, skillNameFromPath,
+  splitArgs, urlProblem, withClaudeServer, withCodexServer, withoutClaudeServer, withoutCodexServer,
+} from "../src/extensionsConfig.ts";
+
+const draft = { name: "probe", transport: "url", url: "https://example.com/mcp", program: "", args: "" };
+const local = { name: "probe", transport: "command", url: "", program: "/opt/homebrew/bin/npx", args: "-y some-mcp --fast" };
+
+test("arguments keep quoted runs together", () => {
+  assert.deepEqual(splitArgs("-y some-mcp"), ["-y", "some-mcp"]);
+  assert.deepEqual(splitArgs('--name "two words"  --flag'), ["--name", "two words", "--flag"]);
+  assert.deepEqual(splitArgs(""), []);
+  assert.deepEqual(splitArgs("   "), []);
+});
+
+test("a name is one the CLIs will accept, and an address is a whole one", () => {
+  assert.equal(serverNameProblem(""), "Give the server a name.");
+  assert.equal(serverNameProblem("my server"), "Name it with letters, digits, - and _, up to 64 characters, starting with a letter or digit.");
+  assert.equal(serverNameProblem("-leading"), "Name it with letters, digits, - and _, up to 64 characters, starting with a letter or digit.");
+  assert.equal(serverNameProblem("hyperliquid"), "");
+  assert.equal(urlProblem("example.com/mcp"), "Use the server's full http:// or https:// address.");
+  assert.equal(urlProblem("https://apex-terminal.xyz/mcp"), "");
+  assert.match(draftProblem({ ...local, program: "/usr/bin/env node" }), /arguments box/);
+  assert.equal(draftProblem(local), "");
+});
+
+test("Claude's servers are read as name and target, and bad JSON is named as the problem", () => {
+  const text = JSON.stringify({
+    mcpServers: {
+      remote: { type: "http", url: "https://apex-terminal.xyz/mcp" },
+      local: { command: "npx", args: ["-y", "mcp-remote"] },
+    },
+    projects: { "/work/app": { allowedTools: [] } },
+  });
+  assert.deepEqual(claudeServers(text).servers, [
+    { name: "local", kind: "command", target: "npx -y mcp-remote" },
+    { name: "remote", kind: "url", target: "https://apex-terminal.xyz/mcp" },
+  ]);
+  assert.equal(claudeServers("").servers.length, 0);
+  assert.match(claudeServers("{ not json").problem, /isn't valid JSON/);
+});
+
+test("adding a server to ~/.claude.json keeps everything else in the file", () => {
+  const before = `${JSON.stringify({ projects: { "/work/app": { allowedTools: ["Bash"] } } }, null, 2)}\n`;
+  const added = withClaudeServer(before, draft);
+  assert.ok("text" in added);
+  const doc = JSON.parse(added.text);
+  assert.deepEqual(doc.mcpServers, { probe: { type: "http", url: "https://example.com/mcp" } });
+  assert.deepEqual(doc.projects, { "/work/app": { allowedTools: ["Bash"] } });
+  assert.ok(added.text.endsWith("}\n"));
+
+  const localAdded = withClaudeServer(before, local);
+  assert.deepEqual(JSON.parse(localAdded.text).mcpServers.probe, { command: "/opt/homebrew/bin/npx", args: ["-y", "some-mcp", "--fast"] });
+});
+
+test("an existing name needs Replace, and a new server can be added to an empty file", () => {
+  const one = withClaudeServer("", draft).text;
+  assert.match(withClaudeServer(one, draft).problem, /already configured/);
+  const replaced = withClaudeServer(one, { ...draft, url: "https://other.example/mcp" }, { overwrite: true });
+  assert.equal(JSON.parse(replaced.text).mcpServers.probe.url, "https://other.example/mcp");
+  assert.match(withClaudeServer("{ broken", draft).problem, /isn't valid JSON/);
+});
+
+test("removing a server leaves the rest of the file alone", () => {
+  const text = withClaudeServer(JSON.stringify({ projects: { "/work": {} } }), draft).text;
+  const removed = withoutClaudeServer(text, "probe");
+  assert.deepEqual(JSON.parse(removed.text), { projects: { "/work": {} }, mcpServers: {} });
+  assert.match(withoutClaudeServer(removed.text, "probe").problem, /isn't in ~\/.claude.json/);
+});
+
+test("Codex's servers come from [mcp_servers.<name>] tables, sub-tables included", () => {
+  const text = [
+    'model = "gpt-5"',
+    "",
+    "[mcp_servers.web]",
+    'url = "https://mcp.example/mcp"',
+    "",
+    "[mcp_servers.web.env]",
+    'TOKEN = "secret"',
+    "",
+    "[mcp_servers.local]",
+    'command = "/opt/mcp/run"',
+    'args = ["--fast", "--quiet"]',
+    "",
+    "[projects.\"/work\"]",
+    'trust_level = "trusted"',
+    "",
+  ].join("\n");
+  assert.deepEqual(codexServers(text), [
+    { name: "web", kind: "url", target: "https://mcp.example/mcp" },
+    { name: "local", kind: "command", target: "/opt/mcp/run --fast --quiet" },
+  ]);
+});
+
+test("adding to config.toml writes the block codex mcp add would write", () => {
+  assert.equal(codexBlock(draft), '[mcp_servers.probe]\nurl = "https://example.com/mcp"\n');
+  assert.equal(codexBlock(local), '[mcp_servers.probe]\ncommand = "/opt/homebrew/bin/npx"\nargs = ["-y", "some-mcp", "--fast"]\n');
+
+  const before = 'model = "gpt-5"\n\n[projects."/work"]\ntrust_level = "trusted"\n';
+  const added = withCodexServer(before, draft);
+  assert.equal(added.text, `${before}\n[mcp_servers.probe]\nurl = "https://example.com/mcp"\n`);
+  assert.match(withCodexServer(added.text, draft).problem, /already configured in ~\/.codex\/config.toml/);
+
+  const replaced = withCodexServer(added.text, { ...draft, url: "https://other.example/mcp" }, { overwrite: true });
+  assert.equal(codexServers(replaced.text).length, 1);
+  assert.equal(codexServers(replaced.text)[0].target, "https://other.example/mcp");
+});
+
+test("removing a Codex server takes its env sub-table and nothing else", () => {
+  const text = [
+    'model = "gpt-5"',
+    "",
+    "[mcp_servers.web]",
+    'url = "https://mcp.example/mcp"',
+    "",
+    "[mcp_servers.web.env]",
+    'TOKEN = "secret"',
+    "",
+    "[mcp_servers.keep]",
+    'url = "https://keep.example/mcp"',
+    "",
+    "[projects.\"/work\"]",
+    'trust_level = "trusted"',
+    "",
+  ].join("\n");
+  const removed = withoutCodexServer(text, "web");
+  assert.equal(removed.text.includes("secret"), false);
+  assert.equal(removed.text.includes("mcp_servers.web"), false);
+  assert.equal(removed.text.includes("[mcp_servers.keep]"), true);
+  assert.equal(removed.text.includes('[projects."/work"]'), true);
+  assert.equal(removed.text.endsWith('trust_level = "trusted"\n'), true);
+  assert.match(withoutCodexServer(removed.text, "web").problem, /isn't in ~\/.codex\/config.toml/);
+});
+
+test("a skill folder's name is what the CLIs list it as", () => {
+  assert.equal(skillNameFromPath("/Users/tylercaldwell/code/superpowers/skills/brainstorming"), "brainstorming");
+  assert.equal(skillNameFromPath("/Users/x/my skill/"), "");
+  assert.equal(skillNameFromPath(""), "");
+});
