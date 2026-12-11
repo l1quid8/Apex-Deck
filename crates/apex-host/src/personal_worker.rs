@@ -1136,8 +1136,8 @@ impl Host {
         if wants_work && (human_turn || seen.any()) && !several {
             #[cfg(test)]
             tests::reply_boundary(self, assistant_id, event_id, "before-handoff-draft");
-            let proposal=reply.delegations.first().map(|d|crate::personal_handoff::resolve_proposal(Some(d.project.clone()),Some(d.destination.clone()),d.brief.clone(),d.mode))
-                .or_else(||reply.handoff_draft.as_ref().map(|d|crate::personal_handoff::resolve_proposal(d.project.clone(),d.destination.clone(),d.brief.clone(),d.mode)));
+            let proposal=reply.delegations.first().map(|d|crate::personal_handoff::resolve_proposal(Some(d.destination.clone()),d.brief.clone(),d.mode))
+                .or_else(||reply.handoff_draft.as_ref().map(|d|crate::personal_handoff::resolve_proposal(d.destination.clone(),d.brief.clone(),d.mode)));
             let resolution=self.resolve_personal_handoff(&initial,event_id,proposal,seen.any());
             next_steps.clear();
             reply.delegations.clear();reply.handoff_draft=None;reply.bad_delegations=0;
@@ -1177,12 +1177,16 @@ impl Host {
                 Ok(captured)=>captured,
                 Err(error)=>{refusals.push(error);continue;}
             };
-            // Alfred may name a worker by its display name; admission wants the id.
-            let mut destination=proposed.destination.clone();
-            if let Some(ids)=self.destination_worker_ids(&initial,&destination) {destination.workers=ids;}
+            let mode=human_request.map_or(proposed.mode,|text|crate::assistant_delegation::human_handoff_mode(text,proposed.mode));
+            // Several jobs at once get the single-job guards: your project, your
+            // agents, and agents that can run the mode. Ids replace names here.
+            let destination=match self.check_extra_delegation(&initial,event_id,&proposed.project,&proposed.destination,mode) {
+                Ok(destination)=>destination,
+                Err(error)=>{refusals.push(error);continue;}
+            };
             frozen.push(crate::personal::FrozenDelegation {
                 request_id:crate::assistant_delegation::delegation_request_id(&reference,&delegation_id),delegation_id,
-                brief:proposed.brief.clone(),destination,mode:human_request.map_or(proposed.mode,|text|crate::assistant_delegation::human_handoff_mode(text,proposed.mode)),
+                brief:proposed.brief.clone(),destination,mode,
                 review_criteria:proposed.review_criteria.clone(),project:proposed.project.clone(),
                 announcement_id:format!("ann-{event_id}:{index}"),
                 owner,revision,standing_allowed,human_confirmed:false,

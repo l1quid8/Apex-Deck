@@ -20,8 +20,9 @@ mod resolve;
 pub(crate) use resolve::HandoffResolution;
 
 /// What Alfred proposed, for `resolve_personal_handoff`.
-pub(crate) fn resolve_proposal(project: Option<ProjectRef>, destination: Option<TaskDestination>, brief: String, mode: crate::assistant_tasks::TaskMode) -> resolve::Proposal {
-    resolve::Proposal { project, destination, brief, mode }
+/// Alfred's proposed job. His project is never used: the human names it, or he asks.
+pub(crate) fn resolve_proposal(destination: Option<TaskDestination>, brief: String, mode: crate::assistant_tasks::TaskMode) -> resolve::Proposal {
+    resolve::Proposal { destination, brief, mode }
 }
 
 /// Which piece is still missing from a pending handoff.
@@ -915,8 +916,10 @@ impl crate::Host {
         let threads=rooms.iter().map(|r|ThreadChoice{id:r.thread.clone(),title:r.title.clone()}).collect();
         let selected=if draft.destination.as_ref().is_some_and(|d|!d.new_thread) {draft.destination.as_ref().and_then(|d|d.thread_id.as_ref())} else {None};
         let mut workers=Vec::<WorkerChoice>::new();
-        for room in rooms.iter().filter(|r|selected.is_none_or(|id|id==&r.thread)) {for (id,name) in &room.workers {if !workers.iter().any(|w|w.id==*id) {workers.push(WorkerChoice{id:id.clone(),name:name.clone()})}}}
-        if draft.destination.as_ref().is_some_and(|d|d.new_thread) && draft.project.as_ref().is_some_and(|p|self.checked_handoff_project(&assistant,p).is_ok()) {
+        let new_thread=draft.destination.as_ref().is_some_and(|d|d.new_thread);
+        // A new thread offers saved agents by their current names, never an old room's.
+        if !new_thread {for room in rooms.iter().filter(|r|selected.is_none_or(|id|id==&r.thread)) {for (id,name) in &room.workers {if !workers.iter().any(|w|w.id==*id) {workers.push(WorkerChoice{id:id.clone(),name:name.clone()})}}}}
+        if new_thread && draft.project.as_ref().is_some_and(|p|self.checked_handoff_project(&assistant,p).is_ok()) {
             for profile in self.saved_handoff_profiles()? {
                 if crate::personal_worker::endpoint_refusal(&assistant,&profile).is_none() && !workers.iter().any(|w|w.id==profile.id.as_str()) {workers.push(WorkerChoice{id:profile.id.to_string(),name:profile.display_name});}
             }

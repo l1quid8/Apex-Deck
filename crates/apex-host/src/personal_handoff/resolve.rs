@@ -14,7 +14,6 @@ use crate::personal_workspace::ProjectRef;
 
 /// What Alfred proposed, used only when no outside text was in his context.
 pub(crate) struct Proposal {
-    pub project: Option<ProjectRef>,
     pub destination: Option<TaskDestination>,
     pub brief: String,
     pub mode: TaskMode,
@@ -162,14 +161,8 @@ impl crate::Host {
         let mut project = intent::project_pick(&text, &choices.project_names()).and_then(|id| choices.project_by_id(&id))
             .or_else(|| match &named_thread { Some(ThreadPick::Existing(id)) => choices.thread(id).map(|t| t.0.clone()), _ => None })
             .or_else(|| focused.as_deref().and_then(|id| choices.thread(id)).map(|t| t.0.clone()))
-            .or_else(|| (choices.projects.len() == 1).then(|| choices.projects[0].0.clone()))
-            // Alfred's project only when you named it in one of your recent messages.
-            .or_else(|| clean.as_ref().and_then(|p| p.project.clone()).filter(|p| {
-                let names = choices.project_names().into_iter().filter(|n| n.id == p.workspace_id).collect::<Vec<_>>();
-                choices.projects.iter().any(|(known, _)| known == p) && (confirm_required || assistant.messages.iter().rev()
-                    .filter(|m| m.role == "human" && m.legacy.is_none() && m.outside.is_none()).take(6)
-                    .any(|m| intent::project_pick(&m.text, &names).is_some() || intent::bare_choice(&m.text, &names).is_some()))
-            }));
+            // Alfred never picks the project: with several and none named, he asks.
+            .or_else(|| (choices.projects.len() == 1).then(|| choices.projects[0].0.clone()));
         if project.as_ref().is_some_and(|p| self.checked_handoff_project(assistant, p).is_err()) {
             project = None;
         }
@@ -247,16 +240,54 @@ impl crate::Host {
         }
     }
 
+    /// One of several jobs Alfred proposed from one clean message, held to the
+    /// same rules as a single job: you named its project (or there is only
+    /// one), it uses only agents you named (when you named any), and every
+    /// agent in its thread can run the mode. Returns the destination with ids.
+    pub(crate) fn check_extra_delegation(&self, assistant: &PersonalAssistant, event_id: &str, project: &ProjectRef, destination: &TaskDestination, mode: TaskMode) -> Result<TaskDestination, String> {
+        let (text, _) = Self::handoff_human_text(assistant, event_id)?;
+        let choices = self.handoff_choices(assistant)?;
+        let label = choices.project_label(project);
+        let names = choices.project_names().into_iter().filter(|n| n.id == project.workspace_id).collect::<Vec<_>>();
+        let only = choices.projects.len() == 1 && choices.projects[0].0 == *project;
+        let thread_named = destination.thread_id.as_ref().is_some_and(|id| intent::thread_pick(&text, &choices.threads_in(Some(project))) == Some(ThreadPick::Existing(id.clone())));
+        if !choices.projects.iter().any(|(p, _)| p == project) || !(only || thread_named || intent::project_pick(&text, &names).is_some()) {
+            return Err(format!("you didn't name {label} for one of the jobs, so I didn't start it."));
+        }
+        let mut destination = destination.clone();
+        if !destination.workers.is_empty() {
+            let all = choices.agent_names().into_iter().map(|n| super::WorkerChoice { id: n.id, name: n.name }).collect::<Vec<_>>();
+            destination.workers = super::resolve_worker_words(&all, &destination.workers).ok_or("I couldn't tell which agents one of the jobs was for.")?;
+        }
+        let asked = intent::named_workers(&text, &choices.agent_names(), false);
+        if let Some(extra) = destination.workers.iter().find(|id| !asked.is_empty() && !asked.contains(id)) {
+            return Err(format!("one of the jobs used {}, who you didn't name.", choices.name(extra)));
+        }
+        if mode == TaskMode::Isolated {
+            let present = match destination.thread_id.as_deref() {
+                Some(id) => self.store().room(id).ok().flatten().map(|r| r.snapshot.participants).unwrap_or_default(),
+                None => destination.workers.iter().filter_map(|id| choices.profile(id).cloned()).collect(),
+            };
+            let blocked = present.iter().filter(|p| !crate::assistant_isolation::isolated_capable(p)).map(|p| choices.name(p.id.as_str())).collect::<Vec<_>>();
+            if !blocked.is_empty() {
+                return Err(format!("{} can't work in a separate copy of {label}.", join_names(&blocked, "and")));
+            }
+        }
+        Ok(destination)
+    }
+
     /// The one-line plan, written here from saved names only.
+    /// `starting` sentences go in the chat (bold title); the card's plan is plain text.
     fn handoff_plan(choices: &Choices, draft: &PendingHandoff, starting: bool) -> String {
         let destination = draft.destination.as_ref();
         let team = join_names(&destination.map(|d| d.workers.iter().map(|id| choices.name(id)).collect::<Vec<_>>()).unwrap_or_default(), "+");
         let project = draft.project.as_ref().map(|p| choices.project_label(p)).unwrap_or_default();
-        let place = match destination {
-            Some(d) if d.new_thread => format!("**{}**", d.new_thread_title.clone().unwrap_or_default()),
-            Some(d) => format!("**{}**", d.thread_id.as_deref().and_then(|id| choices.thread(id)).map(|t| t.2.clone()).unwrap_or_default()),
+        let title = match destination {
+            Some(d) if d.new_thread => d.new_thread_title.clone().unwrap_or_default(),
+            Some(d) => d.thread_id.as_deref().and_then(|id| choices.thread(id)).map(|t| t.2.clone()).unwrap_or_default(),
             None => String::new(),
         };
+        let place = if starting { format!("**{title}**") } else { title };
         let access = if draft.mode == TaskMode::ReadOnly { "read-only" } else { "can edit files" };
         let verb = match (starting, destination.is_some_and(|d| d.new_thread)) {
             (true, true) => "Starting",
@@ -280,6 +311,11 @@ impl crate::Host {
         };
         let label = choices.project_label(&project);
         let threads = choices.threads_in(Some(&project));
+        // A project with no threads yet can only take a new one; agents named so far come along.
+        if threads.is_empty() && draft.destination.as_ref().is_none_or(|d| !d.new_thread && d.thread_id.is_none()) {
+            let workers = draft.destination.take().map(|d| d.workers).unwrap_or_default();
+            draft.destination = Some(TaskDestination { thread_id: None, workers, new_thread: true, new_thread_title: intent::new_title(&draft.original_request).or_else(|| intent::topic_title(&draft.original_request)) });
+        }
         let Some(mut destination) = draft.destination.clone().filter(|d| d.new_thread || d.thread_id.is_some()) else {
             draft.missing = HandoffSlot::Thread;
             let recent = threads.iter().rev().take(2).map(|t| t.name.clone()).collect::<Vec<_>>();
@@ -293,12 +329,19 @@ impl crate::Host {
         }
         // Existing thread: the job runs with that thread's participants.
         let room = destination.thread_id.as_deref().and_then(|id| choices.thread(id)).cloned();
+        // An agent you named that can't come along is said out loud, and the
+        // rest waits for Start instead of starting without them.
+        let mut excluded = String::new();
         if let Some((_, _, title, members)) = &room {
             let outsiders = destination.workers.iter().filter(|id| !members.contains(id)).map(|id| choices.name(id)).collect::<Vec<_>>();
             destination.workers.retain(|id| members.contains(id));
             let eligible = members.iter().filter(|id| choices.profile(id).is_none_or(crate::assistant_service::task_worker_eligible)).cloned().collect::<Vec<_>>();
             if destination.workers.is_empty() && outsiders.is_empty() && eligible.len() == 1 {
                 destination.workers = eligible.clone();
+            }
+            if !outsiders.is_empty() && !destination.workers.is_empty() {
+                excluded = format!("{} isn't in {title}", join_names(&outsiders, "and"));
+                draft.confirm_required = true;
             }
             if destination.workers.is_empty() {
                 draft.destination = Some(destination);
@@ -319,6 +362,10 @@ impl crate::Host {
                     return Settled::Refuse("I didn't start anything: you have no saved agents I can put in a new thread. Add an agent first, or add the job to an existing thread.".into());
                 }
                 return Settled::Wait(draft, format!("{} isn't one of your saved agents, so it can't join a new thread. Who should take it: {}?", join_names(&unsaved, "and"), join_names(&names, "or")));
+            }
+            if !unsaved.is_empty() {
+                excluded = format!("{} isn't one of your saved agents, so it can't join a new thread", join_names(&unsaved, "and"));
+                draft.confirm_required = true;
             }
         }
         if room.is_none() && destination.workers.is_empty() {
@@ -376,7 +423,8 @@ impl crate::Host {
             draft.missing = HandoffSlot::Confirm;
             let plan = Self::handoff_plan(choices, &draft, false);
             draft.plan = Some(plan.clone());
-            return Settled::Wait(draft, format!("{plan}. Tap Start or say go."));
+            let lead = if excluded.is_empty() { String::new() } else { format!("{excluded}. ") };
+            return Settled::Wait(draft, format!("{lead}{plan}. Tap Start or say go."));
         }
         Settled::Start(draft)
     }
@@ -388,7 +436,10 @@ impl crate::Host {
         let [draft] = assistant.pending_handoffs.as_slice() else { return Ok(None) };
         let choices = self.handoff_choices(assistant)?;
         if draft.missing == HandoffSlot::Confirm && intent::confirms(text) {
-            return self.start_handoff_draft(assistant, &choices, draft.clone()).map(Some);
+            return match self.recheck_confirmed(&assistant.id, &choices, draft)? {
+                Ok(ready) => self.start_handoff_draft(assistant, &choices, ready).map(Some),
+                Err(why) => Ok(Some(why)),
+            };
         }
         let mut next = draft.clone();
         let mut changed = false;
@@ -396,7 +447,9 @@ impl crate::Host {
             .or_else(|| (draft.missing == HandoffSlot::Project).then(|| intent::bare_choice(text, &choices.project_names())).flatten())
             .and_then(|id| choices.project_by_id(&id)).filter(|p| next.project.as_ref() != Some(p)) {
             next.project = Some(project);
-            next.destination = next.destination.filter(|d| d.new_thread).map(|d| TaskDestination { thread_id: None, ..d });
+            // A thread from another project no longer applies; the agents you named still do.
+            next.destination = next.destination.map(|d| if d.new_thread { TaskDestination { thread_id: None, ..d } }
+                else { TaskDestination { thread_id: None, workers: d.workers, new_thread: false, new_thread_title: None } });
             changed = true;
         }
         let threads = choices.threads_in(next.project.as_ref());
@@ -422,20 +475,22 @@ impl crate::Host {
             next.mode = capped;
             changed = true;
         }
-        // "What should I call it?" accepts a bare name ("bug #4").
-        let naming = draft.missing == HandoffSlot::Thread && draft.destination.as_ref().is_some_and(|d| d.new_thread && d.new_thread_title.is_none());
-        if naming && !changed && !intent::clearly_not_work(text) && text.trim().chars().count() <= 100 && !text.contains('\n') {
-            if let Some(destination) = next.destination.as_mut() {
-                destination.new_thread_title = Some(text.trim().trim_end_matches(['.', '!']).trim_matches(['"', '\'', '“', '”']).to_owned());
-                changed = true;
-            }
-        }
         let bare = matches!(draft.missing, HandoffSlot::Workers | HandoffSlot::Confirm);
         let named = intent::named_workers(text, &choices.agent_names(), bare);
         if !named.is_empty() {
             let destination = next.destination.get_or_insert(TaskDestination { thread_id: None, workers: vec![], new_thread: false, new_thread_title: None });
             destination.workers = named;
             changed = true;
+        }
+        // "What should I call it?" accepts a bare name ("bug #4"), but never a
+        // yes, an agent change or a new request.
+        let naming = draft.missing == HandoffSlot::Thread && draft.destination.as_ref().is_some_and(|d| d.new_thread && d.new_thread_title.is_none());
+        if naming && !changed && !intent::clearly_not_work(text) && !intent::requests_work(text) && !intent::confirms(text)
+            && text.trim().chars().count() <= 100 && !text.contains('\n') {
+            if let Some(destination) = next.destination.as_mut() {
+                destination.new_thread_title = Some(text.trim().trim_end_matches(['.', '!']).trim_matches(['"', '\'', '“', '”']).to_owned());
+                changed = true;
+            }
         }
         if !changed {
             return Ok(None);
@@ -489,6 +544,24 @@ impl crate::Host {
         }
     }
 
+    /// Re-check a plan the human just confirmed (tap or "yes"): an agent,
+    /// thread or project may have changed since it was shown. The inner `Err`
+    /// is the reply to give when it changed or can no longer start.
+    fn recheck_confirmed(&self, assistant_id: &str, choices: &Choices, draft: &PendingHandoff) -> Result<Result<PendingHandoff, String>, String> {
+        let ready = match self.settle_handoff(choices, draft.clone()) {
+            Settled::Start(ready) | Settled::Wait(ready, _) => ready,
+            Settled::Refuse(why) => {
+                self.replace_handoff_draft(assistant_id, draft, None)?;
+                return Ok(Err(why));
+            }
+        };
+        if ready.missing != HandoffSlot::Confirm || ready.destination != draft.destination || ready.project != draft.project || ready.mode != draft.mode {
+            self.replace_handoff_draft(assistant_id, draft, Some(PendingHandoff { revision: draft.revision + 1, ..ready }))?;
+            return Ok(Err("Something changed since that plan was shown. Look at the newest plan.".into()));
+        }
+        Ok(Ok(draft.clone()))
+    }
+
     /// A tap on Start or Cancel from the app. Returns the started task id.
     pub(crate) fn personal_handoff_tap(self: &std::sync::Arc<Self>, assistant_id: &str, draft_id: &str, expected_revision: u64, start: bool) -> Result<Option<String>, String> {
         let assistant = self.personal_get(assistant_id)?;
@@ -501,18 +574,7 @@ impl crate::Host {
         }
         if draft.missing != HandoffSlot::Confirm { return Err("That handoff still needs an answer in the chat.".into()) }
         let choices = self.handoff_choices(&assistant)?;
-        // Re-check at tap time: an agent or project may have changed since.
-        let ready = match self.settle_handoff(&choices, draft.clone()) {
-            Settled::Start(ready) | Settled::Wait(ready, _) => ready,
-            Settled::Refuse(why) => {
-                self.replace_handoff_draft(assistant_id, &draft, None)?;
-                return Err(why);
-            }
-        };
-        if ready.missing != HandoffSlot::Confirm || ready.destination != draft.destination || ready.project != draft.project || ready.mode != draft.mode {
-            self.replace_handoff_draft(assistant_id, &draft, Some(PendingHandoff { revision: draft.revision + 1, ..ready }))?;
-            return Err("Something changed since that plan was shown. Look at the newest plan.".into());
-        }
+        self.recheck_confirmed(assistant_id, &choices, &draft)??;
         let (Some(project), Some(destination)) = (draft.project.clone(), draft.destination.clone()) else { return Err("That handoff isn't ready yet.".into()) };
         let sentence = Self::handoff_plan(&choices, &draft, true);
         self.replace_handoff_draft(assistant_id, &draft, None)?;

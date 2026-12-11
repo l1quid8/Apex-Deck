@@ -3202,7 +3202,7 @@ async fn a_fresh_human_handoff_after_an_old_report_requires_explicit_routing() {
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
     let planned=f.get().pending_handoffs[0].clone();
     assert_eq!(planned.missing,HandoffSlot::Confirm);
-    assert_eq!(planned.plan.as_deref(),Some("Add this to **Checkout fix** in slice with Jigga · read-only"));
+    assert_eq!(planned.plan.as_deref(),Some("Add this to Checkout fix in slice with Jigga · read-only"));
     assert_eq!(planned.brief,original,"the brief is still only the human's words");
     let receipt=f.host.personal_handoff_select_impl(HandoffSelectInput{assistant_id:f.id.clone(),request_id:"tap-start".into(),draft_id:planned.id.clone(),expected_draft_revision:planned.revision,slot:HandoffSlot::Confirm,selection:HandoffSelection::Confirm,owner:None}).unwrap();
     let task=f.host.assistant_tasks.get(receipt.task_id.as_deref().unwrap()).unwrap().unwrap();
@@ -4886,7 +4886,7 @@ async fn an_agent_that_cant_use_a_separate_copy_gets_one_suggestion_and_yes_star
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty(), "nothing starts until you say yes");
     let draft = f.get().pending_handoffs[0].clone();
     assert_eq!(draft.missing, crate::personal_handoff::HandoffSlot::Confirm);
-    assert_eq!(draft.plan.as_deref(), Some("Start **Bug #5** in slice with Opussy · can edit files"));
+    assert_eq!(draft.plan.as_deref(), Some("Start Bug #5 in slice with Opussy · can edit files"));
     f.host.personal_send(&f.id, "negron-yes", "yes").unwrap();
     f.drain(&fake.tools()).await;
     let tasks = f.host.assistant_tasks.list(None).unwrap();
@@ -4905,7 +4905,7 @@ async fn naming_another_agent_answers_the_suggestion() {
     f.drain(&fake.tools()).await;
     // A name changes the plan; it still waits for yes because a swap was offered.
     let draft = f.get().pending_handoffs[0].clone();
-    assert_eq!(draft.plan.as_deref(), Some("Start **Bug #5** in slice with Methos · can edit files"));
+    assert_eq!(draft.plan.as_deref(), Some("Start Bug #5 in slice with Methos · can edit files"));
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
 }
 
@@ -4932,4 +4932,104 @@ async fn one_question_in_words_then_the_answer_starts_it_and_keeps_no_file_chang
     assert_eq!(tasks[0].workers, vec!["jigga"]);
     assert_eq!(tasks[0].mode, crate::assistant_tasks::TaskMode::ReadOnly, "the cap from the first message survives the follow-up");
     assert_eq!(tasks[0].destination.as_ref().unwrap().new_thread_title.as_deref(), Some("bug #5"));
+}
+
+/// A second assigned project, "hem", with no threads yet.
+fn second_project(f: &Fixture) -> crate::personal_workspace::ProjectRef {
+    let cwd = f.root.join("hem");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap().to_string_lossy().into_owned();
+    let mut session = f.host.store().session().unwrap().unwrap();
+    session["workspaces"].as_array_mut().unwrap().push(serde_json::json!({"id":"w2","path":cwd}));
+    f.host.store().save_session(&session).unwrap();
+    let project = crate::personal_workspace::ProjectRef { host_id: "vps-test".into(), workspace_id: "w2".into(), cwd };
+    f.host.change_assistant(&f.id, |a| {
+        a.allowed_folders.push(project.cwd.clone());
+        let binding = crate::personal_workspace::AssistantProjectBinding { project: project.clone(), ..a.projects[0].clone() };
+        a.projects.push(binding);
+        Ok(())
+    }).unwrap();
+    project
+}
+
+#[tokio::test]
+async fn answering_which_project_keeps_the_agent_you_named_and_alfred_never_picks_it() {
+    let f = Fixture::new(); phone_agents(&f); let hem = second_project(&f);
+    let fake = Fake::new(true);
+    // Alfred guesses hem; you never named a project, so he must ask.
+    alfred_says(&fake, serde_json::json!({"reply":"Sure.","delegations":[{"project":hem,"brief":"Previews","destination":{"threadId":null,"workers":["jigga"],"newThread":true,"newThreadTitle":"Previews"},"mode":"isolated"}]}));
+    f.host.personal_send(&f.id, "which-project", "get opussy on the attachment previews").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(last_reply(&f), "Which project: slice or hem?");
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    f.host.personal_send(&f.id, "which-project-answer", "hem").unwrap();
+    f.drain(&fake.tools()).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1, "{:?}", f.get().messages.iter().map(|m| &m.text).collect::<Vec<_>>());
+    assert_eq!(tasks[0].workers, vec!["jigga"], "Opussy survives the project answer");
+}
+
+#[tokio::test]
+async fn a_title_question_never_takes_yes_an_agent_change_or_a_new_request_as_the_title() {
+    let f = Fixture::new(); let project = phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"reply":"Which title?","handoffDraft":{"brief":"Start a thread","project":project,"destination":{"threadId":null,"workers":["jigga"],"newThread":true},"mode":"isolated"}}));
+    f.host.personal_send(&f.id, "title-a", "Lets start a new thread with opussy").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(last_reply(&f), "What should I call the new thread?");
+    let a = f.get();
+    for text in ["yes", "fix the login bug instead"] {
+        assert_eq!(f.host.personal_handoff_follow_up(&a, "title-x", text).unwrap(), None, "{text} goes to Alfred");
+    }
+    assert_eq!(f.host.personal_handoff_follow_up(&a, "title-y", "use Methos").unwrap().as_deref(), Some("What should I call the new thread?"));
+    let draft = f.get().pending_handoffs[0].clone();
+    let destination = draft.destination.unwrap();
+    assert_eq!(destination.workers, vec!["mythos"]);
+    assert_eq!(destination.new_thread_title, None);
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn yes_rechecks_the_plan_like_a_tap() {
+    let f = Fixture::new(); let project = phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"reply":"On it.","delegations":[{"project":project,"brief":"Fix bug 5","destination":{"threadId":null,"workers":["forge"],"newThread":true,"newThreadTitle":"Bug #5"},"mode":"isolated"}]}));
+    f.host.personal_send(&f.id, "drift", "put negron on bug #5 in a new thread").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(f.get().pending_handoffs[0].plan.as_deref(), Some("Start Bug #5 in slice with Opussy · can edit files"));
+    // Opussy moves to Gemini after the plan was shown.
+    let mut session = f.host.store().session().unwrap().unwrap();
+    session["profiles"][0]["backend"] = serde_json::json!({"kind":"agent","tool":"gemini"});
+    f.host.store().save_session(&session).unwrap();
+    let reply = f.host.personal_handoff_follow_up(&f.get(), "drift-yes", "yes").unwrap();
+    assert_eq!(reply.as_deref(), Some("Something changed since that plan was shown. Look at the newest plan."));
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_agent_you_named_who_cant_come_is_said_and_the_rest_waits_for_start() {
+    let f = Fixture::new(); phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"reply":"Sure.","handoffDraft":{"brief":"Look","destination":{"threadId":THREAD,"workers":["jigga"],"newThread":false},"mode":"read_only"}}));
+    f.host.personal_send(&f.id, "outsider", "get opussy and methos on it in checkout fix, no file changes").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(last_reply(&f), "Methos isn't in Checkout fix. Add this to Checkout fix in slice with Opussy · read-only. Tap Start or say go.");
+    assert_eq!(f.get().pending_handoffs[0].missing, crate::personal_handoff::HandoffSlot::Confirm);
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn several_jobs_at_once_keep_the_single_job_guards() {
+    let f = Fixture::new(); let project = phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"reply":"Both started.","delegations":[
+        {"project":project,"brief":"Fix bug 5","destination":{"threadId":null,"workers":["jigga"],"newThread":true,"newThreadTitle":"Bug #5"},"mode":"isolated"},
+        {"project":project,"brief":"Fix bug 6","destination":{"threadId":null,"workers":["forge"],"newThread":true,"newThreadTitle":"Bug #6"},"mode":"isolated"},
+    ]}));
+    f.host.personal_send(&f.id, "several", "have opussy fix bug 5 and methos fix bug 6 in new threads").unwrap();
+    f.drain(&fake.tools()).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1, "{:?}", f.get().messages.iter().map(|m| &m.text).collect::<Vec<_>>());
+    assert_eq!(tasks[0].workers, vec!["jigga"]);
+    assert!(last_reply(&f).contains("one of the jobs used Negron, who you didn't name."), "{}", last_reply(&f));
 }

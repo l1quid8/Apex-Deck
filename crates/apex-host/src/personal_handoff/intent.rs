@@ -31,6 +31,14 @@ const FRAMES: &[&str] = &[
     "please ", "ok ", "okay ", "so ", "and ", "now ", "then ",
 ];
 
+/// Frames that say the human wants something. Only these let a bare noun
+/// phrase ("we need a new dev reload") count as work; a discourse lead-in
+/// like "so a quick note…" or "ok a couple thoughts" does not.
+const DESIRE: &[&str] = &[
+    "i think we need to ", "i think we need ", "i think we should ", "we need to ", "we need ", "we should ",
+    "i want ", "i'd like ", "i would like ",
+];
+
 /// Openers that make the message a question, a quote, a negation or a status
 /// ask. These never start work, however the rest reads.
 const NOT_WORK: &[&str] = &[
@@ -77,9 +85,9 @@ fn framed_work(text: &str) -> bool {
         return false;
     }
     let mut framed = false;
-    while let Some(next) = FRAMES.iter().find_map(|p| rest.strip_prefix(p)) {
+    while let Some((frame, next)) = FRAMES.iter().find_map(|p| rest.strip_prefix(p).map(|n| (*p, n))) {
+        framed |= DESIRE.contains(&frame);
         rest = next.trim_start().to_owned();
-        framed = true;
         if NOT_WORK.iter().any(|p| rest.starts_with(p)) {
             return false;
         }
@@ -234,8 +242,12 @@ pub fn thread_pick(text: &str, threads: &[Named]) -> Option<ThreadPick> {
 pub fn new_title(text: &str) -> Option<String> {
     // ASCII lowercasing keeps byte offsets, so the title is cut from the text as typed.
     let lower = text.to_ascii_lowercase();
+    // A cue counts only as a whole word: "renamed", "untitled" and
+    // "recalled" don't name a thread.
     let (at, cue) = ["call it ", "called ", "named ", "titled ", "name it ", "title it "]
-        .iter().filter_map(|cue| lower.find(cue).map(|at| (at, cue.len()))).min_by_key(|(at, _)| *at)?;
+        .iter().filter_map(|cue| lower.match_indices(cue).map(|(at, _)| at)
+            .find(|&at| !lower[..at].ends_with(|c: char| c.is_alphanumeric())).map(|at| (at, cue.len())))
+        .min_by_key(|(at, _)| *at)?;
     tidy_title(&text[at + cue..])
 }
 
@@ -340,9 +352,20 @@ mod tests {
             "Thanks", "Looks good", "Please give me a status update", "What's the latest on Bug #4?",
             "Why", "Yes", "have you fixed it?", "tell me what opussy did", "\"run the tests\" is what he said",
             "don't start anything", "is opussy still working?", "a new dev reload", "Call it bug#4",
+            // A discourse lead-in doesn't turn a bare noun phrase into work.
+            "So a quick note on bug #4", "Ok a couple thoughts", "And another thing, the PR looks close",
+            "Now an update on the build", "Okay a question", "Then a break",
         ] {
             assert!(!requests_work(text), "{text}");
         }
+    }
+
+    #[test]
+    fn title_cues_are_whole_words() {
+        assert_eq!(new_title("Fix the renamed migration in Checkout fix"), None);
+        assert_eq!(new_title("look at the untitled draft"), None);
+        assert_eq!(new_title("the recalled build, call it Bug #6"), Some("Bug #6".into()));
+        assert_eq!(new_title("a new thread named Bug #7"), Some("Bug #7".into()));
     }
 
     #[test]
