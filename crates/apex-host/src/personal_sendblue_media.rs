@@ -1,12 +1,14 @@
 //! Inbound media attachments for the Sendblue (iMessage) bridge.
 //!
 //! Downloads `media_url` attachments sent by the verified owner over iMessage,
-//! enforces SSRF / scheme / redirect / timeout / streaming-size limits, sniffs
-//! file format by magic bytes (never trusting URL extension or `Content-Type`
-//! alone), converts iPhone HEIC/HEIF photos to JPEG via `/usr/bin/sips` on
-//! macOS, saves supported files through `Host::save_attachment`, and formats
-//! the exact `Attached image:` / `Attached file:` markers the adapter and
-//! transcript layers expect.
+//! enforces SSRF / scheme / DNS-pinning / redirect / timeout / streaming-size
+//! limits, sniffs file format by magic bytes (never trusting URL extension or
+//! `Content-Type` alone), converts iPhone HEIC/HEIF photos to JPEG via
+//! `/usr/bin/sips` on macOS, saves images through `Host::save_attachment` as
+//! `Attached image: <path>` (matching `crates/apex-adapters/src/attachments.rs`),
+//! and inlines UTF-8 text files directly into the message with a byte cap.
+//! PDFs and binary/video/audio/vCard attachments reply `"Pictures and text
+//! files only for now."`
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -16,15 +18,18 @@ use crate::Host;
 
 /// Matches `crates/apex-adapters/src/attachments.rs::MAX` (20 MB).
 pub(crate) const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
-/// Cap for PDFs and plain-text / code / structured-text documents (10 MB).
-pub(crate) const MAX_DOC_BYTES: usize = 10 * 1024 * 1024;
+/// Wire download cap for UTF-8 plain-text / code / structured-text files (10 MB).
+/// Contents are capped to `MAX_INLINE_TEXT_BYTES` (and `MAX_TEXT_BYTES`) inline.
+pub(crate) const MAX_TEXT_FILE_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum inline bytes copied from an attached text file into the prompt.
+pub(crate) const MAX_INLINE_TEXT_BYTES: usize = 12 * 1024;
+const MIN_INLINE_TEXT_BUDGET: usize = 2 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(target_os = "macos")]
 const SIPS_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REDIRECTS: usize = 5;
 
-pub(crate) const UNSUPPORTED_MEDIA_NOTE: &str =
-    "I can handle images (PNG/JPEG/GIF/WebP/HEIC) and PDF/text files up to 20 MB for now.";
+pub(crate) const UNSUPPORTED_MEDIA_NOTE: &str = "Pictures and text files only for now.";
 pub(crate) const HEIC_UNAVAILABLE_NOTE: &str =
     "I couldn't convert that HEIC photo — please send it as PNG or JPEG.";
 
@@ -34,30 +39,25 @@ const SAFE_TEXT_EXTENSIONS: &[&str] = &[
     "swift", "kt", "java", "rb",
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MediaKind {
-    Image,
-    File,
-}
-
-impl MediaKind {
-    pub(crate) fn marker_prefix(self) -> &'static str {
-        match self {
-            MediaKind::Image => "Attached image: ",
-            MediaKind::File => "Attached file: ",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SavedMedia {
-    pub kind: MediaKind,
-    pub path: String,
+pub(crate) enum IngestedMedia {
+    /// Saved to the assistant's attachment folder and loaded by `attachments.rs`.
+    Image { path: String },
+    /// Put directly into the message text because `attachments.rs` only loads images.
+    InlineText {
+        filename: String,
+        content: String,
+        total_bytes: usize,
+    },
 }
 
-impl SavedMedia {
-    pub(crate) fn marker_line(&self) -> String {
-        format!("{}{}", self.kind.marker_prefix(), self.path)
+impl IngestedMedia {
+    /// Remove a saved image file if the assistant state changed while the lock
+    /// was dropped during download and the event is no longer enqueued.
+    pub(crate) fn cleanup_unsent(&self) {
+        if let IngestedMedia::Image { path } = self {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -65,7 +65,7 @@ impl SavedMedia {
 pub(crate) enum MediaError {
     /// Unsafe scheme, private/loopback/link-local host, or unsafe redirect target.
     UnsafeUrl(String),
-    ///Unsupported format (video, audio, vCard, unknown binary) or oversized payload.
+    /// Unsupported format (PDF, video, audio, vCard, unknown binary) or oversized payload.
     Unsupported,
     /// HEIC/HEIF conversion failed or is unavailable on this OS.
     HeicConversionFailed,
@@ -93,14 +93,12 @@ impl MediaError {
     pub(crate) fn skipped_note(&self) -> &'static str {
         match self {
             MediaError::Unsupported => {
-                "[Attachment skipped: only images (PNG/JPEG/GIF/WebP/HEIC up to 20 MB) and PDF/text files (up to 10 MB) are supported.]"
+                "[Attachment skipped: pictures and text files only for now.]"
             }
             MediaError::HeicConversionFailed => {
                 "[Attachment skipped: couldn't convert HEIC photo; please resend as PNG or JPEG.]"
             }
-            MediaError::UnsafeUrl(_) => {
-                "[Attachment skipped: media link failed safety checks.]"
-            }
+            MediaError::UnsafeUrl(_) => "[Attachment skipped: media link failed safety checks.]",
             MediaError::DownloadFailed(_) => {
                 "[Attachment skipped: download timed out or failed.]"
             }
@@ -108,10 +106,25 @@ impl MediaError {
     }
 }
 
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &text[..cut]
+}
+
 /// Combine optional caption text with an attachment marker or skipped-attachment
 /// note while respecting `max_bytes` (`MAX_TEXT_BYTES`). Never splits a UTF-8
 /// scalar value and never drops the trailing line when it fits on its own.
-pub(crate) fn combine_caption_and_line(caption: &str, line: &str, max_bytes: usize) -> Result<String, String> {
+pub(crate) fn combine_caption_and_line(
+    caption: &str,
+    line: &str,
+    max_bytes: usize,
+) -> Result<String, String> {
     let caption = caption.trim();
     let line = line.trim();
     if line.len() > max_bytes {
@@ -128,17 +141,81 @@ pub(crate) fn combine_caption_and_line(caption: &str, line: &str, max_bytes: usi
     if overhead >= max_bytes {
         return Ok(line.to_owned());
     }
-    let budget = max_bytes - overhead;
-    let cut = caption
-        .char_indices()
-        .take_while(|(at, ch)| *at + ch.len_utf8() <= budget)
-        .last()
-        .map(|(at, ch)| at + ch.len_utf8())
-        .unwrap_or(0);
-    if cut == 0 {
+    let cut = truncate_utf8(caption, max_bytes - overhead).trim_end();
+    if cut.is_empty() {
         return Ok(line.to_owned());
     }
-    Ok(format!("{}…\n{line}", caption[..cut].trim_end()))
+    Ok(format!("{cut}…\n{line}"))
+}
+
+/// Combine optional caption text with an ingested image marker or inline text
+/// file excerpt, keeping the whole payload within `max_bytes`.
+pub(crate) fn combine_caption_and_media(
+    caption: &str,
+    media: &IngestedMedia,
+    max_bytes: usize,
+) -> Result<String, String> {
+    match media {
+        IngestedMedia::Image { path } => {
+            combine_caption_and_line(caption, &format!("Attached image: {path}"), max_bytes)
+        }
+        IngestedMedia::InlineText {
+            filename,
+            content,
+            total_bytes,
+        } => format_inline_text(caption, filename, content, *total_bytes, max_bytes),
+    }
+}
+
+fn format_inline_text(
+    caption: &str,
+    filename: &str,
+    content: &str,
+    total_bytes: usize,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let caption = caption.trim();
+    let header = format!("Attached text file ({filename}):\n");
+    if header.len() + 16 > max_bytes {
+        return Err("Attached text header exceeds message size limit.".into());
+    }
+    let ellipsis = '…';
+    // Reserve space for at least `MIN_INLINE_TEXT_BUDGET` of the attached text
+    // when a long caption and a text file arrive together.
+    let caption_part = if caption.is_empty() {
+        String::new()
+    } else {
+        let reserve = (header.len() + MIN_INLINE_TEXT_BUDGET.min(content.len()) + 64).min(max_bytes / 2);
+        let max_caption = max_bytes.saturating_sub(reserve + 2);
+        if caption.len() <= max_caption {
+            format!("{caption}\n\n")
+        } else {
+            let cut = truncate_utf8(caption, max_caption.saturating_sub(ellipsis.len_utf8())).trim_end();
+            if cut.is_empty() {
+                String::new()
+            } else {
+                format!("{cut}…\n\n")
+            }
+        }
+    };
+
+    let remaining = max_bytes.saturating_sub(caption_part.len() + header.len());
+    let target_budget = remaining.min(MAX_INLINE_TEXT_BYTES);
+    let needs_truncation = content.len() > target_budget || total_bytes > content.len();
+    if !needs_truncation {
+        return Ok(format!("{caption_part}{header}{content}"));
+    }
+
+    // Reserve worst-case footer width first so appending the exact byte count never overflows `remaining`.
+    let worst_footer = format!("\n… [truncated at {total_bytes} of {total_bytes} bytes]");
+    if remaining <= worst_footer.len() {
+        return Err("Attached text file leaves no room within message size limit.".into());
+    }
+    let body_budget = (remaining - worst_footer.len()).min(MAX_INLINE_TEXT_BYTES);
+    let excerpt = truncate_utf8(content, body_budget).trim_end();
+    let shown = excerpt.len();
+    let footer = format!("\n… [truncated at {shown} of {total_bytes} bytes]");
+    Ok(format!("{caption_part}{header}{excerpt}{footer}"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,7 +276,8 @@ fn looks_like_image_prefix(bytes: &[u8]) -> bool {
 }
 
 fn known_binary_non_text(bytes: &[u8]) -> bool {
-    (bytes.len() >= 8 && &bytes[4..8] == b"ftyp")
+    bytes.starts_with(b"%PDF-")
+        || (bytes.len() >= 8 && &bytes[4..8] == b"ftyp")
         || bytes.starts_with(b"PK\x03\x04")
         || bytes.starts_with(&[0x1f, 0x8b])
         || bytes.starts_with(b"ID3")
@@ -215,13 +293,18 @@ fn known_binary_non_text(bytes: &[u8]) -> bool {
         || bytes.starts_with(b"\x00asm")
 }
 
-fn is_vcard_metadata(url_ext: Option<&str>, content_type: Option<&str>) -> bool {
+fn is_vcard_or_av_metadata(url_ext: Option<&str>, content_type: Option<&str>) -> bool {
     if url_ext.is_some_and(|ext| ext.eq_ignore_ascii_case("vcf") || ext.eq_ignore_ascii_case("vcard")) {
         return true;
     }
     if let Some(ct) = content_type {
         let lower = ct.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-        if lower == "text/vcard" || lower == "text/x-vcard" || lower.starts_with("audio/") || lower.starts_with("video/") {
+        if lower == "text/vcard"
+            || lower == "text/x-vcard"
+            || lower == "application/pdf"
+            || lower.starts_with("audio/")
+            || lower.starts_with("video/")
+        {
             return true;
         }
     }
@@ -229,7 +312,8 @@ fn is_vcard_metadata(url_ext: Option<&str>, content_type: Option<&str>) -> bool 
 }
 
 /// Sniff payload bytes without trusting URL extension or `Content-Type` to
-/// grant image/PDF handling.
+/// grant image handling. PDFs are explicitly identified (and rejected upstream
+/// because `attachments.rs` only loads images).
 pub(crate) fn sniff_bytes(bytes: &[u8], url_ext: Option<&str>, content_type: Option<&str>) -> SniffedKind {
     if bytes.is_empty() {
         return SniffedKind::Unsupported;
@@ -270,15 +354,11 @@ pub(crate) fn sniff_bytes(bytes: &[u8], url_ext: Option<&str>, content_type: Opt
         };
     }
     if bytes.starts_with(b"%PDF-") {
-        return if bytes.len() <= MAX_DOC_BYTES {
-            SniffedKind::Pdf
-        } else {
-            SniffedKind::Unsupported
-        };
+        return SniffedKind::Pdf;
     }
-    if bytes.len() > MAX_DOC_BYTES
+    if bytes.len() > MAX_TEXT_FILE_BYTES
         || known_binary_non_text(bytes)
-        || is_vcard_metadata(url_ext, content_type)
+        || is_vcard_or_av_metadata(url_ext, content_type)
     {
         return SniffedKind::Unsupported;
     }
@@ -322,28 +402,43 @@ fn is_safe_ipv4(ip: Ipv4Addr, allow_loopback: bool) -> bool {
         || this_net)
 }
 
+fn embedded_ipv4(hi: u16, lo: u16) -> Ipv4Addr {
+    Ipv4Addr::new((hi >> 8) as u8, (hi & 0xff) as u8, (lo >> 8) as u8, (lo & 0xff) as u8)
+}
+
 fn is_safe_ipv6(ip: Ipv6Addr, allow_loopback: bool) -> bool {
     if let Some(mapped) = ip.to_ipv4_mapped() {
         return is_safe_ipv4(mapped, allow_loopback);
     }
     let seg = ip.segments();
-    // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 target in the low 32 bits.
-    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
-        let embedded = Ipv4Addr::new(
-            (seg[6] >> 8) as u8,
-            (seg[6] & 0xff) as u8,
-            (seg[7] >> 8) as u8,
-            (seg[7] & 0xff) as u8,
-        );
-        return is_safe_ipv4(embedded, allow_loopback);
+    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48) prefixes embed IPv4 in low 32 bits.
+    if (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0)
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 1)
+    {
+        return is_safe_ipv4(embedded_ipv4(seg[6], seg[7]), allow_loopback);
+    }
+    // 6to4 (2002::/16) embeds IPv4 in segments 1 and 2.
+    if seg[0] == 0x2002 {
+        return is_safe_ipv4(embedded_ipv4(seg[1], seg[2]), allow_loopback);
+    }
+    // Teredo (2001:0000::/32) tunnels arbitrary IPv4 endpoints.
+    if seg[0] == 0x2001 && seg[1] == 0x0000 {
+        return false;
     }
     if ip.is_loopback() {
         return allow_loopback;
     }
+    if ip.is_unspecified() {
+        return false;
+    }
+    // Deprecated IPv4-compatible `::a.b.c.d` (`::/96`, excluding `::` and `::1` handled above).
+    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+        return is_safe_ipv4(embedded_ipv4(seg[6], seg[7]), allow_loopback);
+    }
     let unique_local = (seg[0] & 0xfe00) == 0xfc00;
     let link_local = (seg[0] & 0xffc0) == 0xfe80;
     let documentation = seg[0] == 0x2001 && seg[1] == 0x0db8;
-    !(ip.is_unspecified() || ip.is_multicast() || unique_local || link_local || documentation)
+    !(ip.is_multicast() || unique_local || link_local || documentation)
 }
 
 pub(crate) fn is_safe_ip(ip: IpAddr, allow_loopback: bool) -> bool {
@@ -419,7 +514,15 @@ pub(crate) fn validate_media_url(raw: &str, api_base: &str) -> Result<(reqwest::
         return Ok((url, Some(ip)));
     }
 
-    let domain = unbracketed.trim_end_matches('.').to_ascii_lowercase();
+    // Reject trailing-dot FQDNs so `reqwest::ClientBuilder::resolve_to_addrs`
+    // always matches the exact `url.host_str()` key without a second DNS lookup.
+    if unbracketed.ends_with('.') {
+        return Err(MediaError::UnsafeUrl(
+            "Media URL hostname must not end with a trailing dot.".into(),
+        ));
+    }
+
+    let domain = unbracketed.to_ascii_lowercase();
     if domain.is_empty()
         || domain.ends_with(".local")
         || domain.ends_with(".internal")
@@ -460,7 +563,11 @@ fn url_stem_and_ext(url: &reqwest::Url) -> (String, Option<String>) {
 
 fn choose_text_extension(url_ext: Option<&str>, bytes: &[u8]) -> &'static str {
     if let Some(ext) = url_ext {
-        if let Some(matched) = SAFE_TEXT_EXTENSIONS.iter().copied().find(|safe| safe.eq_ignore_ascii_case(ext)) {
+        if let Some(matched) = SAFE_TEXT_EXTENSIONS
+            .iter()
+            .copied()
+            .find(|safe| safe.eq_ignore_ascii_case(ext))
+        {
             return matched;
         }
     }
@@ -482,6 +589,34 @@ struct Downloaded {
     content_type: Option<String>,
 }
 
+/// Resolve hostname via `resolver`, verify every returned IP against `is_safe_ip`,
+/// and return the vetted socket addresses to pin onto the HTTP client.
+async fn resolve_and_vet<F, Fut>(
+    domain: &str,
+    port: u16,
+    allow_loopback: bool,
+    resolver: F,
+) -> Result<Vec<SocketAddr>, MediaError>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Vec<SocketAddr>>>,
+{
+    let resolved = resolver(domain.to_owned(), port)
+        .await
+        .map_err(|error| MediaError::DownloadFailed(format!("Could not resolve media host: {error}")))?;
+    if resolved.is_empty() {
+        return Err(MediaError::DownloadFailed(
+            "Media host resolved to no addresses.".into(),
+        ));
+    }
+    if resolved.iter().any(|addr| !is_safe_ip(addr.ip(), allow_loopback)) {
+        return Err(MediaError::UnsafeUrl(
+            "Media host resolved to a private or local address.".into(),
+        ));
+    }
+    Ok(resolved)
+}
+
 async fn download_bounded(raw_url: &str, api_base: &str) -> Result<Downloaded, MediaError> {
     tokio::time::timeout(DOWNLOAD_TIMEOUT, download_inner(raw_url, api_base))
         .await
@@ -499,25 +634,14 @@ async fn download_inner(raw_url: &str, api_base: &str) -> Result<Downloaded, Med
             .user_agent("apex-deck-assistant");
 
         if literal_ip.is_none() {
-            let domain = current
-                .host_str()
-                .unwrap_or_default()
-                .trim_end_matches('.')
-                .to_string();
+            let exact_host = current.host_str().unwrap_or_default().to_owned();
             let port = current.port_or_known_default().unwrap_or(443);
-            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((domain.as_str(), port))
-                .await
-                .map_err(|error| MediaError::DownloadFailed(format!("Could not resolve media host: {error}")))?
-                .collect();
-            if resolved.is_empty() {
-                return Err(MediaError::DownloadFailed("Media host resolved to no addresses.".into()));
-            }
-            if resolved.iter().any(|addr| !is_safe_ip(addr.ip(), allow_loopback)) {
-                return Err(MediaError::UnsafeUrl(
-                    "Media host resolved to a private or local address.".into(),
-                ));
-            }
-            builder = builder.resolve_to_addrs(&domain, &resolved);
+            let vetted = resolve_and_vet(&exact_host, port, allow_loopback, |host, p| async move {
+                Ok(tokio::net::lookup_host((host.as_str(), p)).await?.collect())
+            })
+            .await?;
+            // Connect to the exact vetted SocketAddrs we just checked (prevents DNS rebinding).
+            builder = builder.resolve_to_addrs(&exact_host, &vetted);
         }
 
         let client = builder
@@ -580,7 +704,12 @@ async fn download_inner(raw_url: &str, api_base: &str) -> Result<Downloaded, Med
             if !cap_narrowed && bytes.len() >= 64 {
                 cap_narrowed = true;
                 if !looks_like_image_prefix(&bytes) {
-                    cap = MAX_DOC_BYTES;
+                    // Abort non-image binary formats (including PDFs, videos, archives)
+                    // immediately instead of streaming megabytes we cannot feed the model.
+                    if known_binary_non_text(&bytes) {
+                        return Err(MediaError::Unsupported);
+                    }
+                    cap = MAX_TEXT_FILE_BYTES;
                     if bytes.len() > cap {
                         return Err(MediaError::Unsupported);
                     }
@@ -659,13 +788,14 @@ async fn convert_heic_to_jpeg(_heic_bytes: &[u8]) -> Result<Vec<u8>, MediaError>
 }
 
 /// Download `media_url`, validate safety + magic bytes, convert HEIC to JPEG on
-/// macOS, and persist the file into `assistant_id`'s host attachment directory.
+/// macOS, save images into `assistant_id`'s host attachment directory, and
+/// extract UTF-8 text files for inline prompt inclusion.
 pub(crate) async fn ingest_media(
     host: &Host,
     assistant_id: &str,
     media_url: &str,
     api_base: &str,
-) -> Result<SavedMedia, MediaError> {
+) -> Result<IngestedMedia, MediaError> {
     let downloaded = download_bounded(media_url, api_base).await?;
     let (stem, url_ext) = url_stem_and_ext(&downloaded.final_url);
     let sniffed = sniff_bytes(
@@ -673,31 +803,47 @@ pub(crate) async fn ingest_media(
         url_ext.as_deref(),
         downloaded.content_type.as_deref(),
     );
-    let (kind, filename, bytes) = match sniffed {
-        SniffedKind::Image(ext) => (
-            MediaKind::Image,
-            format!("{stem}.{ext}"),
-            downloaded.bytes,
-        ),
+    match sniffed {
+        SniffedKind::Image(ext) => {
+            let filename = format!("{stem}.{ext}");
+            let path = host
+                .save_attachment(assistant_id, &filename, &downloaded.bytes)
+                .map_err(MediaError::DownloadFailed)?;
+            Ok(IngestedMedia::Image { path })
+        }
         SniffedKind::Heic => {
             let jpeg = convert_heic_to_jpeg(&downloaded.bytes).await?;
-            (MediaKind::Image, format!("{stem}.jpg"), jpeg)
+            let filename = format!("{stem}.jpg");
+            let path = host
+                .save_attachment(assistant_id, &filename, &jpeg)
+                .map_err(MediaError::DownloadFailed)?;
+            Ok(IngestedMedia::Image { path })
         }
-        SniffedKind::Pdf => (
-            MediaKind::File,
-            format!("{stem}.pdf"),
-            downloaded.bytes,
-        ),
         SniffedKind::Text => {
             let ext = choose_text_extension(url_ext.as_deref(), &downloaded.bytes);
-            (MediaKind::File, format!("{stem}.{ext}"), downloaded.bytes)
+            let filename = format!("{stem}.{ext}");
+            let body = downloaded
+                .bytes
+                .strip_prefix(&[0xef, 0xbb, 0xbf])
+                .unwrap_or(&downloaded.bytes);
+            let raw = std::str::from_utf8(body).map_err(|_| MediaError::Unsupported)?;
+            let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+            let content = normalized.trim_end().to_owned();
+            if content.trim().is_empty() {
+                return Err(MediaError::Unsupported);
+            }
+            let total_bytes = content.len();
+            Ok(IngestedMedia::InlineText {
+                filename,
+                content,
+                total_bytes,
+            })
         }
-        SniffedKind::Unsupported => return Err(MediaError::Unsupported),
-    };
-    let path = host
-        .save_attachment(assistant_id, &filename, &bytes)
-        .map_err(MediaError::DownloadFailed)?;
-    Ok(SavedMedia { kind, path })
+        // `attachments.rs` only loads `Attached image:`; PDFs would only pass an
+        // unread path string to the model, so decline cleanly until native PDF
+        // attachment loading exists.
+        SniffedKind::Pdf | SniffedKind::Unsupported => Err(MediaError::Unsupported),
+    }
 }
 
 #[cfg(test)]
@@ -708,14 +854,15 @@ mod tests {
     const PROD_BASE: &str = "https://api.sendblue.co";
 
     #[test]
-    fn ssrf_validator_rejects_non_https_private_loopback_cgnat_and_metadata_targets() {
+    fn ssrf_validator_rejects_non_https_private_loopback_cgnat_trailing_dot_and_tunnel_targets() {
         // Valid public HTTPS targets pass.
         assert!(validate_media_url("https://storage.googleapis.com/sendblue/a.png?sig=1", PROD_BASE).is_ok());
         assert!(validate_media_url("https://93.184.216.34/pic.jpg", PROD_BASE).is_ok());
 
-        // Unsafe schemes, credentials, and private/local hosts fail closed in production.
+        // Unsafe schemes, trailing-dot rebinding hosts, credentials, and private/local hosts fail closed.
         for bad in [
             "http://storage.googleapis.com/sendblue/a.png",
+            "https://storage.googleapis.com./sendblue/a.png",
             "http://127.0.0.1:8080/a.png",
             "https://127.0.0.1:8080/a.png",
             "https://localhost/a.png",
@@ -731,9 +878,13 @@ mod tests {
             "https://0x7f000001/a.png",
             "https://[::1]/a.png",
             "https://[::]/a.png",
+            "https://[::10.0.0.1]/a.png",
             "https://[::ffff:127.0.0.1]/a.png",
             "https://[::ffff:169.254.169.254]/a.png",
             "https://[64:ff9b::a00:1]/a.png",
+            "https://[64:ff9b:1::a00:1]/a.png",
+            "https://[2002:7f00:0001::1]/a.png",
+            "https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/a.png",
             "https://[fc00::1]/a.png",
             "https://[fe80::1]/a.png",
             "https://user:pass@storage.googleapis.com/a.png",
@@ -762,9 +913,35 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn dns_resolution_rejects_public_hostname_that_resolves_to_private_or_cgnat_ip() {
+        // Even a public-looking hostname fails closed if any resolved record is private/CGNAT/loopback.
+        let private_err = resolve_and_vet("cdn.example.com", 443, false, |_h, _p| async {
+            Ok(vec![
+                "93.184.216.34:443".parse().unwrap(),
+                "10.0.0.8:443".parse().unwrap(),
+            ])
+        })
+        .await;
+        assert!(matches!(private_err, Err(MediaError::UnsafeUrl(_))), "{private_err:?}");
+
+        let cgnat_err = resolve_and_vet("cdn.example.com", 443, false, |_h, _p| async {
+            Ok(vec!["100.100.100.100:443".parse().unwrap()])
+        })
+        .await;
+        assert!(matches!(cgnat_err, Err(MediaError::UnsafeUrl(_))), "{cgnat_err:?}");
+
+        let ok = resolve_and_vet("cdn.example.com", 443, false, |_h, _p| async {
+            Ok(vec!["93.184.216.34:443".parse().unwrap()])
+        })
+        .await
+        .unwrap();
+        assert_eq!(ok, vec!["93.184.216.34:443".parse::<SocketAddr>().unwrap()]);
+    }
+
     #[test]
-    fn magic_byte_sniffer_ignores_spoofed_extensions_and_rejects_vcards_and_videos() {
-        // PDF named `.png` with `image/png` Content-Type is still sniffed as PDF, not image.
+    fn magic_byte_sniffer_ignores_spoofed_extensions_and_rejects_pdfs_vcards_and_videos() {
+        // PDF named `.png` with `image/png` Content-Type is still sniffed as PDF, never Image.
         assert_eq!(
             sniff_bytes(b"%PDF-1.5\n%%EOF", Some("png"), Some("image/png")),
             SniffedKind::Pdf
@@ -798,22 +975,38 @@ mod tests {
     }
 
     #[test]
-    fn caption_and_marker_clamp_cleanly_at_utf8_boundaries() {
+    fn inline_text_and_image_markers_clamp_cleanly_at_utf8_boundaries() {
         let marker = "Attached image: /tmp/shot.png";
         assert_eq!(
             combine_caption_and_line("", marker, 200).unwrap(),
             "Attached image: /tmp/shot.png"
         );
-        // Multi-byte UTF-8 characters near the cap never panic or exceed `max_bytes`.
         let caption = "🔥".repeat(40);
         let max_bytes = 80;
         let combined = combine_caption_and_line(&caption, marker, max_bytes).unwrap();
         assert!(combined.len() <= max_bytes, "{} > {max_bytes}", combined.len());
         assert!(combined.ends_with(&format!("\n{marker}")), "{combined}");
+
+        // Large text file is inlined with truncation notice and never exceeds `MAX_TEXT_BYTES`.
+        let big_log = "line of crash output 🚀\n".repeat(1_000);
+        let media = IngestedMedia::InlineText {
+            filename: "crash.log".into(),
+            total_bytes: big_log.len(),
+            content: big_log,
+        };
+        let inlined = combine_caption_and_media(
+            "What crashed here?",
+            &media,
+            crate::personal::MAX_TEXT_BYTES,
+        )
+        .unwrap();
+        assert!(inlined.len() <= crate::personal::MAX_TEXT_BYTES);
+        assert!(inlined.starts_with("What crashed here?\n\nAttached text file (crash.log):\n"));
+        assert!(inlined.contains("[truncated at "), "{inlined}");
     }
 
     #[tokio::test]
-    async fn streaming_caps_abort_oversized_documents_and_images_and_cap_redirects() {
+    async fn streaming_caps_abort_pdfs_oversized_text_and_images_and_cap_redirects() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -830,7 +1023,6 @@ mod tests {
                     let resp = "HTTP/1.1 302 Found\r\nlocation: /loop\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
                     let _ = socket.write_all(resp.as_bytes()).await;
                 } else if path == "/big-pdf" {
-                    // Stream > 10 MB PDF without content-length (chunked/connection-close) to prove streaming cutoff.
                     let _ = socket
                         .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/pdf\r\nconnection: close\r\n\r\n%PDF-1.7\n")
                         .await;
@@ -840,8 +1032,17 @@ mod tests {
                             break;
                         }
                     }
+                } else if path == "/big-txt" {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n")
+                        .await;
+                    let block = vec![b'a'; 256 * 1024];
+                    for _ in 0..45 {
+                        if socket.write_all(&block).await.is_err() {
+                            break;
+                        }
+                    }
                 } else if path == "/big-png" {
-                    // Advertised > 20 MB image rejected immediately on Content-Length.
                     let huge = MAX_IMAGE_BYTES + 1024;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: {huge}\r\nconnection: close\r\n\r\n"
@@ -858,6 +1059,10 @@ mod tests {
         ));
         assert_eq!(
             download_bounded(&format!("{base}/big-pdf"), &base).await.err(),
+            Some(MediaError::Unsupported)
+        );
+        assert_eq!(
+            download_bounded(&format!("{base}/big-txt"), &base).await.err(),
             Some(MediaError::Unsupported)
         );
         assert_eq!(

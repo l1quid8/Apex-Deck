@@ -911,7 +911,12 @@ pub(crate) fn pending(assistant: &PersonalAssistant, tracked: &HashSet<String>, 
             continue;
         }
         let text = match (message.role.as_str(), message.kind.as_str()) {
-            ("assistant", _) if !internal_tool_dump(assistant, message) => message.text.clone(),
+            ("assistant", _) => {
+                let Some(formatted) = format_assistant_message(assistant, message) else {
+                    continue;
+                };
+                formatted
+            }
             // Work a text started that stopped at an approval: say so on the
             // phone whatever the notice setting, or the phone just goes quiet.
             ("system", "approval") => format!("Waiting for your OK in Deck: {}", message.text),
@@ -957,29 +962,177 @@ fn worth_a_text(assistant: &PersonalAssistant, message: &PersonalMessage, event:
     })
 }
 
-/// Raw internal tool dumps (`room.read`, `room.send`, etc.) and raw research
-/// `helper` outputs stay in Deck when they succeed: the assistant's own
-/// `report:` / `consolidate:` / `chat` reply summarizes them cleanly. Shell
-/// command results, delegated worker reports, and failed room operations still
-/// reach the phone.
-fn internal_tool_dump(assistant: &PersonalAssistant, message: &PersonalMessage) -> bool {
+/// Decide whether and how an `assistant` message should reach the phone:
+/// - `helper` dumps are hidden only when `task.parent.is_some()`, because that
+///   is the only case where a `consolidate:` summary turn follows.
+/// - Successful `room.read` / `room.readFile` / `room.status` raw dumps are
+///   hidden only when `queue_report` actually queued an internal `report:<id>`
+///   event (inline admin reads and repeating `Waiting` checks skip `queue_report`).
+/// - Every other successful `room.*` operation (`room.send`, `room.create`,
+///   `room.assign`, inline/repeating reads, etc.) texts one short confirmation
+///   line and drops the raw `room.<tool> pane-…` command header and code-block dump.
+/// - Shell command results, delegated reports, and failed/cancelled room tasks
+///   are texted unchanged.
+fn format_assistant_message(
+    assistant: &PersonalAssistant,
+    message: &PersonalMessage,
+) -> Option<String> {
     if message.kind == "helper" {
-        return true;
+        let has_consolidate_parent = message
+            .task_id
+            .as_deref()
+            .and_then(|id| assistant.tasks.iter().find(|task| task.id == id))
+            .is_some_and(|task| task.parent.is_some());
+        return if has_consolidate_parent {
+            None
+        } else {
+            Some(message.text.clone())
+        };
     }
     if message.kind != "result" {
-        return false;
+        return Some(message.text.clone());
     }
     let Some(task_id) = message.task_id.as_deref() else {
-        return false;
+        return Some(message.text.clone());
     };
-    assistant.tasks.iter().any(|task| {
-        task.id == task_id
-            && matches!(task.status, TaskStatus::Done | TaskStatus::Waiting)
-            && task
-                .operation
-                .as_ref()
-                .is_some_and(|op| op.tool.starts_with("room."))
+    let Some(task) = assistant.tasks.iter().find(|task| task.id == task_id) else {
+        return Some(message.text.clone());
+    };
+    let Some(op) = task.operation.as_ref().filter(|op| op.tool.starts_with("room.")) else {
+        return Some(message.text.clone());
+    };
+    let succeeded = matches!(task.status, TaskStatus::Done | TaskStatus::Waiting)
+        && message.text.contains(" exited with 0.");
+    if !succeeded {
+        return Some(message.text.clone());
+    }
+    if matches!(op.tool.as_str(), "room.read" | "room.readFile" | "room.status")
+        && has_queued_report(assistant, &task.id)
+    {
+        return None;
+    }
+    Some(short_room_result_line(op, &message.text))
+}
+
+fn has_queued_report(assistant: &PersonalAssistant, task_id: &str) -> bool {
+    let expected = format!("report:{task_id}");
+    assistant.events.iter().any(|event| {
+        matches!(&event.source, EventSource::Internal { what } if what == &expected)
     })
+}
+
+fn strip_trailing_thread_id(label: &str) -> &str {
+    let trimmed = label.trim();
+    if let Some((title, id_part)) = trimmed.rsplit_once(" (") {
+        if let Some(id) = id_part.strip_suffix(')') {
+            if !title.trim().is_empty()
+                && (id.starts_with("pane-") || id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            {
+                return title.trim();
+            }
+        }
+    }
+    trimmed
+}
+
+fn cap_one_line(line: &str, max_chars: usize) -> String {
+    let single = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.chars().count() <= max_chars {
+        return single;
+    }
+    let head: String = single.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", head.trim_end())
+}
+
+fn short_room_result_line(op: & crate::personal::OperationSpec, raw_text: &str) -> String {
+    let (fenced_block, after_fence) = match raw_text.split_once("\n```\n") {
+        Some((_, rest)) => match rest.rsplit_once("\n```") {
+            Some((inside, tail)) => (Some(inside), tail.trim()),
+            None => (Some(rest), ""),
+        },
+        None => (None, ""),
+    };
+    let summary = match op.tool.as_str() {
+        "room.read" => {
+            let mut chat = None;
+            let mut state = None;
+            if let Some(block) = fenced_block {
+                for line in block.lines().take(4) {
+                    if let Some(rest) = line.strip_prefix("Chat:") {
+                        chat = Some(strip_trailing_thread_id(rest));
+                    } else if let Some(rest) = line.strip_prefix("State:") {
+                        state = Some(rest.trim());
+                    }
+                }
+            }
+            match (chat.filter(|c| !c.is_empty()), state.filter(|s| !s.is_empty())) {
+                (Some(c), Some(s)) => format!("Read {c} ({s})."),
+                (Some(c), None) => format!("Read {c}."),
+                _ => "Read chat.".to_owned(),
+            }
+        }
+        "room.status" => {
+            let mut thread = None;
+            let mut state = None;
+            if let Some(block) = fenced_block {
+                for line in block.lines().take(4) {
+                    if let Some(rest) = line.strip_prefix("Thread:") {
+                        thread = Some(strip_trailing_thread_id(rest));
+                    } else if let Some(rest) = line.strip_prefix("State:") {
+                        state = Some(rest.trim());
+                    }
+                }
+            }
+            match (thread.filter(|t| !t.is_empty()), state.filter(|s| !s.is_empty())) {
+                (Some(t), Some(s)) => format!("Status of {t}: {s}."),
+                (Some(t), None) => format!("Checked status of {t}."),
+                _ => "Checked chat status.".to_owned(),
+            }
+        }
+        "room.readFile" => {
+            let file = fenced_block
+                .and_then(|block| block.lines().next())
+                .and_then(|line| line.strip_prefix("File:"))
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .or_else(|| op.argv.get(1).map(String::as_str).filter(|f| !f.is_empty()));
+            match file {
+                Some(path) => format!("Read file {path}."),
+                None => "Read project file.".to_owned(),
+            }
+        }
+        _ => {
+            let first_output = fenced_block
+                .and_then(|block| block.lines().map(str::trim).find(|line| !line.is_empty()));
+            if let Some(line) = first_output {
+                line.to_owned()
+            } else {
+                match op.tool.as_str() {
+                    "room.send" => "Sent message to chat.".into(),
+                    "room.assign" => "Assigned task in chat.".into(),
+                    "room.resume" => "Resumed agent in chat.".into(),
+                    "room.stop" => "Stopped chat work.".into(),
+                    "room.create" => "Created thread.".into(),
+                    "room.rename" => "Thread renamed.".into(),
+                    "room.archive" => "Thread archived.".into(),
+                    "room.trash" => "Thread moved to Trash.".into(),
+                    "room.restore" => "Thread restored.".into(),
+                    "room.delete" | "room.deleteMany" => "Thread permanently deleted.".into(),
+                    "room.addParticipant" => "Added participant to chat.".into(),
+                    "room.removeParticipant" => "Removed participant from chat.".into(),
+                    "room.approve" => "Approved delegated chat request.".into(),
+                    "room.editFile" => "Saved project file.".into(),
+                    _ => format!("Completed {}.", op.tool),
+                }
+            }
+        }
+    };
+    let combined = if !after_fence.is_empty() {
+        format!("{} {}", cap_one_line(&summary, 160), cap_one_line(after_fence, 120))
+    } else {
+        cap_one_line(&summary, 160)
+    };
+    combined
 }
 
 /// `tick_assistant` posts both a task-level `system`/`update` ("… missed its
@@ -1238,45 +1391,63 @@ impl Host {
     }
 
     async fn sendblue_poll(&self, assistant: &PersonalAssistant, path: &PathBuf) -> Result<(), String> {
-        let lock = self.sendblue_lock(&assistant.id);
-        let _guard = lock.lock().await;
-        // Read the settings again under the lock: a number saved while this poll
-        // was queued must not be asked for with the old one.
-        let assistant = self.personal_get(&assistant.id)?;
-        let cfg = Configure::load(&assistant);
-        if !cfg.enabled {
-            return Ok(());
-        }
-        let mut state = read_state(path);
-        if let Some(why) = self.sendblue_paused(&assistant) {
-            self.sendblue.presence.clear(&assistant.id);
-            // The watermark stays where it was: whatever arrives while we are
-            // away is judged by its age when the bridge is back, not run. The
-            // file is only written when the reason changes, not every five
-            // seconds for as long as the pause lasts.
-            let Some(note) = paused_change(&state, &why) else { return Ok(()) };
-            state.last_error = Some(note);
-            return write_state(path, &state);
-        }
-        let Some(keys) = Keys::load() else {
-            state.last_error = Some("Save the Sendblue API key ID and secret key in Connections.".into());
-            return write_state(path, &state);
+        let assistant_id = assistant.id.clone();
+        let lock = self.sendblue_lock(&assistant_id);
+        let (cfg, keys, api_base, watermark, started_at, seen_snapshot) = {
+            let _guard = lock.lock().await;
+            // Read settings under the lock so a number saved while this poll was
+            // queued isn't queried with the old one.
+            let assistant = self.personal_get(&assistant_id)?;
+            let cfg = Configure::load(&assistant);
+            if !cfg.enabled {
+                return Ok(());
+            }
+            let mut state = read_state(path);
+            if let Some(why) = self.sendblue_paused(&assistant) {
+                self.sendblue.presence.clear(&assistant_id);
+                // The watermark stays where it was: whatever arrives while we are
+                // away is judged by its age when the bridge is back, not run. The
+                // file is only written when the reason changes, not every five
+                // seconds for as long as the pause lasts.
+                let Some(note) = paused_change(&state, &why) else { return Ok(()) };
+                state.last_error = Some(note);
+                return write_state(path, &state);
+            }
+            let Some(keys) = Keys::load() else {
+                state.last_error = Some("Save the Sendblue API key ID and secret key in Connections.".into());
+                return write_state(path, &state);
+            };
+            if !cfg.ready() {
+                state.last_error = Some("Save both phone numbers in Connections.".into());
+                return write_state(path, &state);
+            }
+            // First poll starts from now: history is never answered.
+            let Some(watermark) = state.watermark.clone() else {
+                state.watermark = Some(iso(now()));
+                state.last_poll_at = Some(now());
+                state.last_error = None;
+                return write_state(path, &state);
+            };
+            (cfg, keys, base(), watermark, state.started_at, state.seen.clone())
         };
-        if !cfg.ready() {
-            state.last_error = Some("Save both phone numbers in Connections.".into());
-            return write_state(path, &state);
-        }
-        // First poll starts from now: history is never answered.
-        let Some(watermark) = state.watermark.clone() else {
-            state.watermark = Some(iso(now()));
-            state.last_poll_at = Some(now());
-            state.last_error = None;
-            return write_state(path, &state);
-        };
-        let api_base = base();
+
+        // Never hold `sendblue_lock` across Sendblue polls or 15-second attachment
+        // downloads so replies, notices, and Connections changes never stall.
         let messages = match list_inbound(&api_base, &keys, &cfg, &watermark).await {
             Ok(messages) => messages,
             Err(fetch) => {
+                let _guard = lock.lock().await;
+                let current = self.personal_get(&assistant_id)?;
+                let current_cfg = Configure::load(&current);
+                let mut state = read_state(path);
+                if !current_cfg.enabled
+                    || current_cfg.sendblue_number != cfg.sendblue_number
+                    || current_cfg.owner_number != cfg.owner_number
+                    || state.started_at != started_at
+                    || self.sendblue_paused(&current).is_some()
+                {
+                    return Ok(());
+                }
                 state.misses = state.misses.saturating_add(1);
                 let wait = fetch.retry_after.map(|seconds| seconds.min(600) * 1_000).unwrap_or_else(|| {
                     // 5s, 10s, 20s … up to five minutes.
@@ -1291,205 +1462,310 @@ impl Host {
                 return Ok(());
             }
         };
-        // Reaching Sendblue clears an old complaint; a fresh one replaces it.
-        state.last_error = None;
+
+        let pickup_at = now();
         let owner = cfg.owner_number.clone();
-        let watermark_ms = millis(&watermark).unwrap_or_else(now);
-        let mut latest = watermark_ms;
-        let mut stale = false;
-        let mut media_notes: Vec<String> = Vec::new();
-        let mut accepted = false;
-        let mut taken = 0;
-        let mut refusal: Option<String> = None;
-        for message in messages {
-            let handle = message.get("message_handle").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
-            if handle.is_empty() || state.seen.iter().any(|seen| seen == &handle) {
-                continue;
-            }
-            // `date_sent` is the documented field, and the only time worth
-            // trusting. Treating a missing one as "now" would turn a message
-            // with a mangled timestamp into a brand-new request and run it, and
-            // this endpoint documents no `date_created` to fall back to.
-            let Some(sent_at) = message.get("date_sent").and_then(Value::as_str).and_then(millis) else {
-                push_bounded(&mut state.seen, handle, MAX_SEEN);
-                state.last_ignored = Some("Ignored a message with no readable date_sent, so I can't tell how old it is. Send it again if I didn't answer.".into());
-                continue;
-            };
-            if sent_at > latest {
-                latest = sent_at;
-            }
-            match classify(&message, &owner) {
-                Inbound::Drop => {
-                    if let Some(note) = ignored_note(&message, &owner) {
-                        state.last_ignored = Some(note);
-                    }
+        let mut downloaded_media: std::collections::HashMap<
+            String,
+            Result<crate::personal_sendblue_media::IngestedMedia, crate::personal_sendblue_media::MediaError>,
+        > = std::collections::HashMap::new();
+        {
+            let mut preview_seen = seen_snapshot;
+            let mut preview_taken = 0;
+            for message in &messages {
+                let handle = message.get("message_handle").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
+                if handle.is_empty() || preview_seen.iter().any(|seen| seen == &handle) {
+                    continue;
                 }
-                Inbound::UnsupportedMedia => {
-                    if taken < MAX_TEXTS_PER_PASS {
-                        taken += 1;
-                        if sent_at < state.started_at {
-                            push_bounded(&mut state.seen, handle, MAX_SEEN);
+                let Some(sent_at) = message.get("date_sent").and_then(Value::as_str).and_then(millis) else {
+                    push_bounded(&mut preview_seen, handle, MAX_SEEN);
+                    continue;
+                };
+                match classify(message, &owner) {
+                    Inbound::Drop => {}
+                    Inbound::UnsupportedMedia | Inbound::Text(_) => {
+                        if preview_taken < MAX_TEXTS_PER_PASS {
+                            preview_taken += 1;
+                            push_bounded(&mut preview_seen, handle, MAX_SEEN);
                             continue;
                         }
-                        if sent_at.saturating_add(STALE_MS) < now() {
-                            stale = true;
-                        } else {
-                            let note = crate::personal_sendblue_media::UNSUPPORTED_MEDIA_NOTE.to_owned();
-                            if !media_notes.contains(&note) {
-                                media_notes.push(note);
+                    }
+                    Inbound::Attachment { text, media_url } => {
+                        if preview_taken < MAX_TEXTS_PER_PASS {
+                            preview_taken += 1;
+                            if sent_at >= started_at
+                                && sent_at.saturating_add(STALE_MS) >= pickup_at
+                                && text.len() <= crate::personal::MAX_TEXT_BYTES
+                            {
+                                // Abort remaining downloads immediately if paused,
+                                // disconnected, or switched to local-only mid-pass.
+                                if self
+                                    .personal_get(&assistant_id)
+                                    .map(|latest| self.sendblue_off(&latest))
+                                    .unwrap_or(true)
+                                {
+                                    break;
+                                }
+                                let outcome = crate::personal_sendblue_media::ingest_media(
+                                    self,
+                                    &assistant_id,
+                                    &media_url,
+                                    &api_base,
+                                )
+                                .await;
+                                downloaded_media.insert(handle.clone(), outcome);
                             }
+                            push_bounded(&mut preview_seen, handle, MAX_SEEN);
+                            continue;
                         }
-                        push_bounded(&mut state.seen, handle, MAX_SEEN);
-                        continue;
                     }
                 }
-                Inbound::Attachment { text, media_url } => {
-                    if taken < MAX_TEXTS_PER_PASS {
-                        taken += 1;
-                        if sent_at < state.started_at {
+                if preview_taken >= MAX_TEXTS_PER_PASS {
+                    break;
+                }
+                push_bounded(&mut preview_seen, handle, MAX_SEEN);
+            }
+        }
+
+        let (accepted, offline_note_at, media_notes, refusal) = {
+            let _guard = lock.lock().await;
+            let current = self.personal_get(&assistant_id)?;
+            let current_cfg = Configure::load(&current);
+            let mut state = read_state(path);
+            if !current_cfg.enabled
+                || current_cfg.sendblue_number != cfg.sendblue_number
+                || current_cfg.owner_number != cfg.owner_number
+                || state.started_at != started_at
+                || self.sendblue_paused(&current).is_some()
+            {
+                for result in downloaded_media.into_values() {
+                    if let Ok(media) = result {
+                        media.cleanup_unsent();
+                    }
+                }
+                return Ok(());
+            }
+
+            // Reaching Sendblue clears an old complaint; a fresh one replaces it.
+            state.last_error = None;
+            let watermark_ms = millis(&watermark).unwrap_or_else(now);
+            let mut latest = watermark_ms;
+            let mut stale = false;
+            let mut media_notes: Vec<String> = Vec::new();
+            let mut accepted = false;
+            let mut taken = 0;
+            let mut refusal: Option<String> = None;
+            for message in messages {
+                let handle = message.get("message_handle").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
+                if handle.is_empty() || state.seen.iter().any(|seen| seen == &handle) {
+                    if let Some(Ok(media)) = downloaded_media.remove(&handle) {
+                        media.cleanup_unsent();
+                    }
+                    continue;
+                }
+                // `date_sent` is the documented field, and the only time worth
+                // trusting. Treating a missing one as "now" would turn a message
+                // with a mangled timestamp into a brand-new request and run it, and
+                // this endpoint documents no `date_created` to fall back to.
+                let Some(sent_at) = message.get("date_sent").and_then(Value::as_str).and_then(millis) else {
+                    push_bounded(&mut state.seen, handle, MAX_SEEN);
+                    state.last_ignored = Some("Ignored a message with no readable date_sent, so I can't tell how old it is. Send it again if I didn't answer.".into());
+                    continue;
+                };
+                if sent_at > latest {
+                    latest = sent_at;
+                }
+                match classify(&message, &owner) {
+                    Inbound::Drop => {
+                        if let Some(note) = ignored_note(&message, &owner) {
+                            state.last_ignored = Some(note);
+                        }
+                    }
+                    Inbound::UnsupportedMedia => {
+                        if taken < MAX_TEXTS_PER_PASS {
+                            taken += 1;
+                            if sent_at < state.started_at {
+                                push_bounded(&mut state.seen, handle, MAX_SEEN);
+                                continue;
+                            }
+                            if sent_at.saturating_add(STALE_MS) < pickup_at {
+                                stale = true;
+                            } else {
+                                let note = crate::personal_sendblue_media::UNSUPPORTED_MEDIA_NOTE.to_owned();
+                                if !media_notes.contains(&note) {
+                                    media_notes.push(note);
+                                }
+                            }
                             push_bounded(&mut state.seen, handle, MAX_SEEN);
                             continue;
                         }
-                        if sent_at.saturating_add(STALE_MS) < now() {
-                            stale = true;
-                            push_bounded(&mut state.seen, handle, MAX_SEEN);
-                            continue;
-                        }
-                        // Never open an attachment socket if the caption itself already
-                        // exceeds the assistant's text cap.
-                        let forwarded = if text.len() > crate::personal::MAX_TEXT_BYTES {
-                            Some(text)
-                        } else {
-                            match crate::personal_sendblue_media::ingest_media(self, &assistant.id, &media_url, &api_base).await {
-                                Ok(saved) => match crate::personal_sendblue_media::combine_caption_and_line(
-                                    &text,
-                                    &saved.marker_line(),
-                                    crate::personal::MAX_TEXT_BYTES,
-                                ) {
-                                    Ok(combined) => Some(combined),
+                    }
+                    Inbound::Attachment { text, .. } => {
+                        if taken < MAX_TEXTS_PER_PASS {
+                            taken += 1;
+                            if sent_at < state.started_at {
+                                if let Some(Ok(media)) = downloaded_media.remove(&handle) {
+                                    media.cleanup_unsent();
+                                }
+                                push_bounded(&mut state.seen, handle, MAX_SEEN);
+                                continue;
+                            }
+                            if sent_at.saturating_add(STALE_MS) < pickup_at {
+                                if let Some(Ok(media)) = downloaded_media.remove(&handle) {
+                                    media.cleanup_unsent();
+                                }
+                                stale = true;
+                                push_bounded(&mut state.seen, handle, MAX_SEEN);
+                                continue;
+                            }
+                            let forwarded = if text.len() > crate::personal::MAX_TEXT_BYTES {
+                                Some(text)
+                            } else {
+                                let outcome = downloaded_media.remove(&handle).unwrap_or_else(|| {
+                                    Err(crate::personal_sendblue_media::MediaError::DownloadFailed(
+                                        "Attachment download did not complete.".into(),
+                                    ))
+                                });
+                                match outcome {
+                                    Ok(saved) => match crate::personal_sendblue_media::combine_caption_and_media(
+                                        &text,
+                                        &saved,
+                                        crate::personal::MAX_TEXT_BYTES,
+                                    ) {
+                                        Ok(combined) => Some(combined),
+                                        Err(error) => {
+                                            saved.cleanup_unsent();
+                                            refusal = Some(error);
+                                            push_bounded(&mut state.seen, handle, MAX_SEEN);
+                                            break;
+                                        }
+                                    },
+                                    Err(media_err) => {
+                                        if let crate::personal_sendblue_media::MediaError::UnsafeUrl(why) = &media_err {
+                                            state.last_ignored = Some(format!("Ignored an unsafe attachment link: {why}"));
+                                        }
+                                        if text.is_empty() {
+                                            let note = media_err.standalone_reply().to_owned();
+                                            if !media_notes.contains(&note) {
+                                                media_notes.push(note);
+                                            }
+                                            None
+                                        } else {
+                                            Some(
+                                                crate::personal_sendblue_media::combine_caption_and_line(
+                                                    &text,
+                                                    media_err.skipped_note(),
+                                                    crate::personal::MAX_TEXT_BYTES,
+                                                )
+                                                .unwrap_or(text),
+                                            )
+                                        }
+                                    }
+                                }
+                            };
+                            if let Some(forwarded) = forwarded {
+                                let request = request_for(&handle);
+                                match self.personal_send_with_context(&assistant_id, &request, &forwarded, None) {
+                                    Ok(_) => {
+                                        accepted = true;
+                                        push_bounded(&mut state.requests, request, MAX_SEEN);
+                                        self.personal_wake.notify_one();
+                                    }
                                     Err(error) => {
                                         refusal = Some(error);
                                         push_bounded(&mut state.seen, handle, MAX_SEEN);
                                         break;
                                     }
-                                },
-                                Err(media_err) => {
-                                    if let crate::personal_sendblue_media::MediaError::UnsafeUrl(why) = &media_err {
-                                        state.last_ignored = Some(format!("Ignored an unsafe attachment link: {why}"));
-                                    }
-                                    if text.is_empty() {
-                                        let note = media_err.standalone_reply().to_owned();
-                                        if !media_notes.contains(&note) {
-                                            media_notes.push(note);
-                                        }
-                                        None
-                                    } else {
-                                        Some(
-                                            crate::personal_sendblue_media::combine_caption_and_line(
-                                                &text,
-                                                media_err.skipped_note(),
-                                                crate::personal::MAX_TEXT_BYTES,
-                                            )
-                                            .unwrap_or(text),
-                                        )
-                                    }
                                 }
                             }
-                        };
-                        if let Some(forwarded) = forwarded {
-                            let request = request_for(&handle);
-                            match self.personal_send_with_context(&assistant.id, &request, &forwarded, None) {
-                                Ok(_) => {
-                                    accepted = true;
-                                    push_bounded(&mut state.requests, request, MAX_SEEN);
-                                    self.personal_wake.notify_one();
-                                }
-                                Err(error) => {
-                                    refusal = Some(error);
-                                    push_bounded(&mut state.seen, handle, MAX_SEEN);
-                                    break;
-                                }
-                            }
-                        }
-                        push_bounded(&mut state.seen, handle, MAX_SEEN);
-                        continue;
-                    }
-                }
-                Inbound::Text(text) => {
-                    if taken < MAX_TEXTS_PER_PASS {
-                        taken += 1;
-                        if sent_at < state.started_at {
-                            // Older than the moment texting was switched on. The
-                            // window deliberately reaches back two minutes, so the
-                            // first poll after setup can turn up the conversation
-                            // from before it: that is history, not a request.
                             push_bounded(&mut state.seen, handle, MAX_SEEN);
                             continue;
                         }
-                        if sent_at.saturating_add(STALE_MS) < now() {
-                            // Asleep, paused or local-only when it arrived: running
-                            // it late at full access is worse than a short apology.
-                            stale = true;
-                        } else {
-                            let request = request_for(&handle);
-                            match self.personal_send_with_context(&assistant.id, &request, &text, None) {
-                                Ok(_) => {
-                                    accepted = true;
-                                    push_bounded(&mut state.requests, request, MAX_SEEN);
-                                    self.personal_wake.notify_one();
-                                }
-                                Err(error) => {
-                                    refusal = Some(error);
-                                    push_bounded(&mut state.seen, handle, MAX_SEEN);
-                                    break;
+                    }
+                    Inbound::Text(text) => {
+                        if taken < MAX_TEXTS_PER_PASS {
+                            taken += 1;
+                            if sent_at < state.started_at {
+                                // Older than the moment texting was switched on. The
+                                // window deliberately reaches back two minutes, so the
+                                // first poll after setup can turn up the conversation
+                                // from before it: that is history, not a request.
+                                push_bounded(&mut state.seen, handle, MAX_SEEN);
+                                continue;
+                            }
+                            if sent_at.saturating_add(STALE_MS) < pickup_at {
+                                // Asleep, paused or local-only when it arrived: running
+                                // it late at full access is worse than a short apology.
+                                stale = true;
+                            } else {
+                                let request = request_for(&handle);
+                                match self.personal_send_with_context(&assistant_id, &request, &text, None) {
+                                    Ok(_) => {
+                                        accepted = true;
+                                        push_bounded(&mut state.requests, request, MAX_SEEN);
+                                        self.personal_wake.notify_one();
+                                    }
+                                    Err(error) => {
+                                        refusal = Some(error);
+                                        push_bounded(&mut state.seen, handle, MAX_SEEN);
+                                        break;
+                                    }
                                 }
                             }
+                            push_bounded(&mut state.seen, handle, MAX_SEEN);
+                            continue;
                         }
-                        push_bounded(&mut state.seen, handle, MAX_SEEN);
-                        continue;
                     }
                 }
+                // Left for the next pass, in order, rather than dropped.
+                if taken >= MAX_TEXTS_PER_PASS {
+                    break;
+                }
+                push_bounded(&mut state.seen, handle, MAX_SEEN);
             }
-            // Left for the next pass, in order, rather than dropped.
-            if taken >= MAX_TEXTS_PER_PASS {
-                break;
+            for result in downloaded_media.into_values() {
+                if let Ok(media) = result {
+                    media.cleanup_unsent();
+                }
             }
-            push_bounded(&mut state.seen, handle, MAX_SEEN);
-        }
-        if latest > watermark_ms {
-            // A little further back than the newest message: Sendblue filters on
-            // creation time, and `seen` makes the overlap cost nothing.
-            state.watermark = Some(iso(latest.saturating_sub(OVERLAP_MS)));
-        }
-        state.last_poll_at = Some(now());
-        state.misses = 0;
-        state.retry_at = 0;
-        write_state(path, &state)?;
-        if accepted {
-            let _ = crate::personal_sendblue_presence::mark_read(&api_base, &keys, &cfg).await;
-            let _ = crate::personal_sendblue_presence::send_typing_indicator(
-                &api_base,
-                &keys,
-                &cfg,
-                crate::personal_sendblue_presence::TypingState::Start,
-            )
-            .await;
-            self.sendblue.presence.record_started(&assistant.id, &cfg, now());
-        }
-        if stale && now().saturating_sub(state.offline_at) > STALE_MS {
-            state.offline_at = now();
-            let _ = send_text(&api_base, &keys, &cfg, &owner, "I was offline, resend if you still want this.", &format!("apex-{}-offline-{}", safe_name(&assistant.id), state.offline_at)).await;
+            if latest > watermark_ms {
+                // A little further back than the newest message: Sendblue filters on
+                // creation time, and `seen` makes the overlap cost nothing.
+                state.watermark = Some(iso(latest.saturating_sub(OVERLAP_MS)));
+            }
+            state.last_poll_at = Some(now());
+            state.misses = 0;
+            state.retry_at = 0;
+            if let Some(error) = &refusal {
+                state.last_error = Some(error.clone());
+            }
+            let offline_note_at = if stale && now().saturating_sub(state.offline_at) > STALE_MS {
+                let stamp = now();
+                state.offline_at = stamp;
+                Some(stamp)
+            } else {
+                None
+            };
             write_state(path, &state)?;
+            (accepted, offline_note_at, media_notes, refusal)
+        };
+
+        if accepted {
+            self.sendblue
+                .presence
+                .on_inbound_accepted(&assistant_id, &api_base, &keys, &cfg)
+                .await;
+        }
+        if let Some(offline_at) = offline_note_at {
+            let _ = send_text(&api_base, &keys, &cfg, &owner, "I was offline, resend if you still want this.", &format!("apex-{}-offline-{offline_at}", safe_name(&assistant_id))).await;
         }
         for (index, note) in media_notes.iter().enumerate() {
-            let _ = send_text(&api_base, &keys, &cfg, &owner, note, &format!("apex-{}-media-{}-{index}", safe_name(&assistant.id), now())).await;
+            let _ = send_text(&api_base, &keys, &cfg, &owner, note, &format!("apex-{}-media-{}-{index}", safe_name(&assistant_id), now())).await;
         }
         if let Some(error) = refusal {
             // Never mark a refused text seen and say nothing: the phone would
             // just go quiet.
-            let _ = send_text(&api_base, &keys, &cfg, &owner, &format!("I couldn't take that: {error}"), &format!("apex-{}-refused-{}", safe_name(&assistant.id), now())).await;
-            state.last_error = Some(error);
-            write_state(path, &state)?;
+            let _ = send_text(&api_base, &keys, &cfg, &owner, &format!("I couldn't take that: {error}"), &format!("apex-{}-refused-{}", safe_name(&assistant_id), now())).await;
         }
         Ok(())
     }
@@ -1534,15 +1810,11 @@ impl Host {
         };
         let tracked_ids = tracked_for(&assistant, &state);
         if tracked_ids.is_empty() {
-            if self.sendblue.presence.take_active_for_stop(&assistant.id, &cfg) {
-                let _ = crate::personal_sendblue_presence::send_typing_indicator(
-                    &api_base,
-                    &keys,
-                    &cfg,
-                    crate::personal_sendblue_presence::TypingState::Stop,
-                )
+            drop(_guard);
+            self.sendblue
+                .presence
+                .sync_after_deliver(&assistant.id, &api_base, &keys, &cfg, false, false, false)
                 .await;
-            }
             return Ok(());
         }
         let mut remaining = PER_PASS;
@@ -1594,27 +1866,11 @@ impl Host {
         let more_pending = !pending(&latest, &latest_tracked, &state).is_empty();
         let active_work = crate::personal_sendblue_presence::has_active_tracked_work(&latest, &latest_tracked);
         let adopt = !more_pending && crate::personal_sendblue_presence::has_in_flight_execution(&latest, &latest_tracked);
-        if active_work || more_pending {
-            let at = now();
-            if self.sendblue.presence.should_refresh(&latest.id, &cfg, at, active_work, adopt) {
-                let _ = crate::personal_sendblue_presence::send_typing_indicator(
-                    &api_base,
-                    &keys,
-                    &cfg,
-                    crate::personal_sendblue_presence::TypingState::Start,
-                )
-                .await;
-                self.sendblue.presence.record_started(&latest.id, &cfg, at);
-            }
-        } else if self.sendblue.presence.take_active_for_stop(&latest.id, &cfg) {
-            let _ = crate::personal_sendblue_presence::send_typing_indicator(
-                &api_base,
-                &keys,
-                &cfg,
-                crate::personal_sendblue_presence::TypingState::Stop,
-            )
+        drop(_guard);
+        self.sendblue
+            .presence
+            .sync_after_deliver(&latest.id, &api_base, &keys, &cfg, active_work, more_pending, adopt)
             .await;
-        }
         Ok(())
     }
 
@@ -2978,7 +3234,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inbound_images_and_files_download_and_forward_attachment_markers() {
+    async fn inbound_images_save_markers_text_files_inline_contents_and_pdfs_decline_cleanly() {
         let png = tiny_png();
         let jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0xd9];
         let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".to_vec();
@@ -2991,30 +3247,36 @@ mod tests {
             ("/photo.bin", 200, vec![("content-type", "application/octet-stream".into())], jpeg.clone()),
             ("/anim.gif", 200, vec![], gif.clone()),
             ("/card.webp", 200, vec![], webp.clone()),
-            ("/spec.pdf", 200, vec![], pdf.clone()),
-            ("/crash.md", 200, vec![("content-type", "text/markdown".into())], notes.clone()),
+            ("/spec.pdf", 200, vec![("content-type", "application/pdf".into())], pdf),
+            ("/crash.md", 200, vec![("content-type", "text/markdown".into())], notes),
         ])
         .await;
 
-        let mock = server(vec![reply(
-            200,
-            &[],
-            listing(json!([
-                with(inbound("m-png", ""), "media_url", json!(format!("{cdn}/shot.png"))),
-                with(inbound("m-jpg", "Check this chart"), "media_url", json!(format!("{cdn}/photo.bin"))),
-                with(inbound("m-gif", ""), "media_url", json!(format!("{cdn}/anim.gif"))),
-                with(inbound("m-webp", ""), "media_url", json!(format!("{cdn}/card.webp"))),
-                with(inbound("m-pdf", "Review the spec"), "media_url", json!(format!("{cdn}/spec.pdf"))),
-                with(inbound("m-md", ""), "media_url", json!(format!("{cdn}/crash.md"))),
-            ])),
-        )])
+        let mock = server(vec![
+            reply(
+                200,
+                &[],
+                listing(json!([
+                    with(inbound("m-png", ""), "media_url", json!(format!("{cdn}/shot.png"))),
+                    with(inbound("m-jpg", "Check this chart"), "media_url", json!(format!("{cdn}/photo.bin"))),
+                    with(inbound("m-gif", ""), "media_url", json!(format!("{cdn}/anim.gif"))),
+                    with(inbound("m-webp", ""), "media_url", json!(format!("{cdn}/card.webp"))),
+                    with(inbound("m-pdf-only", ""), "media_url", json!(format!("{cdn}/spec.pdf"))),
+                    with(inbound("m-md", "Explain this crash"), "media_url", json!(format!("{cdn}/crash.md"))),
+                ])),
+            ),
+            reply(200, &[], "{}".into()),
+            reply(200, &[], "{}".into()),
+            reply(200, &[], queued()),
+        ])
         .await;
         let fixture = bridge_to(&mock.base, true, false).await;
 
         fixture.host.personal_sendblue_pass().await;
 
         let events = fixture.events();
-        assert_eq!(events.len(), 6, "{events:?}");
+        // Media-only PDF replies directly instead of creating an event with an unread path.
+        assert_eq!(events.len(), 5, "{events:?}");
         let texts: Vec<String> = events
             .iter()
             .map(|ev| match &ev.source {
@@ -3039,16 +3301,20 @@ mod tests {
         assert!(texts[2].starts_with("Attached image: ") && texts[2].ends_with(".gif"), "{}", texts[2]);
         assert!(texts[3].starts_with("Attached image: ") && texts[3].ends_with(".webp"), "{}", texts[3]);
 
-        // PDF and Markdown map to `Attached file:`.
-        let (pdf_caption, pdf_marker) = texts[4].split_once('\n').expect(&texts[4]);
-        assert_eq!(pdf_caption, "Review the spec");
-        let pdf_path = pdf_marker.strip_prefix("Attached file: ").expect(pdf_marker);
-        assert!(pdf_path.ends_with(".pdf"), "{pdf_path}");
-        assert_eq!(std::fs::read(pdf_path).unwrap(), pdf);
+        // Text file puts its contents directly in the message instead of an unread `Attached file:` path.
+        assert_eq!(
+            texts[4],
+            "Explain this crash\n\nAttached text file (crash.md):\n# Crash log\npanic at main.rs:42"
+        );
 
-        let md_path = texts[5].strip_prefix("Attached file: ").expect(&texts[5]);
-        assert!(md_path.ends_with(".md"), "{md_path}");
-        assert_eq!(std::fs::read(md_path).unwrap(), notes);
+        // Media-only PDF receives `"Pictures and text files only for now."`.
+        let pdf_replies: Vec<String> = mock
+            .posts()
+            .into_iter()
+            .filter(|post| post.path == "/api/send-message")
+            .map(|post| serde_json::from_str::<Value>(&post.body).unwrap()["content"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(pdf_replies, ["Pictures and text files only for now."]);
 
         drop(fixture);
     }
@@ -3285,17 +3551,23 @@ mod tests {
     }
 
     #[test]
-    fn internal_room_and_helper_dumps_stay_in_deck_while_shell_and_failures_text() {
+    fn room_tool_lines_hide_only_queued_reports_shorten_other_room_ops_and_gate_helpers_on_parent() {
         let from_phone = request_for("msg-room-1");
-        let room_read_ok: crate::personal::PersonalTask = serde_json::from_value(json!({
-            "id":"t-room-read","goal":"Read pane","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
+        let room_read_reported: crate::personal::PersonalTask = serde_json::from_value(json!({
+            "id":"t-room-read-reported","goal":"Read pane","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
             "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"read","kind":"command","runsDone":0,"receipts":[],
             "status":"done","operation":{"tool":"room.read","host":"h","cwd":"/tmp","argv":["pane-1"]}
+        })).unwrap();
+        // Inline admin read (`queue_report` skipped — no `report:` event): texts one short line, not 2900 chars!
+        let room_read_inline: crate::personal::PersonalTask = serde_json::from_value(json!({
+            "id":"t-room-read-inline","goal":"Inline read","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
+            "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"read","kind":"command","runsDone":0,"receipts":[],
+            "status":"done","operation":{"tool":"room.read","host":"h","cwd":"/tmp","argv":["pane-80c32c8d"]}
         })).unwrap();
         let room_send_ok: crate::personal::PersonalTask = serde_json::from_value(json!({
             "id":"t-room-send","goal":"Send to worker","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
             "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"write","kind":"command","runsDone":0,"receipts":[],
-            "status":"done","operation":{"tool":"room.send","host":"h","cwd":"/tmp","argv":["pane-1","forge","hi"]}
+            "status":"done","operation":{"tool":"room.send","host":"h","cwd":"/tmp","argv":["pane-80c32c8d","negron","fix the build right away"]}
         })).unwrap();
         let room_fail: crate::personal::PersonalTask = serde_json::from_value(json!({
             "id":"t-room-fail","goal":"Broken room op","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
@@ -3307,57 +3579,233 @@ mod tests {
             "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"read","kind":"command","runsDone":0,"receipts":[],
             "status":"done","operation":{"tool":"command.run","host":"h","cwd":"/tmp","argv":["git","status"]}
         })).unwrap();
-        let helper_task: crate::personal::PersonalTask = serde_json::from_value(json!({
-            "id":"t-helper","goal":"Helper: research","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
+        let helper_with_parent: crate::personal::PersonalTask = serde_json::from_value(json!({
+            "id":"t-helper-parent","goal":"Helper: research","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
+            "parent":"pe-1","maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"read","kind":"helper","runsDone":0,"receipts":[],"status":"done"
+        })).unwrap();
+        let helper_standalone: crate::personal::PersonalTask = serde_json::from_value(json!({
+            "id":"t-helper-alone","goal":"Helper: standalone","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
             "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"read","kind":"helper","runsDone":0,"receipts":[],"status":"done"
         })).unwrap();
 
         let messages: Vec<PersonalMessage> = vec![
             serde_json::from_value(json!({
-                "id":"m-room-read","role":"assistant","kind":"result","at":1,"taskId":"t-room-read",
-                "text":"`room.read pane-1` exited with 0.\n```\n[2900 chars of raw pane transcript]\n```"
+                "id":"m-room-read-reported","role":"assistant","kind":"result","at":1,"taskId":"t-room-read-reported",
+                "text":"`room.read pane-1` exited with 0.\n```\nChat: Build Room (pane-1)\nState: working\n[2900 chars of raw pane transcript]\n```"
             })).unwrap(),
             serde_json::from_value(json!({
-                "id":"m-room-send","role":"assistant","kind":"result","at":2,"taskId":"t-room-send",
-                "text":"`room.send pane-1` exited with 0."
+                "id":"m-room-read-inline","role":"assistant","kind":"result","at":2,"taskId":"t-room-read-inline",
+                "text":"`room.read pane-80c32c8d` exited with 0.\n```\nChat: UCU Work (pane-80c32c8d)\nState: working\nBots: Negron\nMessages 1–30 of 30:\n#1 [Human] huge raw transcript\n```"
             })).unwrap(),
             serde_json::from_value(json!({
-                "id":"m-helper","role":"assistant","kind":"helper","at":3,"taskId":"t-helper",
-                "text":"Helper report on “research”:\nraw notes"
+                "id":"m-room-send","role":"assistant","kind":"result","at":3,"taskId":"t-room-send",
+                "text":"`room.send pane-80c32c8d negron fix the build right away` exited with 0.\n```\nIn UCU Work as message 14 for Negron.\n```"
             })).unwrap(),
             serde_json::from_value(json!({
-                "id":"m-room-fail","role":"assistant","kind":"result","at":4,"taskId":"t-room-fail",
+                "id":"m-helper-parent","role":"assistant","kind":"helper","at":4,"taskId":"t-helper-parent",
+                "text":"Helper report on “research”:\nraw notes consolidated later"
+            })).unwrap(),
+            serde_json::from_value(json!({
+                "id":"m-helper-alone","role":"assistant","kind":"helper","at":5,"taskId":"t-helper-alone",
+                "text":"Helper report on “standalone”:\nonly copy"
+            })).unwrap(),
+            serde_json::from_value(json!({
+                "id":"m-room-fail","role":"assistant","kind":"result","at":6,"taskId":"t-room-fail",
                 "text":"`room.assign pane-9` didn't run: thread not found"
             })).unwrap(),
             serde_json::from_value(json!({
-                "id":"m-shell","role":"assistant","kind":"result","at":5,"taskId":"t-shell",
+                "id":"m-shell","role":"assistant","kind":"result","at":7,"taskId":"t-shell",
                 "text":"`git status` exited with 0.\n```\nclean\n```"
             })).unwrap(),
             serde_json::from_value(json!({
-                "id":"m-summary","role":"assistant","kind":"chat","at":6,"eventId":"pe-2",
-                "text":"Pane 1 finished cleanly."
+                "id":"m-summary","role":"assistant","kind":"chat","at":8,"eventId":"pe-2",
+                "text":"Build Room finished cleanly."
             })).unwrap(),
         ];
 
         let assistant = assistant_with(
             vec![
                 event("pe-1", &from_phone, EventSource::Human { text: "Check pane 1".into(), view_context: None }),
-                event("pe-2", "internal:report:t-room-read", EventSource::Internal { what: "report:t-room-read".into() }),
+                event("pe-2", "internal:report:t-room-read-reported-op-1", EventSource::Internal { what: "report:t-room-read-reported".into() }),
             ],
-            vec![room_read_ok, room_send_ok, room_fail, shell_ok, helper_task],
+            vec![
+                room_read_reported,
+                room_read_inline,
+                room_send_ok,
+                room_fail,
+                shell_ok,
+                helper_with_parent,
+                helper_standalone,
+            ],
             messages,
         );
         let state = state_owning(&from_phone);
         let tracked_ids = tracked(&assistant, &state, no_delegations);
-        let ids: Vec<String> = pending(&assistant, &tracked_ids, &state)
+        let queued: Vec<(String, String)> = pending(&assistant, &tracked_ids, &state)
             .into_iter()
-            .map(|out| out.id)
+            .map(|out| (out.id, out.text))
             .collect();
         assert_eq!(
-            ids,
-            ["m-room-fail", "m-shell", "m-summary"],
-            "successful room.* dumps and raw helper dumps stay silent; failures, shell results, and summaries text"
+            queued,
+            vec![
+                ("m-room-read-inline".into(), "Read UCU Work (working).".into()),
+                ("m-room-send".into(), "In UCU Work as message 14 for Negron.".into()),
+                ("m-helper-alone".into(), "Helper report on “standalone”:\nonly copy".into()),
+                ("m-room-fail".into(), "`room.assign pane-9` didn't run: thread not found".into()),
+                ("m-shell".into(), "`git status` exited with 0.\n```\nclean\n```".into()),
+                ("m-summary".into(), "Build Room finished cleanly.".into()),
+            ]
         );
+    }
+
+    #[tokio::test]
+    async fn refused_presence_calls_enter_cooldown_and_slow_downloads_do_not_hold_assistant_lock() {
+        // 1. Free-line 403 on mark-read and 503 on typing indicator stop calling on subsequent texts/passes.
+        let mock_1 = server(vec![
+            reply(200, &[], listing(json!([inbound("msg-ref-1", "First question")]))),
+            reply(403, &[], json!({"status": "ERROR", "message": "Contact not verified"}).to_string()),
+            reply(503, &[], json!({"status": "ERROR", "message": "Worker firmware unsupported"}).to_string()),
+        ])
+        .await;
+        let fixture = bridge_to(&mock_1.base, true, false).await;
+        fixture.host.personal_sendblue_pass().await;
+        assert_eq!(mock_1.posts().len(), 2, "initial attempt tries mark-read and typing once");
+        assert!(!fixture.host.sendblue.presence.is_active("a"));
+        assert!(fixture.state().last_error.is_none());
+
+        // Second inbound message + active Processing event >45s later makes ZERO presence POSTs during cooldown.
+        let mock_2 = server(vec![reply(
+            200,
+            &[],
+            listing(json!([inbound("msg-ref-2", "Second question")])),
+        )])
+        .await;
+        std::env::set_var("SENDBLUE_API_BASE", &mock_2.base);
+        fixture.host.personal_sendblue_pass().await;
+        assert!(
+            mock_2.posts().is_empty(),
+            "refused presence endpoints must not keep retrying during cooldown: {:?}",
+            mock_2.posts()
+        );
+
+        // 2. Slow attachment download does NOT hold `sendblue_lock`, and concurrent `state` writes survive.
+        let (download_started_tx, download_started_rx) = tokio::sync::oneshot::channel();
+        let (release_download_tx, release_download_rx) = tokio::sync::oneshot::channel();
+        let started_cell = Arc::new(std::sync::Mutex::new(Some(download_started_tx)));
+        let release_cell = Arc::new(tokio::sync::Mutex::new(Some(release_download_rx)));
+        let png = tiny_png();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_cdn = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                if let Some(tx) = started_cell.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_cell.lock().await.take() {
+                    let _ = rx.await;
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    png.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&png).await;
+                let _ = socket.flush().await;
+            }
+        });
+
+        let mock_3 = server(vec![
+            reply(
+                200,
+                &[],
+                listing(json!([with(
+                    inbound("msg-slow-pic", "Slow photo"),
+                    "media_url",
+                    json!(format!("{slow_cdn}/slow.png")),
+                )])),
+            ),
+            reply(200, &[], queued()),
+        ])
+        .await;
+        std::env::set_var("SENDBLUE_API_BASE", &mock_3.base);
+        fixture
+            .host
+            .personal_sendblue_configure(
+                "a",
+                Configure {
+                    sendblue_number: "+15551234567".into(),
+                    owner_number: OWNER.into(),
+                    enabled: true,
+                    notices: NoticeMode::Urgent,
+                },
+            )
+            .await
+            .unwrap();
+        // Re-apply presence cooldown so `mock_3` only serves poll + urgent notice.
+        fixture.host.sendblue.presence.record_mark_read_outcome(
+            "a",
+            &Configure::load(&fixture.host.personal_get("a").unwrap()),
+            crate::personal_sendblue_presence::PresenceOutcome::Refused { cooldown_ms: 600_000 },
+            now(),
+        );
+        fixture.host.sendblue.presence.record_typing_start_outcome(
+            "a",
+            &Configure::load(&fixture.host.personal_get("a").unwrap()),
+            crate::personal_sendblue_presence::PresenceOutcome::Refused { cooldown_ms: 600_000 },
+            now(),
+        );
+
+        let host_for_poll = Arc::clone(&fixture.host);
+        let poll_handle = tokio::spawn(async move {
+            host_for_poll.personal_sendblue_pass().await;
+        });
+
+        // Wait until the media download is actively blocked on the network.
+        tokio::time::timeout(std::time::Duration::from_secs(2), download_started_rx)
+            .await
+            .expect("media download should start")
+            .unwrap();
+
+        // While the download is suspended, urgent notice delivery acquires `sendblue_lock` immediately!
+        let at = now();
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            fixture.host.personal_sendblue_notices(vec![(
+                "a".to_owned(),
+                Notice {
+                    id: "n-during-download".into(),
+                    text: "Urgent while downloading".into(),
+                    task_id: None,
+                    question: None,
+                    urgent: true,
+                    at,
+                    deliver_at: at,
+                    delivered_at: Some(at),
+                    seen_at: None,
+                    fingerprint: "urgent:1".into(),
+                },
+            )]),
+        )
+        .await
+        .expect("sendblue_lock must NOT be held during slow attachment download");
+
+        let _ = release_download_tx.send(());
+        poll_handle.await.unwrap();
+
+        // Both the concurrent notice's `sent` record AND the downloaded photo's `seen` record survived!
+        let final_state = fixture.state();
+        assert!(
+            final_state.sent.contains(&"notice-n-during-download".to_owned()),
+            "concurrent state write during media download must not be clobbered: {final_state:?}"
+        );
+        assert!(
+            final_state.seen.contains(&"msg-slow-pic".to_owned()),
+            "{final_state:?}"
+        );
+        drop(fixture);
     }
 
     #[tokio::test]
