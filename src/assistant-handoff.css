@@ -161,64 +161,7 @@
   color: var(--muted);
 }
 
-/* Clarification UI */
-.assistant-handoff-clarify {
-  display: grid;
-  gap: 8px;
-  padding: 10px;
-  border: 1px solid var(--aa-line, var(--line));
-  border-radius: 10px;
-  background: var(--panel);
-  max-width: 420px;
-}
-.assistant-handoff-clarify-head {
-  font-weight: 600;
-  font-size: 12.5px;
-}
-.assistant-handoff-agent-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  gap: 2px;
-  max-height: 180px;
-  overflow: auto;
-}
-.assistant-handoff-agent-list li {
-  padding: 2px 4px;
-  border-radius: 6px;
-}
-.assistant-handoff-agent-list li.is-highlighted {
-  background: color-mix(in srgb, var(--text) 8%, transparent);
-}
-.assistant-handoff-agent-list label {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-  font-size: 12px;
-  cursor: pointer;
-}
-.assistant-handoff-lead {
-  color: var(--muted);
-  font-style: normal;
-  font-size: 11px;
-}
-.assistant-handoff-order {
-  color: var(--muted);
-  font-style: normal;
-  font-size: 11px;
-}
-.assistant-handoff-preview {
-  font-size: 11px;
-  color: var(--muted);
-}
-.assistant-handoff-clarify-actions {
-  display: flex;
-  gap: 6px;
-  justify-content: flex-end;
-}
-
-/* Paused question */
+/* Paused question and handoff confirmation */
 .assistant-handoff-paused {
   display: grid;
   gap: 8px;
@@ -228,6 +171,12 @@
   background: color-mix(in srgb, #d6a243 8%, var(--panel));
   max-width: 460px;
 }
+.assistant-handoff-paused p {
+  margin: 0;
+}
+.assistant-handoff-paused [role="alert"] {
+  color: var(--danger);
+}
 .assistant-handoff-paused-head {
   font-weight: 600;
   font-size: 12px;
@@ -235,6 +184,10 @@
 .assistant-handoff-paused-actions {
   display: flex;
   gap: 6px;
+}
+.assistant-handoff-paused button.primary {
+  color: var(--accent-ink);
+  font-weight: 600;
 }
 .assistant-handoff-composer {
   display: grid;

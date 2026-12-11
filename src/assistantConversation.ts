@@ -29,6 +29,11 @@ function verifiedOutcome(task: PersonalTask, receipt: PersonalReceipt): string {
 export function assistantConversationMessages(messages: readonly PersonalMessage[], tasks: readonly PersonalTask[], visibleFrom = 0, delegatedTasks: readonly AssistantTask[] = []): AssistantConversationMessage[] {
   const byId = new Map(tasks.filter(task => task.deletedAt == null).map(task => [task.id, task]));
   const visibleEvents = new Set(messages.filter(message => message.at > visibleFrom && message.eventId).map(message => message.eventId));
+  const inlineStepEvents = new Set(
+    messages
+      .filter(message => message.at > visibleFrom && message.role === 'assistant' && (message.kind === 'chat' || message.kind === 'delegation_failed') && message.eventId && (message.stepCount ?? 0) > 0)
+      .map(message => message.eventId!)
+  );
   const executionLines = new Map<string, PersonalMessage[]>();
   for (const message of messages) {
     if (message.taskId && byId.has(message.taskId) && message.role !== 'human' && (message.kind === 'approval' || message.kind === 'result' || message.role === 'system')) {
@@ -64,7 +69,10 @@ export function assistantConversationMessages(messages: readonly PersonalMessage
       text = task.status === 'done' && !verified
         ? 'I couldn’t verify the outcome. Review the task before trying again.'
         : reason || 'The action couldn’t finish. Review the task for details.';
-    } else if (task.status === 'done' && receipt && verified) text = verifiedOutcome(task, receipt);
+    } else if (task.status === 'done' && receipt && verified) {
+      if (task.operation?.tool === 'room.read' && !task.scheduleId && task.fromEvent && inlineStepEvents.has(task.fromEvent)) continue;
+      text = verifiedOutcome(task, receipt);
+    }
     else continue;
     const result = [...lines].reverse().find(line => line.kind === 'result') ?? origin;
     const message: AssistantConversationMessage = { ...result, role: 'assistant', kind: 'update', text, at: Math.max(result.at, task.updatedAt), ...(problem ? { taskProblem: true } : {}) };

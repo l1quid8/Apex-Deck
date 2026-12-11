@@ -544,10 +544,10 @@ export type HandoffSelection = "back" | {
   workers: {
     worker_ids: Array<string>;
   };
-};
+} | "confirm" | "cancel";
 
 /** Which piece is still missing from a pending handoff. */
-export type HandoffSlot = "project" | "thread" | "workers";
+export type HandoffSlot = "project" | "thread" | "workers" | "confirm";
 
 /** A private draft, written to the transcript only when its target can run it. */
 export type HeldMessage = {

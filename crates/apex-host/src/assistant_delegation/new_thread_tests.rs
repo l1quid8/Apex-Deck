@@ -183,7 +183,7 @@ fn restart_new_thread_preserves_preparation_revision_and_atomic_gate() {
     // preparation, even when no child existed at the crash boundary.
     f.host.change_monitor("workspace", |current,_| { current.revision += 1; Ok(()) }).unwrap();
     input.expected_revision = f.host.personal_get(&input.assistant_id).unwrap().revision;
-    let receipt = f.host.prepare_personal_delegation_with_preparation(input.clone(), Some(0), owner.clone(), monitor.revision).unwrap();
+    let receipt = f.host.prepare_personal_delegation_with_preparation(input.clone(), Some(0), owner.clone(), monitor.revision, false).unwrap();
     let admitted = task(&f, &receipt);
     assert_eq!(admitted.status, TaskStatus::Queued);
     assert_eq!(admitted.owner, owner);
@@ -200,7 +200,7 @@ fn restart_new_thread_preserves_preparation_revision_and_atomic_gate() {
     let held = recovered.assistant_tasks.get(&admitted.id).unwrap().unwrap();
     assert!(held.execution_thread_id.is_none());
     assert!(held.attempts.is_empty());
-    assert!(f.host.prepare_personal_delegation_with_preparation(input.clone(), Some(0), owner, monitor.revision + 1).is_err(), "a retry cannot replace the captured revision");
+    assert!(f.host.prepare_personal_delegation_with_preparation(input.clone(), Some(0), owner, monitor.revision + 1, false).is_err(), "a retry cannot replace the captured revision");
     drop(recovered);
     // A crash after release followed by durable reply Stop must also remain
     // inert on startup, before the personal worker's reconciliation pass.
@@ -238,6 +238,6 @@ fn frozen_ask_before_first_child_does_not_upgrade_to_full() {
         Ok(())
     }).unwrap();
     input.expected_revision=f.host.personal_get(&input.assistant_id).unwrap().revision;
-    let receipt=f.host.prepare_personal_delegation_with_preparation(input,Some(0),owner,monitor.revision).unwrap();
+    let receipt=f.host.prepare_personal_delegation_with_preparation(input,Some(0),owner,monitor.revision, false).unwrap();
     assert_eq!(task(&f,&receipt).status,TaskStatus::Proposed,"saved Ask preparation must still require approval after an access upgrade");
 }

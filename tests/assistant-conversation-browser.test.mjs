@@ -104,7 +104,7 @@ test('real assistant chat and companion keep outcomes conversational, decisions 
   finally { await server.close(); fs.rmSync(temp, { recursive: true, force: true }); }
 });
 
-test('round 1 handoff pill, popover, agent picker, and paused replies work in the browser', { timeout: 180000 }, async () => {
+test('round 1 handoff pill, popover, confirm card, and paused replies work in the browser', { timeout: 180000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'deck-handoff-ui-'));
   const html = '<div id="root"></div><script type="module" src="/tests/helpers/assistant-handoff-browser.jsx"></script>';
   const server = await createServer({ cacheDir: path.join(temp, 'vite-cache'), server: { port: 0 }, logLevel: 'error', plugins: [{ name: 'handoff-ui-test', configureServer(s) { s.middlewares.use('/__handoff_ui', async (_q, res) => { res.setHeader('Content-Type', 'text/html'); res.end(await s.transformIndexHtml('/__handoff_ui', html)); }); } }] });

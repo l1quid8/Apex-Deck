@@ -6,11 +6,11 @@ import { taskQuestionLinks, type AlfredQuestionTarget } from "./phone/alfredQues
  * - Ordered agent/team with lead badge, preview before Start
  * - No ghost horizon colored border, fixed 24px composer auxiliary space handled by parent
  */
-import { forwardRef, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
+import { forwardRef, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import type { AssistantTask } from './assistantTaskModel';
-import type { PersonalLane, PendingHandoff, HandoffOptions, HandoffSelection, HandoffQuestion, PendingControlConfirmation } from './personalAssistant';
-import { deriveHandoffPill, deriveHandoffPopover, classifyPlainHandoffReply, handoffQuestionKey, startLabel, preserveTypedAgentOrder, type TaskConversationProgress, type TaskConversationEvent } from './assistantHandoffModel';
+import type { PersonalLane, PendingHandoff, HandoffQuestion, PendingControlConfirmation } from './personalAssistant';
+import { deriveHandoffPill, deriveHandoffPopover, classifyPlainHandoffReply, handoffQuestionKey, preserveTypedAgentOrder, type TaskConversationProgress, type TaskConversationEvent } from './assistantHandoffModel';
 
 export function HandoffPillView({
   task,
@@ -197,85 +197,6 @@ const HandoffPopoverImpl = forwardRef<HTMLDivElement, PopoverProps>(function Han
 const HandoffPopover = HandoffPopoverImpl;
 
 // ---------------------------------------------------------------------------
-// Clarification UI: project/thread/agents with ordered multi-select and lead
-// ---------------------------------------------------------------------------
-export function AgentClarification({
-  allAgents,
-  agentNames = {},
-  typedOrder,
-  onOrderChange,
-  onStart,
-  onBack,
-  questionId,
-  isFirstQuestion,
-}: {
-  allAgents: string[];
-  agentNames?: Record<string, string>;
-  typedOrder: string[]; // ordered distinct
-  onOrderChange: (ordered: string[]) => void;
-  onStart: (ordered: string[]) => void;
-  onBack?: () => void;
-  questionId?: string;
-  isFirstQuestion?: boolean;
-}) {
-  const [filter, setFilter] = useState('');
-  const [highlight, setHighlight] = useState(0);
-
-  const filtered = allAgents.filter(a => (agentNames[a] ?? a).toLowerCase().includes(filter.toLowerCase()));
-  const preview = typedOrder.length ? `${typedOrder.map(id => agentNames[id] ?? id).join(' + ')} · ${agentNames[typedOrder[0]] ?? typedOrder[0]} leads` : '';
-
-  const toggle = (id: string) => {
-    const exists = typedOrder.includes(id);
-    const next = exists ? typedOrder.filter(x => x !== id) : [...typedOrder, id];
-    // enforce max 10, distinct
-    const dedup = [...new Set(next)].slice(0, 10);
-    onOrderChange(dedup);
-  };
-
-  const onKey = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'ArrowDown') { e.preventDefault(); setHighlight(h => Math.min(h + 1, Math.max(filtered.length - 1, 0))); }
-    if (e.key === 'ArrowUp') { e.preventDefault(); setHighlight(h => Math.max(h - 1, 0)); }
-    if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey) {
-      e.preventDefault();
-      if (filtered[highlight]) toggle(filtered[highlight]);
-    }
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-      e.preventDefault();
-      if (typedOrder.length) onStart(typedOrder);
-    }
-  };
-
-  return (
-    <div className="assistant-handoff-clarify" data-question-id={questionId}>
-      <div className="assistant-handoff-clarify-head">Who should work on this? Choose one or more.</div>
-      <input type="text" placeholder="Filter agents…" value={filter} onChange={e => { setFilter(e.target.value); setHighlight(0); }} onKeyDown={onKey} aria-label="Filter agents" />
-      <ul className="assistant-handoff-agent-list" role="listbox">
-        {filtered.map((agent, idx) => {
-          const checked = typedOrder.includes(agent);
-          const isLead = checked && typedOrder[0] === agent;
-          return (
-            <li key={agent} role="option" aria-selected={checked} className={highlight === idx ? 'is-highlighted' : ''}>
-              <label>
-                <input type="checkbox" checked={checked} onChange={() => toggle(agent)} />
-                <span>{agentNames[agent] ?? agent}</span>
-                {isLead && <em className="assistant-handoff-lead">· leads</em>}
-                {checked && !isLead && typedOrder.indexOf(agent) > 0 && <em className="assistant-handoff-order">· #{typedOrder.indexOf(agent) + 1}</em>}
-              </label>
-            </li>
-          );
-        })}
-      </ul>
-      {preview && <div className="assistant-handoff-preview" role="status">{preview}</div>}
-      <div className="assistant-handoff-clarify-actions">
-        {!isFirstQuestion && <button type="button" onClick={() => onBack?.()}>Back</button>}
-        <button type="button" className="primary" disabled={!typedOrder.length} onClick={() => onStart(typedOrder)}>{startLabel(typedOrder.length)}</button>
-      </div>
-      <div className="assistant-handoff-hint">Enter ticks a name. ⌘↵ or Ctrl+↵ starts.</div>
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
 // Paused question handling — explicit Continue/Stop only
 // ---------------------------------------------------------------------------
 export function PausedQuestion({
@@ -325,28 +246,28 @@ export { preserveTypedAgentOrder, classifyPlainHandoffReply };
 
 
 export function HandoffDraftView({draft, lane}: {draft: PendingHandoff; lane: PersonalLane}) {
-  const [options, setOptions] = useState<HandoffOptions | null>(null);
-  const [workers, setWorkers] = useState<string[]>([]);
-  const [title, setTitle] = useState('');
   const [problem, setProblem] = useState('');
   const [busy, setBusy] = useState(false);
   useEffect(() => {
-    let current = true; setOptions(null); setProblem(''); setWorkers(draft.destination?.workers ?? []);
-    lane.handoffOptions?.(draft.id).then(value => { if (current) setOptions(value); }).catch(error => { if (current) setProblem(String(error)); });
-    return () => { current = false; };
+    setProblem('');
   }, [draft.id, draft.revision, lane.ref?.hostId, lane.ref?.assistantId]);
-  const select = async (selection: HandoffSelection) => {
-    if (busy || !lane.handoffSelect) return; setBusy(true); setProblem('');
-    try { await lane.handoffSelect(draft, selection); } catch (error) { setProblem(error instanceof Error ? error.message : String(error)); } finally { setBusy(false); }
+  if (draft.missing !== 'confirm') return null;
+  const off = busy || lane.offline || !lane.handoffSelect;
+  const select = async (selection: 'confirm' | 'cancel') => {
+    if (off) return;
+    setBusy(true);
+    setProblem('');
+    try { await lane.handoffSelect!(draft, selection); }
+    catch (error) { setProblem(error instanceof Error ? error.message : String(error)); }
+    finally { setBusy(false); }
   };
-  return <section className="assistant-handoff-clarify" aria-label="Finish choosing where to hand off your request" aria-busy={busy}>
-    <p>{draft.originalRequest}</p>
+  return <section className="assistant-handoff-paused" aria-label="Confirm starting task" aria-busy={busy}>
+    <p>{draft.plan || draft.originalRequest}</p>
     {problem && <p role="alert">{problem}</p>}
-    {!options ? <p>Loading saved choices…</p> : <fieldset disabled={busy || lane.offline}>
-      {draft.missing === 'project' && <><legend>Which project?</legend>{options.projects.map(choice => <button key={choice.project.workspaceId} type="button" onClick={() => void select({project:{project:choice.project}})}>{choice.label}</button>)}</>}
-      {draft.missing === 'thread' && <><button type="button" onClick={() => void select('back')}>Back</button><legend>Existing thread or a new thread?</legend>{options.threads.map(choice => <button key={choice.id} type="button" onClick={() => void select({thread:{thread_id:choice.id}})}>{choice.title}</button>)}<label>New thread title<input value={title} onChange={event => setTitle(event.target.value)} /></label><button type="button" disabled={!title.trim()} onClick={() => void select({newThread:{title:title.trim()}})}>Use a new thread</button></>}
-      {draft.missing === 'workers' && <AgentClarification allAgents={options.workers.map(w => w.id)} agentNames={Object.fromEntries(options.workers.map(w => [w.id,w.name]))} typedOrder={workers} onOrderChange={setWorkers} onStart={ids => void select({workers:{worker_ids:ids}})} onBack={() => void select("back")} />}
-    </fieldset>}
+    <div className="assistant-handoff-paused-actions">
+      <button type="button" className="primary" disabled={off} onClick={() => void select('confirm')}>Start</button>
+      <button type="button" disabled={off} onClick={() => void select('cancel')}>Cancel</button>
+    </div>
   </section>;
 }
 

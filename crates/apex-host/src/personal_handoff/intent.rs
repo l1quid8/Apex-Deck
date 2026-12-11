@@ -1,0 +1,428 @@
+//! What a handoff needs, read only from the human's own words.
+//!
+//! Pure and host-side. Nothing here reads model output or outside text: the
+//! caller passes the verified human message and the saved names to match.
+
+/// A saved agent: its id and the name the human knows it by now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    pub id: String,
+    pub name: String,
+}
+
+/// Where the human asked the work to go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadPick {
+    Existing(String),
+    New { title: Option<String> },
+}
+
+/// Lowercase with curly quotes and dashes folded, so matching is plain.
+fn fold(text: &str) -> String {
+    text.to_lowercase().replace(['’', '‘'], "'").replace(['‐', '‑', '–', '—'], "-")
+}
+
+/// Natural openers that turn the rest of the sentence into a request:
+/// "lets create…", "i think we need a…", "can we get…".
+const FRAMES: &[&str] = &[
+    "i think we need to ", "i think we need ", "i think we should ", "we need to ", "we need ", "we should ",
+    "let's ", "lets ", "let us ", "i want you to ", "i want ", "i'd like you to ", "i'd like ",
+    "i would like you to ", "i would like ", "go ahead and ", "can we ", "could we ", "can you ", "could you ",
+    "please ", "ok ", "okay ", "so ", "and ", "now ", "then ",
+];
+
+/// Frames that say the human wants something. Only these let a bare noun
+/// phrase ("we need a new dev reload") count as work; a discourse lead-in
+/// like "so a quick note…" or "ok a couple thoughts" does not.
+const DESIRE: &[&str] = &[
+    "i think we need to ", "i think we need ", "i think we should ", "we need to ", "we need ", "we should ",
+    "i want ", "i'd like ", "i would like ",
+];
+
+/// Openers that make the message a question, a quote, a negation or a status
+/// ask. These never start work, however the rest reads.
+const NOT_WORK: &[&str] = &[
+    "tell me ", "explain ", "summarize ", "describe ", "what ", "what's ", "why ", "how ", "when ", "where ",
+    "who ", "which ", "is ", "are ", "was ", "were ", "did ", "does ", "do you ", "have you ", "has ", "if ",
+    "suppose ", "imagine ", "don't ", "do not ", "never ", "wait", "stop", "cancel", "update me ", "thanks",
+    "thank you", "get me ", "give me ", "show me ", "remind me ", "no ", "not ", "looks ",
+];
+
+/// The request verbs and "get/put X on" frames that mean "start this".
+const WORK: &[&str] = &[
+    "clean up ", "check ", "do ", "handle ", "take ", "work ", "fix ", "review ", "build ", "implement ", "run ",
+    "investigate ", "make ", "ask ", "assign ", "send ", "inspect ", "research ", "perform ", "create ", "finish ",
+    "repair ", "edit ", "change ", "update ", "add ", "remove ", "delete ", "write ", "design ", "test ",
+    "delegate ", "start ", "open ", "launch ", "spin up ", "have ", "tell ", "get ", "put ", "hand ", "give ",
+    "kick off ", "set up ", "redo ", "rerun ", "a new ", "an new ", "a ", "an ", "new thread", "another ",
+];
+
+/// Personal-assistant work intent over the verified human text. Wider than
+/// `human_requests_work` (which per-project ApexAgent shares), never narrower.
+pub fn requests_work(text: &str) -> bool {
+    if crate::assistant_delegation::human_requests_work(text) {
+        return true;
+    }
+    let scoped = fold(crate::assistant_conversation::strip_leading_scope(text).trim());
+    if scoped.is_empty() || scoped.starts_with(['"', '\'', '`', '“', '>']) || (scoped.trim_end().ends_with('?') && !asks_for_action(&scoped)) {
+        return false;
+    }
+    if framed_work(&scoped) {
+        return true;
+    }
+    // "In tiles/features we need…": a short scope with no comma. Try after
+    // one, two or three scope words.
+    if !["in ", "for ", "on "].iter().any(|p| scoped.starts_with(p)) {
+        return false;
+    }
+    let words = scoped.split(' ').collect::<Vec<_>>();
+    (2..=4.min(words.len().saturating_sub(1))).any(|skip| framed_work(&words[skip..].join(" ")))
+}
+
+fn framed_work(text: &str) -> bool {
+    let mut rest = text.trim_start().to_owned();
+    if NOT_WORK.iter().any(|p| rest.starts_with(p)) {
+        return false;
+    }
+    let mut framed = false;
+    while let Some((frame, next)) = FRAMES.iter().find_map(|p| rest.strip_prefix(p).map(|n| (*p, n))) {
+        framed |= DESIRE.contains(&frame);
+        rest = next.trim_start().to_owned();
+        if NOT_WORK.iter().any(|p| rest.starts_with(p)) {
+            return false;
+        }
+    }
+    // "a new dev reload" or "a thread for…" only counts after a frame like
+    // "we need"; on its own a bare noun phrase is just talk.
+    WORK.iter().any(|p| rest.starts_with(p) && (framed || !matches!(*p, "a " | "an " | "a new " | "an new " | "another ")))
+}
+
+/// A question, quote, thanks or negation: never a reason to offer Start,
+/// whatever Alfred proposed.
+pub fn clearly_not_work(text: &str) -> bool {
+    let scoped = fold(crate::assistant_conversation::strip_leading_scope(text).trim());
+    let mut rest = scoped.as_str();
+    while let Some(next) = FRAMES.iter().find_map(|p| rest.strip_prefix(p)) {
+        rest = next.trim_start();
+    }
+    scoped.is_empty() || scoped.starts_with(['"', '\'', '`', '“', '>'])
+        || (scoped.trim_end().ends_with('?') && !asks_for_action(&scoped))
+        || NOT_WORK.iter().any(|p| scoped.starts_with(p) || rest.starts_with(p))
+        || matches!(scoped.trim_end_matches(['.', '!']), "ok" | "okay" | "cool" | "nice" | "great" | "got it" | "lol" | "hmm")
+}
+
+/// "Can you…/could we…?" asks for action even with a question mark.
+fn asks_for_action(text: &str) -> bool {
+    ["can you ", "could you ", "can we ", "could we ", "will you ", "would you "].iter().any(|p| text.starts_with(p))
+}
+
+/// Words that put the agents after them on the job.
+const ASSIGN: &[&str] = &["with", "use", "using", "have", "ask", "get", "put", "assign", "to", "by", "let", "add", "include", "tell"];
+/// Words that keep a list of agents going.
+const JOIN: &[&str] = &["and", "&", "+", "plus", "also"];
+/// Words that take the next agent off the job.
+const NEGATE: &[&str] = &["not", "never", "without", "except", "dont", "don't", "no"];
+
+/// Agents the human put on the job, in the order they named them.
+///
+/// A name counts only with assignment framing ("with Opussy", "get Opussy and
+/// Methos on…", "@opussy"), so "fix the null check" does not name Null and
+/// "have Opussy fix what Negron broke" names only Opussy. A negated name
+/// ("not Negron", "don't use Negron") is skipped. When `bare` is true the
+/// message is an answer to "who should work on it?", so plain names count.
+pub fn named_workers(text: &str, agents: &[Named], bare: bool) -> Vec<String> {
+    let folded = fold(text);
+    let tokens = tokenize(&folded);
+    let mut out = Vec::<String>::new();
+    let mut listing = bare;
+    let mut negated = false;
+    let mut index = 0;
+    while index < tokens.len() {
+        let (word, at_sign) = &tokens[index];
+        if let Some((id, used)) = agent_at(&tokens, index, agents) {
+            if (listing || *at_sign) && !negated && !out.contains(&id) {
+                out.push(id);
+            }
+            negated = false;
+            index += used;
+            continue;
+        }
+        if NEGATE.contains(&word.as_str()) {
+            negated = true;
+            listing = false;
+        } else if ASSIGN.contains(&word.as_str()) {
+            listing = !negated;
+            // "don't use Negron": the negation carries through the verb.
+        } else if JOIN.contains(&word.as_str()) || word == "," {
+            // Keeps the current list (or negation) going.
+        } else {
+            listing = false;
+            negated = false;
+        }
+        index += 1;
+    }
+    out
+}
+
+/// Words with a flag for a leading "@". Commas are their own token.
+fn tokenize(text: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut at = false;
+    let flush = |word: &mut String, at: &mut bool, out: &mut Vec<(String, bool)>| {
+        if !word.is_empty() {
+            out.push((std::mem::take(word), *at));
+        }
+        *at = false;
+    };
+    for c in text.chars() {
+        if c.is_alphanumeric() || c == '\'' || c == '_' || c == '-' {
+            word.push(c);
+        } else if c == '@' && word.is_empty() {
+            at = true;
+        } else {
+            flush(&mut word, &mut at, &mut out);
+            if matches!(c, ',' | '&' | '+') {
+                out.push((c.to_string(), false));
+            } else if matches!(c, '.' | ';' | ':' | '!' | '?' | '\n') {
+                out.push((".".into(), false));
+            }
+        }
+    }
+    flush(&mut word, &mut at, &mut out);
+    out.iter_mut().for_each(|(w, _)| *w = w.trim_matches(['\'', '-']).to_owned());
+    out.retain(|(w, _)| !w.is_empty());
+    out
+}
+
+/// The agent whose (possibly multi-word) name starts at `index`, and how many
+/// tokens it used. Current display names win; an id only counts when no
+/// display name already claims that word.
+fn agent_at(tokens: &[(String, bool)], index: usize, agents: &[Named]) -> Option<(String, usize)> {
+    let mut best: Option<(String, usize)> = None;
+    for agent in agents {
+        let name = tokenize(&fold(&agent.name)).into_iter().map(|(w, _)| w).collect::<Vec<_>>();
+        if !name.is_empty() && tokens.len() >= index + name.len()
+            && tokens[index..index + name.len()].iter().map(|(w, _)| w).eq(name.iter())
+            && best.as_ref().is_none_or(|(_, used)| name.len() > *used)
+        {
+            best = Some((agent.id.clone(), name.len()));
+        }
+    }
+    if best.is_some() {
+        return best;
+    }
+    let word = &tokens[index].0;
+    let by_id = agents.iter().filter(|a| fold(&a.id) == *word).collect::<Vec<_>>();
+    let shadowed = agents.iter().any(|a| fold(&a.name) == *word);
+    (by_id.len() == 1 && !shadowed).then(|| (by_id[0].id.clone(), 1))
+}
+
+/// "new thread", "call it X", or an existing thread's exact title.
+pub fn thread_pick(text: &str, threads: &[Named]) -> Option<ThreadPick> {
+    let folded = fold(text);
+    let title = new_title(text);
+    let new = ["new thread", "new chat", "a thread called", "a thread named", "new one", "fresh thread", "separate thread"]
+        .iter().any(|p| folded.contains(p));
+    if new || title.is_some() {
+        if let Some(title) = &title {
+            // "call it Bug #4" with an existing Bug #4 still means a new thread.
+            return Some(ThreadPick::New { title: Some(title.clone()) });
+        }
+        return Some(ThreadPick::New { title: None });
+    }
+    let found = threads.iter().filter(|t| phrase_occurs(&folded, &fold(&t.name))).collect::<Vec<_>>();
+    // A title inside another title ("Bug" in "Bug #4") must not pick both.
+    let longest = found.iter().map(|t| t.name.len()).max()?;
+    let best = found.iter().filter(|t| t.name.len() == longest).collect::<Vec<_>>();
+    (best.len() == 1).then(|| ThreadPick::Existing(best[0].id.clone()))
+}
+
+/// The title after "call it", "called", "named" or "titled", kept as typed.
+pub fn new_title(text: &str) -> Option<String> {
+    // ASCII lowercasing keeps byte offsets, so the title is cut from the text as typed.
+    let lower = text.to_ascii_lowercase();
+    // A cue counts only as a whole word: "renamed", "untitled" and
+    // "recalled" don't name a thread.
+    let (at, cue) = ["call it ", "called ", "named ", "titled ", "name it ", "title it "]
+        .iter().filter_map(|cue| lower.match_indices(cue).map(|(at, _)| at)
+            .find(|&at| !lower[..at].ends_with(|c: char| c.is_alphanumeric())).map(|at| (at, cue.len())))
+        .min_by_key(|(at, _)| *at)?;
+    tidy_title(&text[at + cue..])
+}
+
+/// What the work is "on", for a new thread with no title: "get opussy on
+/// bug #4 in a new thread" → "Bug #4".
+pub fn topic_title(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let at = lower.find(" on ")? + 4;
+    let rest = &text[at..];
+    let lower_rest = &lower[at..];
+    let end = [" in a ", " in the ", " in ", " with ", " using "].iter().filter_map(|cue| lower_rest.find(cue)).min().unwrap_or(rest.len());
+    let mut title = tidy_title(&rest[..end])?;
+    if ["it", "this", "that", "them"].contains(&title.to_lowercase().as_str()) {
+        return None;
+    }
+    if let Some(first) = title.chars().next() {
+        title = first.to_uppercase().chain(title.chars().skip(1)).collect();
+    }
+    Some(title)
+}
+
+fn tidy_title(raw: &str) -> Option<String> {
+    let end = raw.find(['.', ',', ';', '\n', '!', '?']).unwrap_or(raw.len());
+    let mut title = raw[..end].trim().trim_matches(['"', '\'', '“', '”', '`']).trim().to_owned();
+    for stop in [" and ", " with ", " for ", " then "] {
+        if let Some(cut) = title.to_ascii_lowercase().find(stop) {
+            title.truncate(cut);
+        }
+    }
+    let title = title.trim().chars().take(100).collect::<String>();
+    (!title.is_empty()).then_some(title)
+}
+
+/// "in apex-deck", "for hem", "on tiles": a project the human named.
+pub fn project_pick(text: &str, projects: &[Named]) -> Option<String> {
+    let folded = fold(text);
+    let found = projects.iter().filter(|p| {
+        let name = fold(&p.name);
+        ["in ", "for ", "on ", "to ", "at "].iter().any(|cue| phrase_occurs(&folded, &format!("{cue}{name}")))
+            || folded.trim_start().starts_with(&format!("{name},")) || folded.trim_start().starts_with(&format!("{name}:"))
+            || folded.contains(&format!("{name}/"))
+    }).collect::<Vec<_>>();
+    (found.len() == 1).then(|| found[0].id.clone())
+}
+
+/// A whole-message answer that names exactly one of `choices` ("apex-deck",
+/// "the new one", "Bug #4").
+pub fn bare_choice(text: &str, choices: &[Named]) -> Option<String> {
+    let answer = fold(text).trim().trim_end_matches(['.', '!']).trim_start_matches("the ").trim().to_owned();
+    let found = choices.iter().filter(|c| fold(&c.name) == answer || fold(&c.id) == answer).collect::<Vec<_>>();
+    (found.len() == 1).then(|| found[0].id.clone())
+}
+
+/// A short yes to the plan on screen. Only meaningful while a plan waits.
+pub fn confirms(text: &str) -> bool {
+    let answer = fold(text).trim().trim_end_matches(['.', '!']).trim().to_owned();
+    matches!(answer.as_str(), "yes" | "y" | "yep" | "yeah" | "yup" | "sure" | "ok" | "okay" | "go" | "go ahead" | "start"
+        | "start it" | "do it" | "yes please" | "please do" | "sounds good" | "go for it" | "ship it" | "👍")
+}
+
+fn phrase_occurs(text: &str, phrase: &str) -> bool {
+    if phrase.is_empty() {
+        return false;
+    }
+    text.match_indices(phrase).any(|(at, found)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + found.len()..].chars().next();
+        before.is_none_or(|c| !c.is_alphanumeric()) && after.is_none_or(|c| !c.is_alphanumeric())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agents() -> Vec<Named> {
+        [("jigga", "Opussy"), ("mythos", "Methos"), ("forge", "Negron"), ("null", "Null"), ("thadious", "Thadious")]
+            .into_iter().map(|(id, name)| Named { id: id.into(), name: name.into() }).collect()
+    }
+
+    #[test]
+    fn natural_requests_are_work() {
+        for text in [
+            "lets get opussy and methos on bug #4 in a new thread",
+            "Lets create a new thread but with opussy",
+            "create a new thread with opussy. Build the #2 option",
+            "I think we need a new dev reload in tiles/features",
+            "In tiles/features we need a new dev reload",
+            "Lets start a new thread with opussy and methos",
+            "get opussy on the attachment previews",
+            "put negron on bug #5",
+            "can you get thadious to fix the tests?",
+            "In apex-deck, start a review of PR #208",
+        ] {
+            assert!(requests_work(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn questions_thanks_quotes_and_negations_are_not_work() {
+        for text in [
+            "Thanks", "Looks good", "Please give me a status update", "What's the latest on Bug #4?",
+            "Why", "Yes", "have you fixed it?", "tell me what opussy did", "\"run the tests\" is what he said",
+            "don't start anything", "is opussy still working?", "a new dev reload", "Call it bug#4",
+            // A discourse lead-in doesn't turn a bare noun phrase into work.
+            "So a quick note on bug #4", "Ok a couple thoughts", "And another thing, the PR looks close",
+            "Now an update on the build", "Okay a question", "Then a break",
+        ] {
+            assert!(!requests_work(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn title_cues_are_whole_words() {
+        assert_eq!(new_title("Fix the renamed migration in Checkout fix"), None);
+        assert_eq!(new_title("look at the untitled draft"), None);
+        assert_eq!(new_title("the recalled build, call it Bug #6"), Some("Bug #6".into()));
+        assert_eq!(new_title("a new thread named Bug #7"), Some("Bug #7".into()));
+    }
+
+    #[test]
+    fn only_assigned_agents_are_named() {
+        let a = agents();
+        assert_eq!(named_workers("lets get opussy and methos on bug #4", &a, false), ["jigga", "mythos"]);
+        assert_eq!(named_workers("create a new thread with opussy", &a, false), ["jigga"]);
+        assert_eq!(named_workers("Lets create a new thread but with opussy", &a, false), ["jigga"]);
+        assert_eq!(named_workers("Use Opussy, not Negron", &a, false), ["jigga"]);
+        assert_eq!(named_workers("Have Opussy fix what Negron broke", &a, false), ["jigga"]);
+        assert!(named_workers("fix the null check in apex-deck", &a, false).is_empty());
+        assert_eq!(named_workers("don't use negron, use thadious", &a, false), ["thadious"]);
+        assert_eq!(named_workers("@opussy please take bug 4", &a, false), ["jigga"]);
+        assert_eq!(named_workers("Opussy + Methos", &a, true), ["jigga", "mythos"]);
+        assert!(named_workers("Opussy + Methos", &a, false).is_empty());
+    }
+
+    #[test]
+    fn an_old_id_counts_only_when_no_current_name_claims_it() {
+        let a = agents();
+        assert_eq!(named_workers("with forge", &a, false), ["forge"]);
+        let clash = vec![Named { id: "forge".into(), name: "Negron".into() }, Named { id: "x".into(), name: "Forge".into() }];
+        assert_eq!(named_workers("with forge", &clash, false), ["x"]);
+    }
+
+    #[test]
+    fn threads_titles_and_projects() {
+        let threads = vec![Named { id: "t4".into(), name: "Bug #4".into() }, Named { id: "tb".into(), name: "Bug".into() }];
+        assert_eq!(thread_pick("add it to bug #4", &threads), Some(ThreadPick::Existing("t4".into())));
+        assert_eq!(thread_pick("new one, call it bug #5", &threads), Some(ThreadPick::New { title: Some("bug #5".into()) }));
+        assert_eq!(thread_pick("Call it bug#4", &threads), Some(ThreadPick::New { title: Some("bug#4".into()) }));
+        assert_eq!(thread_pick("lets get opussy on it in a new thread", &threads), Some(ThreadPick::New { title: None }));
+        assert_eq!(thread_pick("get opussy on the attachment previews", &threads), None);
+        let projects = vec![Named { id: "p1".into(), name: "apex-deck".into() }, Named { id: "p2".into(), name: "hem".into() }];
+        assert_eq!(project_pick("In apex-deck, start a review", &projects), Some("p1".into()));
+        assert_eq!(project_pick("fix them in hem", &projects), Some("p2".into()));
+        assert_eq!(project_pick("get opussy on the previews", &projects), None);
+        assert_eq!(bare_choice("apex-deck", &projects), Some("p1".into()));
+        assert_eq!(topic_title("lets get opussy and methos on bug #4 in a new thread"), Some("Bug #4".into()));
+        assert_eq!(topic_title("put negron on it"), None);
+    }
+
+    #[test]
+    fn yes_is_not_clearly_off_topic_but_questions_are() {
+        assert!(!clearly_not_work("Yes"));
+        assert!(!clearly_not_work("go ahead"));
+        assert!(clearly_not_work("What's the latest on Bug #4?"));
+        assert!(clearly_not_work("Thanks"));
+        assert!(clearly_not_work("don't start anything"));
+    }
+
+    #[test]
+    fn only_a_short_yes_confirms() {
+        assert!(confirms("Yes"));
+        assert!(confirms("go"));
+        assert!(confirms("do it!"));
+        assert!(!confirms("yes but use thadious"));
+        assert!(!confirms("why"));
+    }
+}
