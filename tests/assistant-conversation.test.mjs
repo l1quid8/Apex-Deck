@@ -106,3 +106,63 @@ test('delegated milestones project once with saved attribution and keep cleared 
  assert.equal(assistantConversationMessages([human],[],3,[job]).length,1);
  assert.equal(assistantConversationMessages([],[],0,[job]).length,0);
 });
+
+test('succeeded inline room.read folds into the steps line only when its reply has stepCount > 0, while failed, standalone and scheduled reads stay visible', () => {
+  const human = { id: 'h-1', role: 'human', kind: 'chat', text: 'What happened in Bug #4?', at: 1, eventId: 'ev-1' };
+  const readUpdate = { id: 'u-1', role: 'system', kind: 'update', text: 'Running without asking.', at: 3, taskId: 'read-1' };
+  const readResult = { id: 'r-1', role: 'assistant', kind: 'result', text: 'room.read exited with 0.', at: 5, taskId: 'read-1' };
+  const replyWithSteps = { id: 'a-1', role: 'assistant', kind: 'chat', text: 'Opussy fixed the preview.', at: 8, eventId: 'ev-1', stepCount: 1 };
+  const readTask = {
+    ...task,
+    id: 'read-1',
+    fromEvent: 'ev-1',
+    updatedAt: 5,
+    operation: { ...task.operation, tool: 'room.read', argv: ['thread-4'] },
+    receipts: [receipt],
+  };
+
+  // Succeeded inline read with stepCount > 0 on chat or delegation_failed reply: folded (no extra bubble).
+  assert.deepEqual(
+    assistantConversationMessages([human, readUpdate, readResult, replyWithSteps], [readTask]),
+    [human, replyWithSteps],
+  );
+  const failedReplyWithSteps = { ...replyWithSteps, kind: 'delegation_failed', text: "I couldn't start that." };
+  assert.deepEqual(
+    assistantConversationMessages([human, readUpdate, readResult, failedReplyWithSteps], [readTask]),
+    [human, failedReplyWithSteps],
+  );
+
+  // Standalone read (reply has no stepCount or stepCount === 0): stays visible.
+  for (const reply of [{ ...replyWithSteps, stepCount: undefined }, { ...replyWithSteps, stepCount: 0 }]) {
+    const shown = assistantConversationMessages([human, readUpdate, readResult, reply], [readTask]);
+    assert.equal(shown.length, 3);
+    assert.equal(shown[1].text, 'Read the chat. Its saved messages are in Tasks.');
+  }
+
+  // Scheduled read (scheduleId set): stays visible even if fromEvent matches a reply with stepCount > 0.
+  const scheduledShown = assistantConversationMessages(
+    [human, readUpdate, readResult, replyWithSteps],
+    [{ ...readTask, scheduleId: 'sched-1' }],
+  );
+  assert.equal(scheduledShown.length, 3);
+  assert.equal(scheduledShown[1].text, 'Read the chat. Its saved messages are in Tasks.');
+
+  // Failed inline read (even when reply has stepCount > 0): stays visible with taskProblem.
+  const failedReadTask = {
+    ...readTask,
+    status: 'failed',
+    receipts: [{ ...receipt, phase: 'failed', note: 'The thread could not be opened.' }],
+  };
+  const failedShown = assistantConversationMessages([human, readUpdate, readResult, replyWithSteps], [failedReadTask]);
+  assert.equal(failedShown.length, 3);
+  assert.equal(failedShown[1].taskProblem, true);
+  assert.equal(failedShown[1].text, 'The thread could not be opened.');
+
+  // Non-read room actions still report their outcome even when stepCount > 0.
+  const sendShown = assistantConversationMessages(
+    [human, readUpdate, readResult, replyWithSteps],
+    [{ ...readTask, operation: { ...readTask.operation, tool: 'room.send', argv: ['thread-4', 'opussy', 'Hi'] } }],
+  );
+  assert.equal(sendShown.length, 3);
+  assert.equal(sendShown[1].text, 'Sent the message to the chat.');
+});
