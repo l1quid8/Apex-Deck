@@ -95,4 +95,53 @@ final class ElectronAccessTests: XCTestCase {
     XCTAssertFalse(TurnRegistry.grantRequired("bad\nid").code.contains("bad"))
     XCTAssertTrue(Accessibility.noAppChosen.hasPrefix("app_grant_required; no app chosen"))
   }
+
+  func testDualAccessibilityAttributesEnableAndReleaseEnhancedWhenOwnedByHelper() {
+    var calls = [(String, Bool)]()
+    var owned = false
+    let enabled = ElectronAccess.applyAccessibilityAttributes(
+      on: true,
+      readEnhanced: { false },
+      write: { attr, on in calls.append((attr, on)); return .success },
+      weEnabledEnhanced: &owned
+    )
+    XCTAssertTrue(enabled)
+    XCTAssertTrue(owned)
+    XCTAssertEqual(calls.map(\.0), [ElectronAccess.attribute, ElectronAccess.enhancedAttribute])
+    XCTAssertEqual(calls.map(\.1), [true, true])
+
+    calls.removeAll()
+    _ = ElectronAccess.applyAccessibilityAttributes(
+      on: false,
+      readEnhanced: { true },
+      write: { attr, on in calls.append((attr, on)); return .success },
+      weEnabledEnhanced: &owned
+    )
+    XCTAssertFalse(owned)
+    XCTAssertEqual(calls.map(\.0), [ElectronAccess.attribute, ElectronAccess.enhancedAttribute])
+    XCTAssertEqual(calls.map(\.1), [false, false])
+  }
+
+  func testDualAccessibilityAttributesNeverDisableExternallyEnabledEnhancedUI() {
+    var calls = [(String, Bool)]()
+    var owned = false
+    let enabled = ElectronAccess.applyAccessibilityAttributes(
+      on: true,
+      readEnhanced: { true },
+      write: { attr, on in calls.append((attr, on)); return .attributeUnsupported },
+      weEnabledEnhanced: &owned
+    )
+    XCTAssertTrue(enabled)
+    XCTAssertFalse(owned)
+    XCTAssertEqual(calls.map(\.0), [ElectronAccess.attribute])
+
+    calls.removeAll()
+    _ = ElectronAccess.applyAccessibilityAttributes(
+      on: false,
+      readEnhanced: { true },
+      write: { attr, on in calls.append((attr, on)); return .attributeUnsupported },
+      weEnabledEnhanced: &owned
+    )
+    XCTAssertEqual(calls.map(\.0), [ElectronAccess.attribute])
+  }
 }

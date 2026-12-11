@@ -36,6 +36,13 @@ final class ActivityTap {
     let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
     let pointer = HumanEvent.pointerAction(type)
     let under = pointer ? event.map(pointerOwners) ?? [] : []
+    if type != .mouseMoved {
+      if pointer {
+        for pid in under { BackgroundFocusManager.shared.release(pid: pid, sendDeactivate: false) }
+      } else if let front {
+        BackgroundFocusManager.shared.release(pid: front, sendDeactivate: false)
+      }
+    }
     all { $0.human(motion: type == .mouseMoved, frontmost: front, under: under, pointer: pointer) }
   }
   private func pointerOwners(_ event: CGEvent) -> Set<Int32> {
@@ -56,7 +63,10 @@ final class ActivityTap {
     }
     return HumanEvent.owners(at: event.location, windows: windows, own: ProcessInfo.processInfo.processIdentifier)
   }
-  func stopAll() { all { $0.stop() } }
+  func stopAll() {
+    BackgroundFocusManager.shared.releaseAll(sendDeactivate: true)
+    all { $0.stop() }
+  }
   private func health(_ healthy: Bool) { all { $0.setTap(healthy) } }
   /// macOS can switch a tap off. Input went unseen, so readings stay invalid, but the guard must not stay dead.
   func recoverTap() {
@@ -71,6 +81,7 @@ final class ActivityTap {
       ) { [weak self] note in
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
           !ActivityTap.isOwnActivation(app.processIdentifier) else { return }
+        BackgroundFocusManager.shared.release(pid: app.processIdentifier, sendDeactivate: false)
         self?.all { $0.activated(app.processIdentifier) }
       }
     }
@@ -201,9 +212,12 @@ final class Input {
       if !fullAccess && target.app.processIdentifier == ProcessInfo.processInfo.processIdentifier {
         throw Refusal("point_on_computer_use_prompt")
       }
-      try Self.requireBackgroundFocus(SkyLight.activateWithoutRaise(pid: target.app.processIdentifier, windowID: target.windowID))
+      try Self.requireBackgroundFocus(
+        BackgroundFocusManager.shared.activate(pid: target.app.processIdentifier, windowID: target.windowID)
+      )
       pause(0.05) // let AppKit/Chromium update key-window routing
     case .foreground:
+      BackgroundFocusManager.shared.release(pid: target.app.processIdentifier, sendDeactivate: false)
       try ax.focus(target)
       try ax.verify(target)
       for point in points { try guardSelfApproval(point) }

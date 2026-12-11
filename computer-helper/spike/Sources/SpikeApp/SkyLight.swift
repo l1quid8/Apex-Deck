@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
@@ -34,6 +35,27 @@ enum SkyLight {
 
   /// Status returned by `SLPSPostEventRecordTo` when this process has no usable WindowServer connection.
   static let invalidConnectionStatus: Int32 = 1002
+
+  /// Tag stamped into `.eventSourceUserData` on our own synthetic focus/activation events so
+  /// the per-PID suppression tap never drops events emitted by this helper.
+  static let syntheticFocusEventTag: Int64 = 0x4150_4558_464F_4353
+
+  /// CoreGraphics / AppKit internal event type for CPS focus notifications (`kCGEventCPSNotification`).
+  static let cpsNotificationEventTypeRawValue: UInt = 21
+
+  /// CoreProcessServices focus-notification subtypes delivered on event type 21.
+  enum CPSSubtype {
+    static let newFront: Int16 = 2
+    static let lostKeyFocus: Int16 = 0x1000
+    static let keyFocusTaken: Int16 = 0x4000
+    static let keyFocusReturned: Int16 = Int16(bitPattern: 0x8000)
+    static let keyFocusChanged: Int16 = Int16(bitPattern: 0xF102)
+    static let lostTypingFocus: Int16 = Int16(bitPattern: 0xF105)
+    static let typingFocusChanged: Int16 = Int16(bitPattern: 0xF107)
+  }
+
+  /// AppKit activation modifier flags stamped on `.applicationActivated` events that name a window.
+  static let activationWindowModifierFlags: UInt = 0xC0000
 
   // MARK: - Symbol resolution
 
@@ -322,14 +344,107 @@ enum SkyLight {
   /// could not resolve.
   @discardableResult
   static func activateWithoutRaise(pid: pid_t, windowID: CGWindowID) -> Int32? {
+    postFocusRecord(pid: pid, windowID: windowID, focus: true)
+  }
+
+  /// Send the matching defocus record (`0x8A = 0x02`) to `windowID` of `pid` when releasing
+  /// synthetic background focus so the window returns cleanly to its inactive appearance.
+  @discardableResult
+  static func deactivateWithoutRaise(pid: pid_t, windowID: CGWindowID) -> Int32? {
+    postFocusRecord(pid: pid, windowID: windowID, focus: false)
+  }
+
+  private static func postFocusRecord(pid: pid_t, windowID: CGWindowID, focus: Bool) -> Int32? {
     guard let postRecord = symbols.postEventRecordTo,
       let psn = processPSN(windowID: windowID, pid: pid)
     else { return nil }
-    let record = focusRecord(windowID: windowID, focus: true)
+    let record = focusRecord(windowID: windowID, focus: focus)
     return psn.withUnsafeBytes { psnBuf in
       record.withUnsafeBufferPointer { recBuf in
         postRecord(psnBuf.baseAddress!, recBuf.baseAddress!)
       }
     }
+  }
+
+  /// Synthetic AppKit `.appKitDefined` activation event telling the target process it is active
+  /// with `windowID` key, tagged so our per-PID tap lets it through.
+  static func appActivatedEvent(windowID: CGWindowID) -> CGEvent? {
+    let flags = windowID == 0 ? NSEvent.ModifierFlags() : NSEvent.ModifierFlags(rawValue: activationWindowModifierFlags)
+    guard let cg = NSEvent.otherEvent(
+      with: .appKitDefined,
+      location: .zero,
+      modifierFlags: flags,
+      timestamp: 0,
+      windowNumber: Int(windowID),
+      context: nil,
+      subtype: NSEvent.EventSubtype.applicationActivated.rawValue,
+      data1: 0,
+      data2: 0
+    )?.cgEvent else { return nil }
+    cg.setIntegerValueField(.eventSourceUserData, value: syntheticFocusEventTag)
+    return cg
+  }
+
+  /// Synthetic AppKit `.appKitDefined` deactivation event posted when releasing background focus.
+  static func appDeactivatedEvent() -> CGEvent? {
+    guard let cg = NSEvent.otherEvent(
+      with: .appKitDefined,
+      location: .zero,
+      modifierFlags: [],
+      timestamp: 0,
+      windowNumber: 0,
+      context: nil,
+      subtype: NSEvent.EventSubtype.applicationDeactivated.rawValue,
+      data1: 0,
+      data2: 0
+    )?.cgEvent else { return nil }
+    cg.setIntegerValueField(.eventSourceUserData, value: syntheticFocusEventTag)
+    return cg
+  }
+
+  /// Synthetic CPS key-focus notification (`kCPSNotifyKeyFocusReturned` or `kCPSNotifyKeyFocusTaken`).
+  static func keyFocusEvent(returned: Bool) -> CGEvent? {
+    guard let eventType = NSEvent.EventType(rawValue: cpsNotificationEventTypeRawValue),
+      let cg = NSEvent.otherEvent(
+        with: eventType,
+        location: .zero,
+        modifierFlags: [],
+        timestamp: 0,
+        windowNumber: 0,
+        context: nil,
+        subtype: returned ? CPSSubtype.keyFocusReturned : CPSSubtype.keyFocusTaken,
+        data1: 0,
+        data2: 0
+      )?.cgEvent else { return nil }
+    cg.setIntegerValueField(.eventSourceUserData, value: syntheticFocusEventTag)
+    return cg
+  }
+
+  /// Tell `pid` via `SLEventPostToPid` that it is synthetically active and holds key focus,
+  /// without raising its window or stealing the person's real frontmost app.
+  @discardableResult
+  static func postSyntheticActivation(pid: pid_t, windowID: CGWindowID) -> Bool {
+    var posted = false
+    if let activated = appActivatedEvent(windowID: windowID) {
+      posted = postToPid(pid, event: activated, attachAuth: false) || posted
+    }
+    if let focusReturned = keyFocusEvent(returned: true) {
+      posted = postToPid(pid, event: focusReturned, attachAuth: false) || posted
+    }
+    return posted
+  }
+
+  /// Cleanly unwind synthetic background activation on `pid` once background interaction ends.
+  @discardableResult
+  static func postSyntheticDeactivation(pid: pid_t, windowID: CGWindowID) -> Bool {
+    var posted = false
+    if let focusRemoved = keyFocusEvent(returned: false) {
+      posted = postToPid(pid, event: focusRemoved, attachAuth: false) || posted
+    }
+    if let deactivated = appDeactivatedEvent() {
+      posted = postToPid(pid, event: deactivated, attachAuth: false) || posted
+    }
+    _ = deactivateWithoutRaise(pid: pid, windowID: windowID)
+    return posted
   }
 }
