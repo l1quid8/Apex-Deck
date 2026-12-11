@@ -301,7 +301,10 @@
 .ph-fin-logo-loaded { background: #fff; }
 .ph-fin-logo-loaded img { opacity: 1; }
 .ph-fin-logo-lg { width: 44px; height: 44px; font-size: 15px; }
-.ph-fin-tx > .ph-srow-value { flex: none; }
+/* Bank marks can be square or wide; contain + inset keeps tight crops off the circular edge. */
+.ph-fin-bank-logo img { object-fit: contain; box-sizing: border-box; padding: 3px; }
+.ph-fin-bank-logo.ph-fin-logo-lg img { padding: 4px; }
+.ph-fin-tx > .ph-srow-value, .ph-fin-acc > .ph-srow-value { flex: none; }
 
 /* Finance detail sheets */
 .ph-fin-big { color: var(--muted); margin: 0 0 12px !important; }
