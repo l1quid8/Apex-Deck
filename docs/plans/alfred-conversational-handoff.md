@@ -55,7 +55,7 @@ Reads only the current human message (and, when a draft is open, fills only `dra
   answer to a Workers question). Negated mentions ("not Negron", "don't use Negron") are skipped. "Fix the null check"
   does not name Null. Names resolve against `session.profiles` current display names first; an old id only if unambiguous.
 - **Thread:** "new thread", "a thread called X", "call it X" → `new_thread` + title; an exact existing title → that thread.
-- **Project:** "in <project>", else the only authorized project, else the last-used project.
+- **Project:** "in <project>", else the only authorized project, else ask one line (never guess).
 - **Mode:** `human_handoff_mode` on `original_request`.
 
 ### C. `commit_reply` flow
