@@ -15,7 +15,9 @@ const FLOW = `${STUDIO_HELPERS}
   const typeName=async(v)=>{ await run("(()=>{const r=document.querySelector('#studio-save-name'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(r,"+JSON.stringify(v)+"); r.dispatchEvent(new Event('input',{bubbles:true}));})()"); await frame(); };
 `;
 
-test('Apply, Save and the reverts each do one thing', { timeout: 200000 }, async () => {
+// Each Electron attempt gets 120 s (it ran past 70 s on loaded Windows
+// runners), and the test allows both attempts the scenario helper makes.
+test('Apply, Save and the reverts each do one thing', { timeout: 260000 }, async () => {
   await withAppearanceApp('appearance-apply', `${FLOW}
     await seed(${JSON.stringify(onSkin('clay', BUILTIN_SKINS))});
     await openAppearance();
@@ -96,7 +98,7 @@ test('Apply, Save and the reverts each do one thing', { timeout: 200000 }, async
     await setRange('#studio-radius',25);
     await sleep(120);
     assert.equal((await stored()).appearanceDraft.values.radius,25,'the next change saves');
-  `, { timeoutMs: 70000 });
+  `, { timeoutMs: 120000 });
 });
 
 test('System follows the OS without creating a pending change', { timeout: 200000 }, async () => {
