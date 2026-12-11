@@ -196,3 +196,55 @@ test("a skill folder's name is what the CLIs list it as", () => {
   assert.equal(skillNameFromPath("/Users/x/my skill/"), "");
   assert.equal(skillNameFromPath(""), "");
 });
+
+test("a header-like line inside a multiline string is text, not a table", () => {
+  const text = [
+    'model = "gpt-5"',
+    'developer_instructions = """',
+    "Read the deck notes:",
+    "[mcp_servers.plain]",
+    'url = "https://example.test/not-a-server"',
+    '"""',
+    "",
+    "[mcp_servers.plain]",
+    'url = "https://example.test/plain"',
+    "",
+    "[[skills.config]]",
+    'path = "/tmp/skills"',
+    "",
+  ].join("\n");
+  const out = withoutCodexServer(text, "plain").text;
+  assert.match(out, /developer_instructions = """\nRead the deck notes:\n\[mcp_servers\.plain\]\nurl = "https:\/\/example\.test\/not-a-server"\n"""\n/, "the instructions keep their text and their closing quotes");
+  assert.equal(out.includes("example.test/plain"), false, "the real server is the one removed");
+  assert.match(out, /\[\[skills\.config\]\]\npath = "\/tmp\/skills"/, "the table after the server survives");
+  assert.deepEqual(codexServers(out), [], "nothing is left listed as a server");
+});
+
+test("a literal multiline string is text too, and a single-line one can't hide a header", () => {
+  const literal = [
+    "developer_instructions = '''",
+    "[mcp_servers.gone]",
+    "url = 'https://example.test/inside'",
+    "'''",
+    "",
+    "[mcp_servers.gone]",
+    'url = "https://example.test/gone"',
+    "",
+  ].join("\n");
+  assert.match(withoutCodexServer(literal, "gone").text, /\[mcp_servers\.gone\]\nurl = 'https:\/\/example\.test\/inside'/, "the literal string keeps its header-like text");
+  const escaped = ['note = "a \\"quoted\\" [mcp_servers.kept] value"', "", "[mcp_servers.kept]", 'url = "https://example.test/kept"', ""].join("\n");
+  assert.equal(codexServers(escaped).length, 1, "a bracket inside a single-line string is not a header");
+  assert.equal(withoutCodexServer(escaped, "kept").text.includes('note = "a \\"quoted\\"'), true);
+});
+
+test("an escaped key name is the same server: Replace, not a second table", () => {
+  const text = '[mcp_servers."\\u0070robe"]\nurl = "https://one.example/mcp"\n';
+  assert.deepEqual(codexServers(text), [{ name: "probe", kind: "url", target: "https://one.example/mcp" }], "\\u0070 decodes to p");
+  const draft = { name: "probe", transport: "url", url: "https://two.example/mcp", program: "", args: "" };
+  const refused = withCodexServer(text, draft, {});
+  assert.match(refused.problem, /already configured/, "the duplicate is refused rather than appended");
+  const replaced = withCodexServer(text, draft, { overwrite: true }).text;
+  assert.equal((replaced.match(/\[mcp_servers/g) || []).length, 1, "exactly one probe table remains");
+  assert.equal((replaced.match(/two\.example/g) || []).length, 1, "and it carries the new address");
+  assert.equal(withoutCodexServer(text, "probe").text.trim(), "", "an escaped name can be removed too");
+});

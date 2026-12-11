@@ -110,32 +110,164 @@ interface TomlHeader {
   keys: string[];
 }
 
-/** A table header, however it's spelled: quoted keys, dots in quotes, array-of-tables. */
+type Multiline = '"""' | "'''" | null;
+
+interface TomlScan {
+  /** Each line's header, or null for plain text and for lines inside a string. */
+  headers: (TomlHeader | null)[];
+  /** Whether the line begins inside a `"""` or `'''` string. */
+  inside: boolean[];
+}
+
+/**
+ * Every line's header plus where strings start, because a header-like line is
+ * only a header when it isn't typed inside a value: `developer_instructions`
+ * can hold `[mcp_servers.x]` as text, and reading that as a table both eats
+ * the instruction and closes its string early.
+ */
+function scanToml(lines: string[]): TomlScan {
+  const headers: (TomlHeader | null)[] = [];
+  const inside: boolean[] = [];
+  let open: Multiline = null;
+  for (const line of lines) {
+    inside.push(open !== null);
+    headers.push(open ? null : tomlHeader(line));
+    open = stringState(line, open);
+  }
+  return { headers, inside };
+}
+
+/** A table header, however it's spelled: quoted keys, dots and brackets in quotes, array-of-tables. */
 function tomlHeader(line: string): TomlHeader | null {
-  const match = /^\s*(\[\[?)(.*?)(\]\]?)\s*(?:#.*)?$/.exec(line);
-  if (!match || (match[1] === "[[") !== (match[3] === "]]")) return null;
-  const keys = tomlKeys(match[2]);
-  return keys.length ? { array: match[1] === "[[", keys } : null;
+  const text = line.trimStart();
+  const array = text.startsWith("[[");
+  if (!array && !text.startsWith("[")) return null;
+  let index = array ? 2 : 1;
+  let body = "";
+  let quote: string | null = null;
+  while (index < text.length) {
+    const char = text[index];
+    if (quote) {
+      body += char;
+      if (quote === '"' && char === "\\") { body += text[index + 1] ?? ""; index += 2; continue; }
+      if (char === quote) quote = null;
+      index += 1;
+      continue;
+    }
+    if (char === '"' || char === "'") { quote = char; body += char; index += 1; continue; }
+    if (char === "]") {
+      if (array) {
+        if (text[index + 1] !== "]") return null;
+        index += 2;
+      } else index += 1;
+      const rest = text.slice(index).trim();
+      if (rest && !rest.startsWith("#")) return null;
+      const keys = tomlKeys(body);
+      return keys.length ? { array, keys } : null;
+    }
+    body += char;
+    index += 1;
+  }
+  return null;
+}
+
+/** Where a line leaves the string it started or entered. */
+function stringState(line: string, open: Multiline): Multiline {
+  let quote = open;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index];
+    if (quote) {
+      if (quote === '"""' && char === "\\") { index += 1; continue; }
+      if (line.startsWith(quote, index)) { index += 2; quote = null; }
+      continue;
+    }
+    if (char === "#") break;
+    if (char === '"' || char === "'") {
+      const triple = char.repeat(3);
+      if (line.startsWith(triple, index)) { index += 2; quote = triple as Multiline; continue; }
+      index = closingQuote(line, index + 1, char);
+    }
+  }
+  return quote;
+}
+
+function closingQuote(line: string, start: number, quote: string): number {
+  for (let index = start; index < line.length; index += 1) {
+    if (quote === '"' && line[index] === "\\") { index += 1; continue; }
+    if (line[index] === quote) return index;
+  }
+  return line.length;
 }
 
 function tomlKeys(body: string): string[] {
   const keys: string[] = [];
   let current = "";
-  let quote: string | null = null;
-  for (let index = 0; index < body.length; index += 1) {
+  let quoted = false;
+  let index = 0;
+  while (index < body.length) {
     const char = body[index];
-    if (quote) {
-      if (char === "\\" && quote === '"' && index + 1 < body.length) { current += body[index + 1]; index += 1; continue; }
-      if (char === quote) { quote = null; continue; }
-      current += char;
+    if (char === '"') {
+      const read = readBasicKey(body, index + 1);
+      current += read.value;
+      index = read.next;
+      quoted = true;
       continue;
     }
-    if (char === '"' || char === "'") { quote = char; continue; }
-    if (char === ".") { keys.push(current.trim()); current = ""; continue; }
+    if (char === "'") {
+      const end = body.indexOf("'", index + 1);
+      current += body.slice(index + 1, end === -1 ? body.length : end);
+      index = end === -1 ? body.length : end + 1;
+      quoted = true;
+      continue;
+    }
+    if (char === ".") {
+      keys.push(quoted ? current : current.trim());
+      current = "";
+      quoted = false;
+      index += 1;
+      continue;
+    }
     current += char;
+    index += 1;
   }
-  keys.push(current.trim());
+  keys.push(quoted ? current : current.trim());
   return keys.filter((key) => key.length > 0);
+}
+
+function readBasicKey(body: string, start: number): { value: string; next: number } {
+  let value = "";
+  let index = start;
+  while (index < body.length) {
+    const char = body[index];
+    if (char === '"') return { value, next: index + 1 };
+    if (char === "\\") {
+      const escape = readEscape(body, index);
+      value += escape.value;
+      index += escape.length;
+      continue;
+    }
+    value += char;
+    index += 1;
+  }
+  return { value, next: index };
+}
+
+const SIMPLE_ESCAPES: Record<string, string> = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", '"': '"', "\\": "\\" };
+
+/** `"\u0070robe"` is the key `probe`, so duplicate checks have to see through escapes. */
+function readEscape(text: string, index: number): { value: string; length: number } {
+  const next = text[index + 1] ?? "";
+  const simple = SIMPLE_ESCAPES[next];
+  if (simple !== undefined) return { value: simple, length: 2 };
+  if (next === "u" || next === "U") {
+    const size = next === "u" ? 4 : 8;
+    const hex = text.slice(index + 2, index + 2 + size);
+    if (hex.length === size && /^[0-9A-Fa-f]+$/.test(hex)) {
+      const code = Number.parseInt(hex, 16);
+      if (code <= 0x10ffff) return { value: String.fromCodePoint(code), length: 2 + size };
+    }
+  }
+  return { value: next, length: 2 };
 }
 
 function tomlValue(line: string, key: string): string | null {
@@ -146,15 +278,17 @@ function tomlValue(line: string, key: string): string | null {
 /** The names `[mcp_servers.<name>]` gives Codex, in the order the file lists them. */
 export function codexServers(text: string): ListedServer[] {
   const lines = text.split(/\r?\n/);
+  const scan = scanToml(lines);
   const servers: ListedServer[] = [];
   for (let index = 0; index < lines.length; index += 1) {
-    const header = tomlHeader(lines[index]);
+    const header = scan.headers[index];
     if (!header || header.array || header.keys.length !== 2 || header.keys[0] !== "mcp_servers") continue;
     let url = "";
     let command = "";
     let args: string[] = [];
     for (let inner = index + 1; inner < lines.length; inner += 1) {
-      if (tomlHeader(lines[inner])) break;
+      if (scan.headers[inner]) break;
+      if (scan.inside[inner]) continue;
       const foundUrl = tomlValue(lines[inner], "url");
       const foundCommand = tomlValue(lines[inner], "command");
       const foundArgs = /^\s*args\s*=\s*\[(.*)\]\s*(?:#.*)?$/.exec(lines[inner]);
@@ -239,20 +373,21 @@ export function withCodexServer(text: string, draft: ServerDraft, options: { ove
 /** The whole of `~/.codex/config.toml` without one server, sub-tables and all. */
 export function withoutCodexServer(text: string, name: string, options: { missingIsFine?: boolean } = {}): { text: string } | { problem: string } {
   const lines = text.split(/\r?\n/);
+  const scan = scanToml(lines);
   const kept: string[] = [];
   let removed = false;
   let skipping = false;
-  for (const line of lines) {
-    // Every header ends the block, including `[[array.tables]]`, which a
-    // `[mcp_servers.x]` scan that only looks for a single bracket misses — and
-    // then eats the table that follows the server.
-    const header = tomlHeader(line);
+  for (let index = 0; index < lines.length; index += 1) {
+    // Every header ends the block, including `[[array.tables]]`. A header-like
+    // line inside a `"""` or `'''` string is text, not a header: treating it as
+    // one would either eat the table after it or cut the string short.
+    const header = scan.headers[index];
     if (header) {
       skipping = header.keys[0] === "mcp_servers" && header.keys[1] === name;
       if (skipping) { removed = true; continue; }
     }
     if (skipping) continue;
-    kept.push(line);
+    kept.push(lines[index]);
   }
   if (!removed) {
     return options.missingIsFine ? { text } : { problem: `${name} isn't in ~/.codex/config.toml.` };
