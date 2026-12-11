@@ -23,6 +23,17 @@ struct Fixture {
     host: Arc<Host>,
 }
 
+/// A room's project folder, kept apart from Deck's private data. Opening a room
+/// starts a checkpoint Git process in its project folder that `shutdown` does
+/// not wait for. On Windows, if that folder is the private data root, the
+/// process can still hold it as its working directory when `restart` reapplies
+/// the root's ACL, and the reopen fails with "being used by another process".
+fn project_outside(data: &Path) -> PathBuf {
+    let project = data.parent().unwrap().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    project
+}
+
 impl Fixture {
     /// Legacy files are written before the host starts, as on an upgraded machine.
     fn new(name: &str, legacy: impl FnOnce(&Path)) -> Self {
@@ -321,7 +332,7 @@ fn apply_imports_legacy_records_restores_rooms_without_permissions_and_dispatche
 fn imported_rooms_require_fresh_approval_for_saved_full_and_edit_access() {
     let mut f = Fixture::new("room-access", |data| {
         let mut room = legacy_room();
-        room["cwd"] = json!(data.to_string_lossy());
+        room["cwd"] = json!(project_outside(data).to_string_lossy());
         room["mounts"] = json!([]);
         room["snapshot"]["participants"] = json!([
             {"id":"full","display_name":"Full bot","access":"full","backend":{"kind":"scripted","lines":[]}},
@@ -361,7 +372,7 @@ fn imported_rooms_require_fresh_approval_for_saved_full_and_edit_access() {
 fn custom_commands_stay_in_the_snapshot_until_added_again_from_the_ui() {
     let mut f = Fixture::new("room-custom-command", |data| {
         let mut room = legacy_room();
-        room["cwd"] = json!(data.to_string_lossy());
+        room["cwd"] = json!(project_outside(data).to_string_lossy());
         room["mounts"] = json!([]);
         room["snapshot"]["participants"] = json!([
             {"id":"custom","display_name":"My command","access":"ask",
@@ -437,12 +448,7 @@ fn apply_refuses_hashes_the_preview_did_not_show() {
 fn room_state_labels_imported_rooms_from_protected_authority_after_restart_and_save() {
     let mut f = Fixture::new("room-marker", |data| {
         let mut room = legacy_room();
-        // A project is separate from Deck's private data. Otherwise the room's
-        // background checkpoint Git process can hold the private root as its
-        // working directory while restart reapplies that root's Windows ACL.
-        let project = data.parent().unwrap().join("project");
-        std::fs::create_dir(&project).unwrap();
-        room["cwd"] = json!(project.to_string_lossy());
+        room["cwd"] = json!(project_outside(data).to_string_lossy());
         room["mounts"] = json!([]);
         room["snapshot"]["participants"] = json!([]);
         // Editable room files cannot establish the label's protected identity.
