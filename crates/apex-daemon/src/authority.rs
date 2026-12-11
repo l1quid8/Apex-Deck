@@ -33,7 +33,8 @@ pub fn command_needs(command: &Command) -> Need {
         | PersonalAvatarOptions { .. } | PersonalAvatarGenerate { .. } | PersonalAvatarStatus { .. } | PersonalAvatarCancel { .. } | PersonalAvatarAsset { .. } | PersonalList {} | PersonalGet { .. } | PersonalCreate { .. } | PersonalSend { .. } | PersonalReact { .. } | PersonalApprovalOptions { .. } | PersonalDecideAlways { .. } | PersonalDecide { .. } | PersonalCancel { .. } | PersonalTaskLifecycle { .. } | PersonalTodo { .. } | PersonalArchive { .. } | PersonalReplyCancel { .. } | PersonalPause { .. } | PersonalConversationNew { .. }
         | PersonalHandoffOptions { .. } | PersonalHandoffQuestion { .. } | PersonalHandoffSelect { .. } | PersonalHandoffControl { .. } | PersonalProjectDelegate { .. } | PersonalProjectDelegateUi { .. } | PersonalProjectProposeUi { .. } | PersonalScheduleCancel { .. } | PersonalWorkspaceConfigure { .. } | PersonalConfigure { .. } | PersonalPermissionSet { .. } | PersonalRuleAdd { .. } | PersonalRuleRemove { .. }
         | PersonalMemoryAdd { .. } | PersonalMemoryCorrect { .. } | PersonalMemoryForget { .. } | PersonalNoticesSeen { .. }
-        | PersonalPushRegister { .. } | PersonalMachineLink { .. } | PersonalMachineUnlink { .. } | PersonalMachineClaim { .. }
+        | PersonalPushRegister { .. } | PersonalSendblueStatus { .. } | PersonalSendblueConfigure { .. } | PersonalSendblueTest { .. } | PersonalSendblueDisconnect { .. }
+        | PersonalMachineLink { .. } | PersonalMachineUnlink { .. } | PersonalMachineClaim { .. }
         | PersonalMachineResult { .. } | PersonalMachineAllow { .. } | PersonalMachineAllowed {} | PersonalExecuteLocal { .. }
         | PersonalConnectors {} | PersonalBrowserSession {} | PersonalBrowserView { .. } | PersonalBrowserTakeOver { .. } | PersonalBrowserInput { .. }
         | BrowserTabs { .. } | BrowserTabOpen { .. } | BrowserTabClose { .. } | BrowserTabControl { .. } | BrowserTabShare { .. } | BrowserTabFrame { .. }
@@ -360,6 +361,10 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         PersonalMemoryForget { .. } => None,
         PersonalNoticesSeen { .. } => None,
         PersonalPushRegister { .. } => None,
+        PersonalSendblueStatus { .. } => None,
+        PersonalSendblueConfigure { .. } => None,
+        PersonalSendblueTest { .. } => None,
+        PersonalSendblueDisconnect { .. } => None,
         PersonalMachineLink { .. } => None,
         PersonalMachineUnlink { .. } => None,
         PersonalMachineClaim { .. } => None,
@@ -638,6 +643,10 @@ pub(crate) mod tests {
             ("personal_machine_allow", true, json!({ "assistantId": "asst-1", "assistantHostId": "vps", "folder": "/x" })),
             ("personal_machine_allowed", true, json!({})),
             ("personal_connectors", true, json!({})),
+            ("personal_sendblue_status", true, json!({ "assistantId": "asst-1" })),
+            ("personal_sendblue_configure", true, json!({ "assistantId": "asst-1", "sendblueNumber": "+15551234567", "ownerNumber": "+15559876543", "enabled": true, "notices": "urgent" })),
+            ("personal_sendblue_test", true, json!({ "assistantId": "asst-1" })),
+            ("personal_sendblue_disconnect", true, json!({ "assistantId": "asst-1" })),
             ("personal_browser_session", true, json!({})),
             ("personal_browser_view", true, json!({ "session": "s" })),
             ("browser_tabs", true, json!({ "session": "s" })),

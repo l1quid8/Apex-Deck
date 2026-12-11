@@ -181,6 +181,11 @@ export type PersonalLane = {
   /** This Mac's host id, when known, to tell whether it's linked. */
   localHostId?: string;
   connectors?(): Promise<ConnectorState[]>;
+  /** Sendblue (iMessage): a second way to reach this assistant, one owner per line. */
+  sendblue?(): Promise<SendblueStatus>;
+  configureSendblue?(input: SendblueInput): Promise<SendblueStatus>;
+  testSendblueText?(): Promise<SendblueTestReceipt>;
+  disconnectSendblue?(): Promise<SendblueStatus>;
   /** Save a connector key on the assistant's machine. The value never comes back. */
   saveKey?(name: string, value: string): Promise<void>;
   removeKey?(name: string): Promise<void>;
@@ -191,6 +196,26 @@ export type PersonalLane = {
   browserCall?: import("./backend").Backend["call"];
 };
 export type ConnectorState = { kind: "github" | "gmail" | "drive" | "browser"; connected: boolean; keys: string[] };
+/** What the Sendblue panel shows. Never the keys themselves. */
+export type SendblueStatus = {
+  configured: boolean;
+  enabled: boolean;
+  connected: boolean;
+  sendblueNumber: string;
+  ownerNumber: string;
+  notices: "off" | "urgent";
+  /** The machine that polls this line. Only that one does. */
+  hostId: string;
+  pollingHere: boolean;
+  lastPollAt?: number | null;
+  lastError?: string | null;
+  /** A sender that was dropped, so the panel can say why nothing happened. */
+  lastIgnored?: string | null;
+  /** Replies Sendblue never confirmed. They are never resent. */
+  undelivered: number;
+};
+export type SendblueInput = { sendblueNumber: string; ownerNumber: string; enabled: boolean; notices: "off" | "urgent" };
+export type SendblueTestReceipt = { number: string; messageHandle?: string | null };
 export type BrowserView = { url: string; title: string; image: string; width: number; height: number; takenOver: boolean; dialogOpen?: boolean };
 export type BrowserInput = { kind: "click"; x: number; y: number } | { kind: "type"; text: string } | { kind: "key"; key: "Enter" | "Backspace" | "Tab" | "Escape" | "ArrowDown" | "ArrowUp" } | { kind: "scroll"; deltaY: number } | { kind: "navigate"; url: string } | { kind: "back" };
 /** One operation the assistant's host hands this Mac to run. */

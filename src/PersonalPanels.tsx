@@ -8,7 +8,7 @@ import { pathBase } from './paths.ts';
 import { LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE } from './hostFacts.ts';
 import { ProjectMemoryPanel } from './ProjectMemoryPanel.tsx';
 import { costDays, costProvider, costPurpose } from './phone/alfredCosts.ts';
-import { CLASS_LABEL, MODE_LABEL, TASK_STATUS, type ActionMode, type ConnectorState, type CostEntry, type PersonalAssistantRecord, type PersonalLane, type PersonalSettings, type PersonalTask, type ToolClass } from './personalAssistant.ts';
+import { CLASS_LABEL, MODE_LABEL, TASK_STATUS, type ActionMode, type ConnectorState, type CostEntry, type PersonalAssistantRecord, type PersonalLane, type PersonalSettings, type PersonalTask, type SendblueInput, type SendblueStatus, type ToolClass } from './personalAssistant.ts';
 
 export type PanelName = 'activity' | 'scheduled' | 'memory' | 'rules' | 'settings' | 'costs' | 'notices' | 'connections';
 
@@ -28,6 +28,9 @@ const CLASSES: ToolClass[] = ['read', 'write', 'send', 'spend'];
 const MODES: ActionMode[] = ['auto', 'onRequest', 'ask', 'handOff'];
 const DEFAULT_MODES: Record<ToolClass, ActionMode> = { read: 'auto', write: 'ask', send: 'ask', spend: 'ask' };
 const SPEND_NOTE = "Spending can't run without asking unless you set a budget";
+/** Sendblue's two keys, saved on the assistant's machine like every other connector's. */
+const SENDBLUE_KEY_ID = 'SENDBLUE_API_KEY_ID';
+const SENDBLUE_KEY_SECRET = 'SENDBLUE_API_SECRET_KEY';
 const DAY = 24 * 60 * 60 * 1000;
 const ACTIVE: PersonalTask['status'][] = ['queued', 'running', 'waiting', 'blocked'];
 const SETTLED: PersonalTask['status'][] = ['done', 'failed', 'cancelled'];
@@ -146,6 +149,14 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
   const [google, setGoogle] = useState({ clientId: '', clientSecret: '' });
   const connectorOwner = useRef(ownerKey);
   connectorOwner.current = ownerKey;
+  const [sendblueStatus, setSendblueStatus] = useState<SendblueStatus | null>(null);
+  const [sendblueKeys, setSendblueKeys] = useState({ id: '', secret: '' });
+  const [sendblueDraft, setSendblueDraft] = useState<SendblueInput>({ sendblueNumber: '', ownerNumber: '', enabled: false, notices: 'off' });
+  const [sendblueNote, setSendblueNote] = useState('');
+  const adoptSendblue = (status: SendblueStatus) => {
+    setSendblueStatus(status);
+    setSendblueDraft({ sendblueNumber: status.sendblueNumber, ownerNumber: status.ownerNumber, enabled: status.enabled, notices: status.notices });
+  };
   const reloadConnectors = async () => {
     if (!lane.connectors) return;
     const result = await lane.connectors();
@@ -158,6 +169,33 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
     lane.connectors().then(result => { if (!cancelled && connectorOwner.current === ownerKey) setConnectors(result); }).catch(() => undefined);
     return () => { cancelled = true; };
   }, [panel, ownerKey, lane.connectors]);
+
+  const reloadSendblue = async () => {
+    if (!lane.sendblue) return;
+    const status = await lane.sendblue();
+    if (connectorOwner.current === ownerKey) adoptSendblue(status);
+  };
+  useEffect(() => {
+    if (panel !== 'connections' || !lane.sendblue) return;
+    let cancelled = false;
+    setSendblueStatus(null);
+    setSendblueNote('');
+    lane.sendblue().then(status => {
+      if (!cancelled && connectorOwner.current === ownerKey) {
+        setSendblueStatus(status);
+        setSendblueDraft({ sendblueNumber: status.sendblueNumber, ownerNumber: status.ownerNumber, enabled: status.enabled, notices: status.notices });
+      }
+    }).catch(() => undefined);
+    // The status line is live: the last check, an error and the machine that
+    // answers all change while the panel is open, and none of them touch what
+    // is being typed.
+    const timer = window.setInterval(() => {
+      lane.sendblue!().then(status => {
+        if (!cancelled && connectorOwner.current === ownerKey) setSendblueStatus(status);
+      }).catch(() => undefined);
+    }, 5000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [panel, ownerKey, lane.sendblue]);
 
   const a = lane.assistant;
   const locked = busy || lane.offline;
@@ -604,6 +642,87 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
             </div>
           </form>
         )}
+
+        <h4>Sendblue (iMessage)</h4>
+        {sendblueNote && <p role="alert" className="personal-panels-alert">{sendblueNote}</p>}
+        <p className="personal-panels-muted">
+          {sendblueStatus?.connected ? 'Keys saved.' : 'Not connected.'}{' '}
+          Text your Sendblue number from your phone and {lane.name} answers over iMessage.
+          Only iMessage from your number is accepted: SMS, group threads and tapbacks are dropped.
+          Answers run with this assistant's own access. Only questions you text get texted back; nothing typed in Deck leaves Deck.
+        </p>
+        {sendblueStatus && (
+          <>
+            <p className="personal-panels-muted">
+              {!sendblueStatus.configured ? 'No numbers saved yet.' : sendblueStatus.enabled ? 'Texting is on.' : 'Texting is off.'}{' '}
+              {sendblueStatus.hostId ? (sendblueStatus.pollingHere ? `Polling here on ${LOCAL_HOST_NAME}.` : 'Another machine answers this line.') : ''}
+              {sendblueStatus.lastPollAt ? ` Last check ${Math.max(0, Math.round((now - sendblueStatus.lastPollAt) / 1000))}s ago.` : ''}
+            </p>
+            {sendblueStatus.lastError && <p role="alert" className="personal-panels-alert">{sendblueStatus.lastError}</p>}
+            {!!sendblueStatus.undelivered && (
+              <p role="alert" className="personal-panels-alert">
+                {sendblueStatus.undelivered === 1 ? 'A reply may not have arrived.' : `${sendblueStatus.undelivered} replies may not have arrived.`}{' '}
+                Sendblue didn't confirm them, so they are not sent again.
+              </p>
+            )}
+            {sendblueStatus.lastIgnored && <p className="personal-panels-muted">{sendblueStatus.lastIgnored}</p>}
+          </>
+        )}
+        {lane.saveKey && lane.configureSendblue && (
+          <form className="personal-panels-form" onSubmit={(event) => {
+            event.preventDefault();
+            void run(async () => {
+              setSendblueNote('');
+              if (sendblueKeys.id.trim() || sendblueKeys.secret.trim()) {
+                if (!sendblueKeys.id.trim() || !sendblueKeys.secret.trim()) throw new Error('Save both the API key ID and the secret key, or neither.');
+                await lane.saveKey!(SENDBLUE_KEY_ID, sendblueKeys.id.trim());
+                await lane.saveKey!(SENDBLUE_KEY_SECRET, sendblueKeys.secret.trim());
+                setSendblueKeys({ id: '', secret: '' });
+              }
+              adoptSendblue(await lane.configureSendblue!({
+                sendblueNumber: sendblueDraft.sendblueNumber.trim(),
+                ownerNumber: sendblueDraft.ownerNumber.trim(),
+                enabled: sendblueDraft.enabled,
+                notices: sendblueDraft.notices,
+              }));
+              setSendblueNote('Saved.');
+            });
+          }}>
+            <input type="password" aria-label="Sendblue API key ID" placeholder="API key ID" value={sendblueKeys.id} onChange={(event) => setSendblueKeys({ ...sendblueKeys, id: event.target.value })} />
+            <input type="password" aria-label="Sendblue API secret key" placeholder="API secret key" value={sendblueKeys.secret} onChange={(event) => setSendblueKeys({ ...sendblueKeys, secret: event.target.value })} />
+            <input aria-label="Sendblue number" placeholder="Sendblue number, +15551234567" value={sendblueDraft.sendblueNumber} onChange={(event) => setSendblueDraft({ ...sendblueDraft, sendblueNumber: event.target.value })} />
+            <input aria-label="Your phone number" placeholder="Your number, +15559876543" value={sendblueDraft.ownerNumber} onChange={(event) => setSendblueDraft({ ...sendblueDraft, ownerNumber: event.target.value })} />
+            <div className="personal-panels-inline">
+              <label><input type="checkbox" checked={sendblueDraft.enabled} onChange={(event) => setSendblueDraft({ ...sendblueDraft, enabled: event.target.checked })} /> Enable iMessage chat</label>
+              <label>Mirror notices
+                <select aria-label="Sendblue notices" value={sendblueDraft.notices} onChange={(event) => setSendblueDraft({ ...sendblueDraft, notices: event.target.value === 'urgent' ? 'urgent' : 'off' })}>
+                  <option value="off">Off</option>
+                  <option value="urgent">Urgent only</option>
+                </select>
+              </label>
+            </div>
+            <div className="personal-panels-inline">
+              <button type="submit" className="primary" disabled={locked}>Save</button>
+              {lane.testSendblueText && <button type="button" disabled={locked} onClick={() => void run(async () => {
+                setSendblueNote('');
+                const receipt = await lane.testSendblueText!();
+                setSendblueNote(`Test text sent to ${receipt.number}. If it doesn't arrive, text your Sendblue number once to opt in.`);
+              })}>Send test text</button>}
+              {sendblueStatus?.enabled && lane.disconnectSendblue && <button type="button" disabled={locked} onClick={() => void run(async () => {
+                setSendblueNote('');
+                adoptSendblue(await lane.disconnectSendblue!());
+                setSendblueNote('Disconnected. The keys stay saved until you remove them.');
+              })}>Disconnect</button>}
+              {sendblueStatus?.connected && lane.removeKey && <button type="button" disabled={locked} onClick={() => void run(async () => {
+                await lane.removeKey!(SENDBLUE_KEY_ID);
+                await lane.removeKey!(SENDBLUE_KEY_SECRET);
+                await reloadSendblue();
+                setSendblueNote('Keys removed.');
+              })}>Remove keys</button>}
+            </div>
+          </form>
+        )}
+        <p className="personal-panels-muted">The free tier shares a number with other accounts: text your Sendblue number once from your phone so it may write to you, and pick a dedicated line only if you want one number to yourself.</p>
 
         <h4>Browser</h4>
         <p className="personal-panels-muted">{browser?.connected ? 'Available.' : 'Not available.'} The assistant can open pages; you can take over to click and sign in.</p>
