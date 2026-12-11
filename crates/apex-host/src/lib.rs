@@ -55,6 +55,8 @@ pub mod personal_responsibilities;
 pub mod personal_design;
 pub mod personal_settings;
 pub mod personal_sendblue;
+mod personal_sendblue_media;
+mod personal_sendblue_presence;
 pub mod personal_workspace;
 pub mod assistant_avatar;
 pub mod project_memory;

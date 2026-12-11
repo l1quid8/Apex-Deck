@@ -209,6 +209,7 @@ fn push_bounded(list: &mut Vec<String>, value: String, cap: usize) {
 pub(crate) struct Schedule {
     next_poll: AtomicU64,
     running: AtomicBool,
+    pub(crate) presence: crate::personal_sendblue_presence::PresenceTracker,
 }
 
 /// Held for the length of one pass. A panic in the pass releases the flag on
@@ -253,7 +254,7 @@ fn base() -> String {
 }
 
 /// Is this a stand-in on this machine? Anything else is ignored.
-fn loopback(url: &str) -> bool {
+pub(crate) fn loopback(url: &str) -> bool {
     let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")).unwrap_or_default();
     let authority = rest.split('/').next().unwrap_or_default();
     let host = match authority.strip_prefix('[') {
@@ -339,8 +340,10 @@ fn reaction_tail(rest: &str, joins: &[&str]) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Inbound {
     Text(String),
-    /// A picture or location with no words. Answering it is a waste of a text.
-    Media,
+    /// A downloadable attachment URL, with or without caption words.
+    Attachment { text: String, media_url: String },
+    /// A location share or non-URL media payload with no words.
+    UnsupportedMedia,
     /// Not the owner, not iMessage, a group, a tapback or an empty line.
     Drop,
 }
@@ -374,19 +377,25 @@ pub(crate) fn classify(message: &Value, owner: &str) -> Inbound {
         _ => return Inbound::Drop,
     }
     let text = text_field("content").unwrap_or_default().trim();
+    if !text.is_empty() && tapback(text) {
+        return Inbound::Drop;
+    }
+    // Sendblue sends `"media_url": ""` on an ordinary text, so a field being
+    // present proves nothing: it has to hold a real URL string.
+    if let Some(media_url) = text_field("media_url").map(str::trim).filter(|url| !url.is_empty()) {
+        return Inbound::Attachment {
+            text: text.to_owned(),
+            media_url: media_url.to_owned(),
+        };
+    }
     if text.is_empty() {
-        // Sendblue sends `"media_url": ""` on an ordinary text, so a field being
-        // present proves nothing: it has to hold something.
         let filled = |name: &str| match message.get(name) {
             Some(Value::String(value)) => !value.trim().is_empty(),
             Some(value) => !value.is_null(),
             None => false,
         };
-        let media = filled("media_url") || filled("location") || text_field("message_type") == Some("location");
-        return if media { Inbound::Media } else { Inbound::Drop };
-    }
-    if tapback(text) {
-        return Inbound::Drop;
+        let other_media = filled("media_url") || filled("location") || text_field("message_type") == Some("location");
+        return if other_media { Inbound::UnsupportedMedia } else { Inbound::Drop };
     }
     Inbound::Text(text.to_owned())
 }
@@ -902,7 +911,7 @@ pub(crate) fn pending(assistant: &PersonalAssistant, tracked: &HashSet<String>, 
             continue;
         }
         let text = match (message.role.as_str(), message.kind.as_str()) {
-            ("assistant", _) => message.text.clone(),
+            ("assistant", _) if !internal_tool_dump(assistant, message) => message.text.clone(),
             // Work a text started that stopped at an approval: say so on the
             // phone whatever the notice setting, or the phone just goes quiet.
             ("system", "approval") => format!("Waiting for your OK in Deck: {}", message.text),
@@ -945,6 +954,68 @@ fn worth_a_text(assistant: &PersonalAssistant, message: &PersonalMessage, event:
     }
     message.task_id.as_deref().is_some_and(|id| {
         assistant.tasks.iter().any(|task| task.id == id && matches!(task.status, TaskStatus::Failed | TaskStatus::Blocked))
+    })
+}
+
+/// Raw internal tool dumps (`room.read`, `room.send`, etc.) and raw research
+/// `helper` outputs stay in Deck when they succeed: the assistant's own
+/// `report:` / `consolidate:` / `chat` reply summarizes them cleanly. Shell
+/// command results, delegated worker reports, and failed room operations still
+/// reach the phone.
+fn internal_tool_dump(assistant: &PersonalAssistant, message: &PersonalMessage) -> bool {
+    if message.kind == "helper" {
+        return true;
+    }
+    if message.kind != "result" {
+        return false;
+    }
+    let Some(task_id) = message.task_id.as_deref() else {
+        return false;
+    };
+    assistant.tasks.iter().any(|task| {
+        task.id == task_id
+            && matches!(task.status, TaskStatus::Done | TaskStatus::Waiting)
+            && task
+                .operation
+                .as_ref()
+                .is_some_and(|op| op.tool.starts_with("room."))
+    })
+}
+
+/// `tick_assistant` posts both a task-level `system`/`update` ("… missed its
+/// deadline, so I stopped it.") and an urgent `deadline:<task_id>` notice. For
+/// a Sendblue-tracked task `pending()` already texts that update, so mirroring
+/// the urgent notice too would buzz the phone twice. Tasks started in Deck or
+/// by a schedule are not in `tracked`, so their urgent notice still goes out.
+fn deadline_covered_by_task_update(
+    assistant: &PersonalAssistant,
+    tracked: &HashSet<String>,
+    state: &State,
+    notice: &Notice,
+) -> bool {
+    let task_id = if let Some(rest) = notice.fingerprint.strip_prefix("deadline:") {
+        Some(rest)
+    } else if notice.text.starts_with("Deadline passed:") {
+        notice.task_id.as_deref()
+    } else {
+        None
+    };
+    let Some(task_id) = task_id else {
+        return false;
+    };
+    let Some(task) = assistant.tasks.iter().find(|task| task.id == task_id) else {
+        return false;
+    };
+    if !tracked.contains(&task.from_event) {
+        return false;
+    }
+    assistant.messages.iter().any(|message| {
+        message.at >= state.started_at
+            && message.role == "system"
+            && message.kind == "update"
+            && message.event_id.is_none()
+            && message.task_id.as_deref() == Some(task_id)
+            && worth_a_text(assistant, message, &task.from_event)
     })
 }
 
@@ -1056,6 +1127,9 @@ impl Host {
         if restart {
             state.watermark = if cfg.enabled { Some(iso(now())) } else { None };
             state.started_at = now();
+            self.sendblue.presence.clear(assistant_id);
+        } else if !cfg.enabled {
+            self.sendblue.presence.clear(assistant_id);
         }
         write_state(&path, &state)?;
         self.sendblue.wake(0);
@@ -1068,6 +1142,7 @@ impl Host {
         let lock = self.sendblue_lock(assistant_id);
         let _guard = lock.lock().await;
         self.change_assistant(assistant_id, |assistant| assistant.save_sendblue(&Configure::default()).map(|_| ()))?;
+        self.sendblue.presence.clear(assistant_id);
         let path = self.sendblue_path(assistant_id);
         match std::fs::remove_file(&path) {
             Ok(()) => {}
@@ -1124,6 +1199,7 @@ impl Host {
         for assistant in assistants {
             let cfg = Configure::load(&assistant);
             if !cfg.enabled {
+                self.sendblue.presence.clear(&assistant.id);
                 continue;
             }
             enabled += 1;
@@ -1173,6 +1249,7 @@ impl Host {
         }
         let mut state = read_state(path);
         if let Some(why) = self.sendblue_paused(&assistant) {
+            self.sendblue.presence.clear(&assistant.id);
             // The watermark stays where it was: whatever arrives while we are
             // away is judged by its age when the bridge is back, not run. The
             // file is only written when the reason changes, not every five
@@ -1196,7 +1273,8 @@ impl Host {
             state.last_error = None;
             return write_state(path, &state);
         };
-        let messages = match list_inbound(&base(), &keys, &cfg, &watermark).await {
+        let api_base = base();
+        let messages = match list_inbound(&api_base, &keys, &cfg, &watermark).await {
             Ok(messages) => messages,
             Err(fetch) => {
                 state.misses = state.misses.saturating_add(1);
@@ -1219,7 +1297,8 @@ impl Host {
         let watermark_ms = millis(&watermark).unwrap_or_else(now);
         let mut latest = watermark_ms;
         let mut stale = false;
-        let mut media = false;
+        let mut media_notes: Vec<String> = Vec::new();
+        let mut accepted = false;
         let mut taken = 0;
         let mut refusal: Option<String> = None;
         for message in messages {
@@ -1245,10 +1324,93 @@ impl Host {
                         state.last_ignored = Some(note);
                     }
                 }
-                Inbound::Media => {
+                Inbound::UnsupportedMedia => {
                     if taken < MAX_TEXTS_PER_PASS {
-                        media = true;
                         taken += 1;
+                        if sent_at < state.started_at {
+                            push_bounded(&mut state.seen, handle, MAX_SEEN);
+                            continue;
+                        }
+                        if sent_at.saturating_add(STALE_MS) < now() {
+                            stale = true;
+                        } else {
+                            let note = crate::personal_sendblue_media::UNSUPPORTED_MEDIA_NOTE.to_owned();
+                            if !media_notes.contains(&note) {
+                                media_notes.push(note);
+                            }
+                        }
+                        push_bounded(&mut state.seen, handle, MAX_SEEN);
+                        continue;
+                    }
+                }
+                Inbound::Attachment { text, media_url } => {
+                    if taken < MAX_TEXTS_PER_PASS {
+                        taken += 1;
+                        if sent_at < state.started_at {
+                            push_bounded(&mut state.seen, handle, MAX_SEEN);
+                            continue;
+                        }
+                        if sent_at.saturating_add(STALE_MS) < now() {
+                            stale = true;
+                            push_bounded(&mut state.seen, handle, MAX_SEEN);
+                            continue;
+                        }
+                        // Never open an attachment socket if the caption itself already
+                        // exceeds the assistant's text cap.
+                        let forwarded = if text.len() > crate::personal::MAX_TEXT_BYTES {
+                            Some(text)
+                        } else {
+                            match crate::personal_sendblue_media::ingest_media(self, &assistant.id, &media_url, &api_base).await {
+                                Ok(saved) => match crate::personal_sendblue_media::combine_caption_and_line(
+                                    &text,
+                                    &saved.marker_line(),
+                                    crate::personal::MAX_TEXT_BYTES,
+                                ) {
+                                    Ok(combined) => Some(combined),
+                                    Err(error) => {
+                                        refusal = Some(error);
+                                        push_bounded(&mut state.seen, handle, MAX_SEEN);
+                                        break;
+                                    }
+                                },
+                                Err(media_err) => {
+                                    if let crate::personal_sendblue_media::MediaError::UnsafeUrl(why) = &media_err {
+                                        state.last_ignored = Some(format!("Ignored an unsafe attachment link: {why}"));
+                                    }
+                                    if text.is_empty() {
+                                        let note = media_err.standalone_reply().to_owned();
+                                        if !media_notes.contains(&note) {
+                                            media_notes.push(note);
+                                        }
+                                        None
+                                    } else {
+                                        Some(
+                                            crate::personal_sendblue_media::combine_caption_and_line(
+                                                &text,
+                                                media_err.skipped_note(),
+                                                crate::personal::MAX_TEXT_BYTES,
+                                            )
+                                            .unwrap_or(text),
+                                        )
+                                    }
+                                }
+                            }
+                        };
+                        if let Some(forwarded) = forwarded {
+                            let request = request_for(&handle);
+                            match self.personal_send_with_context(&assistant.id, &request, &forwarded, None) {
+                                Ok(_) => {
+                                    accepted = true;
+                                    push_bounded(&mut state.requests, request, MAX_SEEN);
+                                    self.personal_wake.notify_one();
+                                }
+                                Err(error) => {
+                                    refusal = Some(error);
+                                    push_bounded(&mut state.seen, handle, MAX_SEEN);
+                                    break;
+                                }
+                            }
+                        }
                         push_bounded(&mut state.seen, handle, MAX_SEEN);
                         continue;
                     }
@@ -1272,6 +1434,7 @@ impl Host {
                             let request = request_for(&handle);
                             match self.personal_send_with_context(&assistant.id, &request, &text, None) {
                                 Ok(_) => {
+                                    accepted = true;
                                     push_bounded(&mut state.requests, request, MAX_SEEN);
                                     self.personal_wake.notify_one();
                                 }
@@ -1302,18 +1465,29 @@ impl Host {
         state.misses = 0;
         state.retry_at = 0;
         write_state(path, &state)?;
+        if accepted {
+            let _ = crate::personal_sendblue_presence::mark_read(&api_base, &keys, &cfg).await;
+            let _ = crate::personal_sendblue_presence::send_typing_indicator(
+                &api_base,
+                &keys,
+                &cfg,
+                crate::personal_sendblue_presence::TypingState::Start,
+            )
+            .await;
+            self.sendblue.presence.record_started(&assistant.id, &cfg, now());
+        }
         if stale && now().saturating_sub(state.offline_at) > STALE_MS {
             state.offline_at = now();
-            let _ = send_text(&base(), &keys, &cfg, &owner, "I was offline, resend if you still want this.", &format!("apex-{}-offline-{}", safe_name(&assistant.id), state.offline_at)).await;
+            let _ = send_text(&api_base, &keys, &cfg, &owner, "I was offline, resend if you still want this.", &format!("apex-{}-offline-{}", safe_name(&assistant.id), state.offline_at)).await;
             write_state(path, &state)?;
         }
-        if media {
-            let _ = send_text(&base(), &keys, &cfg, &owner, "Text only for now.", &format!("apex-{}-media-{}", safe_name(&assistant.id), now())).await;
+        for (index, note) in media_notes.iter().enumerate() {
+            let _ = send_text(&api_base, &keys, &cfg, &owner, note, &format!("apex-{}-media-{}-{index}", safe_name(&assistant.id), now())).await;
         }
         if let Some(error) = refusal {
             // Never mark a refused text seen and say nothing: the phone would
             // just go quiet.
-            let _ = send_text(&base(), &keys, &cfg, &owner, &format!("I couldn't take that: {error}"), &format!("apex-{}-refused-{}", safe_name(&assistant.id), now())).await;
+            let _ = send_text(&api_base, &keys, &cfg, &owner, &format!("I couldn't take that: {error}"), &format!("apex-{}-refused-{}", safe_name(&assistant.id), now())).await;
             state.last_error = Some(error);
             write_state(path, &state)?;
         }
@@ -1346,17 +1520,33 @@ impl Host {
         }
         let cfg = Configure::load(&assistant);
         let mut state = read_state(path);
+        let api_base = base();
         // A delegated task lives in the host's ledger, so resolving its parent
         // takes the ledger, not the assistant's own task list.
-        let tracked = tracked(&assistant, &state, |task_id| {
-            self.assistant_tasks.get(task_id).ok().flatten()
-                .and_then(|task| task.lineage.map(|lineage| lineage.source_event_id))
-        });
-        if tracked.is_empty() {
+        let tracked_for = |current: &PersonalAssistant, current_state: &State| {
+            tracked(current, current_state, |task_id| {
+                self.assistant_tasks
+                    .get(task_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|task| task.lineage.map(|lineage| lineage.source_event_id))
+            })
+        };
+        let tracked_ids = tracked_for(&assistant, &state);
+        if tracked_ids.is_empty() {
+            if self.sendblue.presence.take_active_for_stop(&assistant.id, &cfg) {
+                let _ = crate::personal_sendblue_presence::send_typing_indicator(
+                    &api_base,
+                    &keys,
+                    &cfg,
+                    crate::personal_sendblue_presence::TypingState::Stop,
+                )
+                .await;
+            }
             return Ok(());
         }
         let mut remaining = PER_PASS;
-        for outgoing in pending(&assistant, &tracked, &state) {
+        for outgoing in pending(&assistant, &tracked_ids, &state) {
             if remaining == 0 {
                 break;
             }
@@ -1385,7 +1575,7 @@ impl Host {
                 push_bounded(&mut state.attempted, tokens[index].clone(), MAX_ATTEMPTED);
                 write_state(path, &state)?;
                 let key = format!("apex-{}-{}-{index}", safe_name(&assistant.id), safe_name(&outgoing.id));
-                if let Err(error) = send_text(&base(), &keys, &cfg, &cfg.owner_number, &part, &key).await {
+                if let Err(error) = send_text(&api_base, &keys, &cfg, &cfg.owner_number, &part, &key).await {
                     push_bounded(&mut state.unclear, outgoing.id.clone(), MAX_SENT);
                     state.last_error = Some(format!("{error} That reply may not have arrived."));
                     failed = true;
@@ -1398,6 +1588,32 @@ impl Host {
             }
             push_bounded(&mut state.sent, outgoing.id, MAX_SENT);
             write_state(path, &state)?;
+        }
+        let latest = self.personal_get(&assistant.id).unwrap_or(assistant);
+        let latest_tracked = tracked_for(&latest, &state);
+        let more_pending = !pending(&latest, &latest_tracked, &state).is_empty();
+        let active_work = crate::personal_sendblue_presence::has_active_tracked_work(&latest, &latest_tracked);
+        let adopt = !more_pending && crate::personal_sendblue_presence::has_in_flight_execution(&latest, &latest_tracked);
+        if active_work || more_pending {
+            let at = now();
+            if self.sendblue.presence.should_refresh(&latest.id, &cfg, at, active_work, adopt) {
+                let _ = crate::personal_sendblue_presence::send_typing_indicator(
+                    &api_base,
+                    &keys,
+                    &cfg,
+                    crate::personal_sendblue_presence::TypingState::Start,
+                )
+                .await;
+                self.sendblue.presence.record_started(&latest.id, &cfg, at);
+            }
+        } else if self.sendblue.presence.take_active_for_stop(&latest.id, &cfg) {
+            let _ = crate::personal_sendblue_presence::send_typing_indicator(
+                &api_base,
+                &keys,
+                &cfg,
+                crate::personal_sendblue_presence::TypingState::Stop,
+            )
+            .await;
         }
         Ok(())
     }
@@ -1426,6 +1642,19 @@ impl Host {
             let mut state = read_state(&path);
             let key = format!("notice-{}", notice.id);
             if state.sent.iter().any(|sent| sent == &key) {
+                continue;
+            }
+            let tracked_ids = tracked(&assistant, &state, |task_id| {
+                self.assistant_tasks
+                    .get(task_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|task| task.lineage.map(|lineage| lineage.source_event_id))
+            });
+            if deadline_covered_by_task_update(&assistant, &tracked_ids, &state, &notice) {
+                push_bounded(&mut state.sent, key, MAX_SENT);
+                let _ = write_state(&path, &state);
+                self.sendblue.wake(0);
                 continue;
             }
             let text = plain_text(&notice.text);
@@ -1510,8 +1739,16 @@ mod tests {
         assert_eq!(classify(&message(json!({"message_type": "group"})), OWNER), Inbound::Drop);
         assert_eq!(classify(&message(json!({"is_reaction": true, "reaction_type": "love"})), OWNER), Inbound::Drop);
         assert_eq!(classify(&message(json!({"is_outbound": true})), OWNER), Inbound::Drop);
-        // A picture with no words is acknowledged once, not answered.
-        assert_eq!(classify(&message(json!({"content": "", "media_url": "https://cdn/x.jpg"})), OWNER), Inbound::Media);
+        // A picture with or without words keeps its media URL; a bare location is unsupported.
+        assert_eq!(
+            classify(&message(json!({"content": "", "media_url": "https://cdn/x.jpg"})), OWNER),
+            Inbound::Attachment { text: String::new(), media_url: "https://cdn/x.jpg".into() }
+        );
+        assert_eq!(
+            classify(&message(json!({"content": "What broke?", "media_url": "https://cdn/x.jpg"})), OWNER),
+            Inbound::Attachment { text: "What broke?".into(), media_url: "https://cdn/x.jpg".into() }
+        );
+        assert_eq!(classify(&message(json!({"content": "", "message_type": "location"})), OWNER), Inbound::UnsupportedMedia);
         assert_eq!(classify(&message(json!({"content": "   "})), OWNER), Inbound::Drop);
     }
 
@@ -2386,7 +2623,11 @@ mod tests {
         assert_eq!(events.len(), 1, "only the text from after setup runs: {events:?}");
         assert!(matches!(&events[0].source, EventSource::Human { text, .. } if text == "Ship it"));
         assert!(fixture.state().seen.contains(&"msg-before".to_owned()), "and it is never looked at twice");
-        assert!(mock.posts().is_empty(), "history gets no reply at all: {:?}", mock.posts());
+        assert!(
+            mock.posts().iter().all(|post| !post.path.starts_with("/api/send-message")),
+            "history gets no reply at all: {:?}",
+            mock.posts()
+        );
         drop(fixture);
     }
 
@@ -2662,7 +2903,10 @@ mod tests {
         // used to turn an empty message into "Text only for now."
         assert_eq!(classify(&message(json!({"content": "", "media_url": ""})), OWNER), Inbound::Drop);
         assert_eq!(classify(&message(json!({"content": " ", "media_url": null})), OWNER), Inbound::Drop);
-        assert_eq!(classify(&message(json!({"content": "", "media_url": "https://cdn/x.jpg"})), OWNER), Inbound::Media);
+        assert_eq!(
+            classify(&message(json!({"content": "", "media_url": "https://cdn/x.jpg"})), OWNER),
+            Inbound::Attachment { text: String::new(), media_url: "https://cdn/x.jpg".into() }
+        );
     }
 
     #[test]
@@ -2671,5 +2915,576 @@ mod tests {
         assert_eq!(plain_text("#!/bin/sh ran fine"), "#!/bin/sh ran fine");
         assert_eq!(plain_text("## Done"), "Done");
         assert_eq!(plain_text("#"), "");
+    }
+
+    // ------------------------------ media, presence, tool lines & single-buzz
+
+    async fn binary_server(
+        routes: Vec<(&'static str, u16, Vec<(&'static str, String)>, Vec<u8>)>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a local port");
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    let read = match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => read,
+                    };
+                    buffer.extend_from_slice(&chunk[..read]);
+                    if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buffer);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or_default()
+                    .to_owned();
+                recorded.lock().unwrap().push(path.clone());
+                let matched = routes
+                    .iter()
+                    .find(|(route, _, _, _)| *route == path)
+                    .cloned()
+                    .unwrap_or(("", 404, vec![], b"missing".to_vec()));
+                let (_, status, headers, body) = matched;
+                let extra: String = headers
+                    .iter()
+                    .map(|(name, value)| format!("{name}: {value}\r\n"))
+                    .collect();
+                let header = format!(
+                    "HTTP/1.1 {status} OK\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+                let _ = socket.flush().await;
+            }
+        });
+        (base, seen)
+    }
+
+    fn tiny_png() -> Vec<u8> {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn inbound_images_and_files_download_and_forward_attachment_markers() {
+        let png = tiny_png();
+        let jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0xd9];
+        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".to_vec();
+        let webp = b"RIFF\x10\x00\x00\x00WEBPVP8 \x04\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let pdf = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n".to_vec();
+        let notes = b"# Crash log\npanic at main.rs:42\n".to_vec();
+
+        let (cdn, _) = binary_server(vec![
+            ("/shot.png", 200, vec![("content-type", "image/png".into())], png.clone()),
+            ("/photo.bin", 200, vec![("content-type", "application/octet-stream".into())], jpeg.clone()),
+            ("/anim.gif", 200, vec![], gif.clone()),
+            ("/card.webp", 200, vec![], webp.clone()),
+            ("/spec.pdf", 200, vec![], pdf.clone()),
+            ("/crash.md", 200, vec![("content-type", "text/markdown".into())], notes.clone()),
+        ])
+        .await;
+
+        let mock = server(vec![reply(
+            200,
+            &[],
+            listing(json!([
+                with(inbound("m-png", ""), "media_url", json!(format!("{cdn}/shot.png"))),
+                with(inbound("m-jpg", "Check this chart"), "media_url", json!(format!("{cdn}/photo.bin"))),
+                with(inbound("m-gif", ""), "media_url", json!(format!("{cdn}/anim.gif"))),
+                with(inbound("m-webp", ""), "media_url", json!(format!("{cdn}/card.webp"))),
+                with(inbound("m-pdf", "Review the spec"), "media_url", json!(format!("{cdn}/spec.pdf"))),
+                with(inbound("m-md", ""), "media_url", json!(format!("{cdn}/crash.md"))),
+            ])),
+        )])
+        .await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+
+        fixture.host.personal_sendblue_pass().await;
+
+        let events = fixture.events();
+        assert_eq!(events.len(), 6, "{events:?}");
+        let texts: Vec<String> = events
+            .iter()
+            .map(|ev| match &ev.source {
+                EventSource::Human { text, .. } => text.clone(),
+                other => panic!("unexpected event source: {other:?}"),
+            })
+            .collect();
+
+        // Media-only PNG forwards bare `Attached image: <path>`.
+        let png_path = texts[0].strip_prefix("Attached image: ").expect(&texts[0]);
+        assert!(png_path.ends_with(".png"), "{png_path}");
+        assert_eq!(std::fs::read(png_path).unwrap(), png);
+
+        // Caption + JPEG preserves caption and sniffs `.jpg` despite `.bin` URL.
+        let (caption, marker) = texts[1].split_once('\n').expect(&texts[1]);
+        assert_eq!(caption, "Check this chart");
+        let jpg_path = marker.strip_prefix("Attached image: ").expect(marker);
+        assert!(jpg_path.ends_with(".jpg"), "{jpg_path}");
+        assert_eq!(std::fs::read(jpg_path).unwrap(), jpeg);
+
+        // GIF and WebP both map to `Attached image:`.
+        assert!(texts[2].starts_with("Attached image: ") && texts[2].ends_with(".gif"), "{}", texts[2]);
+        assert!(texts[3].starts_with("Attached image: ") && texts[3].ends_with(".webp"), "{}", texts[3]);
+
+        // PDF and Markdown map to `Attached file:`.
+        let (pdf_caption, pdf_marker) = texts[4].split_once('\n').expect(&texts[4]);
+        assert_eq!(pdf_caption, "Review the spec");
+        let pdf_path = pdf_marker.strip_prefix("Attached file: ").expect(pdf_marker);
+        assert!(pdf_path.ends_with(".pdf"), "{pdf_path}");
+        assert_eq!(std::fs::read(pdf_path).unwrap(), pdf);
+
+        let md_path = texts[5].strip_prefix("Attached file: ").expect(&texts[5]);
+        assert!(md_path.ends_with(".md"), "{md_path}");
+        assert_eq!(std::fs::read(md_path).unwrap(), notes);
+
+        drop(fixture);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn inbound_heic_converts_to_jpeg_and_corrupt_heic_fails_gracefully() {
+        // Generate a real HEIC buffer using macOS `sips`, plus a corrupt HEIC header.
+        let tmp = std::env::temp_dir().join(format!("sendblue-heic-fixture-{}-{}", std::process::id(), now()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src_png = tmp.join("src.png");
+        let out_heic = tmp.join("real.heic");
+        std::fs::write(&src_png, tiny_png()).unwrap();
+        let status = std::process::Command::new("/usr/bin/sips")
+            .args(["-s", "format", "heic"])
+            .arg(&src_png)
+            .arg("--out")
+            .arg(&out_heic)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "sips should produce a real HEIC fixture");
+        let real_heic = std::fs::read(&out_heic).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        let corrupt_heic = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00heicmif1not-a-valid-image".to_vec();
+
+        let (cdn, _) = binary_server(vec![
+            ("/IMG_0001.HEIC", 200, vec![("content-type", "image/heic".into())], real_heic),
+            ("/broken.heic", 200, vec![("content-type", "image/heic".into())], corrupt_heic),
+        ])
+        .await;
+
+        let mock = server(vec![reply(
+            200,
+            &[],
+            listing(json!([
+                with(inbound("m-heic-ok", "From my iPhone"), "media_url", json!(format!("{cdn}/IMG_0001.HEIC"))),
+                with(inbound("m-heic-bad", ""), "media_url", json!(format!("{cdn}/broken.heic"))),
+            ])),
+        )])
+        .await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+
+        fixture.host.personal_sendblue_pass().await;
+
+        let events = fixture.events();
+        assert_eq!(events.len(), 1, "only valid HEIC creates an event; media-only corrupt HEIC replies directly: {events:?}");
+        let EventSource::Human { text, .. } = &events[0].source else {
+            panic!("expected Human event");
+        };
+        let (caption, marker) = text.split_once('\n').expect(text);
+        assert_eq!(caption, "From my iPhone");
+        let saved_jpg = marker.strip_prefix("Attached image: ").expect(marker);
+        assert!(saved_jpg.ends_with(".jpg"), "{saved_jpg}");
+        let jpg_bytes = std::fs::read(saved_jpg).unwrap();
+        assert!(jpg_bytes.starts_with(&[0xff, 0xd8, 0xff]), "converted attachment must be valid JPEG");
+
+        let media_replies: Vec<Value> = mock
+            .posts()
+            .into_iter()
+            .filter(|post| post.path == "/api/send-message")
+            .map(|post| serde_json::from_str(&post.body).unwrap())
+            .collect();
+        assert_eq!(media_replies.len(), 1, "{media_replies:?}");
+        let reply_text = media_replies[0]["content"].as_str().unwrap_or_default();
+        assert!(reply_text.contains("PNG or JPEG"), "{reply_text}");
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn unsupported_or_unsafe_media_never_blocks_caption_and_replies_on_media_only() {
+        let mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isomvideo".to_vec();
+        let vcard = b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Null Robot\r\nEND:VCARD\r\n".to_vec();
+        let (cdn, cdn_hits) = binary_server(vec![
+            ("/clip.mp4", 200, vec![("content-type", "video/mp4".into())], mp4),
+            ("/contact.vcf", 200, vec![("content-type", "text/vcard".into())], vcard),
+            (
+                "/bounce",
+                302,
+                vec![("location", "http://169.254.169.254/latest/meta-data/".into())],
+                vec![],
+            ),
+        ])
+        .await;
+
+        let mock = server(vec![reply(
+            200,
+            &[],
+            listing(json!([
+                // Media-only MP4 -> short unsupported reply, no blank event.
+                with(inbound("m-video", ""), "media_url", json!(format!("{cdn}/clip.mp4"))),
+                // Caption + vCard -> caption still delivered with skipped note!
+                with(inbound("m-vcf", "Call this person?"), "media_url", json!(format!("{cdn}/contact.vcf"))),
+                // Media-only redirect to link-local metadata IP -> blocked by SSRF check!
+                with(inbound("m-ssrf", ""), "media_url", json!(format!("{cdn}/bounce"))),
+                // Pre-setup attachment -> never even downloaded!
+                with(inbound_at("m-old-pic", "", 0), "media_url", json!(format!("{cdn}/should-never-fetch.png"))),
+            ])),
+        )])
+        .await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+        fixture.set_state(&State { started_at: 1_000, ..fixture.state() });
+
+        fixture.host.personal_sendblue_pass().await;
+
+        assert!(
+            !cdn_hits.lock().unwrap().iter().any(|p| p == "/should-never-fetch.png"),
+            "pre-setup media must never be fetched"
+        );
+        let events = fixture.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            matches!(&events[0].source, EventSource::Human { text, .. }
+                if text.starts_with("Call this person?\n[Attachment skipped:")),
+            "{:?}",
+            events[0].source
+        );
+
+        let sent_messages: Vec<String> = mock
+            .posts()
+            .into_iter()
+            .filter(|post| post.path == "/api/send-message")
+            .map(|post| {
+                serde_json::from_str::<Value>(&post.body).unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert!(
+            sent_messages.contains(&crate::personal_sendblue_media::UNSUPPORTED_MEDIA_NOTE.to_owned()),
+            "{sent_messages:?}"
+        );
+        assert!(
+            fixture
+                .state()
+                .last_ignored
+                .as_deref()
+                .is_some_and(|note| note.contains("unsafe attachment")),
+            "{:?}",
+            fixture.state().last_ignored
+        );
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn mark_read_and_typing_indicator_follow_inbound_refresh_and_stop_lifecycle() {
+        // Pass 1: Inbound text accepted -> mark-read + typing start (and no spam in deliver).
+        let mock_1 = server(vec![reply(200, &[], listing(json!([inbound("msg-p1", "Run the suite")]))) ]).await;
+        let fixture = bridge_to(&mock_1.base, true, false).await;
+        fixture.host.personal_sendblue_pass().await;
+
+        let posts_1 = mock_1.posts();
+        assert_eq!(posts_1.len(), 2, "mark-read + typing start on inbound accept: {posts_1:?}");
+        assert_eq!(posts_1[0].path, "/api/mark-read");
+        let read_body: Value = serde_json::from_str(&posts_1[0].body).unwrap();
+        assert_eq!(read_body, json!({ "number": OWNER, "from_number": "+15551234567" }));
+        assert_eq!(posts_1[1].path, "/api/send-typing-indicator");
+        let start_body: Value = serde_json::from_str(&posts_1[1].body).unwrap();
+        assert_eq!(
+            start_body,
+            json!({
+                "number": OWNER,
+                "from_number": "+15551234567",
+                "state": "start",
+                "max_duration_ms": 60_000,
+            })
+        );
+        assert!(fixture.host.sendblue.presence.is_active("a"));
+
+        // Pass 2 (<45s elapsed while event is Processing): zero typing refresh spam!
+        let event_id = fixture.events()[0].id.clone();
+        fixture.host.change_assistant("a", |assistant| {
+            assistant.events[0].state = EventState::Processing;
+            Ok(())
+        }).unwrap();
+        let mock_2 = server(vec![reply(200, &[], listing(json!([])))]).await;
+        std::env::set_var("SENDBLUE_API_BASE", &mock_2.base);
+        fixture.host.personal_sendblue_pass().await;
+        assert!(mock_2.posts().is_empty(), "must not refresh before 45s: {:?}", mock_2.posts());
+
+        // Pass 3 (>=45s elapsed while child task is Running, even if presence returns 500):
+        // refreshes typing start once and never taints `last_error`.
+        fixture.host.change_assistant("a", |assistant| {
+            assistant.events[0].state = EventState::Done;
+            let task: crate::personal::PersonalTask = serde_json::from_value(json!({
+                "id":"t-work","goal":"Run cargo test","completionCriteria":[],"targetHost":"h","fromEvent":event_id,
+                "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"read","kind":"command","runsDone":0,"receipts":[],"status":"running"
+            })).unwrap();
+            assistant.tasks.push(task);
+            Ok(())
+        }).unwrap();
+        fixture.host.sendblue.presence.backdate_for_test("a", 46_000);
+        let mock_3 = server(vec![
+            reply(200, &[], listing(json!([]))),
+            reply(500, &[], json!({"status": "ERROR"}).to_string()),
+        ]).await;
+        std::env::set_var("SENDBLUE_API_BASE", &mock_3.base);
+        fixture.host.personal_sendblue_pass().await;
+        let posts_3 = mock_3.posts();
+        assert_eq!(posts_3.len(), 1, "refreshes typing start after 45s: {posts_3:?}");
+        assert_eq!(posts_3[0].path, "/api/send-typing-indicator");
+        assert_eq!(serde_json::from_str::<Value>(&posts_3[0].body).unwrap()["state"], json!("start"));
+        assert!(fixture.state().last_error.is_none(), "presence 500 never taints last_error");
+
+        // Pass 4: Task settles and reply is posted -> sends reply + typing stop!
+        fixture.host.change_assistant("a", |assistant| {
+            assistant.tasks[0].status = TaskStatus::Done;
+            assistant.post("assistant", "chat", "All green.".into(), None, Some(event_id.clone()), now());
+            Ok(())
+        }).unwrap();
+        let mock_4 = server(vec![
+            reply(200, &[], listing(json!([]))),
+            reply(200, &[], queued()),
+            reply(200, &[], "{}".into()),
+        ]).await;
+        std::env::set_var("SENDBLUE_API_BASE", &mock_4.base);
+        fixture.host.personal_sendblue_pass().await;
+        let posts_4 = mock_4.posts();
+        assert_eq!(posts_4.len(), 2, "reply send + typing stop: {posts_4:?}");
+        assert_eq!(posts_4[0].path, "/api/send-message");
+        assert_eq!(posts_4[1].path, "/api/send-typing-indicator");
+        assert_eq!(serde_json::from_str::<Value>(&posts_4[1].body).unwrap()["state"], json!("stop"));
+        assert!(!fixture.host.sendblue.presence.is_active("a"));
+
+        // Pass 5: Nothing active -> no duplicate typing stop.
+        let mock_5 = server(vec![reply(200, &[], listing(json!([])))]).await;
+        std::env::set_var("SENDBLUE_API_BASE", &mock_5.base);
+        fixture.host.personal_sendblue_pass().await;
+        assert!(mock_5.posts().is_empty(), "no duplicate typing stop: {:?}", mock_5.posts());
+
+        drop(fixture);
+    }
+
+    #[test]
+    fn internal_room_and_helper_dumps_stay_in_deck_while_shell_and_failures_text() {
+        let from_phone = request_for("msg-room-1");
+        let room_read_ok: crate::personal::PersonalTask = serde_json::from_value(json!({
+            "id":"t-room-read","goal":"Read pane","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
+            "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"read","kind":"command","runsDone":0,"receipts":[],
+            "status":"done","operation":{"tool":"room.read","host":"h","cwd":"/tmp","argv":["pane-1"]}
+        })).unwrap();
+        let room_send_ok: crate::personal::PersonalTask = serde_json::from_value(json!({
+            "id":"t-room-send","goal":"Send to worker","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
+            "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"write","kind":"command","runsDone":0,"receipts":[],
+            "status":"done","operation":{"tool":"room.send","host":"h","cwd":"/tmp","argv":["pane-1","forge","hi"]}
+        })).unwrap();
+        let room_fail: crate::personal::PersonalTask = serde_json::from_value(json!({
+            "id":"t-room-fail","goal":"Broken room op","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
+            "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"write","kind":"command","runsDone":0,"receipts":[],
+            "status":"failed","operation":{"tool":"room.assign","host":"h","cwd":"/tmp","argv":["pane-9","forge","hi"]}
+        })).unwrap();
+        let shell_ok: crate::personal::PersonalTask = serde_json::from_value(json!({
+            "id":"t-shell","goal":"Check status","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
+            "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"read","kind":"command","runsDone":0,"receipts":[],
+            "status":"done","operation":{"tool":"command.run","host":"h","cwd":"/tmp","argv":["git","status"]}
+        })).unwrap();
+        let helper_task: crate::personal::PersonalTask = serde_json::from_value(json!({
+            "id":"t-helper","goal":"Helper: research","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
+            "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"read","kind":"helper","runsDone":0,"receipts":[],"status":"done"
+        })).unwrap();
+
+        let messages: Vec<PersonalMessage> = vec![
+            serde_json::from_value(json!({
+                "id":"m-room-read","role":"assistant","kind":"result","at":1,"taskId":"t-room-read",
+                "text":"`room.read pane-1` exited with 0.\n```\n[2900 chars of raw pane transcript]\n```"
+            })).unwrap(),
+            serde_json::from_value(json!({
+                "id":"m-room-send","role":"assistant","kind":"result","at":2,"taskId":"t-room-send",
+                "text":"`room.send pane-1` exited with 0."
+            })).unwrap(),
+            serde_json::from_value(json!({
+                "id":"m-helper","role":"assistant","kind":"helper","at":3,"taskId":"t-helper",
+                "text":"Helper report on “research”:\nraw notes"
+            })).unwrap(),
+            serde_json::from_value(json!({
+                "id":"m-room-fail","role":"assistant","kind":"result","at":4,"taskId":"t-room-fail",
+                "text":"`room.assign pane-9` didn't run: thread not found"
+            })).unwrap(),
+            serde_json::from_value(json!({
+                "id":"m-shell","role":"assistant","kind":"result","at":5,"taskId":"t-shell",
+                "text":"`git status` exited with 0.\n```\nclean\n```"
+            })).unwrap(),
+            serde_json::from_value(json!({
+                "id":"m-summary","role":"assistant","kind":"chat","at":6,"eventId":"pe-2",
+                "text":"Pane 1 finished cleanly."
+            })).unwrap(),
+        ];
+
+        let assistant = assistant_with(
+            vec![
+                event("pe-1", &from_phone, EventSource::Human { text: "Check pane 1".into(), view_context: None }),
+                event("pe-2", "internal:report:t-room-read", EventSource::Internal { what: "report:t-room-read".into() }),
+            ],
+            vec![room_read_ok, room_send_ok, room_fail, shell_ok, helper_task],
+            messages,
+        );
+        let state = state_owning(&from_phone);
+        let tracked_ids = tracked(&assistant, &state, no_delegations);
+        let ids: Vec<String> = pending(&assistant, &tracked_ids, &state)
+            .into_iter()
+            .map(|out| out.id)
+            .collect();
+        assert_eq!(
+            ids,
+            ["m-room-fail", "m-shell", "m-summary"],
+            "successful room.* dumps and raw helper dumps stay silent; failures, shell results, and summaries text"
+        );
+    }
+
+    #[tokio::test]
+    async fn missed_deadline_on_phone_task_buzzes_once_even_with_urgent_notices_on() {
+        let mock = server(vec![
+            reply(200, &[], queued()),
+            reply(200, &[], listing(json!([]))),
+            reply(200, &[], queued()),
+        ])
+        .await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+        fixture
+            .host
+            .personal_sendblue_configure(
+                "a",
+                Configure {
+                    sendblue_number: "+15551234567".into(),
+                    owner_number: OWNER.into(),
+                    enabled: true,
+                    notices: NoticeMode::Urgent,
+                },
+            )
+            .await
+            .unwrap();
+
+        let phone_req = request_for("msg-deadline-phone");
+        fixture.host.personal_send_with_context("a", &phone_req, "Deploy by noon", None).unwrap();
+        fixture.host.personal_send_with_context("a", "deck-deadline", "Deck job", None).unwrap();
+        let phone_event = fixture.events()[0].id.clone();
+        let deck_event = fixture.events()[1].id.clone();
+        let started_at = fixture.state().started_at;
+        fixture.set_state(&State {
+            requests: vec![phone_req],
+            ..fixture.state()
+        });
+
+        let at = started_at + 100;
+        fixture
+            .host
+            .change_assistant("a", |assistant| {
+                let phone_task: crate::personal::PersonalTask = serde_json::from_value(json!({
+                    "id":"t-phone-dl","goal":"Deploy by noon","completionCriteria":[],"targetHost":"h","fromEvent":phone_event,
+                    "maxAttempts":2,"createdAt":at,"updatedAt":at,"class":"write","kind":"command","runsDone":0,"receipts":[],"status":"failed"
+                }))
+                .unwrap();
+                let deck_task: crate::personal::PersonalTask = serde_json::from_value(json!({
+                    "id":"t-deck-dl","goal":"Deck job","completionCriteria":[],"targetHost":"h","fromEvent":deck_event,
+                    "maxAttempts":2,"createdAt":at,"updatedAt":at,"class":"write","kind":"command","runsDone":0,"receipts":[],"status":"failed"
+                }))
+                .unwrap();
+                assistant.tasks.push(phone_task);
+                assistant.tasks.push(deck_task);
+                assistant.post(
+                    "system",
+                    "update",
+                    "Deploy by noon missed its deadline, so I stopped it.".into(),
+                    Some("t-phone-dl".into()),
+                    None,
+                    at,
+                );
+                assistant.post(
+                    "system",
+                    "update",
+                    "Deck job missed its deadline, so I stopped it.".into(),
+                    Some("t-deck-dl".into()),
+                    None,
+                    at,
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        let notices = vec![
+            (
+                "a".to_owned(),
+                Notice {
+                    id: "n-phone-dl".into(),
+                    text: "Deadline passed: Deploy by noon".into(),
+                    task_id: Some("t-phone-dl".into()),
+                    question: None,
+                    urgent: true,
+                    at,
+                    deliver_at: at,
+                    delivered_at: Some(at),
+                    seen_at: None,
+                    fingerprint: "deadline:t-phone-dl".into(),
+                },
+            ),
+            (
+                "a".to_owned(),
+                Notice {
+                    id: "n-deck-dl".into(),
+                    text: "Deadline passed: Deck job".into(),
+                    task_id: Some("t-deck-dl".into()),
+                    question: None,
+                    urgent: true,
+                    at,
+                    deliver_at: at,
+                    delivered_at: Some(at),
+                    seen_at: None,
+                    fingerprint: "deadline:t-deck-dl".into(),
+                },
+            ),
+        ];
+
+        fixture.host.personal_sendblue_notices(notices).await;
+        fixture.host.personal_sendblue_pass().await;
+
+        let sent_texts: Vec<String> = mock
+            .posts()
+            .into_iter()
+            .filter(|post| post.path == "/api/send-message")
+            .map(|post| {
+                serde_json::from_str::<Value>(&post.body).unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            sent_texts,
+            [
+                "Deadline passed: Deck job",
+                "Deploy by noon missed its deadline, so I stopped it.",
+            ],
+            "phone task buzzes once via its task update; Deck task buzzes once via urgent notice: {sent_texts:?}"
+        );
+        drop(fixture);
     }
 }
