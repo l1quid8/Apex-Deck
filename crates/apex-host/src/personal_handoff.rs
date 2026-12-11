@@ -22,6 +22,8 @@ pub enum HandoffSlot {
     Project,
     Thread,
     Workers,
+    /// Every slot is filled; the host-rendered plan waits for Start.
+    Confirm,
 }
 
 /// Draft that remembers original request while asking for the next missing item.
@@ -40,6 +42,10 @@ pub struct PendingHandoff {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<TaskDestination>,
     pub missing: HandoffSlot,
+    /// Host-written one-line plan shown with Start while `missing == Confirm`.
+    /// Built from saved ids and names only, never from model text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
     #[serde(default)]
     pub selection_event_ids: Vec<String>,
     /// Owner assistant identity for validation (redundant but explicit).
@@ -89,6 +95,10 @@ pub enum HandoffSelection {
     NewThread { title: String },
     Workers { worker_ids: Vec<String> },
     Back,
+    /// Start the host-rendered plan (`missing == Confirm`).
+    Confirm,
+    /// Drop the draft. Nothing starts.
+    Cancel,
 }
 
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,6 +351,7 @@ mod tests {
             project: if matches!(slot, HandoffSlot::Project) { None } else { Some(ProjectRef { host_id: "h".into(), workspace_id: "w".into(), cwd: "/repo".into() }) },
             destination: if matches!(slot, HandoffSlot::Workers) { Some(TaskDestination { thread_id: Some("t".into()), workers: vec![], new_thread: false, new_thread_title: None }) } else if matches!(slot, HandoffSlot::Project) { None } else { Some(TaskDestination { thread_id: None, workers: vec![], new_thread: false, new_thread_title: None }) },
             missing: slot,
+            plan: None,
             selection_event_ids: vec![],
             assistant_id: "asst-1".into(),
             host_id: "h".into(),
@@ -763,6 +774,7 @@ impl crate::Host {
                     for part in &parts {let matches=options.workers.iter().filter(|w|w.id.to_lowercase()==*part||w.name.to_lowercase()==*part).collect::<Vec<_>>();if matches.len()!=1 {ids.clear();break}ids.push(matches[0].id.clone());}
                     (!ids.is_empty()).then_some(HandoffSelection::Workers{worker_ids:ids})
                 }
+                HandoffSlot::Confirm=>None,
             };
             if let Some(selection)=selection {
                 let receipt=self.personal_handoff_select_impl(HandoffSelectInput{assistant_id:assistant.id.clone(),request_id:format!("reply:{}",event.id),draft_id:draft.id.clone(),expected_draft_revision:draft.revision,slot:draft.missing,selection,owner:None})?;
@@ -779,7 +791,7 @@ impl crate::Host {
                     Ok(())
                 })?;
                 return Ok(false);
-            }else{Some(match draft.missing{HandoffSlot::Project=>"Choose a project for your original request.",HandoffSlot::Thread=>"Choose an existing thread, or say new thread.",HandoffSlot::Workers=>"Choose saved workers for your original request. Their order decides who leads."}.into())}
+            }else{Some(match draft.missing{HandoffSlot::Project=>"Choose a project for your original request.",HandoffSlot::Thread=>"Choose an existing thread, or say new thread.",HandoffSlot::Workers=>"Choose saved workers for your original request. Their order decides who leads.",HandoffSlot::Confirm=>"Say go to start it, or cancel."}.into())}
         }else{None};
         let Some(reply)=reply else{return Ok(false)};
         self.change_assistant(&assistant.id,|a|{let Some(saved)=a.events.iter_mut().find(|e|e.id==event.id&&e.state==EventState::Processing)else{return Ok(())};saved.state=EventState::Done;if !reply.is_empty(){a.post("assistant","chat",reply.clone(),None,Some(event.id.clone()),crate::personal::now());}Ok(())})?;Ok(true)
@@ -807,7 +819,7 @@ impl crate::Host {
             let at=crate::personal::now();
             assistant.pending_handoffs.push(PendingHandoff {
                 id:format!("handoff-{event_id}"),revision:1,source_event_id:event_id.into(),original_request:text.clone(),brief:text.clone(),mode,
-                project:None,destination:None,missing:HandoffSlot::Project,selection_event_ids:vec![],
+                project:None,destination:None,missing:HandoffSlot::Project,plan:None,selection_event_ids:vec![],
                 assistant_id:assistant.id.clone(),host_id:assistant.host_id.clone(),created_at_ms:at,updated_at_ms:at,
             });Ok(())
         })
@@ -837,7 +849,7 @@ impl crate::Host {
         if let Some(destination)=destination.as_mut() {self.settle_destination_workers(&assistant,destination)?;}
         let workers=destination.as_ref().map(|d|d.workers.as_slice()).unwrap_or_default();
         let Some(missing)=missing_slot_for(project.as_ref(),destination.as_ref(),workers) else {return Err("A complete destination should use ordinary delegation admission.".into())};
-        let draft=PendingHandoff{id:format!("handoff-{event_id}"),revision:1,source_event_id:event_id.into(),original_request:text.clone(),brief:proposed.brief.clone(),mode:crate::assistant_delegation::human_handoff_mode(text,proposed.mode),project,destination,missing,selection_event_ids:vec![],assistant_id:assistant.id.clone(),host_id:assistant.host_id.clone(),created_at_ms:crate::personal::now(),updated_at_ms:crate::personal::now()};
+        let draft=PendingHandoff{id:format!("handoff-{event_id}"),revision:1,source_event_id:event_id.into(),original_request:text.clone(),brief:proposed.brief.clone(),mode:crate::assistant_delegation::human_handoff_mode(text,proposed.mode),project,destination,missing,plan:None,selection_event_ids:vec![],assistant_id:assistant.id.clone(),host_id:assistant.host_id.clone(),created_at_ms:crate::personal::now(),updated_at_ms:crate::personal::now()};
         self.change_assistant(assistant_id,|a|{
             if a.archived_at.is_some() || !a.events.iter().any(|event| {
                 event.id == event_id && matches!(event.state, crate::personal::EventState::Received | crate::personal::EventState::Processing)
@@ -1110,7 +1122,7 @@ mod host_integration_tests {
         host.change_assistant("a",|a| {
             let event:crate::personal::PersonalEvent=serde_json::from_value(json!({"id":"original","requestId":"original","source":{"kind":"human","text":"Fix login"},"receivedAt":0,"state":"done"})).unwrap();
             a.events.push(event);a.post("human","chat","Fix login".into(),None,Some("original".into()),0);
-            a.pending_handoffs.push(PendingHandoff{id:"pending".into(),revision:1,source_event_id:"original".into(),original_request:"Fix login".into(),brief:"Fix login".into(),mode:TaskMode::Isolated,project:None,destination:None,missing:HandoffSlot::Project,selection_event_ids:vec![],assistant_id:"a".into(),host_id:"h".into(),created_at_ms:0,updated_at_ms:0});Ok(())
+            a.pending_handoffs.push(PendingHandoff{id:"pending".into(),revision:1,source_event_id:"original".into(),original_request:"Fix login".into(),brief:"Fix login".into(),mode:TaskMode::Isolated,project:None,destination:None,missing:HandoffSlot::Project,plan:None,selection_event_ids:vec![],assistant_id:"a".into(),host_id:"h".into(),created_at_ms:0,updated_at_ms:0});Ok(())
         }).unwrap();
         let sent=host.personal_send("a","stop-draft","stop").unwrap();
         host.change_assistant("a",|a|{a.events.iter_mut().find(|e|e.id==sent.event_id).unwrap().state=crate::personal::EventState::Processing;Ok(())}).unwrap();
@@ -1156,7 +1168,7 @@ mod host_integration_tests {
     #[tokio::test]
     async fn new_thread_clarification_offers_saved_workers_without_prior_rooms() {
         let (host,root,_task)=fixture();
-        host.change_assistant("a",|a|{let project=a.projects[0].project.clone();a.pending_handoffs.push(PendingHandoff{id:"new".into(),revision:1,source_event_id:"source".into(),original_request:"Fix login".into(),brief:"Fix login".into(),mode:TaskMode::ReadOnly,project:Some(project),destination:Some(TaskDestination{thread_id:None,workers:vec![],new_thread:true,new_thread_title:Some("Login".into())}),missing:HandoffSlot::Workers,selection_event_ids:vec![],assistant_id:"a".into(),host_id:"h".into(),created_at_ms:0,updated_at_ms:0});Ok(())}).unwrap();
+        host.change_assistant("a",|a|{let project=a.projects[0].project.clone();a.pending_handoffs.push(PendingHandoff{id:"new".into(),revision:1,source_event_id:"source".into(),original_request:"Fix login".into(),brief:"Fix login".into(),mode:TaskMode::ReadOnly,project:Some(project),destination:Some(TaskDestination{thread_id:None,workers:vec![],new_thread:true,new_thread_title:Some("Login".into())}),missing:HandoffSlot::Workers,plan:None,selection_event_ids:vec![],assistant_id:"a".into(),host_id:"h".into(),created_at_ms:0,updated_at_ms:0});Ok(())}).unwrap();
         let options=host.personal_handoff_options_impl("a","new").unwrap();
         assert!(options.threads.is_empty());assert_eq!(options.workers.iter().map(|w|w.id.as_str()).collect::<Vec<_>>(),["worker"]);
         drop(host);let _=std::fs::remove_dir_all(root);
