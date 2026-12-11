@@ -211,24 +211,34 @@ function closingQuote(line: string, start: number, quote: string): number {
 function tomlKeys(body: string): string[] {
   const keys: string[] = [];
   let current = "";
+  let quoted = false;
   let index = 0;
+  const push = () => {
+    // A segment from quotes is a key even when it's empty: `[mcp_servers."".probe]`
+    // is a different path from `[mcp_servers.probe]`, and collapsing them would
+    // let a removal delete the wrong table. An empty bare segment is junk.
+    if (current.length > 0 || quoted) keys.push(current);
+    current = "";
+    quoted = false;
+  };
   while (index < body.length) {
     const char = body[index];
     if (char === '"') {
       const read = readBasicKey(body, index + 1);
       current += read.value;
+      quoted = true;
       index = read.next;
       continue;
     }
     if (char === "'") {
       const end = body.indexOf("'", index + 1);
       current += body.slice(index + 1, end === -1 ? body.length : end);
+      quoted = true;
       index = end === -1 ? body.length : end + 1;
       continue;
     }
     if (char === ".") {
-      keys.push(current);
-      current = "";
+      push();
       index += 1;
       continue;
     }
@@ -238,8 +248,8 @@ function tomlKeys(body: string): string[] {
     if (!/\s/.test(char)) current += char;
     index += 1;
   }
-  keys.push(current);
-  return keys.filter((key) => key.length > 0);
+  push();
+  return keys;
 }
 
 function readBasicKey(body: string, start: number): { value: string; next: number } {
@@ -383,7 +393,10 @@ function scanCodex(text: string): CodexScan {
   let unknown = "";
   let table: string[] = [];
   const add = (server: ListedServer) => {
-    if (seen.has(server.name)) return;
+    // An empty name (`[mcp_servers.""]`) can't be managed here: the panel only
+    // creates validated names, so skipping it keeps the list honest without
+    // hiding a collision.
+    if (!server.name || seen.has(server.name)) return;
     seen.add(server.name);
     servers.push(server);
   };

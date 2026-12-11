@@ -339,3 +339,20 @@ test("replacing a server keeps the child tables under its name", () => {
   );
   assert.equal(withoutCodexServer(text, "probe").text.includes("Authorization"), false, "Remove still takes the child tables");
 });
+
+test("an empty quoted key is a different key, not a shorter path", () => {
+  const empty = '[mcp_servers."".probe]\nurl = "https://empty.example/mcp"\n';
+  const real = '[mcp_servers.probe]\nurl = "https://one.example/mcp"\n';
+  for (const text of [empty + "\n" + real, real + "\n" + empty]) {
+    assert.deepEqual(
+      codexServers(text).map((server) => [server.name, server.target]),
+      [["probe", "https://one.example/mcp"]],
+      "the empty-keyed table is not a server called probe",
+    );
+    const removed = withoutCodexServer(text, "probe");
+    assert.equal(removed.text.includes("https://one.example/mcp"), false, "the real server goes");
+    assert.equal(removed.text.includes('[mcp_servers."".probe]'), true, "the empty-keyed table stays");
+    assert.equal(removed.text.includes("https://empty.example/mcp"), true, "and so does its url");
+  }
+  assert.deepEqual(codexServers('[mcp_servers.""]\nurl = "https://nameless.example/mcp"\n'), [], "a server with no name isn't listed");
+});
