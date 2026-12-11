@@ -237,9 +237,12 @@ async fn required(
     if contexts.is_empty() {
         return Ok(Required::None);
     }
+    // GitHub counts a skipped or neutral required check as passing, so a job
+    // gated off by `if:` (the iPhone build on a change with no phone code)
+    // must not hold the merge as if it never reported.
     for name in contexts {
         if !pr.status_check_rollup.iter().any(|check| {
-            (check["name"] == name && check["conclusion"] == "SUCCESS")
+            (check["name"] == name && check["conclusion"].as_str().is_some_and(check_state_passed))
                 || (check["context"] == name && check["state"] == "SUCCESS")
         }) {
             return Ok(Required::Waiting(name));

@@ -391,6 +391,23 @@ mod tests {
         assert!(!missing.ready());
         assert_eq!(missing.blocker.as_deref(), Some("Required check deploy-preview never reported"));
 
+        // A required job skipped by its `if:` gate passes, as it does on GitHub.
+        let skipped = reading_with_policy(
+            pull(|pull| pull["statusCheckRollup"] = json!([{"name": "all-checks-passed", "conclusion": "SUCCESS"}, {"name": "changes", "conclusion": "SUCCESS"}, {"name": "iphone", "conclusion": "SKIPPED"}])),
+            ruleset("ACTIVE", &["all-checks-passed", "iphone"]),
+        )
+        .await;
+        assert!(skipped.ready(), "{:?}", skipped.blocker);
+        assert_eq!(row(&skipped, "Required checks"), ("passed", Light::Ok));
+
+        // A skipped job that GitHub has not finished deciding on still waits.
+        let queued = reading_with_policy(
+            pull(|pull| pull["statusCheckRollup"] = json!([{"name": "all-checks-passed", "conclusion": "SUCCESS"}, {"name": "iphone", "status": "QUEUED", "conclusion": ""}])),
+            ruleset("ACTIVE", &["all-checks-passed", "iphone"]),
+        )
+        .await;
+        assert!(!queued.ready() && queued.waiting);
+
         // Evaluate-only rulesets do not enforce checks on GitHub.
         let evaluate = reading_with_policy(pull(|_| {}), ruleset("EVALUATE", &["all-checks-passed"])).await;
         assert_eq!(row(&evaluate, "Required checks"), ("main has none set on GitHub", Light::Unknown));
