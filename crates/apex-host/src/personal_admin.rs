@@ -214,6 +214,9 @@ pub use catalog::{admin_tool_schemas, tool_risk};
 pub(crate) struct AdminState {
     admission: tokio::sync::Mutex<()>,
     inline_read_tasks: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Full text of an inline read for the model. The task receipt keeps only
+    /// its short excerpt, so the model's copy waits here until it is taken.
+    inline_read_outputs: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl AdminState {
@@ -229,10 +232,17 @@ impl AdminState {
     }
 
     pub(crate) fn end_inline_read(&self, assistant_id: &str, task_id: &str) {
-        self.inline_read_tasks
-            .lock()
-            .unwrap()
-            .remove(&Self::inline_read_key(assistant_id, task_id));
+        let key = Self::inline_read_key(assistant_id, task_id);
+        self.inline_read_tasks.lock().unwrap().remove(&key);
+        self.inline_read_outputs.lock().unwrap().remove(&key);
+    }
+
+    pub(crate) fn put_inline_output(&self, assistant_id: &str, task_id: &str, output: String) {
+        self.inline_read_outputs.lock().unwrap().insert(Self::inline_read_key(assistant_id, task_id), output);
+    }
+
+    pub(crate) fn take_inline_output(&self, assistant_id: &str, task_id: &str) -> Option<String> {
+        self.inline_read_outputs.lock().unwrap().remove(&Self::inline_read_key(assistant_id, task_id))
     }
 
     pub(crate) fn is_inline_read(&self, assistant_id: &str, task_id: &str) -> bool {
