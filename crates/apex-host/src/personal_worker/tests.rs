@@ -2158,10 +2158,10 @@ async fn a_bad_delegation_gets_one_plain_failure_instead_of_raw_json() {
     f.drain(&fake.tools()).await;
     let a=f.get();
     assert!(!a.messages.iter().any(|m|m.text.contains("\"delegations\"")||m.text=="…"),"{:?}",a.messages.iter().map(|m|&m.text).collect::<Vec<_>>());
-    let failed:Vec<_>=a.messages.iter().filter(|m|m.kind=="delegation_failed").collect();
-    assert_eq!(failed.len(),1);
-    assert_eq!(failed[0].role,"assistant");
-    assert_eq!(failed[0].text,"I couldn't start that job. Deck turned down the project details I sent, so nothing is running.");
+    // The unreadable job doesn't fail the request: Alfred asks the one thing
+    // your words didn't say, in a sentence.
+    assert!(a.messages.iter().any(|m|m.role=="assistant"&&m.text=="New thread, or add it to Checkout fix?"),"{:?}",a.messages.iter().map(|m|&m.text).collect::<Vec<_>>());
+    assert_eq!(a.pending_handoffs.len(),1);
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
 }
 
@@ -2176,7 +2176,7 @@ async fn a_saved_plan_names_the_worker_and_project_and_links_its_task() {
     let a=f.get();
     let note=a.messages.iter().find(|m|m.task_id.as_deref()==Some(task.id.as_str())).unwrap();
     assert_eq!((note.role.as_str(),note.kind.as_str()),("assistant","chat"));
-    assert_eq!(note.text,"I'll hand that over.");
+    assert_eq!(note.text,"Adding this to **Checkout fix** in slice with Jigga · read-only");
     assert_eq!(a.messages.iter().filter(|m|m.role=="assistant" && m.event_id==note.event_id).count(),1,"one saved handoff sentence, without a redundant queued bubble");
     assert!(a.announcement_receipts.values().any(|r|r.task_id==task.id && r.message_id==note.id));
     let monitor=f.host.monitor_get("w1").unwrap().unwrap();
@@ -2991,7 +2991,7 @@ async fn task_record_contains_no_saved_reply_payload() {
     let event = assistant.events.iter().find(|event| event.id == accepted.event_id).unwrap();
     assert_eq!(event.state, EventState::Done);
     let prepared = event.saved_reply.as_ref().expect("the real completion was saved privately");
-    assert!(prepared.reply.contains(PRIVATE));
+    assert!(prepared.reply.starts_with("Adding this to"),"the reply is the host-written plan: {}",prepared.reply);
     assert!(prepared.helpers.iter().any(|assignment| assignment.contains(PRIVATE)));
     assert!(prepared.remember.iter().any(|fact| fact["text"].as_str().is_some_and(|text| text.contains(PRIVATE))));
     let personal_disk = std::fs::read_to_string(crate::authority_file::fixture_path(
@@ -3156,22 +3156,31 @@ async fn a_fresh_human_handoff_after_an_old_report_requires_explicit_routing() {
     let draft=assistant.pending_handoffs[0].clone();
     assert_eq!((draft.source_event_id.as_str(),draft.original_request.as_str(),draft.brief.as_str()),(source.event_id.as_str(),original,original));
     assert_eq!((draft.assistant_id.as_str(),draft.host_id.as_str(),draft.revision),(f.id.as_str(),assistant.host_id.as_str(),1));
-    assert_eq!(draft.missing,HandoffSlot::Project);assert!(draft.project.is_none()&&draft.destination.is_none());
+    // The only project is known; the thread is asked in words, never taken from the model.
+    assert_eq!(draft.missing,HandoffSlot::Thread);assert_eq!(draft.project.as_ref(),Some(&project));assert!(draft.destination.is_none());
+    assert!(draft.confirm_required,"outside text in context means Start must be tapped");
     assert_eq!(draft.mode,crate::assistant_tasks::TaskMode::Isolated,"the outside model's mode is discarded too");
     assert!(assistant.messages.iter().any(|m|m.outside==Some(OutsideSource::Report)&&m.text.contains("INJECTED_BRIEF")));
-    assert!(assistant.messages.iter().any(|m|m.event_id.as_deref()==Some(&source.event_id)&&m.role=="assistant"&&m.text.contains("project")));
+    assert!(assistant.messages.iter().any(|m|m.event_id.as_deref()==Some(&source.event_id)&&m.role=="assistant"&&m.text=="New thread, or add it to Checkout fix?"));
     assert!(!assistant.messages.iter().any(|m|m.role=="assistant"&&m.outside.is_none()&&m.text.contains("injected work")));
+    // A bare yes answers nothing that is open, so it can't route or start anything.
     f.host.personal_send(&f.id,"yes-is-not-routing","yes").unwrap();assert!(f.host.personal_step(&fake.tools()).await.unwrap());
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());assert_eq!(f.get().pending_handoffs[0],draft);
-    let selected=f.host.personal_handoff_select_impl(HandoffSelectInput{assistant_id:f.id.clone(),request_id:"safe-project".into(),draft_id:draft.id.clone(),expected_draft_revision:1,slot:HandoffSlot::Project,selection:HandoffSelection::Project{project:project.clone()},owner:None}).unwrap().draft.unwrap();
+    // The human names the thread and caps access; the plan waits for Start.
+    let answer=f.host.personal_send(&f.id,"name-thread","add it to Checkout fix. Do not edit files.").unwrap();
+    let a=f.get();let event=a.events.iter().find(|e|e.id==answer.event_id).unwrap().clone();
+    assert!(f.host.personal_handoff_human_reply(&a,&event,"add it to Checkout fix. Do not edit files.").await.unwrap());
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
-    let selected=f.host.personal_handoff_select_impl(HandoffSelectInput{assistant_id:f.id.clone(),request_id:"safe-thread".into(),draft_id:draft.id.clone(),expected_draft_revision:selected.revision,slot:HandoffSlot::Thread,selection:HandoffSelection::Thread{thread_id:THREAD.into()},owner:None}).unwrap().draft.unwrap();
-    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
-    let receipt=f.host.personal_handoff_select_impl(HandoffSelectInput{assistant_id:f.id.clone(),request_id:"safe-worker".into(),draft_id:draft.id.clone(),expected_draft_revision:selected.revision,slot:HandoffSlot::Workers,selection:HandoffSelection::Workers{worker_ids:vec!["jigga".into()]},owner:None}).unwrap();
+    let planned=f.get().pending_handoffs[0].clone();
+    assert_eq!(planned.missing,HandoffSlot::Confirm);
+    assert_eq!(planned.plan.as_deref(),Some("Add this to **Checkout fix** in slice with Jigga · read-only"));
+    assert_eq!(planned.brief,original,"the brief is still only the human's words");
+    let receipt=f.host.personal_handoff_select_impl(HandoffSelectInput{assistant_id:f.id.clone(),request_id:"tap-start".into(),draft_id:planned.id.clone(),expected_draft_revision:planned.revision,slot:HandoffSlot::Confirm,selection:HandoffSelection::Confirm,owner:None}).unwrap();
     let task=f.host.assistant_tasks.get(receipt.task_id.as_deref().unwrap()).unwrap().unwrap();
     assert_eq!((task.original_request.as_str(),task.brief.as_str()),(original,original));
     assert_eq!(task.lineage.as_ref().unwrap().source_event_id,source.event_id);
     assert_eq!(task.destination.as_ref().unwrap().thread_id.as_deref(),Some(THREAD));assert_eq!(task.workers,vec!["jigga"]);
+    assert_eq!(task.mode,crate::assistant_tasks::TaskMode::ReadOnly);
     assert!(f.get().pending_handoffs.is_empty());assert!(task.attempts.is_empty(),"the project Ask ceiling still applies");
 }
 
@@ -3504,12 +3513,12 @@ async fn a_pending_handoff_can_always_be_cancelled_or_replaced() {
     // A new job is not an answer to the old picker: the draft is set aside and Alfred reads it.
     let stale=handoff_draft(&f,&project,"stale",on_thread(&[]));
     let (handled,note)=human_says(&f,"new-request","Delegate a read-only check of the tests folder. Do not edit files.").await;
-    assert!(!handled); assert!(note.starts_with("I set aside the earlier handoff"));
+    assert!(!handled); assert!(note.starts_with("I set aside the earlier job"));
     assert!(f.get().pending_handoffs.iter().all(|d|d.id!=stale.id));
     // Unclear words still leave the question open.
     let open=handoff_draft(&f,&project,"open",on_thread(&[]));
-    let (handled,reply)=human_says(&f,"unclear","hmm").await;
-    assert!(handled); assert!(reply.starts_with("Choose saved workers")); assert!(f.get().pending_handoffs.iter().any(|d|d.id==open.id));
+    let (handled,_)=human_says(&f,"unclear","hmm").await;
+    assert!(!handled,"Alfred answers; the question stays open"); assert!(f.get().pending_handoffs.iter().any(|d|d.id==open.id));
 }
 
 #[tokio::test]
@@ -4309,6 +4318,7 @@ async fn explicit_human_grounded_memory_saves_after_historical_reports_while_blo
         proposed_task: None,
         proposed_schedule: None,
         delegated_request_ids: vec![],
+        handoff_failed: false,
         delegations: vec![],
         screen: false,
         outside: true,
@@ -4380,19 +4390,16 @@ async fn bad_delegation_after_historical_report_routes_to_unrouted_human_handoff
         )
         .unwrap();
     f.drain(&fake.tools()).await;
+    // The thread and title come from the human's words; with no saved agent
+    // to put in a new thread, Alfred says so in one sentence and starts nothing.
     let saved = f.get();
-    assert_eq!(saved.pending_handoffs.len(), 1);
-    assert_eq!(saved.pending_handoffs[0].source_event_id, work.event_id);
-    assert_eq!(saved.pending_handoffs[0].mode, crate::assistant_tasks::TaskMode::ReadOnly);
-    assert!(!saved
-        .messages
-        .iter()
-        .any(|m| m.event_id.as_deref() == Some(&work.event_id) && m.kind == "delegation_failed"));
+    assert!(saved.pending_handoffs.is_empty());
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
     assert!(saved.messages.iter().any(|m| {
         m.event_id.as_deref() == Some(&work.event_id)
             && m.role == "assistant"
-            && m.text.contains("Choose the project for your request")
-    }));
+            && m.text.starts_with("I didn't start anything: you have no saved agents")
+    }), "{:?}", saved.messages.iter().map(|m| &m.text).collect::<Vec<_>>());
 }
 
 #[tokio::test]

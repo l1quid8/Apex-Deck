@@ -240,6 +240,9 @@ struct ModelReply {
     /// Delegations Deck couldn't read; the rest of the reply still counts.
     #[serde(skip)]
     bad_delegations: usize,
+    /// Why each unreadable delegation failed, in plain words.
+    #[serde(skip)]
+    bad_delegation_reasons: Vec<String>,
 }
 
 impl ModelReply {
@@ -248,7 +251,7 @@ impl ModelReply {
     }
 
     fn plain(text: &str) -> Self {
-        ModelReply { reply: text.trim().to_owned(), handoff_draft: None, delegations: vec![], task: None, schedule: None, helpers: vec![], remember: vec![], forget: vec![], reply_metadata: Default::default(), bad_delegations: 0 }
+        ModelReply { reply: text.trim().to_owned(), handoff_draft: None, delegations: vec![], task: None, schedule: None, helpers: vec![], remember: vec![], forget: vec![], reply_metadata: Default::default(), bad_delegations: 0, bad_delegation_reasons: vec![] }
     }
 }
 
@@ -345,12 +348,17 @@ fn reply_json(text: &str) -> Option<ModelReply> {
     let reply = value.as_object_mut()?;
     let delegations = reply.get("delegations")?.clone();
     let listed = delegations.as_array().cloned().unwrap_or_else(|| vec![delegations]);
-    let readable: Vec<serde_json::Value> = listed.iter().filter(|item| serde_json::from_value::<ProposedDelegation>((*item).clone()).is_ok()).cloned().collect();
+    let mut reasons = Vec::new();
+    let readable: Vec<serde_json::Value> = listed.iter().filter(|item| match serde_json::from_value::<ProposedDelegation>((*item).clone()) {
+        Ok(_) => true,
+        Err(error) => { reasons.push(format!("I wrote the job in a shape Deck couldn't read ({error}).")); false }
+    }).cloned().collect();
     let bad_delegations = listed.len() - readable.len();
     reply.insert("delegations".into(), serde_json::Value::Array(readable));
     reply.entry("reply").or_insert(serde_json::Value::String(String::new()));
     let mut parsed: ModelReply = serde_json::from_value(value).ok()?;
     parsed.bad_delegations = bad_delegations;
+    parsed.bad_delegation_reasons = reasons;
     Some(parsed)
 }
 
@@ -1054,7 +1062,7 @@ impl Host {
     }
 
     /// The project's saved name, or its folder name.
-    fn delegation_project(&self, project: &crate::personal_workspace::ProjectRef) -> String {
+    pub(crate) fn delegation_project(&self, project: &crate::personal_workspace::ProjectRef) -> String {
         let saved = self.session().ok().flatten().and_then(|session| session.workspaces).unwrap_or_default();
         let name = saved.iter().find(|ws| ws["id"].as_str() == Some(&project.workspace_id)).and_then(|ws| ws["name"].as_str()).map(str::to_owned);
         name.unwrap_or_else(|| std::path::Path::new(&project.cwd).file_name().map_or_else(|| project.cwd.clone(), |name| name.to_string_lossy().into_owned()))
@@ -1062,12 +1070,15 @@ impl Host {
 
     /// Capture identity without connecting a project. The saved preparation
     /// reserves a stable owner for a coordinator that does not exist yet.
-    fn capture_personal_handoff(&self,a:&PersonalAssistant,event_id:&str,project:&crate::personal_workspace::ProjectRef,outside:bool)->Result<(crate::assistant_tasks::TaskOwner,u64,bool),String> {
-        if outside || a.archived_at.is_some() || project.host_id!=a.host_id {return Err("This reply cannot authorize new project work.".into());}
-        let event=a.events.iter().find(|e|e.id==event_id).ok_or("Original request unavailable.")?;
-        let EventSource::Human {text,..}=&event.source else {return Err("Only a human request may delegate work.".into());};
-        if !crate::assistant_delegation::human_requests_work(text) || !a.messages.iter().any(|m|m.role=="human" && m.event_id.as_deref()==Some(event_id) && m.legacy.is_none() && m.text==*text) {return Err("Only an explicit verified human request may delegate work.".into());}
-        let binding=a.projects.iter().find(|b|b.project==*project && b.tools!=crate::personal_workspace::ProjectTools::Off).ok_or("That project is not authorized.")?;
+    /// `require_intent` is false only for a job the host itself resolved from
+    /// the human's words or that the human confirmed by tapping Start.
+    fn capture_personal_handoff(&self,a:&PersonalAssistant,event_id:&str,project:&crate::personal_workspace::ProjectRef,outside:bool,require_intent:bool)->Result<(crate::assistant_tasks::TaskOwner,u64,bool),String> {
+        if outside || a.archived_at.is_some() || project.host_id!=a.host_id {return Err("I had read other content just now, so I can't start work from this reply.".into());}
+        let event=a.events.iter().find(|e|e.id==event_id).ok_or("your original message is no longer available.")?;
+        let EventSource::Human {text,..}=&event.source else {return Err("only your own message can start work.".into());};
+        if !a.messages.iter().any(|m|m.role=="human" && m.event_id.as_deref()==Some(event_id) && m.legacy.is_none() && m.text==*text) {return Err("only your own message can start work.".into());}
+        if require_intent && !crate::personal_handoff::intent::requests_work(text) {return Err("your message didn't ask me to start anything.".into());}
+        let binding=a.projects.iter().find(|b|b.project==*project && b.tools!=crate::personal_workspace::ProjectTools::Off).ok_or("that project isn't assigned to me.")?;
         if self.validate_project_binding(a,binding.clone())?.project!=*project {return Err("Project identity changed.".into());}
         let standing=crate::personal::permissions::full_access(a) && binding.tools==crate::personal_workspace::ProjectTools::Full;
         let (owner,revision)=match self.monitor_get(&project.workspace_id)? {
@@ -1084,36 +1095,56 @@ impl Host {
         let initial=self.personal_get(assistant_id)?;
         if !initial.events.iter().any(|e|e.id==event_id && e.state==EventState::Processing) {return Ok(());}
         let mut next_steps = details.next_steps;
-        if seen.any() && (!reply.delegations.is_empty()||reply.handoff_draft.is_some()||reply.bad_delegations>0)
-            && self.save_unrouted_human_handoff(assistant_id,event_id).is_ok() {
-            // A fresh human request remains actionable after outside reports,
-            // but none of this prompt's model-selected work is authorization.
-            next_steps.clear();
-            reply.reply="Choose the project for your request, then the thread and workers to confirm the handoff.".into();
-            reply.delegations.clear();reply.handoff_draft=None;reply.bad_delegations=0;
-            reply.task=None;reply.schedule=None;reply.helpers.clear();reply.remember.clear();reply.forget.clear();
-        }
-        if let Some(draft)=reply.handoff_draft.as_ref() {
+        let human_turn=initial.events.iter().find(|e|e.id==event_id).is_some_and(|e|matches!(e.source,EventSource::Human{..}));
+        let wants_work=!reply.delegations.is_empty()||reply.handoff_draft.is_some()||reply.bad_delegations>0;
+        // Several clean jobs at once keep the per-job path below; one job (or
+        // any job after outside text) goes through the human's own words.
+        let several=reply.delegations.len()>1 && !seen.any();
+        let mut resolved=None;
+        let mut handoff_failed=false;
+        if wants_work && (human_turn || seen.any()) && !several {
             #[cfg(test)]
             tests::reply_boundary(self, assistant_id, event_id, "before-handoff-draft");
-            if let Err(error)=self.save_personal_handoff_draft(assistant_id,event_id,draft,seen.any()) {
-                next_steps.clear();
-                reply.reply=format!("{}\nI couldn't save that handoff: {error}",reply.reply.trim());
+            let proposal=reply.delegations.first().map(|d|crate::personal_handoff::resolve_proposal(Some(d.project.clone()),Some(d.destination.clone()),d.brief.clone(),d.mode))
+                .or_else(||reply.handoff_draft.as_ref().map(|d|crate::personal_handoff::resolve_proposal(d.project.clone(),d.destination.clone(),d.brief.clone(),d.mode)));
+            let resolution=self.resolve_personal_handoff(&initial,event_id,proposal,seen.any());
+            next_steps.clear();
+            reply.delegations.clear();reply.handoff_draft=None;reply.bad_delegations=0;
+            if seen.any() {
+                // None of this prompt's model-selected work is authorization.
+                reply.task=None;reply.schedule=None;reply.helpers.clear();reply.remember.clear();reply.forget.clear();
+            }
+            match resolution {
+                Ok(crate::personal_handoff::HandoffResolution::Start{project,destination,brief,mode,sentence})=>{reply.reply=sentence;resolved=Some((project,destination,brief,mode));}
+                Ok(crate::personal_handoff::HandoffResolution::Reply(text))=>{handoff_failed=text.starts_with("I didn't start");reply.reply=text;}
+                Err(error)=>{handoff_failed=true;reply.reply=format!("I couldn't set that up: {error}");}
             }
         }
         // Normalize once before saving; recovery consumes exactly this payload.
         let bulk_error=reply.task.as_mut().and_then(|task|self.personal_normalize_bulk_delete(&initial,task).err());
         if bulk_error.is_some() { next_steps.clear(); }
         let mut frozen=Vec::new();
+        let mut refusals=Vec::new();
         let human_request=initial.events.iter().find(|event|event.id==event_id).and_then(|event|match &event.source {
             EventSource::Human{text,..}=>Some(text.as_str()), _=>None,
         });
+        let reference=crate::personal_workspace::AssistantRef {host_id:initial.host_id.clone(),assistant_id:assistant_id.into()};
+        if let Some((project,destination,brief,mode))=resolved {
+            let delegation_id=format!("{event_id}:0");
+            match self.capture_personal_handoff(&initial,event_id,&project,false,false) {
+                Ok((owner,revision,standing_allowed))=>frozen.push(crate::personal::FrozenDelegation {
+                    request_id:crate::assistant_delegation::delegation_request_id(&reference,&delegation_id),delegation_id,
+                    brief,destination,mode,review_criteria:vec![],project,announcement_id:format!("ann-{event_id}:0"),
+                    owner,revision,standing_allowed,
+                }),
+                Err(error)=>{handoff_failed=true;reply.reply=format!("I couldn't start that job: {error}");}
+            }
+        }
         for (index,proposed) in reply.delegations.iter().take(3).enumerate() {
             let delegation_id=format!("{event_id}:{index}");
-            let reference=crate::personal_workspace::AssistantRef {host_id:initial.host_id.clone(),assistant_id:assistant_id.into()};
-            let (owner,revision,standing_allowed)=match self.capture_personal_handoff(&initial,event_id,&proposed.project,seen.any()) {
+            let (owner,revision,standing_allowed)=match self.capture_personal_handoff(&initial,event_id,&proposed.project,seen.any(),true) {
                 Ok(captured)=>captured,
-                Err(_)=>{reply.bad_delegations+=1;continue;}
+                Err(error)=>{refusals.push(error);continue;}
             };
             // Alfred may name a worker by its display name; admission wants the id.
             let mut destination=proposed.destination.clone();
@@ -1127,14 +1158,21 @@ impl Host {
             });
         }
         let mut text=reply.reply.trim().to_owned();
-        if reply.bad_delegations>0 {text=if frozen.is_empty() {"I couldn't start that job. Deck turned down the project details I sent, so nothing is running.".into()} else {format!("{text}\nI couldn't prepare one of the requested jobs; the other jobs are ready.")};}
+        let unread=reply.bad_delegations;
+        if !refusals.is_empty() || unread>0 {
+            let mut reasons=refusals.clone();
+            if unread>0 {reasons.push(reply.bad_delegation_reasons.first().cloned().unwrap_or_else(||"I wrote the job in a shape Deck couldn't read.".into()));}
+            reasons.dedup();
+            if frozen.is_empty() {handoff_failed=true;text=format!("I couldn't start that job: {}",reasons.join(" "));}
+            else {text=format!("{text}\nI couldn't prepare one of the jobs: {}",reasons.join(" "));}
+        }
         let step_count = details.steps.filter(|steps| !steps.steps.is_empty())
             .and_then(|steps| self.append_personal_steps(assistant_id, event_id, steps).ok().map(|()| steps.steps.len()));
         let prepared=crate::personal::PreparedPersonalReply {
             reply:text,cost,step_count,next_steps,remember:reply.remember.iter().map(|f|serde_json::to_value(f).unwrap()).collect(),forget:reply.forget,
             helpers:reply.helpers.iter().map(|h|h.assignment.trim().chars().take(2_000).collect::<String>()).filter(|s|!s.is_empty()).take(MAX_HELPERS).collect(),
             proposed_task:reply.task.map(|t|{let mut saved=serde_json::to_value(t).unwrap();if let Some(error)=bulk_error {saved["preparationError"]=serde_json::json!(error);}saved}),proposed_schedule:reply.schedule.map(|t|serde_json::to_value(t).unwrap()),
-            delegated_request_ids:frozen.iter().map(|f|f.request_id.clone()).collect(),delegations:frozen,screen,outside:seen.any(),
+            delegated_request_ids:frozen.iter().map(|f|f.request_id.clone()).collect(),delegations:frozen,screen,outside:seen.any(),handoff_failed,
         };
         #[cfg(test)]
         tests::reply_boundary(self, assistant_id, event_id, "before-save");
@@ -1232,7 +1270,7 @@ impl Host {
             let refused=if admitted.is_empty() {proposed_task.as_ref().and_then(|task|task_refusal(a,tools,task,room.as_ref()))} else {None};
             // The reason follows in the app's own "No task was made" line.
             let text=if refused.is_some() {"I couldn't start that, so nothing is running.".to_owned()} else {text};
-            if prepared.screen {a.post_outside(OutsideSource::Screen,text,Some(event_id.into()),at);} else {let kind=if refused.is_some() || text=="I couldn't start that job. Deck turned down the project details I sent, so nothing is running." || !failures.is_empty() {"delegation_failed"} else {"chat"};let task_id=if admitted.len()==1 {Some(admitted[0].1.clone())} else {None};a.post("assistant",kind,text,task_id,Some(event_id.into()),at);}
+            if prepared.screen {a.post_outside(OutsideSource::Screen,text,Some(event_id.into()),at);} else {let kind=if refused.is_some() || prepared.handoff_failed || !failures.is_empty() {"delegation_failed"} else {"chat"};let task_id=if admitted.len()==1 {Some(admitted[0].1.clone())} else {None};a.post("assistant",kind,text,task_id,Some(event_id.into()),at);}
             let message = a.messages.last_mut().expect("the reply was just appended");
             message.step_count = prepared.step_count;
             if message.text == prepared.reply {
@@ -1329,8 +1367,8 @@ impl Host {
             self.recover_saved_reply(&WorkerTools::real(self.data_dir()),assistant_id,event_id,&asked,saved.clone(),context::Seen {screen:false,report:false})?;
             return self.assistant_tasks.handoff_for_request(&request_id).map_err(|e|e.to_string())?.map(|(_,task)|task.id).ok_or("The saved handoff could not be admitted.".into());
         }
-        let (owner,revision,standing_allowed)=self.capture_personal_handoff(&a,event_id,&project,false)?;
-        let prepared=crate::personal::PreparedPersonalReply {reply:reply_text,step_count:None,next_steps:vec![],cost:CostEntry {at:now(),purpose:"handoff".into(),kind:"text".into(),source:crate::personal::CostSource::Reported,micros:Some(0),input_tokens:None,output_tokens:None,bytes_out:0,endpoint:String::new()},remember:vec![],forget:vec![],helpers:vec![],proposed_task:None,proposed_schedule:None,screen:false,outside:false,delegated_request_ids:vec![request_id.clone()],delegations:vec![crate::personal::FrozenDelegation {delegation_id,request_id:request_id.clone(),brief,destination,mode,review_criteria:vec![],project,announcement_id:format!("ann-{event_id}:0"),owner,revision,standing_allowed}]};
+        let (owner,revision,standing_allowed)=self.capture_personal_handoff(&a,event_id,&project,false,false)?;
+        let prepared=crate::personal::PreparedPersonalReply {reply:reply_text,step_count:None,next_steps:vec![],cost:CostEntry {at:now(),purpose:"handoff".into(),kind:"text".into(),source:crate::personal::CostSource::Reported,micros:Some(0),input_tokens:None,output_tokens:None,bytes_out:0,endpoint:String::new()},remember:vec![],forget:vec![],helpers:vec![],proposed_task:None,proposed_schedule:None,screen:false,outside:false,handoff_failed:false,delegated_request_ids:vec![request_id.clone()],delegations:vec![crate::personal::FrozenDelegation {delegation_id,request_id:request_id.clone(),brief,destination,mode,review_criteria:vec![],project,announcement_id:format!("ann-{event_id}:0"),owner,revision,standing_allowed}]};
         self.change_assistant(assistant_id,|a| {
             if reply_stopped(a,event_id) {return Err("Reply stopped by you.".into());}
             let e=a.events.iter_mut().find(|e|e.id==event_id).ok_or("Original request unavailable.")?;

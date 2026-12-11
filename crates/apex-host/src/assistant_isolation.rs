@@ -173,6 +173,13 @@ pub struct PreparedWorkspace {
     pub workers: Vec<WorkerReadiness>,
 }
 
+/// Whether this worker can run an isolated (separate copy) job at all. A sync
+/// pre-check for Alfred's handoff; Claude Code's folder-trust probe still runs
+/// at start in `verify_workers_with_registry`.
+pub(crate) fn isolated_capable(profile: &ParticipantConfig) -> bool {
+    matches!(&profile.backend, Backend::Agent { tool: AgentTool::ClaudeCode, .. } | Backend::Scripted { .. })
+}
+
 fn classify_backend(profile_id: &str, backend: &Backend) -> WorkerReadiness {
     let detail = match backend {
         Backend::Agent { tool: AgentTool::Codex, .. } => "The current Codex adapter cannot establish isolated folder trust while preserving approval settings. Use an in-place task or a supported isolated worker.".to_string(),

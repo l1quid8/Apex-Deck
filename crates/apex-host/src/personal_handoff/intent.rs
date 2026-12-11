@@ -89,6 +89,20 @@ fn framed_work(text: &str) -> bool {
     WORK.iter().any(|p| rest.starts_with(p) && (framed || !matches!(*p, "a " | "an " | "a new " | "an new " | "another ")))
 }
 
+/// A question, quote, thanks or negation: never a reason to offer Start,
+/// whatever Alfred proposed.
+pub fn clearly_not_work(text: &str) -> bool {
+    let scoped = fold(crate::assistant_conversation::strip_leading_scope(text).trim());
+    let mut rest = scoped.as_str();
+    while let Some(next) = FRAMES.iter().find_map(|p| rest.strip_prefix(p)) {
+        rest = next.trim_start();
+    }
+    scoped.is_empty() || scoped.starts_with(['"', '\'', '`', '“', '>'])
+        || (scoped.trim_end().ends_with('?') && !asks_for_action(&scoped))
+        || NOT_WORK.iter().any(|p| scoped.starts_with(p) || rest.starts_with(p))
+        || matches!(scoped.trim_end_matches(['.', '!']), "ok" | "okay" | "cool" | "nice" | "great" | "got it" | "lol" | "hmm")
+}
+
 /// "Can you…/could we…?" asks for action even with a question mark.
 fn asks_for_action(text: &str) -> bool {
     ["can you ", "could you ", "can we ", "could we ", "will you ", "would you "].iter().any(|p| text.starts_with(p))
@@ -369,6 +383,15 @@ mod tests {
         assert_eq!(bare_choice("apex-deck", &projects), Some("p1".into()));
         assert_eq!(topic_title("lets get opussy and methos on bug #4 in a new thread"), Some("Bug #4".into()));
         assert_eq!(topic_title("put negron on it"), None);
+    }
+
+    #[test]
+    fn yes_is_not_clearly_off_topic_but_questions_are() {
+        assert!(!clearly_not_work("Yes"));
+        assert!(!clearly_not_work("go ahead"));
+        assert!(clearly_not_work("What's the latest on Bug #4?"));
+        assert!(clearly_not_work("Thanks"));
+        assert!(clearly_not_work("don't start anything"));
     }
 
     #[test]
