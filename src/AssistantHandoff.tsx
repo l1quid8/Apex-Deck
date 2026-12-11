@@ -58,7 +58,7 @@ export function HandoffPillView({
 
   return (
     <span className="assistant-handoff-line">
-      {(sentence ?? pill.sentence) && <span className="assistant-handoff-sentence">{sentence ?? pill.sentence}</span>}{' '}
+      {(sentence ?? pill.sentence) && <><span className="assistant-handoff-sentence">{sentence ?? pill.sentence}</span>{' '}</>}
       <span className="assistant-handoff-pill-wrap" ref={anchorRef}>
         <button
           type="button"

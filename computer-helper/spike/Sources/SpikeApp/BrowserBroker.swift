@@ -20,6 +20,11 @@ final class BrowserBroker {
     if name == "request_app" { return args["app"] as? String == resource }
     return active && routed.contains(name)
   }
+  /// Deck's browser has no window and no accessibility tree, so the two tools that work on a
+  /// native window are refused here with a message that says what to use instead.
+  static func nativeOnly(_ name: String) -> Bool {
+    ["set_value", "get_app_state"].contains(name)
+  }
   private final class Waiter { let done = DispatchSemaphore(value: 0); var reply: [String: Any]? }
   private let lock = NSLock()
   private var waiters = [String: Waiter]()

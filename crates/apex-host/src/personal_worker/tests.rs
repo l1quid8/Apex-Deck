@@ -609,6 +609,48 @@ async fn an_inline_thread_read_hands_the_model_the_whole_message_not_the_receipt
 }
 
 #[tokio::test]
+async fn a_queued_one_off_room_read_runs_inline_and_the_model_sees_the_whole_message() {
+    let f = Fixture::new();
+    f.project_chat(crate::personal_workspace::ProjectTools::Full);
+    f.full_access();
+    let mut saved = f.host.store().room(THREAD).unwrap().unwrap();
+    let long = format!("START {} END-OF-REPORT", "word ".repeat(600));
+    assert!(long.len() > 3_000);
+    for seq in 0..3 {
+        let text = if seq == 1 { long.clone() } else { format!("short {seq}") };
+        saved.snapshot.transcript.push(apex_core::Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, servers: vec![], seq, speaker: apex_core::Speaker::Human, text, at: None });
+    }
+    f.host.store().save_room(THREAD, &saved).unwrap();
+    let fake = Fake::new(true);
+    fake.say(&room_reply(rooms::READ, &[THREAD]));
+    fake.say(r#"{"reply":"Here it is."}"#);
+    f.host.start_personal_worker_with(fake.tools()).unwrap();
+    let turn = f.host.personal_send(&f.id, "queued-read", "Read Checkout fix and quote the longest message").unwrap();
+    f.until("read turn finishes", |a| a.events.iter().any(|e| e.id == turn.event_id && e.state == EventState::Done)).await;
+    let requests = fake.requests.lock().unwrap();
+    let seen = requests.last().unwrap().turns.iter().map(|t| t.content.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(seen.contains("END-OF-REPORT"), "the model sees the message to its last word");
+    let a = f.get();
+    let reply = a.messages.iter().find(|m| m.role == "assistant" && m.event_id.as_deref() == Some(&turn.event_id)).unwrap();
+    assert_eq!(reply.outside, Some(OutsideSource::Report), "an inline read keeps the outside taint");
+}
+
+#[test]
+fn only_a_one_off_room_read_becomes_an_inline_call() {
+    let one_off = room_reply(rooms::READ, &[THREAD]);
+    let call = admin::queued_read_call(&one_off).expect("one-off read runs inline");
+    assert_eq!(call.tool, "app.thread.read");
+    assert_eq!(call.args["id"], THREAD);
+    let paged = room_reply(rooms::READ, &[THREAD, r#"{"before":20,"last":10}"#]);
+    assert_eq!(admin::queued_read_call(&paged).unwrap().args["before"], 20);
+    for extra in [r#""everyMinutes":10"#, r#""startInMinutes":5"#, r#""maxRuns":3"#, r#""after":"x""#] {
+        let scheduled = format!(r#"{{"reply":"ok","task":{{"tool":"room.read","argv":["{THREAD}"],{extra}}}}}"#);
+        assert!(admin::queued_read_call(&scheduled).is_none(), "{extra} keeps the receipt behaviour");
+    }
+    assert!(admin::queued_read_call(&room_reply(rooms::STATUS, &[THREAD])).is_none());
+}
+
+#[tokio::test]
 async fn a_reply_written_after_a_thread_read_stays_outside_after_two_minutes() {
     let f = Fixture::new();
     f.project_chat(crate::personal_workspace::ProjectTools::Full);

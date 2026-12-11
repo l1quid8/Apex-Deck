@@ -1,7 +1,9 @@
 import test from 'node:test';
 import { withAppearanceApp } from './helpers/appearance-app.mjs';
 
-for (const [width,height] of [[1512,945],[1100,650]]) test(`dock refits preserve deep reading and first-send level at ${width}`, {timeout:120000}, async () => {
+// withAppearanceApp gives an attempt 150 s and retries it once, so the test has to outlast
+// both: at 120 s a single slow attempt was killed mid-retry and reported as a bare timeout.
+for (const [width,height] of [[1512,945],[1100,650]]) test(`dock refits preserve deep reading and first-send level at ${width}`, {timeout:320000}, async () => {
   await withAppearanceApp('dock-refit', String.raw`
     const ids = Array.from({length:14},(_,i)=>'refit-'+i);
     const session = {version:1,workspaces:[{id:'w',name:'Sample',path:''}],panes:ids.map((id,i)=>({id,workspaceId:'w',kind:'chat',title:'Thread '+i,sample:true})),profiles:[],profileRevision:0,activeWorkspace:'w',focusedPane:ids[0],section:'threads',arrangements:{':threads':{mode:'horizontal',order:ids,zoom:1,focusShare:.58}},rightPanel:{open:false,tabs:[],active:'dashboard'},canvasVersion:1};
