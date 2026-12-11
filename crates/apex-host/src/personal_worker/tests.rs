@@ -4920,6 +4920,55 @@ async fn phone_dec_6_alfred_asks_in_words_and_the_answer_still_finishes_the_job(
     assert!(f.get().pending_handoffs.is_empty());
 }
 
+/// Methos's probe on #219: Alfred made the thread himself, so Deck must not
+/// replace his reply with a plan that would start the same work again.
+#[tokio::test]
+async fn alfred_already_made_the_thread_so_nothing_is_held() {
+    let f = Fixture::new(); let project = phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"appCall":{"tool":"app.thread.create","args":{
+        "id":"installer-qa","title":"Installer QA","cwd":project.cwd,
+        "agents":["@jigga"],"initialMessage":"@jigga Please check the Windows installer."
+    }}}));
+    alfred_says(&fake, serde_json::json!({"reply":"Installer QA is open and Opussy has the brief."}));
+    f.host.personal_send(&f.id, "made-it", "create a new thread called Installer QA with opussy and send the Windows installer brief").unwrap();
+    f.drain(&fake.tools()).await;
+    let a = f.get();
+    assert!(a.admin_receipts.iter().any(|r| r.ok), "{:?}", a.admin_receipts);
+    assert!(f.host.store().room("installer-qa").unwrap().is_some());
+    assert_eq!(last_reply(&f), "Installer QA is open and Opussy has the brief.");
+    assert!(a.pending_handoffs.is_empty(), "nothing to Start: the thread already exists");
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+}
+
+/// A refused change is still Alfred's answer: he explains it, no plan replaces it.
+#[tokio::test]
+async fn a_refused_change_keeps_alfreds_reply_too() {
+    let f = Fixture::new(); phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"appCall":{"tool":"app.thread.add_agent","args":{"id":"no-such-thread","agent":"@jigga"}}}));
+    f.host.personal_send(&f.id, "add-it", "add opussy to Bug #4").unwrap();
+    f.drain(&fake.tools()).await;
+    assert!(f.get().pending_handoffs.is_empty(), "{:?}", last_reply(&f));
+    assert!(!last_reply(&f).contains("Tap Start"), "{}", last_reply(&f));
+}
+
+/// Looking up the agents first is only a read: the job is still held.
+#[tokio::test]
+async fn a_read_before_alfreds_question_still_holds_the_job() {
+    let f = Fixture::new(); phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"appCall":{"tool":"app.agent.list","args":{}}}));
+    alfred_says(&fake, serde_json::json!({"reply":"Sure. What should I call the new thread?"}));
+    f.host.personal_send(&f.id, "list-first", "Lets start a new thread with opussy and methos").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(last_reply(&f), "What should I call the new thread?");
+    assert_eq!(f.get().pending_handoffs.len(), 1);
+    f.host.personal_send(&f.id, "list-first-b", "Call it bug#4").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(last_reply(&f), "Start bug#4 in slice with Opussy + Methos · can edit files. Tap Start or say go.");
+}
+
 #[tokio::test]
 async fn a_wish_with_no_agent_or_thread_keeps_alfreds_own_reply() {
     let f = Fixture::new(); phone_agents(&f);
