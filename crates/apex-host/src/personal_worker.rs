@@ -591,9 +591,15 @@ impl Host {
                             delay = delay.min(Duration::from_millis(next.saturating_sub(now()).max(250)));
                         }
                         if !tick.pushes.is_empty() {
-                            let host = host.clone();
-                            let push_maintenance = host.maintenance.enter().expect("scheduler owns admission");
-                            tokio::spawn(async move { let _maintenance = push_maintenance; host.personal_push(tick.pushes).await });
+                            let mirrored = tick.pushes.clone();
+                            let push_host = host.clone();
+                            let push_maintenance = push_host.maintenance.enter().expect("scheduler owns admission");
+                            tokio::spawn(async move { let _maintenance = push_maintenance; push_host.personal_push(tick.pushes).await });
+                            // The same notices, texted, for an assistant that asked for that.
+                            let notice_host = host.clone();
+                            if let Ok(permit) = notice_host.maintenance.enter() {
+                                tokio::spawn(async move { let _maintenance = permit; notice_host.personal_sendblue_notices(mirrored).await });
+                            }
                         }
                     }
                     Err(error) => eprintln!("Personal assistant clock: {error}"),
@@ -626,6 +632,15 @@ impl Host {
                         delay = delay.min(Duration::from_secs(5));
                     }
                 }
+                // Texts from the phone, every few seconds while the bridge is on.
+                if host.sendblue.due(at) {
+                    host.sendblue.defer(at + 5_000);
+                    let poll_host = host.clone();
+                    if let Ok(permit) = poll_host.maintenance.enter() {
+                        tokio::spawn(async move { let _maintenance = permit; poll_host.personal_sendblue_pass().await });
+                    }
+                }
+                delay = delay.min(Duration::from_millis(host.sendblue.wait(now()).clamp(250, 60_000)));
                 drop(maintenance);
                 drop(host);
                 tokio::select! {

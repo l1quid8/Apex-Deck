@@ -116,6 +116,11 @@ pub enum Command {
     PersonalMemoryForget { assistant_id: String, fact_id: String, #[serde(default)] expected_revision: Option<u64> },
     PersonalNoticesSeen { assistant_id: String, up_to: u64 },
     PersonalPushRegister { assistant_id: String, token: String, #[serde(default)] topic: Option<String> },
+    /// Sendblue (iMessage) as a second way to reach one assistant.
+    PersonalSendblueStatus { assistant_id: String },
+    PersonalSendblueConfigure { assistant_id: String, #[serde(flatten)] input: crate::personal_sendblue::Configure },
+    PersonalSendblueTest { assistant_id: String },
+    PersonalSendblueDisconnect { assistant_id: String },
     PersonalMachineLink { assistant_id: String, host_id: String, name: String, folder: String },
     PersonalMachineUnlink { assistant_id: String, host_id: String },
     PersonalMachineClaim { assistant_id: String, host_id: String },
@@ -484,7 +489,8 @@ impl Command {
             | PersonalConfigure { .. } | PersonalPermissionSet { .. } | PersonalRuleAdd { .. } | PersonalRuleRemove { .. } | PersonalMemoryAdd { .. }
             | PersonalMemoryCorrect { .. } | PersonalMemoryForget { .. } | PersonalMachineLink { .. } | PersonalMachineUnlink { .. } | PersonalMachineClaim { .. }
             | PersonalMachineAllow { .. } | PersonalBrowserSession { .. } | ComputerSetup { .. } | ComputerSetEnabled { .. } | ComputerSetAppPrompts { .. } | ComputerSetActionLabels { .. }
-            | RoomThreadGitAction { .. } | PersonalShip { .. } | PersonalAdminTrustSet { .. } | PersonalAdminExecute { .. } | PersonalAdminUndo { .. } | RoomFork { .. } | RoomMount { .. } | ChatPromote { .. } | RoomForgetAllowed { .. } => Policy::PROTECTED,
+            | RoomThreadGitAction { .. } | PersonalShip { .. } | PersonalAdminTrustSet { .. } | PersonalAdminExecute { .. } | PersonalAdminUndo { .. } | RoomFork { .. } | RoomMount { .. } | ChatPromote { .. } | RoomForgetAllowed { .. }
+            | PersonalSendblueConfigure { .. } | PersonalSendblueTest { .. } | PersonalSendblueDisconnect { .. } => Policy::PROTECTED,
             // Search returns text from every thread, so opening it needs the
             // same proof as acting for the person. It is not on the terminal
             // surface: a same-user socket peer on Linux (SSH, the terminal
@@ -529,7 +535,7 @@ impl Command {
             PersonalList { .. } | PersonalGet { .. } | PersonalSteps { .. } | PersonalReact { .. } | PersonalApprovalOptions { .. } | PersonalConversationNew { .. }
             | PersonalHandoffOptions { .. } | PersonalHandoffQuestion { .. } | PersonalAvatarOptions { .. } | PersonalAvatarStatus { .. }
             | PersonalAvatarAsset { .. } | PersonalNoticesSeen { .. } | PersonalPushRegister { .. } | PersonalMachineResult { .. } | PersonalMachineAllowed { .. }
-            | PersonalExecuteLocal { .. } | PersonalConnectors { .. } | PersonalBrowserView { .. } | PersonalBrowserTakeOver { .. } | PersonalBrowserInput { .. } => Policy::OPEN,
+            | PersonalExecuteLocal { .. } | PersonalConnectors { .. } | PersonalBrowserView { .. } | PersonalBrowserTakeOver { .. } | PersonalBrowserInput { .. } | PersonalSendblueStatus { .. } => Policy::OPEN,
             // Browser
             BrowserTabs { .. } | BrowserTabOpen { .. } | BrowserTabClose { .. } | BrowserTabControl { .. } | BrowserTabShare { .. } | BrowserTabFrame { .. }
             | BrowserTabInput { .. } | BrowserTabResize { .. } | BrowserTabUpload { .. } | BrowserTabStop { .. } => Policy::OPEN,
@@ -1013,6 +1019,10 @@ impl Host {
             PersonalMemoryForget { assistant_id, fact_id, expected_revision } => reply(self.personal_memory_forget_at_revision(&assistant_id, &fact_id, expected_revision)?),
             PersonalNoticesSeen { assistant_id, up_to } => reply(self.personal_notices_seen(&assistant_id, up_to)?),
             PersonalPushRegister { assistant_id, token, topic } => reply(self.personal_push_register(&assistant_id, &token, topic.as_deref())?),
+            PersonalSendblueStatus { assistant_id } => reply(self.personal_sendblue_status(&assistant_id)?),
+            PersonalSendblueConfigure { assistant_id, input } => reply(self.personal_sendblue_configure(&assistant_id, input)?),
+            PersonalSendblueTest { assistant_id } => reply(self.personal_sendblue_test(&assistant_id).await?),
+            PersonalSendblueDisconnect { assistant_id } => reply(self.personal_sendblue_disconnect(&assistant_id)?),
             PersonalMachineLink { assistant_id, host_id, name, folder } => reply(self.personal_machine_link(&assistant_id, &host_id, &name, &folder)?),
             PersonalMachineUnlink { assistant_id, host_id } => reply(self.personal_machine_unlink(&assistant_id, &host_id)?),
             PersonalMachineClaim { assistant_id, host_id } => reply(self.personal_machine_claim(&assistant_id, &host_id)?),
@@ -1693,7 +1703,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 295);
+        assert_eq!(names.len(), 299);
         for name in [
             "usage_snapshot",
             "usage_plan_reset",

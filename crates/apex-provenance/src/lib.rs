@@ -793,6 +793,11 @@ pub fn protected(name: &str) -> bool {
             | "personal_permission_set"
             | "personal_rule_remove"
             | "personal_machine_link"
+            // The phone bridge changes what can reach the assistant, so the
+            // installed UI is the only place it is turned on or tested.
+            | "personal_sendblue_configure"
+            | "personal_sendblue_test"
+            | "personal_sendblue_disconnect"
             | "personal_machine_unlink"
             | "personal_machine_claim"
             | "personal_machine_allow"
