@@ -251,6 +251,41 @@ pub fn new_title(text: &str) -> Option<String> {
     tidy_title(&text[at + cue..])
 }
 
+/// `new_title`, with a trailing " in <project>" or " for <project>" cut when
+/// one of `projects` is named at the end of the title.
+pub fn new_title_in(text: &str, projects: &[Named]) -> Option<String> {
+    new_title(text).and_then(|title| trim_project_tail(&title, projects))
+}
+
+/// Cut a trailing " in <project>" or " for <project>" (case-insensitive) from a
+/// thread title so "called WDA bug 6 in apex-deck" doesn't repeat the project.
+pub fn trim_project_tail(title: &str, projects: &[Named]) -> Option<String> {
+    let trimmed = title.trim().trim_matches(['"', '\'', '“', '”', '`']).trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut best: Option<&str> = None;
+    for (at, ch) in trimmed.char_indices() {
+        if ch != ' ' {
+            continue;
+        }
+        let head = trimmed[..at].trim().trim_matches(['"', '\'', '“', '”', '`']).trim();
+        if head.is_empty() {
+            continue;
+        }
+        let tail = fold(&trimmed[at..]);
+        let matches_project = projects.iter().any(|p| {
+            let name = fold(p.name.trim());
+            !name.is_empty() && (tail == format!(" in {name}") || tail == format!(" for {name}"))
+        });
+        if matches_project {
+            best = Some(head);
+            break;
+        }
+    }
+    Some(best.unwrap_or(trimmed).to_owned())
+}
+
 /// What the work is "on", for a new thread with no title: "get opussy on
 /// bug #4 in a new thread" → "Bug #4".
 pub fn topic_title(text: &str) -> Option<String> {
@@ -277,7 +312,7 @@ fn tidy_title(raw: &str) -> Option<String> {
             title.truncate(cut);
         }
     }
-    let title = title.trim().chars().take(100).collect::<String>();
+    let title = title.trim().trim_matches(['"', '\'', '“', '”', '`']).trim().chars().take(100).collect::<String>();
     (!title.is_empty()).then_some(title)
 }
 
@@ -366,6 +401,40 @@ mod tests {
         assert_eq!(new_title("look at the untitled draft"), None);
         assert_eq!(new_title("the recalled build, call it Bug #6"), Some("Bug #6".into()));
         assert_eq!(new_title("a new thread named Bug #7"), Some("Bug #7".into()));
+    }
+
+    #[test]
+    fn new_title_cuts_trailing_named_project_in_or_for() {
+        let projects = vec![
+            Named { id: "p1".into(), name: "apex-deck".into() },
+            Named { id: "p1".into(), name: "Apex Deck".into() },
+            Named { id: "p2".into(), name: "hem".into() },
+        ];
+        assert_eq!(
+            new_title_in("put negron on a new thread called WDA bug 6 in apex-deck, just say hi", &projects),
+            Some("WDA bug 6".into()),
+        );
+        assert_eq!(
+            new_title_in("put opussy on a new thread called WDA bug 6 in APEX-DECK, just say hi", &projects),
+            Some("WDA bug 6".into()),
+        );
+        assert_eq!(
+            new_title_in("start a new thread named \"WDA bug 6\" in Apex Deck", &projects),
+            Some("WDA bug 6".into()),
+        );
+        assert_eq!(
+            new_title_in("create a new thread called WDA bug 6 for apex-deck", &projects),
+            Some("WDA bug 6".into()),
+        );
+        assert_eq!(
+            trim_project_tail("WDA bug 6 for APEX-DECK", &projects),
+            Some("WDA bug 6".into()),
+        );
+        // An unrelated "in <word>" inside the title is kept untouched.
+        assert_eq!(
+            new_title_in("start a new thread called sign in modal in Safari", &projects),
+            Some("sign in modal in Safari".into()),
+        );
     }
 
     #[test]

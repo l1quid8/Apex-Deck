@@ -2,6 +2,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import '/src/assistant-handoff.css';
 import { HandoffDraftView, HandoffPillView, PausedQuestion } from '/src/AssistantHandoff.tsx';
+import { Markdown } from '/src/Markdown.tsx';
 import { classifyPlainHandoffReply, preserveTypedAgentOrder } from '/src/assistantHandoffModel.ts';
 
 const owner = { workspaceId: 'watchdog-test', cwd: '/work/watchdog-test', hostId: 'local', conversationId: 'monitor-1' };
@@ -128,6 +129,16 @@ function Harness() {
       <div className="assistant-handoff-stage" style={{ position: 'relative', height: 90, overflow: 'hidden', marginTop: 20 }}>{pill}</div>
       <div id="composer-line" className="assistant-handoff-composer-line">{line}</div>
       <div id="draft-stage"><HandoffDraftView draft={draft} lane={draftLane} /></div>
+      <div id="start-bubble-stage" className="ph-msg assistant-chat-message assistant apex-agent-personal">
+        <div className="apex-agent-message-body ph-md">
+          <Markdown text="Starting **WDA bug 4** in apex-deck with Opussy + Methos · read-only" onOpen={() => {}} />
+        </div>
+        {!offline && capability && (
+          <div className="assistant-handoff-attached">
+            <HandoffPillView task={scenario.task} sentence="" progress={scenario.progress} threadLabel="apex-deck" onStop={() => {}} onOpen={() => {}} />
+          </div>
+        )}
+      </div>
       <PausedQuestion
         workerName="Hyke"
         questionText="Should I keep going?"
@@ -327,6 +338,7 @@ window.runHandoffChecks = async () => {
   window.setDraftMissing('confirm');
   await settle();
   check('typed names keep left to right order', JSON.stringify(window.preserveTyped('Hyke and Muck')) === '["Hyke","Muck"]');
+  check('start bubble renders bold title without literal asterisks', q('#start-bubble-stage strong')?.textContent === 'WDA bug 4' && !text('#start-bubble-stage').includes('**') && !q('#start-bubble-stage .assistant-handoff-sentence'), text('#start-bubble-stage'));
 
   const paused = q('.assistant-handoff-paused input');
   const send = async (value, init) => {

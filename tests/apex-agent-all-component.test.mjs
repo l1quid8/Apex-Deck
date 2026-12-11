@@ -22,6 +22,7 @@ import { findTrigger, menuItems } from '../src/composerMenu.ts';
 import { mentionFor } from '../src/slug.ts';
 import { parseComposer } from '../src/commands.ts';
 import { getSpeech, mergeDictatedDraft } from '../src/personalSpeech.ts';
+import { parseInline } from '../src/markdownText.ts';
 
 const require = createRequire(import.meta.url);
 const { transform } = require('sucrase');
@@ -1588,4 +1589,45 @@ test('HandoffDraftView renders Start and Cancel only for confirm drafts and neve
   const alert = find(tree, n => n.props?.role === 'alert');
   assert.ok(alert);
   assert.equal(textOf(alert), 'Draft revision changed.');
+});
+
+test('handoff start bubble renders markdown bold title instead of literal asterisks on phone and desktop', () => {
+  const startText = 'Starting **WDA bug 4** in apex-deck with Opussy + Methos · read-only';
+  const spans = parseInline(startText);
+  assert.ok(spans.some(span => span.kind === 'bold' && span.children?.[0]?.text === 'WDA bug 4'));
+  assert.ok(!spans.some(span => span.kind === 'text' && span.text.includes('**')));
+
+  const { lane } = personalLane(
+    [],
+    [
+      { ...pm('h1', 'human', 'chat', 10, 'create a new thread with opussy and methos about WDA bug 4, no file changes'), eventId: 'ev-4' },
+      { ...pm('a1', 'assistant', 'chat', 11, startText), eventId: 'ev-4' },
+    ],
+    { handoffControl: async () => ({ taskId: 'delegated-4', outcome: 'stopped' }) },
+  );
+  const task = {
+    id: 'delegated-4',
+    workspaceId: 'mobile',
+    owner: { hostId: 'vps', workspaceId: 'mobile' },
+    lineage: { assistant: { hostId: 'vps', assistantId: 'asst-1' }, sourceEventId: 'ev-4' },
+    revision: 3,
+    status: 'running',
+    workers: ['jigga', 'mythos'],
+    attempts: [],
+    resultData: {},
+  };
+
+  for (const [mode, expectedBodyClass] of [
+    [{ embedded: true }, 'apex-agent-message-body'],
+    [{ phone: true, phoneTab: true }, 'apex-agent-message-body ph-md'],
+  ]) {
+    const tree = harness({ workspaces: projects, monitors: [], personal: lane, delegatedTasks: [task], ...mode }).render();
+    const body = find(tree, n => n.type === 'div' && n.props?.className === expectedBodyClass && find(n, c => c.type === MarkdownStub && c.props?.text === startText));
+    assert.ok(body, `expected ${expectedBodyClass} wrapping Markdown`);
+    const attached = find(tree, n => n.type === 'div' && n.props?.className === 'assistant-handoff-attached');
+    assert.ok(attached, 'expected attached handoff container');
+    const pill = find(attached, n => n.type === HandoffPillStub);
+    assert.ok(pill, 'expected HandoffPillView');
+    assert.equal(pill.props.sentence, '', 'pill must not repeat raw markdown text');
+  }
 });
