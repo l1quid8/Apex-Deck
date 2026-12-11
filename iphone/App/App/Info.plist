@@ -41,6 +41,8 @@
 	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan the pairing code shown on your computer.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Saves pictures and videos you choose from the Library to Photos.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Talk to your assistant in a voice call.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
