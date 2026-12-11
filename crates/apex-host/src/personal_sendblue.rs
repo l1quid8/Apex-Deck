@@ -1,18 +1,23 @@
 //! Sendblue (iMessage) as a second way to talk to one assistant.
 //!
-//! Polling, not a webhook: `GET /api/v2/messages` is filtered to this line and
-//! this owner, so nothing has to be exposed to the internet and the whole thing
-//! stops the moment `privacy.local_only` goes on, the assistant is paused or
-//! archived, or this machine isn't the assistant's home.
+//! Polling, not a webhook: `GET /api/v2/messages` is filtered to this line, so
+//! nothing has to be exposed to the internet and the whole thing stops the
+//! moment `privacy.local_only` goes on, the assistant is paused or archived, or
+//! this machine isn't the assistant's home.
 //!
-//! A text arrives as `EventSource::Human` with request id `sendblue:<handle>`,
-//! so it carries exactly the authority a typed message carries on that
-//! assistant — no more. What makes that safe is everything around it, not the
-//! prompt: iMessage only (SMS senders can be faked), exact E.164 match on the
-//! owner's number, no group threads, no tapbacks, no history replay, and a
-//! handle remembered across restarts so a duplicate poll is never a second
-//! request. Replies only go back for events that came from Sendblue, so
-//! anything typed in Deck stays in Deck.
+//! A text arrives as `EventSource::Human` with a hashed request id, so it
+//! carries exactly the authority a typed message carries on that assistant —
+//! no more. What makes that safe is everything around it, not the prompt:
+//! iMessage only (SMS senders can be faked), exact E.164 match on the owner's
+//! number, no group threads, no tapbacks, no history replay, and a handle
+//! remembered across restarts so a duplicate poll is never a second request.
+//! Replies only go back for events this bridge started, so anything typed in
+//! Deck stays in Deck.
+//!
+//! Everything here assumes the worst about a failure: a send is recorded before
+//! it is attempted and never repeated, a text older than ten minutes is answered
+//! with "I was offline" instead of being run late, and one lock per assistant
+//! keeps a poll, a notice and a test text from writing over each other.
 //!
 //! Credentials stay in this machine's key store (`SENDBLUE_API_KEY_ID`,
 //! `SENDBLUE_API_SECRET_KEY`) and never reach a prompt or the saved document.
@@ -25,27 +30,44 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
-use crate::personal::{now, EventSource, Notice, PersonalAssistant, PersonalMessage};
+use crate::personal::{now, EventSource, EventState, Notice, PersonalAssistant};
 use crate::Host;
 
 pub const KEY_ID: &str = "SENDBLUE_API_KEY_ID";
 pub const KEY_SECRET: &str = "SENDBLUE_API_SECRET_KEY";
 
-/// Where Sendblue's API lives. `SENDBLUE_API_BASE` overrides it so tests (and
-/// anyone proxying the API) can point at a local stand-in.
+/// Where Sendblue's API lives. `SENDBLUE_API_BASE` overrides it for a loopback
+/// stand-in (tests, or a proxy on this machine); a value pointing anywhere else
+/// is ignored so a stray variable can't carry the keys off this machine.
 const DEFAULT_BASE: &str = "https://api.sendblue.co";
-/// One poll every five seconds. Sendblue allows 100 requests per 10 seconds,
-/// so this uses about 2% of that.
+/// One poll every five seconds. Sendblue publishes no poll rate limit for this
+/// endpoint, so the poller backs off whenever a `429` says to.
 const POLL_MS: u64 = 5_000;
 /// Handles remembered so a replayed poll is never a second request.
 const MAX_SEEN: usize = 2_000;
 /// Messages remembered as already texted.
 const MAX_SENT: usize = 1_000;
-/// Longest single text. iMessage holds more; short texts arrive better.
+/// `message#part` marks for sends that were attempted.
+const MAX_ATTEMPTED: usize = 3_000;
+/// Longest single text. iMessage holds more, but short texts arrive better.
 const CHUNK: usize = 3_000;
-/// Replies sent per pass, so one long backlog can't burn the rate limit.
+/// Replies texted per pass, so one long backlog can't burn the rate limit.
 const PER_PASS: usize = 6;
+/// Texts picked up per pass. The rest wait for the next poll, in order.
+const MAX_TEXTS_PER_PASS: usize = 10;
+/// Messages asked for per poll. Ascending order means the oldest come first.
+const PAGE: u64 = 100;
+/// Pages followed in one poll, so a backlog costs ten requests, not a loop.
+const MAX_PAGES: usize = 10;
+/// Nothing older than this is run at pickup. A machine that slept, or a bridge
+/// that was paused or local-only, must not replay a conversation hours late.
+const STALE_MS: u64 = 10 * 60_000;
+/// Sendblue filters on creation time while the messages carry a send time, so
+/// each poll reaches a little further back than the newest message seen.
+/// `seen` makes the overlap free.
+const OVERLAP_MS: u64 = 2 * 60_000;
 
 /// How notices reach the phone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -56,8 +78,8 @@ pub enum NoticeMode {
     Urgent,
 }
 
-/// The assistant's own Sendblue settings. Not secret: both numbers, whether the
-/// bridge is on, and which notices get mirrored.
+/// The assistant's own Sendblue settings. Not secret: both numbers, whether
+/// texting is on, and which notices get mirrored.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Configure {
@@ -83,7 +105,7 @@ impl Configure {
 pub struct Status {
     /// Both phone numbers are saved.
     pub configured: bool,
-    /// The user switched the bridge on.
+    /// The user switched texting on.
     pub enabled: bool,
     /// Both keys are saved on this machine.
     pub connected: bool,
@@ -95,6 +117,10 @@ pub struct Status {
     pub polling_here: bool,
     pub last_poll_at: Option<u64>,
     pub last_error: Option<String>,
+    /// A sender that was dropped, so the panel can say why nothing happened.
+    pub last_ignored: Option<String>,
+    /// Replies one of whose parts may not have arrived. Never resent.
+    pub undelivered: u32,
 }
 
 /// The outcome of a test text, so the panel can show Sendblue's own words.
@@ -125,20 +151,39 @@ impl Keys {
 /// nothing: it only decides what has already been answered and sent.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct State {
+pub(crate) struct State {
     /// `created_at_gte` for the next poll, ISO 8601 UTC.
     #[serde(default)]
     watermark: Option<String>,
+    /// Messages older than this are never texted back: no replay of history,
+    /// and no backlog from a pause.
+    #[serde(default)]
+    started_at: u64,
     /// Message handles already answered or deliberately dropped.
     #[serde(default)]
     seen: Vec<String>,
     /// Message ids and notice keys already texted.
     #[serde(default)]
     sent: Vec<String>,
+    /// Request ids this bridge made, so only its own events reply to the phone.
+    #[serde(default)]
+    requests: Vec<String>,
+    /// `message#part`, recorded just before its one attempt.
+    #[serde(default)]
+    attempted: Vec<String>,
+    /// Replies one of whose parts may not have arrived. Never resent.
+    #[serde(default)]
+    unclear: Vec<String>,
     #[serde(default)]
     last_poll_at: Option<u64>,
     #[serde(default)]
     last_error: Option<String>,
+    /// The sender that was dropped last, in the panel's words.
+    #[serde(default)]
+    last_ignored: Option<String>,
+    /// The last "I was offline" reply, so a backlog doesn't repeat it.
+    #[serde(default)]
+    offline_at: u64,
     /// No poll before this, after a rate limit or an error.
     #[serde(default)]
     retry_at: u64,
@@ -164,6 +209,16 @@ fn push_bounded(list: &mut Vec<String>, value: String, cap: usize) {
 pub(crate) struct Schedule {
     next_poll: AtomicU64,
     running: AtomicBool,
+}
+
+/// Held for the length of one pass. A panic in the pass releases the flag on
+/// the way out, so one bad poll can't stop every poll after it.
+struct Running<'a>(&'a Schedule);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.end();
+    }
 }
 
 impl Schedule {
@@ -192,9 +247,20 @@ impl Schedule {
 }
 
 fn base() -> String {
-    std::env::var("SENDBLUE_API_BASE").ok().map(|value| value.trim().trim_end_matches('/').to_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_BASE.to_owned())
+    let Ok(raw) = std::env::var("SENDBLUE_API_BASE") else { return DEFAULT_BASE.to_owned() };
+    let raw = raw.trim().trim_end_matches('/');
+    if loopback(raw) { raw.to_owned() } else { DEFAULT_BASE.to_owned() }
+}
+
+/// Is this a stand-in on this machine? Anything else is ignored.
+fn loopback(url: &str) -> bool {
+    let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")).unwrap_or_default();
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
 /// `+15551234567`, with no spaces, dashes or brackets. Anything else — an
@@ -218,6 +284,57 @@ fn millis(iso: &str) -> Option<u64> {
     iso.parse::<jiff::Timestamp>().ok().and_then(|t| u64::try_from(t.as_millisecond()).ok())
 }
 
+/// The request id a text becomes. Alfred allows 128 bytes of letters, digits,
+/// `-`, `_` and `:`, and a message handle may be none of those, so the handle
+/// is hashed: always short, always plain, always the same for one handle.
+pub(crate) fn request_for(handle: &str) -> String {
+    let digest = Sha256::digest(handle.as_bytes());
+    let hex: String = digest.iter().take(16).map(|byte| format!("{byte:02x}")).collect();
+    format!("sendblue:{hex}")
+}
+
+/// Sendblue's own tapbacks arrive as words and a quote — `Loved "delete the old
+/// builds"` — and read like a command, so they are dropped before they can be
+/// taken for one. The documented reaction fields are checked first; this is
+/// the fallback for the ones Sendblue only half-labels.
+pub(crate) fn tapback(text: &str) -> bool {
+    let text = text.trim();
+    if ["Liked", "Loved", "Disliked", "Laughed at", "Emphasized", "Questioned"]
+        .iter()
+        .any(|verb| text.strip_prefix(verb).is_some_and(quotes))
+    {
+        return true;
+    }
+    // The emoji ones name no verb: `Removed a heart from "…"` and
+    // `Reacted 🎉 to "…"`. Only a short filler sits before the quote, so an
+    // ordinary sentence that happens to start with "Reacted" still counts.
+    if let Some(rest) = text.strip_prefix("Removed ") {
+        if reaction_tail(rest, &[" from ", " of "]) {
+            return true;
+        }
+    }
+    if let Some(rest) = text.strip_prefix("Reacted ") {
+        if reaction_tail(rest, &[" to "]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Does this start with a quote, curly or straight?
+fn quotes(rest: &str) -> bool {
+    let rest = rest.trim_start();
+    rest.starts_with('"') || rest.starts_with('\u{201c}') || rest.starts_with('\u{201d}') || rest.starts_with('\u{300c}')
+}
+
+/// `a like from "…"`: a short filler, a joining word, then the quoted text.
+fn reaction_tail(rest: &str, joins: &[&str]) -> bool {
+    joins.iter().any(|join| match rest.find(join) {
+        Some(at) => at <= 30 && quotes(&rest[at + join.len()..]),
+        None => false,
+    })
+}
+
 /// What one inbound message turns into.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Inbound {
@@ -229,10 +346,13 @@ pub(crate) enum Inbound {
 }
 
 /// Fail closed: every check must pass, and anything unrecognised is dropped.
+/// The query no longer asks Sendblue to filter the sender or the service, so
+/// this is the one place that decides.
 pub(crate) fn classify(message: &Value, owner: &str) -> Inbound {
     let text_field = |name: &str| message.get(name).and_then(Value::as_str);
     let flag = |name: &str| message.get(name).and_then(Value::as_bool);
-    // iMessage only. SMS sender ids can be faked; RCS is even looser.
+    // iMessage only. SMS sender ids can be faked, RCS is looser still, and
+    // `was_downgraded` means Sendblue already fell back to plain SMS.
     if text_field("service") != Some("iMessage") || flag("was_downgraded") == Some(true) {
         return Inbound::Drop;
     }
@@ -243,7 +363,10 @@ pub(crate) fn classify(message: &Value, owner: &str) -> Inbound {
         return Inbound::Drop;
     }
     // A tapback is not a message: it would answer "loved it" with an essay.
-    if flag("is_reaction") == Some(true) || text_field("reaction_type").is_some() || text_field("reaction_target_message_handle").is_some() {
+    // Sendblue's examples use `""` for a field it has nothing for, so an empty
+    // string counts as absent — otherwise every text would be dropped.
+    let said = |name: &str| text_field(name).is_some_and(|value| !value.trim().is_empty());
+    if flag("is_reaction") == Some(true) || said("reaction_type") || said("reaction_target_message_handle") {
         return Inbound::Drop;
     }
     match text_field("from_number").and_then(e164) {
@@ -252,10 +375,52 @@ pub(crate) fn classify(message: &Value, owner: &str) -> Inbound {
     }
     let text = text_field("content").unwrap_or_default().trim();
     if text.is_empty() {
-        let media = message.get("media_url").is_some() || message.get("location").is_some() || text_field("message_type") == Some("location");
+        // Sendblue sends `"media_url": ""` on an ordinary text, so a field being
+        // present proves nothing: it has to hold something.
+        let filled = |name: &str| match message.get(name) {
+            Some(Value::String(value)) => !value.trim().is_empty(),
+            Some(value) => !value.is_null(),
+            None => false,
+        };
+        let media = filled("media_url") || filled("location") || text_field("message_type") == Some("location");
         return if media { Inbound::Media } else { Inbound::Drop };
     }
+    if tapback(text) {
+        return Inbound::Drop;
+    }
     Inbound::Text(text.to_owned())
+}
+
+/// A dropped message, in the panel's words, so nothing vanishes silently — not
+/// a text from an Apple ID email and not a green bubble from your own number.
+/// A tapback and our own outbound echo say nothing: neither is a surprise.
+pub(crate) fn ignored_note(message: &Value, owner: &str) -> Option<String> {
+    let text_field = |name: &str| message.get(name).and_then(Value::as_str);
+    let flag = |name: &str| message.get(name).and_then(Value::as_bool);
+    let from = text_field("from_number")?.trim();
+    // Our own echo coming back through the message list isn't news.
+    if from.is_empty() || flag("is_outbound") == Some(true) {
+        return None;
+    }
+    if e164(from).as_deref() != Some(owner) && from != owner {
+        return Some(if from.contains('@') {
+            format!("Ignored a message from {from}: that is an Apple ID email, not your number. Start the chat from your phone number.")
+        } else {
+            format!("Ignored a message from {from}: only your own number is answered.")
+        });
+    }
+    // Your number, and still dropped: say which rule did it.
+    if text_field("group_id").is_some_and(|group| !group.trim().is_empty()) || text_field("message_type") == Some("group") {
+        return Some("Ignored a message from your number: it came from a group chat. Text me one to one.".into());
+    }
+    if flag("was_downgraded") == Some(true) {
+        return Some("Ignored a message from your number: iMessage fell back to SMS on the way, so it can't be verified.".into());
+    }
+    if text_field("service") != Some("iMessage") {
+        let service = text_field("service").filter(|value| !value.trim().is_empty()).unwrap_or("SMS");
+        return Some(format!("Ignored a message from your number: it arrived as {service}, not iMessage. Green bubbles can be spoofed, so only blue ones are answered."));
+    }
+    None
 }
 
 /// One failed poll, in the words the panel should show.
@@ -274,9 +439,20 @@ fn client() -> Result<reqwest::Client, String> {
         .map_err(|error| format!("Could not start the Sendblue connection: {error}"))
 }
 
-/// Sendblue's own complaint, when it sends one.
+/// Sendblue's own complaint, when it sends one. A declined send comes back as
+/// HTTP 400 with `status: "DECLINED"` and `error_reason` or `error_key`, so
+/// those are read too.
 fn complaint(status: u16, body: &Value) -> String {
-    for path in [&["error_message"][..], &["message"][..], &["error_detail"][..], &["error", "message"][..], &["data", "error_message"][..]] {
+    for path in [
+        &["error_reason"][..],
+        &["error_message"][..],
+        &["error_key"][..],
+        &["message"][..],
+        &["error_detail"][..],
+        &["error", "message"][..],
+        &["data", "error_reason"][..],
+        &["data", "error_message"][..],
+    ] {
         let mut cursor = body;
         let mut found = true;
         for key in path {
@@ -298,31 +474,57 @@ fn complaint(status: u16, body: &Value) -> String {
         401 | 403 => "Sendblue refused the key. Check the API key ID and secret in Connections.".to_owned(),
         404 => "Sendblue didn't recognise that line. Check the Sendblue number.".to_owned(),
         429 => "Sendblue asked me to slow down.".to_owned(),
+        400 => "Sendblue declined that message.".to_owned(),
         _ => format!("Sendblue answered {status}."),
     }
+}
+
+/// `DECLINED` is a refusal even when it arrives with a 2xx.
+fn declined(body: &Value) -> bool {
+    body.get("status").and_then(Value::as_str).is_some_and(|status| {
+        status.eq_ignore_ascii_case("ERROR") || status.eq_ignore_ascii_case("DECLINED")
+    })
 }
 
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     headers.get(reqwest::header::RETRY_AFTER).and_then(|value| value.to_str().ok()).and_then(|value| value.trim().parse::<u64>().ok())
 }
 
-/// Inbound texts since `watermark`, newest last. A rate limit comes back as
-/// status 429 with the delay Sendblue asked for.
+/// Inbound texts since `watermark`, oldest first, page by page. A rate limit
+/// comes back as status 429 with the delay Sendblue asked for.
+///
+/// Pages are followed while `pagination.total` says there is more. One page
+/// would otherwise pin the watermark: a burst of more messages than fit in the
+/// two-minute overlap would be re-read for ever and nothing newer would run.
 pub(crate) async fn list_inbound(base: &str, keys: &Keys, cfg: &Configure, watermark: &str) -> Result<Vec<Value>, Fetch> {
     let client = client().map_err(|error| Fetch { status: 0, retry_after: None, error })?;
+    let mut all: Vec<Value> = Vec::new();
+    let mut offset = 0u64;
+    for _ in 0..MAX_PAGES {
+        let (page, more) = one_page(&client, base, keys, cfg, watermark, offset).await?;
+        let count = page.len() as u64;
+        all.extend(page);
+        if !more || count == 0 {
+            return Ok(all);
+        }
+        offset += count;
+    }
+    Ok(all)
+}
+
+async fn one_page(client: &reqwest::Client, base: &str, keys: &Keys, cfg: &Configure, watermark: &str, offset: u64) -> Result<(Vec<Value>, bool), Fetch> {
     let response = client
         .get(format!("{base}/api/v2/messages"))
         .header("sb-api-key-id", &keys.id)
         .header("sb-api-secret-key", &keys.secret)
         .query(&[
-            ("is_outbound", "false"),
-            ("sendblue_number", cfg.sendblue_number.as_str()),
-            ("from_number", cfg.owner_number.as_str()),
-            ("service", "iMessage"),
-            ("created_at_gte", watermark),
-            ("order_by", "createdAt"),
-            ("order_direction", "asc"),
-            ("limit", "50"),
+            ("is_outbound", "false".to_owned()),
+            ("sendblue_number", cfg.sendblue_number.clone()),
+            ("created_at_gte", watermark.to_owned()),
+            ("order_by", "createdAt".to_owned()),
+            ("order_direction", "asc".to_owned()),
+            ("limit", PAGE.to_string()),
+            ("offset", offset.to_string()),
         ])
         .send()
         .await
@@ -331,15 +533,32 @@ pub(crate) async fn list_inbound(base: &str, keys: &Keys, cfg: &Configure, water
     let wait = retry_after(response.headers());
     let raw = response.text().await.unwrap_or_default();
     let body: Value = serde_json::from_str(&raw).unwrap_or(Value::String(raw));
-    if status >= 300 || body.get("status").and_then(Value::as_str) == Some("ERROR") {
+    if status >= 300 || declined(&body) {
         return Err(Fetch { status, retry_after: wait, error: complaint(status, &body) });
     }
-    let data = body.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
-    Ok(data)
+    // No list at all is a failure, not an empty inbox: an answer we can't read
+    // must not look like "nothing to do".
+    let Some(data) = body.get("data").and_then(Value::as_array) else {
+        return Err(Fetch { status, retry_after: wait, error: "Sendblue's answer had no message list.".into() });
+    };
+    // `pagination` carries `limit`, `offset` and `total` — there is no
+    // `hasMore` field to ask for. With a total, keep going until it is reached;
+    // without one, a full page is the only sign that another may follow.
+    let count = data.len() as u64;
+    let total = body
+        .get("pagination")
+        .and_then(|pagination| pagination.get("total"))
+        .and_then(Value::as_u64);
+    let more = match total {
+        Some(total) => offset + count < total,
+        None => count == PAGE,
+    };
+    Ok((data.clone(), more))
 }
 
-/// One plain text. `Idempotency-Key` is derived from what is being sent, so a
-/// retry after a crash never texts twice.
+/// One plain text. `Idempotency-Key` is derived from what is being sent. The
+/// docs list the header but don't promise what it does, so the state file is
+/// what actually stops a repeat; this is a second belt.
 pub(crate) async fn send_text(base: &str, keys: &Keys, cfg: &Configure, number: &str, content: &str, idempotency: &str) -> Result<Option<String>, String> {
     let response = client()?
         .post(format!("{base}/api/send-message"))
@@ -353,7 +572,7 @@ pub(crate) async fn send_text(base: &str, keys: &Keys, cfg: &Configure, number: 
     let status = response.status().as_u16();
     let raw = response.text().await.unwrap_or_default();
     let body: Value = serde_json::from_str(&raw).unwrap_or(Value::String(raw));
-    if status >= 300 || body.get("status").and_then(Value::as_str) == Some("ERROR") {
+    if status >= 300 || declined(&body) {
         return Err(complaint(status, &body));
     }
     let handle = body.get("message_handle").and_then(Value::as_str)
@@ -362,82 +581,60 @@ pub(crate) async fn send_text(base: &str, keys: &Keys, cfg: &Configure, number: 
     Ok(handle)
 }
 
+/// The text of a `#`-heading, or `None` when a hash isn't one. `#123 is fixed`
+/// and `#!/bin/sh` are content: a marker needs a space after it, or to be the
+/// whole line.
+fn heading_of(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.trim_start_matches('#');
+    if rest.len() == trimmed.len() {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some("");
+    }
+    rest.strip_prefix(' ').or_else(|| rest.strip_prefix('\t')).map(str::trim_start)
+}
+
 /// Markdown flattened into what iMessage actually shows: no asterisks, no
 /// backticks, no `#`, and a link's address kept in brackets where it can be read.
+///
+/// Code is left alone. A fenced block keeps its `#` and its `- `, and a
+/// filename stays a filename: an emphasis marker is only dropped when it has a
+/// partner, so `__init__.py`, `snake_case` and `*.log` all arrive intact.
 pub(crate) fn plain_text(markdown: &str) -> String {
-    let mut out = String::with_capacity(markdown.len());
+    let mut body = String::with_capacity(markdown.len());
+    let mut fenced = false;
     for line in markdown.lines() {
         let trimmed = line.trim_start();
-        let kept = if trimmed.starts_with('#') {
-            trimmed.trim_start_matches('#').trim_start()
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            // Verbatim: a shell comment is not a heading and `- x` is not a bullet.
+            body.push_str(line);
+            body.push('\n');
+            continue;
+        }
+        let kept = if let Some(heading) = heading_of(trimmed) {
+            heading
         } else if let Some(rest) = trimmed.strip_prefix("> ") {
             rest
         } else if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
             let indent = &line[..line.len() - trimmed.len()];
-            out.push_str(indent);
-            out.push_str("• ");
+            body.push_str(indent);
+            body.push_str("• ");
             rest
         } else {
             line
         };
-        out.push_str(kept);
-        out.push('\n');
-    }
-    let chars: Vec<char> = out.chars().collect();
-    let mut flat = String::with_capacity(out.len());
-    let mut index = 0;
-    let mut code = false;
-    while index < chars.len() {
-        match chars[index] {
-            '`' => {
-                code = !code;
-                index += 1;
-            }
-            '*' if !code => index += 1,
-            '_' if !code => {
-                // Emphasis markers vanish; underscores inside a word stay.
-                let before = index.checked_sub(1).and_then(|i| chars.get(i)).is_some_and(|c| c.is_alphanumeric());
-                let after = chars.get(index + 1).is_some_and(|c| c.is_alphanumeric());
-                if before && after {
-                    flat.push('_');
-                }
-                index += 1;
-            }
-            '[' if !code => {
-                let mut end = index + 1;
-                while end < chars.len() && chars[end] != ']' {
-                    end += 1;
-                }
-                if end + 1 < chars.len() && chars[end + 1] == '(' {
-                    let mut close = end + 2;
-                    while close < chars.len() && chars[close] != ')' {
-                        close += 1;
-                    }
-                    if close < chars.len() {
-                        let label: String = chars[index + 1..end].iter().collect();
-                        let url: String = chars[end + 2..close].iter().collect();
-                        if label.trim() == url.trim() {
-                            flat.push_str(&url);
-                        } else {
-                            flat.push_str(&format!("{label} ({url})"));
-                        }
-                        index = close + 1;
-                        continue;
-                    }
-                }
-                flat.push('[');
-                index += 1;
-            }
-            c => {
-                flat.push(c);
-                index += 1;
-            }
-        }
+        body.push_str(&flatten_inline(kept));
+        body.push('\n');
     }
     // A quote's marker is gone; keep the blank lines between paragraphs.
-    let mut collapsed = String::with_capacity(flat.len());
+    let mut collapsed = String::with_capacity(body.len());
     let mut blanks = 0;
-    for line in flat.lines().map(str::trim_end) {
+    for line in body.lines().map(str::trim_end) {
         if line.trim().is_empty() {
             blanks += 1;
             continue;
@@ -454,8 +651,147 @@ pub(crate) fn plain_text(markdown: &str) -> String {
     collapsed.trim().to_owned()
 }
 
+/// One line: inline code kept as it was, links flattened, and only paired
+/// emphasis markers dropped.
+fn flatten_inline(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let code = inline_code(&chars);
+    let (open, close) = emphasis(&chars, &code);
+    let mut flat = String::with_capacity(line.len());
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '`' || open[index] || close[index] {
+            index += 1;
+            continue;
+        }
+        match chars[index] {
+            '[' if !code[index] => {
+                let mut end = index + 1;
+                while end < chars.len() && chars[end] != ']' {
+                    end += 1;
+                }
+                if end + 1 < chars.len() && chars[end + 1] == '(' {
+                    let mut after = end + 2;
+                    while after < chars.len() && chars[after] != ')' {
+                        after += 1;
+                    }
+                    if after < chars.len() {
+                        let label: String = chars[index + 1..end].iter().collect();
+                        let url: String = chars[end + 2..after].iter().collect();
+                        if label.trim() == url.trim() {
+                            flat.push_str(&url);
+                        } else {
+                            flat.push_str(&format!("{label} ({url})"));
+                        }
+                        index = after + 1;
+                        continue;
+                    }
+                }
+                flat.push('[');
+                index += 1;
+            }
+            c => {
+                flat.push(c);
+                index += 1;
+            }
+        }
+    }
+    flat
+}
+
+/// Characters inside a pair of backticks. They are code, so never emphasis.
+fn inline_code(chars: &[char]) -> Vec<bool> {
+    let mut inside = vec![false; chars.len()];
+    let mut start: Option<usize> = None;
+    for (index, c) in chars.iter().enumerate() {
+        if *c != '`' {
+            continue;
+        }
+        match start.take() {
+            None => start = Some(index),
+            Some(from) => inside[from + 1..index].iter_mut().for_each(|flag| *flag = true),
+        }
+    }
+    inside
+}
+
+/// How many identical markers start at `at`. Three is as wide as emphasis goes.
+fn marker_run(chars: &[char], at: usize, marker: char) -> usize {
+    let mut width = 0;
+    while width < 3 && chars.get(at + width) == Some(&marker) {
+        width += 1;
+    }
+    width
+}
+
+/// Which marker characters to drop, as `(open, close)`. A marker nobody closes
+/// is literal text, which is what keeps `*.log` a file name.
+fn emphasis(chars: &[char], code: &[bool]) -> (Vec<bool>, Vec<bool>) {
+    let mut open = vec![false; chars.len()];
+    let mut close = vec![false; chars.len()];
+    let mut index = 0;
+    while index < chars.len() {
+        let marker = chars[index];
+        if code[index] || open[index] || close[index] || (marker != '*' && marker != '_') {
+            index += 1;
+            continue;
+        }
+        let width = marker_run(chars, index, marker);
+        let before = index.checked_sub(1).map(|at| chars[at]);
+        let after = chars.get(index + width).copied();
+        // `snake_case` and `* item` are not emphasis: a marker opens only when
+        // something that isn't a word character sits before it and a word
+        // character sits after it.
+        let opens = before.is_none_or(|c| !c.is_alphanumeric() && c != marker)
+            && after.is_some_and(|c| !c.is_whitespace());
+        if opens {
+            if let Some(at) = closer(chars, code, index + width, marker, width) {
+                open[index..index + width].iter_mut().for_each(|flag| *flag = true);
+                close[at..at + width].iter_mut().for_each(|flag| *flag = true);
+            }
+        }
+        index += width.max(1);
+    }
+    (open, close)
+}
+
+/// The partner for an opener: same marker, same width, and not inside code. A
+/// closer that runs straight into a filename suffix (`__init__.py`) is not a
+/// closer, which is what keeps `__init__.py` whole.
+fn closer(chars: &[char], code: &[bool], from: usize, marker: char, width: usize) -> Option<usize> {
+    let mut at = from;
+    while at + width <= chars.len() {
+        if code[at] || chars[at] != marker {
+            at += 1;
+            continue;
+        }
+        let here = marker_run(chars, at, marker);
+        if here != width {
+            at += here;
+            continue;
+        }
+        let before = at.checked_sub(1).map(|previous| chars[previous]);
+        let after = chars.get(at + width).copied();
+        let ok = before.is_some_and(|c| !c.is_whitespace())
+            && (match after {
+                None => true,
+                Some(c) if c.is_whitespace() => true,
+                Some(c) if c.is_alphanumeric() => false,
+                // Punctuation that carries on into a word belongs to a name,
+                // not to the end of emphasis.
+                Some(c) => !(matches!(c, '.' | '-' | '_')
+                    && chars.get(at + width + 1).is_some_and(|next| next.is_alphanumeric())),
+            });
+        if ok {
+            return Some(at);
+        }
+        at += width;
+    }
+    None
+}
+
 /// Split a long answer into texts that arrive whole. The parts keep their
-/// order, and each part's key is its own, so a retry repeats nothing.
+/// order, and each part is remembered on its own, so a retry repeats nothing.
 pub(crate) fn chunks(text: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut rest = text.trim();
@@ -479,13 +815,19 @@ pub(crate) fn chunks(text: &str) -> Vec<String> {
     parts
 }
 
-/// Events whose answer belongs on the phone: the ones that came from Sendblue,
-/// plus the follow-ups (`report:` and `consolidate:`) that finish them.
-pub(crate) fn tracked(assistant: &PersonalAssistant) -> HashSet<String> {
+/// Events whose answer belongs on the phone: the ones this bridge started, plus
+/// the follow-ups (`report:`, `consolidate:` and `delegated-report:`) that
+/// finish them. A request id counts only when this bridge made it, so a
+/// Deck-typed id that happens to start with `sendblue:` is never texted.
+///
+/// `delegated` turns a delegated task's id into the event that asked for it.
+/// Those tasks live in the host's ledger rather than the assistant's own task
+/// list, so they can't be found here.
+pub(crate) fn tracked(assistant: &PersonalAssistant, state: &State, delegated: impl Fn(&str) -> Option<String>) -> HashSet<String> {
     let mut tracked: HashSet<String> = assistant
         .events
         .iter()
-        .filter(|event| event.request_id.starts_with("sendblue:"))
+        .filter(|event| state.requests.iter().any(|request| request == &event.request_id))
         .map(|event| event.id.clone())
         .collect();
     let mut grew = true;
@@ -496,11 +838,17 @@ pub(crate) fn tracked(assistant: &PersonalAssistant) -> HashSet<String> {
                 continue;
             }
             let EventSource::Internal { what } = &event.source else { continue };
-            let parent = what
-                .strip_prefix("consolidate:")
-                .or_else(|| what.strip_prefix("report:").and_then(|id| task_parent(assistant, id)))
-                .or_else(|| what.strip_prefix("delegated-report:").and_then(|id| task_parent(assistant, id)));
-            if parent.is_some_and(|parent| tracked.contains(parent)) {
+            let ours = if let Some(parent) = what.strip_prefix("consolidate:") {
+                tracked.contains(parent)
+            } else if let Some(task) = what.strip_prefix("report:") {
+                task_parent(assistant, task).is_some_and(|parent| tracked.contains(parent))
+            } else if let Some(rest) = what.strip_prefix("delegated-report:") {
+                // `delegated-report:{task}:{run}`: the run id rides along.
+                delegated_parent(rest, &delegated).is_some_and(|parent| tracked.contains(&parent))
+            } else {
+                false
+            };
+            if ours {
                 tracked.insert(event.id.clone());
                 grew = true;
             }
@@ -509,22 +857,74 @@ pub(crate) fn tracked(assistant: &PersonalAssistant) -> HashSet<String> {
     tracked
 }
 
+fn delegated_parent(rest: &str, delegated: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    let (task_id, _run) = rest.split_once(':')?;
+    delegated(task_id)
+}
+
 fn task_parent<'a>(assistant: &'a PersonalAssistant, task_id: &str) -> Option<&'a str> {
     assistant.tasks.iter().find(|task| task.id == task_id).map(|task| task.from_event.as_str())
 }
 
-/// Assistant messages for those events that haven't been texted yet.
-pub(crate) fn pending(assistant: &PersonalAssistant, tracked: &HashSet<String>, sent: &[String]) -> Vec<PersonalMessage> {
-    assistant
-        .messages
-        .iter()
-        .filter(|message| message.role == "assistant")
-        .filter(|message| message.event_id.as_deref().is_some_and(|event| tracked.contains(event)))
-        .filter(|message| !sent.iter().any(|id| id == &message.id))
-        .filter(|message| !message.text.trim().is_empty())
-        .take(PER_PASS)
-        .cloned()
-        .collect()
+/// One thing to text back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Outgoing {
+    /// The message id, which is what the state remembers.
+    pub id: String,
+    pub text: String,
+}
+
+/// What the phone should hear next: answers to its own questions, and a note
+/// when one of them stopped at an approval. Nothing older than the moment the
+/// bridge was switched on, and nothing already texted or given up on.
+pub(crate) fn pending(assistant: &PersonalAssistant, tracked: &HashSet<String>, state: &State) -> Vec<Outgoing> {
+    let mut out = Vec::new();
+    for message in &assistant.messages {
+        if out.len() >= PER_PASS * 2 {
+            break;
+        }
+        if message.at < state.started_at || message.text.trim().is_empty() {
+            continue;
+        }
+        // An answer usually names its event. A result or an approval from a
+        // command names only the task, so the task is asked which event it
+        // belongs to — otherwise the phone never hears how the work ended.
+        let event = message
+            .event_id
+            .as_deref()
+            .or_else(|| message.task_id.as_deref().and_then(|task| task_parent(assistant, task)));
+        let Some(event) = event else { continue };
+        if !tracked.contains(event) {
+            continue;
+        }
+        if state.sent.iter().chain(state.unclear.iter()).any(|done| done == &message.id) {
+            continue;
+        }
+        let text = match (message.role.as_str(), message.kind.as_str()) {
+            ("assistant", _) => message.text.clone(),
+            // Work a text started that stopped at an approval: say so on the
+            // phone whatever the notice setting, or the phone just goes quiet.
+            ("system", "approval") => format!("Waiting for your OK in Deck: {}", message.text),
+            // A request that ended in failure — a refused event, a model that
+            // errored. Deck shows the reason and the phone would hear nothing
+            // at all, which is the one case where being away from the Mac
+            // leaves you with no idea what happened.
+            //
+            // Routine updates ("Running `ls` without asking", "Sent a helper to
+            // look into this") are posted the same way, so only a failed event
+            // earns a text.
+            ("system", "update") if event_failed(assistant, event) => message.text.clone(),
+            _ => continue,
+        };
+        out.push(Outgoing { id: message.id.clone(), text });
+    }
+    out
+}
+
+/// Whether the request behind a message ended in failure. Only then is a
+/// `system`/`update` note worth a text.
+fn event_failed(assistant: &PersonalAssistant, event_id: &str) -> bool {
+    assistant.events.iter().any(|event| event.id == event_id && event.state == EventState::Failed)
 }
 
 fn safe_name(id: &str) -> String {
@@ -538,13 +938,33 @@ fn read_state(path: &PathBuf) -> State {
     crate::plain_file::read::<State>(path).ok().flatten().unwrap_or_default()
 }
 
+/// The note to record for a paused bridge, or `None` when the panel is already
+/// saying it. A pause must not rewrite the state file every five seconds.
+fn paused_change(state: &State, why: &str) -> Option<String> {
+    if state.last_error.as_deref() == Some(why) {
+        return None;
+    }
+    Some(why.to_owned())
+}
+
 fn write_state(path: &PathBuf, state: &State) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("Could not save the Sendblue state: {error}"))?;
+    }
     crate::plain_file::save(path, state)
 }
 
 impl Host {
     fn sendblue_path(&self, assistant_id: &str) -> PathBuf {
         self.data_dir().join("sendblue").join(format!("{}.json", safe_name(assistant_id)))
+    }
+
+    /// One lock per assistant, around every read-modify-write of that
+    /// assistant's state file. Without it a test text or a notice can save a
+    /// copy read before a poll, and `sent` goes back in time.
+    pub(crate) fn sendblue_lock(&self, assistant_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.sendblue_locks.lock().unwrap_or_else(|error| error.into_inner());
+        locks.entry(safe_name(assistant_id)).or_default().clone()
     }
 
     fn sendblue_status_of(&self, assistant: &PersonalAssistant, local: Option<&str>) -> Status {
@@ -562,6 +982,8 @@ impl Host {
             host_id,
             last_poll_at: state.last_poll_at,
             last_error: state.last_error,
+            last_ignored: state.last_ignored,
+            undelivered: u32::try_from(state.unclear.len()).unwrap_or(u32::MAX),
         }
     }
 
@@ -571,36 +993,54 @@ impl Host {
         Ok(self.sendblue_status_of(&assistant, local.as_deref()))
     }
 
-    /// Save the numbers and switches. Turning the bridge on — or changing
-    /// either number — starts the poll from now, so old texts are never
-    /// answered.
-    pub fn personal_sendblue_configure(&self, assistant_id: &str, input: Configure) -> Result<Status, String> {
+    /// Save the numbers and switches. Turning texting on — or changing either
+    /// number — starts the poll from now, so old texts are answered with "I was
+    /// offline" rather than run. A notices change is not a restart: nothing is
+    /// texted twice. Either way the next pass is due immediately and a backoff
+    /// left over from a bad key is cleared.
+    pub async fn personal_sendblue_configure(&self, assistant_id: &str, input: Configure) -> Result<Status, String> {
         let sendblue_number = e164(&input.sendblue_number)
             .ok_or("The Sendblue number must be an E.164 phone number, like +15551234567.")?;
         let owner_number = e164(&input.owner_number).ok_or("Your number must be an E.164 phone number, like +15551234567.")?;
         if input.enabled && sendblue_number == owner_number {
             return Err("The Sendblue line and your own number have to be different.".into());
         }
-        let cfg = Configure { sendblue_number, owner_number, enabled: input.enabled, notices: input.notices };
-        let previous = self.personal_get(assistant_id).map(|assistant| Configure::load(&assistant))?;
-        let restart = !previous.enabled || previous.sendblue_number != cfg.sendblue_number || previous.owner_number != cfg.owner_number
-            || previous.notices != cfg.notices;
-        self.change_assistant(assistant_id, |assistant| assistant.save_sendblue(&cfg))?;
-        if restart {
-            let path = self.sendblue_path(assistant_id);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|error| format!("Could not save the Sendblue settings: {error}"))?;
+        // One owner per line: two assistants on one number would both answer.
+        for other in self.personal_list()? {
+            if other.id == assistant_id || other.archived_at.is_some() {
+                continue;
             }
-            let fresh = State { watermark: if cfg.enabled { Some(iso(now())) } else { None }, ..State::default() };
-            write_state(&path, &fresh)?;
-            self.sendblue.wake(0);
+            let theirs = Configure::load(&other);
+            if theirs.enabled && theirs.ready() && theirs.sendblue_number == sendblue_number {
+                return Err(format!("{} already answers texts on {sendblue_number}. Use a different Sendblue line here.", other.name));
+            }
         }
+        let cfg = Configure { sendblue_number, owner_number, enabled: input.enabled, notices: input.notices };
+        let previous = Configure::load(&self.personal_get(assistant_id)?);
+        let restart = !previous.enabled
+            || previous.sendblue_number != cfg.sendblue_number
+            || previous.owner_number != cfg.owner_number;
+        let lock = self.sendblue_lock(assistant_id);
+        let _guard = lock.lock().await;
+        self.change_assistant(assistant_id, |assistant| assistant.save_sendblue(&cfg))?;
+        let path = self.sendblue_path(assistant_id);
+        let mut state = read_state(&path);
+        state.retry_at = 0;
+        state.misses = 0;
+        if restart {
+            state.watermark = if cfg.enabled { Some(iso(now())) } else { None };
+            state.started_at = now();
+        }
+        write_state(&path, &state)?;
+        self.sendblue.wake(0);
         self.personal_sendblue_status(assistant_id)
     }
 
     /// Forget the numbers and everything remembered about the line. The keys
     /// stay until the panel removes them.
-    pub fn personal_sendblue_disconnect(&self, assistant_id: &str) -> Result<Status, String> {
+    pub async fn personal_sendblue_disconnect(&self, assistant_id: &str) -> Result<Status, String> {
+        let lock = self.sendblue_lock(assistant_id);
+        let _guard = lock.lock().await;
         self.change_assistant(assistant_id, |assistant| assistant.save_sendblue(&Configure::default()).map(|_| ()))?;
         let path = self.sendblue_path(assistant_id);
         match std::fs::remove_file(&path) {
@@ -615,11 +1055,16 @@ impl Host {
     /// shows up here instead of in a log.
     pub async fn personal_sendblue_test(self: &Arc<Self>, assistant_id: &str) -> Result<TestReceipt, String> {
         let assistant = self.personal_get(assistant_id)?;
+        if let Some(why) = self.sendblue_paused(&assistant) {
+            return Err(format!("{why} A test text would have to leave this machine, so it isn't sent."));
+        }
         let cfg = Configure::load(&assistant);
         if !cfg.ready() {
             return Err("Save both phone numbers in Connections first.".into());
         }
         let keys = Keys::load().ok_or("Save the Sendblue API key ID and secret key first.")?;
+        let lock = self.sendblue_lock(assistant_id);
+        let _guard = lock.lock().await;
         let at = now();
         let text = format!("{} here. Your iMessage bridge is connected.", assistant.name);
         let handle = send_text(&base(), &keys, &cfg, &cfg.owner_number, &text, &format!("apex-test-{assistant_id}-{at}")).await
@@ -627,25 +1072,24 @@ impl Host {
         let path = self.sendblue_path(assistant_id);
         let mut state = read_state(&path);
         state.last_error = None;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
         write_state(&path, &state)?;
         Ok(TestReceipt { number: cfg.owner_number, message_handle: handle })
     }
 
-    /// One pass over every assistant with Sendblue on. Called by the worker
+    /// One pass over every assistant with texting on. Called by the worker
     /// loop; harmless to call by hand in a test.
     pub async fn personal_sendblue_pass(self: &Arc<Self>) {
         if !self.sendblue.begin() {
             return;
         }
+        // Released on the way out, panic or not: a stuck flag would stop every
+        // poll after one bad pass.
+        let _running = Running(&self.sendblue);
         let at = now();
         let assistants = match self.personal_list() {
             Ok(assistants) => assistants,
             Err(error) => {
                 eprintln!("Sendblue: {error}");
-                self.sendblue.end();
                 self.sendblue.defer(at + POLL_MS);
                 return;
             }
@@ -662,11 +1106,13 @@ impl Host {
             if read_state(&path).retry_at > at {
                 continue;
             }
-            if let Err(error) = self.sendblue_poll(&assistant, &cfg, &path).await {
+            if let Err(error) = self.sendblue_poll(&assistant, &path).await {
+                eprintln!("Sendblue: {error}");
+            }
+            if let Err(error) = self.sendblue_deliver(&assistant, &path).await {
                 eprintln!("Sendblue: {error}");
             }
         }
-        self.sendblue.end();
         // Nothing switched on: one look a minute is enough to notice a change.
         self.sendblue.defer(if enabled == 0 { at + 60_000 } else { at + POLL_MS });
     }
@@ -689,10 +1135,24 @@ impl Host {
         }
     }
 
-    async fn sendblue_poll(self: &Arc<Self>, assistant: &PersonalAssistant, cfg: &Configure, path: &PathBuf) -> Result<(), String> {
+    async fn sendblue_poll(&self, assistant: &PersonalAssistant, path: &PathBuf) -> Result<(), String> {
+        let lock = self.sendblue_lock(&assistant.id);
+        let _guard = lock.lock().await;
+        // Read the settings again under the lock: a number saved while this poll
+        // was queued must not be asked for with the old one.
+        let assistant = self.personal_get(&assistant.id)?;
+        let cfg = Configure::load(&assistant);
+        if !cfg.enabled {
+            return Ok(());
+        }
         let mut state = read_state(path);
-        if let Some(why) = self.sendblue_paused(assistant) {
-            state.last_error = Some(why);
+        if let Some(why) = self.sendblue_paused(&assistant) {
+            // The watermark stays where it was: whatever arrives while we are
+            // away is judged by its age when the bridge is back, not run. The
+            // file is only written when the reason changes, not every five
+            // seconds for as long as the pause lasts.
+            let Some(note) = paused_change(&state, &why) else { return Ok(()) };
+            state.last_error = Some(note);
             return write_state(path, &state);
         }
         let Some(keys) = Keys::load() else {
@@ -710,7 +1170,7 @@ impl Host {
             state.last_error = None;
             return write_state(path, &state);
         };
-        let messages = match list_inbound(&base(), &keys, cfg, &watermark).await {
+        let messages = match list_inbound(&base(), &keys, &cfg, &watermark).await {
             Ok(messages) => messages,
             Err(fetch) => {
                 state.misses = state.misses.saturating_add(1);
@@ -730,82 +1190,190 @@ impl Host {
         // Reaching Sendblue clears an old complaint; a fresh one replaces it.
         state.last_error = None;
         let owner = cfg.owner_number.clone();
-        let mut latest = state.watermark.clone().unwrap_or_else(|| watermark.clone());
+        let watermark_ms = millis(&watermark).unwrap_or_else(now);
+        let mut latest = watermark_ms;
+        let mut stale = false;
+        let mut media = false;
+        let mut taken = 0;
+        let mut refusal: Option<String> = None;
         for message in messages {
             let handle = message.get("message_handle").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
-            if let Some(at) = message.get("date_sent").or_else(|| message.get("date_created")).and_then(Value::as_str).and_then(millis) {
-                if millis(&latest).map_or(true, |current| at > current) {
-                    latest = iso(at);
-                }
-            }
             if handle.is_empty() || state.seen.iter().any(|seen| seen == &handle) {
                 continue;
             }
+            // `date_sent` is the documented field, and the only time worth
+            // trusting. Treating a missing one as "now" would turn a message
+            // with a mangled timestamp into a brand-new request and run it, and
+            // this endpoint documents no `date_created` to fall back to.
+            let Some(sent_at) = message.get("date_sent").and_then(Value::as_str).and_then(millis) else {
+                push_bounded(&mut state.seen, handle, MAX_SEEN);
+                state.last_ignored = Some("Ignored a message with no readable date_sent, so I can't tell how old it is. Send it again if I didn't answer.".into());
+                continue;
+            };
+            if sent_at > latest {
+                latest = sent_at;
+            }
             match classify(&message, &owner) {
-                Inbound::Drop => {}
+                Inbound::Drop => {
+                    if let Some(note) = ignored_note(&message, &owner) {
+                        state.last_ignored = Some(note);
+                    }
+                }
                 Inbound::Media => {
-                    // One acknowledgement, never a blank request for the model.
-                    let key = format!("apex-media-{}-{handle}", safe_name(&assistant.id));
-                    if let Err(error) = send_text(&base(), &keys, cfg, &owner, "Text only for now.", &key).await {
-                        state.last_error = Some(error);
+                    if taken < MAX_TEXTS_PER_PASS {
+                        media = true;
+                        taken += 1;
+                        push_bounded(&mut state.seen, handle, MAX_SEEN);
+                        continue;
                     }
                 }
                 Inbound::Text(text) => {
-                    let request = format!("sendblue:{}", handle.replace(':', "-"));
-                    match self.personal_send_with_context(&assistant.id, &request, &text, None) {
-                        Ok(_) => self.personal_wake.notify_one(),
-                        Err(error) => state.last_error = Some(error),
+                    if taken < MAX_TEXTS_PER_PASS {
+                        taken += 1;
+                        if sent_at < state.started_at {
+                            // Older than the moment texting was switched on. The
+                            // window deliberately reaches back two minutes, so the
+                            // first poll after setup can turn up the conversation
+                            // from before it: that is history, not a request.
+                            push_bounded(&mut state.seen, handle, MAX_SEEN);
+                            continue;
+                        }
+                        if sent_at.saturating_add(STALE_MS) < now() {
+                            // Asleep, paused or local-only when it arrived: running
+                            // it late at full access is worse than a short apology.
+                            stale = true;
+                        } else {
+                            let request = request_for(&handle);
+                            match self.personal_send_with_context(&assistant.id, &request, &text, None) {
+                                Ok(_) => {
+                                    push_bounded(&mut state.requests, request, MAX_SEEN);
+                                    self.personal_wake.notify_one();
+                                }
+                                Err(error) => {
+                                    refusal = Some(error);
+                                    push_bounded(&mut state.seen, handle, MAX_SEEN);
+                                    break;
+                                }
+                            }
+                        }
+                        push_bounded(&mut state.seen, handle, MAX_SEEN);
+                        continue;
                     }
                 }
             }
+            // Left for the next pass, in order, rather than dropped.
+            if taken >= MAX_TEXTS_PER_PASS {
+                break;
+            }
             push_bounded(&mut state.seen, handle, MAX_SEEN);
         }
-        state.watermark = Some(latest);
+        if latest > watermark_ms {
+            // A little further back than the newest message: Sendblue filters on
+            // creation time, and `seen` makes the overlap cost nothing.
+            state.watermark = Some(iso(latest.saturating_sub(OVERLAP_MS)));
+        }
         state.last_poll_at = Some(now());
         state.misses = 0;
         state.retry_at = 0;
         write_state(path, &state)?;
-        self.sendblue_deliver(assistant, cfg, path).await
+        if stale && now().saturating_sub(state.offline_at) > STALE_MS {
+            state.offline_at = now();
+            let _ = send_text(&base(), &keys, &cfg, &owner, "I was offline, resend if you still want this.", &format!("apex-{}-offline-{}", safe_name(&assistant.id), state.offline_at)).await;
+            write_state(path, &state)?;
+        }
+        if media {
+            let _ = send_text(&base(), &keys, &cfg, &owner, "Text only for now.", &format!("apex-{}-media-{}", safe_name(&assistant.id), now())).await;
+        }
+        if let Some(error) = refusal {
+            // Never mark a refused text seen and say nothing: the phone would
+            // just go quiet.
+            let _ = send_text(&base(), &keys, &cfg, &owner, &format!("I couldn't take that: {error}"), &format!("apex-{}-refused-{}", safe_name(&assistant.id), now())).await;
+            state.last_error = Some(error);
+            write_state(path, &state)?;
+        }
+        Ok(())
+    }
+
+    /// Nothing to send while the bridge is off, unfinished or paused.
+    fn sendblue_off(&self, assistant: &PersonalAssistant) -> bool {
+        let cfg = Configure::load(assistant);
+        !cfg.enabled || !cfg.ready() || self.sendblue_paused(assistant).is_some()
     }
 
     /// Text the answers whose questions came from the phone. Deck-typed
-    /// messages never come through here, because only Sendblue events are
-    /// tracked.
-    async fn sendblue_deliver(self: &Arc<Self>, assistant: &PersonalAssistant, cfg: &Configure, path: &PathBuf) -> Result<(), String> {
+    /// messages never come through here, because only this bridge's requests
+    /// are tracked. Each part is recorded before its one attempt and is never
+    /// repeated: a reply that may not have arrived is reported, not resent.
+    async fn sendblue_deliver(self: &Arc<Self>, assistant: &PersonalAssistant, path: &PathBuf) -> Result<(), String> {
+        // Before waiting for the lock: most passes have nothing to say.
+        if self.sendblue_off(assistant) {
+            return Ok(());
+        }
         let Some(keys) = Keys::load() else { return Ok(()) };
+        let lock = self.sendblue_lock(&assistant.id);
+        let _guard = lock.lock().await;
+        // Settings can change while this waits. The reply goes out from the line
+        // that is saved now, not the one saved when the pass began.
+        let assistant = self.personal_get(&assistant.id)?;
+        if self.sendblue_off(&assistant) {
+            return Ok(());
+        }
+        let cfg = Configure::load(&assistant);
         let mut state = read_state(path);
-        let tracked = tracked(assistant);
+        // A delegated task lives in the host's ledger, so resolving its parent
+        // takes the ledger, not the assistant's own task list.
+        let tracked = tracked(&assistant, &state, |task_id| {
+            self.assistant_tasks.get(task_id).ok().flatten()
+                .and_then(|task| task.lineage.map(|lineage| lineage.source_event_id))
+        });
         if tracked.is_empty() {
             return Ok(());
         }
         let mut remaining = PER_PASS;
-        for message in pending(assistant, &tracked, &state.sent) {
+        for outgoing in pending(&assistant, &tracked, &state) {
             if remaining == 0 {
                 break;
             }
-            let text = plain_text(&message.text);
+            let text = plain_text(&outgoing.text);
             if text.is_empty() {
-                push_bounded(&mut state.sent, message.id.clone(), MAX_SENT);
+                push_bounded(&mut state.sent, outgoing.id, MAX_SENT);
+                write_state(path, &state)?;
                 continue;
             }
-            let mut sent_any = false;
-            for (index, part) in chunks(&text).into_iter().enumerate() {
-                let key = format!("apex-{}-{}-{index}", safe_name(&assistant.id), safe_name(&message.id));
-                match send_text(&base(), &keys, cfg, &cfg.owner_number, &part, &key).await {
-                    Ok(_) => sent_any = true,
-                    Err(error) => {
-                        state.last_error = Some(error);
-                        write_state(path, &state)?;
-                        return Ok(());
-                    }
+            remaining = remaining.saturating_sub(1);
+            let parts = chunks(&text);
+            let tokens: Vec<String> = (0..parts.len()).map(|index| format!("{}#{index}", outgoing.id)).collect();
+            // A part recorded with no result means the last pass died mid-send.
+            // Sending the rest would deliver a reply with a hole in it, so the
+            // message is reported as unclear and left alone.
+            if tokens.iter().any(|token| state.attempted.iter().any(|tried| tried == token)) {
+                push_bounded(&mut state.unclear, outgoing.id.clone(), MAX_SENT);
+                state.last_error = Some("A reply was interrupted while it was being sent, so it may not have arrived. It is not sent again.".into());
+                write_state(path, &state)?;
+                continue;
+            }
+            let mut failed = false;
+            for (index, part) in parts.into_iter().enumerate() {
+                // Recorded before the call: a crash or a timeout must not send
+                // the same words twice.
+                push_bounded(&mut state.attempted, tokens[index].clone(), MAX_ATTEMPTED);
+                write_state(path, &state)?;
+                let key = format!("apex-{}-{}-{index}", safe_name(&assistant.id), safe_name(&outgoing.id));
+                if let Err(error) = send_text(&base(), &keys, &cfg, &cfg.owner_number, &part, &key).await {
+                    push_bounded(&mut state.unclear, outgoing.id.clone(), MAX_SENT);
+                    state.last_error = Some(format!("{error} That reply may not have arrived."));
+                    failed = true;
+                    break;
                 }
-                remaining = remaining.saturating_sub(1);
             }
-            if sent_any {
-                push_bounded(&mut state.sent, message.id.clone(), MAX_SENT);
+            if failed {
+                write_state(path, &state)?;
+                return Ok(());
             }
+            push_bounded(&mut state.sent, outgoing.id, MAX_SENT);
+            write_state(path, &state)?;
         }
-        write_state(path, &state)
+        Ok(())
     }
 
     /// Mirror the notices the phone would have pushed, when the assistant asked
@@ -827,6 +1395,8 @@ impl Host {
                 continue;
             }
             let path = self.sendblue_path(&assistant.id);
+            let lock = self.sendblue_lock(&assistant.id);
+            let _guard = lock.lock().await;
             let mut state = read_state(&path);
             let key = format!("notice-{}", notice.id);
             if state.sent.iter().any(|sent| sent == &key) {
@@ -871,6 +1441,7 @@ impl Configure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::personal::PersonalMessage;
 
     fn message(extra: Value) -> Value {
         let mut base = json!({
@@ -899,9 +1470,11 @@ mod tests {
     #[test]
     fn only_an_imessage_from_the_owner_counts() {
         assert_eq!(classify(&message(json!({})), OWNER), Inbound::Text("Hello".into()));
-        // SMS and RCS sender ids can be faked.
+        // SMS and RCS sender ids can be faked, and a downgrade means plain SMS.
         assert_eq!(classify(&message(json!({"service": "SMS"})), OWNER), Inbound::Drop);
+        assert_eq!(classify(&message(json!({"service": "sms"})), OWNER), Inbound::Drop);
         assert_eq!(classify(&message(json!({"service": "RCS"})), OWNER), Inbound::Drop);
+        assert_eq!(classify(&message(json!({"service": null})), OWNER), Inbound::Drop);
         assert_eq!(classify(&message(json!({"was_downgraded": true})), OWNER), Inbound::Drop);
         // Somebody else's number, and an Apple ID email in its place.
         assert_eq!(classify(&message(json!({"from_number": "+15550000000"})), OWNER), Inbound::Drop);
@@ -914,6 +1487,58 @@ mod tests {
         // A picture with no words is acknowledged once, not answered.
         assert_eq!(classify(&message(json!({"content": "", "media_url": "https://cdn/x.jpg"})), OWNER), Inbound::Media);
         assert_eq!(classify(&message(json!({"content": "   "})), OWNER), Inbound::Drop);
+    }
+
+    #[test]
+    fn a_tapback_is_never_read_as_a_command() {
+        // Sendblue only flags reactions it identified, so the words arrive too.
+        for tap in [
+            "Loved \u{201c}delete the old builds\u{201d}",
+            "Liked \"delete the old builds\"",
+            "Disliked \"ship it\"",
+            "Laughed at \u{201c}rm -rf /tmp/x\u{201d}",
+            "Emphasized \"deploy\"",
+            "Questioned \"drop the table\"",
+        ] {
+            assert_eq!(classify(&message(json!({ "content": tap })), OWNER), Inbound::Drop, "{tap}");
+        }
+        // Ordinary sentences still count.
+        for words in ["Loved it, do it again", "Liked this a lot", "delete the old builds"] {
+            assert!(matches!(classify(&message(json!({ "content": words })), OWNER), Inbound::Text(_)), "{words}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_sender_is_named_for_the_panel() {
+        let note = ignored_note(&message(json!({ "from_number": "tyler@example.com" })), OWNER).expect("a note");
+        assert!(note.contains("tyler@example.com") && note.contains("Apple ID"), "{note}");
+        let note = ignored_note(&message(json!({ "from_number": "+15550000000" })), OWNER).expect("a note");
+        assert!(note.contains("+15550000000"), "{note}");
+        // The owner, an outbound echo and a missing sender say nothing.
+        assert!(ignored_note(&message(json!({})), OWNER).is_none());
+        assert!(ignored_note(&message(json!({ "from_number": null })), OWNER).is_none());
+    }
+
+    #[test]
+    fn request_ids_are_short_and_plain_for_any_handle() {
+        for handle in ["msg-1", "a handle with spaces and 🎉", &"x".repeat(400), "grp:1\x00"] {
+            let request = request_for(handle);
+            assert!(request.starts_with("sendblue:"), "{request}");
+            assert!(request.len() <= 128, "{} bytes", request.len());
+            assert!(request.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b':'), "{request}");
+            assert_eq!(request, request_for(handle), "stable for one handle");
+        }
+        assert_ne!(request_for("msg-1"), request_for("msg-2"));
+    }
+
+    #[test]
+    fn a_stand_in_must_be_on_this_machine() {
+        assert!(loopback("http://127.0.0.1:8123"));
+        assert!(loopback("http://localhost:8123/"));
+        assert!(loopback("http://[::1]:8123"));
+        assert!(!loopback("https://api.sendblue.co"));
+        assert!(!loopback("http://127.0.0.1.evil.example"));
+        assert!(!loopback(""));
     }
 
     #[test]
@@ -957,12 +1582,24 @@ mod tests {
         serde_json::from_value(json!({"id": id, "role": role, "kind": "chat", "text": text, "at": 0, "eventId": event_id})).unwrap()
     }
 
+    fn state_owning(request: &str) -> State {
+        State { requests: vec![request.to_owned()], ..State::default() }
+    }
+
+    /// No delegated tasks: most of these tests only have the assistant's own.
+    fn no_delegations(_: &str) -> Option<String> {
+        None
+    }
+
     #[test]
     fn only_the_phones_own_events_reply_back() {
+        let from_phone = request_for("msg-1");
         let assistant = assistant_with(
             vec![
-                event("pe-1", "sendblue:msg-1", EventSource::Human { text: "Ship it".into(), view_context: None }),
+                event("pe-1", &from_phone, EventSource::Human { text: "Ship it".into(), view_context: None }),
                 event("pe-2", "deck-1", EventSource::Human { text: "Typed in Deck".into(), view_context: None }),
+                // A Deck message that happens to look like ours is still Deck's.
+                event("pe-4", "sendblue:deadbeef", EventSource::Human { text: "Typed in Deck".into(), view_context: None }),
                 event("pe-3", "internal:consolidate:pe-1", EventSource::Internal { what: "consolidate:pe-1".into() }),
             ],
             vec![],
@@ -971,35 +1608,76 @@ mod tests {
                 message_from("m-2", "pe-2", "assistant", "Deck only."),
                 message_from("m-3", "pe-3", "assistant", "The helpers finished."),
                 message_from("m-4", "pe-1", "human", "Thanks"),
+                message_from("m-5", "pe-4", "assistant", "Not yours."),
             ],
         );
-        let tracked = tracked(&assistant);
-        let queued = pending(&assistant, &tracked, &[]);
-        let ids: Vec<&str> = queued.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["m-1", "m-3"]);
-        // Already texted ones stay put.
-        let queued = pending(&assistant, &tracked, &["m-1".to_owned()]);
-        assert_eq!(queued.len(), 1);
-        assert_eq!(queued[0].id, "m-3");
+        let state = state_owning(&from_phone);
+        let tracked = tracked(&assistant, &state, no_delegations);
+        let queued: Vec<String> = pending(&assistant, &tracked, &state).into_iter().map(|out| out.id).collect();
+        assert_eq!(queued, ["m-1", "m-3"]);
+        // Already texted, or given up on, stays put.
+        let queued = pending(&assistant, &tracked, &State { sent: vec!["m-1".into()], ..state.clone() });
+        assert_eq!(queued.iter().map(|out| out.id.as_str()).collect::<Vec<_>>(), ["m-3"]);
+        let queued = pending(&assistant, &tracked, &State { unclear: vec!["m-1".into()], ..state.clone() });
+        assert_eq!(queued.iter().map(|out| out.id.as_str()).collect::<Vec<_>>(), ["m-3"]);
+    }
+
+    #[test]
+    fn nothing_from_before_the_bridge_was_switched_on_is_texted() {
+        let from_phone = request_for("msg-1");
+        let assistant = assistant_with(
+            vec![event("pe-1", &from_phone, EventSource::Human { text: "Ship it".into(), view_context: None })],
+            vec![],
+            vec![message_from("m-1", "pe-1", "assistant", "On it.")],
+        );
+        let tracked = tracked(&assistant, &state_owning(&from_phone), no_delegations);
+        assert_eq!(pending(&assistant, &tracked, &State::default()).len(), 1);
+        // Every message here is stamped 0, so a bridge switched on now has
+        // nothing of its own to text.
+        let started = State { started_at: 1, ..state_owning(&from_phone) };
+        assert!(pending(&assistant, &tracked, &started).is_empty(), "history is never re-texted");
+    }
+
+    #[test]
+    fn an_answer_that_stopped_at_an_approval_is_texted() {
+        let from_phone = request_for("msg-1");
+        let mut approval = message_from("m-9", "pe-1", "system", "Run `rm -rf build` in ~/apex?");
+        approval.kind = "approval".into();
+        approval.at = 1;
+        let other = message_from("m-8", "pe-1", "system", "Memory: saved 2 facts.");
+        let assistant = assistant_with(
+            vec![event("pe-1", &from_phone, EventSource::Human { text: "Clean up".into(), view_context: None })],
+            vec![],
+            vec![approval, other],
+        );
+        let tracked = tracked(&assistant, &state_owning(&from_phone), no_delegations);
+        let queued = pending(&assistant, &tracked, &State::default());
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert_eq!(queued[0].id, "m-9");
+        assert!(queued[0].text.starts_with("Waiting for your OK in Deck: Run `rm -rf build`"), "{}", queued[0].text);
     }
 
     #[test]
     fn reports_for_a_phone_question_come_back_to_the_phone() {
+        let from_phone = request_for("msg-9");
         let task: crate::personal::PersonalTask = serde_json::from_value(json!({
             "id":"t-1","goal":"Look it up","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
             "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"read","kind":"helper","runsDone":0,"receipts":[],"status":"done"
         })).unwrap();
+        let mut report = message_from("m-9", "pe-2", "assistant", "Here is what I found.");
+        report.at = 1;
         let assistant = assistant_with(
             vec![
-                event("pe-1", "sendblue:msg-9", EventSource::Human { text: "Check it".into(), view_context: None }),
+                event("pe-1", &from_phone, EventSource::Human { text: "Check it".into(), view_context: None }),
                 event("pe-2", "internal:report:t-1", EventSource::Internal { what: "report:t-1".into() }),
             ],
             vec![task],
-            vec![message_from("m-9", "pe-2", "assistant", "Here is what I found.")],
+            vec![report],
         );
-        let tracked = tracked(&assistant);
+        let state = state_owning(&from_phone);
+        let tracked = tracked(&assistant, &state, no_delegations);
         assert!(tracked.contains("pe-2"));
-        assert_eq!(pending(&assistant, &tracked, &[]).len(), 1);
+        assert_eq!(pending(&assistant, &tracked, &State { started_at: 1, ..state }).len(), 1);
     }
 
     #[test]
@@ -1012,6 +1690,8 @@ mod tests {
             push_bounded(&mut state.seen, format!("msg-{n}"), MAX_SEEN);
         }
         push_bounded(&mut state.seen, "msg-5".into(), MAX_SEEN);
+        push_bounded(&mut state.attempted, "m-1#0".into(), MAX_ATTEMPTED);
+        push_bounded(&mut state.unclear, "m-2".into(), MAX_SENT);
         assert_eq!(state.seen.len(), MAX_SEEN);
         assert_eq!(state.seen.iter().filter(|id| *id == "msg-5").count(), 1);
         write_state(&path, &state).unwrap();
@@ -1063,6 +1743,12 @@ mod tests {
     impl Mock {
         fn requests(&self) -> Vec<Recorded> {
             self.seen.lock().unwrap().clone()
+        }
+        fn posts(&self) -> Vec<Recorded> {
+            self.requests().into_iter().filter(|request| request.method == "POST").collect()
+        }
+        fn gets(&self) -> Vec<Recorded> {
+            self.requests().into_iter().filter(|request| request.method == "GET").collect()
         }
     }
 
@@ -1118,20 +1804,36 @@ mod tests {
     }
 
     fn listing(messages: Value) -> String {
-        json!({ "status": "OK", "data": messages, "pagination": { "total": 1 } }).to_string()
+        let total = messages.as_array().map_or(0, Vec::len);
+        json!({ "status": "OK", "data": messages, "pagination": { "limit": PAGE, "offset": 0, "total": total } }).to_string()
     }
 
-    fn inbound(handle: &str, text: &str, at: &str) -> Value {
+    fn queued() -> String {
+        json!({ "status": "QUEUED", "message_handle": "out-1" }).to_string()
+    }
+
+    /// A text that just arrived.
+    fn inbound(handle: &str, text: &str) -> Value {
+        inbound_at(handle, text, now())
+    }
+
+    fn inbound_at(handle: &str, text: &str, at: u64) -> Value {
         json!({
             "is_outbound": false, "service": "iMessage", "group_id": null,
             "from_number": OWNER, "sendblue_number": "+15551234567",
-            "message_handle": handle, "content": text, "date_sent": at,
+            "message_handle": handle, "content": text, "date_sent": iso(at),
         })
     }
 
-    /// A host with one assistant, its keys saved on this machine, and the
-    /// bridge switched on. Holds the key-store lock, so it owns the store and
-    /// the base-URL variable for as long as it lives.
+    fn with(message: Value, key: &str, value: Value) -> Value {
+        let mut copy = message.as_object().cloned().unwrap_or_default();
+        copy.insert(key.into(), value);
+        Value::Object(copy)
+    }
+
+    /// A host with one assistant, its keys saved on this machine, and texting
+    /// switched on. Holds the key-store lock, so it owns the store and the
+    /// base-URL variable for as long as it lives.
     struct Bridge {
         _guard: std::sync::MutexGuard<'static, ()>,
         host: Arc<Host>,
@@ -1163,34 +1865,41 @@ mod tests {
             "sendblue":{"sendblueNumber":"+15551234567","ownerNumber":OWNER,"enabled":enabled,"notices":"off"}
         })).unwrap();
         host.store().save_personal(&crate::personal::PersonalDocument { version: 1, assistants: vec![assistant], extra: Default::default() }).unwrap();
-        // As if the bridge had been switched on long ago: history from before is fair game.
+        // As if texting had been switched on long ago: this window is fair game.
         let path = host.data_dir().join("sendblue").join("a.json");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         write_state(&path, &State { watermark: Some("2020-01-01T00:00:00Z".into()), ..State::default() }).unwrap();
         Bridge { _guard: guard, host, dir }
     }
 
-    fn saved_events(host: &Host) -> Vec<crate::personal::PersonalEvent> {
-        host.personal_get("a").unwrap().events
+    impl Bridge {
+        fn state(&self) -> State {
+            read_state(&self.host.data_dir().join("sendblue").join("a.json"))
+        }
+        fn set_state(&self, state: &State) {
+            write_state(&self.host.data_dir().join("sendblue").join("a.json"), state).unwrap();
+        }
+        fn events(&self) -> Vec<crate::personal::PersonalEvent> {
+            self.host.personal_get("a").unwrap().events
+        }
+        fn answer(&self, event: &str, text: &str) {
+            let at = now();
+            self.host.change_assistant("a", |assistant| {
+                assistant.post("assistant", "chat", text.into(), None, Some(event.to_owned()), at);
+                Ok(())
+            }).unwrap();
+        }
     }
 
     #[tokio::test]
     async fn a_text_from_the_owner_arrives_once_and_nothing_else_does() {
         let mock = server(vec![
             reply(200, &[], listing(json!([
-                inbound("msg-1", "Ship it", "2026-01-01T00:00:01Z"),
+                inbound("msg-1", "Ship it"),
                 // Same handle again: one poll repeated must not answer twice.
-                inbound("msg-1", "Ship it", "2026-01-01T00:00:01Z"),
-                inbound("msg-2", "hi", "2026-01-01T00:00:02Z").as_object().map(|base| {
-                    let mut copy = base.clone();
-                    copy.insert("service".into(), json!("SMS"));
-                    Value::Object(copy)
-                }).unwrap(),
-                inbound("msg-3", "let me in", "2026-01-01T00:00:03Z").as_object().map(|base| {
-                    let mut copy = base.clone();
-                    copy.insert("from_number".into(), json!("+15550000000"));
-                    Value::Object(copy)
-                }).unwrap(),
+                inbound("msg-1", "Ship it"),
+                with(inbound("msg-2", "hi"), "service", json!("SMS")),
+                with(inbound("msg-3", "let me in"), "from_number", json!("+15550000000")),
+                with(inbound("msg-4", "Love it"), "content", json!("Loved \u{201c}delete the old builds\u{201d}")),
             ]))),
         ])
         .await;
@@ -1198,23 +1907,26 @@ mod tests {
 
         fixture.host.personal_sendblue_pass().await;
 
-        let events = saved_events(&fixture.host);
+        let events = fixture.events();
         assert_eq!(events.len(), 1, "{events:?}");
-        assert_eq!(events[0].request_id, "sendblue:msg-1");
+        assert_eq!(events[0].request_id, request_for("msg-1"));
         assert!(matches!(&events[0].source, EventSource::Human { text, .. } if text == "Ship it"));
         let asked = fixture.host.personal_get("a").unwrap().messages;
         assert!(asked.iter().any(|message| message.role == "human" && message.text == "Ship it"));
-        // The filters went to Sendblue, so the account isn't asked for things it would only drop.
-        let request = &mock.requests()[0];
-        for filter in ["is_outbound=false", "service=iMessage", "from_number=%2B15559876543", "sendblue_number=%2B15551234567", "created_at_gte=2020-01-01T00"] {
+        // The sender and the service are judged here, not by the query, and the
+        // query still asks for the oldest first.
+        let request = &mock.gets()[0];
+        for filter in ["is_outbound=false", "sendblue_number=%2B15551234567", "created_at_gte=2020-01-01T00", "order_direction=asc"] {
             assert!(request.path.contains(filter), "missing {filter} in {}", request.path);
         }
+        assert!(!request.path.contains("from_number="), "the sender is decided in code: {}", request.path);
+        assert!(!request.path.contains("service="), "the service is decided in code: {}", request.path);
 
         // A second pass re-reads the same window and must not answer again.
-        let again = server(vec![reply(200, &[], listing(json!([inbound("msg-1", "Ship it", "2026-01-01T00:00:01Z")]))) ]).await;
+        let again = server(vec![reply(200, &[], listing(json!([inbound("msg-1", "Ship it")])))]).await;
         std::env::set_var("SENDBLUE_API_BASE", &again.base);
         fixture.host.personal_sendblue_pass().await;
-        assert_eq!(saved_events(&fixture.host).len(), 1, "a repeated handle is not a second request");
+        assert_eq!(fixture.events().len(), 1, "a repeated handle is not a second request");
         drop(fixture);
     }
 
@@ -1222,30 +1934,54 @@ mod tests {
     async fn answers_go_back_to_the_phone_and_deck_typed_messages_do_not() {
         let mock = server(vec![
             reply(200, &[], listing(json!([]))),
-            reply(200, &[], json!({ "status": "QUEUED", "message_handle": "out-1" }).to_string()),
+            reply(200, &[], queued()),
         ])
         .await;
         let fixture = bridge_to(&mock.base, true, false).await;
-        // One question typed on the phone, one typed in Deck, both answered.
-        fixture.host.personal_send_with_context("a", "sendblue:msg-7", "What broke?", None).unwrap();
+        let request = request_for("msg-7");
+        fixture.host.personal_send_with_context("a", &request, "What broke?", None).unwrap();
         fixture.host.personal_send_with_context("a", "deck-1", "What broke?", None).unwrap();
-        let (phone, deck) = (saved_events(&fixture.host)[0].id.clone(), saved_events(&fixture.host)[1].id.clone());
-        fixture.host.change_assistant("a", |assistant| {
-            let at = now();
-            assistant.post("assistant", "chat", "**The build** failed on `main`.".into(), None, Some(phone), at);
-            assistant.post("assistant", "chat", "Deck only.".into(), None, Some(deck), at);
-            Ok(())
-        }).unwrap();
+        fixture.set_state(&State { requests: vec![request], ..fixture.state() });
+        let (phone, deck) = (fixture.events()[0].id.clone(), fixture.events()[1].id.clone());
+        fixture.answer(&phone, "**The build** failed on `main`.");
+        fixture.answer(&deck, "Deck only.");
 
         fixture.host.personal_sendblue_pass().await;
 
-        let posted: Vec<Recorded> = mock.requests().into_iter().filter(|request| request.method == "POST").collect();
+        let posted = mock.posts();
         assert_eq!(posted.len(), 1, "only the phone's question is texted back: {posted:?}");
         assert!(posted[0].path.starts_with("/api/send-message"));
         let body: Value = serde_json::from_str(&posted[0].body).unwrap();
         assert_eq!(body["number"], json!(OWNER));
         assert_eq!(body["from_number"], json!("+15551234567"));
         assert_eq!(body["content"], json!("The build failed on main."), "markdown is flattened before it is texted");
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_stopped_at_an_approval_is_texted_anyway() {
+        let mock = server(vec![
+            reply(200, &[], listing(json!([]))),
+            reply(200, &[], queued()),
+        ])
+        .await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+        let request = request_for("msg-7");
+        fixture.host.personal_send_with_context("a", &request, "Clean the build folder", None).unwrap();
+        fixture.set_state(&State { requests: vec![request], ..fixture.state() });
+        let event = fixture.events()[0].id.clone();
+        let at = now();
+        fixture.host.change_assistant("a", |assistant| {
+            assistant.post("system", "approval", "Run `rm -rf build` in ~/apex?".into(), None, Some(event), at);
+            Ok(())
+        }).unwrap();
+
+        // Notices are off, and it still goes out.
+        fixture.host.personal_sendblue_pass().await;
+        let posted = mock.posts();
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        let body: Value = serde_json::from_str(&posted[0].body).unwrap();
+        assert!(body["content"].as_str().is_some_and(|text| text.starts_with("Waiting for your OK in Deck: ")), "{body}");
         drop(fixture);
     }
 
@@ -1258,8 +1994,7 @@ mod tests {
 
         let status = fixture.host.personal_sendblue_status("a").unwrap();
         assert!(status.last_error.as_deref().is_some_and(|error| error.contains("Rate limit reached")), "{status:?}");
-        let state = read_state(&fixture.host.sendblue_path("a"));
-        assert!(state.retry_at > now() + 3_000, "the wait Sendblue asked for is honoured");
+        assert!(fixture.state().retry_at > now() + 3_000, "the wait Sendblue asked for is honoured");
         // Nothing is asked again inside that window.
         fixture.host.personal_sendblue_pass().await;
         assert_eq!(mock.requests().len(), 1);
@@ -1274,6 +2009,10 @@ mod tests {
         assert!(mock.requests().is_empty(), "local-only mode never opens a socket");
         let status = fixture.host.personal_sendblue_status("a").unwrap();
         assert!(status.last_error.as_deref().is_some_and(|error| error.contains("Local-only")), "{status:?}");
+        // Nor does a test text leave the machine.
+        let refused = fixture.host.clone().personal_sendblue_test("a").await.unwrap_err();
+        assert!(refused.contains("Local-only"), "{refused}");
+        assert!(mock.requests().is_empty());
         drop(fixture);
 
         let mock = server(vec![]).await;
@@ -1301,17 +2040,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn switching_the_bridge_on_never_answers_old_texts() {
+    async fn switching_texting_on_never_answers_old_texts() {
         let mock = server(vec![]).await;
         let fixture = bridge_to(&mock.base, false, false).await;
-        std::fs::remove_file(fixture.host.sendblue_path("a")).unwrap();
-        let status = fixture.host.personal_sendblue_configure("a", Configure {
+        fixture.host.personal_sendblue_configure("a", Configure {
             sendblue_number: "+15551234567".into(), owner_number: OWNER.into(), enabled: true, notices: NoticeMode::Off,
-        }).unwrap();
-        assert!(status.configured && status.enabled);
-        let state = read_state(&fixture.host.sendblue_path("a"));
+        }).await.unwrap();
+        let state = fixture.state();
         let watermark = state.watermark.expect("the window starts at the moment it was switched on");
-        assert!(millis(&watermark).is_some_and(|at| at + 60_000 > now()));
+        assert!(millis(&watermark).is_some_and(|at| at + 60_000 > now()), "{watermark}");
+        assert!(state.started_at + 60_000 > now(), "nothing older than the switch is texted back");
+        assert_eq!(state.retry_at, 0, "a backoff from before is cleared");
         drop(fixture);
     }
 
@@ -1327,15 +2066,15 @@ mod tests {
 
     #[tokio::test]
     async fn only_urgent_notices_are_texted_and_only_once() {
-        let mock = server(vec![reply(200, &[], json!({ "status": "QUEUED" }).to_string())]).await;
+        let mock = server(vec![reply(200, &[], queued())]).await;
         let fixture = bridge_to(&mock.base, true, false).await;
         fixture.host.personal_sendblue_configure("a", Configure {
             sendblue_number: "+15551234567".into(), owner_number: OWNER.into(), enabled: true, notices: NoticeMode::Urgent,
-        }).unwrap();
-        let notice = |id: &str, text: &str, urgent: bool| (crate::personal::Notice {
+        }).await.unwrap();
+        let notice = |id: &str, text: &str, urgent: bool| crate::personal::Notice {
             id: id.into(), text: text.into(), task_id: None, question: None, urgent,
             at: 0, deliver_at: 0, delivered_at: None, seen_at: None, fingerprint: format!("f-{id}"),
-        });
+        };
         let notices = vec![
             ("a".to_string(), notice("n-1", "The build finished.", false)),
             ("a".to_string(), notice("n-2", "The deploy failed.", true)),
@@ -1343,10 +2082,489 @@ mod tests {
         fixture.host.personal_sendblue_notices(notices.clone()).await;
         fixture.host.personal_sendblue_notices(notices).await;
 
-        let posted: Vec<Recorded> = mock.requests().into_iter().filter(|request| request.method == "POST").collect();
+        let posted = mock.posts();
         assert_eq!(posted.len(), 1, "one urgent notice, texted once: {posted:?}");
         let body: Value = serde_json::from_str(&posted[0].body).unwrap();
         assert_eq!(body["content"], json!("The deploy failed."));
         drop(fixture);
+    }
+
+    // ------------------------------------------------------------- the fixes
+
+    #[tokio::test]
+    async fn changing_only_the_notices_never_re_texts_what_was_sent() {
+        let mock = server(vec![reply(200, &[], listing(json!([]))), reply(200, &[], queued())]).await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+        fixture.set_state(&State {
+            requests: vec![request_for("msg-1")], sent: vec!["m-old".into()], seen: vec!["msg-1".into()],
+            watermark: Some("2026-01-01T00:00:00Z".into()), ..fixture.state()
+        });
+        fixture.host.personal_sendblue_configure("a", Configure {
+            sendblue_number: "+15551234567".into(), owner_number: OWNER.into(), enabled: true, notices: NoticeMode::Urgent,
+        }).await.unwrap();
+        let state = fixture.state();
+        assert_eq!(state.sent, ["m-old"], "a notices change is not a restart");
+        assert_eq!(state.seen, ["msg-1"]);
+        assert_eq!(state.watermark.as_deref(), Some("2026-01-01T00:00:00Z"));
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn a_failed_part_is_reported_and_never_sent_again() {
+        let first = server(vec![
+            reply(200, &[], listing(json!([]))),
+            reply(400, &[], json!({ "status": "DECLINED", "error_reason": "Message was blocked" }).to_string()),
+        ]).await;
+        let fixture = bridge_to(&first.base, true, false).await;
+        let request = request_for("msg-7");
+        fixture.host.personal_send_with_context("a", &request, "What broke?", None).unwrap();
+        fixture.set_state(&State { requests: vec![request], ..fixture.state() });
+        let event = fixture.events()[0].id.clone();
+        fixture.answer(&event, "The build failed.");
+
+        fixture.host.personal_sendblue_pass().await;
+
+        assert_eq!(first.posts().len(), 1, "one attempt: {:?}", first.posts());
+        let state = fixture.state();
+        let said = fixture.host.personal_get("a").unwrap().messages.last().unwrap().id.clone();
+        assert_eq!(state.unclear, [said], "the reply is marked may not have arrived");
+        assert!(state.sent.is_empty());
+        let status = fixture.host.personal_sendblue_status("a").unwrap();
+        assert_eq!(status.undelivered, 1);
+        assert!(status.last_error.as_deref().is_some_and(|error| error.contains("Message was blocked")), "{status:?}");
+        assert!(status.last_error.as_deref().is_some_and(|error| error.contains("may not have arrived")), "{status:?}");
+
+        // A later pass does not try it again, and nothing else is texted.
+        let second = server(vec![reply(200, &[], listing(json!([])))]).await;
+        std::env::set_var("SENDBLUE_API_BASE", &second.base);
+        fixture.host.personal_sendblue_pass().await;
+        assert!(second.posts().is_empty(), "a failed send is never repeated: {:?}", second.posts());
+        assert_eq!(first.posts().len(), 1);
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn a_text_that_arrived_while_offline_is_not_run_late() {
+        let old = now() - 30 * 60_000;
+        let mock = server(vec![
+            reply(200, &[], listing(json!([inbound_at("msg-late", "Delete the old builds", old)]))),
+            reply(200, &[], queued()),
+        ]).await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+
+        fixture.host.personal_sendblue_pass().await;
+
+        assert!(fixture.events().is_empty(), "nothing runs late: {:?}", fixture.events());
+        let posted = mock.posts();
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        let body: Value = serde_json::from_str(&posted[0].body).unwrap();
+        assert!(body["content"].as_str().is_some_and(|text| text.contains("I was offline")), "{body}");
+        assert!(fixture.state().seen.contains(&"msg-late".to_owned()));
+
+        // A second poll of the same backlog says nothing again.
+        let again = server(vec![reply(200, &[], listing(json!([inbound_at("msg-late", "Delete the old builds", old)])))]).await;
+        std::env::set_var("SENDBLUE_API_BASE", &again.base);
+        fixture.host.personal_sendblue_pass().await;
+        assert!(again.posts().is_empty(), "no second apology: {:?}", again.posts());
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn a_message_from_an_apple_id_email_is_reported() {
+        let mock = server(vec![reply(200, &[], listing(json!([
+            with(inbound("msg-email", "Ship it"), "from_number", json!("tyler@example.com")),
+        ]))) ]).await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+
+        fixture.host.personal_sendblue_pass().await;
+
+        assert!(fixture.events().is_empty());
+        let status = fixture.host.personal_sendblue_status("a").unwrap();
+        let ignored = status.last_ignored.expect("the panel can say why");
+        assert!(ignored.contains("tyler@example.com") && ignored.contains("Apple ID"), "{ignored}");
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn a_declined_send_shows_sendblues_reason() {
+        let mock = server(vec![reply(400, &[], json!({ "status": "DECLINED", "error_key": "OPT_OUT", "error_reason": "Recipient has not opted in" }).to_string())]).await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+        let handle = send_text(&mock.base, &Keys { id: "k".into(), secret: "s".into() }, &Configure {
+            sendblue_number: "+15551234567".into(), owner_number: OWNER.into(), enabled: true, notices: NoticeMode::Off,
+        }, OWNER, "hi", "apex-test").await.unwrap_err();
+        assert!(handle.contains("not opted in"), "{handle}");
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_read_is_an_error_not_an_empty_inbox() {
+        let mock = server(vec![reply(200, &[], json!({ "status": "OK" }).to_string())]).await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+        fixture.host.personal_sendblue_pass().await;
+        let status = fixture.host.personal_sendblue_status("a").unwrap();
+        assert!(status.last_error.as_deref().is_some_and(|error| error.contains("no message list")), "{status:?}");
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn the_window_reaches_back_a_little_so_nothing_slips_between_polls() {
+        let sent_at = now();
+        let mock = server(vec![reply(200, &[], listing(json!([inbound_at("msg-1", "Ship it", sent_at)]))) ]).await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+        fixture.host.personal_sendblue_pass().await;
+        let watermark = fixture.state().watermark.expect("a watermark");
+        let at = millis(&watermark).expect("iso");
+        assert_eq!(at, sent_at - OVERLAP_MS, "{watermark}");
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_text_is_answered_instead_of_dropped() {
+        let mock = server(vec![
+            reply(200, &[], listing(json!([inbound("msg-big", &"x".repeat(25_000))]))),
+            reply(200, &[], queued()),
+        ]).await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+
+        fixture.host.personal_sendblue_pass().await;
+
+        assert!(fixture.events().is_empty(), "nothing ran");
+        let posted = mock.posts();
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        let body: Value = serde_json::from_str(&posted[0].body).unwrap();
+        assert!(body["content"].as_str().is_some_and(|text| text.contains("I couldn't take that")), "{body}");
+        assert!(fixture.state().seen.contains(&"msg-big".to_owned()));
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn a_line_another_assistant_already_answers_is_refused() {
+        let mock = server(vec![]).await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+        let other: PersonalAssistant = serde_json::from_value(json!({
+            "id":"b","name":"Bert","style":"","hostId":"h","profile":null,"allowedFolders":[],"paused":false,
+            "revision":1,"createdAt":0,"counters":{"message":0,"event":0,"task":0,"decision":0},
+            "messages":[],"events":[],"tasks":[],
+            "sendblue":{"sendblueNumber":"+15551234567","ownerNumber":"+15551112222","enabled":true,"notices":"off"}
+        })).unwrap();
+        fixture.host.change_assistant("a", |_| Ok(())).unwrap();
+        fixture.host.store().save_personal(&crate::personal::PersonalDocument {
+            version: 1,
+            assistants: vec![fixture.host.personal_get("a").unwrap(), other],
+            extra: Default::default(),
+        }).unwrap();
+        let refused = fixture.host.personal_sendblue_configure("a", Configure {
+            sendblue_number: "+15551234567".into(), owner_number: OWNER.into(), enabled: true, notices: NoticeMode::Off,
+        }).await.unwrap_err();
+        assert!(refused.contains("Bert") && refused.contains("+15551234567"), "{refused}");
+        drop(fixture);
+    }
+
+    #[test]
+    fn the_pass_flag_is_released_even_after_a_panic() {
+        let schedule = Schedule::default();
+        assert!(schedule.begin());
+        assert!(!schedule.begin(), "one pass at a time");
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _running = Running(&schedule);
+            let running: &Schedule = &schedule;
+            let flag = running.running.load(Ordering::SeqCst);
+            assert!(flag);
+            panic!("a bad pass");
+        }));
+        assert!(caught.is_err());
+        assert!(schedule.begin(), "the next pass runs");
+    }
+
+    #[tokio::test]
+    async fn each_assistant_gets_its_own_state_lock() {
+        let dir = std::env::temp_dir().join(format!("sendblue-locks-{}-{}", std::process::id(), now()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = crate::Host::new(crate::HostPaths { data: dir.clone(), downloads: None }, tokio::runtime::Handle::current());
+        assert!(Arc::ptr_eq(&host.sendblue_lock("a"), &host.sendblue_lock("a")));
+        assert!(!Arc::ptr_eq(&host.sendblue_lock("a"), &host.sendblue_lock("b")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------- the second review pass
+
+    #[test]
+    fn a_delegated_report_finds_the_text_that_asked_for_it() {
+        let from_phone = request_for("msg-11");
+        let mut report = message_from("m-r", "pe-2", "assistant", "The worker fixed the build.");
+        report.kind = "result".into();
+        report.task_id = Some("task-x".into());
+        report.at = 1;
+        let assistant = assistant_with(
+            vec![
+                event("pe-1", &from_phone, EventSource::Human { text: "Fix the build".into(), view_context: None }),
+                event("pe-2", "internal:delegated-report:task-x:run-1", EventSource::Internal { what: "delegated-report:task-x:run-1".into() }),
+            ],
+            vec![],
+            vec![report],
+        );
+        // A delegated task lives in the host's ledger, not in `assistant.tasks`,
+        // so the id alone can never match there. The run id rides along with it.
+        let ledger = |task: &str| if task == "task-x" { Some("pe-1".to_owned()) } else { None };
+        let state = state_owning(&from_phone);
+        let ours = tracked(&assistant, &state, ledger);
+        assert!(ours.contains("pe-2"), "{ours:?}");
+        let queued = pending(&assistant, &ours, &state);
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert_eq!(queued[0].id, "m-r");
+        assert_eq!(queued[0].text, "The worker fixed the build.");
+        // And an unknown task is simply not ours.
+        assert!(!tracked(&assistant, &state, no_delegations).contains("pe-2"));
+    }
+
+    #[test]
+    fn a_result_or_an_approval_without_an_event_still_reaches_the_phone() {
+        let from_phone = request_for("msg-12");
+        let task: crate::personal::PersonalTask = serde_json::from_value(json!({
+            "id":"t-9","goal":"Clean up","completionCriteria":[],"targetHost":"h","fromEvent":"pe-1",
+            "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"write","kind":"helper","runsDone":0,"receipts":[],"status":"done"
+        })).unwrap();
+        let approval: PersonalMessage = serde_json::from_value(json!({
+            "id":"m-a","role":"system","kind":"approval","text":"Run `rm -rf build`?","at":1,"taskId":"t-9"
+        })).unwrap();
+        let result: PersonalMessage = serde_json::from_value(json!({
+            "id":"m-r","role":"assistant","kind":"result","text":"Done.","at":2,"taskId":"t-9"
+        })).unwrap();
+        let assistant = assistant_with(
+            vec![event("pe-1", &from_phone, EventSource::Human { text: "Clean up".into(), view_context: None })],
+            vec![task],
+            vec![approval, result],
+        );
+        let tracked = tracked(&assistant, &state_owning(&from_phone), no_delegations);
+        let queued: Vec<String> = pending(&assistant, &tracked, &State::default()).into_iter().map(|out| out.text).collect();
+        assert_eq!(queued.len(), 2, "a command's result and its approval both need a carriage: {queued:?}");
+        assert_eq!(queued[0], "Waiting for your OK in Deck: Run `rm -rf build`?");
+        assert_eq!(queued[1], "Done.");
+    }
+
+    #[tokio::test]
+    async fn a_text_from_before_the_bridge_was_switched_on_never_runs() {
+        // The window reaches back two minutes, so a first poll after setup can
+        // see the conversation from before it. That is history, not a request.
+        let switched_on = now() - 60_000;
+        let mock = server(vec![reply(200, &[], listing(json!([
+            inbound_at("msg-before", "Delete the old builds", switched_on - 1),
+            inbound("msg-after", "Ship it"),
+        ]))) ]).await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+        fixture.set_state(&State { started_at: switched_on, ..fixture.state() });
+
+        fixture.host.personal_sendblue_pass().await;
+
+        let events = fixture.events();
+        assert_eq!(events.len(), 1, "only the text from after setup runs: {events:?}");
+        assert!(matches!(&events[0].source, EventSource::Human { text, .. } if text == "Ship it"));
+        assert!(fixture.state().seen.contains(&"msg-before".to_owned()), "and it is never looked at twice");
+        assert!(mock.posts().is_empty(), "history gets no reply at all: {:?}", mock.posts());
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn a_busy_window_is_paged_so_the_watermark_keeps_moving() {
+        let at = now();
+        // `pagination` is `limit`, `offset` and `total`; there is no `hasMore`.
+        let first = json!({
+            "status": "OK",
+            "data": [inbound_at("msg-1", "one", at), inbound_at("msg-2", "two", at + 1)],
+            "pagination": { "limit": PAGE, "offset": 0, "total": 3 }
+        }).to_string();
+        let second = json!({
+            "status": "OK",
+            "data": [inbound_at("msg-3", "three", at + 2)],
+            "pagination": { "limit": PAGE, "offset": 2, "total": 3 }
+        }).to_string();
+        let mock = server(vec![reply(200, &[], first), reply(200, &[], second)]).await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+
+        fixture.host.personal_sendblue_pass().await;
+
+        let asked: Vec<String> = fixture.host.personal_get("a").unwrap().messages
+            .into_iter().filter(|message| message.role == "human").map(|message| message.text).collect();
+        assert_eq!(asked, ["one", "two", "three"], "oldest first, across both pages");
+        let gets = mock.gets();
+        assert_eq!(gets.len(), 2, "{gets:?}");
+        assert!(gets[1].path.contains("offset=2"), "{}", gets[1].path);
+        let watermark = fixture.state().watermark.expect("a watermark");
+        assert_eq!(millis(&watermark), Some(at + 2 - OVERLAP_MS), "the window follows the newest page, not the first");
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn a_full_page_with_no_total_is_still_followed() {
+        let at = now();
+        let crowd: Vec<Value> = (0..PAGE).map(|n| inbound_at(&format!("msg-{n}"), "hello", at)).collect();
+        let first = json!({ "status": "OK", "data": crowd }).to_string();
+        let second = json!({
+            "status": "OK",
+            "data": [inbound_at("msg-last", "last", at + 1)],
+            "pagination": { "limit": PAGE, "offset": PAGE, "total": PAGE + 1 }
+        }).to_string();
+        let mock = server(vec![reply(200, &[], first), reply(200, &[], second)]).await;
+        let keys = Keys { id: "id".into(), secret: "secret".into() };
+        let cfg = Configure { sendblue_number: "+15551234567".into(), owner_number: OWNER.into(), ..Configure::default() };
+
+        let all = list_inbound(&mock.base, &keys, &cfg, "2020-01-01T00:00:00Z").await.expect("a list");
+
+        assert_eq!(all.len(), PAGE as usize + 1, "both pages, oldest first");
+        assert_eq!(all.last().and_then(|message| message.get("message_handle")).and_then(Value::as_str), Some("msg-last"));
+        let gets = mock.gets();
+        assert_eq!(gets.len(), 2, "without a total, a full page means look again: {gets:?}");
+        assert!(gets[1].path.contains(&format!("offset={PAGE}")), "{}", gets[1].path);
+    }
+
+    #[tokio::test]
+    async fn a_half_sent_reply_is_reported_and_not_finished() {
+        let mock = server(vec![reply(200, &[], listing(json!([])))]).await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+        let request = request_for("msg-8");
+        fixture.host.personal_send_with_context("a", &request, "What broke?", None).unwrap();
+        fixture.set_state(&State { requests: vec![request], ..fixture.state() });
+        let event = fixture.events()[0].id.clone();
+        fixture.answer(&event, "The build failed.");
+        let said = fixture.host.personal_get("a").unwrap().messages.last().unwrap().id.clone();
+        // As if the last pass died after recording the part and before sending it.
+        fixture.set_state(&State { attempted: vec![format!("{said}#0")], ..fixture.state() });
+
+        fixture.host.personal_sendblue_pass().await;
+
+        assert!(mock.posts().is_empty(), "the rest of a broken reply is not sent: {:?}", mock.posts());
+        let state = fixture.state();
+        assert_eq!(state.unclear, [said], "reported as may not have arrived");
+        assert!(state.sent.is_empty(), "and never marked sent");
+        let status = fixture.host.personal_sendblue_status("a").unwrap();
+        assert_eq!(status.undelivered, 1);
+        drop(fixture);
+    }
+
+    #[test]
+    fn a_green_bubble_from_your_own_number_says_so() {
+        let note = ignored_note(&message(json!({ "service": "SMS" })), OWNER).expect("a note");
+        assert!(note.contains("SMS") && note.contains("iMessage"), "{note}");
+        let note = ignored_note(&message(json!({ "was_downgraded": true })), OWNER).expect("a note");
+        assert!(note.contains("SMS"), "{note}");
+        // Our own echo and a tapback are not worth a line in the panel.
+        assert!(ignored_note(&message(json!({ "is_outbound": true })), OWNER).is_none());
+    }
+
+    #[test]
+    fn tapbacks_with_no_verb_are_dropped_too() {
+        for tap in [
+            "Removed a heart from \u{201c}the deploy\u{201d}",
+            "Removed a like from \"delete the old builds\"",
+            "Removed an emoji from \"ship it\"",
+            "Reacted \u{1f389} to \"delete the old builds\"",
+        ] {
+            assert_eq!(classify(&message(json!({ "content": tap })), OWNER), Inbound::Drop, "{tap}");
+        }
+        // A sentence that happens to start the same way is still a sentence.
+        for words in ["Reacted badly to the alarm", "Removed the old build and restarted"] {
+            assert!(matches!(classify(&message(json!({ "content": words })), OWNER), Inbound::Text(_)), "{words}");
+        }
+    }
+
+    #[test]
+    fn an_empty_reaction_field_does_not_swallow_every_text() {
+        // Sendblue's own examples use "" for a field it has nothing for. Reading
+        // that as a reaction would drop every message the user sends.
+        let empty = message(json!({ "reaction_type": "", "reaction_target_message_handle": "" }));
+        assert_eq!(classify(&empty, OWNER), Inbound::Text("Hello".into()));
+        assert_eq!(classify(&message(json!({ "reaction_type": "love" })), OWNER), Inbound::Drop);
+    }
+
+    #[test]
+    fn filenames_and_code_are_left_alone() {
+        // `__init__` is a name, not bold, and `*.log` is not emphasis.
+        assert_eq!(plain_text("Check *.log and snake_case in __init__.py"), "Check *.log and snake_case in __init__.py");
+        assert_eq!(plain_text("Run `python __init__.py` next"), "Run python __init__.py next");
+        // Paired emphasis still goes.
+        assert_eq!(plain_text("a _really_ good idea"), "a really good idea");
+        assert_eq!(plain_text("**Done**."), "Done.");
+        assert_eq!(plain_text("2 * 3 * 4"), "2 * 3 * 4");
+        // A fence keeps its comment and its dash: they are code, not markdown.
+        let fenced = plain_text("```\n#!/bin/bash\n- not a bullet\n*x*\n```\nAfter");
+        assert!(fenced.contains("#!/bin/bash"), "{fenced}");
+        assert!(fenced.contains("- not a bullet"), "{fenced}");
+        assert!(fenced.contains("*x*"), "{fenced}");
+        assert!(fenced.ends_with("After"), "{fenced}");
+    }
+
+    #[test]
+    fn a_pause_is_written_once_not_every_pass() {
+        let mut state = State::default();
+        assert!(paused_change(&state, "Local-only mode is on.").is_some());
+        state.last_error = Some("Local-only mode is on.".into());
+        assert!(paused_change(&state, "Local-only mode is on.").is_none(), "the panel already says it");
+        assert!(paused_change(&state, "This assistant is paused.").is_some(), "a new reason is written");
+    }
+
+    #[test]
+    fn a_request_that_failed_is_texted_but_a_routine_update_is_not() {
+        let first = request_for("msg-30");
+        let second = request_for("msg-31");
+        let mut broke = event("pe-1", &first, EventSource::Human { text: "Delete the old builds".into(), view_context: None });
+        broke.state = EventState::Failed;
+        // A command that ran without asking says so the same way, and the event
+        // behind it finishes normally: that one is not worth a buzz.
+        let working = event("pe-2", &second, EventSource::Human { text: "List the builds".into(), view_context: None });
+        let mut failure = message_from("m-fail", "pe-1", "system", "I couldn't answer that: the model errored.");
+        failure.kind = "update".into();
+        failure.at = 1;
+        let mut routine = message_from("m-routine", "pe-2", "system", "Running `ls` without asking: it's a read, and your rules let it run.");
+        routine.kind = "update".into();
+        routine.at = 2;
+
+        let assistant = assistant_with(vec![broke, working], vec![], vec![failure, routine]);
+        let state = State { requests: vec![first, second], ..State::default() };
+        let tracked = tracked(&assistant, &state, no_delegations);
+        let queued: Vec<String> = pending(&assistant, &tracked, &state).into_iter().map(|out| out.text).collect();
+        assert_eq!(queued, ["I couldn't answer that: the model errored."], "the phone hears about the failure and nothing else");
+    }
+
+    #[tokio::test]
+    async fn a_text_with_no_readable_time_is_never_run() {
+        let mut undated = inbound("msg-undated", "Delete the old builds");
+        let object = undated.as_object_mut().unwrap();
+        object.remove("date_sent");
+        // The old fallback: a creation time made it look brand new.
+        object.insert("date_created".into(), Value::String(iso(now())));
+
+        let mock = server(vec![reply(200, &[], listing(json!([undated, inbound("msg-good", "Ship it")]))) ]).await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+
+        fixture.host.personal_sendblue_pass().await;
+
+        let events = fixture.events();
+        assert_eq!(events.len(), 1, "only the text with a time runs: {events:?}");
+        assert!(matches!(&events[0].source, EventSource::Human { text, .. } if text == "Ship it"));
+        let state = fixture.state();
+        assert!(state.seen.contains(&"msg-undated".to_owned()));
+        assert!(
+            state.last_ignored.as_deref().is_some_and(|note| note.contains("date_sent")),
+            "{:?}",
+            state.last_ignored
+        );
+        drop(fixture);
+    }
+
+    #[test]
+    fn an_empty_media_url_is_not_a_picture() {
+        // Sendblue puts `"media_url": ""` on every plain text, so presence alone
+        // used to turn an empty message into "Text only for now."
+        assert_eq!(classify(&message(json!({"content": "", "media_url": ""})), OWNER), Inbound::Drop);
+        assert_eq!(classify(&message(json!({"content": " ", "media_url": null})), OWNER), Inbound::Drop);
+        assert_eq!(classify(&message(json!({"content": "", "media_url": "https://cdn/x.jpg"})), OWNER), Inbound::Media);
+    }
+
+    #[test]
+    fn a_hash_that_is_not_a_heading_stays() {
+        assert_eq!(plain_text("#123 is fixed"), "#123 is fixed");
+        assert_eq!(plain_text("#!/bin/sh ran fine"), "#!/bin/sh ran fine");
+        assert_eq!(plain_text("## Done"), "Done");
+        assert_eq!(plain_text("#"), "");
     }
 }

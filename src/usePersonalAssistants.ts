@@ -16,6 +16,10 @@ import { LOCAL_HOST_NAME } from "./hostFacts.ts";
 import { readReplySteps } from "./workSteps.ts";
 
 import type { PersonalViewContext } from "./assistantViewContext.ts";
+
+/** A phone number as the host stores it: digits and the leading `+`. */
+const digitsOnly = (value: string) => value.replace(/[^0-9+]/g, '');
+
 type AssistantMutation =
   | "personal_archive" | "personal_cancel" | "personal_configure"
   | "personal_conversation_new" | "personal_decide" | "personal_decide_always"
@@ -347,7 +351,9 @@ export class PersonalAssistantsCollection {
       configureSendblue: async input => {
         const status = await call<SendblueStatus>("personal_sendblue_configure", { assistantId: need(), ...input });
         need();
-        if (status.enabled !== input.enabled) throw new Error("The host did not save the bridge setting. Refresh before trying again.");
+        // The host stores the number in E.164 form, so `+1 (555) 123-4567` comes
+        // back as `+15551234567`. Compare the digits, not the typed text.
+        if (digitsOnly(status.sendblueNumber) !== digitsOnly(input.sendblueNumber)) throw new Error("The host saved a different Sendblue number. Refresh before trying again.");
         return status;
       },
       testSendblueText: () => call<SendblueTestReceipt>("personal_sendblue_test", { assistantId: need() }),

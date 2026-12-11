@@ -1970,8 +1970,8 @@ export type Command = {
   cmd: "personal_sendblue_status";
 } | {
   /**
-   * The assistant's own Sendblue settings. Not secret: both numbers, whether the
-   * bridge is on, and which notices get mirrored.
+   * The assistant's own Sendblue settings. Not secret: both numbers, whether
+   * texting is on, and which notices get mirrored.
    */
   args: {
     assistantId: string;

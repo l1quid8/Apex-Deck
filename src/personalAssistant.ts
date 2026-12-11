@@ -209,6 +209,10 @@ export type SendblueStatus = {
   pollingHere: boolean;
   lastPollAt?: number | null;
   lastError?: string | null;
+  /** A sender that was dropped, so the panel can say why nothing happened. */
+  lastIgnored?: string | null;
+  /** Replies Sendblue never confirmed. They are never resent. */
+  undelivered: number;
 };
 export type SendblueInput = { sendblueNumber: string; ownerNumber: string; enabled: boolean; notices: "off" | "urgent" };
 export type SendblueTestReceipt = { number: string; messageHandle?: string | null };
