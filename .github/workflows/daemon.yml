@@ -303,6 +303,7 @@ jobs:
         env:
           APEX_MENU_DIAGNOSTICS_DIR: ${{ runner.temp }}/native-menu-diagnostics
           APEX_VITE_TRACE: "1"
+          DEBUG: "vite:deps"
         # DIAGNOSTIC (temporary): three passes per shard, to catch the random hang.
         shell: bash
         run: |
