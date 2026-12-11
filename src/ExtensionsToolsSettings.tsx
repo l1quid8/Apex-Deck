@@ -82,16 +82,17 @@ function LocalExtensions({ backend }: { backend: Backend }) {
   useEffect(() => { if (home) void refresh(); }, [home, refresh]);
 
   /** Keep the file as it was, next to itself, before Deck changes it. */
+  /** A copy of the file as it is now, next to it. No copy, no change. */
   const backup = async (path: string, text: string) => {
-    if (!text) return true;
+    if (!text) return;
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const parent = path.split("/").slice(0, -1).join("/");
     const name = `${path.split("/").pop()}.apex-${stamp}.bak`;
     try {
-      await backend.call("file_create", { root: home, parent: home, name, folder: false });
-      await backend.call("file_write", { root: home, path: `${home}/${name}`, text });
-      return true;
+      await backend.call("file_create", { root: home, parent, name, folder: false });
+      await backend.call("file_write", { root: home, path: `${parent}/${name}`, text });
     } catch {
-      return false;
+      throw new Error(`Deck couldn't keep a copy of ${path}, so it wasn't changed.`);
     }
   };
 
@@ -118,19 +119,24 @@ function LocalExtensions({ backend }: { backend: Backend }) {
       if (blocked) { setProblem(blocked); return; }
       const next = withClaudeServer(claudeFile.text, draft, { overwrite: replace });
       if ("problem" in next) { setProblem(next.problem); return; }
-      const saved = await backup(claudePath, claudeFile.text);
+      await backup(claudePath, claudeFile.text);
       await save(claudePath, claudeFile, next.text);
       let target = "Claude Code";
-      let aside = saved ? "" : " The copy Deck keeps before a change couldn't be written.";
+      let aside = "";
       if (alsoCodex) {
         const codexFile = await readText(codexPath);
         const codexNext = withCodexServer(codexFile.text, draft, { overwrite: replace });
-        if ("problem" in codexNext || guard(codexFile, codexPath)) {
-          aside += ` Codex was left alone: ${"problem" in codexNext ? codexNext.problem : guard(codexFile, codexPath)}`;
+        const codexBlocked = guard(codexFile, codexPath);
+        if ("problem" in codexNext || codexBlocked) {
+          aside = ` Codex was left alone: ${"problem" in codexNext ? codexNext.problem : codexBlocked}`;
         } else {
-          if (!(await backup(codexPath, codexFile.text))) aside += " No copy of ~/.codex/config.toml was kept.";
-          await save(codexPath, codexFile, codexNext.text);
-          target = "Claude Code and Codex";
+          try {
+            await backup(codexPath, codexFile.text);
+            await save(codexPath, codexFile, codexNext.text);
+            target = "Claude Code and Codex";
+          } catch (error) {
+            aside = ` Codex was left alone: ${text(error)}`;
+          }
         }
       }
       setDraft(EMPTY_DRAFT); setReplace(false);
@@ -152,9 +158,9 @@ function LocalExtensions({ backend }: { backend: Backend }) {
       if (blocked) { setProblem(blocked); return; }
       const next = where === "claude" ? withoutClaudeServer(file.text, name) : withoutCodexServer(file.text, name);
       if ("problem" in next) { setProblem(next.problem); return; }
-      const saved = await backup(path, file.text);
+      await backup(path, file.text);
       await save(path, file, next.text);
-      setNote(`Removed ${name} from ${where === "claude" ? "Claude Code" : "Codex"}.${saved ? "" : " No copy of the file was kept."}`);
+      setNote(`Removed ${name} from ${where === "claude" ? "Claude Code" : "Codex"}.`);
       await refresh();
     } catch (error) {
       setProblem(text(error));

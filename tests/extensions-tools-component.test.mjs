@@ -113,6 +113,30 @@ test('a server is only taken out once the question is answered', async () => {
   assert.deepEqual(JSON.parse(written[1].text), { mcpServers: {}, projects: { '/work': {} } });
 });
 
+test('a copy of the old file that cannot be written stops the change', async () => {
+  const files = { [CONFIG]: '{\n  "projects": {}\n}\n' };
+  const b = backend(files);
+  const writing = b.call;
+  b.call = async (cmd, args) => {
+    if (cmd === 'file_write' && String(args.path).includes('.apex-')) throw Error('read-only');
+    return writing(cmd, args);
+  };
+  const h = harness();
+  let tree = h.render(b);
+  await tick(); tree = h.render(b); await tick(); tree = h.render(b);
+
+  labelInput(tree, 'Name').props.onChange({ target: { value: 'probe' } });
+  tree = h.render(b);
+  labelInput(tree, 'Address').props.onChange({ target: { value: 'https://example.com/mcp' } });
+  tree = h.render(b);
+  button(tree, 'Add server').props.onClick();
+  await tick(); tree = h.render(b);
+
+  assert.equal(b.calls.some(([cmd, args]) => cmd === 'file_write' && args.path === CONFIG), false, 'the config is untouched when its old copy is not on disk');
+  assert.equal(files[CONFIG], '{\n  "projects": {}\n}\n');
+  assert.match(text(tree), /couldn't keep a copy of \/Users\/x\/\.claude\.json, so it wasn't changed/);
+});
+
 test('a skill folder is copied into the chosen skills folders', async () => {
   const b = backend({});
   const h = harness();

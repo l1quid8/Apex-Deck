@@ -134,6 +134,63 @@ test("removing a Codex server takes its env sub-table and nothing else", () => {
   assert.match(withoutCodexServer(removed.text, "web").problem, /isn't in ~\/.codex\/config.toml/);
 });
 
+test("removing a Codex server keeps the array tables that come after it", () => {
+  const text = [
+    'model = "gpt-5"',
+    "",
+    "[mcp_servers.web]",
+    'url = "https://mcp.example/mcp"',
+    "",
+    "[[skills.config]]",
+    'path = "/keep/me"',
+    'enabled = true',
+    "",
+    "[[skills.config]]",
+    'path = "/keep/me/too"',
+    "",
+  ].join("\n");
+  const removed = withoutCodexServer(text, "web");
+  assert.equal(removed.text.includes("mcp_servers.web"), false);
+  assert.equal(removed.text.match(/\[\[skills\.config\]\]/g).length, 2, "both array tables stay");
+  assert.equal(removed.text.includes('path = "/keep/me"'), true);
+  assert.equal(removed.text.endsWith('path = "/keep/me/too"\n'), true);
+});
+
+test("a quoted server name is the same server, so Replace edits it instead of duplicating the table", () => {
+  const text = '[mcp_servers."probe"]\nurl = "https://mcp.example/mcp"\n';
+  assert.deepEqual(codexServers(text), [{ name: "probe", kind: "url", target: "https://mcp.example/mcp" }]);
+  const draft = { name: "probe", transport: "url", url: "https://other.example/mcp", program: "", args: "" };
+  assert.match(withCodexServer(text, draft).problem, /already configured/);
+  const replaced = withCodexServer(text, draft, { overwrite: true });
+  assert.equal(replaced.text.match(/\[mcp_servers\./g).length, 1, "one table, not two");
+  assert.equal(replaced.text.includes("https://other.example/mcp"), true);
+  assert.equal(replaced.text.includes("mcp.example/mcp"), false);
+});
+
+test("headers are read however they're spelled: quotes, dots inside quotes, array tables", () => {
+  const text = [
+    '[mcp_servers.\'single\']',
+    'url = "https://one.example/mcp"',
+    'args = ["a", "b"]',
+    '',
+    '[[mcp_servers.notaserver]]',
+    'url = "https://two.example/mcp"',
+    '',
+    '[mcp_servers.plain.env]',
+    'TOKEN = "t"',
+    '',
+    '[mcp_servers.last]',
+    'command = "/usr/local/bin/tool"',
+    'args = ["--flag", "value"]',
+    '',
+  ].join("\n");
+  assert.deepEqual(codexServers(text), [
+    { name: "single", kind: "url", target: "https://one.example/mcp" },
+    { name: "last", kind: "command", target: "/usr/local/bin/tool --flag value" },
+  ]);
+  assert.equal(withoutCodexServer(text, "single").text.includes("single"), false, "a single-quoted name is the same server");
+});
+
 test("a skill folder's name is what the CLIs list it as", () => {
   assert.equal(skillNameFromPath("/Users/tylercaldwell/code/superpowers/skills/brainstorming"), "brainstorming");
   assert.equal(skillNameFromPath("/Users/x/my skill/"), "");

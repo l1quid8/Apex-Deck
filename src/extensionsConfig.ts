@@ -103,27 +103,68 @@ export function claudeServers(text: string): { servers: ListedServer[]; problem:
   return { servers, problem: "" };
 }
 
+interface TomlHeader {
+  /** `[[table]]` rather than `[table]`. */
+  array: boolean;
+  /** The dotted key, unquoted: `[mcp_servers."pro.be"]` is `["mcp_servers", "pro.be"]`. */
+  keys: string[];
+}
+
+/** A table header, however it's spelled: quoted keys, dots in quotes, array-of-tables. */
+function tomlHeader(line: string): TomlHeader | null {
+  const match = /^\s*(\[\[?)(.*?)(\]\]?)\s*(?:#.*)?$/.exec(line);
+  if (!match || (match[1] === "[[") !== (match[3] === "]]")) return null;
+  const keys = tomlKeys(match[2]);
+  return keys.length ? { array: match[1] === "[[", keys } : null;
+}
+
+function tomlKeys(body: string): string[] {
+  const keys: string[] = [];
+  let current = "";
+  let quote: string | null = null;
+  for (let index = 0; index < body.length; index += 1) {
+    const char = body[index];
+    if (quote) {
+      if (char === "\\" && quote === '"' && index + 1 < body.length) { current += body[index + 1]; index += 1; continue; }
+      if (char === quote) { quote = null; continue; }
+      current += char;
+      continue;
+    }
+    if (char === '"' || char === "'") { quote = char; continue; }
+    if (char === ".") { keys.push(current.trim()); current = ""; continue; }
+    current += char;
+  }
+  keys.push(current.trim());
+  return keys.filter((key) => key.length > 0);
+}
+
+function tomlValue(line: string, key: string): string | null {
+  const match = new RegExp(`^\\s*${key}\\s*=\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(line);
+  return match ? match[1].replace(/\\(.)/g, "$1") : null;
+}
+
 /** The names `[mcp_servers.<name>]` gives Codex, in the order the file lists them. */
 export function codexServers(text: string): ListedServer[] {
   const lines = text.split(/\r?\n/);
   const servers: ListedServer[] = [];
   for (let index = 0; index < lines.length; index += 1) {
-    const header = /^\s*\[mcp_servers\.([A-Za-z0-9_-]+)\]\s*(?:#.*)?$/.exec(lines[index]);
-    if (!header) continue;
-    let target = "";
-    let kind: ServerKind = "other";
-    for (let inner = index + 1; inner < lines.length && !/^\s*\[/.test(lines[inner]); inner += 1) {
-      const url = /^\s*url\s*=\s*"([^"]*)"/.exec(lines[inner]);
-      const command = /^\s*command\s*=\s*"([^"]*)"/.exec(lines[inner]);
-      const args = /^\s*args\s*=\s*\[(.*)\]/.exec(lines[inner]);
-      if (url) { target = url[1]; kind = "url"; }
-      else if (command) { target = command[1]; kind = "command"; }
-      else if (args && kind === "command") {
-        const parsed = [...args[1].matchAll(/"([^"]*)"/g)].map((match) => match[1]);
-        if (parsed.length) target = `${target} ${parsed.join(" ")}`;
-      }
+    const header = tomlHeader(lines[index]);
+    if (!header || header.array || header.keys.length !== 2 || header.keys[0] !== "mcp_servers") continue;
+    let url = "";
+    let command = "";
+    let args: string[] = [];
+    for (let inner = index + 1; inner < lines.length; inner += 1) {
+      if (tomlHeader(lines[inner])) break;
+      const foundUrl = tomlValue(lines[inner], "url");
+      const foundCommand = tomlValue(lines[inner], "command");
+      const foundArgs = /^\s*args\s*=\s*\[(.*)\]\s*(?:#.*)?$/.exec(lines[inner]);
+      if (foundUrl !== null) url = foundUrl;
+      else if (foundCommand !== null) command = foundCommand;
+      else if (foundArgs) args = [...foundArgs[1].matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((match) => match[1]);
     }
-    servers.push({ name: header[1], kind: kind === "url" ? "url" : "command", target });
+    if (url) servers.push({ name: header.keys[1], kind: "url", target: url });
+    else if (command) servers.push({ name: header.keys[1], kind: "command", target: [command, ...args].join(" ") });
+    else servers.push({ name: header.keys[1], kind: "other", target: "" });
   }
   return servers;
 }
@@ -202,10 +243,12 @@ export function withoutCodexServer(text: string, name: string, options: { missin
   let removed = false;
   let skipping = false;
   for (const line of lines) {
-    const header = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/.exec(line);
+    // Every header ends the block, including `[[array.tables]]`, which a
+    // `[mcp_servers.x]` scan that only looks for a single bracket misses — and
+    // then eats the table that follows the server.
+    const header = tomlHeader(line);
     if (header) {
-      const parts = header[1].split(".");
-      skipping = parts[0] === "mcp_servers" && parts[1] === name;
+      skipping = header.keys[0] === "mcp_servers" && header.keys[1] === name;
       if (skipping) { removed = true; continue; }
     }
     if (skipping) continue;
