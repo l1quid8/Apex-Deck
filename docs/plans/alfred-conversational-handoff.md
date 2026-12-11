@@ -1,6 +1,6 @@
 # Alfred: conversational handoff (no forms)
 
-Status: plan for review. Owner: Opussy. Reviewer: a different model (permission change, deep review).
+Status: rev 2, Negron findings 1-6 folded in. Owner: Opussy. Reviewer: a different model (permission change, deep review).
 
 ## What the user should see
 
@@ -30,56 +30,90 @@ There's no project, thread or agent picker.
    (`forge` is Forge or Negron, `jigga` is Jigga or Opussy).
 5. Small shape errors in Alfred's delegation (worker display name vs id, a missing new-thread title) are refused instead of normalised (`personal_worker.rs:~2146`).
 
-## Design
+## Design (rev 2, after Negron's review of da6f4e57)
 
-**Authority stays where it is:** a job may start only from the human's own, verified, non-legacy message
-(the existing `human_requests_work` + `message.outside.is_none()` checks). What changes is *how the human's
-words are turned into a destination*. Model-selected fields are no longer the only source.
+**Authority stays host-side.** A job may start only from the human's own, verified, non-legacy message
+(`message.outside.is_none()`), and only when the **host** recognises work intent in that text. A model-proposed
+delegation never counts as intent on its own (rev 1's "OR the model proposed a delegation" made the check circular).
 
-### A. Host resolves the destination from the human's words ("intent slots")
-New module `personal_handoff/intent.rs`. It is pure and unit-tested. It reads only the human message, plus the previous
-human message when that message is a bare follow-up ("call it bug #4", "yes", "go").
-- **Workers:** whole-word matches against saved profile display names and ids (`session.profiles`, current names only).
-  A name the human typed always wins over the model's choice.
-- **Thread:** "new thread", "a thread called X", "call it X" → `new_thread` + title. A match on an existing
-  thread title → that thread. The "last destination" fallback stays as it is.
-- **Project:** "in <project>" / the only authorized project / the last-used project.
-- **Mode:** the existing `human_handoff_mode` (the "no file changes" read-only cap stays).
+### A. One `PendingHandoff` state machine (replaces rev 1's `offered_handoff` and N-1 lookback)
+`save_unrouted_human_handoff` and `save_personal_handoff_draft` collapse into one draft that persists partial slots:
+`project`, `destination` (thread or `new_thread` + title), `workers`, `mode`, `original_request`, `missing`.
+`missing` gains a `Confirm` slot (`HandoffSlot::Confirm`, `HandoffSelection::Confirm`, regenerated
+`src/generated/protocol.ts`). After every fill, `missing` is recomputed with `missing_slot_for`, never the hardcoded
+Project → Thread → Workers order (`apply_selection`, `personal_handoff_select_impl`).
+- `original_request` and `mode` come from the human message that opened the draft. A "no file changes" cap survives follow-ups.
+- The draft is set aside by any unrelated human message, so a later "yes" can't fire it.
 
-### B. Outside-content guard: one-tap confirm, not a form
-When `seen.any()` and the request is a verified human work request, the host builds the destination from the
-**human's words only** (A). Model-proposed fields are ignored. The draft is saved fully filled. Alfred posts one line,
-"Start **Bug #4** in apex-deck with Opussy + Methos?", with a **Start** button. "go", "yes" and "start" from the human also start it.
-If a slot is genuinely missing, Alfred asks **one** question in words ("New thread or Bug #4?"). The next human
-message fills the slot (`HandoffSlot` stays the state machine; the answer comes from text, not buttons).
+### B. Intent slots from the human's words (`personal_handoff/intent.rs`, pure, unit-tested)
+Reads only the current human message (and, when a draft is open, fills only `draft.missing`).
+- **Work intent:** existing imperative verbs + scope strip, plus natural frames: "let's / lets", "we need / we should /
+  i think we need", "get X on", "put X on", "new thread with…". Questions, quotes, negations and the
+  "have you / tell me / do you / did you" rejects stay rejected. `direct_imperative` is shared with per-project ApexAgent
+  (`assistant_conversation.rs:1655`); the new frames go in a personal-only wrapper so that boundary doesn't move.
+- **Workers:** only with assignment framing (`with / use / have / ask / get / put / assign <name>`, `@name`, or a bare
+  answer to a Workers question). Negated mentions ("not Negron", "don't use Negron") are skipped. "Fix the null check"
+  does not name Null. Names resolve against `session.profiles` current display names first; an old id only if unambiguous.
+- **Thread:** "new thread", "a thread called X", "call it X" → `new_thread` + title; an exact existing title → that thread.
+- **Project:** "in <project>", else the only authorized project, else the last-used project.
+- **Mode:** `human_handoff_mode` on `original_request`.
 
-### C. No outside content: start right away (pending the user's decision)
-The draft is admitted at once. The reply is the one-line plan, the chip and Stop.
+### C. `commit_reply` flow
+1. If a draft is open, `personal_handoff_human_reply` handles it first: cancel; confirm ("yes / go / start") only when
+   `missing == Confirm` **and** no worker question is waiting; otherwise fill `missing` via `intent.rs`.
+   Confirm matching stays local to `personal_handoff.rs`; the shared `PlainReply` contract
+   (`assistant-handoff-replies.tsv`) is unchanged. A bare "yes" with no draft and no single waiting worker goes to the
+   model instead of failing with "no single active task" (the 6:01 case).
+2. Otherwise build one candidate. Human slots override model `project / destination / workers`.
+   When `seen.any()` is true, **every** model field is ignored, including `brief`: `brief = original_request`.
+3. **Mode check on every worker**, not only the lead, with a sync helper shared from `assistant_isolation.rs`
+   (`assistant_service.rs:1419` checks all participants). Personal delegation never runs `InPlace`
+   (`assistant_delegation.rs:219`, `assistant_service.rs:170`, `personal_handoff.rs:824`), so the only offers are an
+   isolation-capable worker or read-only: "Negron can't work in a separate copy. Use Opussy instead?" Draft keeps
+   everything else with `missing = Workers`.
+4. A slot still missing → save the draft with that one slot and ask one question in words ("New thread or Bug #4?").
+5. All slots filled:
+   - Host-recognised intent, `!seen.any()`, and the user's setting allows it → admit now; reply is the one-line plan + chip + Stop.
+   - Otherwise (`seen.any()`, the model proposed work on non-work text, or the user wants confirm-always) →
+     `missing = Confirm`; the **host renders** the one-line plan (project, thread, workers, mode) with Start / Cancel.
 
-### D. Drop the verb allow-list
-`human_requests_work` becomes "the human asked for work on a project". It is true when intent slots (A) found a worker, a thread
-or a project together with a task description, OR the model proposed a delegation for this human event. The read-only
-cap and the "have you / did you / tell me" question rejects stay. "Yes", "go" and "do it" after an Alfred offer resolve
-to the offer recorded on the previous Alfred message (new field `offered_handoff` on that message).
+### D. Taint that lasts (pre-existing gap, widened by #208's full reads)
+`admin_conversation` tracks `seen_outside` but never returns it (`admin.rs:431,536`), and `commit_reply` only sets
+`OutsideSource::Screen` (`personal_worker.rs:1225`). After `FRESH_RESULT_MS` (2 min) Alfred's own summary of a read
+thread is in context with `seen.any() == false`. Fix: return `seen_outside` and persist `OutsideSource::Report` on any
+reply produced after reading thread or memory content.
 
-### E. Mode-aware worker check before admission
-If a named worker can't run the mode (Gemini + isolated), Alfred says so in one sentence:
-"Negron can't work in a separate copy. Use Opussy instead, or run Negron in place?" No job is created.
+### E. Real reasons and normalisation
+- Keep `Err(e)` from capture/admission (`personal_worker.rs:1103`) and show it as one sentence.
+- `reply_json` (`:342-355`) records why a delegation failed schema parsing, not just a `bad_delegations` count.
+- `task_check` (`:2146`): when `argv[0]` is a known room tool (`room.assign`…), move it to `task.tool` instead of refusing.
+- `delegation_failed` is tagged from a typed kind, not by string-matching the old refusal text (`:1225`).
+- `delegation_worker` (`:1040`) resolves names for `new_thread` from saved profiles, not only existing rooms.
+- `personal_handoff_options_impl` (`personal_handoff.rs:892`) stops letting old room names shadow `session.profiles`.
 
-### F. Real reasons
-`Err(e)` from capture/admission is kept and shown as one plain sentence.
+### F. Alfred knows the agents up front
+`personal_room_context` includes eligible saved profiles (id, current display name, can run isolated) so step 0 can
+delegate without `app.agent.list` (`admin.rs:450` strips delegations when `step > 0`).
 
-### G. UI removal
-- Phone + desktop: `HandoffDraftView`'s project/thread/worker pickers and the "Delegate a task" button on
-  `delegation_failed` go. The draft is shown as one line plus Start.
-- Alfred's "Read the chat. Its saved messages are in Tasks." bubbles move into the grey steps line (already built in #181).
+### G. UI
+- Phone + desktop: `HandoffDraftView` loses the project/thread/worker pickers. It shows the host-rendered one-line plan
+  with Start / Cancel when `missing == Confirm`, and nothing extra while a question is asked in words.
+- The "Delegate a task" button on `delegation_failed` goes.
+- "Read the chat. Its saved messages are in Tasks." folds into the grey steps line only for **succeeded inline** reads
+  whose reply has `stepCount > 0` (`assistantConversation.ts:18`). Failed, standalone and scheduled reads stay visible.
+
+## Open decision (Wiseup2Riseup)
+Clean request in your own words: start right away with Stop (recommended), or always tap Start? Anything after Alfred
+read a thread always needs a tap either way.
 
 ## Out of scope
-Thread read limits (Thadious, `fix/alfred-full-thread-reads`). The Tasks-screen "Delegate a task" form for manual use stays.
+Thread read limits (PR #208). The Tasks-screen "Delegate a task" form stays. Mid-turn steer from Alfred's chat (dropped).
 
 ## Tests
-- `intent.rs`: "lets get opussy and methos on X", "create a new thread with opussy", "call it bug#4" follow-up,
-  "yes" after an offer, an unknown name → one question, an old name ("Forge") → current profile only if unambiguous.
-- `commit_reply`: with `seen.any()`, model workers are ignored and human-named workers are kept.
-  Without it, the job starts. Gemini + isolated → refusal sentence, no task.
-- Live: re-run the 6:14 sentence and the Dec 6 three-message sequence on the 13 Pro (Dev-HMR bundle).
+- `intent.rs`: "lets get opussy and methos on X", "create a new thread with opussy", "use Opussy, not Negron",
+  "have Opussy fix what Negron broke" (Opussy only), "fix the null check" (no worker), "call it bug#4" filling a draft,
+  "yes" with no draft, old name "Forge" → current profile only if unambiguous.
+- `commit_reply`: `seen.any()` ignores model workers and brief; no-taint start; Gemini or any non-isolated worker →
+  one sentence, no task; "no file changes" survives a "call it X" follow-up; unrelated message sets the draft aside.
+- Taint: a reply written after `app.thread.read` is still tainted after 2 minutes.
+- Live: the 6:14 sentence, the Dec 6 three-message sequence, and "Yes" to an Alfred offer, on the 13 Pro (Dev-HMR bundle).
