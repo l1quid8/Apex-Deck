@@ -248,6 +248,8 @@ pub struct Host {
     /// One lock per assistant around its Sendblue polling state, so a poll, a
     /// notice and a test text can't write over each other.
     pub(crate) sendblue_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Sendblue's live event stream, open only while a line here wants it.
+    pub(crate) sendblue_stream: crate::personal_sendblue::stream::Stream,
 }
 
 /// Counts one running chain for as long as it lives.
@@ -446,6 +448,7 @@ impl Host {
             finance,
             sendblue: Default::default(),
             sendblue_locks: Mutex::default(),
+            sendblue_stream: Default::default(),
         });
 
         let _ = host.me.set(Arc::downgrade(&host));

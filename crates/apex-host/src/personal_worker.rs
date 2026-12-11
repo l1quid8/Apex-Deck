@@ -651,6 +651,9 @@ impl Host {
                         delay = delay.min(Duration::from_secs(5));
                     }
                 }
+                // Sendblue's live stream: opened while a line here wants it,
+                // closed the moment none does. Every settings change wakes this.
+                host.personal_sendblue_stream_tick();
                 // Texts from the phone, every few seconds while the bridge is on.
                 if host.sendblue.due(at) {
                     host.sendblue.defer(at + 5_000);
