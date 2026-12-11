@@ -243,6 +243,8 @@ pub struct Host {
     runner_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) runner_service: Arc<Mutex<crate::runner::service::RunnerService>>,
     pub(crate) finance: Arc<crate::finance::Finance>,
+    /// When the worker loop next looks for Sendblue texts.
+    pub(crate) sendblue: crate::personal_sendblue::Schedule,
 }
 
 /// Counts one running chain for as long as it lives.
@@ -439,6 +441,7 @@ impl Host {
             fold_queue,
             runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(), agent_instances,
             finance,
+            sendblue: Default::default(),
         });
 
         let _ = host.me.set(Arc::downgrade(&host));

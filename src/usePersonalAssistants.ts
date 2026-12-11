@@ -9,7 +9,7 @@ import { assistantIdentityKey, projectIdentityKey, type AssistantRef, type Assis
 import { ASSISTANT_FOLDER, ASSISTANT_PROFILE, linkThisMacOn, requestId, runMachineBridge } from "./personalAssistant.ts";
 import type { AssistantProjectBinding } from "./assistantIdentity.ts";
 import type { PersonalTask, PersonalTodo } from "./personalAssistant.ts";
-import type { PersonalAssistantRecord, PersonalLane, PersonalSettings, ConnectorState, BrowserView, BrowserInput } from "./personalAssistant.ts";
+import type { PersonalAssistantRecord, PersonalLane, PersonalSettings, ConnectorState, BrowserView, BrowserInput, SendblueStatus, SendblueTestReceipt } from "./personalAssistant.ts";
 import { unsupported as unsupportedCommand } from "./threadMove.ts";
 import { createProjectMemoryClient, PROJECT_MEMORY_CAPABILITY } from "./projectMemory.ts";
 import { LOCAL_HOST_NAME } from "./hostFacts.ts";
@@ -343,6 +343,15 @@ export class PersonalAssistantsCollection {
       },
       unlinkMachine: hostId => after("personal_machine_unlink", { hostId }),
       connectors: () => call<ConnectorState[]>("personal_connectors"),
+      sendblue: () => call<SendblueStatus>("personal_sendblue_status", { assistantId: need() }),
+      configureSendblue: async input => {
+        const status = await call<SendblueStatus>("personal_sendblue_configure", { assistantId: need(), ...input });
+        need();
+        if (status.enabled !== input.enabled) throw new Error("The host did not save the bridge setting. Refresh before trying again.");
+        return status;
+      },
+      testSendblueText: () => call<SendblueTestReceipt>("personal_sendblue_test", { assistantId: need() }),
+      disconnectSendblue: () => call<SendblueStatus>("personal_sendblue_disconnect", { assistantId: need() }),
       saveKey: async (name, value) => { await call("api_key_save", { name, key: value }); },
       removeKey: async name => { await call("api_key_remove", { name }); },
       browserView: () => browserCaller(row.routeHostId, call)<BrowserView>("personal_browser_view"),
