@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::personal::{now, EventSource, Notice, PersonalAssistant};
+use crate::personal::{now, EventSource, EventState, Notice, PersonalAssistant};
 use crate::Host;
 
 pub const KEY_ID: &str = "SENDBLUE_API_KEY_ID";
@@ -42,8 +42,8 @@ pub const KEY_SECRET: &str = "SENDBLUE_API_SECRET_KEY";
 /// stand-in (tests, or a proxy on this machine); a value pointing anywhere else
 /// is ignored so a stray variable can't carry the keys off this machine.
 const DEFAULT_BASE: &str = "https://api.sendblue.co";
-/// One poll every five seconds. Sendblue allows 100 requests per 10 seconds,
-/// so this uses about 2% of that.
+/// One poll every five seconds. Sendblue publishes no poll rate limit for this
+/// endpoint, so the poller backs off whenever a `429` says to.
 const POLL_MS: u64 = 5_000;
 /// Handles remembered so a replayed poll is never a second request.
 const MAX_SEEN: usize = 2_000;
@@ -58,7 +58,7 @@ const PER_PASS: usize = 6;
 /// Texts picked up per pass. The rest wait for the next poll, in order.
 const MAX_TEXTS_PER_PASS: usize = 10;
 /// Messages asked for per poll. Ascending order means the oldest come first.
-const PAGE: u64 = 50;
+const PAGE: u64 = 100;
 /// Pages followed in one poll, so a backlog costs ten requests, not a loop.
 const MAX_PAGES: usize = 10;
 /// Nothing older than this is run at pickup. A machine that slept, or a bridge
@@ -375,7 +375,14 @@ pub(crate) fn classify(message: &Value, owner: &str) -> Inbound {
     }
     let text = text_field("content").unwrap_or_default().trim();
     if text.is_empty() {
-        let media = message.get("media_url").is_some() || message.get("location").is_some() || text_field("message_type") == Some("location");
+        // Sendblue sends `"media_url": ""` on an ordinary text, so a field being
+        // present proves nothing: it has to hold something.
+        let filled = |name: &str| match message.get(name) {
+            Some(Value::String(value)) => !value.trim().is_empty(),
+            Some(value) => !value.is_null(),
+            None => false,
+        };
+        let media = filled("media_url") || filled("location") || text_field("message_type") == Some("location");
         return if media { Inbound::Media } else { Inbound::Drop };
     }
     if tapback(text) {
@@ -486,7 +493,7 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
 /// Inbound texts since `watermark`, oldest first, page by page. A rate limit
 /// comes back as status 429 with the delay Sendblue asked for.
 ///
-/// Pages are followed while `pagination.hasMore` says so. One page of fifty
+/// Pages are followed while `pagination.total` says there is more. One page
 /// would otherwise pin the watermark: a burst of more messages than fit in the
 /// two-minute overlap would be re-read for ever and nothing newer would run.
 pub(crate) async fn list_inbound(base: &str, keys: &Keys, cfg: &Configure, watermark: &str) -> Result<Vec<Value>, Fetch> {
@@ -534,11 +541,18 @@ async fn one_page(client: &reqwest::Client, base: &str, keys: &Keys, cfg: &Confi
     let Some(data) = body.get("data").and_then(Value::as_array) else {
         return Err(Fetch { status, retry_after: wait, error: "Sendblue's answer had no message list.".into() });
     };
-    let more = body
+    // `pagination` carries `limit`, `offset` and `total` — there is no
+    // `hasMore` field to ask for. With a total, keep going until it is reached;
+    // without one, a full page is the only sign that another may follow.
+    let count = data.len() as u64;
+    let total = body
         .get("pagination")
-        .and_then(|pagination| pagination.get("hasMore").or_else(|| pagination.get("has_more")))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .and_then(|pagination| pagination.get("total"))
+        .and_then(Value::as_u64);
+    let more = match total {
+        Some(total) => offset + count < total,
+        None => count == PAGE,
+    };
     Ok((data.clone(), more))
 }
 
@@ -567,6 +581,20 @@ pub(crate) async fn send_text(base: &str, keys: &Keys, cfg: &Configure, number: 
     Ok(handle)
 }
 
+/// The text of a `#`-heading, or `None` when a hash isn't one. `#123 is fixed`
+/// and `#!/bin/sh` are content: a marker needs a space after it, or to be the
+/// whole line.
+fn heading_of(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.trim_start_matches('#');
+    if rest.len() == trimmed.len() {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some("");
+    }
+    rest.strip_prefix(' ').or_else(|| rest.strip_prefix('\t')).map(str::trim_start)
+}
+
 /// Markdown flattened into what iMessage actually shows: no asterisks, no
 /// backticks, no `#`, and a link's address kept in brackets where it can be read.
 ///
@@ -588,8 +616,8 @@ pub(crate) fn plain_text(markdown: &str) -> String {
             body.push('\n');
             continue;
         }
-        let kept = if trimmed.starts_with('#') {
-            trimmed.trim_start_matches('#').trim_start()
+        let kept = if let Some(heading) = heading_of(trimmed) {
+            heading
         } else if let Some(rest) = trimmed.strip_prefix("> ") {
             rest
         } else if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
@@ -877,11 +905,26 @@ pub(crate) fn pending(assistant: &PersonalAssistant, tracked: &HashSet<String>, 
             // Work a text started that stopped at an approval: say so on the
             // phone whatever the notice setting, or the phone just goes quiet.
             ("system", "approval") => format!("Waiting for your OK in Deck: {}", message.text),
+            // A request that ended in failure — a refused event, a model that
+            // errored. Deck shows the reason and the phone would hear nothing
+            // at all, which is the one case where being away from the Mac
+            // leaves you with no idea what happened.
+            //
+            // Routine updates ("Running `ls` without asking", "Sent a helper to
+            // look into this") are posted the same way, so only a failed event
+            // earns a text.
+            ("system", "update") if event_failed(assistant, event) => message.text.clone(),
             _ => continue,
         };
         out.push(Outgoing { id: message.id.clone(), text });
     }
     out
+}
+
+/// Whether the request behind a message ended in failure. Only then is a
+/// `system`/`update` note worth a text.
+fn event_failed(assistant: &PersonalAssistant, event_id: &str) -> bool {
+    assistant.events.iter().any(|event| event.id == event_id && event.state == EventState::Failed)
 }
 
 fn safe_name(id: &str) -> String {
@@ -1155,14 +1198,20 @@ impl Host {
         let mut refusal: Option<String> = None;
         for message in messages {
             let handle = message.get("message_handle").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
-            let sent_at = message.get("date_sent").and_then(Value::as_str).and_then(millis)
-                .or_else(|| message.get("date_created").and_then(Value::as_str).and_then(millis))
-                .unwrap_or_else(now);
-            if sent_at > latest {
-                latest = sent_at;
-            }
             if handle.is_empty() || state.seen.iter().any(|seen| seen == &handle) {
                 continue;
+            }
+            // `date_sent` is the documented field, and the only time worth
+            // trusting. Treating a missing one as "now" would turn a message
+            // with a mangled timestamp into a brand-new request and run it, and
+            // this endpoint documents no `date_created` to fall back to.
+            let Some(sent_at) = message.get("date_sent").and_then(Value::as_str).and_then(millis) else {
+                push_bounded(&mut state.seen, handle, MAX_SEEN);
+                state.last_ignored = Some("Ignored a message with no readable date_sent, so I can't tell how old it is. Send it again if I didn't answer.".into());
+                continue;
+            };
+            if sent_at > latest {
+                latest = sent_at;
             }
             match classify(&message, &owner) {
                 Inbound::Drop => {
@@ -1245,19 +1294,31 @@ impl Host {
         Ok(())
     }
 
+    /// Nothing to send while the bridge is off, unfinished or paused.
+    fn sendblue_off(&self, assistant: &PersonalAssistant) -> bool {
+        let cfg = Configure::load(assistant);
+        !cfg.enabled || !cfg.ready() || self.sendblue_paused(assistant).is_some()
+    }
+
     /// Text the answers whose questions came from the phone. Deck-typed
     /// messages never come through here, because only this bridge's requests
     /// are tracked. Each part is recorded before its one attempt and is never
     /// repeated: a reply that may not have arrived is reported, not resent.
     async fn sendblue_deliver(self: &Arc<Self>, assistant: &PersonalAssistant, path: &PathBuf) -> Result<(), String> {
-        let assistant = self.personal_get(&assistant.id)?;
-        let cfg = Configure::load(&assistant);
-        if !cfg.enabled || !cfg.ready() || self.sendblue_paused(&assistant).is_some() {
+        // Before waiting for the lock: most passes have nothing to say.
+        if self.sendblue_off(assistant) {
             return Ok(());
         }
         let Some(keys) = Keys::load() else { return Ok(()) };
         let lock = self.sendblue_lock(&assistant.id);
         let _guard = lock.lock().await;
+        // Settings can change while this waits. The reply goes out from the line
+        // that is saved now, not the one saved when the pass began.
+        let assistant = self.personal_get(&assistant.id)?;
+        if self.sendblue_off(&assistant) {
+            return Ok(());
+        }
+        let cfg = Configure::load(&assistant);
         let mut state = read_state(path);
         // A delegated task lives in the host's ledger, so resolving its parent
         // takes the ledger, not the assistant's own task list.
@@ -1743,7 +1804,8 @@ mod tests {
     }
 
     fn listing(messages: Value) -> String {
-        json!({ "status": "OK", "data": messages, "pagination": { "total": 1 } }).to_string()
+        let total = messages.as_array().map_or(0, Vec::len);
+        json!({ "status": "OK", "data": messages, "pagination": { "limit": PAGE, "offset": 0, "total": total } }).to_string()
     }
 
     fn queued() -> String {
@@ -2305,15 +2367,16 @@ mod tests {
     #[tokio::test]
     async fn a_busy_window_is_paged_so_the_watermark_keeps_moving() {
         let at = now();
+        // `pagination` is `limit`, `offset` and `total`; there is no `hasMore`.
         let first = json!({
             "status": "OK",
             "data": [inbound_at("msg-1", "one", at), inbound_at("msg-2", "two", at + 1)],
-            "pagination": { "hasMore": true, "total": 3 }
+            "pagination": { "limit": PAGE, "offset": 0, "total": 3 }
         }).to_string();
         let second = json!({
             "status": "OK",
             "data": [inbound_at("msg-3", "three", at + 2)],
-            "pagination": { "hasMore": false, "total": 3 }
+            "pagination": { "limit": PAGE, "offset": 2, "total": 3 }
         }).to_string();
         let mock = server(vec![reply(200, &[], first), reply(200, &[], second)]).await;
         let fixture = bridge_to(&mock.base, true, false).await;
@@ -2329,6 +2392,29 @@ mod tests {
         let watermark = fixture.state().watermark.expect("a watermark");
         assert_eq!(millis(&watermark), Some(at + 2 - OVERLAP_MS), "the window follows the newest page, not the first");
         drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn a_full_page_with_no_total_is_still_followed() {
+        let at = now();
+        let crowd: Vec<Value> = (0..PAGE).map(|n| inbound_at(&format!("msg-{n}"), "hello", at)).collect();
+        let first = json!({ "status": "OK", "data": crowd }).to_string();
+        let second = json!({
+            "status": "OK",
+            "data": [inbound_at("msg-last", "last", at + 1)],
+            "pagination": { "limit": PAGE, "offset": PAGE, "total": PAGE + 1 }
+        }).to_string();
+        let mock = server(vec![reply(200, &[], first), reply(200, &[], second)]).await;
+        let keys = Keys { id: "id".into(), secret: "secret".into() };
+        let cfg = Configure { sendblue_number: "+15551234567".into(), owner_number: OWNER.into(), ..Configure::default() };
+
+        let all = list_inbound(&mock.base, &keys, &cfg, "2020-01-01T00:00:00Z").await.expect("a list");
+
+        assert_eq!(all.len(), PAGE as usize + 1, "both pages, oldest first");
+        assert_eq!(all.last().and_then(|message| message.get("message_handle")).and_then(Value::as_str), Some("msg-last"));
+        let gets = mock.gets();
+        assert_eq!(gets.len(), 2, "without a total, a full page means look again: {gets:?}");
+        assert!(gets[1].path.contains(&format!("offset={PAGE}")), "{}", gets[1].path);
     }
 
     #[tokio::test]
@@ -2414,5 +2500,71 @@ mod tests {
         state.last_error = Some("Local-only mode is on.".into());
         assert!(paused_change(&state, "Local-only mode is on.").is_none(), "the panel already says it");
         assert!(paused_change(&state, "This assistant is paused.").is_some(), "a new reason is written");
+    }
+
+    #[test]
+    fn a_request_that_failed_is_texted_but_a_routine_update_is_not() {
+        let first = request_for("msg-30");
+        let second = request_for("msg-31");
+        let mut broke = event("pe-1", &first, EventSource::Human { text: "Delete the old builds".into(), view_context: None });
+        broke.state = EventState::Failed;
+        // A command that ran without asking says so the same way, and the event
+        // behind it finishes normally: that one is not worth a buzz.
+        let working = event("pe-2", &second, EventSource::Human { text: "List the builds".into(), view_context: None });
+        let mut failure = message_from("m-fail", "pe-1", "system", "I couldn't answer that: the model errored.");
+        failure.kind = "update".into();
+        failure.at = 1;
+        let mut routine = message_from("m-routine", "pe-2", "system", "Running `ls` without asking: it's a read, and your rules let it run.");
+        routine.kind = "update".into();
+        routine.at = 2;
+
+        let assistant = assistant_with(vec![broke, working], vec![], vec![failure, routine]);
+        let state = State { requests: vec![first, second], ..State::default() };
+        let tracked = tracked(&assistant, &state, no_delegations);
+        let queued: Vec<String> = pending(&assistant, &tracked, &state).into_iter().map(|out| out.text).collect();
+        assert_eq!(queued, ["I couldn't answer that: the model errored."], "the phone hears about the failure and nothing else");
+    }
+
+    #[tokio::test]
+    async fn a_text_with_no_readable_time_is_never_run() {
+        let mut undated = inbound("msg-undated", "Delete the old builds");
+        let object = undated.as_object_mut().unwrap();
+        object.remove("date_sent");
+        // The old fallback: a creation time made it look brand new.
+        object.insert("date_created".into(), Value::String(iso(now())));
+
+        let mock = server(vec![reply(200, &[], listing(json!([undated, inbound("msg-good", "Ship it")]))) ]).await;
+        let fixture = bridge_to(&mock.base, true, false).await;
+
+        fixture.host.personal_sendblue_pass().await;
+
+        let events = fixture.events();
+        assert_eq!(events.len(), 1, "only the text with a time runs: {events:?}");
+        assert!(matches!(&events[0].source, EventSource::Human { text, .. } if text == "Ship it"));
+        let state = fixture.state();
+        assert!(state.seen.contains(&"msg-undated".to_owned()));
+        assert!(
+            state.last_ignored.as_deref().is_some_and(|note| note.contains("date_sent")),
+            "{:?}",
+            state.last_ignored
+        );
+        drop(fixture);
+    }
+
+    #[test]
+    fn an_empty_media_url_is_not_a_picture() {
+        // Sendblue puts `"media_url": ""` on every plain text, so presence alone
+        // used to turn an empty message into "Text only for now."
+        assert_eq!(classify(&message(json!({"content": "", "media_url": ""})), OWNER), Inbound::Drop);
+        assert_eq!(classify(&message(json!({"content": " ", "media_url": null})), OWNER), Inbound::Drop);
+        assert_eq!(classify(&message(json!({"content": "", "media_url": "https://cdn/x.jpg"})), OWNER), Inbound::Media);
+    }
+
+    #[test]
+    fn a_hash_that_is_not_a_heading_stays() {
+        assert_eq!(plain_text("#123 is fixed"), "#123 is fixed");
+        assert_eq!(plain_text("#!/bin/sh ran fine"), "#!/bin/sh ran fine");
+        assert_eq!(plain_text("## Done"), "Done");
+        assert_eq!(plain_text("#"), "");
     }
 }
