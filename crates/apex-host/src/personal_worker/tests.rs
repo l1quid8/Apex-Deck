@@ -564,6 +564,30 @@ async fn a_closed_permitted_room_is_found_from_its_discussion() {
 }
 
 #[tokio::test]
+async fn an_inline_thread_read_hands_the_model_the_whole_message_not_the_receipt_excerpt() {
+    let f = Fixture::new();
+    f.project_chat(crate::personal_workspace::ProjectTools::Full);
+    f.full_access();
+    let mut saved = f.host.store().room(THREAD).unwrap().unwrap();
+    let long = format!("START {} END-OF-REPORT", "word ".repeat(1_400));
+    for seq in 0..3 {
+        let text = if seq == 1 { long.clone() } else { format!("short {seq}") };
+        saved.snapshot.transcript.push(apex_core::Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, servers: vec![], seq, speaker: apex_core::Speaker::Human, text, at: None });
+    }
+    f.host.store().save_room(THREAD, &saved).unwrap();
+    let fake = Fake::new(true);
+    fake.say(&serde_json::json!({"appCall":{"tool":"app.thread.read","args":{"id":THREAD,"last":3}}}).to_string());
+    fake.say(r#"{"reply":"Read it."}"#);
+    f.host.start_personal_worker_with(fake.tools()).unwrap();
+    let turn = f.host.personal_send(&f.id, "whole-read", "What did the report say in Checkout fix?").unwrap();
+    f.until("read turn finishes", |a| a.events.iter().any(|e| e.id == turn.event_id && e.state == EventState::Done)).await;
+    let requests = fake.requests.lock().unwrap();
+    let seen = requests.last().unwrap().turns.iter().map(|t| t.content.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(seen.contains("END-OF-REPORT"), "the model sees the message to its last word: {}", &seen.chars().take(600).collect::<String>());
+    assert!(seen.contains("Messages 1–3 of 3"));
+}
+
+#[tokio::test]
 async fn a_long_chat_read_keeps_the_newest_messages() {
     let fixture = Fixture::new();
     fixture.project_chat(crate::personal_workspace::ProjectTools::Full);
@@ -579,8 +603,9 @@ async fn a_long_chat_read_keeps_the_newest_messages() {
     fixture.drain(&fake.tools()).await;
     let task = fixture.task();
     let kept = &task.receipts[0].output_excerpt;
-    assert!(kept.contains("11-marker") && !kept.contains("(cut)"), "{kept}");
-    assert!(!kept.contains("[User] 0-marker"), "the oldest gives way first");
+    assert!(kept.len() <= 4 * 1024 + 32, "the receipt keeps a short excerpt: {}", kept.len());
+    assert!(kept.contains("11-marker") && kept.contains("Messages 1–12 of 12"), "{kept}");
+    assert!(!kept.contains("#1 [Human] 0-marker"), "the oldest gives way first in the receipt");
 }
 
 #[tokio::test]

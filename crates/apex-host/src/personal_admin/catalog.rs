@@ -20,6 +20,7 @@ enum Agent {
 }
 arguments!(Empty {});
 arguments!(Id { id: String });
+arguments!(ReadThread { id: String, last: Option<u32>, before: Option<u32>, message: Option<u32> });
 arguments!(Profile {
     profile: ParticipantConfig
 });
@@ -93,7 +94,7 @@ macro_rules! catalog {
 }
 catalog! {
     "app.agent.list":Read(Empty), "app.agent.create":Write(Profile), "app.agent.update":Write(Profile), "app.agent.delete":Destructive(Id),
-    "app.thread.list":Read(Empty), "app.thread.read":Read(Id), "app.thread.create":Write(Create), "app.thread.configure":Write(Options),
+    "app.thread.list":Read(Empty), "app.thread.read":Read(ReadThread), "app.thread.create":Write(Create), "app.thread.configure":Write(Options),
     "app.thread.rename":Write(Title), "app.thread.pin":Write(Pin), "app.thread.archive":Write(Archive), "app.thread.restore":Write(Id),
     "app.thread.send":Write(Send), "app.thread.stop":Write(Id), "app.thread.add_agent":Write(AddAgent), "app.thread.remove_agent":Write(RemoveAgent),
     "app.thread.trash":Destructive(Id), "app.thread.delete":Destructive(Id),
