@@ -73,9 +73,14 @@ public enum ScreenshotPolicy {
       ["type": "image", "mimeType": "image/jpeg", "data": jpeg.base64EncodedString()]]]
   }
   public static var tool: [String: Any] {
-    ["name": "get_screenshot", "description": "Capture the granted app's window as a JPEG. Use its image_snapshot and pixel x/y with click_point, drag and scroll.",
-      "inputSchema": ["type": "object", "properties": [String: Any](), "required": [String](), "additionalProperties": false],
+    ["name": "get_screenshot", "description": "Capture the granted app's window as a JPEG. Use its image_snapshot and pixel x/y with click_point, drag and scroll. Child windows, sheets and popovers of that window are included. Optional window_id picks one of the app's windows: the \"w-N\" number from list_windows, or the window_id number from an earlier screenshot.",
+      "inputSchema": ["type": "object", "properties": ["window_id": windowIDProperty], "required": [String](), "additionalProperties": false],
       "annotations": ["readOnlyHint": true, "destructiveHint": false, "openWorldHint": false]]
+  }
+  /// Both spellings an agent already has: list_windows prints "w-N", a screenshot prints N.
+  public static var windowIDProperty: [String: Any] {
+    ["type": ["string", "integer"],
+     "description": "Optional window of the granted app: \"w-N\" from list_windows or the number from a screenshot. Absent means the app's own choice of window."]
   }
   public static func guarded<T>(latch: Latch, id: String, operation: () throws -> T) throws -> T {
     try latch.check(id)

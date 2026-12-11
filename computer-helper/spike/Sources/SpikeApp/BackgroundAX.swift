@@ -104,7 +104,62 @@ func insidePage(_ control: AXUIElement) -> Bool {
 
 // MARK: - Accessibility extensions for background
 
+/// Which window a reading or capture is about. An agent names one with the two spellings it
+/// already has: list_windows prints "w-N", and a screenshot prints N.
+enum WindowChoice: Equatable {
+  /// No window named: the app's own best window, as before.
+  case best
+  case named(CGWindowID)
+
+  var id: CGWindowID? {
+    if case .named(let id) = self { return id }
+    return nil
+  }
+
+  /// Never guesses. A boolean, a fraction, an empty string or any other shape is refused
+  /// rather than quietly reading some other window.
+  static func parse(_ value: Any?) throws -> WindowChoice {
+    switch value {
+    case nil, is NSNull: return .best
+    case let text as String:
+      let digits = text.hasPrefix("w-") ? String(text.dropFirst(2)) : text
+      guard !digits.isEmpty, digits.count <= 10, digits.allSatisfy({ $0.isASCII && $0.isNumber }),
+        let number = UInt32(digits), number > 0 else { throw Refusal("invalid_window_id") }
+      return .named(number)
+    case let number as NSNumber:
+      // A JSON boolean arrives as a number too; only a whole, positive window number counts.
+      guard CFGetTypeID(number) != CFBooleanGetTypeID() else { throw Refusal("invalid_window_id") }
+      let value = number.doubleValue
+      guard value.isFinite, value >= 1, value <= Double(UInt32.max), value == value.rounded() else {
+        throw Refusal("invalid_window_id")
+      }
+      return .named(CGWindowID(value))
+    default: throw Refusal("invalid_window_id")
+    }
+  }
+}
+
 extension Accessibility {
+  /// The named window of the granted app, or the window `window()` would pick when none is
+  /// named. A window that closed, or a number belonging to another app, is refused: no other
+  /// window of the same app stands in for it.
+  func window(id: CGWindowID?) throws -> WindowTarget {
+    guard let id = id else { return try window() }
+    guard trusted() else { throw Refusal("accessibility_not_trusted") }
+    // Only the format is checked here; the self-app rule is enforced by the caller.
+    guard Policy.target(targetBundle, fullAccess: true) else { throw Refusal(Accessibility.noAppChosen) }
+    let app = try running(targetBundle)
+    try verifyIdentity?(app)
+    let root = AXUIElementCreateApplication(app.processIdentifier)
+    Thread.current.threadDictionary["axDeadline"] = ProcessInfo.processInfo.systemUptime + 1.0
+    defer { Thread.current.threadDictionary.removeObject(forKey: "axDeadline") }
+    guard let window = BackgroundSupport.allWindows(root: root).first(where: { windowNumber($0) == id }),
+      let frame = rect(window)
+    else { throw Refusal("window_not_found") }
+    return WindowTarget(app: app, launch: app.launchDate, window: window, windowID: id, frame: frame,
+      title: string(window, kAXTitleAttribute) ?? "")
+  }
+
   /// List all windows for current target bundle with minimized state.
   func listWindowInfos() throws -> [WindowInfo] {
     guard trusted() else { throw Refusal("accessibility_not_trusted") }

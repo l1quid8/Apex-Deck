@@ -45,4 +45,19 @@ final class NativeLiveTests: XCTestCase {
     let pressed = try server.call(["name": "press_key", "arguments": ["snapshot": again.snapshot, "key": "Escape"]], id: "k1")
     XCTAssertTrue(text(pressed).hasPrefix("pressed"))
   }
+  /// The subrole decode and the ancestry walk against real elements. Most controls, and every
+  /// application root, have no subrole at all: an app answers that with `noValue` or
+  /// `attributeUnsupported`, and reading either as a failed read refuses every set_value.
+  func testSafetyCheckAgreesWithRealElements() throws {
+    guard ProcessInfo.processInfo.environment["APEX_LIVE_NATIVE"] != nil else { throw XCTSkip("live only") }
+    let front = try XCTUnwrap(NSWorkspace.shared.frontmostApplication)
+    let root = AXUIElementCreateApplication(front.processIdentifier)
+    XCTAssertEqual(readString(root, kAXSubroleAttribute), .empty, "an app root has no subrole, it is not unreadable")
+    XCTAssertEqual(readString(root, kAXRoleAttribute), .value(kAXApplicationRole))
+    guard let window = element(root, kAXFocusedWindowAttribute) else { throw XCTSkip("no focused window") }
+    if case .failed = readString(window, kAXSubroleAttribute) { XCTFail("a real window's subrole read failed") }
+    // The point of the whole walk: a real chain has to reach the app's own root.
+    XCTAssertTrue(safe(window, root: front.processIdentifier), "a real window's ancestry reaches its app root")
+    XCTAssertFalse(safe(window, root: front.processIdentifier + 1), "another process's root is no stand-in")
+  }
 }

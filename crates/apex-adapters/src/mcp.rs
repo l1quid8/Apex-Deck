@@ -26,6 +26,12 @@ pub(crate) fn redacted_step(tool: &str, arguments: &Value) -> RedactedStep {
             Some(text) => format!("Type {} characters", text.chars().count()),
             None => "Type text".into(),
         },
+        // A written value is the same private text a typed one is: only its length shows.
+        "set_value" => match arguments["value"].as_str() {
+            Some(value) => format!("Set a field to {} characters", value.chars().count()),
+            None => "Set a field".into(),
+        },
+        "get_app_state" => "Read app state".into(),
         "click" => "Click a control".into(),
         "click_point" => "Click a point".into(),
         "drag" => "Drag".into(),
@@ -382,6 +388,28 @@ mod tests {
     fn a_tool_that_can_spend_money_or_publish_makes_a_risky_action() {
         assert!(action("x-mcp", "post_tweet", &json!({"text": "hi"})).risky);
         assert!(!action("github", "fetch_pr_patch", &json!({})).risky);
+    }
+
+    #[test]
+    fn a_written_value_is_as_private_as_a_typed_one() {
+        // Only the length may leave the helper: the value itself is the person's text.
+        assert_eq!(redacted_step("set_value", &json!({"value": "SECRET"})).label, "Set a field to 6 characters");
+        assert_eq!(redacted_step("set_value", &json!({})).label, "Set a field");
+        assert!(!redacted_step("set_value", &json!({"value": "SECRET"})).label.contains("SECRET"));
+        assert_eq!(redacted_step("get_app_state", &json!({"app": "SECRET"})).label, "Read app state");
+    }
+
+    #[test]
+    fn writing_a_field_asks_and_reading_a_whole_window_does_not() {
+        assert!(needs_approval("set_value"), "a direct field write asks");
+        assert!(!needs_approval("get_app_state"), "the combined read never asks");
+        let write = action("apex-computer", "set_value", &json!({"value": "SECRET"}));
+        assert!(write.risky);
+        assert_eq!(write.detail, "", "computer content is never kept in the step");
+        assert!(!write.title.contains("SECRET"));
+        let read = action("apex-computer", "get_app_state", &json!({"app": "SECRET"}));
+        assert!(!read.risky);
+        assert_eq!(read.detail, "");
     }
 
     use super::*;
