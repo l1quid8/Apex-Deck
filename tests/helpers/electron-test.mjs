@@ -17,12 +17,8 @@ const contents = new Set();
 let netstatDone = false;
 app.on('ready', () => {
   log('app ready');
-  const { session } = require('electron');
-  const f = { urls: ['http://*/*'] };
-  const main = (d) => d.resourceType === 'mainFrame' || d.resourceType === 'subFrame';
-  session.defaultSession.webRequest.onBeforeSendHeaders(f, (d, cb) => { if (main(d)) log('request', d.resourceType, short(d.url)); cb({}); });
-  session.defaultSession.webRequest.onResponseStarted(f, (d) => { if (main(d)) log('response', d.statusCode, 'from', d.ip || '?', short(d.url)); });
-  session.defaultSession.webRequest.onErrorOccurred(f, (d) => { if (main(d)) log('request error', d.error, 'ip', d.ip || '?', short(d.url)); });
+  // DIAGNOSTIC: webRequest hooks removed for this run (do they hide the hang?)
+});
 });
 app.on('child-process-gone', (_e, d) => log('child process gone', d.type, d.reason, d.exitCode));
 app.on('render-process-gone', (_e, wc, d) => log('renderer gone wc' + wc.id, d.reason, d.exitCode));
