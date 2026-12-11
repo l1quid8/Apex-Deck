@@ -1481,3 +1481,111 @@ test('attaching a design in Alfred freezes one revision for one message', async 
     assert.equal(sends[1][1], undefined);
   } finally { close(); }
 });
+
+test('delegation_failed replies show plain prose without an inline Delegate a task button', () => {
+  const { lane } = personalLane([], [
+    pm('h1', 'human', 'chat', 10, 'Put Negron on Bug #4'),
+    pm('a1', 'assistant', 'delegation_failed', 11, "Negron can't work in a separate copy. Use Opussy instead?"),
+  ]);
+  for (const extra of [{ embedded: true }, { phone: true, phoneTab: true }]) {
+    const tree = harness({ workspaces: projects, monitors: [], personal: lane, ...extra }).render();
+    assert.match(textOf(tree), /Negron can't work in a separate copy/);
+    assert.equal(find(tree, n => n.type === 'button' && textOf(n) === 'Delegate a task'), null);
+  }
+});
+
+test('HandoffDraftView renders Start and Cancel only for confirm drafts and never fetches picker options', async () => {
+  const handoffSource = fs.readFileSync(new URL('../src/AssistantHandoff.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(handoffSource, /\bAgentClarification\b|\bhandoffOptions\b/);
+  const handoffCompiled = transform(
+    handoffSource.replace(/^import .*;\n/gm, '').replace(/^export /gm, ''),
+    { transforms: ['typescript', 'jsx'], jsxRuntime: 'classic' },
+  ).code;
+  const states = [], queuedEffects = [], effectDeps = [];
+  let cursor = 0;
+  const hooks = {
+    useState(initial) { const i = cursor++; if (!(i in states)) states[i] = initial; return [states[i], v => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
+    useRef(initial) { cursor++; return { current: initial }; },
+    useEffect(fn, deps) { const i = cursor++; if (!effectDeps[i] || !deps || deps.some((v, j) => v !== effectDeps[i][j])) { queuedEffects.push(fn); effectDeps[i] = deps; } },
+    useLayoutEffect() { cursor++; },
+    forwardRef(fn) { return fn; },
+  };
+  const HandoffDraftView = new Function(
+    'React', 'createPortal', 'taskQuestionLinks', 'deriveHandoffPill', 'deriveHandoffPopover',
+    'classifyPlainHandoffReply', 'handoffQuestionKey', 'preserveTypedAgentOrder',
+    ...Object.keys(hooks),
+    `${handoffCompiled}\nreturn HandoffDraftView;`,
+  )(
+    React, children => children, () => [], () => ({}), () => ({ steps: [], currentIndex: 0 }),
+    () => 'other', () => '', () => [],
+    ...Object.values(hooks),
+  );
+  const renderDraft = (draft, lane) => {
+    cursor = 0;
+    const out = HandoffDraftView({ draft, lane });
+    queuedEffects.splice(0).forEach(fn => fn());
+    return out;
+  };
+  const baseDraft = {
+    id: 'handoff-1', revision: 2, sourceEventId: 'ev-1',
+    originalRequest: 'lets get opussy on bug #4', brief: 'lets get opussy on bug #4',
+    assistantId: 'asst-1', hostId: 'vps',
+    plan: 'Start Bug #4 in apex-deck with Opussy + Methos · can edit files',
+  };
+  let optionsCalled = 0;
+  const selections = [];
+  let gate;
+  const baseLane = {
+    offline: false,
+    handoffOptions: async () => { optionsCalled++; throw new Error('must not fetch options'); },
+    handoffSelect: async (draft, selection) => {
+      selections.push([draft.id, selection]);
+      if (gate) await gate;
+      return { duplicate: false };
+    },
+  };
+
+  for (const missing of ['project', 'thread', 'workers']) {
+    assert.equal(renderDraft({ ...baseDraft, missing }, baseLane), null, missing);
+  }
+  assert.equal(optionsCalled, 0);
+
+  const confirmDraft = { ...baseDraft, missing: 'confirm' };
+  let tree = renderDraft(confirmDraft, baseLane);
+  assert.match(textOf(tree), /Start Bug #4 in apex-deck with Opussy \+ Methos · can edit files/);
+  const startBtn = () => find(tree, n => n.type === 'button' && textOf(n) === 'Start');
+  const cancelBtn = () => find(tree, n => n.type === 'button' && textOf(n) === 'Cancel');
+  assert.equal(startBtn().props.disabled, false);
+  assert.equal(cancelBtn().props.disabled, false);
+
+  // Busy disables both buttons until handoffSelect settles.
+  let release;
+  gate = new Promise(resolve => { release = resolve; });
+  startBtn().props.onClick();
+  tree = renderDraft(confirmDraft, baseLane);
+  assert.equal(startBtn().props.disabled, true);
+  assert.equal(cancelBtn().props.disabled, true);
+  release();
+  gate = null;
+  await new Promise(resolve => setImmediate(resolve));
+  tree = renderDraft(confirmDraft, baseLane);
+  assert.equal(startBtn().props.disabled, false);
+  cancelBtn().props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(selections, [['handoff-1', 'confirm'], ['handoff-1', 'cancel']]);
+
+  // Offline disables both buttons.
+  tree = renderDraft(confirmDraft, { ...baseLane, offline: true });
+  assert.equal(startBtn().props.disabled, true);
+  assert.equal(cancelBtn().props.disabled, true);
+
+  // Failures surface in role="alert".
+  const failingLane = { ...baseLane, handoffSelect: async () => { throw new Error('Draft revision changed.'); } };
+  tree = renderDraft(confirmDraft, failingLane);
+  find(tree, n => n.type === 'button' && textOf(n) === 'Start').props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  tree = renderDraft(confirmDraft, failingLane);
+  const alert = find(tree, n => n.props?.role === 'alert');
+  assert.ok(alert);
+  assert.equal(textOf(alert), 'Draft revision changed.');
+});

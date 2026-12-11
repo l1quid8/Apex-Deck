@@ -1,7 +1,7 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import '/src/assistant-handoff.css';
-import { AgentClarification, HandoffPillView, PausedQuestion } from '/src/AssistantHandoff.tsx';
+import { HandoffDraftView, HandoffPillView, PausedQuestion } from '/src/AssistantHandoff.tsx';
 import { classifyPlainHandoffReply, preserveTypedAgentOrder } from '/src/assistantHandoffModel.ts';
 
 const owner = { workspaceId: 'watchdog-test', cwd: '/work/watchdog-test', hostId: 'local', conversationId: 'monitor-1' };
@@ -59,8 +59,8 @@ function Harness() {
   const [name, setName] = React.useState('running');
   const [capability, setCapability] = React.useState(true);
   const [offline, setOffline] = React.useState(false);
-  const [order, setOrder] = React.useState([]);
-  const [firstQuestion, setFirstQuestion] = React.useState(true);
+  const [draftMissing, setDraftMissing] = React.useState('confirm');
+  const [draftError, setDraftError] = React.useState('');
   const [line, setLine] = React.useState('');
   const scenario = scenarios[name] ?? scenarios.running;
 
@@ -72,11 +72,40 @@ function Harness() {
   };
   window.setCapability = on => setCapability(!!on);
   window.setOffline = on => setOffline(!!on);
-  window.setFirstQuestion = on => setFirstQuestion(!!on);
-  window.setOrder = next => setOrder(next);
-  window.applyTyped = text => setOrder(preserveTypedAgentOrder(text, agents));
+  window.setDraftMissing = next => setDraftMissing(next);
+  window.setDraftError = next => setDraftError(next || '');
   window.setComposerLine = text => setLine(text);
   window.classify = classifyPlainHandoffReply;
+  window.preserveTyped = text => preserveTypedAgentOrder(text, agents);
+
+  const draft = {
+    id: 'handoff-confirm-1',
+    revision: 2,
+    sourceEventId: 'ev-confirm',
+    originalRequest: 'lets get opussy and methos on bug #4',
+    brief: 'lets get opussy and methos on bug #4',
+    missing: draftMissing,
+    plan: 'Start Bug #4 in apex-deck with Opussy + Methos · can edit files',
+    assistantId: 'asst-1',
+    hostId: 'local',
+  };
+  const draftLane = {
+    name: 'Alfred',
+    hostName: 'MacBook Pro',
+    assistant: null,
+    offline,
+    send: async () => {},
+    react: async () => {},
+    saveAttachment: async () => '',
+    pickFolder: async () => null,
+    decide: async () => {},
+    cancel: async () => {},
+    handoffSelect: async (selectedDraft, selection) => {
+      record('handoff-select', [selectedDraft.id, selection]);
+      if (draftError) throw new Error(draftError);
+      return { duplicate: false };
+    },
+  };
 
   const pill = !offline && capability ? (
     <HandoffPillView
@@ -98,14 +127,7 @@ function Harness() {
     <main>
       <div className="assistant-handoff-stage" style={{ position: 'relative', height: 90, overflow: 'hidden', marginTop: 20 }}>{pill}</div>
       <div id="composer-line" className="assistant-handoff-composer-line">{line}</div>
-      <AgentClarification
-        allAgents={agents}
-        typedOrder={order}
-        questionId="who"
-        isFirstQuestion={firstQuestion}
-        onOrderChange={setOrder}
-        onStart={ordered => record('start', [ordered])}
-      />
+      <div id="draft-stage"><HandoffDraftView draft={draft} lane={draftLane} /></div>
       <PausedQuestion
         workerName="Hyke"
         questionText="Should I keep going?"
@@ -277,48 +299,34 @@ window.runHandoffChecks = async () => {
   window.setCapability(true);
   await settle();
 
-  const filter = q('[aria-label="Filter agents"]');
-  check('no back on the first question', ![...document.querySelectorAll('.assistant-handoff-clarify button')].some(button => button.textContent === 'Back'));
-  check('start disabled', q('.assistant-handoff-clarify button.primary').disabled);
-  filter.focus();
-  setValue(filter, 'Mu');
-  await settle();
-  const visible = [...document.querySelectorAll('.assistant-handoff-agent-list [role="option"]')].map(row => row.textContent);
-  check('filter finds Muck', visible.length === 1 && visible[0].includes('Muck'), visible.join(','));
-  filter.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
-  filter.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-  await settle();
-  check('enter ticks the highlighted agent', q('.assistant-handoff-preview')?.textContent === 'Muck · Muck leads', q('.assistant-handoff-preview')?.textContent);
-  check('enter does not start', !calls().some(call => call.startsWith('start:')));
-  setValue(filter, '');
-  await settle();
-  filter.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
-  await settle();
-  filter.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
-  await settle();
-  const highlighted = q('.assistant-handoff-agent-list .is-highlighted')?.textContent || '';
-  filter.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-  await settle();
-  check('second tick keeps typed order', q('.assistant-handoff-preview')?.textContent === 'Muck + Null · Muck leads', `${q('.assistant-handoff-preview')?.textContent} highlight ${highlighted}`);
-  check('lead badge', [...document.querySelectorAll('.assistant-handoff-lead')].some(node => node.textContent === '· leads'));
-  filter.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true }));
-  await settle();
-  check('command enter starts', calls().includes('start:[["Muck","Null"]]'), calls().join('|'));
-
-  window.setOrder([]);
+  const draftCard = () => q('#draft-stage [aria-label="Confirm starting task"]');
+  check('confirm card renders plan without pickers', text('#draft-stage p') === 'Start Bug #4 in apex-deck with Opussy + Methos · can edit files' && !q('#draft-stage input, #draft-stage select, #draft-stage [role="listbox"]'));
+  const startBtn = () => [...(draftCard()?.querySelectorAll('button') ?? [])].find(b => b.textContent === 'Start');
+  const cancelBtn = () => [...(draftCard()?.querySelectorAll('button') ?? [])].find(b => b.textContent === 'Cancel');
   window.calls = [];
+  startBtn()?.click();
   await settle();
-  const boxes = [...document.querySelectorAll('.assistant-handoff-agent-list input')];
-  boxes[1].click();
-  boxes[0].click();
+  cancelBtn()?.click();
   await settle();
-  check('checkbox order is selection order', q('.assistant-handoff-preview')?.textContent === 'Muck + Hyke · Muck leads', q('.assistant-handoff-preview')?.textContent);
-  window.applyTyped('Hyke and Muck');
+  check('Start and Cancel call handoffSelect', calls().join('|') === 'handoff-select:["handoff-confirm-1","confirm"]|handoff-select:["handoff-confirm-1","cancel"]', calls().join('|'));
+  window.setOffline(true);
   await settle();
-  check('typed names keep left to right order', q('.assistant-handoff-preview')?.textContent === 'Hyke + Muck · Hyke leads', q('.assistant-handoff-preview')?.textContent);
-  window.setFirstQuestion(false);
+  check('offline disables confirm buttons', startBtn()?.disabled === true && cancelBtn()?.disabled === true);
+  window.setOffline(false);
+  window.setDraftError('Draft expired.');
   await settle();
-  check('later question has back', [...document.querySelectorAll('.assistant-handoff-clarify button')].some(button => button.textContent === 'Back'));
+  startBtn()?.click();
+  await settle();
+  check('handoffSelect error renders in role=alert', text('#draft-stage [role="alert"]') === 'Draft expired.', text('#draft-stage [role="alert"]'));
+  window.setDraftError('');
+  for (const slot of ['project', 'thread', 'workers']) {
+    window.setDraftMissing(slot);
+    await settle();
+    check(`non-confirm slot ${slot} renders nothing`, !draftCard() && q('#draft-stage')?.children.length === 0);
+  }
+  window.setDraftMissing('confirm');
+  await settle();
+  check('typed names keep left to right order', JSON.stringify(window.preserveTyped('Hyke and Muck')) === '["Hyke","Muck"]');
 
   const paused = q('.assistant-handoff-paused input');
   const send = async (value, init) => {

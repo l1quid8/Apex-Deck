@@ -64,9 +64,9 @@ export type HandoffProjectRef = { hostId: string; workspaceId: string; cwd: stri
 export type PendingHandoff = {
   id: string; revision: number; sourceEventId: string; originalRequest: string; brief: string;
   project?: HandoffProjectRef; destination?: import('./assistantTaskModel').AssistantTaskDestination;
-  missing: 'project' | 'thread' | 'workers'; assistantId: string; hostId: string;
+  missing: 'project' | 'thread' | 'workers' | 'confirm'; plan?: string; assistantId: string; hostId: string;
 };
-export type HandoffSelection = "back" | { project: { project: HandoffProjectRef } } | { thread: { thread_id: string } } | { newThread: { title: string } } | { workers: { worker_ids: string[] } };
+export type HandoffSelection = "back" | "confirm" | "cancel" | { project: { project: HandoffProjectRef } } | { thread: { thread_id: string } } | { newThread: { title: string } } | { workers: { worker_ids: string[] } };
 export type HandoffSelectReceipt = { draft?: PendingHandoff | null; taskId?: string | null; taskRevision?: number | null; duplicate: boolean };
 export type HandoffOptions = { projects: { project: HandoffProjectRef; label: string }[]; threads: { id: string; title: string }[]; workers: { id: string; name: string }[] };
 export type ControlConfirmation = {assistantId:string;taskId:string;runId:string;questionId:string;questionRevision:number;controlRevision:number};
