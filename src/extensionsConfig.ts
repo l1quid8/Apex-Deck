@@ -526,7 +526,11 @@ export function withCodexServer(text: string, draft: ServerDraft, options: { ove
   if (blocked) return { problem: blocked };
   const existing = scan.servers.some((server) => server.name === name);
   if (existing && !options.overwrite) return { problem: `${name} is already configured in ~/.codex/config.toml. Turn on Replace to change it.` };
-  const base = stripServerBlock(text, name).replace(/\s*$/, "");
+  // Only a table this Add is replacing gets cut. A name that merely owns child
+  // tables, like `[mcp_servers.probe.http_headers]`, keeps them: TOML allows a
+  // super-table after its sub-tables, so the new address lands beside the headers
+  // instead of deleting them on the way in.
+  const base = (existing ? stripServerBlock(text, name, { subTables: false }) : text).replace(/\s*$/, "");
   return { text: `${base ? `${base}\n\n` : ""}${codexBlock(draft)}` };
 }
 
@@ -541,10 +545,14 @@ export function withoutCodexServer(text: string, name: string): { text: string }
   return { text: stripped };
 }
 
-/** The file's text with a `[mcp_servers.<name>]` table and its sub-tables cut out. */
-function stripServerBlock(text: string, name: string): string {
+/** The file's text with a `[mcp_servers.<name>]` table cut out.
+ *  `subTables: false` takes only the table itself, so a Replace keeps the
+ *  `env` and `http_headers` tables written under the same name; the default
+ *  takes the sub-tables too, which is what a Remove means. */
+function stripServerBlock(text: string, name: string, options: { subTables?: boolean } = {}): string {
   const lines = text.split(/\r?\n/);
   const scan = scanToml(lines);
+  const whole = options.subTables !== false;
   const kept: string[] = [];
   let removed = false;
   let skipping = false;
@@ -554,7 +562,8 @@ function stripServerBlock(text: string, name: string): string {
     // one would either eat the table after it or cut the string short.
     const header = scan.headers[index];
     if (header) {
-      skipping = header.keys[0] === "mcp_servers" && header.keys[1] === name;
+      const owns = header.keys[0] === "mcp_servers" && header.keys[1] === name;
+      skipping = owns && (whole || header.keys.length === 2);
       if (skipping) { removed = true; continue; }
     }
     if (skipping) continue;

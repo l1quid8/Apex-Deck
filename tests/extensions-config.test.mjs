@@ -311,3 +311,31 @@ test("an array of tables holds its name, so Add won't collide with it", () => {
   const added = withCodexServer(text, { ...draft, name: "spare" }, {});
   assert.equal(codexServers(added.text).map((server) => server.name).join(","), "spare", "a different name is still added");
 });
+
+test("adding a server keeps the settings already written under its name", () => {
+  const text = '[mcp_servers.probe.http_headers]\nAuthorization = "Bearer secret"\n\n[model]\nname = "gpt-5"\n';
+  const draft = { name: "probe", transport: "url", url: "https://two.example/mcp", program: "", args: "" };
+  const added = withCodexServer(text, draft, {});
+  assert.equal("text" in added, true, "Add goes through instead of refusing");
+  assert.equal(added.text.includes('Authorization = "Bearer secret"'), true, "the child table and its header survive");
+  assert.deepEqual(
+    codexServers(added.text).map((server) => [server.name, server.kind, server.target]),
+    [["probe", "url", "https://two.example/mcp"]],
+    "and probe now has its address",
+  );
+});
+
+test("replacing a server keeps the child tables under its name", () => {
+  const text = '[mcp_servers.probe]\nurl = "https://one.example/mcp"\n\n[mcp_servers.probe.http_headers]\nAuthorization = "Bearer secret"\n';
+  const draft = { name: "probe", transport: "url", url: "https://two.example/mcp", program: "", args: "" };
+  const replaced = withCodexServer(text, draft, { overwrite: true });
+  assert.equal("text" in replaced, true, "Replace goes through");
+  assert.equal(replaced.text.includes('Authorization = "Bearer secret"'), true, "the headers survive the rewrite");
+  assert.equal(replaced.text.includes("https://one.example/mcp"), false, "the old address is gone");
+  assert.deepEqual(
+    codexServers(replaced.text).map((server) => [server.name, server.target]),
+    [["probe", "https://two.example/mcp"]],
+    "one probe, with the new address",
+  );
+  assert.equal(withoutCodexServer(text, "probe").text.includes("Authorization"), false, "Remove still takes the child tables");
+});
