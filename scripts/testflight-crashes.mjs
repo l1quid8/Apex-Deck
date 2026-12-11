@@ -16,6 +16,7 @@ import { createPrivateKey, sign } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const API = "https://api.appstoreconnect.apple.com";
 
@@ -51,9 +52,13 @@ export function crashSummary(log) {
   const lines = log.split("\n");
   const pick = (prefix) => lines.find((l) => l.startsWith(prefix))?.slice(prefix.length).trim() ?? "";
   const crashed = lines.findIndex((l) => /^Thread \d+ Crashed:/.test(l));
-  const frames = crashed < 0 ? [] : lines.slice(crashed + 1).filter((l) => /^\d+\s/.test(l)).slice(0, 12)
+  // The crashing thread's frames run until the blank line that ends it.
+  const rest = crashed < 0 ? [] : lines.slice(crashed + 1);
+  const end = rest.findIndex((l) => l.trim() === "");
+  const frames = (end < 0 ? rest : rest.slice(0, end)).filter((l) => /^\d+\s/.test(l)).slice(0, 12)
     .map((l) => l.replace(/\s+0x[0-9a-f]+\s+/, "  ").replace(/\s+/g, " ").slice(0, 200));
-  const reason = lines[lines.findIndex((l) => l.startsWith("Termination Reason:")) + 1] ?? "";
+  const termIndex = lines.findIndex((l) => l.startsWith("Termination Reason:"));
+  const reason = termIndex < 0 ? "" : lines[termIndex + 1] ?? "";
   return {
     version: pick("Version:"),
     exception: pick("Exception Type:"),
@@ -105,7 +110,7 @@ async function main() {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((err) => {
     console.error(err.message);
     process.exit(1);

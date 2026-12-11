@@ -20,6 +20,7 @@ Thread 5 Crashed:
 1   TCC                           	0x00000001d2f4b99c 0x1d2f41000 + 43420
 
 Thread 6:
+0   libsystem_pthread.dylib       	0x00000001d2f4b99c start_wqthread + 8
 `;
 
 test("crashSummary reads the build, exception, Apple's explanation and the crashing thread", () => {
