@@ -155,6 +155,49 @@ test('dry-run CLI skips an unchanged green main SHA and writes should_build=fals
   }
 });
 
+test('plan CLI --min-build-number lifts a low feed above hand-installed builds and never lowers a higher one', () => {
+  const runPlan = (feedBuild, extra) => {
+    const prev = makeFixture({ commit: SHA_OLD, date: '20261123', buildNumber: feedBuild });
+    try {
+      const stateFile = path.join(prev.dir, 'state.json');
+      const outFile = path.join(prev.dir, 'github-output.txt');
+      fs.writeFileSync(stateFile, JSON.stringify({
+        runs: [{ id: 400, head_branch: 'main', event: 'push', status: 'completed', conclusion: 'success', head_sha: SHA_NEW, created_at: '2026-11-24T01:00:00Z' }],
+        currentFeed: prev.manifest,
+      }));
+      const res = spawnSync(process.execPath, [
+        SCRIPT, 'plan', '--state-file', stateFile, '--date', '20261124', '--github-output', outFile, ...extra,
+      ], { encoding: 'utf8' });
+      return { res, outputs: fs.existsSync(outFile) ? fs.readFileSync(outFile, 'utf8') : '' };
+    } finally {
+      fs.rmSync(prev.dir, { recursive: true, force: true });
+    }
+  };
+
+  const lifted = runPlan(1, ['--min-build-number', '128']);
+  assert.equal(lifted.res.status, 0, lifted.res.stderr);
+  assert.equal(JSON.parse(lifted.res.stdout).buildNumber, 128);
+  assert.match(lifted.outputs, /^build_number=128$/m);
+  assert.match(lifted.outputs, /^last_build_number=1$/m);
+
+  const above = runPlan(200, ['--min-build-number', '128']);
+  assert.equal(above.res.status, 0, above.res.stderr);
+  assert.match(above.outputs, /^build_number=201$/m);
+
+  const noFloor = runPlan(1, []);
+  assert.equal(noFloor.res.status, 0, noFloor.res.stderr);
+  assert.match(noFloor.outputs, /^build_number=2$/m);
+
+  for (const bad of ['0', '-5', '12abc', '1e3', '1.5', '', '99999999999999999999']) {
+    const rejected = runPlan(1, ['--min-build-number', bad]);
+    assert.notEqual(rejected.res.status, 0, `--min-build-number "${bad}" must be rejected`);
+    assert.match(rejected.res.stderr, /--min-build-number must be a positive integer/);
+    assert.equal(rejected.outputs, '', `--min-build-number "${bad}" must not write build outputs`);
+  }
+  const missing = runPlan(1, ['--min-build-number']);
+  assert.notEqual(missing.res.status, 0, 'a bare --min-build-number must be rejected');
+});
+
 test('dry-run publish holds the rolling Nightly feed when local or downloaded asset verification fails', () => {
   const prev = makeFixture({ commit: SHA_OLD, date: '20261123', buildNumber: 42 });
   const next = makeFixture({ commit: SHA_NEW, date: '20261124', buildNumber: 43 });
@@ -778,6 +821,7 @@ test('nightly-macos workflow schedules green main builds, grants plan actions: r
   assert.match(codeOnly, /Apex-Deck-Nightly_\$\{\{ needs\.plan\.outputs\.date \}\}_\$\{\{ needs\.plan\.outputs\.sha7 \}\}_\*\.dmg/);
   assert.match(codeOnly, /APEX_CHANNEL:\s*nightly/);
   assert.match(codeOnly, /should_build == 'true'/);
+  assert.match(codeOnly, /--min-build-number 128\b/, 'Mac feed must start above the hand-installed Nightly build 127');
   assert.doesNotMatch(codeOnly, /--latest/, 'workflow must never mark a Nightly release as --latest');
 });
 

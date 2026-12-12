@@ -67,8 +67,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_FORCE: ${{ inputs.force }}
           INPUT_SHA: ${{ inputs.sha }}
+        # The Mac feed restarted at build 1 on 2026-12-11, but the hand-built
+        # Nightly installed before it is build 127, and the updater only offers
+        # a higher number. Starting at 128 lets it update again. Once the feed
+        # is past 128 this floor no longer changes anything.
         run: |
-          args=(plan --repo "${{ github.repository }}" --github-output "$GITHUB_OUTPUT")
+          args=(plan --repo "${{ github.repository }}" --github-output "$GITHUB_OUTPUT" --min-build-number 128)
           if [ "$INPUT_FORCE" = "true" ]; then args+=(--force); fi
           if [ -n "$INPUT_SHA" ]; then args+=(--sha "$INPUT_SHA"); fi
           node scripts/nightly-release.mjs "${args[@]}"
