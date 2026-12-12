@@ -16,7 +16,7 @@ const words = (error: unknown) => String(error).replace(/^Error: /, "");
 const look = (config: Pick<ParticipantConfig, "id" | "appearance">) => config.appearance ?? legacyAppearance(config.id);
 
 /** One machine as the chat sheets see it. `chats` is false on a machine that can't hold chats yet, with `why`. */
-export interface ChatMachineView { id: string; name: string; status: LinkView["status"]; chats: boolean; why: string }
+export interface ChatMachineView { roster?: readonly ParticipantConfig[]; id: string; name: string; status: LinkView["status"]; chats: boolean; why: string }
 
 const statusWords = (machine: ChatMachineView) => machine.status === "online" ? "Connected" : machine.status === "offline" ? "Can't be reached · messages wait" : "Connecting… · messages wait";
 
@@ -89,18 +89,20 @@ export function NewMenuBody(props: { chatLine: string | null; workLine: string |
   );
 }
 
-function useProfiles(hostId: string | null, load: (hostId: string) => Promise<ChatProfile[]>) {
-  const [state, setState] = useState<{ hostId: string; list: ChatProfile[] | null; error: string } | null>(null);
+function useProfiles(machine: ChatMachineView | null, load: (hostId: string) => Promise<ChatProfile[]>) {
+  const hostId = machine?.status === "online" ? machine.id : null;
+  const roster = machine?.roster;
+  const [state, setState] = useState<{ roster?: readonly ParticipantConfig[]; hostId: string; list: ChatProfile[] | null; error: string } | null>(null);
   useEffect(() => {
     if (!hostId) { setState(null); return; }
     let live = true;
-    setState({ hostId, list: null, error: "" });
-    load(hostId).then((list) => { if (live) setState({ hostId, list, error: "" }); }).catch((error) => { if (live) setState({ hostId, list: null, error: words(error) }); });
+    setState({ roster, hostId, list: null, error: "" });
+    load(hostId).then((list) => { if (live) setState({ roster, hostId, list, error: "" }); }).catch((error) => { if (live) setState({ roster, hostId, list: null, error: words(error) }); });
     return () => { live = false; };
     // The list belongs to the chosen machine; asking again on every render would spam it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hostId]);
-  return state?.hostId === hostId ? state : null;
+  }, [hostId, roster]);
+  return state?.hostId === hostId && state.roster === roster ? state : null;
 }
 
 function ProfileRow({ item, picked, onToggle, onSignIn }: { item: ChatProfile; picked: boolean; onToggle(): void; onSignIn?(agent: string): void }) {
@@ -140,8 +142,8 @@ export function NewChatBody(props: {
   // Until the person taps a bot, the picks follow the machine's list as it arrives.
   const [edited, setEdited] = useState(false);
   const [result, setResult] = useState<{ busy: boolean; error: string }>({ busy: false, error: "" });
-  const profiles = useProfiles(hostId, props.loadProfiles);
   const machine = props.machines.find((item) => item.id === hostId) ?? null;
+  const profiles = useProfiles(machine, props.loadProfiles);
   // Once the list arrives: the saved group (or the first bot that can join) if nothing was tapped yet,
   // else the taps, minus any bot this machine says can't join.
   useEffect(() => {
@@ -153,7 +155,7 @@ export function NewChatBody(props: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [profiles?.list]);
   const choose = (id: string) => { if (id !== hostId) { setHostId(id); setPicked([]); setEdited(false); setResult({ busy: false, error: "" }); } };
-  const ready = machine?.chats && machine.status === "online" && picked.length > 0 && !result.busy;
+  const ready = machine?.chats && machine.status === "online" && profiles?.list && picked.length > 0 && !result.busy;
   return <>
     <div className="ph-section">Machine</div>
     <div className="ph-list">{props.machines.map((item) => (
@@ -191,7 +193,7 @@ export function ChatBotsBody(props: {
   loadProfiles(hostId: string): Promise<ChatProfile[]>;
   onOpen(botId: string): void; onAdd(profile: string): Promise<void>; onRemove(botId: string): Promise<void>;
 }) {
-  const profiles = useProfiles(props.machine.id, props.loadProfiles);
+  const profiles = useProfiles(props.machine, props.loadProfiles);
   const [state, setState] = useState<{ busy: string; error: string }>({ busy: "", error: "" });
   const online = props.machine.status === "online" && !props.locked;
   const run = (key: string, action: Promise<void>) => { setState({ busy: key, error: "" }); action.then(() => setState({ busy: "", error: "" }), (error) => setState({ busy: "", error: words(error) })); };

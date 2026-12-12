@@ -129,6 +129,7 @@ import { usePhonePins } from "../media/artifactPins";
 import { LockRow } from "./LockRow";
 import { deleteThreadGate, deleteThreadWords, removeThreadFrom } from "./threadDelete";
 import { AgentSheet } from "./AgentSheet";
+import { cacheLayout, layoutOnly, LiveAgents, watchAgents, loadSheetTemplates } from "./liveAgents";
 import { draftAgents, resolveDraftRoster, workDraftRoster, removeAgent, saveAgentDraft, type AgentSave } from "./agentEdit";
 import { createPhoneChatDelivery } from "./phoneChatDelivery";
 import { carriedEntry } from "../threadState";
@@ -300,7 +301,7 @@ function toLink(status: HostConnection["status"]): LinkStatus {
 
 // A reconciled cache can include VPS catalog rows absent from the Mac layout.
 type PhoneSession = AppSession & { macPaneIds?: string[] };
-const macLayout = (session: AppSession): PhoneSession => ({ ...session, macPaneIds: session.panes.map(pane => pane.id) });
+const macLayout = (session: AppSession): PhoneSession => ({ ...layoutOnly(session), macPaneIds: session.panes.map(pane => pane.id) });
 const WORK_FLAGS_KEY = "apex-deck.phone.work-flags.v1";
 type WorkFlags = { pinned?: boolean; unread?: boolean };
 function readWorkFlags(): Record<string, WorkFlags> {
@@ -314,7 +315,9 @@ function readWorkFlags(): Record<string, WorkFlags> {
 function readSession(): PhoneSession | null {
   try {
     const parsed = JSON.parse(localStorage.getItem(SESSION_KEY) ?? "") as PhoneSession;
-    return parsed?.version === 1 && Array.isArray(parsed.workspaces) && Array.isArray(parsed.panes) ? parsed : null;
+    if (parsed?.version !== 1 || !Array.isArray(parsed.workspaces) || !Array.isArray(parsed.panes)) return null;
+    cacheLayout(localStorage, SESSION_KEY, parsed);
+    return layoutOnly(parsed);
   } catch {
     return null;
   }
@@ -695,7 +698,7 @@ export function PhoneApp() {
   const botPreview = !!botPanel?.pull?.preview;
   const botSheet = botPreview ? null : botPanel?.id ?? null;
   /** The agent the Agents tab is changing: an id, or null while making a new one. Null closes the sheet. */
-  const [agentSheet, setAgentSheet] = useState<{ id: string | null } | null>(null);
+  const [agentSheet, setAgentSheet] = useState<{ owner: LiveAgents; id: string | null } | null>(null);
   /** The bots the Mac offers, which a new agent starts from. Loaded when the sheet opens. */
   const [agentTemplates, setAgentTemplates] = useState<ChatProfile[] | null>(null);
   const [agentTemplatesProblem, setAgentTemplatesProblem] = useState("");
@@ -731,7 +734,14 @@ export function PhoneApp() {
   /** A pin or unpin is on its way; one at a time, as on the desktop. */
   const { actions: pinActions, pending: pinning } = useThreadPinActions();
   const [approvalStays, setApprovalStays] = useState<Record<string, boolean>>({});
-  const [agents, setAgents] = useState<string[]>([]);
+  const newestPair = machines.filter(isPaired).sort((a, b) => b.pairedAt - a.pairedAt)[0];
+  const [agentMachine, setAgentMachine] = useState<string | null>(null);
+  const lastPair = useRef(newestPair?.pairedAt);
+  useLayoutEffect(() => {
+    if (newestPair && newestPair.pairedAt !== lastPair.current) setAgentMachine(newestPair.id);
+    lastPair.current = newestPair?.pairedAt;
+  }, [newestPair]);
+  const [detected, setDetected] = useState<{ owner: LiveAgents; tools: string[] } | null>(null);
   const [selectedMachineId, setSelectedMachineId] = useState<string | null>(null);
   const [repairSshOpen, setRepairSshOpen] = useState(0);
   /** Approval cards open on each machine, by thread id, from that machine's events. */
@@ -879,21 +889,32 @@ export function PhoneApp() {
   });
   const mac = links.find((link) => link.kind === "mac");
   const macHost = hosts.find((host) => host.machine.kind === "mac") ?? null;
-  /** One persona writer per open agent sheet, so Cancel and the writer list survive re-renders. */
-  const agentSheetOpen = agentSheet !== null;
-  const agentSheetId = agentSheet?.id ?? null;
-  const personaDrafter = useMemo(() => (macHost && agentSheetOpen ? macHost.personaDrafter(
-    () => sessionRef.current?.profiles ?? [],
-    agentSheetId,
-    () => sessionRef.current?.disabledProviders ?? [],
-  ) : undefined), [macHost, agentSheetOpen, agentSheetId]);
+  const rosters = useRef(new Map<PhoneHost, LiveAgents>());
+  useLayoutEffect(() => {
+    const current = rosters.current;
+    const stops = hosts.map(host => {
+      const stop = watchAgents(host, current, () => {
+        chatProfiles.current.delete(host.machine.id);
+        setTick(value => value + 1);
+      });
+      return () => {
+        stop();
+        chatProfiles.current.delete(host.machine.id);
+      };
+    });
+    return () => stops.forEach(stop => stop());
+  }, [hosts]);
+  const rosterFor = (id: string) => {
+    const target = hosts.find(host => host.machine.id === id);
+    return target && rosters.current.get(target);
+  };
   const macOnline = mac?.status === "online";
   const linkOf = (id: string) => links.find((link) => link.id === id) ?? null;
   const downWords = (id: string, name: string) => { const link = linkOf(id); return link ? downLine(link) : `Connecting to ${name}`; };
   const linkOfPane = (pane: Pane & { hostId?: string }) => { const workspace = (session?.workspaces ?? []).find((item) => item.id === pane.workspaceId); return workspace ? linkOf(pane.hostId ?? workspaceHost(workspace)) : null; };
   /** Where a bot is working, for Agents. A turn on a machine that dropped is cut off, not still going. */
   const botDoing = (id: string): { working: string | null; cutOff: string | null } => {
-    const turns = (session?.panes ?? []).filter((pane) => { const link = linkOfPane(pane); return !pane.archived && link !== null && busy[queueKey(link.id, pane.id)]?.includes(id); });
+    const turns = (session?.panes ?? []).filter((pane) => { const link = linkOfPane(pane); return !pane.archived && link?.id === agentLink?.id && link != null && busy[queueKey(link.id, pane.id)]?.includes(id); });
     const live = turns.find((pane) => linkOfPane(pane)?.status === "online");
     if (live) return { working: live.title, cutOff: null };
     const lost = turns[0];
@@ -903,6 +924,7 @@ export function PhoneApp() {
   useEffect(() => {
     if (!macHost || !macOnline) return;
     let live = true;
+    pendingSessionEvents.current = [];
     const eventVersion = sessionEventVersion.current;
     macHost.backend.sessionLoad().then((loaded) => {
       if (!live || !loaded || loaded.version !== 1) return;
@@ -915,7 +937,7 @@ export function PhoneApp() {
       pendingSessionEvents.current = [];
       sessionRef.current = next;
       setSession(next);
-      try { localStorage.setItem(SESSION_KEY, JSON.stringify(next)); } catch { /* the list still shows from memory */ }
+      cacheLayout(localStorage, SESSION_KEY, next);
     }).catch(() => {});
     return () => { live = false; };
   }, [macHost, macOnline]);
@@ -929,14 +951,14 @@ export function PhoneApp() {
     macHost.backend.onSessionChanged((remote) => {
       if (!live) return;
       const current = sessionRef.current;
-      if (!current) { sessionEventVersion.current++; pendingSessionEvents.current.push(remote); return; }
+      if (!current) { sessionEventVersion.current++; pendingSessionEvents.current.push(layoutOnly(remote)); return; }
       const next = mergePhoneSessionChange(current, remote, { tag: phoneSaveTag.current, seq: phoneSaveSeq.current });
       if (next === current) return;
       sessionEventVersion.current++;
       const updated = macLayout(next);
       sessionRef.current = updated;
       setSession(updated);
-      try { localStorage.setItem(SESSION_KEY, JSON.stringify(updated)); } catch { /* the list still updates in memory */ }
+      cacheLayout(localStorage, SESSION_KEY, updated);
     }).then((unlisten) => { if (live) stop = unlisten; else unlisten(); }).catch(() => {});
     return () => { live = false; stop(); };
   }, [macHost, macOnline]);
@@ -1033,7 +1055,7 @@ export function PhoneApp() {
     const next = { ...base, workspaces: projects, panes: nextPanes };
     sessionRef.current = next;
     setSession(next);
-    try { localStorage.setItem(SESSION_KEY, JSON.stringify(next)); } catch { /* memory still updates */ }
+    cacheLayout(localStorage, SESSION_KEY, next);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [catalog, savedPanes, workspaces, onlineKey]);
   const [workFlags, setWorkFlags] = useState(readWorkFlags);
@@ -1128,16 +1150,18 @@ export function PhoneApp() {
   const pendingWorkspace = workspaces.find((workspace) => workspace.id === pending?.workspaceId) ?? null;
   const viewingPending = pending !== null && openId === pending.id;
   const draftHostId = pendingWorkspace ? workspaceHost(pendingWorkspace) : null;
-  const [draftRoster, setDraftRoster] = useState<{ hostId: string; profiles: ParticipantConfig[] } | null>(null);
-  const { profileHostId, profiles: draftProfiles } = resolveDraftRoster(draftHostId, session?.profiles, draftRoster);
+  const draftOwner = draftHostId ? rosterFor(draftHostId) : undefined;
+  const [draftRoster, setDraftRoster] = useState<{ owner: LiveAgents; hostId: string; profiles: ParticipantConfig[] } | null>(null);
+  const { profileHostId, profiles: draftProfiles } = resolveDraftRoster(draftHostId, rosterFor("local")?.profiles, draftRoster?.owner === draftOwner ? draftRoster : null);
   useEffect(() => {
-    if (!profileHostId || linkOf(profileHostId)?.status !== "online") return;
+    setDraftRoster(null);
+    if (!profileHostId || !draftOwner) return;
     let live = true;
     chatProfilesOn(profileHostId).then(rows => {
-      if (live) setDraftRoster(workDraftRoster(profileHostId, rows));
+      if (live && draftOwner.active) setDraftRoster({ owner: draftOwner, ...workDraftRoster(profileHostId, rows) });
     }).catch(error => { if (live) setNotice(words(error)); });
     return () => { live = false; };
-  }, [profileHostId, onlineKey]);
+  }, [profileHostId, draftOwner, draftOwner?.profiles]);
   const pendingAgents = draftAgents(draftProfiles, pending?.agents);
   const openWorkspace = viewingPending ? pendingWorkspace : workspaces.find((workspace) => workspace.id === openPane?.workspaceId) ?? chatPlaces.workspaces.find((workspace) => workspace.id === openPane?.workspaceId) ?? null;
   /** The open chat's row, when the open thread is a chat. Null for every Work thread. */
@@ -1151,6 +1175,34 @@ export function PhoneApp() {
   const openKey = openPane ? threadKey(openPane, openHostId) : openId;
   const openPath = openPane?.executionPath ?? openPane?.mount ?? openWorkspace?.path ?? "";
   const openLink = linkOf(openHostId) ?? hostOf(openWorkspace);
+  const agentLink = links.find(link => link.id === agentMachine)
+    ?? [openLink, selectedMachineId ? linkOf(selectedMachineId) : null].find(link => link && link.status === "online")
+    ?? links.find(link => link.id === newestPair?.id && link.status === "online")
+    ?? links.find(link => link.status === "online") ?? mac ?? links[0] ?? null;
+  const agentOwner = agentLink ? rosterFor(agentLink.id) : undefined;
+  const agentProfiles = agentOwner?.profiles ?? [];
+  const agentHost = agentOwner?.host;
+  useEffect(() => {
+    if (tab !== "agents" || !agentSheet || agentSheet.id !== null || agentSheet.owner !== agentOwner) return;
+    return loadSheetTemplates(agentOwner, chatProfilesOn, setAgentTemplates, error => {
+      setAgentTemplates([]);
+      setAgentTemplatesProblem(words(error));
+    });
+  }, [tab, agentOwner, agentSheet]);
+  const personaDrafter = useMemo(() => agentSheet && agentOwner === agentSheet.owner
+    ? agentOwner.host.personaDrafter(() => agentOwner.profiles, agentSheet.id, () => agentOwner.disabledProviders ?? [])
+    : undefined, [agentOwner, agentSheet]);
+  useLayoutEffect(() => {
+    setAgentSheet(null);
+    setAgentTemplates(null);
+    setDetected(null);
+    if (tab !== "agents" || !agentOwner) return;
+    let live = true;
+    agentOwner.host.backend.detectAgents().then(found => {
+      if (live && agentOwner.active) setDetected({ owner: agentOwner, tools: found.filter(tool => tool.found).map(tool => tool.label) });
+    }).catch(() => {});
+    return () => { live = false; };
+  }, [agentOwner, tab]);
   const cardHost = phoneHost(openHostId);
   const cardConnection = cardHost?.connection.get();
   const cardSession = cardConnection?.status.kind === "connected"
@@ -1381,7 +1433,7 @@ export function PhoneApp() {
   /** Which machines can take a new chat from this phone, and why not when they can't. */
   const chatMachines: ChatMachineView[] = hosts.map((host) => {
     const rights = rightsOf(host.machine.id);
-    return { id: host.machine.id, name: host.machine.name, status: linkOf(host.machine.id)?.status ?? "connecting", chats: rights.create, why: rights.why };
+    return { roster: rosterFor(host.machine.id)?.profiles, id: host.machine.id, name: host.machine.name, status: linkOf(host.machine.id)?.status ?? "connecting", chats: rights.create, why: rights.why };
   });
   const chatMachine = (hostId: string): ChatMachineView => chatMachines.find((item) => item.id === hostId) ?? { id: hostId, name: chatView.hosts[hostId]?.name ?? "Unpaired machine", status: "offline", chats: false, why: "This machine isn't paired with this phone any more." };
   /** The chat the controller keeps for this room, followed to wherever it lives now. */
@@ -1462,13 +1514,12 @@ export function PhoneApp() {
   async function chatProfilesOn(hostId: string): Promise<ChatProfile[]> {
     const host = phoneHost(hostId);
     if (!host) throw new Error("That machine isn't paired with this phone.");
-    if (toLink(host.connection.get().status) !== "online") {
-      const saved = chatProfiles.current.get(hostId);
-      if (saved) return saved;
-      throw new Error(`${host.machine.name} isn't connected.`);
-    }
+    const owner = rosters.current.get(host);
+    if (!owner) throw new Error(`${host.machine.name} isn't connected.`);
+    const before = owner.profiles;
     const list = parseChatProfiles(await host.backend.call<unknown>("chat_profiles", {}));
-    chatProfiles.current.set(hostId, list);
+    if (!owner.active) throw new Error("The machine disconnected.");
+    if (before === owner.profiles) chatProfiles.current.set(hostId, list);
     return list;
   }
   function openChatRow(row: Pick<ChatEntry, "hostId" | "id">) {
@@ -1893,7 +1944,7 @@ export function PhoneApp() {
       const updated = macLayout(next);
       sessionRef.current = updated;
       setSession(updated);
-      try { localStorage.setItem(SESSION_KEY, JSON.stringify(updated)); } catch { /* saved on the Mac */ }
+      cacheLayout(localStorage, SESSION_KEY, updated);
       return next;
     });
   }
@@ -1950,54 +2001,43 @@ export function PhoneApp() {
   // ---- Agents: created and changed from the Agents tab, saved to the same list the Mac's Agents page reads.
   /** + New agent: the Mac says which bots it has, so the new agent can start from a tool that runs there. */
   function newAgent() {
-    if (!macHost) return;
+    if (!agentOwner) return;
     setAgentSaveProblem("");
     setAgentTemplatesProblem("");
     setAgentTemplates(null);
-    setAgentSheet({ id: null });
-    chatProfilesOn(macHost.machine.id).then(setAgentTemplates, (error) => { setAgentTemplates([]); setAgentTemplatesProblem(words(error)); });
+    setAgentSheet({ id: null, owner: agentOwner });
   }
 
   function changeAgent(id: string) {
+    if (!agentOwner) return;
     setAgentSaveProblem("");
-    setAgentSheet({ id });
+    setAgentSheet({ id, owner: agentOwner });
   }
 
-  /**
-   * Saved from the agent sheet. saveSession reads the Mac's session fresh first, and the change is
-   * applied to that fresh copy: the sheet's draft is merged into the agent as the Mac has it now, so
-   * only fields the person touched are written and a setting changed on the Mac while the sheet was
-   * open survives. A name that clashes is checked against the fresh list too, not the one on screen.
-   */
-  async function saveAgent(change: AgentSave) {
+  async function editAgents(change: (profiles: ParticipantConfig[]) => ParticipantConfig[]) {
+    if (!agentSheet || agentSheet.owner !== agentOwner) return;
     setAgentSaving(true);
     setAgentSaveProblem("");
     try {
-      await saveSession((current) => {
-        const next = saveAgentDraft(current.profiles, change);
-        if (typeof next === "string") throw new Error(next);
-        return { ...current, profiles: next };
-      });
-      setAgentSheet(null);
+      await sessionEdits.current(() => agentSheet.owner.save(change, `${phoneSaveTag.current}:${++phoneSaveSeq.current}`));
+      setAgentSheet(current => current === agentSheet ? null : current);
     } catch (error) {
-      setAgentSaveProblem(words(error));
+      if (agentSheet.owner.active) setAgentSaveProblem(words(error));
     } finally {
       setAgentSaving(false);
     }
   }
 
-  /** The agent goes; the threads it worked in stay, with the replies it already wrote. */
-  async function deleteAgent(id: string) {
-    setAgentSaving(true);
-    setAgentSaveProblem("");
-    try {
-      await saveSession((current) => ({ ...current, profiles: removeAgent(current.profiles, id) }));
-      setAgentSheet(null);
-    } catch (error) {
-      setAgentSaveProblem(words(error));
-    } finally {
-      setAgentSaving(false);
-    }
+  function saveAgent(change: AgentSave) {
+    return editAgents(profiles => {
+      const next = saveAgentDraft(profiles, change);
+      if (typeof next === "string") throw new Error(next);
+      return next;
+    });
+  }
+
+  function deleteAgent(id: string) {
+    return editAgents(profiles => removeAgent(profiles, id));
   }
 
   const searchJump = useRef<{ machineId: string; target: MessageTarget } | null>(null);
@@ -3018,7 +3058,7 @@ export function PhoneApp() {
     const kind: GoBack = message.speaker.kind === "bot" ? "retry" : "revert";
     if (Object.keys(shown.working).length > 0) { setNotice("Stop the agents first."); return; }
     const bot = retryBot(message);
-    if (kind === "retry" && !shown.participants.some((p) => p.id === bot)) { setNotice(`${session?.profiles.find((profile) => profile.id === bot)?.display_name ?? "That agent"} isn't in this thread any more, so it can't answer again.`); return; }
+    if (kind === "retry" && !shown.participants.some((p) => p.id === bot)) { setNotice(`${rosterFor(openHostId)?.profiles.find((profile) => profile.id === bot)?.display_name ?? "That agent"} isn't in this thread any more, so it can't answer again.`); return; }
     const host = changeHost(kind === "retry" ? "Retry" : "Revert");
     if (!host) return;
     try {
@@ -3139,7 +3179,7 @@ export function PhoneApp() {
     const state = threadState({
       down: machineNote(linkOf(hostId) ?? null).down,
       waiting: (waiting[at]?.length ?? 0) > 0,
-      working: (busy[at] ?? []).map((id) => agentLabel(id, session?.profiles ?? [])),
+      working: (busy[at] ?? []).map((id) => agentLabel(id, rosterFor(hostId)?.profiles ?? [])),
       unread: Boolean((pane as Pane).unread),
     });
     return {
@@ -3780,7 +3820,7 @@ export function PhoneApp() {
             draft={pending && draftVisible(draftFor(pending.id).text, draftFor(pending.id).files.length) ? { ...pending, text: draftFor(pending.id).text } : null}
             waiting={waiting}
             busy={busy}
-            nameOf={(id) => session?.profiles.find((profile) => profile.id === id)?.display_name ?? id}
+            nameOf={(id) => rosterFor(openHostId)?.profiles.find((profile) => profile.id === id)?.display_name ?? id}
             loaded={session !== null}
             covered={covered}
             now={Date.now()}
@@ -3797,11 +3837,11 @@ export function PhoneApp() {
             onArchived={() => setMenu({ kind: "archived" })}
           />
         ) : tab === "more" ? (
-          <PhoneMore voiceBusy={Boolean(activeCall)} hosts={hosts} workspaces={workspaces} agentCount={session?.profiles.length} taskCount={waitingTaskCount} onOpenSearchHit={openSearchHit} covered={covered} taskAttention={taskAttention} terminalNeedsAnswer={terminalNeedsAnswer}
+          <PhoneMore voiceBusy={Boolean(activeCall)} hosts={hosts} workspaces={workspaces} agentCount={agentOwner?.profiles.length} taskCount={waitingTaskCount} onOpenSearchHit={openSearchHit} covered={covered} taskAttention={taskAttention} terminalNeedsAnswer={terminalNeedsAnswer}
             onOpen={(item) => { if (item === "tasks") tasksReturn.current = "more"; setTab(item); setOpenId(null); }}
             onCodeHold={() => { setTab("code"); setOpenId(null); setTerminalSwitcherOpen(true); }} />
         ) : tab === "tasks" ? (
-          <PhoneTasks delegationTargets={personalCollection.assistants.flatMap(summary => (personalCollection.lane(summary.ref)?.assistant?.projects ?? []).filter(binding => binding.tools !== 'off').map(binding => ({assistant:summary.ref,project:binding.project,name:assistantProjects.find(item => item.workspace.id === binding.project.workspaceId)?.workspace.name ?? binding.project.cwd})))} onCreateTaskWorkerThread={createPhoneTaskWorker} personalSources={phoneTaskSources} rows={taskRows} problems={Object.values(assistantRegistryErrors)} covered={covered} backendForRow={taskBackend} profiles={session?.profiles ?? []} panes={panes}
+          <PhoneTasks delegationTargets={personalCollection.assistants.flatMap(summary => (personalCollection.lane(summary.ref)?.assistant?.projects ?? []).filter(binding => binding.tools !== 'off').map(binding => ({assistant:summary.ref,project:binding.project,name:assistantProjects.find(item => item.workspace.id === binding.project.workspaceId)?.workspace.name ?? binding.project.cwd})))} onCreateTaskWorkerThread={createPhoneTaskWorker} personalSources={phoneTaskSources} rows={taskRows} problems={Object.values(assistantRegistryErrors)} covered={covered} backendForRow={taskBackend} profilesForHost={id => rosterFor(id)?.profiles ?? []} panes={panes}
             onKeepThread={(row, project, id) => { void sessionEdits.current(async () => {
               const route = taskBackend(row); if (!route) throw new Error('Reconnect to keep this conversation.');
               const fresh = await route.sessionLoad(); if (!fresh) throw new Error('The owning machine has no saved workspace.');
@@ -3963,18 +4003,18 @@ export function PhoneApp() {
             giveBack={(link) => gateRef.current!.release(link, "failed")}
             machineIcon={machineIcon}
             missing={[...new Set(workspaces.map((workspace) => workspaceHost(workspace)))].filter((id) => !machines.some((machine) => machine.id === id))}
-            onSelect={(id) => { setSelectedMachineId(id); setTab("machine"); }}
+            onSelect={(id) => { setAgentMachine(id); setSelectedMachineId(id); setTab("machine"); }}
             onAdd={(machine) => { setMachines((list) => addMachine(list, machine)); setNotice(`Pairing ${machine.name.trim()}…`); }}
             onRetry={(id) => phoneHost(id)?.connection.retryNow()}
             onError={setNotice}
           />
         ) : (
-          <SideTab tab={tab} link={openLink ?? mac ?? links[0] ?? null} host={openLink ? phoneHost(openLink.id) : macHost ?? hosts[0] ?? null} hosts={hosts} terminalCwd={openWorkspace?.path ?? workspaces.find((workspace) => workspaceHost(workspace) === (openLink ?? mac)?.id)?.path ?? null} agents={agents} covered={covered} assistantProjects={assistantProjects} assistantRegistryErrors={assistantRegistryErrors} terminalSwitcherOpen={terminalSwitcherOpen} onTerminalSwitcherOpened={() => setTerminalSwitcherOpen(false)} terminalResumeSignal={terminalResumeSignal} onTerminalWaiting={setTerminalNeedsAnswer}
+          <SideTab tab={tab} link={tab === "agents" ? agentLink : openLink ?? mac ?? links[0] ?? null} host={tab === "agents" ? agentHost ?? null : openLink ? phoneHost(openLink.id) : macHost ?? hosts[0] ?? null} hosts={hosts} terminalCwd={openWorkspace?.path ?? workspaces.find((workspace) => workspaceHost(workspace) === (openLink ?? mac)?.id)?.path ?? null} agents={detected && detected.owner === agentOwner ? detected.tools : []} covered={covered} assistantProjects={assistantProjects} assistantRegistryErrors={assistantRegistryErrors} terminalSwitcherOpen={terminalSwitcherOpen} onTerminalSwitcherOpened={() => setTerminalSwitcherOpen(false)} terminalResumeSignal={terminalResumeSignal} onTerminalWaiting={setTerminalNeedsAnswer}
             terminalHomeSignal={terminalHomeSignal} onTerminalViewing={setTerminalViewing}
             assistantRoster={<PhoneAssistantRoster collection={personalCollection} hosts={hosts} onOpen={openAlfred} />}
             library={<PhoneLibrary machines={libraryMachines} threads={panes} workspaces={workspaces} onOpenThread={openThread} />}
-            bots={(session?.profiles ?? []).map((profile) => ({ ...toPerson(profile), tool: toolWords(profile), ...botDoing(profile.id) }))}
-            canEditAgents={true}
+            bots={agentProfiles.map((profile) => ({ ...toPerson(profile), tool: toolWords(profile), ...botDoing(profile.id) }))}
+            canEditAgents={!!agentOwner?.ready}
             onNewAgent={newAgent}
             onEditAgent={changeAgent}
             onAssistant={(workspaceId) => {
@@ -3984,11 +4024,8 @@ export function PhoneApp() {
               if (!projectHost) { setNotice(`Pair ${workspaceHost(workspace)} with this phone to open its project assistant.`); return; }
               setAssistantWorkspaceId(workspace.id);
             }}
-            onShow={() => {
-            const host = openLink ? phoneHost(openLink.id) : macHost;
-            if (!host || (openLink ?? mac)?.status !== "online") { setAgents([]); return; }
-            host.backend.detectAgents().then((found) => setAgents(found.filter((agent) => agent.found).map((agent) => agent.label))).catch(() => setAgents([]));
-          }} />
+            agentStatus={agentOwner?.problem || (!agentOwner?.ready ? "Loading agents…" : "")}
+            onMachine={setAgentMachine} />
         )}
         {showQuestionSheet && questionLink && linkedWorkerHost &&
           <Sheet title="Worker question" onClose={() => setQuestionLink(null)}>
@@ -4046,14 +4083,14 @@ export function PhoneApp() {
           </div>
         )}
         {showAlfredConversation && handoffDetail && <Sheet title={handoffDetail.title} onClose={() => setHandoffDetailKey(null)}>
-          <WorkspaceTaskDetails row={handoffDetail} backend={taskBackend(handoffDetail)} profiles={session?.profiles ?? []} panes={panes} onOpenThread={id => { setOpenHost(handoffDetail.routeHostId); setOpenId(id); setTab("threads"); setHandoffDetailKey(null); }} />
+          <WorkspaceTaskDetails row={handoffDetail} backend={taskBackend(handoffDetail)} profiles={rosterFor(handoffDetail.routeHostId)?.profiles ?? []} panes={panes} onOpenThread={id => { setOpenHost(handoffDetail.routeHostId); setOpenId(id); setTab("threads"); setHandoffDetailKey(null); }} />
         </Sheet>}
         {assistantWorkspace && assistantWorkspaceHost && (
           <div className="apex-agent-backdrop"><ApexAgentSources
             key={JSON.stringify([assistantWorkspace.id, workspaceHost(assistantWorkspace), assistantWorkspace.path])}
             workspace={assistantWorkspace}
             backend={assistantWorkspaceHost.backend}
-            profiles={session?.profiles ?? []}
+            profiles={rosterFor(assistantWorkspaceHost.machine.id)?.profiles ?? []}
             panes={panes}
             assistantName={personal?.name}
             onBack={() => setAssistantWorkspaceId(null)}
@@ -4106,19 +4143,19 @@ export function PhoneApp() {
             state={worktreeState} busyTurn={Object.keys(openRoom?.working ?? {}).length > 0} options={NEW_THREAD}
             onClose={() => setWorktreesOpen(false)} onNotice={setNotice} />
         )}
-        {agentSheet && (() => {
+        {agentSheet && agentSheet.owner === agentOwner && (() => {
           // The agent this sheet changes. Gone from the list while the sheet was open means nothing to change.
-          const editing = agentSheet.id ? (session?.profiles ?? []).find((profile) => profile.id === agentSheet.id) ?? null : null;
+          const editing = agentSheet.id ? agentProfiles.find((profile) => profile.id === agentSheet.id) ?? null : null;
           if (agentSheet.id && !editing) return null;
           return (
             <Sheet title={editing ? editing.display_name : "New agent"} onClose={() => setAgentSheet(null)}>
               <AgentSheet agent={editing}
-                others={(session?.profiles ?? []).filter((profile) => profile.id !== agentSheet.id)}
+                others={agentProfiles.filter((profile) => profile.id !== agentSheet.id)}
                 templates={editing ? null : agentTemplates} templatesProblem={agentTemplatesProblem}
                 saveProblem={agentSaveProblem} saving={agentSaving}
                 drafter={personaDrafter}
-                listModels={macHost ? (tool) => macHost.backend.agentModels(tool) : undefined}
-                listApiModels={macHost?.backend.agentBotModels ? (agent) => macHost.backend.agentBotModels!(agent) : undefined}
+                listModels={agentHost ? (tool) => agentHost.backend.agentModels(tool) : undefined}
+                listApiModels={agentHost?.backend.agentBotModels ? (agent) => agentHost.backend.agentBotModels!(agent) : undefined}
                 onSave={(config) => { void saveAgent(config); }}
                 onDelete={() => { if (editing) void deleteAgent(editing.id); }} />
             </Sheet>
@@ -4271,7 +4308,7 @@ export function PhoneApp() {
         {menu?.kind === "bots" && menuPane && room && room.id === menuPane.id && (() => {
           const host = workspaces.find((item) => item.id === menuPane.workspaceId) ? phoneHost(workspaceHost(workspaces.find((item) => item.id === menuPane.workspaceId)!)) : null;
           const full = !!host;
-          const absent = (session?.profiles ?? []).filter((profile) => !room.configs.some((config) => config.id === profile.id));
+          const absent = (rosterFor(openHostId)?.profiles ?? []).filter((profile) => !room.configs.some((config) => config.id === profile.id));
           const working = (id: string) => (busy[queueKey(room.hostId, room.id)] ?? []).includes(id);
           // A copy under its original: its ✕ stops it if working and dismisses it. Its branch and folder stay.
           const copyOf = (config: ParticipantConfig) => { const original = copyOriginalId(config.id); return original && room.configs.some((item) => item.id === original) ? original : null; };
@@ -5897,23 +5934,25 @@ function Machines({ machines, links, routes, covered, machineIcon, missing, pair
   );
 }
 
-function SideTab({ tab, link, host, hosts, terminalCwd, agents, bots, covered, library, assistantProjects, assistantRegistryErrors, terminalSwitcherOpen, onTerminalSwitcherOpened, terminalResumeSignal, onTerminalWaiting, terminalHomeSignal, onTerminalViewing, onAssistant, onShow, assistantRoster, canEditAgents, onNewAgent, onEditAgent }: { tab: Tab; link: LinkView | null; host: PhoneHost | null; hosts: PhoneHost[]; terminalCwd: string | null; agents: string[]; bots: (Person & { tool: string; working: string | null; cutOff: string | null })[]; covered: boolean; library: ReactNode; assistantProjects: { workspace: Workspace; link: LinkView | null; allowed: boolean }[]; assistantRegistryErrors: Record<string, string>; terminalSwitcherOpen: boolean; onTerminalSwitcherOpened(): void; terminalResumeSignal: number; onTerminalWaiting(waiting: boolean): void; terminalHomeSignal: number; onTerminalViewing(viewing: boolean): void; onAssistant(workspaceId: string): void; onShow(): void; assistantRoster: ReactNode; canEditAgents: boolean; onNewAgent(): void; onEditAgent(id: string): void }) {
-  useEffect(() => { if (tab === "agents") onShow(); }, [tab, link?.id, link?.status]);
+function SideTab({ tab, link, host, hosts, terminalCwd, agents, bots, covered, library, assistantProjects, assistantRegistryErrors, terminalSwitcherOpen, onTerminalSwitcherOpened, terminalResumeSignal, onTerminalWaiting, terminalHomeSignal, onTerminalViewing, onAssistant, onMachine, agentStatus, assistantRoster, canEditAgents, onNewAgent, onEditAgent }: { tab: Tab; link: LinkView | null; host: PhoneHost | null; hosts: PhoneHost[]; terminalCwd: string | null; agents: string[]; bots: (Person & { tool: string; working: string | null; cutOff: string | null })[]; covered: boolean; library: ReactNode; assistantProjects: { workspace: Workspace; link: LinkView | null; allowed: boolean }[]; assistantRegistryErrors: Record<string, string>; terminalSwitcherOpen: boolean; onTerminalSwitcherOpened(): void; terminalResumeSignal: number; onTerminalWaiting(waiting: boolean): void; terminalHomeSignal: number; onTerminalViewing(viewing: boolean): void; onAssistant(workspaceId: string): void; onMachine(id: string): void; agentStatus: string; assistantRoster: ReactNode; canEditAgents: boolean; onNewAgent(): void; onEditAgent(id: string): void }) {
   // The Library lists every paired machine itself, so it doesn't follow one machine or wait on the Mac.
   if (tab === "library") return <main className="ph-content" inert={covered}>{library}</main>;
   const offline = !link || link.status !== "online";
   return (
     <main className="ph-content" inert={covered}>
       {/* Code names its project and machine itself, so only Agents says which machine it follows. */}
-      {link && tab === "agents" && <p className="ph-intro"><i className={`ph-dot${link.status === "online" ? " on" : link.status === "offline" ? " off" : ""}`} />Follows {link.name}</p>}
+      {link && tab === "agents" && <p className="ph-intro"><i className={`ph-dot${link.status === "online" ? " on" : link.status === "offline" ? " off" : ""}`} />{hosts.length > 1 ? <label>Machine <select aria-label="Agents machine" value={link.id} onChange={event => onMachine(event.target.value)}>
+        {hosts.map(({ machine }) => <option key={machine.id} value={machine.id}>{machine.name}</option>)}
+      </select></label> : <>Follows {link.name}</>}</p>}
       {!link && <div className="ph-empty"><h3>Pair a machine first</h3><p>Open Settings → Machines.</p></div>}
       {link && offline && <div className="ph-banner"><strong>{link.name} can't be reached</strong><p>{downLine(link)}</p></div>}
-      {tab === "agents" && <>
+      {tab === "agents" && !offline && agentStatus && <p className="ph-list-note">{agentStatus}</p>}
+      {tab === "agents" && !offline && canEditAgents && <>
         <div className="ph-section">Your agents</div>
         <div className="ph-list">
           {/* Making one comes first, so the agent you want is never hidden behind a scroll of the ones you have. */}
           <button type="button" className="ph-srow ph-project-assistant" disabled={!canEditAgents} onClick={onNewAgent}>
-            <span className="ph-grow"><strong>+ New agent</strong><small>Start from a saved agent on your Mac, then name it.</small></span>
+            <span className="ph-grow"><strong>+ New agent</strong><small>Start from a saved agent on this machine, then name it.</small></span>
             {canEditAgents && <ChevronRight size={15} />}
           </button>
           {bots.map((bot) => {
@@ -5927,7 +5966,7 @@ function SideTab({ tab, link, host, hosts, terminalCwd, agents, bots, covered, l
             );
           })}
         </div>
-        {bots.length === 0 && <p className="ph-list-note">No agents yet. Make one with + New agent, or save one from a thread on the Mac.</p>}
+        {bots.length === 0 && <p className="ph-list-note">No agents yet. Make one with + New agent, or save one from a thread on this machine.</p>}
       </>}
       {tab === "agents" && assistantRoster}
       {tab === "agents" && <>

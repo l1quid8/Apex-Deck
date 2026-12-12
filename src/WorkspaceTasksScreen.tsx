@@ -13,7 +13,7 @@ function readCollapsed(): Set<string> {
   try { const value: unknown = JSON.parse(localStorage.getItem('apex.workspace-tasks.collapsed-v2') ?? '["done"]'); return new Set(Array.isArray(value) ? value.filter((key): key is string => typeof key === 'string') : ['done']); }
   catch { return new Set(['done']); }
 }
-export function WorkspaceTasks({ rows, problems = [], renderDetail, backendForRow, personalSources = [], profiles = [], delegationTargets = [], onCreateWorkerThread, hideTitle = false }: { rows: readonly WorkspaceTaskRow[]; problems?: readonly string[]; renderDetail: (row: WorkspaceTaskRow) => ReactNode; backendForRow?: (row: WorkspaceTaskRow) => Backend | null; personalSources?: readonly PersonalTaskSource[]; profiles?: readonly ParticipantConfig[]; delegationTargets?: readonly TaskDelegationTarget[]; onCreateWorkerThread?: TaskWorkerThreadCreator; hideTitle?: boolean }) {
+export function WorkspaceTasks({ rows, problems = [], renderDetail, backendForRow, personalSources = [], profiles = [], profilesForHost, delegationTargets = [], onCreateWorkerThread, hideTitle = false }: { rows: readonly WorkspaceTaskRow[]; problems?: readonly string[]; renderDetail: (row: WorkspaceTaskRow) => ReactNode; backendForRow?: (row: WorkspaceTaskRow) => Backend | null; personalSources?: readonly PersonalTaskSource[]; profiles?: readonly ParticipantConfig[]; profilesForHost?: (id: string) => ParticipantConfig[]; delegationTargets?: readonly TaskDelegationTarget[]; onCreateWorkerThread?: TaskWorkerThreadCreator; hideTitle?: boolean }) {
   const [addText, setAddText] = useState('');
   const [addAssistant, setAddAssistant] = useState('');
   const [addProject, setAddProject] = useState('');
@@ -76,9 +76,10 @@ export function WorkspaceTasks({ rows, problems = [], renderDetail, backendForRo
   const remaining = [...new Map([...optimisticRows, ...rows].map(row => [row.key, row])).values()].filter(row => !purged.has(row.key));
   const targets = personalSources.length ? personalSources : [...new Map(remaining.filter(row => row.assistant).map(row => [assistantIdentityKey(row.assistant!), { assistant: row.assistant!, name: row.assistantName, hostName: row.machineName, revision: row.assistantRevision, tasks: [], offline: row.offline, observedAt: row.observedAt, routeHostId: row.routeHostId }])).values()];
   const target = targets.find(source => assistantIdentityKey(source.assistant) === addAssistant) ?? targets[0];
+  const targetProfiles = target && profilesForHost ? profilesForHost(target.routeHostId ?? target.assistant.hostId) : profiles;
   let parsed: ReturnType<typeof parseTaskQuickAdd> | null = null;
   let parseError = '';
-  try { if (addText.trim()) parsed = parseTaskQuickAdd(addText, profiles); } catch (cause) { parseError = cause instanceof Error ? cause.message : String(cause); }
+  try { if (addText.trim()) parsed = parseTaskQuickAdd(addText, targetProfiles); } catch (cause) { parseError = cause instanceof Error ? cause.message : String(cause); }
   const workerProjects = delegationTargets.filter(item => target && assistantIdentityKey(item.assistant) === assistantIdentityKey(target.assistant));
   const workerProject = workerProjects.find(item => projectIdentityKey(item.project) === addProject);
   const addRow = target ? { key: '__add', source: 'todo' as const, assistant: target.assistant, project: null, taskId: '__add', title: '', status: 'open', updatedAt: 0, observedAt: target.observedAt, offline: target.offline, group: 'waiting' as const, assistantName: target.name, projectName: 'Personal', owner: null, revision: null, routeHostId: target.routeHostId ?? target.assistant.hostId, verifiedHostId: target.assistant.hostId } : null;
@@ -87,7 +88,7 @@ export function WorkspaceTasks({ rows, problems = [], renderDetail, backendForRo
     if (!target || !addBackend || !addText.trim() || busy) return;
     setBusy(true); setError('');
     try {
-      const command = parseTaskQuickAdd(addText, profiles);
+      const command = parseTaskQuickAdd(addText, targetProfiles);
       if (addBackend.supports?.('assistant_task_purge_v1') !== true) throw new Error('Update the owning machine before adding tasks.');
       if (command.kind === 'worker') {
         if (!workerProject || !addRow) throw new Error('Choose an assigned project for this worker task.');

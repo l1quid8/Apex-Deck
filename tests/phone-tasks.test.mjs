@@ -59,10 +59,11 @@ test('phone Tasks uses the shared list, complete detail, and owner-qualified thr
  const list=(props)=>props;const details=(props)=>props;
  const Component=new Function('React','WorkspaceTasks','WorkspaceTaskDetails',`${code};return PhoneTasks;`)(React,list,details);
  const f=fixture();const rows=collectPhoneTasks(f.input);const calls=[];const resolver=row=>phoneTaskBackend(row,()=>f.input.hosts);
- const tree=Component({rows,problems:[],covered:true,backendForRow:resolver,profiles:[],panes:[],onOpenThread:(row,id)=>calls.push([row,id]),onOpenProject:(row,project)=>calls.push(['project',row,project]),onCreateWorkerThread:async(row,project,profile)=>{calls.push(['create',row,project,profile]);return 'new-worker';}});
+ const tree=Component({rows,problems:[],covered:true,backendForRow:resolver,profilesForHost:id=>[{id}],panes:[],onOpenThread:(row,id)=>calls.push([row,id]),onOpenProject:(row,project)=>calls.push(['project',row,project]),onCreateWorkerThread:async(row,project,profile)=>{calls.push(['create',row,project,profile]);return 'new-worker';}});
  assert.equal(tree.props.inert,true);
  const shared=tree.props.children;assert.equal(shared.type,list);assert.equal(shared.props.rows,rows);assert.equal(shared.props.backendForRow,resolver);
  const detail=shared.props.renderDetail(rows[0]).props.children[1];assert.equal(detail.type,details);
+ assert.deepEqual(detail.props.profiles,[{id:rows[0].routeHostId}]);
  detail.props.onOpenThread('worker');assert.deepEqual(calls,[[rows[0],'worker']]);
  assert.equal(await detail.props.onCreateWorkerThread({workspaceId:'p'},{id:'worker'}),'new-worker');
  detail.props.onOpenProject({workspaceId:'p'});

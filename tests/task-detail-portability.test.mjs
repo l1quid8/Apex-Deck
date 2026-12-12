@@ -9,7 +9,7 @@ const source=await fs.readFile(new URL('../src/WorkspaceTaskDetails.tsx',import.
 const code=transform(source.replace(/^import .*;\n/gm,'').replace(/export (function|const)/g,'$1'),{transforms:['typescript','jsx'],jsxRuntime:'classic'}).code;
 const project={hostId:'host',workspaceId:'project',cwd:'/project'};
 const record={id:'assistant',hostId:'host',name:'Alfred',revision:2,projects:[{project,tools:'full'}]};
-const row={key:'task',source:'project',taskId:'task',owner:{...project,conversationId:'monitor'},project,assistant:{hostId:'host',assistantId:'assistant'},verifiedHostId:'host',offline:false};
+const row={key:'task',source:'project',taskId:'task',owner:{...project,conversationId:'monitor'},project,assistant:{hostId:'host',assistantId:'assistant'},verifiedHostId:'host',routeHostId:'phone-route',offline:false};
 const backend={supports:()=>false,host:{connection:{get:()=>({status:{kind:'connected',hostId:'host'}})}}};
 test('portable task notebook opens the assigned project locally and returns to the detail',()=>{
  const state=[record];let index=0;
@@ -26,8 +26,10 @@ test('phone task callback adapters retain row and project identity for notebook 
  const phone=await fs.readFile(new URL('../src/phone/PhoneTasks.tsx',import.meta.url),'utf8');
  const compiled=transform(phone.replace(/^import .*;\n/gm,'').replace('export function','function'),{transforms:['typescript','jsx'],jsxRuntime:'classic'}).code;
  const Component=new Function('React','WorkspaceTasks','WorkspaceTaskDetails',`${compiled};return PhoneTasks;`)(React,()=>null,()=>null);
- const calls=[];const tree=Component({rows:[row],problems:[],covered:false,backendForRow:()=>backend,profiles:[],panes:[],onOpenThread:()=>{},onKeepThread:(...args)=>calls.push(['keep',...args]),onOpenNotebook:(...args)=>calls.push(['notebook',...args])});
+ const profiles=[{id:'route-worker'}];
+ const calls=[];const tree=Component({rows:[row],problems:[],covered:false,backendForRow:()=>backend,profilesForHost:id=>id===row.routeHostId?profiles:[],panes:[],onOpenThread:()=>{},onKeepThread:(...args)=>calls.push(['keep',...args]),onOpenNotebook:(...args)=>calls.push(['notebook',...args])});
  const detail=tree.props.children.props.renderDetail(row).props.children[1];
+ assert.equal(detail.props.profiles,profiles);
  detail.props.onKeepThread(project,'worker');detail.props.onOpenNotebook(project);
  assert.deepEqual(calls,[['keep',row,project,'worker'],['notebook',row,project]]);
 });

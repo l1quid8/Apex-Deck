@@ -170,13 +170,11 @@ test('a draft carries the name, brief, access, model and speed the sheet shows',
   assert.equal(agentTemplateDraft(saved).model, 'opus');
 });
 
-test('PhoneApp saves agents through the session it reads fresh from the Mac', () => {
+test('PhoneApp routes agent edits and deletions through the sheet owner', () => {
   const source = fs.readFileSync(new URL('../src/phone/PhoneApp.tsx', import.meta.url), 'utf8');
-  // Through saveSession, which loads the Mac's session first, and the change is applied to that fresh
-  // copy rather than replacing the agent with the sheet's older one.
-  assert.match(source, /await saveSession\((?:async )?\(current\) => \{\s*const next = saveAgentDraft\(current\.profiles, change\)/);
-  assert.doesNotMatch(source, /profiles: upsertAgent\(current\.profiles, config\)/, 'the sheet\'s whole copy is never written over the Mac\'s agent');
-  assert.match(source, /await saveSession\(\(current\) => \(\{ \.\.\.current, profiles: removeAgent\(current\.profiles, id\) \}\)\)/);
+  assert.ok(source.includes('agentSheet.owner.save(change,'));
+  assert.ok(source.includes('const next = saveAgentDraft(profiles, change)'));
+  assert.ok(source.includes('editAgents(profiles => removeAgent(profiles, id))'));
   // The Agents tab opens the sheet for a new agent and for one that exists.
   assert.match(source, /onNewAgent=\{newAgent\}/);
   assert.match(source, /onEditAgent=\{changeAgent\}/);

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { emptyCatalog, parseChatList, withListedRooms, promotedWork } from '../src/chatCatalog.ts';
 import React from 'react';
+import { cacheLayout } from '../src/phone/liveAgents.ts';
 import { discoverWorkspaces, reconcileWorkPanes, workPresentation } from '../src/workThreadMetadata.ts';
 import { withoutTrashedPanes, closeTrashedPanes } from '../src/threadTrash.ts';
 import { sidebarSections } from '../src/sidebarModel.ts';
@@ -41,7 +42,7 @@ function phone(storage = new Map()) {
   const env = {
     session: { version: 1, workspaces, panes: [pane], profiles: [] }, workspaces,
     catalog: emptyCatalog(), seen: {}, visibleAssistantRegistry: {}, links: [{ id: 'local', status: 'online' }], onlineKey: 'local',
-    sessionRef: { current: null }, SESSION_KEY: 'session', hosts: [], machineThreadKey,
+    sessionRef: { current: null }, SESSION_KEY: 'session', cacheLayout, hosts: [], machineThreadKey,
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key,value) => storage.set(key,value) },
     linkOfPane: pane => env.linkOf(env.session.workspaces.find(w => w.id === pane.workspaceId)?.hostId ?? 'local'),
     useState: init => [init(), () => {}],
