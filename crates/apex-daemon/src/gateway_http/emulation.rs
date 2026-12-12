@@ -57,7 +57,7 @@ pub(super) fn translate(body: &Value, envelope: &Value) -> Result<Value, String>
         let args = call["arguments"]
             .as_str()
             .ok_or("Missing function arguments")?;
-        let value: Value = serde_json::from_str(args).map_err(|_| "Invalid argument JSON")?;
+        let value: Value = serde_json::from_str(args).map_err(|_| INVALID_ARGUMENT_JSON)?;
         if !value.is_object() {
             return Err("Function arguments must be an object".into());
         }
@@ -76,6 +76,22 @@ pub(super) fn translate(body: &Value, envelope: &Value) -> Result<Value, String>
         message["tool_calls"] = json!(translated);
     }
     Ok(message)
+}
+
+/// The envelope arrived intact but a call's arguments string was not JSON.
+/// Models occasionally mis-escape long arguments; a fresh sample usually
+/// encodes them correctly. Schema mismatches, wrong functions or an ignored
+/// tool_choice can be forced by the request itself, so they are not retried.
+const INVALID_ARGUMENT_JSON: &str = "Invalid argument JSON";
+
+/// A retry is a second billed call under one reserved turn: only while the
+/// key is active and under its monthly spend cap. Best effort, like admission
+/// itself: concurrent requests can still land past the cap, by at most this
+/// one extra call per request.
+fn may_retry(state: &GatewayHttpState, key: &GatewayKey) -> bool {
+    state.keys.is_active(&key.id) && state.keys.list().into_iter().find(|k| k.id == key.id).is_some_and(|k| {
+        k.max_usd_micros_per_month.map_or(true, |cap| k.spend_micros_month < cap)
+    })
 }
 
 /// The complete wire conversation is data: never flatten away call IDs/results.
@@ -241,6 +257,36 @@ async fn run(
     if matches!(target.config.backend, Backend::Agent { tool: AgentTool::Gemini | AgentTool::Grok | AgentTool::Muse, .. }) && !super::gemini::configured(&target.config.backend) {
         return run_text(state, key, completed, body, target).await;
     }
+    let (envelope, first_usage) = run_cli(state, key, completed, scratch, body, target).await?;
+    match translate(body, &envelope) {
+        Err(why) if why == INVALID_ARGUMENT_JSON && may_retry(state, key) => {
+            eprintln!("[apex-deck] Gateway: {} returned unparseable tool arguments; retrying once.", target.canonical_model);
+            // The first attempt was billed: a failed retry must not refund its turn.
+            let charged = completed.load(Ordering::Relaxed);
+            // A fresh folder: the first attempt's login copy and schema stay put.
+            let retry = ScratchDir::new()?;
+            let second = run_cli(state, key, completed, retry.path(), body, target).await;
+            if charged {
+                completed.store(true, Ordering::Relaxed);
+            }
+            let (envelope, usage) = second?;
+            let message = translate(body, &envelope)?;
+            Ok((message, super::telemetry::sum_usage(&first_usage, &usage)))
+        }
+        result => result.map(|message| (message, first_usage)),
+    }
+}
+
+/// One isolated Claude or Codex CLI turn, returning its untranslated
+/// envelope and usage. Spend is recorded per attempt.
+async fn run_cli(
+    state: &GatewayHttpState,
+    key: &GatewayKey,
+    completed: &std::sync::atomic::AtomicBool,
+    scratch: &Path,
+    body: &Value,
+    target: &ResolvedTarget,
+) -> Result<(Value, Value), String> {
     let proxy = if matches!(
         target.config.backend,
         Backend::Agent {
@@ -328,9 +374,8 @@ async fn run(
     let envelope = result
         .get("structured_output")
         .ok_or("Subscription CLI did not return structured output")?;
-    let message = translate(body, envelope)?;
     let usage = super::telemetry::cli_usage(&result, matches!(target.config.backend, Backend::Agent { tool: AgentTool::ClaudeCode, .. }));
-    Ok((message, usage))
+    Ok((envelope.clone(), usage))
 }
 
 pub(super) async fn respond(
@@ -411,5 +456,24 @@ pub(super) async fn respond(
         let _ = write_sse_data(stream, "[DONE]").await;
     } else {
         write_json_response(stream,200,&json!({"id":id,"object":"chat.completion","created":created,"model":target.canonical_model,"choices":[{"index":0,"message":message,"finish_reason":reason}],"usage":usage})).await;
+    }
+}
+
+#[cfg(test)]
+mod argument_retry_tests {
+    use super::*;
+
+    fn reason(args: &str, extra: Value) -> String {
+        let mut body = json!({"tools":[{"type":"function","function":{"name":"write","parameters":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}}}]});
+        if let (Some(b), Some(e)) = (body.as_object_mut(), extra.as_object()) { b.extend(e.clone()); }
+        translate(&body, &json!({"content":"","tool_calls":[{"name":"write","arguments":args}]})).unwrap_err()
+    }
+
+    #[test]
+    fn only_unparseable_arguments_are_retryable() {
+        assert_eq!(reason(r#"{"path":"a"#, json!({})), INVALID_ARGUMENT_JSON);
+        for (args, extra) in [(r#"["a"]"#, json!({})), (r#"{"other":1}"#, json!({})), (r#"{"path":"a"}"#, json!({"tool_choice":"none"}))] {
+            assert_ne!(reason(args, extra), INVALID_ARGUMENT_JSON, "{args}");
+        }
     }
 }

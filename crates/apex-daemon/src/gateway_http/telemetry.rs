@@ -27,6 +27,20 @@ mod tests {
         assert_eq!(result["context"]["used_tokens"], 54);
         assert!(cli_usage(&json!({}), false)["context"].is_null());
     }
+
+    #[test]
+    fn retried_usage_adds_both_attempts_and_keeps_unknown_unknown() {
+        let first = usage(Some(10), Some(3), None, Some(0.001));
+        let mut last = usage(Some(20), Some(4), Some(5), Some(0.002));
+        last["context"] = json!({"used_tokens":24});
+        let sum = sum_usage(&first, &last);
+        assert_eq!(sum["prompt_tokens"], 30);
+        assert_eq!(sum["completion_tokens"], 7);
+        assert_eq!(sum["total_tokens"], 37);
+        assert!(sum["prompt_tokens_details"]["cached_tokens"].is_null());
+        assert!((sum["cost"].as_f64().unwrap() - 0.003).abs() < 1e-12);
+        assert_eq!(sum["context"]["used_tokens"], 24);
+    }
 }
 
 pub(super) fn usage(
@@ -39,6 +53,21 @@ pub(super) fn usage(
         "total_tokens":input.zip(output).map(|(i,o)|i.saturating_add(o)),
         "prompt_tokens_details":{"cached_tokens":cached},
         "cost":cost.filter(|c|c.is_finite() && *c >= 0.)})
+}
+
+/// Usage of two attempts at one request. A count either attempt did not
+/// report stays unknown; context describes the attempt that answered.
+pub(super) fn sum_usage(first: &Value, last: &Value) -> Value {
+    let add = |path: &str| {
+        let n = |v: &Value| v.pointer(path).and_then(Value::as_u64);
+        n(first).zip(n(last)).map(|(a, b)| a.saturating_add(b))
+    };
+    let cost = first["cost"].as_f64().zip(last["cost"].as_f64()).map(|(a, b)| a + b);
+    let mut value = usage(add("/prompt_tokens"), add("/completion_tokens"), add("/prompt_tokens_details/cached_tokens"), cost);
+    if !last["context"].is_null() {
+        value["context"] = last["context"].clone();
+    }
+    value
 }
 
 pub(super) fn reply_usage(reply: &Reply) -> Value {
