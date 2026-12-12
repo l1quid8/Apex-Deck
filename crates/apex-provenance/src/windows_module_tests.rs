@@ -199,6 +199,49 @@ fn unusual_deny_is_conservative_but_unusual_allow_is_refused() {
     assert!(!fixture.accepted(), "unknown granting ACE must fail closed");
 }
 
+/// Per-machine OneDrive's folder carries this read-only conditional allow,
+/// inherited by FileSyncShell64.dll, which Windows file dialogs load into Deck.
+const ONEDRIVE_CONDITION: &str =
+    r#"(WIN://SYSAPPID Contains "Microsoft.OneDrive.Photos_8wekyb3d8bbwe")"#;
+
+#[test]
+#[ignore = "requires elevated Windows; windows-dll-safety CI"]
+fn conditional_allow_counts_as_if_its_condition_held() {
+    let fixture = Fixture::new("conditional");
+    let read = format!("(XA;OICI;0x1200a9;;;BU;{ONEDRIVE_CONDITION})");
+    acl(&fixture.base, ADMIN, &read);
+    acl(&fixture.file, ADMIN, &read.replace("OICI", ""));
+    assert!(
+        fixture.accepted(),
+        "a read-only conditional allow must not block a protected DLL"
+    );
+    assert!(
+        protected_handle(&File::open(&fixture.file).unwrap()).is_err(),
+        "conditional allows on authority files must still fail closed"
+    );
+    acl(
+        &fixture.file,
+        ADMIN,
+        &format!("(XA;;FA;;;BU;{ONEDRIVE_CONDITION})"),
+    );
+    let refused = verify_module(fixture.file.to_str().unwrap()).unwrap_err();
+    assert!(
+        refused.contains("Unsafe module") && refused.contains("Writable by untrusted principal"),
+        "a conditional write grant on the DLL must count as a write grant: {refused}"
+    );
+    acl(&fixture.file, ADMIN, "");
+    acl(
+        &fixture.base,
+        ADMIN,
+        &format!("(XA;OICI;FA;;;BU;{ONEDRIVE_CONDITION})"),
+    );
+    let refused = verify_module(fixture.file.to_str().unwrap()).unwrap_err();
+    assert!(
+        refused.contains("Unsafe ancestor") && refused.contains("Writable by untrusted principal"),
+        "a conditional write grant on a folder must count as a write grant: {refused}"
+    );
+}
+
 #[test]
 #[ignore = "requires elevated Windows; windows-dll-safety CI"]
 fn checked_module_replaced_at_same_path_is_rechecked() {

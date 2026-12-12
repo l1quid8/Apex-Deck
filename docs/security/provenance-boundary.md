@@ -45,8 +45,11 @@ Windows also verifies the module's Authenticode signature and certificate chain,
 with cached revocation checked when available. Ordinary user owners and writers are refused even when
 the file is signed. A missing/unreadable ACL, reparse point, unknown granting
 ACE or unverifiable signature fails closed. Known deny-only ACE variants do not
-grant permissions and may be ignored. Authority keys and receipts do not gain
-this service-account exception.
+grant permissions and may be ignored. For loaded code, a conditional allow
+(ACCESS_ALLOWED_CALLBACK, such as per-machine OneDrive's read-only app-ID grant)
+counts as if its condition always held, so it can only add to the access the
+check sees; object and callback-object allows still fail closed. Authority keys
+and receipts gain neither this nor the service-account exception.
 
 Every approval rechecks the file and ancestry without a path cache. If any
 ancestor grants an untrusted principal permission to add files, the module must
