@@ -644,6 +644,21 @@ function hasFlag(argv, name) {
 }
 
 /**
+ * `--min-build-number <n>`: the lowest buildNumber the next build may use.
+ * Lets a feed start above builds that were installed by hand, which the
+ * updater would otherwise treat as newer forever. Absent means 1.
+ */
+function parseMinBuildNumber(argv) {
+  if (!hasFlag(argv, '--min-build-number')) return 1;
+  const raw = flagValue(argv, '--min-build-number').trim();
+  const value = Number(raw);
+  if (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(value)) {
+    throw new Error(`--min-build-number must be a positive integer, got "${raw}".`);
+  }
+  return value;
+}
+
+/**
  * Read the published rolling Nightly feed.
  *
  * Returns `null` ONLY after confirming the repository's releases API is
@@ -730,6 +745,7 @@ function main(argv) {
     const date = flagValue(rest, '--date') || utcDateStamp();
     const targetSha = flagValue(rest, '--sha').trim();
     const force = hasFlag(rest, '--force');
+    const minBuildNumber = parseMinBuildNumber(rest);
     const stateFile = flagValue(rest, '--state-file');
     const githubOutput = flagValue(rest, '--github-output');
     const state = stateFile
@@ -741,6 +757,7 @@ function main(argv) {
       date,
       targetSha,
       force,
+      minBuildNumber,
     });
     writeGitHubOutputs(githubOutput, plan);
     console.log(JSON.stringify(plan, null, 2));

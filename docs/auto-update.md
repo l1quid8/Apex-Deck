@@ -187,6 +187,11 @@ through `scripts/nightly-release.mjs`. It writes only
 `nightly-YYYYMMDD-<sha7>` release.
 
 - **Runs only from `main`.** The plan job refuses any other ref.
+- **Build number.** It is the published Mac feed's `buildNumber` plus 1, and
+  never below 128. The Mac feed restarted at build 1 on 2026-12-11, while the
+  hand-built Nightly already installed was build 127. The updater only offers a
+  higher number, so the plan step passes `--min-build-number 128`. After the
+  feed passes 128 the floor has no effect.
 - **Signing.** Only `build-macos` can read the signing keys. It runs in the
   `macos-nightly-signing` environment, which accepts deployments from `main`
   only. That environment holds five secrets:
