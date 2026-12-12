@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { LiveAgents, cacheLayout, layoutOnly, watchAgents } from '../src/phone/liveAgents.ts';
+import { LiveAgents, loadSheetTemplates, cacheLayout, layoutOnly, watchAgents } from '../src/phone/liveAgents.ts';
 
 const session = (id, profileRevision = 1) => ({
   version: 1, workspaces: [{ id: 'work' }], panes: [{ id: 'thread' }],
@@ -97,4 +97,24 @@ test('every connection fetches once, including a reconnect in the same render cy
   stop();
   assert.equal(current.size, 0);
   assert.equal(update, null);
+});
+
+test('switching New Agent sheets ignores late templates and errors from a still-connected Mac', async () => {
+  const a = { active: true, host: { machine: { id: 'A' } } };
+  const b = { active: true, host: { machine: { id: 'B' } } };
+  for (const outcome of ['resolve', 'reject']) {
+    const pending = Promise.withResolvers();
+    const results = [];
+    const open = owner => loadSheetTemplates(owner,
+      id => id === 'A' ? pending.promise : Promise.resolve(['B']),
+      rows => results.push(rows), error => results.push(error));
+    const closeA = open(a);
+    closeA();
+    const closeB = open(b);
+    await Promise.resolve();
+    pending[outcome](['A']);
+    await Promise.resolve();
+    assert.deepEqual(results, [['B']]);
+    closeB();
+  }
 });

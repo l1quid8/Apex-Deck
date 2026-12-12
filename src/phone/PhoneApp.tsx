@@ -129,7 +129,7 @@ import { usePhonePins } from "../media/artifactPins";
 import { LockRow } from "./LockRow";
 import { deleteThreadGate, deleteThreadWords, removeThreadFrom } from "./threadDelete";
 import { AgentSheet } from "./AgentSheet";
-import { cacheLayout, layoutOnly, LiveAgents, watchAgents } from "./liveAgents";
+import { cacheLayout, layoutOnly, LiveAgents, watchAgents, loadSheetTemplates } from "./liveAgents";
 import { draftAgents, resolveDraftRoster, workDraftRoster, removeAgent, saveAgentDraft, type AgentSave } from "./agentEdit";
 import { createPhoneChatDelivery } from "./phoneChatDelivery";
 import { carriedEntry } from "../threadState";
@@ -1182,6 +1182,13 @@ export function PhoneApp() {
   const agentOwner = agentLink ? rosterFor(agentLink.id) : undefined;
   const agentProfiles = agentOwner?.profiles ?? [];
   const agentHost = agentOwner?.host;
+  useEffect(() => {
+    if (tab !== "agents" || !agentSheet || agentSheet.id !== null || agentSheet.owner !== agentOwner) return;
+    return loadSheetTemplates(agentOwner, chatProfilesOn, setAgentTemplates, error => {
+      setAgentTemplates([]);
+      setAgentTemplatesProblem(words(error));
+    });
+  }, [tab, agentOwner, agentSheet]);
   const personaDrafter = useMemo(() => agentSheet && agentOwner === agentSheet.owner
     ? agentOwner.host.personaDrafter(() => agentOwner.profiles, agentSheet.id, () => agentOwner.disabledProviders ?? [])
     : undefined, [agentOwner, agentSheet]);
@@ -1999,11 +2006,6 @@ export function PhoneApp() {
     setAgentTemplatesProblem("");
     setAgentTemplates(null);
     setAgentSheet({ id: null, owner: agentOwner });
-    chatProfilesOn(agentOwner.host.machine.id).then(rows => {
-      if (agentOwner.active) setAgentTemplates(rows);
-    }, error => {
-      if (agentOwner.active) { setAgentTemplates([]); setAgentTemplatesProblem(words(error)); }
-    });
   }
 
   function changeAgent(id: string) {

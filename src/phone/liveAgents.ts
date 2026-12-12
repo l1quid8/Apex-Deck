@@ -119,3 +119,17 @@ export function watchAgents(host: PhoneHost, current: Map<PhoneHost, LiveAgents>
   update();
   return () => { stop(); clear(); };
 }
+
+/** A host may stay connected after its New Agent sheet closes or is replaced. */
+export function loadSheetTemplates<T>(
+  owner: LiveAgents, load: (hostId: string) => Promise<T[]>,
+  accept: (rows: T[]) => void, fail: (error: unknown) => void,
+) {
+  let open = true;
+  load(owner.host.machine.id).then(rows => {
+    if (open && owner.active) accept(rows);
+  }, error => {
+    if (open && owner.active) fail(error);
+  });
+  return () => { open = false; };
+}
