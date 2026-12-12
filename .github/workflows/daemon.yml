@@ -303,14 +303,16 @@ jobs:
         env:
           APEX_MENU_DIAGNOSTICS_DIR: ${{ runner.temp }}/native-menu-diagnostics
           APEX_VITE_TRACE: "1"
-        # DIAGNOSTIC (temporary): three passes per shard, to catch the random hang.
+        # DIAGNOSTIC (temporary): record every IPv6 TCP listener once a second
+        # while the tests run, then list them with their processes.
         shell: bash
         run: |
+          ( while [ ! -e "$RUNNER_TEMP/stop-v6" ]; do netstat -ano -p TCPv6 | grep LISTENING | awk '{print $2, $5}'; sleep 1; done ) > "$RUNNER_TEMP/v6.txt" 2>&1 &
           status=0
-          for pass in 1 2 3; do
-            echo "=== pass $pass ==="
-            node --experimental-strip-types --test --test-concurrency=2 --test-shard=${{ matrix.shard }}/4 tests/*.test.mjs || { status=1; echo "=== pass $pass FAILED ==="; }
-          done
+          node --experimental-strip-types --test --test-concurrency=2 --test-shard=${{ matrix.shard }}/4 tests/*.test.mjs || status=1
+          touch "$RUNNER_TEMP/stop-v6"; sleep 2
+          echo "=== IPv6 listeners seen during the tests (address pid count) ==="
+          sort "$RUNNER_TEMP/v6.txt" | uniq -c | sort -k2 | while read n addr pid; do echo "$addr pid=$pid seen=$n $(tasklist //FI "PID eq $pid" //FO CSV //NH 2>/dev/null | head -1 | cut -d, -f1)"; done
           exit $status
       - name: Preserve native menu crash evidence
         if: ${{ failure() }}
