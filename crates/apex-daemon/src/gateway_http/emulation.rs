@@ -85,9 +85,11 @@ pub(super) fn translate(body: &Value, envelope: &Value) -> Result<Value, String>
 const INVALID_ARGUMENT_JSON: &str = "Invalid argument JSON";
 
 /// A retry is a second billed call under one reserved turn: only while the
-/// key is still under its monthly spend cap.
+/// key is active and under its monthly spend cap. Best effort, like admission
+/// itself: concurrent requests can still land past the cap, by at most this
+/// one extra call per request.
 fn may_retry(state: &GatewayHttpState, key: &GatewayKey) -> bool {
-    state.keys.list().into_iter().find(|k| k.id == key.id).is_some_and(|k| {
+    state.keys.is_active(&key.id) && state.keys.list().into_iter().find(|k| k.id == key.id).is_some_and(|k| {
         k.max_usd_micros_per_month.map_or(true, |cap| k.spend_micros_month < cap)
     })
 }
