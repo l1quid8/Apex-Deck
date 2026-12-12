@@ -33,7 +33,36 @@ const viteTrace = process.env.APEX_VITE_TRACE ? [{
     const pending = new Map<number, { url: string; at: number }>();
     let next = 0;
     const say = (text: string) => process.stdout.write(`[vite-trace +${((Date.now() - t0) / 1000).toFixed(1)}s] ${text}\n`);
-    server.httpServer?.once("listening", () => say(`listening on ${JSON.stringify(server.httpServer?.address())}`));
+    let probe: ReturnType<typeof setInterval> | undefined;
+    server.httpServer?.once("listening", async () => {
+      const address = server.httpServer?.address();
+      say(`listening on ${JSON.stringify(address)}`);
+      if (!address || typeof address === "string" || address.family !== "IPv4") return;
+      // The tests open http://localhost:PORT, which a browser may try on [::1]
+      // first. Say so if anything else answers there while this server runs.
+      const net = await import("node:net");
+      let reported = false;
+      probe = setInterval(() => {
+        if (reported) return;
+        const socket = net.connect({ host: "::1", port: address.port });
+        socket.setTimeout(1000, () => socket.destroy());
+        socket.once("error", () => socket.destroy());
+        socket.once("connect", async () => {
+          socket.destroy();
+          reported = true;
+          let owner = "";
+          try {
+            const { execSync } = await import("node:child_process");
+            const lines = execSync(process.platform === "win32" ? "netstat -ano -p TCPv6" : "netstat -an", { encoding: "utf8", timeout: 5000 }).split(/\r?\n/);
+            owner = lines.filter((line) => line.includes(`:${address.port} `) || line.includes(`.${address.port} `)).map((line) => line.trim()).join(" | ");
+            const pid = /LISTENING\s+(\d+)/.exec(owner)?.[1];
+            if (pid && process.platform === "win32") owner += " | " + execSync(`tasklist /FI "PID eq ${pid}" /V /FO LIST`, { encoding: "utf8", timeout: 5000 }).replace(/\s+/g, " ").trim();
+          } catch (error) { owner = String(error); }
+          say(`PORT COLLISION: [::1]:${address.port} is answered by another listener while Vite holds 127.0.0.1:${address.port}. ${owner}`);
+        });
+      }, 2000);
+      probe.unref();
+    });
     const info = server.config.logger.info;
     server.config.logger.info = (msg, opts) => { if (/optimiz|reload/i.test(msg)) say(msg); info(msg, opts); };
     server.middlewares.use((req, res, nextMiddleware) => {
@@ -46,7 +75,7 @@ const viteTrace = process.env.APEX_VITE_TRACE ? [{
       for (const p of pending.values()) if (Date.now() - p.at > 5000) say(`unanswered ${Math.round((Date.now() - p.at) / 1000)}s: ${p.url}`);
     }, 10000);
     timer.unref();
-    server.httpServer?.once("close", () => clearInterval(timer));
+    server.httpServer?.once("close", () => { clearInterval(timer); if (probe) clearInterval(probe); });
   },
 }] : [];
 

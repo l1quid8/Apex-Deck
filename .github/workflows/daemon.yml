@@ -286,11 +286,6 @@ jobs:
       - name: Type-check the app
         if: ${{ !cancelled() && matrix.shard == 1 }}
         run: npx tsc --noEmit
-      # DIAGNOSTIC (temporary): start cold Vite servers over and over and
-      # print the optimizer log of any that stall, for the Electron test hangs.
-      - name: Stress cold Vite servers
-        continue-on-error: true
-        run: node scripts/diag/vite-stress.mjs 20 3
       - name: Test the app
         # Blocking. The suite never ran off this Mac until M4: it started at
         # 2,468 of 2,550 failing on run 40233880246, and the merged Windows
@@ -308,8 +303,15 @@ jobs:
         env:
           APEX_MENU_DIAGNOSTICS_DIR: ${{ runner.temp }}/native-menu-diagnostics
           APEX_VITE_TRACE: "1"
-          DEBUG: "vite:deps"
-        run: node --experimental-strip-types --test --test-concurrency=2 --test-shard=${{ matrix.shard }}/4 tests/*.test.mjs
+        # DIAGNOSTIC (temporary): three passes per shard, to catch the random hang.
+        shell: bash
+        run: |
+          status=0
+          for pass in 1 2 3; do
+            echo "=== pass $pass ==="
+            node --experimental-strip-types --test --test-concurrency=2 --test-shard=${{ matrix.shard }}/4 tests/*.test.mjs || { status=1; echo "=== pass $pass FAILED ==="; }
+          done
+          exit $status
       - name: Preserve native menu crash evidence
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4
