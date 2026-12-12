@@ -357,31 +357,52 @@ mod tests {
         assert!(!moved.ready() && !moved.waiting);
     }
 
-    #[tokio::test]
-    async fn active_rulesets_supply_required_checks_without_classic_branch_protection() {
-        let ruleset = |enforcement: &str, checks: &[&str]| {
-            json!({
-                "data": {
-                    "repository": {
-                        "ref": {
-                            "refUpdateRule": null,
-                            "rules": {
-                                "nodes": [
-                                    {"type": "PULL_REQUEST", "repositoryRuleset": {"enforcement": "ACTIVE"}, "parameters": {}},
-                                    {
-                                        "type": "REQUIRED_STATUS_CHECKS",
-                                        "repositoryRuleset": {"enforcement": enforcement},
-                                        "parameters": {
-                                            "requiredStatusChecks": checks.iter().map(|context| json!({"context": context})).collect::<Vec<_>>()
-                                        }
+    fn ruleset(enforcement: &str, checks: &[&str]) -> serde_json::Value {
+        json!({
+            "data": {
+                "repository": {
+                    "ref": {
+                        "refUpdateRule": null,
+                        "rules": {
+                            "nodes": [
+                                {"type": "PULL_REQUEST", "repositoryRuleset": {"enforcement": "ACTIVE"}, "parameters": {}},
+                                {
+                                    "type": "REQUIRED_STATUS_CHECKS",
+                                    "repositoryRuleset": {"enforcement": enforcement},
+                                    "parameters": {
+                                        "requiredStatusChecks": checks.iter().map(|context| json!({"context": context})).collect::<Vec<_>>()
                                     }
-                                ]
-                            }
+                                }
+                            ]
                         }
                     }
                 }
-            })
-        };
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn required_check_skipped_by_its_if_gate_counts_as_passed() {
+        // A required job skipped by its `if:` gate passes, as it does on GitHub.
+        let skipped = reading_with_policy(
+            pull(|pull| pull["statusCheckRollup"] = json!([{"name": "all-checks-passed", "conclusion": "SUCCESS"}, {"name": "changes", "conclusion": "SUCCESS"}, {"name": "iphone", "conclusion": "SKIPPED"}])),
+            ruleset("ACTIVE", &["all-checks-passed", "iphone"]),
+        )
+        .await;
+        assert!(skipped.ready(), "{:?}", skipped.blocker);
+        assert_eq!(row(&skipped, "Required checks"), ("passed", Light::Ok));
+
+        // A skipped job that GitHub has not finished deciding on still waits.
+        let queued = reading_with_policy(
+            pull(|pull| pull["statusCheckRollup"] = json!([{"name": "all-checks-passed", "conclusion": "SUCCESS"}, {"name": "iphone", "status": "QUEUED", "conclusion": ""}])),
+            ruleset("ACTIVE", &["all-checks-passed", "iphone"]),
+        )
+        .await;
+        assert!(!queued.ready() && queued.waiting);
+    }
+
+    #[tokio::test]
+    async fn active_rulesets_supply_required_checks_without_classic_branch_protection() {
         let ready = reading_with_policy(pull(|_| {}), ruleset("ACTIVE", &["all-checks-passed"])).await;
         assert!(ready.ready());
         assert_eq!(ready.checks, Checks::Passed { pr: 84 });
