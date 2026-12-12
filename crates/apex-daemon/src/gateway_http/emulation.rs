@@ -59,14 +59,14 @@ pub(super) fn translate(body: &Value, envelope: &Value) -> Result<Value, String>
             .ok_or("Missing function arguments")?;
         let value: Value = serde_json::from_str(args).map_err(|_| INVALID_ARGUMENT_JSON)?;
         if !value.is_object() {
-            return Err(ARGUMENTS_NOT_OBJECT.into());
+            return Err("Function arguments must be an object".into());
         }
         if let Some(parameters) = function["function"].get("parameters") {
             if !jsonschema::validator_for(parameters)
                 .map_err(|_| "Invalid function schema")?
                 .is_valid(&value)
             {
-                return Err(ARGUMENTS_MISMATCH.into());
+                return Err("Function arguments do not match the supplied schema".into());
             }
         }
         translated.push(json!({"id":format!("call_{}",identity::random_hex(12)),"type":"function","function":{"name":name,"arguments":args}}));
@@ -78,16 +78,18 @@ pub(super) fn translate(body: &Value, envelope: &Value) -> Result<Value, String>
     Ok(message)
 }
 
+/// The envelope arrived intact but a call's arguments string was not JSON.
+/// Models occasionally mis-escape long arguments; a fresh sample usually
+/// encodes them correctly. Schema mismatches, wrong functions or an ignored
+/// tool_choice can be forced by the request itself, so they are not retried.
 const INVALID_ARGUMENT_JSON: &str = "Invalid argument JSON";
-const ARGUMENTS_NOT_OBJECT: &str = "Function arguments must be an object";
-const ARGUMENTS_MISMATCH: &str = "Function arguments do not match the supplied schema";
 
-/// The envelope arrived intact but a call's arguments string was badly
-/// encoded. Models occasionally mis-escape long arguments; a fresh sample
-/// usually encodes them correctly. Wrong functions or an ignored tool_choice
-/// are deliberate refusals of the request's rules and are not retried.
-fn malformed_arguments(why: &str) -> bool {
-    [INVALID_ARGUMENT_JSON, ARGUMENTS_NOT_OBJECT, ARGUMENTS_MISMATCH].contains(&why)
+/// A retry is a second billed call under one reserved turn: only while the
+/// key is still under its monthly spend cap.
+fn may_retry(state: &GatewayHttpState, key: &GatewayKey) -> bool {
+    state.keys.list().into_iter().find(|k| k.id == key.id).is_some_and(|k| {
+        k.max_usd_micros_per_month.map_or(true, |cap| k.spend_micros_month < cap)
+    })
 }
 
 /// The complete wire conversation is data: never flatten away call IDs/results.
@@ -253,18 +255,28 @@ async fn run(
     if matches!(target.config.backend, Backend::Agent { tool: AgentTool::Gemini | AgentTool::Grok | AgentTool::Muse, .. }) && !super::gemini::configured(&target.config.backend) {
         return run_text(state, key, completed, body, target).await;
     }
-    match run_cli(state, key, completed, scratch, body, target).await {
-        Err(why) if malformed_arguments(&why) => {
-            eprintln!("[apex-deck] Gateway: {} returned malformed tool arguments ({why}); retrying once.", target.canonical_model);
+    let (envelope, first_usage) = run_cli(state, key, completed, scratch, body, target).await?;
+    match translate(body, &envelope) {
+        Err(why) if why == INVALID_ARGUMENT_JSON && may_retry(state, key) => {
+            eprintln!("[apex-deck] Gateway: {} returned unparseable tool arguments; retrying once.", target.canonical_model);
+            // The first attempt was billed: a failed retry must not refund its turn.
+            let charged = completed.load(Ordering::Relaxed);
             // A fresh folder: the first attempt's login copy and schema stay put.
             let retry = ScratchDir::new()?;
-            run_cli(state, key, completed, retry.path(), body, target).await
+            let second = run_cli(state, key, completed, retry.path(), body, target).await;
+            if charged {
+                completed.store(true, Ordering::Relaxed);
+            }
+            let (envelope, usage) = second?;
+            let message = translate(body, &envelope)?;
+            Ok((message, super::telemetry::sum_usage(&first_usage, &usage)))
         }
-        result => result,
+        result => result.map(|message| (message, first_usage)),
     }
 }
 
-/// One isolated Claude or Codex CLI turn. Spend is recorded per attempt.
+/// One isolated Claude or Codex CLI turn, returning its untranslated
+/// envelope and usage. Spend is recorded per attempt.
 async fn run_cli(
     state: &GatewayHttpState,
     key: &GatewayKey,
@@ -360,9 +372,8 @@ async fn run_cli(
     let envelope = result
         .get("structured_output")
         .ok_or("Subscription CLI did not return structured output")?;
-    let message = translate(body, envelope)?;
     let usage = super::telemetry::cli_usage(&result, matches!(target.config.backend, Backend::Agent { tool: AgentTool::ClaudeCode, .. }));
-    Ok((message, usage))
+    Ok((envelope.clone(), usage))
 }
 
 pub(super) async fn respond(
@@ -450,22 +461,17 @@ pub(super) async fn respond(
 mod argument_retry_tests {
     use super::*;
 
-    fn body() -> Value {
-        json!({"tools":[{"type":"function","function":{"name":"write","parameters":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}}}]})
-    }
     fn reason(args: &str, extra: Value) -> String {
-        let mut body = body();
+        let mut body = json!({"tools":[{"type":"function","function":{"name":"write","parameters":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}}}]});
         if let (Some(b), Some(e)) = (body.as_object_mut(), extra.as_object()) { b.extend(e.clone()); }
         translate(&body, &json!({"content":"","tool_calls":[{"name":"write","arguments":args}]})).unwrap_err()
     }
 
     #[test]
-    fn badly_encoded_arguments_are_retryable() {
-        for args in [r#"{"path":"a"#, r#"["a"]"#, r#"{"other":1}"#] {
-            assert!(malformed_arguments(&reason(args, json!({}))), "{args}");
+    fn only_unparseable_arguments_are_retryable() {
+        assert_eq!(reason(r#"{"path":"a"#, json!({})), INVALID_ARGUMENT_JSON);
+        for (args, extra) in [(r#"["a"]"#, json!({})), (r#"{"other":1}"#, json!({})), (r#"{"path":"a"}"#, json!({"tool_choice":"none"}))] {
+            assert_ne!(reason(args, extra), INVALID_ARGUMENT_JSON, "{args}");
         }
-        assert!(!malformed_arguments(&reason(r#"{"path":"a"}"#, json!({"tool_choice":"none"}))));
-        assert!(!malformed_arguments("Subscription CLI returned an error"));
-        assert!(!malformed_arguments(INVALID_ENVELOPE_JSON));
     }
 }

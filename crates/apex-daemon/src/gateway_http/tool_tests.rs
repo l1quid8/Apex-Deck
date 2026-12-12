@@ -581,9 +581,18 @@ async fn claude_http_tool_loop_is_validated_and_native_tools_are_disabled() {
     let program = dir.join("claude");
     let script = format!(
         r##"#!/bin/sh
-/usr/bin/printf '%s\n' "$@" > '{}/args'
+/usr/bin/printf '%s\n' "$@" > '{dir}/args'
 input=$(/bin/cat)
-if /usr/bin/printf '%s' "$input" | /usr/bin/grep -q 'broken'; then
+if /usr/bin/printf '%s' "$input" | /usr/bin/grep -q 'garbled\|recover'; then
+  if [ -e '{dir}/retried' ]; then
+    /bin/rm '{dir}/retried'
+    /usr/bin/printf '%s' "$input" | /usr/bin/grep -q 'garbled' && exit 1
+    /usr/bin/printf '%s' '{{"structured_output":{{"content":"","tool_calls":[{{"name":"add","arguments":"{{\"a\":19,\"b\":23}}"}}]}},"total_cost_usd":0.001}}'
+  else
+    : > '{dir}/retried'
+    /usr/bin/printf '%s' '{{"structured_output":{{"content":"","tool_calls":[{{"name":"add","arguments":"{{\"a\":19"}}]}},"total_cost_usd":0.001}}'
+  fi
+elif /usr/bin/printf '%s' "$input" | /usr/bin/grep -q 'broken'; then
   /usr/bin/printf '%s' '{{"structured_output":{{"content":"","tool_calls":[{{"name":"add","arguments":"{{}}"}}]}},"total_cost_usd":0.001}}'
 elif /usr/bin/printf '%s' "$input" | /usr/bin/grep -q '"role":"tool"'; then
   /usr/bin/printf '%s' '{{"structured_output":{{"content":"42","tool_calls":[]}},"total_cost_usd":0.001}}'
@@ -591,7 +600,7 @@ else
   /usr/bin/printf '%s' '{{"structured_output":{{"content":"","tool_calls":[{{"name":"add","arguments":"{{\"a\":19,\"b\":23}}"}}]}},"total_cost_usd":0.001}}'
 fi
 "##,
-        dir.display()
+        dir = dir.display()
     );
     std::fs::write(&program, script).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -653,10 +662,23 @@ fi
     assert!(args.contains("disableAllHooks"));
     let response=reqwest::Client::new().post(format!("http://{addr}/v1/chat/completions")).bearer_auth(&issued.token).json(&json!({"model":"claude/default","messages":[{"role":"user","content":"broken"}],"tools":[tool()]})).send().await.unwrap();
     assert_eq!(response.status(), 502);
-    // Malformed arguments are sampled once more: both attempts are billed,
-    // but the request still counts as one turn.
-    assert_eq!(keys.list()[0].spend_micros_month, 6000);
+    // A schema mismatch can be forced by the request: no second attempt.
+    assert_eq!(keys.list()[0].spend_micros_month, 5000);
     assert_eq!(keys.list()[0].turns_today, 5);
+    // Unparseable arguments are sampled once more. A failed retry keeps the
+    // billed first attempt's turn; a successful one reports both attempts.
+    let ask = |content: &str| reqwest::Client::new().post(format!("http://{addr}/v1/chat/completions")).bearer_auth(&issued.token)
+        .json(&json!({"model":"claude/default","messages":[{"role":"user","content":content}],"tools":[tool()]})).send();
+    assert_eq!(ask("garbled").await.unwrap().status(), 502);
+    assert_eq!(keys.list()[0].spend_micros_month, 6000);
+    assert_eq!(keys.list()[0].turns_today, 6);
+    let response = ask("recover").await.unwrap();
+    assert_eq!(response.status(), 200);
+    let v: Value = response.json().await.unwrap();
+    assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], r#"{"a":19,"b":23}"#);
+    assert!((v["usage"]["cost"].as_f64().unwrap() - 0.002).abs() < 1e-12);
+    assert_eq!(keys.list()[0].spend_micros_month, 8000);
+    assert_eq!(keys.list()[0].turns_today, 7);
     server.abort();
     std::fs::remove_dir_all(dir).unwrap();
 }
