@@ -896,13 +896,13 @@ impl Host {
     /// in between; a hop queued later finds it gone and is dropped.
     fn require_removable(&self, id: &str, handle: &RoomHandle, participant: &ParticipantId) -> Result<(), String> {
         self.require_not_trashed(id)?;
-        if !handle.runtime.busy() { return Ok(()); }
         if handle.runtime.participant_slot_busy(participant) {
             return Err("wait for this agent to finish its reply first".into());
         }
-        // A run's worker is part of its configuration; changing it pauses the
-        // run, which would stop the other agents' turns too.
-        if self.runner_uses_worker(id, participant.as_str())? {
+        // A worker or checker is still in use between provider turns.
+        if (handle.runtime.busy() || self.runner_attempt_in_flight(id)?)
+            && self.runner_uses_worker(id, participant.as_str())?
+        {
             return Err("this agent is working on a run; pause the run first".into());
         }
         Ok(())
@@ -3276,12 +3276,12 @@ impl Host {
         if handle.checkpoint.lock().unwrap().snapshot.kind.is_chat() {
             return Err("Use chat_remove_participant for talk-only chat rooms.".into());
         }
+        // Prevent runner dispatch or checker admission while the roster changes.
+        let gate = self.runner_gate(&id);
+        let _runner = gate.lock().await;
         let _action = handle.lock_checkout().await?;
         // Other agents may be replying; only this agent has to be idle.
         self.require_removable(&id, &handle, &participant)?;
-        // Worker removal pauses runner. Mid-turn, require_removable has
-        // already refused a run's worker, so pausing would only stop others.
-        if !handle.runtime.busy() { self.invalidate_room_runner(&id)?; }
         let room = self.room(&id)?;
         let mut room = room.lock().await;
         let _authority=check()?;
@@ -3290,6 +3290,14 @@ impl Host {
             return Err("Deliver or remove this participant's held messages before removing them.".into());
         }
         let copies = self.copies_leaving_with(&handle, &room, &participant)?;
+        for copy in &copies {
+            self.require_removable(&id, &handle, copy)?;
+        }
+        // Removing an unrelated agent must not invalidate an active attempt,
+        // even when there is no provider turn running.
+        if !handle.runtime.busy() && !self.runner_attempt_in_flight(&id)? {
+            self.invalidate_room_runner(&id)?;
+        }
         // Bump only once every refusal has passed: a refused removal must not
         // move the revision clients send back as expected_room_revision.
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
@@ -3313,6 +3321,8 @@ impl Host {
         if !handle.checkpoint.lock().unwrap().snapshot.kind.is_chat() {
             return Err("This thread is a project room; use room_remove_participant.".into());
         }
+        let gate = self.runner_gate(&id);
+        let _runner = gate.lock().await;
         let _action = handle.lock_checkout().await?;
         self.require_removable(&id, &handle, &participant)?;
         let room = self.room(&id)?;
@@ -5691,6 +5701,49 @@ mod tests {
         assert!(host.runner_uses_worker("r", "w").unwrap());
         assert!(host.runner_uses_worker("r", "c").unwrap(), "removing the checker mid-run would break verification");
         assert!(!host.runner_uses_worker("r", "other").unwrap());
+        host.shutdown();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// #162: between hops and through verification the room is not busy, but
+    /// the runner attempt is still in flight. Removal must follow the runner.
+    #[tokio::test]
+    async fn a_runs_agents_stay_in_use_while_its_attempt_is_in_flight_between_turns() {
+        use apex_core::Participant;
+        use crate::runner::{model::*, service::*, scheduler::*};
+        let (_, _, path) = checkpoint_fixture("runner-in-flight-removal");
+        let host = Host::new(HostPaths { data: path.join("data"), downloads: None }, tokio::runtime::Handle::current());
+        let config = |name| apex_core::testing::ScriptedParticipant::new(name, &[]).config().clone();
+        host.room_create("r".into(), vec![config("w"), config("c"), config("other")], RoomOptions::default(), None).unwrap();
+        let reserved = {
+            let service = host.runner_service.lock().unwrap();
+            service.start(RunnerStartInput { id: "r".into(), request_id: "start".into(), expected_room_revision: None, runner: RunnerStartPayload {
+                schema_version: 1, kind: RunnerKind::Goal, objective: Some("Check the result".into()), prompt: None, interval_seconds: None, workers: vec!["w".into()], checker: Some("c".into()), limits: RunnerLimits::default_limits(), checks: vec![],
+            }}, 1000).unwrap();
+            let dispatch = service.reconcile("r", RunnerWake::Timer, 1000).unwrap().unwrap();
+            service.reserve_dispatch(&dispatch, 1000).unwrap()
+        };
+        assert!(reserved.in_flight.is_some());
+        let handle = host.handle("r").unwrap();
+        assert!(!handle.runtime.busy(), "the gap the issue describes: no provider turn, attempt still in flight");
+
+        for id in ["w", "c"] {
+            let revision = handle.observation_revision.load(Ordering::SeqCst);
+            let refused = host.room_remove_participant("r".into(), ParticipantId::new(id)).await.unwrap_err();
+            assert!(refused.contains("working on a run"), "{id}: {refused}");
+            assert_eq!(handle.observation_revision.load(Ordering::SeqCst), revision, "a refused removal leaves the revision alone");
+        }
+        let still = host.runner_service.lock().unwrap().state("r").unwrap().unwrap();
+        assert_eq!(still.in_flight, reserved.in_flight, "a refused removal must not discard the attempt");
+        assert_eq!(still.generation, reserved.generation);
+
+        // An unrelated agent can still leave without invalidating the attempt.
+        host.room_remove_participant("r".into(), ParticipantId::new("other")).await.unwrap();
+        let after = host.runner_service.lock().unwrap().state("r").unwrap().unwrap();
+        assert_eq!(after.in_flight, reserved.in_flight, "removing an unrelated agent keeps the attempt current");
+        assert_eq!(after.generation, reserved.generation);
+        assert_eq!(after.phase, RunnerPhase::Running);
+        assert_eq!(host.room_state("r".into()).unwrap()["snapshot"]["participants"].as_array().unwrap().len(), 2);
         host.shutdown();
         std::fs::remove_dir_all(path).unwrap();
     }

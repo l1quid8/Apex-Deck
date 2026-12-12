@@ -24,6 +24,14 @@ impl Host {
         drop(service);self.runner_changed(room);Ok(())
     }
 
+    /// Runner attempts stay in flight during verification, even when the
+    /// room runtime has no active turn.
+    pub(crate) fn runner_attempt_in_flight(&self, room: &str) -> Result<bool, String> {
+        let service = self.runner_service.lock().unwrap();
+        if !service.is_available() { return Ok(false); }
+        Ok(service.state(room)?.is_some_and(|s| !s.is_terminal() && s.in_flight.is_some()))
+    }
+
     /// True when an unfinished runner lists this agent as a worker or as
     /// its checker: removing either would break the run mid-attempt.
     pub(crate) fn runner_uses_worker(&self,room:&str,participant:&str)->Result<bool,String>{
@@ -221,7 +229,17 @@ impl Host {
                     crate::project_process::prepare(&self.paths.data).await?;
                 let gate=self.runner_gate(room);let guard=gate.lock().await;
                     if !self.runner_current(room,key) {return Ok(text);}
-                    let batch=handle.runtime.begin_turn(vec![ParticipantId::new(checker)],Some(0)).await?.with_runner_context(format!("{}\nYou are the read-only checker. Evaluate the previous worker's claim against the objective and criteria. Return done only with evidence that all criteria are met; otherwise blocked. You cannot change files or run write actions.",runner_context(snapshot)),true);
+                    let batch = match handle.runtime.begin_turn(vec![ParticipantId::new(checker)], Some(0)).await {
+                        Ok(batch) => batch,
+                        Err(_) => {
+                            if self.runner_current(room, key) {
+                                self.runner_service.lock().unwrap().pause_reason(room, RunnerReason::Configuration, now())?;
+                                self.runner_changed(room);
+                            }
+                            return Ok(text);
+                        }
+                    };
+                    let batch=batch.with_runner_context(format!("{}\nYou are the read-only checker. Evaluate the previous worker's claim against the objective and criteria. Return done only with evidence that all criteria are met; otherwise blocked. You cannot change files or run write actions.",runner_context(snapshot)),true);
                     if !self.runner_current(room,key) {drop(batch);return Ok(text);}
                     drop(guard);
                     let before=handle.room.lock().await.transcript().len();
@@ -296,5 +314,49 @@ mod maintenance_tests {
         host.shutdown();
         drop(host);
         std::fs::remove_dir_all(data).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod checker_tests {
+    use super::*;
+    use crate::runner::scheduler::RunnerWake;
+
+    /// #162: a checker that left the room before verification is a
+    /// configuration change, not a storage failure.
+    #[tokio::test]
+    async fn a_checker_missing_at_verify_time_pauses_the_run_for_configuration() {
+        use apex_core::Participant;
+        let data = std::env::temp_dir().join(format!("apex-runner-missing-checker-{}-{}", std::process::id(), now()));
+        let host = Host::new(HostPaths { data: data.clone(), downloads: None }, tokio::runtime::Handle::current());
+        let worker = apex_core::testing::ScriptedParticipant::new("w", &[]).config().clone();
+        // The checker "c" is not in the room, as after an idle-time removal
+        // race or a saved-state edit.
+        host.room_create("r".into(), vec![worker], RoomOptions::default(), None).unwrap();
+        let started = now();
+        let (reserved, key) = {
+            let service = host.runner_service.lock().unwrap();
+            service.start(RunnerStartInput { id: "r".into(), request_id: "start".into(), expected_room_revision: None, runner: RunnerStartPayload {
+                schema_version: 1, kind: RunnerKind::Goal, objective: Some("Check the result".into()), prompt: None, interval_seconds: None, workers: vec!["w".into()], checker: Some("c".into()), limits: RunnerLimits::default_limits(), checks: vec![],
+            }}, started).unwrap();
+            let dispatch = service.reconcile("r", RunnerWake::Timer, started).unwrap().unwrap();
+            (service.reserve_dispatch(&dispatch, started).unwrap(), dispatch.key)
+        };
+        let handle = host.handle("r").unwrap();
+        let text = "Finished.\n```apex-runner\n{\"version\":1,\"disposition\":\"done\",\"done\":\"all of it\",\"next\":\"nothing\",\"blocker\":null,\"criteria\":[{\"id\":\"objective\",\"status\":\"done\",\"evidence\":[\"tested\"]}]}\n```".to_string();
+        assert!(crate::runner::report::parse_report(&text).is_ok_and(|r| r.disposition == "done"));
+        let sink = |_: RoomEvent| {};
+        let verified = host.verify_runner_candidate("r", &handle, &reserved, &key, text.clone(), &sink).await;
+        assert!(verified.is_ok(), "a missing checker must not surface as a runner (Storage) failure: {verified:?}");
+        let state = host.runner_service.lock().unwrap().state("r").unwrap().unwrap();
+        assert_eq!(state.phase, RunnerPhase::Paused);
+        assert_eq!(state.reason, RunnerReason::Configuration);
+        assert!(state.in_flight.is_none());
+        // The unverified "done" can no longer complete the run.
+        assert!(!host.runner_service.lock().unwrap().finish_attempt("r", &key, &verified.unwrap(), None, None, now()).unwrap());
+        assert_eq!(host.runner_service.lock().unwrap().state("r").unwrap().unwrap().phase, RunnerPhase::Paused);
+        host.shutdown();
+        drop(host);
+        let _ = std::fs::remove_dir_all(data);
     }
 }
