@@ -224,9 +224,10 @@ fn conditional_allow_counts_as_if_its_condition_held() {
         ADMIN,
         &format!("(XA;;FA;;;BU;{ONEDRIVE_CONDITION})"),
     );
+    let refused = verify_module(fixture.file.to_str().unwrap()).unwrap_err();
     assert!(
-        !fixture.accepted(),
-        "a conditional write grant on the DLL must count as a write grant"
+        refused.contains("Unsafe module") && refused.contains("Writable by untrusted principal"),
+        "a conditional write grant on the DLL must count as a write grant: {refused}"
     );
     acl(&fixture.file, ADMIN, "");
     acl(
@@ -234,9 +235,10 @@ fn conditional_allow_counts_as_if_its_condition_held() {
         ADMIN,
         &format!("(XA;OICI;FA;;;BU;{ONEDRIVE_CONDITION})"),
     );
+    let refused = verify_module(fixture.file.to_str().unwrap()).unwrap_err();
     assert!(
-        !fixture.accepted(),
-        "a conditional write grant on a folder must count as a write grant"
+        refused.contains("Unsafe ancestor") && refused.contains("Writable by untrusted principal"),
+        "a conditional write grant on a folder must count as a write grant: {refused}"
     );
 }
 
