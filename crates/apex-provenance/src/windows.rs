@@ -283,7 +283,11 @@ fn inspect_handle(
         if header.AceType == 1 || (module && matches!(header.AceType, 6 | 10 | 12)) {
             continue;
         }
-        if header.AceType != 0 {
+        // For loaded code only, ACCESS_ALLOWED_CALLBACK (a conditional allow,
+        // such as per-machine OneDrive's read-only app-ID grant) counts as if
+        // its condition always held. It starts with the same header, mask and
+        // SID as ACCESS_ALLOWED, so reading it below can only over-count access.
+        if header.AceType != 0 && !(module && header.AceType == 9) {
             return Err(format!(
                 "Unsupported granting ACL entry type {}",
                 header.AceType
