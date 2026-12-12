@@ -653,7 +653,9 @@ fi
     assert!(args.contains("disableAllHooks"));
     let response=reqwest::Client::new().post(format!("http://{addr}/v1/chat/completions")).bearer_auth(&issued.token).json(&json!({"model":"claude/default","messages":[{"role":"user","content":"broken"}],"tools":[tool()]})).send().await.unwrap();
     assert_eq!(response.status(), 502);
-    assert_eq!(keys.list()[0].spend_micros_month, 5000);
+    // Malformed arguments are sampled once more: both attempts are billed,
+    // but the request still counts as one turn.
+    assert_eq!(keys.list()[0].spend_micros_month, 6000);
     assert_eq!(keys.list()[0].turns_today, 5);
     server.abort();
     std::fs::remove_dir_all(dir).unwrap();
