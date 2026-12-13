@@ -550,8 +550,11 @@ pub fn build_spec(
         let path_dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
         let mut executables = Vec::new();
         if let Some((found, canonical)) = &resolved_program {
-            let found_in_path = path_dirs.iter().filter(|d| !d.as_os_str().is_empty()).any(|dir| {
-                found.starts_with(dir) || paths::resolved(found).starts_with(paths::resolved(dir))
+            let found_in_path = found.parent().is_some_and(|parent| {
+                let parent_real = paths::resolved(parent);
+                path_dirs.iter().filter(|d| !d.as_os_str().is_empty()).any(|dir| {
+                    parent == dir || parent_real == paths::resolved(dir)
+                })
             });
             // Protect host CLI binaries (any bot backend launch or any PATH-resolved
             // command) from being overwritten inside a writable project folder, while
@@ -1149,6 +1152,16 @@ mod tests {
         ).expect("project-local check executable must be allowed in writable project");
         assert_eq!(spec.program, check_fixture);
         assert!(!spec.restored.iter().any(|b| b.target.starts_with(BIN_DIR)));
+
+        // 1b. A PATH entry that is an ancestor of the project does not falsely mark a
+        // project-local executable in a subdirectory as a PATH binary.
+        let ancestor_path = std::env::join_paths([&root, &host_bin, &PathBuf::from("/usr/bin")]).unwrap();
+        let ancestor_spec = build_spec(
+            &check_fixture, &[], &project, apex_core::Access::Edits, None,
+            &home, &data, "project-operations", "1b", &ancestor_path, &[], &[], &[],
+        ).expect("project-local executable under an ancestor PATH entry must still be allowed");
+        assert_eq!(ancestor_spec.program, check_fixture);
+        assert!(!ancestor_spec.restored.iter().any(|b| b.target.starts_with(BIN_DIR)));
 
         // 2. Explicit project-local executable in a bot copy worktree (inside data_dir) passes and keeps its path.
         let copy_spec = build_spec(
