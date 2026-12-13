@@ -564,6 +564,7 @@ pub fn build_spec(
                 if canonical != found { executables.push(canonical.clone()); }
             }
         }
+        let cwd_real = paths::resolved(cwd);
         let guard = paths::Guard {
             home: home.to_path_buf(),
             protected: protected.clone(),
@@ -573,7 +574,7 @@ pub fn build_spec(
             // Deck's own Git also runs in, or creates, the copy or task folder it
             // names. Either way, that one folder is inside the data folder the
             // guard protects, and it is the folder the launch is let into.
-            own_folder: own.iter().find(|folder| cwd.starts_with(folder)).cloned()
+            own_folder: own.iter().find(|folder| cwd.starts_with(folder) || cwd_real.starts_with(folder)).cloned()
                 .or_else(|| paths::copy_work(data_dir, room, bot)),
         };
         let real = paths::check_writable(cwd, &guard, &mounts)?;
@@ -1170,6 +1171,18 @@ mod tests {
         ).expect("project-local check executable in bot copy must be allowed");
         assert_eq!(copy_spec.program, copy_fixture);
         assert!(!copy_spec.restored.iter().any(|b| b.target.starts_with(BIN_DIR)));
+
+        // 2b. Same when cwd reaches the bot copy via a symlinked ancestor (e.g. /var -> /private/var).
+        let home_link = root.join("me-link");
+        symlink(&home, &home_link).unwrap();
+        let linked_copy_work = home_link.join(".local/share/apex/bot-copies/thread1/bot1/work");
+        let linked_copy_fixture = linked_copy_work.join("check-fixture");
+        let linked_copy_spec = build_spec(
+            &linked_copy_fixture, &[], &linked_copy_work, apex_core::Access::Edits, None,
+            &home, &data, "project-operations", "2b", &path, &[], &[], &[linked_copy_work.clone()],
+        ).expect("project-local check executable via symlinked ancestor must be allowed");
+        assert_eq!(linked_copy_spec.program, linked_copy_fixture);
+        assert!(!linked_copy_spec.restored.iter().any(|b| b.target.starts_with(BIN_DIR)));
 
         // 3. A symlink inside the project pointing to a protected secret is still refused.
         let ssh_secret = home.join(".ssh/secret.sh");
