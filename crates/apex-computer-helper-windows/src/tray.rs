@@ -17,7 +17,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 menu,
                 MF_STRING,
                 1,
-                windows_sys::w!("Quit Apex Deck Computer Use"),
+                windows_sys::w!("Stop computer access for this turn"),
             );
             SetForegroundWindow(hwnd);
             let cmd = TrackPopupMenu(
@@ -43,7 +43,31 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     DefWindowProcW(hwnd, msg, w, l)
 }
 
-pub fn run() {
+/// Remove the icon on control EOF before process exit kills the UI thread.
+pub struct Tray(NOTIFYICONDATAW);
+impl Drop for Tray {
+    fn drop(&mut self) {
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &self.0);
+        }
+    }
+}
+
+pub fn start(tip: String) -> std::io::Result<Tray> {
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || run(tip, send));
+    let hwnd = receive
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .map_err(|_| std::io::Error::other("could not start computer access tray"))?;
+    Ok(Tray(NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd as HWND,
+        uID: 1,
+        ..Default::default()
+    }))
+}
+
+fn run(tip: String, ready: std::sync::mpsc::SyncSender<usize>) {
     unsafe {
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
@@ -80,11 +104,13 @@ pub fn run() {
             hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
             ..Default::default()
         };
-        let tip = windows_sys::w!("Apex Deck Computer Use");
-        std::ptr::copy_nonoverlapping(tip, icon.szTip.as_mut_ptr(), 21);
+        for (out, ch) in icon.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
+            *out = ch;
+        }
         if Shell_NotifyIconW(NIM_ADD, &icon) == 0 {
             std::process::exit(1);
         }
+        let _ = ready.send(hwnd as usize);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);

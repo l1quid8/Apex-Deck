@@ -1,0 +1,53 @@
+[package]
+name = "apex-computer-helper-windows"
+description = "Windows Unified Computer Use helper: owns the control pipe, per-app prompts, screen capture and input, and relays MCP on stdin/stdout for one turn."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+build = "build.rs"
+
+[[bin]]
+name = "apex-computer-helper-windows"
+path = "src/main.rs"
+
+[features]
+dev-computer-use = []
+
+[build-dependencies]
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version="0.62", features=["Win32_System_Com", "Win32_UI_Accessibility"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+base64 = "0.22"
+getrandom = "0.3"
+zeroize = "1"
+
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_StationsAndDesktops",
+    "Win32_Storage_Xps",
+    "Win32_UI_HiDpi",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_System_SystemServices",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
