@@ -26,7 +26,7 @@ usage: apex-daemon serve [--port N] [--bind ADDR] [--insecure-bind] [--exit-on-s
   --exit-on-stdin-close
                    with serve: stop when stdin closes (the desktop app holds it open)
   --remote         with serve: let paired devices connect from anywhere over iroh
-                   (direct when possible, else relay.apex-terminal.xyz)
+                   (direct when possible, else apex-terminal.xyz)
   --remote-port N  UDP port for --remote (default: picked at first start, then kept)
   --gateway-port N with serve: listen for OpenAI-compatible /v1/models and /v1/chat/completions
                    requests authenticated with `apx_sk_...` bearer keys
