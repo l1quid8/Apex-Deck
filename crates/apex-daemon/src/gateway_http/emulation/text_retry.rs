@@ -127,9 +127,9 @@ done
 "#).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let keys = Arc::new(GatewayKeys::load(&dir).unwrap());
-        let issued = keys.issue(crate::gateway_keys::IssueSpec { label:"retry".into(),scopes:vec![KeyScope::Sub],allow_mcp:false,max_turns_per_day:None,max_usd_micros_per_month:None }).unwrap();
+        let issued = keys.issue(crate::gateway_keys::IssueSpec { label:"retry".into(),scopes:vec![KeyScope::Sub],allow_mcp:false,max_turns_per_day:None,max_usd_micros_per_month:None, api_providers: Vec::new() }).unwrap();
         let state = GatewayHttpState {data_dir:dir.clone(),keys,login_path:Some(format!("{}:/usr/bin:/bin",dir.display()))};
-        let target = ResolvedTarget {canonical_model:"muse/default".into(),scope:KeyScope::Sub,config:serde_json::from_value(json!({"id":"m","display_name":"Muse","backend":{"kind":"agent","tool":"muse"}})).unwrap()};
+        let target = ResolvedTarget {canonical_model:"muse/default".into(),scope:KeyScope::Sub,provider:None,config:serde_json::from_value(json!({"id":"m","display_name":"Muse","backend":{"kind":"agent","tool":"muse"}})).unwrap()};
         let completed = AtomicBool::new(false);
         let (message, usage) = super::super::run_text(&state, &issued.key, &completed, &body(), &target).await.unwrap();
         assert_eq!(message["content"], "ok");

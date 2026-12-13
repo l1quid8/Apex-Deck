@@ -65,6 +65,7 @@ async fn openai_responses_tool_round_trip() {
                 allow_mcp: false,
                 max_turns_per_day: None,
                 max_usd_micros_per_month: None,
+                api_providers: Vec::new(),
             })
             .unwrap();
         let state = GatewayHttpState::new(dir.clone(), keys.clone());
@@ -84,7 +85,7 @@ async fn openai_responses_tool_round_trip() {
             let addr = listener.local_addr().unwrap();
             let state = state.clone();
             let target = target.clone();
-            let key = keys.reserve_turn(&issued.key.id, KeyScope::Api).unwrap();
+            let key = keys.reserve_turn(&issued.key.id, KeyScope::Api, None).unwrap();
             let server = tokio::spawn(async move {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let req = read_http_request(&mut socket).await.unwrap().unwrap();
@@ -220,6 +221,7 @@ async fn openai_responses_bills_rejected_partial_calls_without_exposing_them() {
                     allow_mcp: false,
                     max_turns_per_day: Some(2),
                     max_usd_micros_per_month: Some(2000),
+                    api_providers: Vec::new(),
                 })
                 .unwrap();
             let state = GatewayHttpState::new(dir.clone(), keys.clone());
@@ -235,7 +237,7 @@ async fn openai_responses_bills_rejected_partial_calls_without_exposing_them() {
             }
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let key = keys.reserve_turn(&issued.key.id, KeyScope::Api).unwrap();
+            let key = keys.reserve_turn(&issued.key.id, KeyScope::Api, None).unwrap();
             let server = tokio::spawn(async move {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let req = read_http_request(&mut socket).await.unwrap().unwrap();
@@ -342,6 +344,7 @@ async fn api_tool_loop_preserves_wire_messages_and_finish_reasons() {
                 allow_mcp: false,
                 max_turns_per_day: None,
                 max_usd_micros_per_month: None,
+                api_providers: Vec::new(),
             })
             .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -491,6 +494,7 @@ async fn gateway_fixture(
             allow_mcp: false,
             max_turns_per_day: None,
             max_usd_micros_per_month: None,
+            api_providers: Vec::new(),
         })
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

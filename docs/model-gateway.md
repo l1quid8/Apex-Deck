@@ -83,6 +83,26 @@ directory grants still deny private file contents and direct Keychain queries.
 Opt-in live tests are marked ignored so ordinary tests never consume subscription
 turns.
 
+## Limiting a key to some API providers
+
+The `api` scope normally covers every API provider: the built-in ones
+(`openai`, `deepseek`, `venice`, …) and every saved OpenAI-compatible profile.
+To give a key only some of them, set its API provider allowlist to their model
+prefixes:
+
+```sh
+apex-daemon keys issue --label friend --scope sub,api --api-providers venice-sidecar
+apex-daemon keys update friend --scope sub,api --api-providers venice-sidecar
+apex-daemon keys update friend --api-providers all   # every provider again
+```
+
+`keys update` keeps the key's token and usage counters. A key with an
+allowlist sees only those providers in `GET /v1/models`, and a request for any
+other API provider gets 403 `permission_error` without using quota. Keys with
+no allowlist, including every key issued before this option, keep access to
+all API providers. The allowlist does not affect `sub` or `cli` access.
+Allowlist changes take effect on the next request.
+
 ## Desktop settings
 
 Settings → Model gateway is available on the local owner's desktop only. The daemon also enforces local-socket authority for status, provider configuration checks, listener changes, and key management; paired devices and WebSocket-token clients cannot administer the gateway.
