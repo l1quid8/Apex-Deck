@@ -1462,11 +1462,13 @@ export type Command = {
 } | {
   args: {
     room: string;
+    withRevision?: boolean;
   };
   cmd: "artifacts_load";
 } | {
   args: {
     artifacts: unknown;
+    revision?: string | null;
     room: string;
   };
   cmd: "artifacts_save";
@@ -3922,9 +3924,11 @@ export interface Commands {
   };
   artifacts_load: {
     room: string;
+    withRevision?: boolean;
   };
   artifacts_save: {
     artifacts: unknown;
+    revision?: string | null;
     room: string;
   };
   assistant_handoff_prepare: {
