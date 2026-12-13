@@ -668,13 +668,17 @@ pub async fn build_models_catalog(state: &GatewayHttpState, key: &GatewayKey) ->
         }
         for profile in load_saved_profiles(&state.data_dir) {
             if let Backend::OpenAiCompatible { base_url, api_key_env, model } = &profile.backend {
+                let prefix = profile.id.as_str();
+                // The profile's default model comes first; the rest of what
+                // its server offers follows, so any of them can be picked.
                 if !model.trim().is_empty() {
                     let context = apex_adapters::api_model(base_url, api_key_env.as_deref(), model).await.and_then(|m|m.context_tokens);
-                    push(
-                        format!("{}/{}", profile.id.as_str(), model.trim()),
-                        profile.id.as_str(),
-                        context,
-                    );
+                    push(format!("{prefix}/{}", model.trim()), prefix, context);
+                }
+                if let Ok(models) = list_models(base_url, api_key_env.as_deref()).await {
+                    for m in models {
+                        push(format!("{prefix}/{}", m.id), prefix, m.context_tokens);
+                    }
                 }
             }
         }
