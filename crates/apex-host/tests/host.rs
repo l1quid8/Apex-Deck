@@ -500,6 +500,59 @@ fn importing_over_leftover_artifacts_is_refused_and_keeps_them() {
 }
 
 #[test]
+fn artifacts_saves_by_revision_refuse_a_stale_window_and_keep_legacy_saves() {
+    let data = std::env::temp_dir().join(format!("apex-host-artifacts-revision-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let host = Running::start(&data);
+    let load = || host.call(json!({"cmd":"artifacts_load","args":{"room":"r","withRevision":true}})).unwrap();
+    let save = |artifacts: &Value, revision: &Value| host.call(json!({"cmd":"artifacts_save","args":{"room":"r","artifacts":artifacts,"revision":revision}})).unwrap();
+    let page = |source: &str| json!({"version":1,"artifacts":[{"id":"a1","title":"Page","kind":"html","versions":[{"n":1,"source":source,"by":"bot","seq":1,"at":0}]}]});
+
+    // Nothing saved: legacy load is null, revisioned load names the missing-file token.
+    assert_eq!(host.call(json!({"cmd":"artifacts_load","args":{"room":"r"}})).unwrap(), Value::Null);
+    assert_eq!(host.call(json!({"cmd":"artifacts_load","args":{"room":"r","withRevision":false}})).unwrap(), Value::Null);
+    let empty = load();
+    assert_eq!(empty, json!({"revision":"missing","file":null}));
+
+    // Two windows read the same revision. The phone pins first and wins.
+    let phone = page("<p>pinned on phone</p>");
+    let saved = save(&phone, &empty["revision"]);
+    assert_eq!(saved["status"], "saved");
+    assert_eq!(saved["file"], phone);
+    let rev = saved["revision"].as_str().unwrap().to_string();
+    assert!(rev.starts_with("sha256:") && rev.len() == "sha256:".len() + 64, "{rev}");
+    assert_eq!(load(), json!({"revision":rev,"file":phone}));
+
+    // The Mac window still holds the old revision: its save is refused and the phone's pin comes back.
+    let mac = page("<p>stale mac copy</p>");
+    let conflict = save(&mac, &empty["revision"]);
+    assert_eq!(conflict, json!({"status":"conflict","revision":rev,"file":phone}));
+    assert_eq!(host.call(json!({"cmd":"artifacts_load","args":{"room":"r"}})).unwrap(), phone);
+
+    // It retries against the current revision and succeeds.
+    let merged = page("<p>merged</p>");
+    let retried = save(&merged, &conflict["revision"]);
+    assert_eq!(retried["status"], "saved");
+    assert_eq!(retried["file"], merged);
+    assert_ne!(retried["revision"], conflict["revision"]);
+    assert_eq!(load()["revision"], retried["revision"]);
+
+    // A legacy unconditional save still returns null and writes, and moves the revision so it is detected.
+    let legacy = page("<p>old client</p>");
+    assert_eq!(host.call(json!({"cmd":"artifacts_save","args":{"room":"r","artifacts":legacy}})).unwrap(), Value::Null);
+    assert_eq!(host.call(json!({"cmd":"artifacts_load","args":{"room":"r"}})).unwrap(), legacy);
+    let after_legacy = save(&merged, &retried["revision"]);
+    assert_eq!(after_legacy["status"], "conflict");
+    assert_eq!(after_legacy["file"], legacy);
+    assert_eq!(after_legacy["revision"], load()["revision"]);
+
+    // Claiming the file is missing when it exists is also a conflict.
+    assert_eq!(save(&merged, &json!("missing"))["status"], "conflict");
+    host.host.shutdown();
+    let _ = std::fs::remove_dir_all(data);
+}
+
+#[test]
 fn importing_with_replace_swaps_an_unstarted_room_for_one_in_another_folder() {
     let data = std::env::temp_dir().join(format!("apex-host-replace-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);

@@ -309,6 +309,61 @@ pub struct EndedStepsEntry {
 /// The most cards one thread keeps settings for.
 pub const MAX_SAVED_CARDS: usize = 500;
 
+/// The artifacts revision when a thread has no artifacts file. It can never
+/// equal a content revision, which always starts with "sha256:".
+pub const ARTIFACTS_MISSING_REVISION: &str = "missing";
+
+/// The revision of an artifacts file: a SHA-256 of its exact bytes, so any
+/// write, old clients included, changes it without changing the file format.
+pub fn artifacts_revision(bytes: Option<&[u8]>) -> String {
+    use sha2::{Digest, Sha256};
+    match bytes {
+        None => ARTIFACTS_MISSING_REVISION.to_string(),
+        Some(bytes) => format!("sha256:{:x}", Sha256::digest(bytes)),
+    }
+}
+
+fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Could not read saved data: {e}")),
+    }
+}
+
+/// `artifacts_load` with `withRevision: true`: `{revision, file}`, `file` null when none is saved.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ArtifactsSnapshot {
+    pub revision: String,
+    pub file: Option<serde_json::Value>,
+}
+
+impl ArtifactsSnapshot {
+    fn from_bytes(bytes: Option<Vec<u8>>) -> Result<Self, String> {
+        let file = match &bytes {
+            None => None,
+            Some(bytes) => Some(serde_json::from_slice(bytes).map_err(|e| format!("Could not read saved data: {e}"))?),
+        };
+        Ok(Self { revision: artifacts_revision(bytes.as_deref()), file })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArtifactsSaveStatus {
+    Saved,
+    Conflict,
+}
+
+/// `artifacts_save` with `revision`: `{status, revision, file}`. On `saved` the
+/// snapshot is what was just written; on `conflict` it is what is saved now.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ArtifactsSave {
+    pub status: ArtifactsSaveStatus,
+    #[serde(flatten)]
+    pub snapshot: ArtifactsSnapshot,
+}
+
 /// Serialize writes, flush the replacement, then atomically replace the old
 /// document. A failed read is reported, never treated as an empty session.
 mod lifecycle;
@@ -915,6 +970,28 @@ impl Store {
 
     pub fn save_artifacts(&self, id: &str, artifacts: &serde_json::Value) -> Result<(), String> {
         self.write(&self.artifacts_path(id), artifacts)
+    }
+
+    /// A thread's artifacts with the revision of the exact bytes they were read from.
+    pub fn artifacts_snapshot(&self, id: &str) -> Result<ArtifactsSnapshot, String> {
+        ArtifactsSnapshot::from_bytes(read_optional_bytes(&self.artifacts_path(id))?)
+    }
+
+    /// Save a thread's artifacts only when `expected` is still the revision on
+    /// disk, checked and written under the write lock. A stale save changes
+    /// nothing and returns what is saved now. Unconditional (legacy) saves
+    /// change the bytes, so they are detected here too. A file that can't be
+    /// read is never written over.
+    pub fn save_artifacts_if(&self, id: &str, artifacts: &serde_json::Value, expected: &str) -> Result<ArtifactsSave, String> {
+        let _guard = self.writes.lock().unwrap();
+        let path = self.artifacts_path(id);
+        let current = ArtifactsSnapshot::from_bytes(read_optional_bytes(&path)?)?;
+        if current.revision != expected {
+            return Ok(ArtifactsSave { status: ArtifactsSaveStatus::Conflict, snapshot: current });
+        }
+        let bytes = serde_json::to_vec_pretty(artifacts).map_err(|e| e.to_string())?;
+        self.write_bytes_held(&path, &bytes)?;
+        Ok(ArtifactsSave { status: ArtifactsSaveStatus::Saved, snapshot: ArtifactsSnapshot { revision: artifacts_revision(Some(&bytes)), file: Some(artifacts.clone()) } })
     }
 
     /// The settings people chose on a thread's cards. None when there are none.
