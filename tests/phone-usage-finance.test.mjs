@@ -455,6 +455,9 @@ const uiFixture = `<div id="root"></div><script type="module">
       },
       financeLinkComplete: async (linkToken) => {
         window.events.push({ kind: 'linkComplete', linkToken });
+        if (typeof window.linkCompleteImpl === 'function') {
+          return window.linkCompleteImpl(linkToken, financeState);
+        }
         return { completed: false, snapshot: financeState };
       },
       financeSync: async () => {
@@ -969,17 +972,31 @@ async function uiScenario(url) {
     );
     assert.equal(await run(() => !!document.querySelector('a.ph-fin-safari-link')), false, 'no Safari waiting card for the sheet');
 
-    // Dismissing the sheet checks silently: no notice
+    // Dismissing the sheet checks silently: no notice, and keeps the token for resume recovery
+    // when an app-to-app OAuth bank (like Chase) finishes in Safari after the sheet closes.
     await run(() => {
       window.events.length = 0;
+      let calls = 0;
       window.sheetImpl = async () => 'cancelled';
+      window.linkCompleteImpl = async (_token, snap) => {
+        calls += 1;
+        if (calls === 1) throw new Error('Connection dropped while in bank app');
+        return { completed: true, snapshot: snap };
+      };
       document.querySelector('[aria-label="Link a bank"]').click();
     });
     await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('Sign in on this iPhone'), 'Link sheet open for cancel test');
     await run(() => [...document.querySelectorAll('.ph-sheet .ph-srow')].find((b) => b.innerText.includes('Sign in on this iPhone')).click());
-    await wait(() => window.events.some((e) => e.kind === 'linkComplete'), 'cancelled sheet still checked once');
+    await wait(() => window.events.filter((e) => e.kind === 'linkComplete').length === 1, 'cancelled sheet checked once');
     await wait(() => !document.body.innerText.includes('Bank sign-in closed before'), 'cancel shows no notice');
-    await run(() => { window.sheetImpl = null; window.events.length = 0; });
+    await run(() => window.dispatchEvent(new Event('focus')));
+    await wait(
+      () =>
+        window.events.filter((e) => e.kind === 'linkComplete').length === 2 &&
+        document.body.innerText.includes('Bank linked and synced.'),
+      'returning to Apex retries the kept in-app link token and completes',
+    );
+    await run(() => { window.sheetImpl = null; window.linkCompleteImpl = null; window.events.length = 0; });
 
     // Hosted Link fallback renders explicit <a href> tap-to-open Safari link in pending card
     await run(() => {

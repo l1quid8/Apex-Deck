@@ -582,6 +582,7 @@ impl Host {
             host.start_pr_watcher();
         }
         host.start_command_wake();
+        host.resume_finance_pending_links();
         Ok(host)
     }
 
