@@ -128,6 +128,18 @@ pub fn remove(name: &str) -> Result<(), String> {
     }
 }
 
+/// Every key saved in the file at `path`, in name order. Reads nothing else,
+/// so a tool can inspect a store without adopting it.
+pub fn read_at(path: &Path) -> BTreeMap<String, String> {
+    read_file(path)
+}
+
+/// Replace the file at `path` with `keys`, through the same private temp file
+/// `save` uses: `0600`, whole-file, atomic.
+pub fn write_at(path: &Path, keys: &BTreeMap<String, String>) -> Result<(), String> {
+    write_file(path, keys)
+}
+
 fn saved(name: &str) -> Option<String> {
     let key = match store()? {
         #[cfg(target_os = "macos")]
