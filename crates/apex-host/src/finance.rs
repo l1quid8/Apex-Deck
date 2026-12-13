@@ -43,7 +43,13 @@ const FINANCE_FILE: &str = "finance.json";
 const MAX_TRANSACTIONS: usize = 3000;
 const MAX_SYNC_PAGES: usize = 50;
 const MAX_MUTATION_RETRIES: usize = 3;
-const LINK_TOKEN_TTL: Duration = Duration::from_secs(30 * 60);
+const LINK_TOKEN_TTL: Duration = Duration::from_secs(4 * 60 * 60);
+const LINK_TOKEN_TTL_MS: i64 = 4 * 60 * 60 * 1000;
+const HOSTED_LINK_WATCH_WINDOW_MS: i64 = 15 * 60 * 1000;
+const HOSTED_LINK_FAST_WINDOW_MS: i64 = 3 * 60 * 1000;
+const HOSTED_LINK_FAST_POLL: Duration = Duration::from_secs(3);
+const HOSTED_LINK_SLOW_POLL: Duration = Duration::from_secs(10);
+const MAX_PENDING_LINK_TOKENS: usize = 8;
 const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 pub const PLAID_TRIAL_SLOT_LIMIT: u32 = 10;
@@ -191,6 +197,13 @@ pub struct FinanceLinkCompleteReply {
     pub snapshot: FinanceSnapshot,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingLinkToken {
+    link_token: String,
+    minted_at: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FinanceState {
@@ -206,6 +219,8 @@ struct FinanceState {
     institution_logos_synced: HashSet<String>,
     #[serde(default)]
     net_worth_days: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_link_tokens: Vec<PendingLinkToken>,
     #[serde(default)]
     items: Vec<FinanceItem>,
     #[serde(default)]
@@ -218,6 +233,17 @@ fn default_version() -> u32 {
     1
 }
 
+#[derive(Default)]
+struct HostedWatcherState {
+    running: bool,
+    on_changed: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+enum LinkTokenOutcome {
+    Completed { newly_linked: bool },
+    Pending,
+}
+
 pub struct Finance {
     data_dir: PathBuf,
     prod_url: String,
@@ -227,7 +253,12 @@ pub struct Finance {
     state: Mutex<FinanceState>,
     file_write: Mutex<()>,
     sync_gate: tokio::sync::Mutex<()>,
-    minted_link_tokens: Mutex<HashMap<String, Instant>>,
+    link_exchange_gate: tokio::sync::Mutex<()>,
+    completed_link_tokens: Mutex<HashMap<String, Instant>>,
+    exchanged_public_tokens: Mutex<HashSet<String>>,
+    watcher_state: Mutex<HostedWatcherState>,
+    hosted_poll_fast: Duration,
+    hosted_poll_slow: Duration,
     loopback_cancel: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     #[cfg(test)]
     last_loopback_url: Mutex<Option<String>>,
@@ -712,6 +743,15 @@ async fn read_key_status_and_creds() -> Result<(FinanceKeySource, Option<(String
     .await
 }
 
+fn prune_pending_link_tokens(tokens: &mut Vec<PendingLinkToken>, now: i64) -> bool {
+    let before = tokens.len();
+    tokens.retain(|entry| {
+        !entry.link_token.trim().is_empty()
+            && now.saturating_sub(entry.minted_at) < LINK_TOKEN_TTL_MS
+    });
+    tokens.len() != before
+}
+
 fn load_state_file(path: &Path) -> FinanceState {
     let Ok(text) = std::fs::read_to_string(path) else {
         return FinanceState {
@@ -719,13 +759,15 @@ fn load_state_file(path: &Path) -> FinanceState {
             ..Default::default()
         };
     };
-    serde_json::from_str(&text).unwrap_or_else(|err| {
+    let mut state: FinanceState = serde_json::from_str(&text).unwrap_or_else(|err| {
         eprintln!("[apex-deck] could not parse finance.json ({err}); starting with empty cache");
         FinanceState {
             version: 1,
             ..Default::default()
         }
-    })
+    });
+    prune_pending_link_tokens(&mut state.pending_link_tokens, now_ms());
+    state
 }
 
 fn write_state_file_atomic(path: &Path, state: &FinanceState) -> Result<(), String> {
@@ -912,6 +954,24 @@ impl Finance {
         sandbox_url: String,
         open_system_browser: bool,
     ) -> Arc<Self> {
+        Self::with_endpoints_and_poll(
+            data_dir,
+            prod_url,
+            sandbox_url,
+            open_system_browser,
+            HOSTED_LINK_FAST_POLL,
+            HOSTED_LINK_SLOW_POLL,
+        )
+    }
+
+    pub(crate) fn with_endpoints_and_poll(
+        data_dir: PathBuf,
+        prod_url: String,
+        sandbox_url: String,
+        open_system_browser: bool,
+        hosted_poll_fast: Duration,
+        hosted_poll_slow: Duration,
+    ) -> Arc<Self> {
         let state = load_state_file(&data_dir.join(FINANCE_FILE));
         let client = reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
@@ -926,7 +986,12 @@ impl Finance {
             state: Mutex::new(state),
             file_write: Mutex::new(()),
             sync_gate: tokio::sync::Mutex::new(()),
-            minted_link_tokens: Mutex::new(HashMap::new()),
+            link_exchange_gate: tokio::sync::Mutex::new(()),
+            completed_link_tokens: Mutex::new(HashMap::new()),
+            exchanged_public_tokens: Mutex::new(HashSet::new()),
+            watcher_state: Mutex::new(HostedWatcherState::default()),
+            hosted_poll_fast,
+            hosted_poll_slow,
             loopback_cancel: Mutex::new(None),
             #[cfg(test)]
             last_loopback_url: Mutex::new(None),
@@ -944,19 +1009,271 @@ impl Finance {
     }
 
     fn remember_link_token(&self, token: &str) {
-        let mut tokens = self.minted_link_tokens.lock().unwrap();
-        tokens.retain(|_, minted_at| minted_at.elapsed() < LINK_TOKEN_TTL);
-        tokens.insert(token.to_string(), Instant::now());
+        let now = now_ms();
+        self.completed_link_tokens.lock().unwrap().remove(token);
+        {
+            let mut state = self.state.lock().unwrap();
+            prune_pending_link_tokens(&mut state.pending_link_tokens, now);
+            state.pending_link_tokens.retain(|entry| entry.link_token != token);
+            state.pending_link_tokens.push(PendingLinkToken {
+                link_token: token.to_string(),
+                minted_at: now,
+            });
+            if state.pending_link_tokens.len() > MAX_PENDING_LINK_TOKENS {
+                let drop_count = state.pending_link_tokens.len() - MAX_PENDING_LINK_TOKENS;
+                state.pending_link_tokens.drain(..drop_count);
+            }
+        }
+        if let Err(err) = self.persist_current() {
+            eprintln!("[apex-deck] could not save pending bank sign-in token: {err}");
+        }
     }
 
-    fn has_valid_link_token(&self, token: &str) -> bool {
-        let mut tokens = self.minted_link_tokens.lock().unwrap();
-        tokens.retain(|_, minted_at| minted_at.elapsed() < LINK_TOKEN_TTL);
-        tokens.contains_key(token)
+    fn has_pending_link_token(&self, token: &str) -> bool {
+        let now = now_ms();
+        let (found, pruned) = {
+            let mut state = self.state.lock().unwrap();
+            let pruned = prune_pending_link_tokens(&mut state.pending_link_tokens, now);
+            let found = state
+                .pending_link_tokens
+                .iter()
+                .any(|entry| entry.link_token == token);
+            (found, pruned)
+        };
+        if pruned {
+            let _ = self.persist_current();
+        }
+        found
     }
 
-    fn consume_link_token(&self, token: &str) {
-        self.minted_link_tokens.lock().unwrap().remove(token);
+    pub(crate) fn has_pending_link_tokens(&self) -> bool {
+        let now = now_ms();
+        let mut state = self.state.lock().unwrap();
+        prune_pending_link_tokens(&mut state.pending_link_tokens, now);
+        !state.pending_link_tokens.is_empty()
+    }
+
+    fn pending_link_tokens_snapshot(&self, watch_window_only: bool) -> Vec<PendingLinkToken> {
+        let now = now_ms();
+        let (entries, pruned) = {
+            let mut state = self.state.lock().unwrap();
+            let pruned = prune_pending_link_tokens(&mut state.pending_link_tokens, now);
+            let entries = state
+                .pending_link_tokens
+                .iter()
+                .filter(|entry| {
+                    !watch_window_only
+                        || now.saturating_sub(entry.minted_at) < HOSTED_LINK_WATCH_WINDOW_MS
+                })
+                .cloned()
+                .collect();
+            (entries, pruned)
+        };
+        if pruned {
+            let _ = self.persist_current();
+        }
+        entries
+    }
+
+    fn has_watchable_link_tokens(&self) -> bool {
+        let now = now_ms();
+        let mut state = self.state.lock().unwrap();
+        prune_pending_link_tokens(&mut state.pending_link_tokens, now);
+        state
+            .pending_link_tokens
+            .iter()
+            .any(|entry| now.saturating_sub(entry.minted_at) < HOSTED_LINK_WATCH_WINDOW_MS)
+    }
+
+    fn was_link_token_completed(&self, token: &str) -> bool {
+        let mut completed = self.completed_link_tokens.lock().unwrap();
+        completed.retain(|_, done_at| done_at.elapsed() < LINK_TOKEN_TTL);
+        completed.contains_key(token)
+    }
+
+    fn mark_link_token_completed(&self, token: &str) {
+        {
+            let mut completed = self.completed_link_tokens.lock().unwrap();
+            completed.retain(|_, done_at| done_at.elapsed() < LINK_TOKEN_TTL);
+            completed.insert(token.to_string(), Instant::now());
+        }
+        self.forget_pending_link_token(token);
+    }
+
+    fn forget_pending_link_token(&self, token: &str) {
+        let removed = {
+            let mut state = self.state.lock().unwrap();
+            let before = state.pending_link_tokens.len();
+            state.pending_link_tokens.retain(|entry| entry.link_token != token);
+            state.pending_link_tokens.len() != before
+        };
+        if removed {
+            if let Err(err) = self.persist_current() {
+                eprintln!("[apex-deck] could not update pending bank sign-in tokens: {err}");
+            }
+        }
+    }
+
+    fn clear_link_tokens(&self) {
+        self.completed_link_tokens.lock().unwrap().clear();
+        self.exchanged_public_tokens.lock().unwrap().clear();
+        let had_pending = {
+            let mut state = self.state.lock().unwrap();
+            let had = !state.pending_link_tokens.is_empty();
+            state.pending_link_tokens.clear();
+            had
+        };
+        if had_pending {
+            let _ = self.persist_current();
+        }
+    }
+
+    fn next_watch_poll_delay(&self) -> Option<Duration> {
+        let now = now_ms();
+        let state = self.state.lock().unwrap();
+        let mut any_watchable = false;
+        let mut any_recent = false;
+        for entry in &state.pending_link_tokens {
+            let age = now.saturating_sub(entry.minted_at);
+            if age < HOSTED_LINK_WATCH_WINDOW_MS {
+                any_watchable = true;
+                if age < HOSTED_LINK_FAST_WINDOW_MS {
+                    any_recent = true;
+                }
+            }
+        }
+        if !any_watchable {
+            return None;
+        }
+        Some(if any_recent {
+            self.hosted_poll_fast
+        } else {
+            self.hosted_poll_slow
+        })
+    }
+
+    /// Starts the single bounded background Hosted Link watcher if any token is
+    /// within its active watch window. Safe to call repeatedly.
+    fn start_hosted_link_watcher(self: &Arc<Self>, on_changed: Arc<dyn Fn() + Send + Sync>) {
+        let mut ws = self.watcher_state.lock().unwrap();
+        ws.on_changed = Some(on_changed);
+        if ws.running || !self.has_watchable_link_tokens() {
+            return;
+        }
+        ws.running = true;
+        drop(ws);
+
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            struct WatcherGuard {
+                finance: std::sync::Weak<Finance>,
+                armed: bool,
+            }
+            impl Drop for WatcherGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        if let Some(finance) = self.finance.upgrade() {
+                            finance.watcher_state.lock().unwrap().running = false;
+                        }
+                    }
+                }
+            }
+            let mut guard = WatcherGuard {
+                finance: weak.clone(),
+                armed: true,
+            };
+
+            loop {
+                let Some(finance) = weak.upgrade() else {
+                    guard.armed = false;
+                    break;
+                };
+                let delay = {
+                    let mut ws = finance.watcher_state.lock().unwrap();
+                    match finance.next_watch_poll_delay() {
+                        Some(d) => d,
+                        None => {
+                            ws.running = false;
+                            guard.armed = false;
+                            break;
+                        }
+                    }
+                };
+                drop(finance);
+                tokio::time::sleep(delay).await;
+
+                let Some(finance) = weak.upgrade() else {
+                    guard.armed = false;
+                    break;
+                };
+                if finance.require_credentials().await.is_err() {
+                    let mut ws = finance.watcher_state.lock().unwrap();
+                    ws.running = false;
+                    guard.armed = false;
+                    break;
+                }
+                let entries = finance.pending_link_tokens_snapshot(true);
+                let mut any_newly_linked = false;
+                for entry in entries {
+                    match finance.complete_link_token_inner(&entry.link_token).await {
+                        Ok(LinkTokenOutcome::Completed { newly_linked }) => {
+                            if newly_linked {
+                                any_newly_linked = true;
+                            }
+                        }
+                        Ok(LinkTokenOutcome::Pending) => {}
+                        Err(err) => {
+                            eprintln!("[apex-deck] Hosted Link watcher check failed: {err}");
+                        }
+                    }
+                }
+                if any_newly_linked {
+                    let cb = finance.watcher_state.lock().unwrap().on_changed.clone();
+                    if let Some(cb) = cb {
+                        cb();
+                    }
+                }
+            }
+        });
+    }
+
+    /// Checks all persisted unexpired Hosted Link tokens once (e.g. during manual
+    /// Sync or after a daemon restart). Returns true if any bank was newly linked.
+    pub(crate) async fn recover_pending_links_once(&self) -> bool {
+        let entries = self.pending_link_tokens_snapshot(false);
+        if entries.is_empty() {
+            return false;
+        }
+        if self.require_credentials().await.is_err() {
+            return false;
+        }
+        let mut any_newly_linked = false;
+        for entry in entries {
+            match self.complete_link_token_inner(&entry.link_token).await {
+                Ok(LinkTokenOutcome::Completed { newly_linked }) => {
+                    if newly_linked {
+                        any_newly_linked = true;
+                    }
+                }
+                Ok(LinkTokenOutcome::Pending) => {}
+                Err(err) => {
+                    eprintln!("[apex-deck] pending bank sign-in recovery check failed: {err}");
+                }
+            }
+        }
+        any_newly_linked
+    }
+
+    /// Recovers any completed Hosted Link tokens persisted across a restart, then
+    /// resumes the bounded watcher for any tokens still within their watch window.
+    pub(crate) async fn recover_and_watch_pending_links(
+        self: &Arc<Self>,
+        on_changed: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        if self.recover_pending_links_once().await {
+            on_changed();
+        }
+        self.start_hosted_link_watcher(on_changed);
     }
 
     async fn plaid_post_to(&self, base_url: &str, path: &str, body: &Value) -> Result<Value, PlaidError> {
@@ -1082,7 +1399,8 @@ impl Finance {
             return Err(format!("Plaid rejected those keys: {}", prod_err.error_message));
         }
 
-        let (cid, sec) = (client_id, secret);
+        let previous_id = blocking_keys(|| Ok(apex_adapters::keys::lookup(KEY_CLIENT_ID))).await?;
+        let (cid, sec) = (client_id.clone(), secret);
         blocking_keys(move || {
             apex_adapters::keys::save(KEY_CLIENT_ID, &cid)?;
             if let Err(err) = apex_adapters::keys::save(KEY_SECRET, &sec) {
@@ -1092,6 +1410,10 @@ impl Finance {
             Ok(())
         })
         .await?;
+
+        if previous_id.as_deref() != Some(client_id.as_str()) {
+            self.clear_link_tokens();
+        }
 
         self.snapshot().await
     }
@@ -1128,6 +1450,8 @@ impl Finance {
                     .into(),
             );
         }
+
+        self.clear_link_tokens();
 
         self.snapshot().await
     }
@@ -1216,6 +1540,9 @@ impl Finance {
             let (link_token, hosted_link_url) =
                 self.create_link_token(&client_id, &secret, true, in_app_return).await?;
             self.remember_link_token(&link_token);
+            if hosted_link_url.is_some() {
+                self.start_hosted_link_watcher(on_changed);
+            }
             return Ok(FinanceLinkSession {
                 link_token: Some(link_token),
                 hosted_link_url,
@@ -1262,16 +1589,29 @@ impl Finance {
         })
     }
 
-    pub async fn link_complete(&self, link_token: String) -> Result<FinanceLinkCompleteReply, String> {
-        let link_token = link_token.trim().to_string();
-        if link_token.is_empty() || !self.has_valid_link_token(&link_token) {
+    async fn complete_link_token_inner(&self, link_token: &str) -> Result<LinkTokenOutcome, String> {
+        let link_token = link_token.trim();
+        if link_token.is_empty() {
             return Err(
                 "This bank sign-in session expired or wasn't started on this machine. Tap Link to start a new one."
                     .into(),
             );
         }
+
+        let _gate = self.link_exchange_gate.lock().await;
+
+        if self.was_link_token_completed(link_token) {
+            return Ok(LinkTokenOutcome::Completed { newly_linked: false });
+        }
+        if !self.has_pending_link_token(link_token) {
+            return Err(
+                "This bank sign-in session expired or wasn't started on this machine. Tap Link to start a new one."
+                    .into(),
+            );
+        }
+
         let (client_id, secret) = self.require_credentials().await?;
-        let res = self
+        let res = match self
             .plaid_post(
                 "/link/token/get",
                 &json!({
@@ -1281,21 +1621,42 @@ impl Finance {
                 }),
             )
             .await
-            .map_err(|e| format!("Could not check bank sign-in status: {}", e.error_message))?;
+        {
+            Ok(body) => body,
+            Err(err) => {
+                if is_dead_link_token_error(&err) {
+                    self.forget_pending_link_token(link_token);
+                }
+                return Err(format!("Could not check bank sign-in status: {}", err.error_message));
+            }
+        };
 
-        if let Some((public_token, inst_id, inst_name)) = extract_hosted_public_token(&res) {
-            self.consume_link_token(&link_token);
-            let snapshot = self
-                .link_exchange(public_token, inst_id, inst_name)
-                .await?;
-            return Ok(FinanceLinkCompleteReply {
-                completed: true,
-                snapshot,
-            });
+        let found = extract_hosted_public_tokens(&res);
+        if found.is_empty() {
+            return Ok(LinkTokenOutcome::Pending);
         }
 
+        let mut newly_linked = false;
+        for (public_token, inst_id, inst_name) in found {
+            let pt_hash = sha256_hex(&public_token);
+            if self.exchanged_public_tokens.lock().unwrap().contains(&pt_hash) {
+                continue;
+            }
+            // Keep `link_token` pending until `/item/public_token/exchange` and Keychain
+            // persistence succeed, so transient failures can retry without losing a Trial slot.
+            self.link_exchange(public_token, inst_id, inst_name).await?;
+            self.exchanged_public_tokens.lock().unwrap().insert(pt_hash);
+            newly_linked = true;
+        }
+
+        self.mark_link_token_completed(link_token);
+        Ok(LinkTokenOutcome::Completed { newly_linked })
+    }
+
+    pub async fn link_complete(&self, link_token: String) -> Result<FinanceLinkCompleteReply, String> {
+        let outcome = self.complete_link_token_inner(&link_token).await?;
         Ok(FinanceLinkCompleteReply {
-            completed: false,
+            completed: matches!(outcome, LinkTokenOutcome::Completed { .. }),
             snapshot: self.snapshot().await?,
         })
     }
@@ -1382,7 +1743,7 @@ impl Finance {
         // (such as Plaid PRODUCT_NOT_READY while preparing initial transactions) are non-fatal:
         // `self.sync` already persists `item.error` on `finance.json`, so we return the updated
         // snapshot and emit `HostEvent::FinanceChanged` instead of stranding the Trial slot.
-        let _ = self.sync(Some(item_id)).await;
+        let _ = self.sync_items(Some(item_id)).await;
         self.snapshot().await
     }
 
@@ -1456,6 +1817,15 @@ impl Finance {
     /// Incrementally sync one linked item (or all linked items when `None`) via
     /// `/accounts/get` and `/transactions/sync`. Never calls `/accounts/balance/get`.
     pub async fn sync(&self, target_item_id: Option<String>) -> Result<FinanceSnapshot, String> {
+        // Recover any completed Hosted Link sessions before taking `sync_gate`
+        // (lock ordering: `link_exchange_gate` always precedes `sync_gate`).
+        if target_item_id.is_none() {
+            let _ = self.recover_pending_links_once().await;
+        }
+        self.sync_items(target_item_id).await
+    }
+
+    async fn sync_items(&self, target_item_id: Option<String>) -> Result<FinanceSnapshot, String> {
         let _gate = self.sync_gate.lock().await;
         let (client_id, secret) = self.require_credentials().await?;
 
@@ -1881,23 +2251,37 @@ fn sanitize_transport_error(err: &reqwest::Error) -> String {
     }
 }
 
-fn extract_hosted_public_token(body: &Value) -> Option<(String, Option<String>, Option<String>)> {
+fn is_dead_link_token_error(err: &PlaidError) -> bool {
+    matches!(
+        err.error_code.as_deref(),
+        Some("INVALID_LINK_TOKEN" | "LINK_TOKEN_EXPIRED")
+    )
+}
+
+fn extract_hosted_public_tokens(body: &Value) -> Vec<(String, Option<String>, Option<String>)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_items = |items: &[Value]| {
+        for item in items {
+            if let Some(pt) = item["public_token"].as_str().filter(|s| !s.is_empty()) {
+                if seen.insert(pt.to_string()) {
+                    let inst_id = item["institution"]["institution_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let inst_name = item["institution"]["name"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    out.push((pt.to_string(), inst_id, inst_name));
+                }
+            }
+        }
+    };
     if let Some(sessions) = body["link_sessions"].as_array() {
         for session in sessions {
             if let Some(items) = session["results"]["item_add_results"].as_array() {
-                for item in items {
-                    if let Some(pt) = item["public_token"].as_str().filter(|s| !s.is_empty()) {
-                        let inst_id = item["institution"]["institution_id"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let inst_name = item["institution"]["name"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        return Some((pt.to_string(), inst_id, inst_name));
-                    }
-                }
+                push_items(items);
             }
         }
     }
@@ -1905,21 +2289,9 @@ fn extract_hosted_public_token(body: &Value) -> Option<(String, Option<String>, 
         .as_array()
         .or_else(|| body["item_add_results"].as_array())
     {
-        for item in items {
-            if let Some(pt) = item["public_token"].as_str().filter(|s| !s.is_empty()) {
-                let inst_id = item["institution"]["institution_id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let inst_name = item["institution"]["name"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                return Some((pt.to_string(), inst_id, inst_name));
-            }
-        }
+        push_items(items);
     }
-    None
+    out
 }
 
 async fn run_loopback_handoff(
@@ -2079,6 +2451,25 @@ async fn write_http_response(
 // ---------------------------------------------------------------- Host wiring
 
 impl Host {
+    pub(crate) fn resume_finance_pending_links(self: &Arc<Self>) {
+        if !self.finance.has_pending_link_tokens() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        let on_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(host) = weak.upgrade() {
+                host.emit(HostEvent::FinanceChanged {});
+            }
+        });
+        let finance = Arc::clone(&self.finance);
+        handle.spawn(async move {
+            finance.recover_and_watch_pending_links(on_changed).await;
+        });
+    }
+
     pub async fn finance_snapshot(&self) -> Result<FinanceSnapshot, String> {
         self.finance.snapshot().await
     }
@@ -2496,6 +2887,10 @@ mod tests {
         institution_get_by_id_calls: AtomicUsize,
         fail_institution_logo_once: AtomicBool,
         institution_logo_options: std::sync::Mutex<Vec<Value>>,
+        fail_exchange_once: AtomicBool,
+        exchange_calls: AtomicUsize,
+        invalid_link_token: AtomicBool,
+        hosted_link_get_body: std::sync::Mutex<Option<Value>>,
     }
 
     async fn spawn_mock_plaid(mock: Arc<MockPlaidState>) -> (String, String, tokio::task::JoinHandle<()>) {
@@ -2571,7 +2966,15 @@ mod tests {
                             }
                         }
                         "/link/token/get" => {
-                            if mock.hosted_ready.load(Ordering::SeqCst) {
+                            if mock.invalid_link_token.load(Ordering::SeqCst) {
+                                ("400 Bad Request", json!({
+                                    "error_type": "INVALID_INPUT",
+                                    "error_code": "INVALID_LINK_TOKEN",
+                                    "error_message": "link_token has expired"
+                                }))
+                            } else if let Some(custom) = mock.hosted_link_get_body.lock().unwrap().clone() {
+                                ("200 OK", custom)
+                            } else if mock.hosted_ready.load(Ordering::SeqCst) {
                                 ("200 OK", json!({
                                     "link_sessions": [{
                                         "results": {
@@ -2586,10 +2989,21 @@ mod tests {
                                 ("200 OK", json!({ "link_sessions": [] }))
                             }
                         }
-                        "/item/public_token/exchange" => ("200 OK", json!({
-                            "access_token": "access-production-super-secret-token",
-                            "item_id": "item-example-1"
-                        })),
+                        "/item/public_token/exchange" => {
+                            mock.exchange_calls.fetch_add(1, Ordering::SeqCst);
+                            if mock.fail_exchange_once.swap(false, Ordering::SeqCst) {
+                                ("500 Internal Server Error", json!({
+                                    "error_type": "API_ERROR",
+                                    "error_code": "INTERNAL_SERVER_ERROR",
+                                    "error_message": "temporary exchange failure"
+                                }))
+                            } else {
+                                ("200 OK", json!({
+                                    "access_token": "access-production-super-secret-token",
+                                    "item_id": "item-example-1"
+                                }))
+                            }
+                        }
                         "/accounts/get" => ("200 OK", json!({
                             "item": { "item_id": "item-example-1", "institution_id": "ins_example1" },
                             "accounts": [
@@ -2799,6 +3213,10 @@ mod tests {
                 institution_get_by_id_calls: AtomicUsize::new(0),
                 fail_institution_logo_once: AtomicBool::new(false),
                 institution_logo_options: std::sync::Mutex::new(Vec::new()),
+                fail_exchange_once: AtomicBool::new(false),
+                exchange_calls: AtomicUsize::new(0),
+                invalid_link_token: AtomicBool::new(false),
+                hosted_link_get_body: std::sync::Mutex::new(None),
             });
             let (prod_url, sb_url, server_handle) = spawn_mock_plaid(Arc::clone(&mock)).await;
             let finance = Finance::with_endpoints(dir.path().to_path_buf(), prod_url, sb_url, false);
@@ -3110,6 +3528,10 @@ mod tests {
                 institution_get_by_id_calls: AtomicUsize::new(0),
                 fail_institution_logo_once: AtomicBool::new(false),
                 institution_logo_options: std::sync::Mutex::new(Vec::new()),
+                fail_exchange_once: AtomicBool::new(false),
+                exchange_calls: AtomicUsize::new(0),
+                invalid_link_token: AtomicBool::new(false),
+                hosted_link_get_body: std::sync::Mutex::new(None),
             });
             let (prod_url, sb_url, server_handle) = spawn_mock_plaid(Arc::clone(&mock)).await;
             let reload = || Finance::with_endpoints(dir.path().to_path_buf(), prod_url.clone(), sb_url.clone(), false);
@@ -3195,6 +3617,156 @@ mod tests {
             assert!(pnr_snap.items[0].error.as_deref().unwrap().contains("preparing initial purchases"));
             assert_eq!(pnr_snap.items[0].logo.as_deref(), Some(expected_logo.as_str()));
             assert_eq!(mock.institution_get_by_id_calls.load(Ordering::SeqCst), 5);
+
+            server_handle.abort();
+        });
+    }
+
+    #[test]
+    fn hosted_link_watcher_persistence_retry_and_multisession_recovery() {
+        let _guard = crate::KEYS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        apex_adapters::keys::use_file(dir.path());
+        std::env::remove_var(KEY_CLIENT_ID);
+        std::env::remove_var(KEY_SECRET);
+
+        rt.block_on(async {
+            let mock = Arc::new(MockPlaidState {
+                prod_client_id: "65f0c112233445566778899a".into(),
+                prod_secret: "prod_trial_secret_998877665544".into(),
+                sandbox_secret: "sandbox_secret_112233445566".into(),
+                mutation_once: AtomicBool::new(false),
+                sync_calls: AtomicUsize::new(0),
+                fail_unlink: AtomicBool::new(false),
+                balance_get_called: AtomicBool::new(false),
+                hosted_ready: AtomicBool::new(false),
+                product_not_ready_once: AtomicBool::new(false),
+                fail_replay_once: AtomicBool::new(false),
+                endless_pagination: AtomicBool::new(false),
+                hosted_link_requests: std::sync::Mutex::new(Vec::new()),
+                reject_completion_redirect: AtomicBool::new(false),
+                institution_logo: std::sync::Mutex::new(Some(TINY_PNG_B64.into())),
+                institution_get_by_id_calls: AtomicUsize::new(0),
+                fail_institution_logo_once: AtomicBool::new(false),
+                institution_logo_options: std::sync::Mutex::new(Vec::new()),
+                fail_exchange_once: AtomicBool::new(false),
+                exchange_calls: AtomicUsize::new(0),
+                invalid_link_token: AtomicBool::new(false),
+                hosted_link_get_body: std::sync::Mutex::new(None),
+            });
+            let (prod_url, sb_url, server_handle) = spawn_mock_plaid(Arc::clone(&mock)).await;
+            let fast = Duration::from_millis(20);
+            let make_finance = || {
+                Finance::with_endpoints_and_poll(
+                    dir.path().to_path_buf(),
+                    prod_url.clone(),
+                    sb_url.clone(),
+                    false,
+                    fast,
+                    fast,
+                )
+            };
+            let finance_path = dir.path().join(FINANCE_FILE);
+
+            let finance = make_finance();
+            finance
+                .save_keys(mock.prod_client_id.clone(), mock.prod_secret.clone())
+                .await
+                .unwrap();
+
+            // 1. Background watcher rescues app-to-app OAuth completion even if the client
+            // never calls `link_complete` (and even when session 0 exited in the sheet while
+            // session 1 succeeded in Safari, AND even after a transient exchange error!).
+            let changed_count = Arc::new(AtomicUsize::new(0));
+            let changed_clone = Arc::clone(&changed_count);
+            let session = finance
+                .link_begin(
+                    false,
+                    true,
+                    Arc::new(move || {
+                        changed_clone.fetch_add(1, Ordering::SeqCst);
+                    }),
+                )
+                .await
+                .unwrap();
+            let link_token = session.link_token.unwrap();
+            assert_eq!(load_state_file(&finance_path).pending_link_tokens.len(), 1);
+
+            mock.fail_exchange_once.store(true, Ordering::SeqCst);
+            *mock.hosted_link_get_body.lock().unwrap() = Some(json!({
+                "link_sessions": [
+                    { "exit": { "error_code": null }, "results": { "item_add_results": [] } },
+                    {
+                        "results": {
+                            "item_add_results": [{
+                                "public_token": "public-production-chase",
+                                "institution": { "institution_id": "ins_56", "name": "Chase" }
+                            }]
+                        }
+                    }
+                ]
+            }));
+
+            // Wait for the watcher to retry past the transient exchange error and complete.
+            let mut linked = false;
+            for _ in 0..80 {
+                if changed_count.load(Ordering::SeqCst) > 0 {
+                    linked = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(linked, "background Hosted Link watcher should auto-complete and emit on_changed");
+            assert_eq!(mock.exchange_calls.load(Ordering::SeqCst), 2, "1 transient failure + 1 retry");
+            let snap = finance.snapshot().await.unwrap();
+            assert_eq!(snap.items.len(), 1);
+            assert_eq!(snap.items[0].institution_name, "Chase");
+            assert!(load_state_file(&finance_path).pending_link_tokens.is_empty());
+
+            // 2. Late `link_complete` call from phone/Mac returns completed: true (not "expired")
+            // and does NOT call `/item/public_token/exchange` a second time.
+            let late_reply = finance.link_complete(link_token.clone()).await.unwrap();
+            assert!(late_reply.completed);
+            assert_eq!(late_reply.snapshot.items.len(), 1);
+            assert_eq!(mock.exchange_calls.load(Ordering::SeqCst), 2, "late link_complete must not re-exchange");
+
+            // Clean up item before testing reload recovery.
+            finance.unlink_item("item-example-1".into()).await.unwrap();
+            *mock.hosted_link_get_body.lock().unwrap() = None;
+            mock.hosted_ready.store(false, Ordering::SeqCst);
+
+            // 3. Pending Hosted Link token persists across daemon reload and is recovered by `sync(None)`.
+            let before_restart = make_finance();
+            let s2 = before_restart.link_begin(false, true, Arc::new(|| {})).await.unwrap();
+            let token2 = s2.link_token.unwrap();
+            drop(before_restart);
+            assert_eq!(load_state_file(&finance_path).pending_link_tokens.len(), 1);
+
+            let after_restart = make_finance();
+            mock.hosted_ready.store(true, Ordering::SeqCst);
+            let recovered_snap = after_restart.sync(None).await.unwrap();
+            assert_eq!(recovered_snap.items.len(), 1, "sync(None) after restart should recover pending Hosted Link");
+            assert!(load_state_file(&finance_path).pending_link_tokens.is_empty());
+            // Late client check still sees completed: true on this instance.
+            assert!(after_restart.link_complete(token2).await.unwrap().completed);
+
+            // 4. `INVALID_LINK_TOKEN` prunes a dead token cleanly instead of polling forever.
+            after_restart.unlink_item("item-example-1".into()).await.unwrap();
+            mock.hosted_ready.store(false, Ordering::SeqCst);
+            let s3 = after_restart.link_begin(false, true, Arc::new(|| {})).await.unwrap();
+            let token3 = s3.link_token.unwrap();
+            mock.invalid_link_token.store(true, Ordering::SeqCst);
+            let dead_err = after_restart.link_complete(token3).await.unwrap_err();
+            assert!(dead_err.contains("expired"), "got: {dead_err}");
+            assert!(load_state_file(&finance_path).pending_link_tokens.is_empty());
+            mock.invalid_link_token.store(false, Ordering::SeqCst);
+
+            // 5. `remove_keys` clears persisted pending link tokens.
+            let _s4 = after_restart.link_begin(false, true, Arc::new(|| {})).await.unwrap();
+            assert_eq!(load_state_file(&finance_path).pending_link_tokens.len(), 1);
+            after_restart.remove_keys().await.unwrap();
+            assert!(load_state_file(&finance_path).pending_link_tokens.is_empty());
 
             server_handle.abort();
         });

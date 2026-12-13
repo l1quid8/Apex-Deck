@@ -114,10 +114,24 @@ function loadPlaidInlineScript(): Promise<void> {
   return plaidScriptPromise;
 }
 
+const IN_APP_RECOVERY_WINDOW_MS = 15 * 60 * 1000;
+
 interface PendingHostedLink {
   hostId: string;
   token: string;
   url: string | null;
+  itemCount: number;
+  slotsUsed: number;
+  itemIds: string[];
+}
+
+interface PendingInAppLink {
+  hostId: string;
+  token: string;
+  itemCount: number;
+  slotsUsed: number;
+  itemIds: string[];
+  startedAt: number;
 }
 
 interface MacBrowserBaseline {
@@ -305,7 +319,9 @@ export function PhoneFinance({
   const [slowSave, setSlowSave] = useState(false);
   const [notice, setNotice] = useState<{ text: string; bad?: boolean } | null>(null);
   const [pendingHosted, setPendingHosted] = useState<PendingHostedLink | null>(null);
+  const [pendingInApp, setPendingInApp] = useState<PendingInAppLink | null>(null);
   const [macBrowserBaseline, setMacBrowserBaseline] = useState<MacBrowserBaseline | null>(null);
+  const pendingInAppChecking = useRef(false);
   const [sheet, setSheet] = useState<ActiveSheet>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [selectedMonth, setSelectedMonth] = useState<string | null>(null);
@@ -318,6 +334,7 @@ export function PhoneFinance({
 
   useEffect(() => {
     setPendingHosted((cur) => (cur && cur.hostId !== activeHostId ? null : cur));
+    setPendingInApp((cur) => (cur && cur.hostId !== activeHostId ? null : cur));
     setMacBrowserBaseline((cur) => (cur && cur.hostId !== activeHostId ? null : cur));
     setSelectedMonth(null);
     setSelectedAccountId(null);
@@ -385,19 +402,102 @@ export function PhoneFinance({
     };
   }, [pendingHosted, checkPendingHostedLink]);
 
-  // Clear Mac browser waiting banner automatically only once a new bank connection arrives.
-  useEffect(() => {
-    if (!macBrowserBaseline || !snapshot || macBrowserBaseline.hostId !== activeHostId) return;
-    const addedNewBank =
-      snapshot.items.length > macBrowserBaseline.itemCount ||
-      snapshot.lifetimeSlotsUsed > macBrowserBaseline.slotsUsed ||
-      snapshot.items.some((i) => !macBrowserBaseline.itemIds.includes(i.itemId));
-    if (addedNewBank) {
-      const knownIds = macBrowserBaseline.itemIds;
-      setMacBrowserBaseline(null);
-      setNotice({ text: linkCompletedNotice(snapshot.items, knownIds) });
+  const checkPendingInAppLink = useCallback(async () => {
+    if (
+      !backend?.financeLinkComplete ||
+      !pendingInApp ||
+      pendingInApp.hostId !== activeHostId ||
+      !activeOnline ||
+      pendingInAppChecking.current
+    ) {
+      return;
     }
-  }, [activeHostId, macBrowserBaseline, snapshot]);
+    if (Date.now() - pendingInApp.startedAt >= IN_APP_RECOVERY_WINDOW_MS) {
+      setPendingInApp(null);
+      return;
+    }
+    pendingInAppChecking.current = true;
+    const target = pendingInApp;
+    try {
+      const reply = await withFinanceTimeout(
+        backend.financeLinkComplete(target.token),
+        activeName,
+        rpcTimeoutMs,
+      );
+      updateFinanceCache(backend, reply.snapshot);
+      if (reply.completed) {
+        setPendingInApp((cur) => (cur?.token === target.token ? null : cur));
+        setNotice({ text: linkCompletedNotice(reply.snapshot.items, target.itemIds) });
+      }
+    } catch (err) {
+      const msg = cleanError(err).toLowerCase();
+      if (msg.includes("expired") || msg.includes("wasn't started")) {
+        setPendingInApp((cur) => (cur?.token === target.token ? null : cur));
+      }
+    } finally {
+      pendingInAppChecking.current = false;
+    }
+  }, [activeHostId, activeName, activeOnline, backend, pendingInApp, rpcTimeoutMs]);
+
+  useEffect(() => {
+    if (!pendingInApp) return;
+    const onResume = () => {
+      if (document.visibilityState === "visible") void checkPendingInAppLink();
+    };
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("focus", onResume);
+    return () => {
+      document.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("focus", onResume);
+    };
+  }, [pendingInApp, checkPendingInAppLink]);
+
+  const wasOnlineRef = useRef(activeOnline);
+  useEffect(() => {
+    const cameOnline = !wasOnlineRef.current && activeOnline;
+    wasOnlineRef.current = activeOnline;
+    if (cameOnline && pendingInApp) {
+      void checkPendingInAppLink();
+    }
+  }, [activeOnline, pendingInApp, checkPendingInAppLink]);
+
+  // Clear pending link watchers automatically once the daemon pushes a new bank connection.
+  useEffect(() => {
+    if (!snapshot) return;
+    if (pendingInApp && pendingInApp.hostId === activeHostId) {
+      const addedNewBank =
+        snapshot.items.length > pendingInApp.itemCount ||
+        snapshot.lifetimeSlotsUsed > pendingInApp.slotsUsed ||
+        snapshot.items.some((i) => !pendingInApp.itemIds.includes(i.itemId));
+      if (addedNewBank) {
+        const knownIds = pendingInApp.itemIds;
+        setPendingInApp(null);
+        setNotice({ text: linkCompletedNotice(snapshot.items, knownIds) });
+      }
+    }
+    if (pendingHosted && pendingHosted.hostId === activeHostId) {
+      const addedNewBank =
+        snapshot.items.length > pendingHosted.itemCount ||
+        snapshot.lifetimeSlotsUsed > pendingHosted.slotsUsed ||
+        snapshot.items.some((i) => !pendingHosted.itemIds.includes(i.itemId));
+      if (addedNewBank) {
+        const knownIds = pendingHosted.itemIds;
+        setPendingHosted(null);
+        setNotice({ text: linkCompletedNotice(snapshot.items, knownIds) });
+      }
+    }
+    if (macBrowserBaseline && macBrowserBaseline.hostId === activeHostId) {
+      const addedNewBank =
+        snapshot.items.length > macBrowserBaseline.itemCount ||
+        snapshot.lifetimeSlotsUsed > macBrowserBaseline.slotsUsed ||
+        snapshot.items.some((i) => !macBrowserBaseline.itemIds.includes(i.itemId));
+      if (addedNewBank) {
+        const knownIds = macBrowserBaseline.itemIds;
+        setMacBrowserBaseline(null);
+        setNotice({ text: linkCompletedNotice(snapshot.items, knownIds) });
+      }
+    }
+  }, [activeHostId, macBrowserBaseline, pendingHosted, pendingInApp, snapshot]);
 
   const pasteInto = async (setter: (val: string) => void, fieldName: string) => {
     try {
@@ -459,6 +559,9 @@ export function PhoneFinance({
     setBusy(hostBrowser ? "link-mac" : "link");
     setNotice(null);
     const baselineIds = (snapshot?.items ?? []).map((i) => i.itemId);
+    const baselineCount = snapshot?.items.length ?? 0;
+    const baselineSlots = snapshot?.lifetimeSlotsUsed ?? 0;
+    setPendingInApp(null);
     const openSheet = hostBrowser || !backend.financeLinkComplete ? null : getBankSignIn();
     try {
       const session = await withFinanceTimeout(
@@ -469,8 +572,8 @@ export function PhoneFinance({
       if (session.hostBrowserOpened) {
         setMacBrowserBaseline({
           hostId: activeHost.machine.id,
-          itemCount: snapshot?.items.length ?? 0,
-          slotsUsed: snapshot?.lifetimeSlotsUsed ?? 0,
+          itemCount: baselineCount,
+          slotsUsed: baselineSlots,
           itemIds: baselineIds,
         });
         setNotice({ text: `Opened bank sign-in in the browser on ${activeName}.` });
@@ -478,11 +581,19 @@ export function PhoneFinance({
       }
       const safeHostedUrl = safeHostedLinkHref(session.hostedLinkUrl);
       if (openSheet && safeHostedUrl && session.linkToken && backend.financeLinkComplete) {
-        // In-app sheet: no Safari waiting card and no focus polling, so nothing else
-        // races this one check of the token. Plaid also returns here when the person
-        // exits, and a dismissed sheet may have finished just before: the Mac decides.
+        // In-app sheet: Plaid returns here when sign-in finishes or exits, and app-to-app OAuth
+        // banks (like Chase) can jump out to their app and finish in Safari after the sheet closes.
+        // Keep the link token for background/resume recovery if this first check misses or errs.
         const outcome = await openSheet(safeHostedUrl);
         if (outcome === "busy") return;
+        const recoveryEntry: PendingInAppLink = {
+          hostId: activeHost.machine.id,
+          token: session.linkToken,
+          itemCount: baselineCount,
+          slotsUsed: baselineSlots,
+          itemIds: baselineIds,
+          startedAt: Date.now(),
+        };
         try {
           const reply = await withFinanceTimeout(
             backend.financeLinkComplete(session.linkToken),
@@ -492,10 +603,14 @@ export function PhoneFinance({
           updateFinanceCache(backend, reply.snapshot);
           if (reply.completed) {
             setNotice({ text: linkCompletedNotice(reply.snapshot.items, baselineIds) });
-          } else if (outcome === "completed") {
-            setNotice({ text: "Bank sign-in closed before a bank was linked." });
+          } else {
+            setPendingInApp(recoveryEntry);
+            if (outcome === "completed") {
+              setNotice({ text: "Bank sign-in closed before a bank was linked." });
+            }
           }
         } catch (err) {
+          setPendingInApp(recoveryEntry);
           if (outcome === "completed") throw err;
         }
         return;
@@ -505,6 +620,9 @@ export function PhoneFinance({
           hostId: activeHost.machine.id,
           token: session.linkToken,
           url: safeHostedUrl,
+          itemCount: baselineCount,
+          slotsUsed: baselineSlots,
+          itemIds: baselineIds,
         });
         window.open(safeHostedUrl, "_blank", "noopener,noreferrer");
         return;
