@@ -12,7 +12,7 @@ import { electronApp, ensureVerifiableSignature } from './devElectronSignature.m
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 if (process.platform === 'win32') {
-  execFileSync('cargo', ['build', '-p', 'apex-computer-helper-windows'], { cwd: repo, stdio: 'inherit' });
+  execFileSync('cargo', ['build', '-p', 'apex-computer-helper-windows', '--features', 'dev-computer-use'], { cwd: repo, stdio: 'inherit' });
 }
 const server = await createServer();
 await server.listen();

@@ -15,12 +15,12 @@ export const hmrFolder = path.join(support, 'Apex Deck Test Data', 'Dev-HMR');
 export const hmrDaemon = (repo, platform = process.platform) =>
   path.join(repo, 'target', 'debug', platform === 'win32' ? 'apex-daemon-dev.exe' : 'apex-daemon-dev');
 
-// Validate each existing ancestor before creating either child. Recursive
+// Validate each existing ancestor before creating profile directories. Recursive
 // mkdir would follow a pre-existing junction into a different profile.
 export function prepareWindowsHmr(dir = hmrFolder) {
   const parent = path.dirname(dir);
-  for (const part of [path.dirname(parent), parent, dir]) {
-    if (part === parent || part === dir) {
+  for (const part of [path.dirname(parent), parent, dir, dir + '-desktop']) {
+    if (part !== path.dirname(parent)) {
       try { fs.mkdirSync(part); } catch (error) { if (error.code !== 'EEXIST') throw error; }
     }
     const entry = fs.lstatSync(part);

@@ -111,6 +111,11 @@ test('the unprivileged Dev-HMR profile only selects its exact non-symlink store 
   const isolated = path.join(tmp, 'Apex Deck Test Data', 'Dev-HMR');
   prepareWindowsHmr(isolated);
   assert.equal(fs.lstatSync(isolated).isDirectory(), true);
+  assert.equal(fs.lstatSync(isolated + '-desktop').isDirectory(), true);
+  const redirected = path.join(tmp, 'Redirected', 'Dev-HMR');
+  fs.mkdirSync(path.dirname(redirected));
+  linkDirectory(otherFolder, redirected + '-desktop');
+  assert.throws(() => prepareWindowsHmr(redirected), /junctions/);
 
   const linkedBinary = path.join(tmp, 'apex-daemon-dev-link');
   if (linkFile(otherBinary, linkedBinary)) {
@@ -132,6 +137,11 @@ test('the unprivileged Dev-HMR profile only selects its exact non-symlink store 
       assert.equal(hmrSelected({ ...base, binary, expectedBinary: wantBinary, files }), false);
     }
   }
+});
+
+test('Windows desktop dev builds a helper that accepts the Dev-HMR daemon', () => {
+  const dev = fs.readFileSync(new URL('../desktop/dev.mjs', import.meta.url), 'utf8');
+  assert.match(dev, /process.platform === 'win32'\) \{\s*execFileSync\('cargo', \['build', '-p', 'apex-computer-helper-windows', '--features', 'dev-computer-use'\]/);
 });
 
 test('Dev-HMR admits full local feature suite while blocking broker receipts and backend_stop', () => {
