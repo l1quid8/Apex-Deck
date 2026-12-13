@@ -438,17 +438,69 @@ function Advanced({ title, defaultOpen, id, children }: { title: string; default
   return <details className="settings-advanced" id={id} open={defaultOpen}><summary>{title}</summary><div className="advanced-body">{children}</div></details>;
 }
 
+type SitePermissionRow = { origin: string; kind: string; allowed: boolean };
+
+function permissionKindLabel(kind: string) {
+  return kind === "camera" ? "Camera" : kind === "microphone" ? "Microphone" : kind;
+}
+
 /** Sites the docked browser remembers an answer for; removing one asks again next time. */
 function SitePermissions() {
   const browser = window.apexDeck?.browser;
-  const [rows, setRows] = useState<{ origin: string; kind: string; allowed: boolean }[]>([]);
-  useEffect(() => { void browser?.sitePermissions().then(setRows).catch(() => {}); }, [browser]);
+  const [rows, setRows] = useState<SitePermissionRow[]>([]);
+  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [error, setError] = useState("");
+  const [removing, setRemoving] = useState<string | null>(null);
+  const [removeError, setRemoveError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    if (!browser) return;
+    let alive = true;
+    setStatus("loading");
+    setError("");
+    browser.sitePermissions().then(
+      (next) => { if (!alive) return; setRows(next); setStatus("ready"); },
+      (err: unknown) => { if (!alive) return; setStatus("error"); setError(errorMessage(err)); },
+    );
+    return () => { alive = false; };
+  }, [browser, attempt]);
+
+  if (!browser) return null;
+  if (status === "loading") return <div className="settings-card" role="status"><p className="settings-note">Checking site permissions…</p></div>;
+  if (status === "error") return <div className="settings-card">
+    <p className="settings-note" role="alert">Could not read site permissions. {error}</p>
+    <Row label="Site permissions" note="Camera and microphone answers saved per site."><button type="button" onClick={() => setAttempt((n) => n + 1)}>Retry</button></Row>
+  </div>;
   if (!rows.length) return null;
+
+  const remove = (row: SitePermissionRow) => {
+    const key = `${row.origin} ${row.kind}`;
+    setRemoving(key);
+    setRemoveError("");
+    browser.forgetSitePermission(row.origin, row.kind).then(
+      () => { setRows((all) => all.filter((other) => other !== row)); setRemoving(null); },
+      (err: unknown) => { setRemoving(null); setRemoveError(`Could not remove ${permissionKindLabel(row.kind)} for ${row.origin}. ${errorMessage(err)}`); },
+    );
+  };
+
   return <div className="settings-card">
-    {rows.map((row) => <Row key={`${row.origin} ${row.kind}`} id={`site-${row.origin}-${row.kind}`} label={row.origin} note={`${row.kind === "camera" ? "Camera" : "Microphone"}: ${row.allowed ? "allowed" : "denied"}`}>
-      <button type="button" onClick={() => void browser?.forgetSitePermission(row.origin, row.kind).then(() => setRows((all) => all.filter((other) => other !== row)))}>Remove</button>
+    {removeError && <p className="settings-note" role="alert">{removeError}</p>}
+    {rows.map((row) => <Row key={`${row.origin} ${row.kind}`} id={`site-${row.origin}-${row.kind}`} label={row.origin} note={`${permissionKindLabel(row.kind)}: ${row.allowed ? "allowed" : "denied"}`}>
+      <button
+        type="button"
+        aria-label={`Remove ${permissionKindLabel(row.kind)} permission for ${row.origin}`}
+        disabled={removing === `${row.origin} ${row.kind}`}
+        onClick={() => remove(row)}
+      >{removing === `${row.origin} ${row.kind}` ? "Removing…" : "Remove"}</button>
     </Row>)}
   </div>;
+}
+
+function errorMessage(err: unknown) {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === "string" && err) return err;
+  return "Try again.";
 }
 
 function General({ settings, onChange, backend: _backend, updates: _updates, onRestartToUpdate: _onRestart, onSection }: { settings: AppSettings; onChange: (s: AppSettings)=>void; backend: Backend; updates: UpdateStatus | null; onRestartToUpdate?: ()=>void; onSection: (s: SettingsSection)=>void }) {
@@ -540,16 +592,34 @@ function ExtensionsSection({ backend, highlightId }: { backend: Backend; highlig
 
 function DataSection({ backend }: { backend: Backend; settings: AppSettings; onChange: (s:AppSettings)=>void; onSection: (s:SettingsSection)=>void }) {
   const [folder, setFolder] = useState("");
+  const [folderState, setFolderState] = useState<"loading" | "ready" | "error">("loading");
+  const [folderError, setFolderError] = useState("");
+  const [openError, setOpenError] = useState("");
+  const [folderAttempt, setFolderAttempt] = useState(0);
   const [remembered, setRemembered] = useState(()=>Object.values(rememberedModels()).filter((list)=>Array.isArray(list) && list.length>0).length);
   const [importing, setImporting] = useState(false);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(()=>{ backend.dataFolder().then(setFolder, ()=>setFolder("")); }, []);
+  useEffect(()=>{
+    let alive = true;
+    setFolderState("loading");
+    setFolderError("");
+    backend.dataFolder().then(
+      (path) => { if (!alive) return; setFolder(path); setFolderState("ready"); },
+      (err: unknown) => { if (!alive) return; setFolder(""); setFolderState("error"); setFolderError(errorMessage(err)); },
+    );
+    return () => { alive = false; };
+  }, [backend, folderAttempt]);
   return <>
     <div className="settings-card" id="storage-location">
       <Row id="storage" label="Saved work location" note="Your chats, projects and local settings.">
-        <span className="mono small" style={{maxWidth:380,overflow:'hidden',textOverflow:'ellipsis'}}>{folder || "…"}</span>
-        {!backend.demo && <button disabled={!folder} onClick={()=>backend.openTarget(folder,null,false).catch(()=>{})}>{showInFileManagerLabel()}</button>}
+        {folderState === "loading" && <span className="mono small">Checking…</span>}
+        {folderState === "error" && <button type="button" onClick={()=>setFolderAttempt((n)=>n+1)}>Retry</button>}
+        {folderState === "ready" && <>
+          <span className="mono small" style={{maxWidth:380,overflow:'hidden',textOverflow:'ellipsis'}}>{folder || "…"}</span>
+          {!backend.demo && <button disabled={!folder} onClick={()=>{ setOpenError(""); backend.openTarget(folder,null,false).catch((err: unknown)=>setOpenError(`Could not open the folder. ${errorMessage(err)}`)); }}>{showInFileManagerLabel()}</button>}
+        </>}
       </Row>
+      {folderState === "error" && <p className="settings-note" role="alert">Could not find the saved work folder. {folderError}</p>}
+      {openError && <p className="settings-note" role="alert">{openError}</p>}
       <Row id="older-records" label="Older records / Review import" note="Tasks, conversations, group chats and assistants saved before this machine kept them safely. Nothing changes until you import, and the originals stay put.">
         <button onClick={()=>setImporting(true)}>Review…</button>
       </Row>
