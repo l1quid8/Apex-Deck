@@ -583,6 +583,10 @@ pub struct OpenAiModelEntry {
     pub owned_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_length: Option<u64>,
+    /// The upstream's display name ("DeepSeek V4.1 Flash (1017)"), so a
+    /// picker reading through the gateway shows what a direct one would.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// Installed/configured only; no successful upstream completion is implied.
@@ -616,7 +620,7 @@ pub fn provider_readiness(data: &Path) -> Value {
 pub async fn build_models_catalog(state: &GatewayHttpState, key: &GatewayKey) -> Vec<OpenAiModelEntry> {
     let mut entries: Vec<OpenAiModelEntry> = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut push = |id: String, owned_by: &str, context_length: Option<u64>| {
+    let mut push = |id: String, owned_by: &str, context_length: Option<u64>, name: Option<String>| {
         if seen.insert(id.clone()) {
             entries.push(OpenAiModelEntry {
                 id,
@@ -624,6 +628,7 @@ pub async fn build_models_catalog(state: &GatewayHttpState, key: &GatewayKey) ->
                 created: 0,
                 owned_by: owned_by.to_string(),
                 context_length,
+                name,
             });
         }
     };
@@ -657,7 +662,7 @@ pub async fn build_models_catalog(state: &GatewayHttpState, key: &GatewayKey) ->
             if is_found(detect_key) || !reported.is_empty() {
                 let owner = tool_prefix(tool);
                 for id in merged_agent_model_ids(tool, &reported) {
-                    push(id, owner, None);
+                    push(id, owner, None, None);
                 }
             }
         }
@@ -672,7 +677,7 @@ pub async fn build_models_catalog(state: &GatewayHttpState, key: &GatewayKey) ->
             if apex_adapters::keys::lookup(provider.key_env).is_some() {
                 if let Ok(models) = list_models(provider.base_url, Some(provider.key_env)).await {
                     for m in models {
-                        push(format!("{}/{}", provider.prefix, m.id), provider.prefix, m.context_tokens);
+                        push(format!("{}/{}", provider.prefix, m.id), provider.prefix, m.context_tokens, m.label);
                     }
                 }
             }
@@ -686,12 +691,13 @@ pub async fn build_models_catalog(state: &GatewayHttpState, key: &GatewayKey) ->
                 // The profile's default model comes first; the rest of what
                 // its server offers follows, so any of them can be picked.
                 if !model.trim().is_empty() {
-                    let context = apex_adapters::api_model(base_url, api_key_env.as_deref(), model).await.and_then(|m|m.context_tokens);
-                    push(format!("{prefix}/{}", model.trim()), prefix, context);
+                    let info = apex_adapters::api_model(base_url, api_key_env.as_deref(), model.trim()).await;
+                    let (context, name) = info.map_or((None, None), |m| (m.context_tokens, m.label));
+                    push(format!("{prefix}/{}", model.trim()), prefix, context, name);
                 }
                 if let Ok(models) = list_models(base_url, api_key_env.as_deref()).await {
                     for m in models {
-                        push(format!("{prefix}/{}", m.id), prefix, m.context_tokens);
+                        push(format!("{prefix}/{}", m.id), prefix, m.context_tokens, m.label);
                     }
                 }
             }
@@ -703,11 +709,11 @@ pub async fn build_models_catalog(state: &GatewayHttpState, key: &GatewayKey) ->
         for profile in load_saved_profiles(&state.data_dir) {
             match &profile.backend {
                 Backend::Cli { .. } if gateway_isolation_error(&profile.backend).is_none() => {
-                    push(format!("cli/{}", profile.id.as_str()), "cli", None);
+                    push(format!("cli/{}", profile.id.as_str()), "cli", None, None);
                 }
                 Backend::Cli { .. } => {}
                 Backend::Scripted { .. } => {
-                    push(format!("scripted/{}", profile.id.as_str()), "scripted", None);
+                    push(format!("scripted/{}", profile.id.as_str()), "scripted", None, None);
                 }
                 _ => {}
             }
@@ -1413,6 +1419,22 @@ fn now_unix() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_entries_carry_the_upstream_display_name_only_when_known() {
+        let entry = |name: Option<&str>| super::OpenAiModelEntry {
+            id: "venice-sidecar/deepseek-v4-1-flash".into(),
+            object: "model",
+            created: 0,
+            owned_by: "venice-sidecar".into(),
+            context_length: Some(1_000_000),
+            name: name.map(str::to_owned),
+        };
+        let named = serde_json::to_value(entry(Some("DeepSeek V4.1 Flash (1017)"))).unwrap();
+        assert_eq!(named["name"], "DeepSeek V4.1 Flash (1017)");
+        let unnamed = serde_json::to_value(entry(None)).unwrap();
+        assert!(unnamed.get("name").is_none(), "no name key when the upstream gives none: {unnamed}");
+    }
+
     /// Exercise an actual HTTP listener with a pre-policy key file and a CLI
     /// fixture that deliberately ignores the MCP-disable overrides. No live
     /// account or private MCP server is contacted by this test.
