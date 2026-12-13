@@ -5,6 +5,8 @@ import { Check, ChevronRight } from "./icons";
 export interface PhoneComputerStatus {
   available: boolean;
   enabled: boolean;
+  /** Host OS. Older hosts omit it; that means macOS. */
+  platform?: "windows" | "macos" | string;
   skipAppPrompts?: boolean;
   appPromptsWarning?: string | null;
   reason?: string;
@@ -88,7 +90,9 @@ export function PhoneComputerUseScreen({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const skip = status?.skipAppPrompts === true;
+  // Windows hosts always ask for each app; there is no Skip prompts choice.
+  const windows = status?.platform === "windows";
+  const skip = !windows && status?.skipAppPrompts === true;
   const enabled = status?.enabled === true;
   const available = status?.available === true;
 
@@ -107,7 +111,9 @@ export function PhoneComputerUseScreen({
     }
   };
 
-  const enableDetail = skip
+  const enableDetail = windows
+    ? "Let supported agents request access to Windows apps. Each app needs your permission before an agent can read or control it."
+    : skip
     ? "Let supported agents use Mac apps. Full-access agents skip app prompts. Other agents ask before each app."
     : "Let supported agents request access to Mac apps. Each app needs your permission before an agent can read or control it.";
 
@@ -193,8 +199,10 @@ export function PhoneAppPermissionsScreen({
   const [busy, setBusy] = useState(false);
   const [confirmSkip, setConfirmSkip] = useState(false);
   const [promptsError, setPromptsError] = useState("");
+  // Windows hosts always ask for each app; Skip prompts is not offered there.
+  const windows = status?.platform === "windows";
   // Host is the sole authority: checkmark stays on Ask until the Mac replies.
-  const skip = status?.skipAppPrompts === true;
+  const skip = !windows && status?.skipAppPrompts === true;
   const ask = status !== null && !skip;
   const locked = busy || !online || !status?.available || !status.enabled;
 
@@ -224,7 +232,11 @@ export function PhoneAppPermissionsScreen({
         <h2 id="phone-app-permissions">App permissions</h2>
         <p className="ph-intro">{icon} {machineName}</p>
         <p className="ph-intro">
-          {online ? "Choose when agents ask before using Mac apps." : "Reconnect to view or change app permissions."}
+          {!online
+            ? "Reconnect to view or change app permissions."
+            : windows
+              ? "Agents ask before opening or controlling each Windows app, whatever their access level."
+              : "Choose when agents ask before using Mac apps."}
         </p>
         <div className="ph-list" role="group" aria-label="App permissions">
           <button
@@ -240,7 +252,7 @@ export function PhoneAppPermissionsScreen({
             </span>
             {ask && <span className="ph-srow-icon" aria-hidden="true"><Check size={20} /></span>}
           </button>
-          <button
+          {!windows && <button
             type="button"
             className="ph-srow ph-preference"
             aria-pressed={skip}
@@ -252,7 +264,7 @@ export function PhoneAppPermissionsScreen({
               <small>Other agents still ask before using an app.</small>
             </span>
             {skip && <span className="ph-srow-icon" aria-hidden="true"><Check size={20} /></span>}
-          </button>
+          </button>}
         </div>
         <p className="ph-list-note" role="status">
           {!online
@@ -268,7 +280,7 @@ export function PhoneAppPermissionsScreen({
         )}
         {online && statusError && <button type="button" className="ph-wide" onClick={() => void onRefresh()}>Retry status</button>}
       </main>
-      {confirmSkip && !skip && !locked && (
+      {confirmSkip && !skip && !locked && !windows && (
         <Sheet title={`Skip app prompts on ${machineName}?`} onClose={() => setConfirmSkip(false)} variant="app-permissions">
           <p className="ph-sheet-text">
             Any agent with Full access can open and control Mac apps without asking first, including typing, shortcuts and clicks. Protected apps (System Settings, Keychain, Passwords, sign-in windows) and password fields still apply. Stopping an agent&rsquo;s output stops its computer use. App content goes to that agent&rsquo;s model provider.
