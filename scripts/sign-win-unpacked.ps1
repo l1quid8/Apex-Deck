@@ -8,7 +8,7 @@ $channels = Get-Content -Raw (Join-Path $PSScriptRoot '../desktop/channels.json'
 $name = if ($null -eq $env:APEX_CHANNEL) { 'stable' } else { $env:APEX_CHANNEL }
 if ($name -cnotin @('stable', 'nightly')) { throw 'APEX_CHANNEL must be stable or nightly' }
 $channel = $channels.$name
-$files=@("$($channel.PRODUCT).exe","resources\bin\$($channel.WINDOWS_DAEMON)","resources\bin\$($channel.WINDOWS_HELPER)") |
+$files=@("resources\bin\apex-computer-helper-windows.exe","$($channel.PRODUCT).exe","resources\bin\$($channel.WINDOWS_DAEMON)","resources\bin\$($channel.WINDOWS_HELPER)") |
   ForEach-Object { Join-Path $Unpacked $_ }
 foreach ($file in $files) {
   if (-not (Test-Path $file)) { throw "nothing to sign at $file" }

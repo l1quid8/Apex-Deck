@@ -86,6 +86,8 @@ win:
     # Both native Windows services are built from the same release checkout.
     - from: target/release/apex-daemon.exe
       to: bin/apex-daemon.exe
+    - from: target/release/apex-computer-helper-windows.exe
+      to: bin/apex-computer-helper-windows.exe
     - from: target/release/apex-provenance.exe
       to: bin/apex-provenance.exe
 linux:

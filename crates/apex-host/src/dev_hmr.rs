@@ -1,7 +1,7 @@
 //! Debug-only unprivileged Dev HMR host seam.
 //!
-//! Strictly limited to the dedicated unprivileged macOS Dev-HMR directory
-//! (`~/Library/Application Support/Apex Deck Test Data/Dev-HMR`). Never
+//! Strictly limited to the dedicated unprivileged Dev-HMR directory
+//! (Apex Deck Test Data/Dev-HMR in Application Support or LocalAppData). Never
 //! compiled in release builds, never called by the shipped `apex-daemon`
 //! binary, and never touches the root provenance broker or Stable/Nightly/Dev
 //! data folders.
@@ -112,12 +112,69 @@ mod inner {
         Ok(actual)
     }
 
-    #[cfg(not(target_os = "macos"))]
-    fn canonical_data_dir_matches_dev_hmr(_data: &Path) -> Result<PathBuf, String> {
-        Err("Unprivileged Dev HMR backend is only supported on macOS.".into())
+    #[cfg(windows)]
+    fn local_app_data() -> Result<PathBuf, String> {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr};
+        use windows_sys::Win32::{
+            System::Com::CoTaskMemFree,
+            UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath},
+        };
+        // Resolve the signed-in user's folder independently of process environment.
+        let mut raw = ptr::null_mut();
+        // SAFETY: on success the Shell returns a NUL-terminated allocation
+        // that remains valid until we release it with CoTaskMemFree.
+        unsafe {
+            if SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, ptr::null_mut(), &mut raw) < 0 {
+                return Err("Cannot locate LocalAppData for Dev-HMR.".into());
+            }
+            let mut len = 0;
+            while *raw.add(len) != 0 { len += 1; }
+            let path = OsString::from_wide(std::slice::from_raw_parts(raw, len));
+            CoTaskMemFree(raw.cast());
+            Ok(path.into())
+        }
     }
 
-    /// Construct a host for the dedicated unprivileged macOS Dev-HMR store.
+    #[cfg(windows)]
+    fn real_directory(path: &Path) -> Result<(), String> {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        let meta = path.symlink_metadata().map_err(|e| format!("Cannot inspect Dev-HMR directory: {e}"))?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("Dev-HMR requires real directories without reparse points.".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn windows_dev_hmr_root(base: &Path, data: &Path) -> Result<PathBuf, String> {
+        let expected = base.join("Apex Deck Test Data").join("Dev-HMR");
+        if data != expected {
+            return Err("apex-daemon-dev may only open the dedicated LocalAppData Dev-HMR store.".into());
+        }
+        for ancestor in base.ancestors() { real_directory(ancestor)?; }
+        for dir in [expected.parent().unwrap(), &expected] {
+            if let Err(error) = std::fs::create_dir(dir) {
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(format!("Cannot create Dev-HMR directory: {error}"));
+                }
+            }
+            real_directory(dir)?;
+        }
+        expected.canonicalize().map_err(|e| format!("Cannot resolve Dev-HMR directory: {e}"))
+    }
+
+    #[cfg(windows)]
+    fn canonical_data_dir_matches_dev_hmr(data: &Path) -> Result<PathBuf, String> {
+        windows_dev_hmr_root(&local_app_data()?, data)
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    fn canonical_data_dir_matches_dev_hmr(_data: &Path) -> Result<PathBuf, String> {
+        Err("Unprivileged Dev HMR backend is only supported on macOS and Windows.".into())
+    }
+
+    /// Construct a host for the dedicated unprivileged Dev-HMR store.
     /// Rejects any other data directory (including Stable, Nightly, and protected Dev).
     pub fn unprivileged_host(
         paths: HostPaths,
@@ -197,6 +254,20 @@ mod inner {
         use crate::command::{Caller, Command};
         use apex_core::GeneratedUiCapability;
         use serde_json::json;
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_dev_hmr_accepts_only_dedicated_real_directory() {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path();
+            let expected = base.join("Apex Deck Test Data").join("Dev-HMR");
+            assert!(windows_dev_hmr_root(base, &base.join("Apex Deck")).is_err());
+            assert!(!expected.exists());
+            assert_eq!(windows_dev_hmr_root(base, &expected).unwrap(), expected.canonicalize().unwrap());
+            std::fs::remove_dir(&expected).unwrap();
+            std::fs::write(&expected, "file").unwrap();
+            assert!(windows_dev_hmr_root(base, &expected).is_err());
+        }
 
         #[test]
         fn rejects_non_dev_hmr_directories() {

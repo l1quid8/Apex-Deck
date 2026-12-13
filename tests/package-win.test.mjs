@@ -39,7 +39,7 @@ test('the installer is only built where it can run', () => {
 
 test('the daemon and authority are built as plain release builds', () => {
   const lines = releaseBuildCommands().map(([command, args]) => [command, ...args].join(' '));
-  assert.deepEqual(lines, ['cargo build --release -p apex-daemon --features remote', 'cargo build --release -p apex-provenance']);
+  assert.deepEqual(lines, ['cargo build --release -p apex-daemon --features remote', 'cargo build --release -p apex-provenance', 'cargo build --release -p apex-computer-helper-windows']);
   assert.ok(lines.every((line) => !line.includes('test-support') && !line.includes('--tests')));
 
 });
@@ -64,13 +64,20 @@ test('Nightly Setup, shortcuts, services and fixed-file version agree with the s
   assert.equal(config.nsis.artifactName, release.asset);
   assert.equal(config.buildVersion, '0.0.1.42');
   assert.equal(config.nsis.include, 'channel.nsh');
-  assert.deepEqual(config.win.extraResources.map(x => x.to), [nightly.WINDOWS_DAEMON, nightly.WINDOWS_HELPER].map(x => 'bin/' + x));
+  assert.deepEqual(config.win.extraResources.map(x => x.to), ['apex-computer-helper-windows.exe', nightly.WINDOWS_DAEMON, nightly.WINDOWS_HELPER].map(x => 'bin/' + x));
   const header = installerInclude(nightly, release);
   assert.match(header, /^VIFileVersion 0\.0\.1\.42$/m);
   for (const field of ['WINDOWS_DAEMON', 'WINDOWS_TASK', 'WINDOWS_SERVICE', 'WINDOWS_HELPER']) {
     assert.ok(header.includes('"' + nightly[field] + '"'));
   }
   const stableConfig = windowsBuilderConfig(base, stable, null, 'out', 'channel.nsh');
+  const helper = 'apex-computer-helper-windows.exe';
+  for (const build of [stableConfig, config]) {
+    assert.deepEqual(build.win.extraResources.filter(item => item.to === 'bin/' + helper),
+      [{ from: 'target/release/' + helper, to: 'bin/' + helper }]);
+  }
+  assert.ok(read('scripts/sign-win-unpacked.ps1').includes('resources\\bin\\' + helper));
+  assert.ok(read('scripts/package-win.mjs').includes('resources/bin/' + helper));
   assert.equal(stableConfig.nsis.artifactName, base.nsis.artifactName);
   assert.equal(stableConfig.productName, stable.PRODUCT);
   assert.doesNotMatch(installerInclude(stable, null), /VIFileVersion/);

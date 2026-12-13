@@ -76,7 +76,13 @@ pub fn prompt_section(text: &str) -> String {
  let mut section = format!("\nThe user asked you to use these MCP servers, apps, or installed plugins: {}.\n", names.join(", "));
  section.push_str("Resolve each name against your available servers, app connector identities, and installed plugins. For an app, use its tools within codex_apps; for a plugin, follow its available skills and use its associated tools. Do not assume an app or plugin name is a literal MCP server name. If the requested capability is unavailable, tell the user. This request does not enable servers or bypass approvals.\n");
  if names.iter().any(|name| unified_computer_use_server().matches(name)) {
-  section.push_str("Unified Computer Use means Deck's bundled native desktop tools under apex-computer. Use those tools for the requested desktop task. For websites, request dev.apexdeck.assistant-browser and use navigate: it is Deck's own background browser, which leaves the user's windows, pointer and focus alone. If unavailable, ask the user to enable Settings → Unified Computer Use. Existing app permissions, Plan mode and Stop still apply.\n");
+  section.push_str("Unified Computer Use means Deck's bundled native desktop tools under apex-computer. Use those tools for the requested desktop task. ");
+  if cfg!(windows) {
+   section.push_str("On Windows, use list_apps, then request_app with the returned app id. Each app requires approval even with Full access. Respect refusals. Input uses the user's foreground window, pointer and keyboard. ");
+  } else {
+   section.push_str("For websites, request dev.apexdeck.assistant-browser and use navigate: it is Deck's own background browser, which leaves the user's windows, pointer and focus alone. ");
+  }
+  section.push_str("If unavailable, ask the user to enable Settings → Unified Computer Use. Existing app permissions, Plan mode and Stop still apply.\n");
  }
  section
 }
@@ -90,7 +96,15 @@ mod computer_request_tests {
         let names = parse_server_requests("!unified-computer-use open TextEdit");
         assert!(resolve(&names, &menu).unknown.is_empty());
         assert_eq!(resolve(&["apex-computer".into()], &menu).matched, vec!["unified-computer-use"]);
-        assert!(prompt_section("!unified-computer-use open TextEdit").contains("apex-computer"));
+        let prompt = prompt_section("!unified-computer-use open TextEdit");
+        assert!(prompt.contains("apex-computer"));
+        assert!(prompt.contains("Plan mode and Stop"));
+        assert_eq!(prompt.contains("assistant-browser"), !cfg!(windows));
+        if cfg!(windows) {
+            assert!(prompt.contains("list_apps") && prompt.contains("request_app"));
+            assert!(prompt.contains("approval even with Full access"));
+            assert!(prompt.contains("foreground window"));
+        }
         assert!(!prompt_section("> !unified-computer-use").contains("apex-computer"));
     }
 }
