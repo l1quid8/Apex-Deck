@@ -1017,15 +1017,35 @@ impl Room {
         Ok(())
     }
 
+    /// Candidates to write a `/compact` summary, in preference order: whoever
+    /// was addressed last, followed by the remaining participants in room order.
+    pub fn summarizers(&self) -> Vec<ParticipantConfig> {
+        let configs = self.configs();
+        let mut out = Vec::with_capacity(configs.len());
+        for id in &self.last_targets {
+            if let Some(config) = configs.iter().find(|c| &c.id == id) {
+                if !out.iter().any(|seen: &ParticipantConfig| seen.id == config.id) {
+                    out.push(config.clone());
+                }
+            }
+        }
+        for config in &configs {
+            if !out.iter().any(|seen: &ParticipantConfig| seen.id == config.id) {
+                out.push(config.clone());
+            }
+        }
+        out
+    }
+
     /// Who writes the summary for `/compact`: whoever was addressed last,
     /// or else the first participant.
     pub fn summarizer(&self) -> Option<ParticipantConfig> {
-        let configs = self.configs();
-        self.last_targets
-            .iter()
-            .find_map(|id| configs.iter().find(|c| &c.id == id))
-            .or_else(|| configs.first())
-            .cloned()
+        self.summarizers().into_iter().next()
+    }
+
+    /// Whether there are messages after the latest compaction point.
+    pub fn has_uncompacted(&self) -> bool {
+        self.transcript.len() > self.compacted_upto()
     }
 
     /// Have `summarizer` summarize the conversation, then show the models
@@ -2499,6 +2519,10 @@ mod approver_tests {
                     assert_eq!(room.last_targets, vec![expected.clone()]);
                     assert_eq!(room.untagged_responders(), vec![expected.clone()]);
                     assert_eq!(room.summarizer().unwrap().id, expected);
+                    let all: Vec<_> = room.summarizers().into_iter().map(|c| c.id).collect();
+                    assert_eq!(all.len(), 2);
+                    assert_eq!(all[0], expected);
+                    assert_ne!(all[1], expected);
                     if fail {
                         assert_eq!(serde_json::to_value(room.snapshot()).unwrap(), serde_json::to_value(before).unwrap());
                     } else {

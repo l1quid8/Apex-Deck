@@ -135,13 +135,16 @@ pub struct CliParticipant {
     /// A tool-free turn that signs in with the person's own provider login,
     /// as on a Mac, instead of the Linux jail's separate Deck login.
     own_login: bool,
+    /// When `own_login` is set for Gemini, run `agy` with strict deny-all
+    /// settings instead of requiring the standalone `gemini` CLI.
+    prefer_agy: bool,
     code_mode: Option<crate::code_mode_mcp::Launch>,
     code_mode_cancel: std::sync::Arc<crate::code_mode_mcp::Cancellation>,
 }
 
 impl CliParticipant {
     pub fn new(config: ParticipantConfig) -> Self {
-        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, review_scoped: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, own_login: false, code_mode: None, code_mode_cancel: Default::default() }
+        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, review_scoped: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, own_login: false, prefer_agy: false, code_mode: None, code_mode_cancel: Default::default() }
     }
 
     /// Start a conversation turn with tools disabled at both the CLI and
@@ -163,6 +166,25 @@ impl CliParticipant {
         self = self.with_tools_disabled();
         self.own_login = true;
         self
+    }
+
+    /// A tool-free `/compact` turn for Gemini using `agy` directly with strict
+    /// deny-all settings and the person's own Antigravity login.
+    pub fn with_own_login_agy(mut self) -> Self {
+        self = self.with_own_login();
+        self.prefer_agy = true;
+        self
+    }
+
+    /// True when this tool-free own-login turn runs `agy` directly (strict
+    /// deny-all settings + protocol-level native-action guard, matching
+    /// Claude's own-login `/compact` route).
+    fn own_login_agy(&self) -> bool {
+        self.own_login
+            && self.tools_disabled
+            && matches!(self.config.backend, Backend::Agent { tool: AgentTool::Gemini, .. })
+            && (self.prefer_agy || !crate::has_executable_on_path("gemini", self.path.as_deref()))
+            && crate::has_executable_on_path("agy", self.path.as_deref())
     }
 
     /// Whether this turn runs in the Linux jail with Deck's own logins.
@@ -283,9 +305,24 @@ impl CliParticipant {
                 let (mut program, mut args) =
                     agent_command_in(*tool, model.as_deref(), self.config.effort.as_deref(), self.config.speed, self.config.access, self.plan.is_some(), self.path.as_deref());
                 if self.mcp_disabled && *tool == AgentTool::Gemini {
-                    // Never attach Antigravity's existing background service.
-                    program = "gemini".into();
-                    args = vec!["-p".into(), "Read the conversation from stdin and answer the final user message.".into()];
+                    if self.own_login_agy() {
+                        // Strict headless mode refuses every native action,
+                        // matching the gateway Antigravity route.
+                        program = "agy".into();
+                        args = vec![
+                            "--disable-slash-commands".into(),
+                            "--settings".into(),
+                            r#"{"toolPermission":"strict","enableTerminalSandbox":false,"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","mcp(*)","web(*)"]}}"#.into(),
+                            "--output-format".into(),
+                            "stream-json".into(),
+                            "--input-format".into(),
+                            "stream-json".into(),
+                        ];
+                    } else {
+                        // Never attach Antigravity's existing background service.
+                        program = "gemini".into();
+                        args = vec!["-p".into(), "Read the conversation from stdin and answer the final user message.".into()];
+                    }
                     if let Some(model) = clean_model(model.as_deref()) { args.extend(["--model".to_owned(), model.to_owned()]); }
                     if let Some(effort) = clean_effort(self.config.effort.as_deref()) { args.extend(["--effort".to_owned(), effort]); }
                 }
@@ -1271,8 +1308,9 @@ impl Participant for CliParticipant {
         if self.mcp_disabled && self.isolation.is_none() && (self.tools_disabled && !matches!(self.config.backend, Backend::Agent { tool: AgentTool::ClaudeCode, .. }) || !matches!(self.config.backend, Backend::Agent { tool: AgentTool::ClaudeCode | AgentTool::Codex, .. })) {
             let backend = self.config.backend.clone();
             let path = self.path.clone();
+            let prefer_agy = self.own_login_agy();
             // Credential lookup may wait on Keychain; keep it off the async worker.
-            let isolation = tokio::task::spawn_blocking(move || crate::gateway_sandbox::Isolation::new_with_path(&backend, path.as_deref()))
+            let isolation = tokio::task::spawn_blocking(move || crate::gateway_sandbox::Isolation::new_with_path_for_agy(&backend, path.as_deref(), prefer_agy))
                 .await.map_err(|_| ParticipantError::Failed("Gateway isolation setup failed".into()))??
                 .with_computer(self.computer.as_ref().filter(|_| self.computer_on()).map(|turn| turn.relay.clone()));
             let isolation = std::sync::Arc::new(isolation);
@@ -2090,6 +2128,36 @@ mod gateway_linux_regression {
         let hint = jailed.sign_in_hint("/usr/bin/codex", "401 Unauthorized: Missing bearer").unwrap();
         assert!(hint.contains("apex") && hint.contains("/login") && !hint.contains("codex login"), "{hint}");
         assert!(summarizer.sign_in_hint("codex", "401 Unauthorized").unwrap().contains("codex login"));
+
+        // Own-login agy summary skips the workspace jail, requires private Isolation
+        // (never inheriting host HOME/MCP config), and runs strict deny-all flags.
+        let dir = std::env::temp_dir().join(format!("apex-cli-agy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let agy_bin = dir.join("agy");
+        std::fs::write(&agy_bin, "#!/bin/sh\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&agy_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gemini: ParticipantConfig = serde_json::from_value(serde_json::json!({"id":"g","display_name":"G","backend":{"kind":"agent","tool":"gemini","model":"gemini-3"},"access":"read"})).unwrap();
+        let ctx = BuildContext { path: Some(dir.to_string_lossy().into_owned()), ..Default::default() };
+        let mut agy_sum = CliParticipant::new(gemini).with_context(&ctx).with_own_login_agy();
+        assert!(!agy_sum.jailed());
+        assert!(agy_sum.own_login_agy());
+        assert!(
+            agy_sum.command_line().is_err(),
+            "own-login agy must refuse to run without private Isolation"
+        );
+        if crate::gateway_sandbox::isolation_available(None).is_ok() {
+            agy_sum.isolation = Some(std::sync::Arc::new(
+                crate::gateway_sandbox::Isolation::new(&Backend::Scripted { lines: vec![] }).unwrap(),
+            ));
+            let (program, args, format) = agy_sum.command_line().unwrap();
+            assert_eq!(program, "agy");
+            assert_eq!(format, OutputFormat::AntigravityStream);
+            assert!(args.iter().any(|a| a == "--disable-slash-commands"));
+            assert!(args.iter().any(|a| a.contains("\"toolPermission\":\"strict\"") && a.contains("read_file(*)")));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[tokio::test]
     #[ignore = "explicit Linux sandbox acceptance; requires working bubblewrap"]

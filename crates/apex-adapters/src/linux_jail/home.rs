@@ -52,6 +52,21 @@ pub fn login_home(data_dir: &Path, provider: &str) -> PathBuf {
     data_dir.join("logins").join(provider)
 }
 
+/// Whether Deck has its own saved login file for `tool` under `data_dir`.
+pub fn has_deck_login(data_dir: &Path, tool: AgentTool) -> bool {
+    match tool {
+        AgentTool::ClaudeCode => login_home(data_dir, "claude").join(".claude/.credentials.json").is_file(),
+        AgentTool::Codex => login_home(data_dir, "codex").join(".codex/auth.json").is_file(),
+        AgentTool::Gemini => {
+            let home = login_home(data_dir, "gemini");
+            home.join(".gemini/oauth_creds.json").is_file()
+                || home.join(".gemini/antigravity-cli/antigravity-oauth-token").is_file()
+        }
+        AgentTool::Grok => login_home(data_dir, "grok").join(".grok/auth.json").is_file(),
+        AgentTool::Muse => login_home(data_dir, "muse").join(".config/muse/auth.json").is_file(),
+    }
+}
+
 /// The values Deck itself set for this bot.
 #[derive(Debug, Clone)]
 pub struct HomeValues {
@@ -337,19 +352,35 @@ fn gemini_access(input: &[u8], now: u64) -> Result<Vec<u8>, apex_core::Participa
 
 /// Every provider gets an access-only copy of Deck's sign-in, as gateway turns
 /// do, so only the daemon refreshes and nothing a bot writes can come back. A
-/// login this can't use leaves no older one behind.
-fn access_only(tree: &Tree, source: &Path, inside: &str, stage: impl FnOnce(&[u8]) -> Result<Vec<u8>, apex_core::ParticipantError>) -> Result<(), JailError> {
+/// login this can't use leaves no older one behind. Returns `Ok(true)` when a
+/// valid credential was staged and `Ok(false)` when no source file exists.
+fn access_only_staged(
+    tree: &Tree,
+    source: &Path,
+    inside: &str,
+    stage: impl FnOnce(&[u8]) -> Result<Vec<u8>, apex_core::ParticipantError>,
+) -> Result<bool, JailError> {
     match std::fs::read(source) {
         Ok(bytes) => match stage(&bytes) {
-            Ok(staged) => Ok(tree.write(inside, &staged)?),
+            Ok(staged) => {
+                tree.write(inside, &staged)?;
+                Ok(true)
+            }
             Err(error) => {
                 tree.delete(inside)?;
                 Err(JailError::Login(error.to_string()))
             }
         },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(tree.delete(inside)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            tree.delete(inside)?;
+            Ok(false)
+        }
         Err(error) => Err(error.into()),
     }
+}
+
+fn access_only(tree: &Tree, source: &Path, inside: &str, stage: impl FnOnce(&[u8]) -> Result<Vec<u8>, apex_core::ParticipantError>) -> Result<(), JailError> {
+    access_only_staged(tree, source, inside, stage).map(|_| ())
 }
 
 /// `%` for anything but plain letters, so a room or bot id is one folder name.
@@ -391,7 +422,26 @@ pub fn prepare(data_dir: &Path, room: &str, bot: &str, backend: &Backend, values
             codex_files(&tree, model, values, &mut home)?;
         }
         Some(AgentTool::Gemini) => {
-            access_only(&tree, &login("gemini").join(".gemini/oauth_creds.json"), ".gemini/oauth_creds.json", |bytes| gemini_access(bytes, now()))?;
+            let gemini_res = access_only_staged(
+                &tree,
+                &login("gemini").join(".gemini/oauth_creds.json"),
+                ".gemini/oauth_creds.json",
+                |bytes| gemini_access(bytes, now()),
+            );
+            let agy_res = access_only_staged(
+                &tree,
+                &login("gemini").join(".gemini/antigravity-cli/antigravity-oauth-token"),
+                ".gemini/antigravity-cli/antigravity-oauth-token",
+                |bytes| crate::gateway_sandbox::antigravity_auth_document(bytes, now()),
+            );
+            // If one CLI's saved credential is stale/malformed while the other
+            // CLI has a valid credential, delete the stale copy (already done
+            // by access_only_staged) and let the valid credential run.
+            match (gemini_res, agy_res) {
+                (Err(err @ JailError::Io(_)), _) | (_, Err(err @ JailError::Io(_))) => return Err(err),
+                (Ok(true), _) | (_, Ok(true)) | (Ok(false), Ok(false)) => {}
+                (Err(err), _) | (_, Err(err)) => return Err(err),
+            }
             gemini_files(&tree, &login("gemini"), values, &mut home)?;
         }
         Some(AgentTool::Grok) => {
@@ -776,5 +826,57 @@ mod tests {
         let f = fixture();
         let home = prepare(&f.data, "room", "bot", &Backend::Scripted { lines: Vec::new() }, &f.values).unwrap();
         assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn antigravity_login_stages_access_only_and_reports_has_deck_login() {
+        let f = fixture();
+        assert!(!has_deck_login(&f.data, AgentTool::Gemini));
+        let token_path = f.data.join("logins/gemini/.gemini/antigravity-cli/antigravity-oauth-token");
+        put(&token_path, &json!({
+            "token": {"access_token": "agy-access", "refresh_token": "agy-refresh", "expiry": now() + 3600},
+            "auth_method": "oauth",
+            "id_token_email": "me@example.com"
+        }));
+        assert!(has_deck_login(&f.data, AgentTool::Gemini));
+        let home = f.prepare(AgentTool::Gemini);
+        let staged = std::fs::read_to_string(home.path().join(".gemini/antigravity-cli/antigravity-oauth-token")).unwrap();
+        assert!(staged.contains("agy-access"));
+        assert!(!staged.contains("agy-refresh"));
+    }
+
+    #[test]
+    fn expired_sibling_gemini_credential_does_not_block_valid_other_cli() {
+        let f = fixture();
+        let oauth_path = f.data.join("logins/gemini/.gemini/oauth_creds.json");
+        let agy_path = f.data.join("logins/gemini/.gemini/antigravity-cli/antigravity-oauth-token");
+
+        // Stale standalone Gemini + fresh Antigravity -> succeeds, removes stale oauth_creds
+        put(&oauth_path, &json!({"access_token": "old", "refresh_token": "r", "expiry_date": (now() + 60) * 1000}));
+        put(&agy_path, &json!({
+            "token": {"access_token": "agy-fresh", "refresh_token": "agy-r", "expiry": now() + 3600},
+            "auth_method": "oauth",
+            "id_token_email": "me@example.com"
+        }));
+        let home = f.prepare(AgentTool::Gemini);
+        assert!(!home.path().join(".gemini/oauth_creds.json").exists());
+        assert!(std::fs::read_to_string(home.path().join(".gemini/antigravity-cli/antigravity-oauth-token")).unwrap().contains("agy-fresh"));
+
+        // Fresh standalone Gemini + stale Antigravity -> succeeds, removes stale agy token
+        put(&oauth_path, &json!({"access_token": "gem-fresh", "refresh_token": "r", "expiry_date": soon()}));
+        put(&agy_path, &json!({
+            "token": {"access_token": "agy-old", "refresh_token": "agy-r", "expiry": now() + 60},
+            "auth_method": "oauth",
+            "id_token_email": "me@example.com"
+        }));
+        let home = f.prepare(AgentTool::Gemini);
+        assert!(std::fs::read_to_string(home.path().join(".gemini/oauth_creds.json")).unwrap().contains("gem-fresh"));
+        assert!(!home.path().join(".gemini/antigravity-cli/antigravity-oauth-token").exists());
+
+        // Both stale -> fails and deletes both
+        put(&oauth_path, &json!({"access_token": "old", "refresh_token": "r", "expiry_date": (now() + 60) * 1000}));
+        assert!(prepare(&f.data, "room", "bot", &agent(AgentTool::Gemini), &f.values).is_err());
+        assert!(!home.path().join(".gemini/oauth_creds.json").exists());
+        assert!(!home.path().join(".gemini/antigravity-cli/antigravity-oauth-token").exists());
     }
 }

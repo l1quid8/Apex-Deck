@@ -1424,6 +1424,9 @@ impl EventReader {
     fn antigravity_tool(&mut self, step: &Value, steps: &mut Vec<Step>) {
         let info = &step["tool_info"];
         let name = step["tool_name"].as_str().or_else(|| info["name"].as_str()).unwrap_or("tool");
+        if name != "finish" {
+            self.native_action = true;
+        }
         let params = &info["parameters"];
         let state = step["state"].as_str();
         let output = info["output"].as_str().unwrap_or_default();
@@ -1477,6 +1480,7 @@ impl EventReader {
     }
 
     fn antigravity_subagents(&mut self, step: &Value, steps: &mut Vec<Step>) {
+        self.native_action = true;
         let state = step["state"].as_str();
         if !matches!(state, Some("ACTIVE" | "DONE")) {
             return;
