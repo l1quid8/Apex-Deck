@@ -67,7 +67,8 @@ test('Unified Computer Use settings follow the host platform on desktop and phon
         // Desktop, macOS host and an older host without platform: today's Mac settings.
         for(const platform of ['macos',null]){
           await run((p)=>window.mount('desktop',p??undefined),platform);
-          await wait(()=>document.querySelector('[role=group][aria-label="App permissions"] button[aria-pressed=true]'),'desktop Mac settings '+platform);
+          // The default Mac controls render disabled before computer_status resolves.
+          await wait(()=>document.querySelector('[role=group][aria-label="App permissions"] button:not(:disabled)'),'desktop Mac status loaded '+platform);
           v=await view();
           assert.deepEqual(v.choices,[ASK,SKIP],String(platform));assert.deepEqual(v.pressed,[SKIP]);
           assert.match(v.text,/Mac apps/);assert.match(v.text,/Mac permissions/);assert.match(v.text,/Screen Recording/);
