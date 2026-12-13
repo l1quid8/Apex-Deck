@@ -80,7 +80,7 @@ export function MachinePage({
       ? ucuStatusError ? "Couldn't check status" : "Checking…"
       : !ucuStatus.enabled
         ? "Off"
-        : ucuStatus.skipAppPrompts
+        : ucuStatus.skipAppPrompts && ucuStatus.platform !== "windows"
           ? "On · Skip prompts for Full-access agents"
           : "On · Ask for each app";
 

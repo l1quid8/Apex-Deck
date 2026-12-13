@@ -28,6 +28,8 @@ type ComputerStatus = {
   accessibilityTrusted?: boolean;
   listenEventAccess?: boolean;
   screenCaptureAccess?: boolean;
+  /** Host OS. Older hosts omit it; that means macOS. */
+  platform?: 'windows' | 'macos' | string;
   /** This Mac's App permissions choice: Full-access agents skip app prompts. */
   skipAppPrompts?: boolean;
   appPromptsWarning?: string | null;
@@ -131,7 +133,7 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
       // Off takes effect on the Mac even when it could not be saved, so show
       // what the host says now, then the error (a refresh clears the old one).
       await refresh();
-      setError(e?.message || 'The request could not finish. Open Unified Computer Use from the menu bar and check its status.');
+      setError(e?.message || `The request could not finish. Open Unified Computer Use from the ${status?.platform === 'windows' ? 'system tray' : 'menu bar'} and check its status.`);
     } finally { setBusy(false); }
   };
 
@@ -244,7 +246,9 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
     } finally { setBusy(false); }
   };
 
-  const skip = status?.skipAppPrompts === true;
+  // Windows hosts ask for each app only: no Skip prompts, Mac privacy rows, cursor indicator or away mode.
+  const windows = status?.platform === 'windows';
+  const skip = !windows && status?.skipAppPrompts === true;
   const promptsLocked = busy || backend.demo || !status?.available || !status.enabled;
   // The host's own reason covers both "no helper on this host" and "the helper isn't answering".
   const unavailable = backend.demo ? 'Available in the macOS desktop app.' : !status ? 'Checking this host…' : status.reason || (status.available ? '' : 'The bundled helper is unavailable on this host.');
@@ -267,13 +271,17 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
   return <>
     <div className="settings-card">
       <div className="settings-row">
-        <div className="settings-label"><strong>Enable Unified Computer Use</strong><small>{skip
+        <div className="settings-label"><strong>Enable Unified Computer Use</strong><small>{windows
+          ? 'Let supported agents request access to Windows apps. Each app needs your permission before an agent can read or control it.'
+          : skip
           ? 'Let supported agents use Mac apps. Full-access agents skip app prompts. Other agents ask before each app.'
           : 'Let supported agents request access to Mac apps. Each app needs your permission before an agent can read or control it.'}</small>
           {unavailable && <small role="status">{unavailable}</small>}</div>
         <input type="checkbox" aria-label="Enable Unified Computer Use" checked={status?.enabled ?? false} disabled={busy || backend.demo || !status?.available} onChange={e => { void act('computer_set_enabled', { enabled: e.target.checked }); }} />
       </div>
-      <div className="settings-row stacked" id="ucu-app-prompts">
+      {windows ? <div className="settings-row" id="ucu-app-prompts">
+        <div className="settings-label"><strong>App permissions</strong><small>Agents ask before opening or controlling each Windows app, whatever their access level.</small></div>
+      </div> : <div className="settings-row stacked" id="ucu-app-prompts">
         <div className="settings-row-top">
           <div className="settings-label"><strong>App permissions</strong><small>{!status?.enabled && status?.available
             ? 'Turn on Unified Computer Use to change this.'
@@ -292,13 +300,14 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
           </div>
         </div>}
         {(status?.appPromptsWarning || promptsError) && <p role="alert" className="danger-text">{status?.appPromptsWarning || promptsError}</p>}
-      </div>
-      <div className="settings-row">
+      </div>}
+      {!windows && <div className="settings-row">
         <div className="settings-label"><strong>Mac permissions</strong><small>Accessibility: {permission(status?.accessibilityTrusted)}<br />Input Monitoring: {permission(status?.listenEventAccess)}<br />Screen Recording: {permission(status?.screenCaptureAccess)}</small></div>
         <button disabled={busy || backend.demo || !status?.available} onClick={() => { void act('computer_setup'); }}>Open Unified Computer Use</button>
-      </div>
+      </div>}
     </div>
 
+    {!windows && <>
     <div className="section-title">Cursor indicator</div>
     <div className="settings-card" id="cursor">
       <div className="settings-row">
@@ -384,6 +393,7 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
         ? `On. While a Full-access agent works with app prompts skipped, this Mac won't idle-lock. After ${Math.round((status.awayMode.shieldDelaySeconds || 300) / 60)} minutes without input a shield covers the screens, and any keyboard or mouse input locks the Mac.${status.awayMode.shielded ? ' Shield is up now.' : status.awayMode.holding ? ' Holding the Mac awake now.' : ''}`
         : 'Off. Agents stop using the computer when this Mac locks. Turn it on from the Unified Computer Use menu bar icon; it can’t be switched on remotely.'}</small></div></div>}
     </div>
+    </>}
 
     <div className="settings-card">
       <div className="settings-row"><div className="settings-label"><strong>Models and screenshots</strong><small>Use your existing API, Claude Code or Codex agent in a Work thread. Deck sends approved screenshots when the API provider reports that the model accepts images.</small></div></div>
