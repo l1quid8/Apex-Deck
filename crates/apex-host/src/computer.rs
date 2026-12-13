@@ -1,4 +1,7 @@
 //! Unified Computer Use authority belongs to a live host turn, never a server name.
+#[cfg(windows)]
+mod windows;
+#[cfg(unix)]
 use crate::personal_worker::browser::work as browser;
 use crate::Host;
 use apex_core::{Access, ComputerTurn, ParticipantId, TurnLifecycleHook, TurnRequest};
@@ -96,20 +99,27 @@ fn instance_id() -> String {
     random.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct Active {
     thread: String,
     participant: String,
     token: String,
+    #[cfg(windows)]
+    _control: tokio::process::ChildStdin,
+    #[cfg(windows)]
+    _revoked: tokio::sync::oneshot::Sender<()>,
+    #[cfg(unix)]
     socket: std::os::unix::net::UnixStream,
     /// Told when an assistant's reply loses this authority.
     ended: Option<Arc<tokio::sync::Notify>>,
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for Active {
     fn drop(&mut self) {
+        #[cfg(unix)]
         browser::release(&self.token);
         if let Some(ended) = &self.ended { ended.notify_one(); }
+        #[cfg(unix)]
         let _ = self.socket.shutdown(std::net::Shutdown::Both);
     }
 }
@@ -182,7 +192,7 @@ pub(crate) struct Computer {
     /// matches the live values. Lock order: writer, then policy, then active.
     writer: Mutex<()>,
     policy: Mutex<Policy>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     active: Mutex<HashMap<String, Active>>,
     #[cfg(test)]
     saves: std::sync::atomic::AtomicUsize,
@@ -210,7 +220,7 @@ impl Computer {
                 saved_skip_prompts: skip_prompts,
                 revision: initial_policy_revision(),
             }),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             active: Mutex::default(),
             #[cfg(test)]
             saves: Default::default(),
@@ -247,7 +257,7 @@ impl Computer {
     /// The single gate a starting turn passes: nothing it was admitted under
     /// has changed. The turn becomes active inside the same critical section,
     /// so a change either refuses it here or revokes it afterwards.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn commit(&self, admission: &Admission, turn: Active) -> Result<(), TurnStartFailure> {
         let policy = self.policy.lock().unwrap();
         if policy.generations.get(&admission.thread).copied().unwrap_or(0) != admission.generation
@@ -272,7 +282,7 @@ impl Computer {
                 *generation += 1;
             }
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         self.active.lock().unwrap().retain(|_, active| {
             !(thread.is_none_or(|t| t == active.thread)
                 && participant.is_none_or(|p| p == active.participant))
@@ -455,9 +465,9 @@ fn duplicate_control(stream: &tokio::net::UnixStream) -> std::io::Result<std::os
     if fd < 0 { return Err(std::io::Error::last_os_error()); }
     Ok(unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) })
 }
-#[cfg(unix)]
-async fn rpc(
-    stream: &mut tokio::io::BufReader<tokio::net::UnixStream>,
+#[cfg(any(unix, windows))]
+async fn rpc<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut tokio::io::BufReader<S>,
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
@@ -523,6 +533,9 @@ impl TurnStartFailure {
         match self {
             Self::Verification => "Unified Computer Use could not verify the installed helper. Reinstall the signed Apex Deck package before trying again.",
             Self::Connection => "Unified Computer Use could not connect to its helper for this reply. Check Unified Computer Use in Settings before trying again.",
+            #[cfg(windows)]
+            Self::Registration => "Unified Computer Use could not authorize this reply with its Windows helper. Check Unified Computer Use in Settings before trying again.",
+            #[cfg(not(windows))]
             Self::Registration => "Unified Computer Use could not authorize this reply with its helper. A healthy helper status does not prove reply authorization. If Apex Deck was updated while the helper was running, finish active computer-use work, then sign out of macOS and sign back in before trying again.",
             Self::Session => "Unified Computer Use could not create a secure computer session for this reply. Try again after checking Unified Computer Use in Settings.",
             Self::AuthorityChanged => "Unified Computer Use authority changed while this reply was starting. Check Unified Computer Use in Settings, then send again.",
@@ -559,11 +572,18 @@ async fn push_app_prompts(stream: &mut tokio::io::BufReader<tokio::net::UnixStre
     let _ = rpc(stream, "unified/set-app-prompts", json!({"skip":skip, "policyRevision":revision})).await;
 }
 
-#[cfg(unix)]
-async fn register_turn(stream: &mut tokio::io::BufReader<tokio::net::UnixStream>, params: Value) -> Result<(), TurnStartFailure> {
+#[cfg(any(unix, windows))]
+async fn register_turn<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(stream: &mut tokio::io::BufReader<S>, params: Value) -> Result<(), TurnStartFailure> {
     let registered = rpc(stream, "unified/register-turn", params).await.map_err(|_| TurnStartFailure::Registration)?;
     if registered["registered"] != true { return Err(TurnStartFailure::Registration); }
     Ok(())
+}
+
+fn turn_token() -> Result<String, TurnStartFailure> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut random = [0u8; 32];
+    SystemRandom::new().fill(&mut random).map_err(|_| TurnStartFailure::Session)?;
+    Ok(random.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 pub(crate) struct TurnHook {
@@ -630,10 +650,7 @@ impl TurnHook {
                 if !self.computer.ready(&self.thread, generation) {
                     return Err(TurnStartFailure::AuthorityChanged);
                 }
-                use ring::rand::{SecureRandom, SystemRandom};
-                let mut random = [0u8; 32];
-                SystemRandom::new().fill(&mut random).map_err(|_| TurnStartFailure::Session)?;
-                let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
+                let token = turn_token()?;
                 let control = !matches!(access, Access::Read);
                 let assistant_full = self.host.upgrade().and_then(|host| {
                     let assistant = crate::personal_worker::computer_thread_assistant(&self.thread)?;
@@ -728,7 +745,9 @@ impl TurnHook {
                     token,
                 }) as Box<dyn Send>));
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            { self.start_windows(id, request, access).await }
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = (id, access);
                 Ok(None)
@@ -744,13 +763,14 @@ struct Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         if let Some(computer) = self.computer.upgrade() {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             computer.active.lock().unwrap().remove(&self.token);
         }
     }
 }
 
 impl Host {
+    #[cfg(not(windows))]
     pub async fn computer_status(&self) -> Value {
         let available = bundle().is_some();
         let prefs = self.computer.cursor_prefs();
@@ -819,7 +839,7 @@ impl Host {
     pub(crate) fn computer_tool_menu(&self, thread: &str, participant: &ParticipantId, mut servers: Vec<apex_core::server_request::ToolServer>) -> Vec<apex_core::server_request::ToolServer> {
         let computer = apex_core::server_request::unified_computer_use_server();
         servers.retain(|s| !computer.matches(&s.token));
-        if cfg!(target_os = "macos") && self.computer_participant_supported(thread, participant)
+        if cfg!(any(target_os = "macos", windows)) && self.computer_participant_supported(thread, participant)
             && self.handle(thread).ok().is_some_and(|h| !h.checkpoint.lock().unwrap().snapshot.kind.is_chat()) {
             servers.push(computer);
         }
@@ -835,6 +855,7 @@ impl Host {
         Ok(())
     }
 
+    #[cfg(not(windows))]
     pub async fn computer_setup(&self) -> Result<Value, String> {
         let path = verified_bundle().await?;
         #[cfg(unix)]
@@ -846,6 +867,7 @@ impl Host {
         Ok(self.computer_status().await)
     }
     pub async fn computer_set_action_labels(&self, enabled: bool) -> Result<Value, String> {
+        if cfg!(windows) { return Err("Cursor overlays are unavailable on Windows.".into()); }
         let mut prefs = self.computer.cursor_prefs();
         prefs.labels_enabled = enabled;
         prefs.validate().map_err(|e| e)?;
@@ -872,6 +894,7 @@ impl Host {
     }
 
     pub async fn computer_set_cursor_overlay(&self, prefs: Value) -> Result<Value, String> {
+        if cfg!(windows) { return Err("Cursor overlays are unavailable on Windows.".into()); }
         // Strict typed validation: reject malformed payload atomically instead of lossy fallback
         let mut current: crate::cursor_overlay::CursorOverlayPrefs = serde_json::from_value(prefs)
             .map_err(|e| format!("Invalid cursor overlay preferences: {e}"))?;
@@ -911,6 +934,7 @@ impl Host {
     }
 
     pub async fn computer_set_cursor_image(&self, base64_png: String, hotspot_x: Option<f64>, hotspot_y: Option<f64>) -> Result<Value, String> {
+        if cfg!(windows) { return Err("Cursor overlays are unavailable on Windows.".into()); }
         let b64 = if let Some(comma) = base64_png.find(',') { &base64_png[comma+1..] } else { &base64_png };
         let bytes = {
             use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -942,6 +966,8 @@ impl Host {
     }
 
     pub async fn computer_reset_cursor_overlay(&self) -> Result<Value, String> {
+        if cfg!(windows) { return Err("Cursor overlays are unavailable on Windows.".into()); }
+        #[cfg(unix)]
         let prefs = crate::cursor_overlay::CursorOverlayPrefs::default();
         #[cfg(unix)]
         if let Ok(mut stream) = connect().await {
@@ -960,6 +986,7 @@ impl Host {
     /// This Mac's App permissions choice. Ask ends every computer-use turn
     /// and takes effect even when its save fails; the error then says so.
     pub async fn computer_set_app_prompts(&self, skip: bool) -> Result<Value, String> {
+        if cfg!(windows) && skip { return Err("Windows requires approval for each app.".into()); }
         let saved = self.computer.set_skip_prompts(skip);
         // The icon follows the live setting, which Ask changes even when its save fails.
         #[cfg(unix)]
@@ -1333,7 +1360,16 @@ mod tests {
         let error = computer.set_skip_prompts(false).unwrap_err();
         let status = host.computer_status().await;
         assert_eq!(status["skipAppPrompts"], false);
-        assert_eq!(status["appPromptsWarning"], ASK_NOT_SAVED);
+        if cfg!(windows) {
+            // A stale saved Skip setting cannot bypass Windows consent.
+            assert_eq!(status["platform"], "windows");
+            assert!(status["appPromptsWarning"].is_null());
+            assert_eq!(status["cursorOverlay"]["enabled"], false);
+            assert_eq!(status["awayMode"]["enabled"], false);
+            assert!(host.computer_set_app_prompts(true).await.is_err());
+        } else {
+            assert_eq!(status["appPromptsWarning"], ASK_NOT_SAVED);
+        }
         assert!(error.starts_with(ASK_NOT_SAVED), "{error}");
         assert!(ASK_NOT_SAVED.contains("may switch back to Skip prompts after a restart"));
         std::fs::remove_dir_all(blocked).unwrap();

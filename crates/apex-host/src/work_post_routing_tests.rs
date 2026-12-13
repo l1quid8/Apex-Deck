@@ -196,7 +196,7 @@ fn computer_bang_is_discoverable_and_disabled_requests_explain_setup() {
     };
     f.runtime.block_on(async {
         let servers = f.host.list_tool_servers("r".into(), "bot".into()).await.unwrap();
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", windows)) {
             assert!(servers.iter().any(|s| s.token == "unified-computer-use"));
         }
         let error = f.call("room_post", "!unified-computer-use open TextEdit", None).await.unwrap_err();
