@@ -329,10 +329,18 @@ fn is_executable_file(path: &Path) -> bool {
     { true }
 }
 
+fn is_bare_program(program: &Path) -> bool {
+    !program.is_absolute()
+        && matches!(
+            program.components().collect::<Vec<_>>().as_slice(),
+            [std::path::Component::Normal(_)]
+        )
+}
+
 /// Finds `program` on the host, returning `(found_path, canonical_path)`.
 /// Bare names are searched in `path`; paths with a separator resolve directly.
 fn resolve_program(program: &Path, cwd: &Path, path: &std::ffi::OsStr) -> Option<(PathBuf, PathBuf)> {
-    if program.is_absolute() || program.components().count() > 1 {
+    if !is_bare_program(program) {
         let candidate = if program.is_absolute() { program.to_path_buf() } else { cwd.join(program) };
         let canonical = candidate.canonicalize().ok()?;
         return std::fs::metadata(&canonical).ok().is_some_and(|m| m.is_file()).then_some((candidate, canonical));
@@ -403,6 +411,8 @@ fn bind_program_if_needed(
     program: &Path,
     resolved_program: Option<&(PathBuf, PathBuf)>,
     read_only: &[PathBuf],
+    folders: &[Bind],
+    own: &[Bind],
     protected: &[PathBuf],
     mounts: &paths::Mounts,
     home: &Path,
@@ -426,11 +436,19 @@ fn bind_program_if_needed(
             clean_dirs.push(paths::resolved(dir));
         }
     }
-    let covered = |p: &Path| {
-        let real = paths::resolved(p);
-        clean_dirs.iter().any(|dir| p.starts_with(dir) || real.starts_with(dir))
+    for bind in folders.iter().chain(own.iter()) {
+        if bind.source == bind.target && bind.source.is_dir() {
+            clean_dirs.push(bind.source.clone());
+            clean_dirs.push(paths::resolved(&bind.source));
+        }
+    }
+    let dir_covered = |dir_path: &Path| {
+        let real = paths::resolved(dir_path);
+        clean_dirs.iter().any(|dir| dir_path.starts_with(dir) || real.starts_with(dir))
     };
-    if covered(found) && covered(canonical) {
+    let found_covered = found.parent().is_some_and(dir_covered);
+    let canonical_covered = clean_dirs.iter().any(|dir| canonical.starts_with(dir));
+    if found_covered && canonical_covered {
         return Ok(program.to_path_buf());
     }
     check_bindable_file(canonical, home, data_dir, protected, mounts, true)?;
@@ -529,15 +547,24 @@ pub fn build_spec(
         // Taint before any check that could fail, per spec: on disk before jail starts.
         // Must not start jail if taint write fails (Task 6)
         mark_tainted(data_dir, cwd).map_err(|e| JailError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
+        let path_dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
         let mut executables = Vec::new();
         if let Some((found, canonical)) = &resolved_program {
-            executables.push(found.clone());
-            if canonical != found { executables.push(canonical.clone()); }
+            let found_in_path = path_dirs.iter().filter(|d| !d.as_os_str().is_empty()).any(|dir| {
+                found.starts_with(dir) || paths::resolved(found).starts_with(paths::resolved(dir))
+            });
+            // Protect host CLI binaries (any bot backend launch or any PATH-resolved
+            // command) from being overwritten inside a writable project folder, while
+            // still allowing explicit project-local check/setup executables to run.
+            if backend.is_some() || is_bare_program(program) || found_in_path {
+                executables.push(found.clone());
+                if canonical != found { executables.push(canonical.clone()); }
+            }
         }
         let guard = paths::Guard {
             home: home.to_path_buf(),
             protected: protected.clone(),
-            path_dirs: std::env::split_paths(path).collect(),
+            path_dirs,
             executables,
             // A turn inside a bot copy runs in `<data>/bot-copies/<thread>/<bot>/work`.
             // Deck's own Git also runs in, or creates, the copy or task folder it
@@ -618,6 +645,8 @@ pub fn build_spec(
         program,
         resolved_program.as_ref(),
         &read_only,
+        &folders,
+        &own,
         &protected,
         &mounts,
         home,
@@ -1085,6 +1114,93 @@ mod tests {
                 &alt_home, &alt_data, "r", "b", &alt_path, &[], &[], &[],
             ).is_err(),
             "symlinking ~/.local/bin itself to another protected .local subtree must be refused"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn project_local_executables_run_without_rebinding_while_host_clis_stay_protected() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("apex-jail-spec-{}-project-local", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("me");
+        let data = home.join(".local/share/apex");
+        let project = root.join("project");
+        let host_bin = root.join("host-bin");
+        let copy_work = data.join("bot-copies/thread1/bot1/work");
+        for dir in [&data, &project, &host_bin, &copy_work, &home.join(".ssh")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let make_exec = |p: &Path| {
+            std::fs::write(p, "#!/bin/sh\necho ok\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let check_fixture = project.join("check-fixture");
+        make_exec(&check_fixture);
+        let copy_fixture = copy_work.join("check-fixture");
+        make_exec(&copy_fixture);
+        let path = std::env::join_paths([&host_bin, &PathBuf::from("/usr/bin")]).unwrap();
+
+        // 1. Explicit project-local check executable in writable project passes and keeps its path.
+        let spec = build_spec(
+            &check_fixture, &[], &project, apex_core::Access::Edits, None,
+            &home, &data, "project-operations", "1", &path, &[], &[], &[],
+        ).expect("project-local check executable must be allowed in writable project");
+        assert_eq!(spec.program, check_fixture);
+        assert!(!spec.restored.iter().any(|b| b.target.starts_with(BIN_DIR)));
+
+        // 2. Explicit project-local executable in a bot copy worktree (inside data_dir) passes and keeps its path.
+        let copy_spec = build_spec(
+            &copy_fixture, &[], &copy_work, apex_core::Access::Edits, None,
+            &home, &data, "project-operations", "2", &path, &[], &[], &[copy_work.clone()],
+        ).expect("project-local check executable in bot copy must be allowed");
+        assert_eq!(copy_spec.program, copy_fixture);
+        assert!(!copy_spec.restored.iter().any(|b| b.target.starts_with(BIN_DIR)));
+
+        // 3. A symlink inside the project pointing to a protected secret is still refused.
+        let ssh_secret = home.join(".ssh/secret.sh");
+        make_exec(&ssh_secret);
+        let sneaky = project.join("sneaky-check");
+        symlink(&ssh_secret, &sneaky).unwrap();
+        assert!(
+            build_spec(
+                &sneaky, &[], &project, apex_core::Access::Edits, None,
+                &home, &data, "project-operations", "3", &path, &[], &[], &[],
+            ).is_err(),
+            "symlink from project to ~/.ssh must be refused"
+        );
+
+        // 4. A bare PATH executable whose canonical target lives inside the writable project is still refused.
+        let linked_tool = host_bin.join("linked-tool");
+        symlink(&check_fixture, &linked_tool).unwrap();
+        assert!(
+            build_spec(
+                Path::new("linked-tool"), &[], &project, apex_core::Access::Edits, None,
+                &home, &data, "project-operations", "4", &path, &[], &[], &[],
+            ).is_err(),
+            "PATH executable pointing into writable project must be refused"
+        );
+        // Same if the caller pre-resolved the PATH executable to its full path (like mcp_client).
+        assert!(
+            build_spec(
+                &linked_tool, &[], &project, apex_core::Access::Edits, None,
+                &home, &data, "project-operations", "5", &path, &[], &[], &[],
+            ).is_err(),
+            "pre-resolved PATH executable pointing into writable project must be refused"
+        );
+
+        // 5. A bot launch (backend.is_some()) whose CLI lives inside the writable project is still refused.
+        let backend = apex_core::Backend::Cli {
+            program: check_fixture.to_string_lossy().into_owned(),
+            args: Vec::new(),
+        };
+        assert!(
+            build_spec(
+                &check_fixture, &[], &project, apex_core::Access::Edits, Some(&backend),
+                &home, &data, "r", "b", &path, &[], &[], &[],
+            ).is_err(),
+            "bot CLI executable inside writable project must be refused"
         );
 
         let _ = std::fs::remove_dir_all(&root);
