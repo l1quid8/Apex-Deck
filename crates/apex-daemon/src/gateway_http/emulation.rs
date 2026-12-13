@@ -54,10 +54,10 @@ pub(super) fn translate(body: &Value, envelope: &Value) -> Result<Value, String>
             .flatten()
             .find(|t| t["function"]["name"] == name)
             .ok_or("Unknown function")?;
-        let args = call["arguments"]
+        let raw = call["arguments"]
             .as_str()
             .ok_or("Missing function arguments")?;
-        let value: Value = serde_json::from_str(args).map_err(|_| INVALID_ARGUMENT_JSON)?;
+        let (args, value) = parse_arguments(raw).ok_or(INVALID_ARGUMENT_JSON)?;
         if !value.is_object() {
             return Err("Function arguments must be an object".into());
         }
@@ -76,6 +76,49 @@ pub(super) fn translate(body: &Value, envelope: &Value) -> Result<Value, String>
         message["tool_calls"] = json!(translated);
     }
     Ok(message)
+}
+
+/// Arguments are JSON inside a JSON string, so a backslash in a value (a
+/// regex `\.` or `\(` in a shell command) must be escaped twice. Models
+/// often escape it once, leaving `\.`, which JSON rejects. When parsing
+/// fails, a backslash that starts no valid JSON escape can only have meant a
+/// literal backslash, so it is doubled. If the same malformed string also
+/// contains a single-backslash JSON escape such as `\n`, `\t`, `\b`, `\f`,
+/// `\r`, `\/`, or `\uXXXX`, we cannot tell whether it meant the escape or a
+/// literal backslash (as in `C:\new\Users` or `\bfoo\.bar`), so we return
+/// `None` and keep it on the retry path. The repaired result still has to
+/// pass the tool's schema, and the client receives the repaired string.
+fn parse_arguments(raw: &str) -> Option<(String, Value)> {
+    if let Ok(value) = serde_json::from_str(raw) {
+        return Some((raw.to_owned(), value));
+    }
+    let mut fixed = String::with_capacity(raw.len() + 8);
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        fixed.push(c);
+        if c == '\\' {
+            match chars.peek() {
+                Some(&n @ ('"' | '\\')) => {
+                    fixed.push(n);
+                    chars.next();
+                }
+                Some('/' | 'b' | 'f' | 'n' | 'r' | 't') => return None,
+                Some('u') => {
+                    // `\u` with 4 hex digits is ambiguous; `C:\users` is a path.
+                    let mut ahead = chars.clone();
+                    if ahead.next() == Some('u')
+                        && (0..4).all(|_| ahead.next().is_some_and(|h| h.is_ascii_hexdigit()))
+                    {
+                        return None;
+                    }
+                    fixed.push('\\');
+                }
+                _ => fixed.push('\\'),
+            }
+        }
+    }
+    let value = serde_json::from_str(&fixed).ok()?;
+    Some((fixed, value))
 }
 
 /// The envelope arrived intact but a call's arguments string was not JSON.
@@ -475,5 +518,45 @@ mod argument_retry_tests {
         for (args, extra) in [(r#"["a"]"#, json!({})), (r#"{"other":1}"#, json!({})), (r#"{"path":"a"}"#, json!({"tool_choice":"none"}))] {
             assert_ne!(reason(args, extra), INVALID_ARGUMENT_JSON, "{args}");
         }
+    }
+
+    #[test]
+    fn stray_backslashes_in_arguments_are_repaired() {
+        // Captured from codex/gpt-6.2-sol: a grep regex escaped only once.
+        let raw = r#"{"command":"grep -E ' \.\.\. FAILED|runner_gate\(' log","timeout_seconds":60}"#;
+        assert!(serde_json::from_str::<Value>(raw).is_err());
+        let (fixed, value) = parse_arguments(raw).unwrap();
+        assert_eq!(value["command"], r#"grep -E ' \.\.\. FAILED|runner_gate\(' log"#);
+        assert_eq!(serde_json::from_str::<Value>(&fixed).unwrap(), value);
+        // Valid JSON passes through untouched on the fast path.
+        let (same, v) = parse_arguments(r#"{"a":"x\ny\\.\u0041\""}"#).unwrap();
+        assert_eq!(same, r#"{"a":"x\ny\\.\u0041\""}"#);
+        assert_eq!(v["a"], "x\ny\\.A\"");
+        // Unambiguous escapes (`\"`, `\\`) alongside stray backslashes and non-hex `\u` repair cleanly.
+        let (repaired, v) = parse_arguments(r#"{"a":"echo \"a\\nb\" && grep '\.'\\","b":"C:\users\x"}"#).unwrap();
+        assert_eq!(repaired, r#"{"a":"echo \"a\\nb\" && grep '\\.'\\","b":"C:\\users\\x"}"#);
+        assert_eq!(v["a"], r#"echo "a\nb" && grep '\.'\"#);
+        assert_eq!(v["b"], r#"C:\users\x"#);
+        // Ambiguous single-backslash escapes alongside a stray backslash stay on the retry path.
+        for ambiguous in [
+            r#"{"path":"C:\new\Users"}"#,
+            r#"{"path":"C:\temp\Users"}"#,
+            r#"{"path":"C:\Users\alice\file.txt"}"#,
+            r#"{"command":"grep -E '\bfoo\.bar'"}"#,
+            r#"{"command":"sed 's/a\.b\/c/d/'"}"#,
+            r#"{"a":"x\u0041\."}"#,
+            r#"{"a":"x\r\."}"#,
+        ] {
+            assert!(parse_arguments(ambiguous).is_none(), "{ambiguous}");
+        }
+        // Damage other than a stray backslash is still unparseable.
+        assert!(parse_arguments(r#"{"a":"say "hi" \."}"#).is_none());
+        assert!(parse_arguments(r#"{"a":"\"#).is_none());
+        // A repaired call still goes through the tool's schema.
+        let body = json!({"tools":[{"type":"function","function":{"name":"write","parameters":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}}}]});
+        let message = translate(&body, &json!({"content":"","tool_calls":[{"name":"write","arguments":r#"{"path":"C:\Users\a"}"#}]})).unwrap();
+        let args: Value = serde_json::from_str(message["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["path"], r#"C:\Users\a"#);
+        assert_ne!(reason(r#"{"other":"C:\Users\a"}"#, json!({})), INVALID_ARGUMENT_JSON);
     }
 }
