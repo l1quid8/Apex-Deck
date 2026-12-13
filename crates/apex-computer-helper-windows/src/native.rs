@@ -161,13 +161,18 @@ fn prompt(a: &App, g: &Grants) -> bool {
     } else {
         "read, screenshot and control"
     };
-    let msg=format!("Allow Apex Deck to {scope} this app for this turn?\n\n{}\nProcess {}\n\nRequested by {}\nThread {}\n\nInput can move your pointer and type in the foreground window.",clean(&a.path),a.pid,clean(&g.requester),clean(&g.thread));
+    let note = if g.read_only {
+        "This allows reading only."
+    } else {
+        "Approval may bring this app forward. Input can move your pointer and type in the foreground window."
+    };
+    let msg=format!("Allow Apex Deck to {scope} this app for this turn?\n\n{}\nProcess {}\n\nRequested by {}\nThread {}\n\n{note}",clean(&a.path),a.pid,clean(&g.requester),clean(&g.thread));
     let buf: Vec<_> = msg.encode_utf16().chain(Some(0)).collect();
     unsafe {
         MessageBoxW(
             null_mut(),
             buf.as_ptr(),
-            windows_sys::w!("Apex Deck • Computer Use"),
+            windows_sys::w!("Apex Deck Computer Use"),
             MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_TOPMOST,
         ) == IDYES
     }
@@ -184,10 +189,27 @@ fn attach(args: &Value, g: &mut Grants) -> Res<()> {
         .find(|&w| pid(w as HWND) == p)
         .ok_or("app_not_running")? as HWND;
     let a = app(p).ok_or("app_unavailable")?;
-    if g.approved.get(&p) != Some(&a) && !prompt(&a, g) {
+    let newly_granted = g.approved.get(&p) != Some(&a);
+    if newly_granted && !prompt(&a, g) {
         return Err("app_denied".into());
     }
     check(&a, h)?;
+    // Only an explicit approval can bring a single unambiguous target forward.
+    if newly_granted
+        && !g.read_only
+        && windows()
+            .into_iter()
+            .filter(|&w| pid(w as HWND) == p)
+            .eq([h as usize])
+    {
+        check(&a, h)?;
+        unsafe {
+            if IsIconic(h) != 0 {
+                ShowWindowAsync(h, SW_RESTORE);
+            }
+            SetForegroundWindow(h);
+        }
+    }
     g.approved.insert(p, a.clone());
     g.active = Some(a);
     Ok(())
@@ -433,7 +455,10 @@ impl Observation {
             || unsafe { GetForegroundWindow() } != h
             || unsafe { IsIconic(h) } != 0
         {
-            return Err("foreground_window_required".into());
+            return Err(
+                "foreground_window_required: focus the approved app, then refresh the snapshot"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -694,7 +719,7 @@ pub fn call(name: &str, args: &Value, g: &mut Grants) -> Res<Value> {
         for w in ws {
             let h = w as HWND;
             check(a, h)?;
-            rows.push(json!({"windowID":format!("w-{w}"),"title":title(h),"focused":unsafe{GetForegroundWindow()==h},"minimized":unsafe{IsIconic(h)!=0}}));
+            rows.push(json!({"window_id":format!("w-{w}"),"title":title(h),"focused":unsafe{GetForegroundWindow()==h},"minimized":unsafe{IsIconic(h)!=0}}));
             check(a, h)?;
         }
         return Ok(text(json!(rows)));
