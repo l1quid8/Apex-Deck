@@ -506,7 +506,7 @@ pub(crate) fn bwrap_args(
 }
 
 /// A private Antigravity run cannot rotate the authoritative VPS login.
-fn antigravity_auth_document(input: &[u8], now: u64) -> Result<Vec<u8>, ParticipantError> {
+pub(crate) fn antigravity_auth_document(input: &[u8], now: u64) -> Result<Vec<u8>, ParticipantError> {
     let doc:serde_json::Value=serde_json::from_slice(input).map_err(|_|failed("invalid Antigravity sign-in"))?;
     let token=&doc["token"];
     let expiry=crate::grok_usage::expiry_unix(&token["expiry"]);

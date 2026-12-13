@@ -190,25 +190,37 @@ pub fn chat_profile_ok(config: &ParticipantConfig, path: Option<&str>) -> Result
     }
 }
 
+/// Whether an executable named `name` is present in `path` (or `PATH` when `None`).
+pub(crate) fn has_executable_on_path(name: &str, path: Option<&str>) -> bool {
+    let search = path
+        .map(str::to_owned)
+        .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
+    #[cfg(windows)]
+    {
+        executable::on_path(name, &search)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::split_paths(&search).any(|dir| {
+            let Ok(metadata) = std::fs::metadata(dir.join(name)) else { return false; };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                metadata.is_file()
+            }
+        })
+    }
+}
+
 /// Preflight the verified tool-free curator path, including its actual executable.
 /// Gemini's normal `agy` route cannot provide this isolation.
 pub fn curator_profile_ok(config: &ParticipantConfig, path: Option<&str>) -> Result<(), String> {
     if matches!(config.backend, Backend::Agent { tool: AgentTool::Gemini, .. }) {
-        let search = path
-            .map(str::to_owned)
-            .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
-        #[cfg(windows)]
-        let available = executable::on_path("gemini", &search);
-        #[cfg(not(windows))]
-        let available = std::env::split_paths(&search).any(|dir| {
-            let Ok(metadata) = std::fs::metadata(dir.join("gemini")) else { return false; };
-            #[cfg(unix)] {
-                use std::os::unix::fs::PermissionsExt;
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            }
-            #[cfg(not(unix))] { metadata.is_file() }
-        });
-        if !available {
+        if !has_executable_on_path("gemini", path) {
             return Err("The tool-free Gemini CLI (`gemini`) is unavailable; `agy` cannot be used for this turn.".into());
         }
     }
@@ -228,34 +240,148 @@ pub fn participant_for_room(
     }
 }
 
+/// Whether `config` is a preferred primary `/compact` summarizer on this host.
+/// Non-media text API and verified tool-free agent profiles are preferred ahead
+/// of media profiles, custom CLIs, and `agy`-only Gemini on jailed Linux, while
+/// all room participants remain available as fallbacks.
+pub fn summarizer_preferred(config: &ParticipantConfig, path: Option<&str>, chat_room: bool) -> bool {
+    if config.media.is_some() {
+        return false;
+    }
+    if chat_room {
+        return chat_profile_ok(config, path).is_ok();
+    }
+    #[cfg(unix)]
+    if linux_jail::should_jail(Access::Read) {
+        return curator_profile_ok(config, path).is_ok();
+    }
+    let _ = path;
+    true
+}
+
+/// Ordered `/compact` execution routes for one participant. On a jailed Linux
+/// host, subscription agents try the person's own login first (including strict
+/// tool-free `agy` when standalone `gemini` isn't installed or fails), then fall
+/// back to Deck's jailed login if one is saved for that provider. API profiles
+/// always run tool-free without media generation.
+pub fn summarizer_attempts(
+    mut config: ParticipantConfig,
+    context: &BuildContext,
+    chat_room: bool,
+) -> Vec<Arc<dyn Participant>> {
+    config.access = Access::Read;
+    match &config.backend {
+        Backend::OpenAiCompatible { .. } => {
+            config.media = None;
+            vec![Arc::new(OpenAiCompatParticipant::new(config))]
+        }
+        Backend::Scripted { .. } => vec![Arc::new(ScriptedParticipant::from_config(config))],
+        Backend::Agent { tool, .. } => {
+            let tool = *tool;
+            #[cfg(unix)]
+            if linux_jail::should_jail(Access::Read) {
+                let path = context.path.as_deref();
+                if chat_room {
+                    return if curator_profile_ok(&config, path).is_ok() {
+                        vec![tool_free(config, context, false, true)]
+                    } else {
+                        vec![participant_for_room(RoomKind::Chat, config, context)]
+                    };
+                }
+                let mut attempts: Vec<Arc<dyn Participant>> = Vec::new();
+                let mut text_config = config.clone();
+                text_config.media = None;
+                let has_agy = tool == AgentTool::Gemini && has_executable_on_path("agy", path);
+                if curator_profile_ok(&text_config, path).is_ok() {
+                    attempts.push(tool_free(text_config.clone(), context, false, true));
+                    if has_agy {
+                        attempts.push(tool_free_agy(text_config.clone(), context));
+                    }
+                } else if has_agy {
+                    attempts.push(tool_free_agy(text_config.clone(), context));
+                }
+                let deck_login = context
+                    .data_dir
+                    .as_deref()
+                    .is_some_and(|dir| linux_jail::home::has_deck_login(dir, tool));
+                if attempts.is_empty() || deck_login {
+                    attempts.push(build_without_tools(text_config, context));
+                }
+                return attempts;
+            }
+            let _ = tool;
+            if chat_room {
+                vec![participant_for_room(RoomKind::Chat, config, context)]
+            } else {
+                config.media = None;
+                vec![build_without_tools(config, context)]
+            }
+        }
+        Backend::Cli { .. } => {
+            if chat_room {
+                vec![participant_for_room(RoomKind::Chat, config, context)]
+            } else {
+                vec![build_without_tools(config, context)]
+            }
+        }
+    }
+}
+
 /// The participant that writes a `/compact` summary. Where a read-only turn
 /// would run in the Linux jail, which signs in only with Deck's own logins,
 /// the summary instead runs tool-free with the person's own provider login,
 /// as on a Mac. Everywhere else, and for profiles without a verified
-/// tool-free mode (a custom command, Gemini without the `gemini` CLI, a media
-/// profile), it keeps the previous build: talk-only for a chat room, the
-/// read-only build without tools for a work room.
+/// tool-free mode (a custom command, Gemini without `gemini` or `agy`), it
+/// keeps the previous build: talk-only for a chat room, the read-only build
+/// without tools for a work room.
 pub fn summarizer(config: ParticipantConfig, context: &BuildContext, chat_room: bool) -> Arc<dyn Participant> {
-    if summarizer_uses_own_login(&config, context.path.as_deref()) {
-        tool_free(config, context, false, true)
-    } else if chat_room {
-        participant_for_room(RoomKind::Chat, config, context)
-    } else {
-        build_without_tools(config, context)
-    }
+    summarizer_attempts(config, context, chat_room)
+        .into_iter()
+        .next()
+        .expect("summarizer_attempts always yields at least one route")
 }
 
 /// Whether `summarizer` takes the own-login route on this host.
+#[cfg(test)]
 fn summarizer_uses_own_login(config: &ParticipantConfig, path: Option<&str>) -> bool {
     #[cfg(unix)]
     {
-        linux_jail::should_jail(Access::Read) && curator_profile_ok(config, path).is_ok()
+        if !linux_jail::should_jail(Access::Read) {
+            return false;
+        }
+        if curator_profile_ok(config, path).is_ok() {
+            return true;
+        }
+        config.media.is_none()
+            && matches!(config.backend, Backend::Agent { tool: AgentTool::Gemini, .. })
+            && has_executable_on_path("agy", path)
     }
     #[cfg(not(unix))]
     {
         let _ = (config, path);
         false
     }
+}
+
+fn tool_free_agy(mut config: ParticipantConfig, context: &BuildContext) -> Arc<dyn Participant> {
+    config.access = Access::Read;
+    config.media = None;
+    let chat_context = BuildContext {
+        live_sessions: false,
+        watchdog_managed: false,
+        codex_hook: None,
+        cwd: None,
+        path: context.path.clone(),
+        temp: context.temp.clone(),
+        process_registry: context.process_registry.clone(),
+        cargo_target_dir: None,
+        media_dir: None,
+        attachment_roots: Vec::new(),
+        deck: None,
+        data_dir: context.data_dir.clone(),
+        observed_addrs: context.observed_addrs.clone(),
+    };
+    Arc::new(CliParticipant::new(config).with_context(&chat_context).with_own_login_agy())
 }
 
 fn tool_free(mut config: ParticipantConfig, context: &BuildContext, live_sessions: bool, own_login: bool) -> Arc<dyn Participant> {
@@ -585,39 +711,91 @@ mod summarizer_route_tests {
     use super::*;
     #[test]
     fn only_a_jailed_host_moves_compact_to_the_own_login() {
+        use std::os::unix::fs::PermissionsExt;
         let _held = linux_jail::TEST_LOCK.lock().unwrap();
         struct Reset;
         impl Drop for Reset { fn drop(&mut self) { linux_jail::set_forced_for_test(false); } }
         let _reset = Reset;
-        let empty = std::env::temp_dir().join(format!("summarizer-route-{}", std::process::id()));
-        std::fs::create_dir_all(&empty).unwrap();
-        let path = empty.to_str().unwrap();
+        let root = std::env::temp_dir().join(format!("summarizer-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let empty = root.join("empty");
+        let agy_dir = root.join("agy-only");
+        let both_dir = root.join("both");
+        let data = root.join("data");
+        for d in [&empty, &agy_dir, &both_dir, &data] { std::fs::create_dir_all(d).unwrap(); }
+        let make_exec = |p: std::path::PathBuf| {
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        make_exec(agy_dir.join("agy"));
+        make_exec(both_dir.join("agy"));
+        make_exec(both_dir.join("gemini"));
+
+        let empty_path = empty.to_str().unwrap();
+        let agy_path = agy_dir.to_str().unwrap();
         let profile = |backend: serde_json::Value| -> ParticipantConfig {
             serde_json::from_value(serde_json::json!({"id":"s","display_name":"S","backend":backend,"access":"read"})).unwrap()
         };
         let claude = profile(serde_json::json!({"kind":"agent","tool":"claude_code"}));
         let codex = profile(serde_json::json!({"kind":"agent","tool":"codex"}));
         let gemini = profile(serde_json::json!({"kind":"agent","tool":"gemini"}));
-        let mut media = claude.clone();
+        let api = profile(serde_json::json!({"kind":"open_ai_compatible","base_url":"https://api.example/v1","model":"gpt-5"}));
+        let mut media = api.clone();
         media.media = Some(apex_core::MediaSettings::default());
+        let custom_cli = profile(serde_json::json!({"kind":"cli","program":"my-cli","args":[]}));
+
         // A Mac, Windows or unjailed Linux host keeps the previous build,
         // whose own CLI login renews itself.
         linux_jail::set_forced_for_test(false);
         if !linux_jail::should_jail(Access::Read) {
-            assert!(!summarizer_uses_own_login(&claude, Some(path)));
+            assert!(!summarizer_uses_own_login(&claude, Some(empty_path)));
             assert!(!summarizer_uses_own_login(&codex, None));
+            assert!(summarizer_preferred(&api, Some(empty_path), false));
+            assert!(summarizer_preferred(&gemini, Some(agy_path), false));
+            assert!(!summarizer_preferred(&media, Some(empty_path), false));
         }
+
         // Where the jail applies, the summary uses the person's own login.
         linux_jail::set_forced_for_test(true);
-        assert!(summarizer_uses_own_login(&claude, Some(path)));
-        // Codex takes the isolated sandbox route wherever bubblewrap is installed.
+        assert!(summarizer_uses_own_login(&claude, Some(empty_path)));
+        assert!(summarizer_uses_own_login(&api, Some(empty_path)));
+        assert!(summarizer_preferred(&claude, Some(empty_path), false));
+        assert!(summarizer_preferred(&api, Some(empty_path), false));
+        assert!(!summarizer_preferred(&media, Some(empty_path), false));
+        assert!(!summarizer_preferred(&custom_cli, Some(empty_path), false));
         if gateway_sandbox::isolation_available(None).is_ok() {
             assert!(summarizer_uses_own_login(&codex, None));
         }
-        // Without a verified tool-free mode, it stays on the jailed build.
-        assert!(!summarizer_uses_own_login(&gemini, Some(path)), "agy-only Gemini");
-        assert!(!summarizer_uses_own_login(&media, Some(path)), "media profile");
-        std::fs::remove_dir_all(empty).unwrap();
+        // Gemini with neither `gemini` nor `agy` stays on the jailed build.
+        assert!(!summarizer_uses_own_login(&gemini, Some(empty_path)), "no gemini or agy");
+        // Gemini with `agy` only takes the strict tool-free own-login route,
+        // while staying behind verified curator profiles in multi-agent rooms.
+        assert!(summarizer_uses_own_login(&gemini, Some(agy_path)), "agy-only Gemini");
+        assert!(!summarizer_preferred(&gemini, Some(agy_path), false));
+        assert!(!summarizer_uses_own_login(&media, Some(empty_path)), "media profile");
+
+        // `summarizer_attempts` adds Deck's jailed login as a fallback only
+        // when Deck has a saved login for that provider.
+        let ctx_no_deck = BuildContext { path: Some(agy_path.into()), data_dir: Some(data.clone()), ..Default::default() };
+        assert_eq!(summarizer_attempts(claude.clone(), &ctx_no_deck, false).len(), 1);
+        assert_eq!(summarizer_attempts(gemini.clone(), &ctx_no_deck, false).len(), 1);
+        assert_eq!(summarizer_attempts(api.clone(), &ctx_no_deck, false).len(), 1);
+        // With both `gemini` and `agy` (and `bwrap` on PATH), `gemini` tries first and `agy` is the fallback.
+        if let Some(bwrap) = gateway_sandbox::find_bwrap(None) {
+            let with_bwrap = std::env::join_paths([both_dir.as_path(), bwrap.parent().unwrap()])
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let ctx_both = BuildContext { path: Some(with_bwrap), data_dir: Some(data.clone()), ..Default::default() };
+            assert_eq!(summarizer_attempts(gemini.clone(), &ctx_both, false).len(), 2);
+        }
+        // Saving Deck's Claude login enables the jailed fallback attempt.
+        let deck_claude = linux_jail::home::login_home(&data, "claude").join(".claude/.credentials.json");
+        std::fs::create_dir_all(deck_claude.parent().unwrap()).unwrap();
+        std::fs::write(&deck_claude, "{}").unwrap();
+        assert_eq!(summarizer_attempts(claude.clone(), &ctx_no_deck, false).len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

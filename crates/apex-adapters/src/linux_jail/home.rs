@@ -52,6 +52,21 @@ pub fn login_home(data_dir: &Path, provider: &str) -> PathBuf {
     data_dir.join("logins").join(provider)
 }
 
+/// Whether Deck has its own saved login file for `tool` under `data_dir`.
+pub fn has_deck_login(data_dir: &Path, tool: AgentTool) -> bool {
+    match tool {
+        AgentTool::ClaudeCode => login_home(data_dir, "claude").join(".claude/.credentials.json").is_file(),
+        AgentTool::Codex => login_home(data_dir, "codex").join(".codex/auth.json").is_file(),
+        AgentTool::Gemini => {
+            let home = login_home(data_dir, "gemini");
+            home.join(".gemini/oauth_creds.json").is_file()
+                || home.join(".gemini/antigravity-cli/antigravity-oauth-token").is_file()
+        }
+        AgentTool::Grok => login_home(data_dir, "grok").join(".grok/auth.json").is_file(),
+        AgentTool::Muse => login_home(data_dir, "muse").join(".config/muse/auth.json").is_file(),
+    }
+}
+
 /// The values Deck itself set for this bot.
 #[derive(Debug, Clone)]
 pub struct HomeValues {
@@ -392,6 +407,12 @@ pub fn prepare(data_dir: &Path, room: &str, bot: &str, backend: &Backend, values
         }
         Some(AgentTool::Gemini) => {
             access_only(&tree, &login("gemini").join(".gemini/oauth_creds.json"), ".gemini/oauth_creds.json", |bytes| gemini_access(bytes, now()))?;
+            access_only(
+                &tree,
+                &login("gemini").join(".gemini/antigravity-cli/antigravity-oauth-token"),
+                ".gemini/antigravity-cli/antigravity-oauth-token",
+                |bytes| crate::gateway_sandbox::antigravity_auth_document(bytes, now()),
+            )?;
             gemini_files(&tree, &login("gemini"), values, &mut home)?;
         }
         Some(AgentTool::Grok) => {
@@ -776,5 +797,22 @@ mod tests {
         let f = fixture();
         let home = prepare(&f.data, "room", "bot", &Backend::Scripted { lines: Vec::new() }, &f.values).unwrap();
         assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn antigravity_login_stages_access_only_and_reports_has_deck_login() {
+        let f = fixture();
+        assert!(!has_deck_login(&f.data, AgentTool::Gemini));
+        let token_path = f.data.join("logins/gemini/.gemini/antigravity-cli/antigravity-oauth-token");
+        put(&token_path, &json!({
+            "token": {"access_token": "agy-access", "refresh_token": "agy-refresh", "expiry": now() + 3600},
+            "auth_method": "oauth",
+            "id_token_email": "me@example.com"
+        }));
+        assert!(has_deck_login(&f.data, AgentTool::Gemini));
+        let home = f.prepare(AgentTool::Gemini);
+        let staged = std::fs::read_to_string(home.path().join(".gemini/antigravity-cli/antigravity-oauth-token")).unwrap();
+        assert!(staged.contains("agy-access"));
+        assert!(!staged.contains("agy-refresh"));
     }
 }

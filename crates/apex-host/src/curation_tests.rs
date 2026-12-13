@@ -607,3 +607,68 @@ fn curate_refusal_names_an_available_alternative_without_starting_a_turn() {
     h.shutdown(); drop(h); drop(rt);
     let _ = std::fs::remove_dir_all(data);
 }
+
+#[test]
+fn compact_falls_back_across_all_providers_when_primary_fails() {
+    // 1. Failing CLI/subscription primary falls back to a working backup participant.
+    let (h, rt, data) = fixture("compact-fallback-cli-to-backup", false);
+    h.room_close("r".into());
+    let mut saved = h.store.room("r").unwrap().unwrap();
+    saved.snapshot.participants[0].backend = apex_core::Backend::Cli {
+        program: "/nonexistent/apex-compact-missing-cli".into(),
+        args: vec![],
+    };
+    let backup = apex_core::testing::ScriptedParticipant::new("backup", &["Compacted by backup."]);
+    saved.snapshot.participants.push(apex_core::Participant::config(&backup).clone());
+    h.store.save_room("r", &saved).unwrap();
+    h.room_open("r".into(), vec![], RoomOptions::default(), None, true).unwrap();
+    rt.block_on(h.room_compact("r".into())).unwrap();
+    let after = h.store.room("r").unwrap().unwrap();
+    assert_eq!(after.snapshot.compaction.as_ref().unwrap().summary, "Compacted by backup.");
+    h.shutdown(); drop(h); drop(rt);
+    let _ = std::fs::remove_dir_all(data);
+
+    // 2. Failing API primary (missing API key) falls back to a working subscription/scripted participant.
+    let (h, rt, data) = fixture("compact-fallback-api-to-backup", false);
+    h.room_close("r".into());
+    let mut saved = h.store.room("r").unwrap().unwrap();
+    saved.snapshot.participants[0].backend = apex_core::Backend::OpenAiCompatible {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "gpt-test".into(),
+        api_key_env: Some("APEX_TEST_MISSING_COMPACT_API_KEY_99999".into()),
+    };
+    let backup = apex_core::testing::ScriptedParticipant::new("sub", &["Compacted after API failure."]);
+    saved.snapshot.participants.push(apex_core::Participant::config(&backup).clone());
+    h.store.save_room("r", &saved).unwrap();
+    h.room_open("r".into(), vec![], RoomOptions::default(), None, true).unwrap();
+    rt.block_on(h.room_compact("r".into())).unwrap();
+    let after = h.store.room("r").unwrap().unwrap();
+    assert_eq!(after.snapshot.compaction.as_ref().unwrap().summary, "Compacted after API failure.");
+    h.shutdown(); drop(h); drop(rt);
+    let _ = std::fs::remove_dir_all(data);
+
+    // 3. When every participant fails, compact reports each participant's failure.
+    let (h, rt, data) = fixture("compact-fallback-all-fail", false);
+    h.room_close("r".into());
+    let mut saved = h.store.room("r").unwrap().unwrap();
+    saved.snapshot.participants[0].display_name = "Broken API".into();
+    saved.snapshot.participants[0].backend = apex_core::Backend::OpenAiCompatible {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "gpt-test".into(),
+        api_key_env: Some("APEX_TEST_MISSING_COMPACT_API_KEY_99999".into()),
+    };
+    let mut second = saved.snapshot.participants[0].clone();
+    second.id = ParticipantId::new("second");
+    second.display_name = "Broken CLI".into();
+    second.backend = apex_core::Backend::Cli {
+        program: "/nonexistent/apex-compact-missing-cli".into(),
+        args: vec![],
+    };
+    saved.snapshot.participants.push(second);
+    h.store.save_room("r", &saved).unwrap();
+    h.room_open("r".into(), vec![], RoomOptions::default(), None, true).unwrap();
+    let error = rt.block_on(h.room_compact("r".into())).unwrap_err();
+    assert!(error.contains("Broken API") && error.contains("Broken CLI"), "{error}");
+    h.shutdown(); drop(h); drop(rt);
+    let _ = std::fs::remove_dir_all(data);
+}

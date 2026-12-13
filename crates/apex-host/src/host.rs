@@ -3461,14 +3461,68 @@ impl Host {
             let room = self.room(&id)?;
             let mut room = room.lock().await;
             self.require_idle(&id)?;
-            let mut config = room.summarizer().ok_or("add a participant before compacting")?;
-            // Writing a summary needs no edits or commands. Talk-only chat
-            // rooms still run inside their isolated empty directory. Where
-            // Linux would jail this read-only turn with Deck's separate login,
-            // it runs tool-free with the person's own login, as on a Mac.
-            config.access = Access::Read;
-            let summarizer = apex_adapters::summarizer(config, &context, room.kind().is_chat());
-            room.compact(summarizer.as_ref(), &|event| self.room_event(&id, event)).await?;
+            let candidates = room.summarizers();
+            if candidates.is_empty() {
+                return Err("add a participant before compacting".into());
+            }
+            if !room.has_uncompacted() {
+                return Err("there is nothing new to summarize".into());
+            }
+            let chat_room = room.kind().is_chat();
+            // Prefer non-media text API and verified tool-free agents first,
+            // keeping the rest of the room as automatic fallbacks across all
+            // subscription and API providers.
+            let (preferred, fallback): (Vec<_>, Vec<_>) = candidates
+                .into_iter()
+                .partition(|c| apex_adapters::summarizer_preferred(c, context.path.as_deref(), chat_room));
+            let ordered: Vec<_> = preferred.into_iter().chain(fallback).collect();
+            let mut failures: Vec<(String, String)> = Vec::new();
+            let mut done = false;
+            for mut config in ordered {
+                config.access = Access::Read;
+                let attempts = apex_adapters::summarizer_attempts(config.clone(), &context, chat_room);
+                let mut primary_error: Option<String> = None;
+                for summarizer in attempts {
+                    match room
+                        .compact(summarizer.as_ref(), &|event| self.room_event(&id, event))
+                        .await
+                    {
+                        Ok(()) => {
+                            done = true;
+                            break;
+                        }
+                        Err(error) => {
+                            if error.starts_with("worker cleanup incomplete:") {
+                                return Err(error);
+                            }
+                            if primary_error.is_none() {
+                                primary_error = Some(error);
+                            }
+                        }
+                    }
+                }
+                if done {
+                    break;
+                }
+                if let Some(error) = primary_error {
+                    eprintln!(
+                        "[apex-deck] /compact with {} failed: {}; trying next participant if available",
+                        config.display_name, error
+                    );
+                    failures.push((config.display_name.clone(), error));
+                }
+            }
+            if !done {
+                if failures.len() == 1 {
+                    return Err(failures.into_iter().next().unwrap().1);
+                }
+                let detail = failures
+                    .into_iter()
+                    .map(|(name, err)| format!("{name}: {err}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(format!("Could not compact with any participant. {detail}"));
+            }
         }
         self.save_room(&id).await
     }
