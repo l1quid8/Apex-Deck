@@ -38,6 +38,10 @@ import { FinanceNetWorthPage, FinanceSpendingPage, formatChange, formatOwed } fr
 import { FinanceTxAvatar } from "./FinanceTxAvatar";
 import { FinanceBankAvatar } from "./FinanceBankAvatar";
 import { nativeBankSignIn, type BankSignInOpener } from "./bankSignIn";
+import {
+  completeInAppBankLink,
+  IN_APP_UNLINKED_NOTICE,
+} from "../financeLink";
 
 export interface FinanceHostLink {
   id: string;
@@ -118,6 +122,9 @@ interface PendingHostedLink {
   hostId: string;
   token: string;
   url: string | null;
+  itemCount: number;
+  slotsUsed: number;
+  itemIds: string[];
 }
 
 interface MacBrowserBaseline {
@@ -249,6 +256,7 @@ export function PhoneFinance({
   page: controlledPage,
   onPageChange,
   nowMs: fixedNowMs,
+  linkPollDelaysMs,
 }: {
   hosts: PhoneHost[];
   links?: FinanceHostLink[];
@@ -264,6 +272,8 @@ export function PhoneFinance({
   onPageChange?: (page: FinancePage) => void;
   /** A fixed clock for tests. */
   nowMs?: number;
+  /** Custom completion retry delays for tests. */
+  linkPollDelaysMs?: { completed?: readonly number[]; cancelled?: readonly number[] };
 }) {
   const liveNowMs = useNowMs();
   const nowMs = fixedNowMs ?? liveNowMs;
@@ -315,6 +325,13 @@ export function PhoneFinance({
 
   const activeHostId = activeHost?.machine.id ?? "";
   const backend = activeHost?.backend ?? null;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setPendingHosted((cur) => (cur && cur.hostId !== activeHostId ? null : cur));
@@ -384,6 +401,20 @@ export function PhoneFinance({
       window.removeEventListener("focus", onVisible);
     };
   }, [pendingHosted, checkPendingHostedLink]);
+
+  // Clear Safari waiting card automatically if the daemon watcher rescues the bank in the background.
+  useEffect(() => {
+    if (!pendingHosted || !snapshot || pendingHosted.hostId !== activeHostId) return;
+    const addedNewBank =
+      snapshot.items.length > pendingHosted.itemCount ||
+      snapshot.lifetimeSlotsUsed > pendingHosted.slotsUsed ||
+      snapshot.items.some((i) => !pendingHosted.itemIds.includes(i.itemId));
+    if (addedNewBank) {
+      const knownIds = pendingHosted.itemIds;
+      setPendingHosted(null);
+      setNotice({ text: linkCompletedNotice(snapshot.items, knownIds) });
+    }
+  }, [activeHostId, pendingHosted, snapshot]);
 
   // Clear Mac browser waiting banner automatically only once a new bank connection arrives.
   useEffect(() => {
@@ -478,25 +509,29 @@ export function PhoneFinance({
       }
       const safeHostedUrl = safeHostedLinkHref(session.hostedLinkUrl);
       if (openSheet && safeHostedUrl && session.linkToken && backend.financeLinkComplete) {
-        // In-app sheet: no Safari waiting card and no focus polling, so nothing else
-        // races this one check of the token. Plaid also returns here when the person
-        // exits, and a dismissed sheet may have finished just before: the Mac decides.
+        // In-app sheet: Plaid returns here both when sign-in finishes and when the person
+        // exits, and OAuth banks like Chase may lag slightly or finish outside the sheet.
+        // Retry briefly right after closing while the Mac daemon keeps watching in the background.
         const outcome = await openSheet(safeHostedUrl);
         if (outcome === "busy") return;
-        try {
-          const reply = await withFinanceTimeout(
-            backend.financeLinkComplete(session.linkToken),
-            activeName,
-            rpcTimeoutMs,
-          );
+        const linkComplete = backend.financeLinkComplete;
+        const { reply, lastError } = await completeInAppBankLink({
+          complete: (token) => withFinanceTimeout(linkComplete(token), activeName, rpcTimeoutMs),
+          linkToken: session.linkToken,
+          outcome,
+          delaysMs: outcome === "completed" ? linkPollDelaysMs?.completed : linkPollDelaysMs?.cancelled,
+          shouldStop: () => !mountedRef.current,
+        });
+        if (!mountedRef.current) return;
+        if (reply) {
           updateFinanceCache(backend, reply.snapshot);
-          if (reply.completed) {
-            setNotice({ text: linkCompletedNotice(reply.snapshot.items, baselineIds) });
-          } else if (outcome === "completed") {
-            setNotice({ text: "Bank sign-in closed before a bank was linked." });
-          }
-        } catch (err) {
-          if (outcome === "completed") throw err;
+        }
+        if (reply?.completed) {
+          setNotice({ text: linkCompletedNotice(reply.snapshot.items, baselineIds) });
+        } else if (lastError != null) {
+          if (outcome === "completed") throw lastError;
+        } else if (outcome === "completed") {
+          setNotice({ text: IN_APP_UNLINKED_NOTICE });
         }
         return;
       }
@@ -505,6 +540,9 @@ export function PhoneFinance({
           hostId: activeHost.machine.id,
           token: session.linkToken,
           url: safeHostedUrl,
+          itemCount: snapshot?.items.length ?? 0,
+          slotsUsed: snapshot?.lifetimeSlotsUsed ?? 0,
+          itemIds: baselineIds,
         });
         window.open(safeHostedUrl, "_blank", "noopener,noreferrer");
         return;

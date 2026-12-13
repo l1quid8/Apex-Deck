@@ -27,7 +27,67 @@ import {
   usageTileSummary,
 } from '../src/moreDataStore.ts';
 import { bankInitials, financeTxAvatarKind, institutionLogoDataUrl, merchantInitials, merchantLogoUrl } from '../src/financeMerchant.ts';
+import { completeInAppBankLink } from '../src/financeLink.ts';
 import { FINANCE_SHOW_BALANCES_KEY, loadFinanceShowBalances, saveFinanceShowBalances } from '../src/phone/financePrivacy.ts';
+
+test('completeInAppBankLink retries Plaid lag and transient reconnect errors on both completed and cancelled outcomes', async () => {
+  const snap = { configured: true, items: [] };
+  const slept = [];
+  const sleep = async (ms) => { slept.push(ms); };
+
+  // Completed outcome: attempt 1 throws (WebSocket waking up), attempt 2 lags (completed=false), attempt 3 succeeds.
+  let calls = 0;
+  const recovered = await completeInAppBankLink({
+    complete: async () => {
+      calls += 1;
+      if (calls === 1) throw new Error('socket closed');
+      if (calls === 2) return { completed: false, snapshot: snap };
+      return { completed: true, snapshot: snap };
+    },
+    linkToken: 'lt-chase',
+    outcome: 'completed',
+    delaysMs: [0, 10, 20, 30],
+    sleep,
+  });
+  assert.equal(calls, 3);
+  assert.deepEqual(slept, [10, 20]);
+  assert.equal(recovered.reply?.completed, true);
+  assert.equal(recovered.lastError, null);
+
+  // Cancelled outcome (e.g. Chase App-to-App OAuth finished in Safari while sheet was dismissed):
+  // still retries and succeeds on attempt 2.
+  let cancelCalls = 0;
+  const cancelRecovered = await completeInAppBankLink({
+    complete: async () => {
+      cancelCalls += 1;
+      if (cancelCalls === 1) throw new Error('reconnecting');
+      return { completed: true, snapshot: snap };
+    },
+    linkToken: 'lt-chase-2',
+    outcome: 'cancelled',
+    delaysMs: [0, 15],
+    sleep: async () => {},
+  });
+  assert.equal(cancelCalls, 2);
+  assert.equal(cancelRecovered.reply?.completed, true);
+  assert.equal(cancelRecovered.lastError, null);
+
+  // Unmounted / stopped early does not keep polling.
+  let stopCalls = 0;
+  const stopped = await completeInAppBankLink({
+    complete: async () => {
+      stopCalls += 1;
+      return { completed: false, snapshot: snap };
+    },
+    linkToken: 'lt-stop',
+    outcome: 'completed',
+    delaysMs: [0, 10, 20],
+    sleep: async () => {},
+    shouldStop: () => stopCalls >= 1,
+  });
+  assert.equal(stopCalls, 1);
+  assert.equal(stopped.reply?.completed, false);
+});
 
 test('finance balance visibility defaults hidden, never writes on load, and remembers explicit choices', () => {
   const store = new Map();
@@ -455,6 +515,9 @@ const uiFixture = `<div id="root"></div><script type="module">
       },
       financeLinkComplete: async (linkToken) => {
         window.events.push({ kind: 'linkComplete', linkToken });
+        if (typeof window.linkCompleteImpl === 'function') {
+          return await window.linkCompleteImpl(linkToken, financeState);
+        }
         return { completed: false, snapshot: financeState };
       },
       financeSync: async () => {
@@ -522,6 +585,7 @@ const uiFixture = `<div id="root"></div><script type="module">
               nowMs: FIN_NOW,
               slowHintMs: 40,
               rpcTimeoutMs: 180,
+              linkPollDelaysMs: { completed: [0, 10, 10], cancelled: [0, 10] },
               onAskAgent: (hostId, draft) => window.agentDrafts.push({ hostId, draft }),
               getBankSignIn: () => window.sheetImpl ?? null,
             }),
@@ -950,9 +1014,10 @@ async function uiScenario(url) {
       { title: 'Dining Card ••8899', kind: 'logo', hidden: 'true', box: [36, 36], img: ['', true, 'contain', '3px'] },
     ]);
 
-    // In-app sheet (BankSignInPlugin) via Link a bank sheet: asks for in-app return, checks once, no Safari card
+    // In-app sheet (BankSignInPlugin) via Link a bank sheet: asks for in-app return, retries completion lag, no Safari card
     await run(() => {
       window.events.length = 0;
+      window.linkCompleteImpl = null;
       window.sheetImpl = async (url) => { window.events.push({ kind: 'sheet', url }); return 'completed'; };
       document.querySelector('[aria-label="Link a bank"]').click();
     });
@@ -965,21 +1030,40 @@ async function uiScenario(url) {
         { kind: 'linkBegin', hostBrowser: false, inAppReturn: true },
         { kind: 'sheet', url: 'https://secure.plaid.com/link/hosted-test-session' },
         { kind: 'linkComplete', linkToken: 'link-hosted-token-xyz' },
+        { kind: 'linkComplete', linkToken: 'link-hosted-token-xyz' },
+        { kind: 'linkComplete', linkToken: 'link-hosted-token-xyz' },
       ],
     );
     assert.equal(await run(() => !!document.querySelector('a.ph-fin-safari-link')), false, 'no Safari waiting card for the sheet');
 
-    // Dismissing the sheet checks silently: no notice
+    // Dismissing the sheet retries briefly and stays silent when no bank was linked
     await run(() => {
       window.events.length = 0;
+      window.linkCompleteImpl = null;
       window.sheetImpl = async () => 'cancelled';
       document.querySelector('[aria-label="Link a bank"]').click();
     });
     await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('Sign in on this iPhone'), 'Link sheet open for cancel test');
     await run(() => [...document.querySelectorAll('.ph-sheet .ph-srow')].find((b) => b.innerText.includes('Sign in on this iPhone')).click());
-    await wait(() => window.events.some((e) => e.kind === 'linkComplete'), 'cancelled sheet still checked once');
+    await wait(() => window.events.filter((e) => e.kind === 'linkComplete').length === 2, 'cancelled sheet checked twice');
     await wait(() => !document.body.innerText.includes('Bank sign-in closed before'), 'cancel shows no notice');
-    await run(() => { window.sheetImpl = null; window.events.length = 0; });
+
+    // Dismissing the sheet after an App-to-App OAuth hop still links when retry #2 succeeds after a reconnect error
+    await run(() => {
+      window.events.length = 0;
+      let attempts = 0;
+      window.sheetImpl = async () => 'cancelled';
+      window.linkCompleteImpl = async (_token, snap) => {
+        attempts += 1;
+        if (attempts === 1) throw new Error('reconnecting');
+        return { completed: true, snapshot: snap };
+      };
+      document.querySelector('[aria-label="Link a bank"]').click();
+    });
+    await wait(() => document.querySelector('.ph-sheet')?.innerText.includes('Sign in on this iPhone'), 'Link sheet open for cancel-recovery test');
+    await run(() => [...document.querySelectorAll('.ph-sheet .ph-srow')].find((b) => b.innerText.includes('Sign in on this iPhone')).click());
+    await wait(() => document.body.innerText.includes('Bank linked and synced.'), 'cancelled sheet recovers bank after transient reconnect error');
+    await run(() => { window.sheetImpl = null; window.linkCompleteImpl = null; window.events.length = 0; });
 
     // Hosted Link fallback renders explicit <a href> tap-to-open Safari link in pending card
     await run(() => {

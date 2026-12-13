@@ -13,6 +13,7 @@ import { forgetModels, rememberedModels } from "./modelMemory";
 import { isWindows, showInFileManagerLabel } from "./paths";
 import { LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
 import { withFinanceTimeout } from "./moreDataStore.ts";
+import { completeInAppBankLink, IN_APP_UNLINKED_NOTICE } from "./financeLink";
 import { providerEnabled } from "./providers";
 import { CALL_VOICES, DEFAULT_META_MODEL, DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_VOICE, META_MODELS, REALTIME_MODELS, REALTIME_VOICES, defaultVoiceOf, readVoiceSettings, realtimeVoiceLabel } from "./voice/settings";
 import { VoiceSampleButton } from "./voice/VoiceSampleButton";
@@ -718,6 +719,13 @@ export function PlaidSettingsCard({ backend, highlight }: { backend: Backend; hi
     catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
   };
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const openInApp = typeof window !== "undefined" ? window.apexDeck?.shell.openBankSignIn : undefined;
   const inApp = !!openInApp && typeof backend.financeLinkComplete === "function";
   const openLink = async () => {
@@ -730,12 +738,21 @@ export function PlaidSettingsCard({ backend, highlight }: { backend: Backend; hi
           const { outcome } = await openInApp(session.hostedLinkUrl);
           if (outcome === "busy") return; // the open sign-in window was brought forward
           // Plaid also returns here when the person exits Link, and a closed window may
-          // have finished just before: the daemon's answer decides, never the window.
-          try {
-            const reply = await withFinanceTimeout(backend.financeLinkComplete(session.linkToken), "this Mac");
-            setSnap(reply.snapshot);
-          } catch (e) {
-            if (outcome === "completed") throw e;
+          // have finished just before: retry briefly while the daemon also watches in the background.
+          const linkComplete = backend.financeLinkComplete;
+          const { reply, lastError } = await completeInAppBankLink({
+            complete: (token) => withFinanceTimeout(linkComplete(token), "this Mac"),
+            linkToken: session.linkToken,
+            outcome,
+            shouldStop: () => !mountedRef.current,
+          });
+          if (!mountedRef.current) return;
+          if (reply) setSnap(reply.snapshot);
+          if (reply?.completed) return;
+          if (lastError != null) {
+            if (outcome === "completed") throw lastError;
+          } else if (outcome === "completed") {
+            setError(IN_APP_UNLINKED_NOTICE);
           }
           return;
         }
