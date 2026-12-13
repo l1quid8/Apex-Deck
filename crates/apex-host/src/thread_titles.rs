@@ -476,9 +476,18 @@ pub(crate) fn apply_instant_title(
     if host.assistant_tasks.execution(room_id).ok().flatten().is_some() {
         return None;
     }
-    // A Work thread's name can live only in the desktop layout, with no
-    // catalog title yet. That name is the person's; never overwrite it.
-    if host.thread_title(room_id).is_some_and(|shown| !is_placeholder_title(&shown)) {
+    // Only a name the host itself wrote may veto naming here. A Work thread's
+    // name can also live in the desktop layout's `session.json`, and desktop
+    // writes its own preview there before the first message; trusting that
+    // pane title would block auto-naming on desktop only. The commit check
+    // below still protects a real catalog title, managed or not.
+    if host
+        .store
+        .chat_meta(room_id)
+        .ok()
+        .flatten()
+        .is_some_and(|meta| meta.title_managed || !is_placeholder_title(&meta.title))
+    {
         return None;
     }
     let instant_title = fallback_title(&message.text)?;
