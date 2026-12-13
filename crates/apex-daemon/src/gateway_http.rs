@@ -577,6 +577,13 @@ pub struct OpenAiModelEntry {
     pub context_length: Option<u64>,
 }
 
+/// Whether the CLI the Gemini gateway runs is installed: the standalone
+/// `gemini`, or `agy` when the isolated Antigravity route is configured. Uses
+/// the shared lookup so Windows npm shims (`gemini.cmd`) count.
+fn gemini_installed(backend: &Backend, path: &str) -> bool {
+    apex_host::agents::on_path("gemini", path) || (gemini::configured(backend) && apex_host::agents::on_path("agy", path))
+}
+
 /// Installed/configured only; no successful upstream completion is implied.
 pub fn provider_readiness(data: &Path) -> Value {
     let agents = apex_host::agents::detect();
@@ -585,8 +592,7 @@ pub fn provider_readiness(data: &Path) -> Value {
         let backend = Backend::Agent { tool, model: None };
         let isolation = gateway_isolation_error(&backend);
         let installed = if tool == AgentTool::Gemini {
-            let path = apex_host::agents::login_path().unwrap_or_default();
-            std::env::split_paths(&path).any(|p| p.join("gemini").is_file() || (gemini::configured(&backend) && p.join("agy").is_file()))
+            gemini_installed(&backend, &apex_host::agents::search_path())
         } else { agents.iter().any(|a| a.key == key && a.found) };
         rows.push(json!({ "id": key, "name": key, "kind": "Subscription CLI", "available": installed && isolation.is_none(),
             "detail": isolation.unwrap_or_else(|| if installed { "Installed; login and completion not checked.".into() } else { "Not installed.".into() }) }));
@@ -643,7 +649,7 @@ pub async fn build_models_catalog(state: &GatewayHttpState, key: &GatewayKey) ->
             // Antigravity's already-running service with its own MCP config.
             if tool == AgentTool::Gemini {
                 let path = state.login_path.clone().unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
-                if !std::env::split_paths(&path).any(|p| p.join("gemini").is_file() || (gemini::configured(&Backend::Agent { tool, model: None }) && p.join("agy").is_file())) { continue; }
+                if !gemini_installed(&Backend::Agent { tool, model: None }, &path) { continue; }
             }
             let reported = reported_models(tool, state.login_path.as_deref()).await;
             if is_found(detect_key) || !reported.is_empty() {

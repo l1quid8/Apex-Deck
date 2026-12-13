@@ -113,11 +113,88 @@ fn probe_with_shell(shell: &str, programs: &[&str]) -> Option<Vec<String>> {
     )
 }
 
-/// The PATH the user's own terminal has, read once from their login shell.
-/// `None` if the shell could not be asked; callers then keep the app's PATH.
+/// The PATH the user's own terminal has, read once. On macOS and Linux it
+/// comes from their login shell. Windows has no login shell to ask, so it is
+/// the app's own PATH followed by the saved machine and user PATH (what a new
+/// terminal gets) and npm's global folder. `None` if it could not be read;
+/// callers then keep the app's PATH.
 pub fn login_path() -> Option<String> {
     static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| read_login_path(&user_shell())).clone()
+    CACHE
+        .get_or_init(|| {
+            #[cfg(windows)]
+            {
+                Some(windows_path::read())
+            }
+            #[cfg(not(windows))]
+            {
+                read_login_path(&user_shell())
+            }
+        })
+        .clone()
+}
+
+/// The PATH to search for installed tools: the login PATH when known, else the app's own.
+pub fn search_path() -> String {
+    login_path().unwrap_or_else(|| std::env::var("PATH").unwrap_or_default())
+}
+
+/// Windows keeps the PATH a new terminal gets in the registry. A daemon
+/// started by Task Scheduler, or before a tool was installed, can have an
+/// older PATH without the npm folder where `claude.cmd` and `codex.cmd` live.
+mod windows_path {
+    /// Each folder once (ignoring case and a trailing slash), in the order given.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn merged(parts: &[Option<&str>]) -> String {
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<&str> = Vec::new();
+        for part in parts.iter().flatten() {
+            for dir in part.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+                if seen.insert(dir.trim_end_matches(['\\', '/']).to_lowercase()) {
+                    out.push(dir);
+                }
+            }
+        }
+        out.join(";")
+    }
+
+    #[cfg(windows)]
+    pub(super) fn read() -> String {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        let process = std::env::var("PATH").ok();
+        let machine = registry_path(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment");
+        let user = registry_path(HKEY_CURRENT_USER, "Environment");
+        let npm = std::env::var_os("APPDATA")
+            .filter(|d| !d.is_empty())
+            .map(|d| std::path::Path::new(&d).join("npm").to_string_lossy().into_owned());
+        merged(&[process.as_deref(), machine.as_deref(), user.as_deref(), npm.as_deref()])
+    }
+
+    /// The `Path` value under `key`, with `%VARIABLES%` expanded.
+    #[cfg(windows)]
+    fn registry_path(root: windows_sys::Win32::System::Registry::HKEY, key: &str) -> Option<String> {
+        use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let (key, name) = (wide(key), wide("Path"));
+        let mut buffer: Vec<u16> = vec![0; 4096];
+        for _ in 0..4 {
+            let mut bytes = (buffer.len() * 2) as u32;
+            // RRF_RT_REG_SZ without RRF_NOEXPAND also accepts REG_EXPAND_SZ and expands it.
+            let status = unsafe {
+                RegGetValueW(root, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buffer.as_mut_ptr().cast(), &mut bytes)
+            };
+            if status == ERROR_SUCCESS {
+                let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+                return Some(String::from_utf16_lossy(&buffer[..len]));
+            }
+            if status != ERROR_MORE_DATA {
+                return None;
+            }
+            buffer.resize((bytes as usize).div_ceil(2) + 1, 0);
+        }
+        None
+    }
 }
 
 fn read_login_path(shell: &str) -> Option<String> {
@@ -181,7 +258,8 @@ fn sign_in_missing(tool: AgentTool, home: &Path, env: impl Fn(&str) -> bool) -> 
 pub fn detect() -> Vec<AgentInfo> {
     let programs: Vec<&str> = KNOWN_AGENTS.iter().flat_map(|a| a.candidates.iter().copied()).collect();
     let from_shell = probe_with_shell(&user_shell(), &programs).unwrap_or_default();
-    let path = std::env::var("PATH").unwrap_or_default();
+    // Windows has no login shell to probe, so search its saved PATH instead.
+    let path = if cfg!(windows) { search_path() } else { std::env::var("PATH").unwrap_or_default() };
 
     detected_from(&from_shell,&path)
 }
@@ -218,6 +296,21 @@ pub fn launch_command(program: Option<&str>) -> (String, Vec<String>) {
             (shell, vec!["-l".to_string(), "-i".to_string(), "-c".to_string(), program.to_string()])
         }
         Some(program) => (program.to_string(), vec![]),
+    }
+}
+
+#[cfg(test)]
+mod windows_path_tests {
+    #[test]
+    fn windows_path_keeps_order_and_adds_saved_folders_once() {
+        let merged = super::windows_path::merged(&[
+            Some(r"C:\Windows;C:\Tools\"),
+            Some(r"c:\windows;C:\Program Files\nodejs"),
+            None,
+            Some(r"C:\Users\me\AppData\Roaming\npm;;C:\tools"),
+            Some(r"C:\Users\me\AppData\Roaming\npm"),
+        ]);
+        assert_eq!(merged, r"C:\Windows;C:\Tools\;C:\Program Files\nodejs;C:\Users\me\AppData\Roaming\npm");
     }
 }
 
