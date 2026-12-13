@@ -44,6 +44,7 @@ export function windowsBuilderConfig(base, identity, nightly, output, include) {
   config.nsis.artifactName = nightly.asset;
   config.buildVersion = installerFileVersion(nightly.buildNumber);
   config.win.extraResources = [
+    { from: 'target/release/apex-computer-helper-windows.exe', to: 'bin/apex-computer-helper-windows.exe' },
     { from: 'target/release/apex-daemon.exe', to: `bin/${identity.WINDOWS_DAEMON}` },
     { from: 'target/release/apex-provenance.exe', to: `bin/${identity.WINDOWS_HELPER}` },
   ];

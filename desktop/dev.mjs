@@ -1,6 +1,6 @@
 // `npm run desktop:dev`: the Vite dev server, and Electron pointed at it.
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import electron from 'electron';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,9 @@ import { developmentDataDir, developmentHostDataDir } from './sidecar.mjs';
 import { electronApp, ensureVerifiableSignature } from './devElectronSignature.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+if (process.platform === 'win32') {
+  execFileSync('cargo', ['build', '-p', 'apex-computer-helper-windows'], { cwd: repo, stdio: 'inherit' });
+}
 const server = await createServer();
 await server.listen();
 const url = server.resolvedUrls.local[0];
@@ -25,12 +28,18 @@ const attachLive = process.env.APEX_DECK_USE_LIVE_DAEMON === '1' || Boolean(expl
 env.APEX_DECK_DATA_DIR = attachLive
   ? (explicitDataDir || developmentDataDir(repo, env))
   : developmentHostDataDir(developmentDataDir(repo, env));
-// On macOS, default `npm run desktop:dev` uses the separate unprivileged Dev-HMR
+// On macOS and Windows, default `npm run desktop:dev` uses the separate unprivileged Dev-HMR
 // store and debug-only `apex-daemon-dev` backend, leaving Stable, Nightly, and
 // the protected Dev Test store untouched.
 const hmrBin = devTest.hmrDaemon(repo);
-if (process.platform === 'darwin' && fs.existsSync(hmrBin) &&
-    (!attachLive || explicitDataDir === devTest.hmrFolder)) {
+const useHmr = !attachLive || explicitDataDir === devTest.hmrFolder;
+if (process.platform === 'win32' && useHmr) {
+  devTest.prepareWindowsHmr();
+  if (!devTest.hmrSelected({ platform: process.platform, packaged: false, dataDir: devTest.hmrFolder, binary: hmrBin, repo })) {
+    throw new Error('Dev-HMR requires the isolated test store and local debug daemon.');
+  }
+}
+if (['darwin', 'win32'].includes(process.platform) && fs.existsSync(hmrBin) && useHmr) {
   env.APEX_DECK_DATA_DIR = devTest.hmrFolder;
   env.APEX_DAEMON_BIN = hmrBin;
 } else if (process.platform === 'darwin' && fs.existsSync(devTest.daemon) &&

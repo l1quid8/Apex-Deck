@@ -38,6 +38,7 @@ export function releaseBuildCommands() {
   return [
     ['cargo', ['build', '--release', '-p', 'apex-daemon', '--features', 'remote']],
     ['cargo', ['build', '--release', '-p', 'apex-provenance']],
+    ['cargo', ['build', '--release', '-p', 'apex-computer-helper-windows']],
   ];
 }
 
@@ -108,7 +109,7 @@ async function checkUnpacked(unpacked, nightly) {
       (nightly && (stamp.commit !== nightly.commit || stamp.buildNumber !== nightly.buildNumber))) {
     throw new Error('Unpacked app version/channel/build differs from the requested installer');
   }
-  for (const file of [`${channel.PRODUCT}.exe`, `resources/bin/${channel.WINDOWS_DAEMON}`, `resources/bin/${channel.WINDOWS_HELPER}`]) {
+  for (const file of ['resources/bin/apex-computer-helper-windows.exe', `${channel.PRODUCT}.exe`, `resources/bin/${channel.WINDOWS_DAEMON}`, `resources/bin/${channel.WINDOWS_HELPER}`]) {
     if (!existsSync(resolve(unpacked, file))) throw new Error(`Missing ${channel.name} program: ${file}`);
   }
 }

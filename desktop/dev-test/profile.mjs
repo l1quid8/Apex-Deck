@@ -8,8 +8,27 @@ export const folder = path.join(os.homedir(), 'Library/Application Support/Apex 
 
 // Separate unprivileged Dev HMR store and debug-only backend binary.
 // Never shares the protected Dev folder, Stable, Nightly, or the provenance broker.
-export const hmrFolder = path.join(os.homedir(), 'Library/Application Support/Apex Deck Test Data/Dev-HMR');
-export const hmrDaemon = (repo) => path.join(repo, 'target', 'debug', 'apex-daemon-dev');
+const support = process.platform === 'win32'
+  ? (process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'))
+  : path.join(os.homedir(), 'Library/Application Support');
+export const hmrFolder = path.join(support, 'Apex Deck Test Data', 'Dev-HMR');
+export const hmrDaemon = (repo, platform = process.platform) =>
+  path.join(repo, 'target', 'debug', platform === 'win32' ? 'apex-daemon-dev.exe' : 'apex-daemon-dev');
+
+// Validate each existing ancestor before creating either child. Recursive
+// mkdir would follow a pre-existing junction into a different profile.
+export function prepareWindowsHmr(dir = hmrFolder) {
+  const parent = path.dirname(dir);
+  for (const part of [path.dirname(parent), parent, dir]) {
+    if (part === parent || part === dir) {
+      try { fs.mkdirSync(part); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+    }
+    const entry = fs.lstatSync(part);
+    if (!entry.isDirectory() || entry.isSymbolicLink() || fs.realpathSync(part) !== part) {
+      throw new Error('Dev-HMR requires real directories without junctions');
+    }
+  }
+}
 
 export const hmrBlockedCommands = new Set([
   'provenance_execute',
@@ -34,13 +53,15 @@ export function hmrSelected({
   binary,
   repo,
   expectedFolder = hmrFolder,
-  expectedBinary = repo ? hmrDaemon(repo) : undefined,
+  expectedBinary = repo ? hmrDaemon(repo, platform) : undefined,
   files = fs,
 }) {
-  if (platform !== 'darwin' || packaged || typeof dataDir !== 'string' || typeof binary !== 'string' || typeof expectedBinary !== 'string') {
+  if (!['darwin', 'win32'].includes(platform) || packaged || typeof dataDir !== 'string' || typeof binary !== 'string' || typeof expectedBinary !== 'string') {
     return false;
   }
   try {
+    if (platform === 'win32' && (dataDir !== expectedFolder || binary !== expectedBinary ||
+        files.realpathSync(expectedBinary) !== expectedBinary)) return false;
     if (files.lstatSync(expectedFolder).isSymbolicLink()) return false;
     if (files.lstatSync(expectedBinary).isSymbolicLink()) return false;
     const canonicalExpectedFolder = files.realpathSync(expectedFolder);
