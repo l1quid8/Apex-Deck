@@ -294,7 +294,7 @@ impl CliParticipant {
     /// The program and arguments for this participant's backend, and how
     /// to read what it prints.
     fn command_line(&self) -> Result<(String, Vec<String>, OutputFormat), ParticipantError> {
-        if self.mcp_disabled && self.isolation.is_none() && !self.own_login_agy() && (self.tools_disabled && !matches!(self.config.backend, Backend::Agent { tool: AgentTool::ClaudeCode, .. }) || !matches!(self.config.backend, Backend::Agent { tool: AgentTool::ClaudeCode | AgentTool::Codex, .. })) {
+        if self.mcp_disabled && self.isolation.is_none() && (self.tools_disabled && !matches!(self.config.backend, Backend::Agent { tool: AgentTool::ClaudeCode, .. }) || !matches!(self.config.backend, Backend::Agent { tool: AgentTool::ClaudeCode | AgentTool::Codex, .. })) {
             return Err(ParticipantError::Failed("This CLI has no verified MCP isolation; gateway turn refused.".into()));
         }
         match &self.config.backend {
@@ -1305,11 +1305,12 @@ impl Participant for CliParticipant {
             };
             return scoped.respond_with_approvals(request, on_progress, approver).await;
         }
-        if self.mcp_disabled && self.isolation.is_none() && !self.own_login_agy() && (self.tools_disabled && !matches!(self.config.backend, Backend::Agent { tool: AgentTool::ClaudeCode, .. }) || !matches!(self.config.backend, Backend::Agent { tool: AgentTool::ClaudeCode | AgentTool::Codex, .. })) {
+        if self.mcp_disabled && self.isolation.is_none() && (self.tools_disabled && !matches!(self.config.backend, Backend::Agent { tool: AgentTool::ClaudeCode, .. }) || !matches!(self.config.backend, Backend::Agent { tool: AgentTool::ClaudeCode | AgentTool::Codex, .. })) {
             let backend = self.config.backend.clone();
             let path = self.path.clone();
+            let prefer_agy = self.own_login_agy();
             // Credential lookup may wait on Keychain; keep it off the async worker.
-            let isolation = tokio::task::spawn_blocking(move || crate::gateway_sandbox::Isolation::new_with_path(&backend, path.as_deref()))
+            let isolation = tokio::task::spawn_blocking(move || crate::gateway_sandbox::Isolation::new_with_path_for_agy(&backend, path.as_deref(), prefer_agy))
                 .await.map_err(|_| ParticipantError::Failed("Gateway isolation setup failed".into()))??
                 .with_computer(self.computer.as_ref().filter(|_| self.computer_on()).map(|turn| turn.relay.clone()));
             let isolation = std::sync::Arc::new(isolation);
@@ -2128,7 +2129,8 @@ mod gateway_linux_regression {
         assert!(hint.contains("apex") && hint.contains("/login") && !hint.contains("codex login"), "{hint}");
         assert!(summarizer.sign_in_hint("codex", "401 Unauthorized").unwrap().contains("codex login"));
 
-        // Own-login agy summary skips the jail and runs strict deny-all flags.
+        // Own-login agy summary skips the workspace jail, requires private Isolation
+        // (never inheriting host HOME/MCP config), and runs strict deny-all flags.
         let dir = std::env::temp_dir().join(format!("apex-cli-agy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2138,14 +2140,23 @@ mod gateway_linux_regression {
         std::fs::set_permissions(&agy_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let gemini: ParticipantConfig = serde_json::from_value(serde_json::json!({"id":"g","display_name":"G","backend":{"kind":"agent","tool":"gemini","model":"gemini-3"},"access":"read"})).unwrap();
         let ctx = BuildContext { path: Some(dir.to_string_lossy().into_owned()), ..Default::default() };
-        let agy_sum = CliParticipant::new(gemini).with_context(&ctx).with_own_login_agy();
+        let mut agy_sum = CliParticipant::new(gemini).with_context(&ctx).with_own_login_agy();
         assert!(!agy_sum.jailed());
         assert!(agy_sum.own_login_agy());
-        let (program, args, format) = agy_sum.command_line().unwrap();
-        assert_eq!(program, "agy");
-        assert_eq!(format, OutputFormat::AntigravityStream);
-        assert!(args.iter().any(|a| a == "--disable-slash-commands"));
-        assert!(args.iter().any(|a| a.contains("\"toolPermission\":\"strict\"") && a.contains("read_file(*)")));
+        assert!(
+            agy_sum.command_line().is_err(),
+            "own-login agy must refuse to run without private Isolation"
+        );
+        if crate::gateway_sandbox::isolation_available(None).is_ok() {
+            agy_sum.isolation = Some(std::sync::Arc::new(
+                crate::gateway_sandbox::Isolation::new(&Backend::Scripted { lines: vec![] }).unwrap(),
+            ));
+            let (program, args, format) = agy_sum.command_line().unwrap();
+            assert_eq!(program, "agy");
+            assert_eq!(format, OutputFormat::AntigravityStream);
+            assert!(args.iter().any(|a| a == "--disable-slash-commands"));
+            assert!(args.iter().any(|a| a.contains("\"toolPermission\":\"strict\"") && a.contains("read_file(*)")));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[tokio::test]

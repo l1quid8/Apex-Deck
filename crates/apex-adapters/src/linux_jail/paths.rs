@@ -234,6 +234,64 @@ pub fn check_read(path: &Path, protected: &[PathBuf], mounts: &Mounts) -> Result
     if protected.iter().any(|item| touches(&real, &resolved(item), mounts)) { Err(Refused(real)) } else { Ok(real) }
 }
 
+/// Checks whether a canonicalized file path is safe to bind read-only into
+/// `/.apex/bin/` for a jailed launch. Files outside all protected folders pass
+/// immediately. Files inside a protected folder are refused unless they pass
+/// every strictly protected root (including `data_dir`, `.config`, `.ssh`,
+/// `.gnupg`, `.aws`, `.claude`, `.codex`, `.gemini`, `.muse`, and `jail_bwrap`)
+/// AND live strictly within the real mount subtree of one of the known
+/// user-installed CLI locations (`~/.local/bin`, `~/.local/share/claude/versions`,
+/// `~/.grok/downloads`).
+pub fn check_bindable_file(
+    canonical: &Path,
+    home: &Path,
+    data_dir: &Path,
+    protected: &[PathBuf],
+    mounts: &Mounts,
+) -> Result<(), Refused> {
+    if crate::gateway_sandbox::jail_bwrap().as_deref() == Some(canonical) {
+        return Err(Refused(canonical.to_path_buf()));
+    }
+    if check_read(canonical, protected, mounts).is_ok() {
+        return Ok(());
+    }
+    let local_root = resolved(&home.join(".local"));
+    let grok_root = resolved(&home.join(".grok"));
+    let mut strict_protected: Vec<PathBuf> = protected
+        .iter()
+        .filter(|item| {
+            let r = resolved(item);
+            r != local_root && r != grok_root
+        })
+        .cloned()
+        .collect();
+    let data_real = resolved(data_dir);
+    if !strict_protected.iter().any(|item| resolved(item) == data_real) {
+        strict_protected.push(data_dir.to_path_buf());
+    }
+    check_read(canonical, &strict_protected, mounts)?;
+
+    let file_place = mounts.place(canonical);
+    let allowed_roots = [
+        home.join(".local/bin"),
+        home.join(".local/share/claude/versions"),
+        home.join(".grok/downloads"),
+    ];
+    let in_allowed_cli_subtree = allowed_roots.iter().any(|root| {
+        let root_real = resolved(root);
+        if canonical == root_real || !canonical.starts_with(&root_real) {
+            return false;
+        }
+        let dir_place = mounts.place(&root_real);
+        file_place.0 == dir_place.0 && file_place.1.starts_with(&dir_place.1)
+    });
+    if in_allowed_cli_subtree {
+        Ok(())
+    } else {
+        Err(Refused(canonical.to_path_buf()))
+    }
+}
+
 /// The protected paths every Linux jail starts from, under the real home.
 pub fn standard_protected(home: &Path, data_dir: &Path) -> Vec<PathBuf> {
     let mut out = vec![data_dir.to_path_buf()];
@@ -543,6 +601,61 @@ mod tests {
         assert_eq!(copy_work(&data, "t1", "bot1"), Some(data.join("bot-copies/t1/bot1/work")));
         for (thread, bot) in [("", "bot1"), ("t1", ""), ("..", "bot1"), ("t1", "../keys"), ("t1/x", "bot1"), ("t1", "/abs")] {
             assert_eq!(copy_work(&data, thread, bot), None, "{thread:?} {bot:?}");
+        }
+    }
+
+    #[test]
+    fn check_bindable_file_allows_only_known_cli_subtrees_and_blocks_bind_mounts() {
+        let home = PathBuf::from("/fake/me");
+        let data = home.join(".local/share/apex");
+        let protected = standard_protected(&home, &data);
+        let mounts = table(&[
+            // Bind-mount of Deck data dir under an unrelated PATH folder
+            "30 22 8:2 /me/.local/share/apex /fake/tools/bin/from-data rw - ext4 /dev/sda2 rw",
+            // Bind-mount of ~/.ssh under an unrelated PATH folder
+            "31 22 8:2 /me/.ssh /fake/tools/bin/from-ssh rw - ext4 /dev/sda2 rw",
+            // Bind-mount of ~/.local/share/secrets into ~/.local/bin
+            "32 22 8:2 /me/.local/share/secrets /fake/me/.local/bin/secret-mnt rw - ext4 /dev/sda2 rw",
+            // Bind-mount of ~/.grok/auth.json into ~/.grok/downloads
+            "33 22 8:2 /me/.grok/auth.json /fake/me/.grok/downloads/auth-mnt rw - ext4 /dev/sda2 rw",
+        ]);
+
+        // Clean PATH binaries and known CLI install locations pass
+        for allowed in [
+            PathBuf::from("/fake/tools/bin/mycli"),
+            home.join(".local/bin/agy"),
+            home.join(".local/share/claude/versions/2.1.331"),
+            home.join(".grok/downloads/grok-1.0"),
+        ] {
+            assert!(
+                check_bindable_file(&allowed, &home, &data, &protected, &mounts).is_ok(),
+                "expected allowed: {allowed:?}"
+            );
+        }
+
+        // Bind mounts of protected paths or non-CLI subtrees are refused
+        for refused in [
+            PathBuf::from("/fake/tools/bin/from-data/keys"),
+            PathBuf::from("/fake/tools/bin/from-ssh/id_rsa"),
+            home.join(".local/bin/secret-mnt/tool"),
+            home.join(".grok/downloads/auth-mnt"),
+            // Protected dirs outside the three allowed subtrees are refused
+            data.join("keys"),
+            home.join(".local/share/other/tool"),
+            home.join(".grok/auth.json"),
+            home.join(".config/muse/auth.json"),
+            home.join(".claude/credentials"),
+            home.join(".codex/auth.json"),
+            home.join(".gemini/oauth_creds.json"),
+            home.join(".muse/token"),
+            home.join(".ssh/key"),
+            home.join(".gnupg/secring"),
+            home.join(".aws/credentials"),
+        ] {
+            assert!(
+                check_bindable_file(&refused, &home, &data, &protected, &mounts).is_err(),
+                "expected refused: {refused:?}"
+            );
         }
     }
 

@@ -354,18 +354,15 @@ fn plain_file_name(path: &Path) -> Option<std::ffi::OsString> {
         .then(|| name.to_os_string())
 }
 
-fn check_bindable_file(canonical: &Path, home: &Path, data_dir_real: &Path, require_exec: bool) -> Result<(), JailError> {
-    if crate::gateway_sandbox::jail_bwrap().as_deref() == Some(canonical) {
-        return Err(JailError::Refused(paths::Refused(canonical.to_path_buf())));
-    }
-    if canonical.starts_with(data_dir_real) {
-        return Err(JailError::Refused(paths::Refused(canonical.to_path_buf())));
-    }
-    for secret in [".ssh", ".gnupg", ".aws"] {
-        if canonical.starts_with(paths::resolved(&home.join(secret))) {
-            return Err(JailError::Refused(paths::Refused(canonical.to_path_buf())));
-        }
-    }
+fn check_bindable_file(
+    canonical: &Path,
+    home: &Path,
+    data_dir: &Path,
+    protected: &[PathBuf],
+    mounts: &paths::Mounts,
+    require_exec: bool,
+) -> Result<(), JailError> {
+    paths::check_bindable_file(canonical, home, data_dir, protected, mounts)?;
     if require_exec {
         if !is_executable_file(canonical) {
             return Err(JailError::Refused(paths::Refused(canonical.to_path_buf())));
@@ -414,8 +411,7 @@ fn bind_program_if_needed(
     if covered(found) && covered(canonical) {
         return Ok(program.to_path_buf());
     }
-    let data_dir_real = paths::resolved(data_dir);
-    check_bindable_file(canonical, home, &data_dir_real, true)?;
+    check_bindable_file(canonical, home, data_dir, protected, mounts, true)?;
     let name = plain_file_name(program)
         .or_else(|| plain_file_name(canonical))
         .ok_or_else(|| JailError::Refused(paths::Refused(canonical.clone())))?;
@@ -431,7 +427,7 @@ fn bind_program_if_needed(
                     && version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
                 {
                     if let Ok(version_real) = version_path.canonicalize() {
-                        check_bindable_file(&version_real, home, &data_dir_real, false)?;
+                        check_bindable_file(&version_real, home, data_dir, protected, mounts, false)?;
                         restored.push(Bind {
                             source: version_real,
                             target: bin_dir.join(".muse-version"),
@@ -440,7 +436,7 @@ fn bind_program_if_needed(
                     }
                     let muse_bin = parent.join(format!("muse-bin-{version}"));
                     if let Ok(muse_bin_real) = muse_bin.canonicalize() {
-                        check_bindable_file(&muse_bin_real, home, &data_dir_real, true)?;
+                        check_bindable_file(&muse_bin_real, home, data_dir, protected, mounts, true)?;
                         restored.push(Bind {
                             source: muse_bin_real,
                             target: bin_dir.join(format!("muse-bin-{version}")),
@@ -1021,16 +1017,29 @@ mod tests {
             writable: false,
         }));
 
-        // Symlink pointing into Deck's data_dir or ~/.ssh is refused
+        // Symlinks pointing into Deck's data_dir or any protected config/credential dir are refused
         let secret = data.join("keys.sh");
         make_exec(&secret, "#!/bin/sh\n");
         symlink(&secret, local_bin.join("sneaky-data")).unwrap();
         assert!(build("sneaky-data").is_err());
 
-        let ssh_file = home.join(".ssh/key.sh");
-        make_exec(&ssh_file, "#!/bin/sh\n");
-        symlink(&ssh_file, local_bin.join("sneaky-ssh")).unwrap();
-        assert!(build("sneaky-ssh").is_err());
+        for (dir_name, link_name) in [
+            (".ssh", "sneaky-ssh"),
+            (".config", "sneaky-config"),
+            (".claude", "sneaky-claude"),
+            (".codex", "sneaky-codex"),
+            (".gemini", "sneaky-gemini"),
+            (".muse", "sneaky-muse"),
+            (".grok", "sneaky-grok-auth"),
+            (".local/share/other", "sneaky-local-other"),
+        ] {
+            let dir = home.join(dir_name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let target = dir.join("secret.sh");
+            make_exec(&target, "#!/bin/sh\n");
+            symlink(&target, local_bin.join(link_name)).unwrap();
+            assert!(build(link_name).is_err(), "expected refused: {dir_name}");
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
