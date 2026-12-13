@@ -14,6 +14,32 @@ import {
   hmrAllowed,
 } from '../desktop/dev-test/profile.mjs';
 
+// Windows refuses directory and file symlinks with EPERM unless the account is
+// elevated or Developer Mode is on. A directory junction needs neither, and it
+// still reports itself as a symbolic link to lstat and still resolves through
+// realpath, so it exercises the same rejection path in hmrSelected.
+function linkDirectory(target, link) {
+  try {
+    fs.symlinkSync(target, link, 'dir');
+    return 'dir';
+  } catch (error) {
+    if (process.platform !== 'win32' || error?.code !== 'EPERM') throw error;
+    fs.symlinkSync(target, link, 'junction');
+    return 'junction';
+  }
+}
+
+// Returns false when the platform will not create a file symlink at all.
+function linkFile(target, link) {
+  try {
+    fs.symlinkSync(target, link, 'file');
+    return true;
+  } catch (error) {
+    if (process.platform !== 'win32' || error?.code !== 'EPERM') throw error;
+    return false;
+  }
+}
+
 test('the Dev Test profile cannot be selected for other profiles or a packaged window', () => {
   const dev = { platform: 'darwin', packaged: false, dataDir: folder, binary: daemon };
   for (const change of [{ packaged: true }, { platform: 'linux' }, { dataDir: folder + '-nightly' }, { binary: '/tmp/apex-daemon' }]) {
@@ -69,12 +95,30 @@ test('the unprivileged Dev-HMR profile only selects its exact non-symlink store 
   }
 
   const linkedFolder = path.join(tmp, 'Dev-HMR-link');
-  fs.symlinkSync(otherFolder, linkedFolder);
+  const folderKind = linkDirectory(otherFolder, linkedFolder);
+  assert.equal(fs.lstatSync(linkedFolder).isSymbolicLink(), true, `a ${folderKind} link must still read as a link`);
   assert.equal(hmrSelected({ ...base, dataDir: linkedFolder, expectedFolder: linkedFolder }), false);
 
   const linkedBinary = path.join(tmp, 'apex-daemon-dev-link');
-  fs.symlinkSync(otherBinary, linkedBinary);
-  assert.equal(hmrSelected({ ...base, binary: linkedBinary, expectedBinary: linkedBinary }), false);
+  if (linkFile(otherBinary, linkedBinary)) {
+    assert.equal(hmrSelected({ ...base, binary: linkedBinary, expectedBinary: linkedBinary }), false);
+  } else {
+    // Windows will not create a file symlink without elevation, so drive both
+    // binary rejections through the injectable filesystem rather than skipping.
+    const elsewhereBinary = path.join(tmp, 'elsewhere', 'apex-daemon-dev');
+    for (const { binary, wantBinary, linked } of [
+      // the expected binary path is itself a link
+      { binary: linkedBinary, wantBinary: linkedBinary, linked: linkedBinary },
+      // the binary resolves somewhere other than the expected path
+      { binary: elsewhereBinary, wantBinary: expectedBinary, linked: undefined },
+    ]) {
+      const files = {
+        lstatSync: (target) => ({ isSymbolicLink: () => target === linked }),
+        realpathSync: (target) => (target === binary ? path.join(tmp, 'elsewhere') : target),
+      };
+      assert.equal(hmrSelected({ ...base, binary, expectedBinary: wantBinary, files }), false);
+    }
+  }
 });
 
 test('Dev-HMR admits full local feature suite while blocking broker receipts and backend_stop', () => {
