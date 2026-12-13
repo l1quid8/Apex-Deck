@@ -79,6 +79,12 @@ pub struct GatewayKey {
     pub token_sha256: String,
     /// Allowed backend scopes (`sub`, `api`, `cli`).
     pub scopes: Vec<KeyScope>,
+    /// API providers this key may use under the `api` scope, by gateway model
+    /// prefix (`deepseek`, `venice`, or a saved profile id such as
+    /// `venice-sidecar`). Empty means every provider, which is how keys
+    /// issued before this field existed behave.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_providers: Vec<String>,
     /// Legacy field retained for on-disk compatibility. The HTTP gateway
     /// ignores it: personal MCP servers are never available to clients.
     #[serde(default)]
@@ -125,6 +131,33 @@ impl GatewayKey {
     pub fn has_scope(&self, scope: KeyScope) -> bool {
         self.scopes.contains(&scope)
     }
+
+    /// Whether this key may use the API provider with gateway prefix `provider`.
+    /// Only meaningful together with the `api` scope.
+    pub fn allows_api_provider(&self, provider: &str) -> bool {
+        self.api_providers.is_empty()
+            || self.api_providers.iter().any(|p| p.eq_ignore_ascii_case(provider.trim()))
+    }
+}
+
+/// Trim, lowercase, validate, sort, and dedupe an API provider allowlist.
+pub fn normalize_api_providers(raw: Vec<String>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let id = item.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            continue;
+        }
+        if id.len() > 128 || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+            return Err(format!(
+                "invalid API provider '{id}' (use a model prefix such as deepseek or venice-sidecar)"
+            ));
+        }
+        out.push(id);
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 /// Parameters for issuing a new gateway key.
@@ -138,6 +171,19 @@ pub struct IssueSpec {
     pub max_turns_per_day: Option<u64>,
     #[serde(default)]
     pub max_usd_micros_per_month: Option<u64>,
+    /// See [`GatewayKey::api_providers`]. Empty allows every API provider.
+    #[serde(default)]
+    pub api_providers: Vec<String>,
+}
+
+/// Changes applied by [`GatewayKeys::update`]; `None` leaves a field as is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateSpec {
+    #[serde(default)]
+    pub scopes: Option<Vec<KeyScope>>,
+    /// `Some(vec![])` clears the allowlist, so the key may use every API provider.
+    #[serde(default)]
+    pub api_providers: Option<Vec<String>>,
 }
 
 /// Returned once when a key is newly created.
@@ -156,6 +202,7 @@ pub enum AuthError {
     InvalidToken,
     Revoked,
     ScopeDenied(KeyScope),
+    ProviderDenied(String),
     DailyTurnCapExceeded { limit: u64 },
     MonthlySpendCapExceeded { limit_micros: u64 },
 }
@@ -164,7 +211,7 @@ impl AuthError {
     pub fn status_code(&self) -> u16 {
         match self {
             Self::MissingBearer | Self::InvalidToken | Self::Revoked => 401,
-            Self::ScopeDenied(_) => 403,
+            Self::ScopeDenied(_) | Self::ProviderDenied(_) => 403,
             Self::DailyTurnCapExceeded { .. } | Self::MonthlySpendCapExceeded { .. } => 429,
         }
     }
@@ -172,7 +219,7 @@ impl AuthError {
     pub fn error_type(&self) -> &'static str {
         match self {
             Self::MissingBearer | Self::InvalidToken | Self::Revoked => "invalid_request_error",
-            Self::ScopeDenied(_) => "permission_error",
+            Self::ScopeDenied(_) | Self::ProviderDenied(_) => "permission_error",
             Self::DailyTurnCapExceeded { .. } | Self::MonthlySpendCapExceeded { .. } => {
                 "rate_limit_error"
             }
@@ -189,6 +236,9 @@ impl AuthError {
             Self::ScopeDenied(scope) => format!(
                 "This API key does not have permission for '{}' models.",
                 scope.as_str()
+            ),
+            Self::ProviderDenied(provider) => format!(
+                "This API key does not have permission for the '{provider}' provider."
             ),
             Self::DailyTurnCapExceeded { limit } => {
                 format!("Daily turn limit ({limit} turns/day) exceeded for this API key.")
@@ -291,6 +341,7 @@ impl GatewayKeys {
         }
         scopes.sort();
         scopes.dedup();
+        let api_providers = normalize_api_providers(spec.api_providers)?;
 
         let id = random_hex(6)?; // 12 hex chars
         let secret_hex = random_hex(32)?; // 64 hex chars (256 bits of entropy)
@@ -309,6 +360,7 @@ impl GatewayKeys {
             prefix,
             token_sha256,
             scopes,
+            api_providers,
             allow_mcp: false,
             max_turns_per_day: spec.max_turns_per_day.filter(|&n| n > 0),
             max_usd_micros_per_month: spec.max_usd_micros_per_month.filter(|&n| n > 0),
@@ -340,23 +392,7 @@ impl GatewayKeys {
             return Err("key id cannot be empty".to_string());
         }
         let mut s = self.lock();
-        let target_id = if let Some(k) = s.keys.iter().find(|k| k.id == needle) {
-            Some(k.id.clone())
-        } else {
-            let matches: Vec<String> = s
-                .keys
-                .iter()
-                .filter(|k| k.label == needle || k.id.starts_with(needle))
-                .map(|k| k.id.clone())
-                .collect();
-            if matches.len() == 1 {
-                Some(matches[0].clone())
-            } else {
-                None
-            }
-        };
-
-        let Some(id) = target_id else {
+        let Some(id) = find_key_id(&s, needle) else {
             return Ok(false);
         };
 
@@ -378,6 +414,45 @@ impl GatewayKeys {
 
         let _ = self.revoked_tx.send(id);
         Ok(removed)
+    }
+
+    /// Change a key's scopes and/or API provider allowlist, matched like
+    /// [`Self::revoke`]. The token and usage counters are kept. Returns the
+    /// updated key, or `None` if no single key matched.
+    pub fn update(&self, id_or_label: &str, spec: UpdateSpec) -> Result<Option<GatewayKey>, String> {
+        let needle = id_or_label.trim();
+        if needle.is_empty() {
+            return Err("key id cannot be empty".to_string());
+        }
+        if spec.scopes.is_none() && spec.api_providers.is_none() {
+            return Err("nothing to update".to_string());
+        }
+        let scopes = match spec.scopes {
+            Some(mut scopes) => {
+                if scopes.is_empty() {
+                    return Err("a key needs at least one scope".to_string());
+                }
+                scopes.sort();
+                scopes.dedup();
+                Some(scopes)
+            }
+            None => None,
+        };
+        let api_providers = spec.api_providers.map(normalize_api_providers).transpose()?;
+        let mut s = self.lock();
+        let Some(id) = find_key_id(&s, needle) else {
+            return Ok(None);
+        };
+        let key = s.keys.iter_mut().find(|k| k.id == id).expect("found above");
+        if let Some(scopes) = scopes {
+            key.scopes = scopes;
+        }
+        if let Some(api_providers) = api_providers {
+            key.api_providers = api_providers;
+        }
+        let snapshot = key.redacted();
+        self.save(&s)?;
+        Ok(Some(snapshot))
     }
 
     /// Verify an `Authorization: Bearer <token>` or raw `<token>` against active keys.
@@ -404,8 +479,11 @@ impl GatewayKeys {
         Err(AuthError::InvalidToken)
     }
 
-    /// Check scope and quota caps, then atomically increment the key's turn counter.
-    pub fn reserve_turn(&self, key_id: &str, scope: KeyScope) -> Result<GatewayKey, AuthError> {
+    /// Check scope, API provider allowlist, and quota caps, then atomically
+    /// increment the key's turn counter. `provider` is the gateway prefix of the
+    /// API provider for `api` turns; an `api` turn without one is refused when
+    /// the key has an allowlist.
+    pub fn reserve_turn(&self, key_id: &str, scope: KeyScope, provider: Option<&str>) -> Result<GatewayKey, AuthError> {
         let now = now_unix();
         let mut s = self.lock();
         if s.revoked.contains(key_id) {
@@ -416,6 +494,12 @@ impl GatewayKeys {
         };
         if !key.has_scope(scope) {
             return Err(AuthError::ScopeDenied(scope));
+        }
+        if scope == KeyScope::Api && !key.api_providers.is_empty() {
+            match provider {
+                Some(p) if key.allows_api_provider(p) => {}
+                other => return Err(AuthError::ProviderDenied(other.unwrap_or("unknown").to_string())),
+            }
         }
         refresh_buckets(key, now);
 
@@ -565,6 +649,22 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Resolve an exact key id, or a unique label or id-prefix match.
+fn find_key_id(s: &Store, needle: &str) -> Option<String> {
+    if let Some(k) = s.keys.iter().find(|k| k.id == needle) {
+        return Some(k.id.clone());
+    }
+    let matches: Vec<&GatewayKey> = s
+        .keys
+        .iter()
+        .filter(|k| k.label == needle || k.id.starts_with(needle))
+        .collect();
+    match matches.as_slice() {
+        [only] => Some(only.id.clone()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,6 +693,7 @@ mod tests {
                 allow_mcp: false,
                 max_turns_per_day: Some(2),
                 max_usd_micros_per_month: Some(5_000_000),
+                api_providers: Vec::new(),
             })
             .unwrap();
 
@@ -614,15 +715,15 @@ mod tests {
 
         // Scope check: Cli was not granted.
         assert_eq!(
-            reloaded.reserve_turn(&authed.id, KeyScope::Cli),
+            reloaded.reserve_turn(&authed.id, KeyScope::Cli, None),
             Err(AuthError::ScopeDenied(KeyScope::Cli))
         );
 
         // Turn cap check: 2 turns allowed, 3rd rejected with 429.
-        reloaded.reserve_turn(&authed.id, KeyScope::Sub).unwrap();
-        reloaded.reserve_turn(&authed.id, KeyScope::Sub).unwrap();
+        reloaded.reserve_turn(&authed.id, KeyScope::Sub, None).unwrap();
+        reloaded.reserve_turn(&authed.id, KeyScope::Sub, None).unwrap();
         assert_eq!(
-            reloaded.reserve_turn(&authed.id, KeyScope::Sub),
+            reloaded.reserve_turn(&authed.id, KeyScope::Sub, None),
             Err(AuthError::DailyTurnCapExceeded { limit: 2 })
         );
 
@@ -633,7 +734,7 @@ mod tests {
     fn legacy_keys_cannot_restore_mcp_authority_on_reload() {
         let dir = temp_dir();
         let keys = GatewayKeys::load(&dir).unwrap();
-        let issued = keys.issue(IssueSpec { label: "legacy".into(), scopes: KeyScope::all_scopes(), allow_mcp: true, max_turns_per_day: None, max_usd_micros_per_month: None }).unwrap();
+        let issued = keys.issue(IssueSpec { label: "legacy".into(), scopes: KeyScope::all_scopes(), allow_mcp: true, max_turns_per_day: None, max_usd_micros_per_month: None, api_providers: Vec::new() }).unwrap();
         assert!(!issued.key.allow_mcp);
         let path = dir.join(FILE);
         let mut stored: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -642,6 +743,66 @@ mod tests {
         let reloaded = GatewayKeys::load(&dir).unwrap();
         assert!(!reloaded.authenticate(&issued.token).unwrap().allow_mcp);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn api_provider_allowlist_is_enforced_and_updatable() {
+        let dir = temp_dir();
+        // A key file written before the allowlist existed loads as "every provider".
+        let keys = GatewayKeys::load(&dir).unwrap();
+        let issued = keys
+            .issue(IssueSpec {
+                label: "friend".into(),
+                scopes: vec![KeyScope::Sub],
+                allow_mcp: false,
+                max_turns_per_day: None,
+                max_usd_micros_per_month: None,
+                api_providers: Vec::new(),
+            })
+            .unwrap();
+        let raw = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        assert!(!raw.contains("api_providers"), "an empty allowlist is not written");
+        let id = issued.key.id.clone();
+        assert_eq!(keys.reserve_turn(&id, KeyScope::Api, Some("deepseek")), Err(AuthError::ScopeDenied(KeyScope::Api)));
+
+        // Grant api, limited to the sidecar. Matching ignores case.
+        let updated = keys
+            .update("friend", UpdateSpec {
+                scopes: Some(vec![KeyScope::Api, KeyScope::Sub, KeyScope::Api]),
+                api_providers: Some(vec![" Venice-Sidecar ".into(), "venice-sidecar".into()]),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.scopes, vec![KeyScope::Sub, KeyScope::Api]);
+        assert_eq!(updated.api_providers, vec!["venice-sidecar".to_string()]);
+        assert_eq!(updated.prefix, issued.key.prefix, "the token is kept");
+
+        let reloaded = GatewayKeys::load(&dir).unwrap();
+        assert!(reloaded.authenticate(&issued.token).is_ok());
+        assert!(reloaded.reserve_turn(&id, KeyScope::Api, Some("venice-sidecar")).is_ok());
+        assert!(reloaded.reserve_turn(&id, KeyScope::Api, Some("VENICE-SIDECAR")).is_ok());
+        assert!(reloaded.reserve_turn(&id, KeyScope::Sub, None).is_ok(), "sub is unaffected");
+        assert_eq!(
+            reloaded.reserve_turn(&id, KeyScope::Api, Some("deepseek")),
+            Err(AuthError::ProviderDenied("deepseek".into()))
+        );
+        assert_eq!(
+            reloaded.reserve_turn(&id, KeyScope::Api, None),
+            Err(AuthError::ProviderDenied("unknown".into())),
+            "an api turn with no provider fails closed"
+        );
+        assert_eq!(AuthError::ProviderDenied("deepseek".into()).status_code(), 403);
+        assert_eq!(reloaded.list()[0].turns_today, 3, "refusals use no quota");
+
+        // Clearing the list allows every provider again.
+        reloaded.update(&id, UpdateSpec { scopes: None, api_providers: Some(Vec::new()) }).unwrap().unwrap();
+        assert!(reloaded.reserve_turn(&id, KeyScope::Api, Some("deepseek")).is_ok());
+
+        assert!(reloaded.update(&id, UpdateSpec::default()).is_err());
+        assert!(reloaded.update(&id, UpdateSpec { scopes: Some(vec![]), api_providers: None }).is_err());
+        assert!(reloaded.update(&id, UpdateSpec { scopes: None, api_providers: Some(vec!["bad/name".into()]) }).is_err());
+        assert_eq!(reloaded.update("nobody", UpdateSpec { scopes: Some(vec![KeyScope::Sub]), api_providers: None }), Ok(None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -656,6 +817,7 @@ mod tests {
                 allow_mcp: true,
                 max_turns_per_day: None,
                 max_usd_micros_per_month: None,
+                api_providers: Vec::new(),
             })
             .unwrap();
 
@@ -664,7 +826,7 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), issued.key.id);
         assert_eq!(keys.authenticate(&issued.token), Err(AuthError::Revoked));
         assert_eq!(
-            keys.reserve_turn(&issued.key.id, KeyScope::Sub),
+            keys.reserve_turn(&issued.key.id, KeyScope::Sub, None),
             Err(AuthError::Revoked)
         );
 
@@ -682,6 +844,7 @@ mod tests {
                 allow_mcp: false,
                 max_turns_per_day: Some(10),
                 max_usd_micros_per_month: None,
+                api_providers: Vec::new(),
             })
             .unwrap();
         let survivor = keys
@@ -691,6 +854,7 @@ mod tests {
                 allow_mcp: false,
                 max_turns_per_day: None,
                 max_usd_micros_per_month: None,
+                api_providers: Vec::new(),
             })
             .unwrap();
 
@@ -744,6 +908,7 @@ mod tests {
                 allow_mcp: false,
                 max_turns_per_day: None,
                 max_usd_micros_per_month: None,
+                api_providers: Vec::new(),
             })
             .unwrap();
         let raw = std::fs::read_to_string(dir.join(FILE)).unwrap();
@@ -771,22 +936,23 @@ mod tests {
                 allow_mcp: false,
                 max_turns_per_day: Some(2),
                 max_usd_micros_per_month: None,
+                api_providers: Vec::new(),
             })
             .unwrap();
         let id = issued.key.id.clone();
         let scope = KeyScope::default_scopes().into_iter().next().unwrap();
 
-        assert!(keys.reserve_turn(&id, scope).is_ok());
-        assert!(keys.reserve_turn(&id, scope).is_ok());
+        assert!(keys.reserve_turn(&id, scope, None).is_ok());
+        assert!(keys.reserve_turn(&id, scope, None).is_ok());
         assert_eq!(
-            keys.reserve_turn(&id, scope),
+            keys.reserve_turn(&id, scope, None),
             Err(AuthError::DailyTurnCapExceeded { limit: 2 })
         );
 
         // A failed backend call gives the turn back...
         keys.release_turn(&id);
         assert_eq!(keys.list()[0].turns_today, 1);
-        assert!(keys.reserve_turn(&id, scope).is_ok());
+        assert!(keys.reserve_turn(&id, scope, None).is_ok());
         assert_eq!(keys.list()[0].turns_today, 2);
 
         // ...and releasing twice, or for a key that never reserved, is harmless.

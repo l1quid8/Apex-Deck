@@ -3575,12 +3575,22 @@ export type KeysRequest = {
 } | {
   args: {
     allowMcp?: boolean;
+    /** API providers the key may use under `api`; absent or empty allows all. */
+    apiProviders?: Array<string> | null;
     label: string;
     maxTurnsPerDay?: number | null;
     maxUsdMicrosPerMonth?: number | null;
     scopes?: Array<KeyScope> | null;
   };
   cmd: "gateway_keys_issue";
+} | {
+  args: {
+    /** Replaces the allowlist; an empty list allows every API provider. */
+    apiProviders?: Array<string> | null;
+    id: string;
+    scopes?: Array<KeyScope> | null;
+  };
+  cmd: "gateway_keys_update";
 } | {
   args: {
     id: string;
@@ -4246,6 +4256,8 @@ export interface Commands {
   gateway_configure: GatewayConfig;
   gateway_keys_issue: {
     allowMcp?: boolean;
+    /** API providers the key may use under `api`; absent or empty allows all. */
+    apiProviders?: Array<string> | null;
     label: string;
     maxTurnsPerDay?: number | null;
     maxUsdMicrosPerMonth?: number | null;
@@ -4254,6 +4266,12 @@ export interface Commands {
   gateway_keys_list: Record<string, never>;
   gateway_keys_revoke: {
     id: string;
+  };
+  gateway_keys_update: {
+    /** Replaces the allowlist; an empty list allows every API provider. */
+    apiProviders?: Array<string> | null;
+    id: string;
+    scopes?: Array<KeyScope> | null;
   };
   gateway_providers: Record<string, never>;
   gateway_status: Record<string, never>;

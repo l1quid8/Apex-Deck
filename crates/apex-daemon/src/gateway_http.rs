@@ -415,6 +415,9 @@ impl Approver for GatewayApprover {
 pub struct ResolvedTarget {
     pub canonical_model: String,
     pub scope: KeyScope,
+    /// Gateway prefix of the API provider (`deepseek`, `venice-sidecar`) for
+    /// `api` targets, checked against the key's provider allowlist.
+    pub provider: Option<String>,
     pub config: ParticipantConfig,
 }
 
@@ -473,6 +476,7 @@ pub fn resolve_model_target(
         return Ok(ResolvedTarget {
             canonical_model: canonical,
             scope: KeyScope::Sub,
+            provider: None,
             config,
         });
     }
@@ -503,6 +507,7 @@ pub fn resolve_model_target(
         return Ok(ResolvedTarget {
             canonical_model: format!("{}/{}", provider.prefix, rest),
             scope: KeyScope::Api,
+            provider: Some(provider.prefix.to_string()),
             config,
         });
     }
@@ -520,9 +525,11 @@ pub fn resolve_model_target(
             if effort.is_some() {
                 profile.effort = effort;
             }
+            let provider = (scope == KeyScope::Api).then(|| profile.id.as_str().to_string());
             return Ok(ResolvedTarget {
                 canonical_model: format!("{lower_prefix}/{rest}"),
                 scope,
+                provider,
                 config: profile,
             });
         }
@@ -539,6 +546,7 @@ pub fn resolve_model_target(
             return Ok(ResolvedTarget {
                 canonical_model: format!("{prefix}/{rest}"),
                 scope: KeyScope::Api,
+                provider: Some(prefix.to_string()),
                 config: profile,
             });
         }
@@ -575,6 +583,10 @@ pub struct OpenAiModelEntry {
     pub owned_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_length: Option<u64>,
+    /// The upstream's display name ("DeepSeek V4.1 Flash (1017)"), so a
+    /// picker reading through the gateway shows what a direct one would.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// Whether the CLI the Gemini gateway runs is installed: the standalone
@@ -614,7 +626,7 @@ pub fn provider_readiness(data: &Path) -> Value {
 pub async fn build_models_catalog(state: &GatewayHttpState, key: &GatewayKey) -> Vec<OpenAiModelEntry> {
     let mut entries: Vec<OpenAiModelEntry> = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut push = |id: String, owned_by: &str, context_length: Option<u64>| {
+    let mut push = |id: String, owned_by: &str, context_length: Option<u64>, name: Option<String>| {
         if seen.insert(id.clone()) {
             entries.push(OpenAiModelEntry {
                 id,
@@ -622,6 +634,7 @@ pub async fn build_models_catalog(state: &GatewayHttpState, key: &GatewayKey) ->
                 created: 0,
                 owned_by: owned_by.to_string(),
                 context_length,
+                name,
             });
         }
     };
@@ -655,7 +668,7 @@ pub async fn build_models_catalog(state: &GatewayHttpState, key: &GatewayKey) ->
             if is_found(detect_key) || !reported.is_empty() {
                 let owner = tool_prefix(tool);
                 for id in merged_agent_model_ids(tool, &reported) {
-                    push(id, owner, None);
+                    push(id, owner, None, None);
                 }
             }
         }
@@ -664,23 +677,34 @@ pub async fn build_models_catalog(state: &GatewayHttpState, key: &GatewayKey) ->
     // 2. OpenAI-compatible API providers (`KeyScope::Api`)
     if key.has_scope(KeyScope::Api) {
         for provider in KNOWN_API_PROVIDERS {
+            if !key.allows_api_provider(provider.prefix) {
+                continue;
+            }
             if apex_adapters::keys::lookup(provider.key_env).is_some() {
                 if let Ok(models) = list_models(provider.base_url, Some(provider.key_env)).await {
                     for m in models {
-                        push(format!("{}/{}", provider.prefix, m.id), provider.prefix, m.context_tokens);
+                        push(format!("{}/{}", provider.prefix, m.id), provider.prefix, m.context_tokens, m.label);
                     }
                 }
             }
         }
         for profile in load_saved_profiles(&state.data_dir) {
             if let Backend::OpenAiCompatible { base_url, api_key_env, model } = &profile.backend {
+                let prefix = profile.id.as_str();
+                if !key.allows_api_provider(prefix) {
+                    continue;
+                }
+                // The profile's default model comes first; the rest of what
+                // its server offers follows, so any of them can be picked.
                 if !model.trim().is_empty() {
-                    let context = apex_adapters::api_model(base_url, api_key_env.as_deref(), model).await.and_then(|m|m.context_tokens);
-                    push(
-                        format!("{}/{}", profile.id.as_str(), model.trim()),
-                        profile.id.as_str(),
-                        context,
-                    );
+                    let info = apex_adapters::api_model(base_url, api_key_env.as_deref(), model.trim()).await;
+                    let (context, name) = info.map_or((None, None), |m| (m.context_tokens, m.label));
+                    push(format!("{prefix}/{}", model.trim()), prefix, context, name);
+                }
+                if let Ok(models) = list_models(base_url, api_key_env.as_deref()).await {
+                    for m in models {
+                        push(format!("{prefix}/{}", m.id), prefix, m.context_tokens, m.label);
+                    }
                 }
             }
         }
@@ -691,11 +715,11 @@ pub async fn build_models_catalog(state: &GatewayHttpState, key: &GatewayKey) ->
         for profile in load_saved_profiles(&state.data_dir) {
             match &profile.backend {
                 Backend::Cli { .. } if gateway_isolation_error(&profile.backend).is_none() => {
-                    push(format!("cli/{}", profile.id.as_str()), "cli", None);
+                    push(format!("cli/{}", profile.id.as_str()), "cli", None, None);
                 }
                 Backend::Cli { .. } => {}
                 Backend::Scripted { .. } => {
-                    push(format!("scripted/{}", profile.id.as_str()), "scripted", None);
+                    push(format!("scripted/{}", profile.id.as_str()), "scripted", None, None);
                 }
                 _ => {}
             }
@@ -1051,8 +1075,8 @@ async fn handle_chat_completions(
         return;
     }
 
-    // Reserve 1 turn against the key's scope and daily/monthly caps.
-    let reserved_key = match state.keys.reserve_turn(&authed_key.id, resolved.scope) {
+    // Reserve 1 turn against the key's scope, provider allowlist, and daily/monthly caps.
+    let reserved_key = match state.keys.reserve_turn(&authed_key.id, resolved.scope, resolved.provider.as_deref()) {
         Ok(k) => k,
         Err(err) => {
             write_auth_error(stream, err).await;
@@ -1401,6 +1425,22 @@ fn now_unix() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_entries_carry_the_upstream_display_name_only_when_known() {
+        let entry = |name: Option<&str>| super::OpenAiModelEntry {
+            id: "venice-sidecar/deepseek-v4-1-flash".into(),
+            object: "model",
+            created: 0,
+            owned_by: "venice-sidecar".into(),
+            context_length: Some(1_000_000),
+            name: name.map(str::to_owned),
+        };
+        let named = serde_json::to_value(entry(Some("DeepSeek V4.1 Flash (1017)"))).unwrap();
+        assert_eq!(named["name"], "DeepSeek V4.1 Flash (1017)");
+        let unnamed = serde_json::to_value(entry(None)).unwrap();
+        assert!(unnamed.get("name").is_none(), "no name key when the upstream gives none: {unnamed}");
+    }
+
     /// Exercise an actual HTTP listener with a pre-policy key file and a CLI
     /// fixture that deliberately ignores the MCP-disable overrides. No live
     /// account or private MCP server is contacted by this test.
@@ -1464,8 +1504,7 @@ mod tests {
         let keys = GatewayKeys::load(&dir).unwrap();
         let issued = keys.issue(IssueSpec {
             label: "legacy-allow-mcp".into(), scopes: KeyScope::all_scopes(),
-            allow_mcp: false, max_turns_per_day: None, max_usd_micros_per_month: None,
-        }).unwrap();
+            allow_mcp: false, max_turns_per_day: None, max_usd_micros_per_month: None, api_providers: Vec::new() }).unwrap();
         let key_path = dir.join(crate::gateway_keys::FILE);
         let mut stored: Value = serde_json::from_slice(&std::fs::read(&key_path).unwrap()).unwrap();
         stored["keys"][0]["allow_mcp"] = json!(true);
@@ -1566,8 +1605,7 @@ esac
         let keys = GatewayKeys::load(&dir).unwrap();
         let issued = keys.issue(crate::gateway_keys::IssueSpec {
             label: "Legacy sandbox test".into(), scopes: vec![KeyScope::Cli],
-            allow_mcp: false, max_turns_per_day: None, max_usd_micros_per_month: None
-        }).unwrap();
+            allow_mcp: false, max_turns_per_day: None, max_usd_micros_per_month: None, api_providers: Vec::new() }).unwrap();
         let key_path = dir.join(crate::gateway_keys::FILE);
         let mut stored: Value = serde_json::from_str(&std::fs::read_to_string(&key_path).unwrap()).unwrap();
         stored["keys"][0]["allow_mcp"] = json!(true);
@@ -1602,8 +1640,7 @@ esac
         let keys = GatewayKeys::load(&dir).unwrap();
         let issued = keys.issue(crate::gateway_keys::IssueSpec {
             label:"Live isolation test".into(), scopes:vec![KeyScope::Sub], allow_mcp:false,
-            max_turns_per_day:Some(2), max_usd_micros_per_month:None,
-        }).unwrap();
+            max_turns_per_day:Some(2), max_usd_micros_per_month:None, api_providers: Vec::new() }).unwrap();
         let path = dir.join(crate::gateway_keys::FILE);
         let mut stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         stored["keys"][0]["allow_mcp"] = json!(true);
@@ -1805,6 +1842,7 @@ esac
                 allow_mcp: false,
                 max_turns_per_day: Some(1),
                 max_usd_micros_per_month: None,
+                api_providers: Vec::new(),
             })
             .unwrap();
 
@@ -1940,6 +1978,60 @@ esac
             }
         }
         state
+    }
+
+    /// A key limited to one API provider sees only that provider's models and
+    /// is refused (403, quota untouched) for every other API provider.
+    #[tokio::test]
+    async fn api_provider_allowlist_limits_catalog_and_requests() {
+        let dir = std::env::temp_dir().join(format!("gateway-allowlist-{}", identity::random_hex(8)));
+        std::fs::create_dir_all(dir.join("saved-chats-v1")).unwrap();
+        // Port 1 refuses connections, so model listing fails fast and offline.
+        let profile = |id: &str| json!({
+            "id": id, "display_name": id, "access": "read", "persona": "",
+            "backend": {"kind": "open_ai_compatible", "base_url": "http://127.0.0.1:1/v1", "model": "m1", "api_key_env": null}
+        });
+        std::fs::write(
+            dir.join("saved-chats-v1/session.json"),
+            json!({"profiles": [profile("venice-sidecar"), profile("other-api")]}).to_string(),
+        ).unwrap();
+        let keys = Arc::new(GatewayKeys::load(&dir).unwrap());
+        let issued = keys.issue(IssueSpec {
+            label: "friend".into(),
+            scopes: vec![KeyScope::Sub, KeyScope::Api],
+            allow_mcp: false,
+            max_turns_per_day: Some(5),
+            max_usd_micros_per_month: None,
+            api_providers: vec!["Venice-Sidecar".into()],
+        }).unwrap();
+        assert_eq!(issued.key.api_providers, vec!["venice-sidecar".to_string()]);
+
+        let key = keys.authenticate(&issued.token).unwrap();
+        let state = GatewayHttpState { data_dir: dir.clone(), keys: Arc::clone(&keys), login_path: Some("/nonexistent".into()) };
+        let ids: Vec<String> = build_models_catalog(&state, &key).await.into_iter().map(|m| m.id).collect();
+        assert!(ids.contains(&"venice-sidecar/m1".to_string()), "{ids:?}");
+        assert!(!ids.iter().any(|id| id.starts_with("other-api/")), "{ids:?}");
+        for p in KNOWN_API_PROVIDERS {
+            assert!(!ids.iter().any(|id| id.starts_with(&format!("{}/", p.prefix))), "{ids:?}");
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::new(state)));
+        for (model, provider) in [("other-api/m1", "other-api"), ("profile/other-api", "other-api"), ("deepseek/deepseek-flash", "deepseek")] {
+            let body = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}).to_string();
+            let (status, reply) = raw_http(addr, "POST", "/v1/chat/completions", Some(&issued.token), Some(&body)).await;
+            assert_eq!(status, 403, "{model}: {reply}");
+            assert!(reply.contains(&format!("'{provider}' provider")), "{reply}");
+        }
+        assert_eq!(keys.list()[0].turns_today, 0, "refused requests must not use quota");
+
+        // The allowed provider passes admission; its upstream is unreachable here.
+        let body = json!({"model": "venice-sidecar/m1", "messages": [{"role": "user", "content": "hi"}]}).to_string();
+        let (status, reply) = raw_http(addr, "POST", "/v1/chat/completions", Some(&issued.token), Some(&body)).await;
+        assert_ne!(status, 403, "{reply}");
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     async fn raw_http(

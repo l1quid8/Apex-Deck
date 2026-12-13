@@ -182,6 +182,7 @@ mod http_tests {
                 allow_mcp: false,
                 max_turns_per_day: Some(1),
                 max_usd_micros_per_month: None,
+                api_providers: Vec::new(),
             })
             .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

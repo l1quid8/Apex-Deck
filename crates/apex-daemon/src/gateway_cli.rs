@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use apex_host::lock::{DataLock, LockError};
 use serde_json::{json, Value};
 
-use crate::gateway_keys::{GatewayKeys, IssueSpec, KeyScope};
+use crate::gateway_keys::{GatewayKeys, IssueSpec, KeyScope, UpdateSpec};
 use crate::{ipc, local_call, paths};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +22,13 @@ pub enum KeysAction {
         allow_mcp: bool,
         max_turns_per_day: Option<u64>,
         max_usd_micros_per_month: Option<u64>,
+        api_providers: Vec<String>,
+    },
+    Update {
+        id: String,
+        scopes: Option<Vec<KeyScope>>,
+        /// `Some(vec![])` lets the key use every API provider again.
+        api_providers: Option<Vec<String>>,
     },
     Revoke {
         id: String,
@@ -46,6 +53,17 @@ pub enum KeysRequest {
         max_turns_per_day: Option<u64>,
         #[serde(default)]
         max_usd_micros_per_month: Option<u64>,
+        /// API providers the key may use under `api`; absent or empty allows all.
+        #[serde(default)]
+        api_providers: Option<Vec<String>>,
+    },
+    GatewayKeysUpdate {
+        id: String,
+        #[serde(default)]
+        scopes: Option<Vec<KeyScope>>,
+        /// Replaces the allowlist; an empty list allows every API provider.
+        #[serde(default)]
+        api_providers: Option<Vec<String>>,
     },
     GatewayKeysRevoke {
         id: String,
@@ -62,13 +80,18 @@ impl KeysRequest {
                 allow_mcp,
                 max_turns_per_day,
                 max_usd_micros_per_month,
+                api_providers,
             } => KeysAction::Issue {
                 label,
                 scopes: scopes.filter(|s| !s.is_empty()).unwrap_or_else(KeyScope::default_scopes),
                 allow_mcp,
                 max_turns_per_day,
                 max_usd_micros_per_month,
+                api_providers: api_providers.unwrap_or_default(),
             },
+            Self::GatewayKeysUpdate { id, scopes, api_providers } => {
+                KeysAction::Update { id, scopes, api_providers }
+            }
             Self::GatewayKeysRevoke { id } => KeysAction::Revoke { id },
         }
     }
@@ -83,8 +106,37 @@ pub fn manage_gateway_keys_json(keys: &GatewayKeys, request: Value) -> Result<Va
 
 pub const USAGE: &str = "\
 usage: apex-daemon keys list
-       apex-daemon keys issue --label NAME [--scope sub,api,cli] [--max-turns N] [--max-usd USD]
-       apex-daemon keys revoke <key-id>";
+       apex-daemon keys issue --label NAME [--scope sub,api,cli] [--api-providers P1,P2] [--max-turns N] [--max-usd USD]
+       apex-daemon keys update <key-id> [--scope sub,api,cli] [--api-providers P1,P2|all]
+       apex-daemon keys revoke <key-id>
+
+--api-providers limits the api scope to these model prefixes (for example
+deepseek or venice-sidecar). Without it a key may use every API provider.";
+
+fn parse_scopes(raw: &str) -> Result<Vec<KeyScope>, String> {
+    if raw.trim().eq_ignore_ascii_case("all") {
+        return Ok(KeyScope::all_scopes());
+    }
+    let mut parsed = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        parsed.push(KeyScope::parse(part)?);
+    }
+    if parsed.is_empty() {
+        return Err("--scope needs at least one of sub, api, cli".into());
+    }
+    parsed.sort();
+    parsed.dedup();
+    Ok(parsed)
+}
+
+/// `all` (or an empty list) means every API provider.
+fn parse_api_providers(raw: &str) -> Result<Vec<String>, String> {
+    if raw.trim().eq_ignore_ascii_case("all") {
+        return Ok(Vec::new());
+    }
+    let list = raw.split(',').map(str::to_string).collect();
+    crate::gateway_keys::normalize_api_providers(list)
+}
 
 /// Parse what follows `keys`.
 pub fn parse(args: &[String]) -> Result<KeysAction, String> {
@@ -100,6 +152,7 @@ pub fn parse(args: &[String]) -> Result<KeysAction, String> {
             let allow_mcp = false;
             let mut max_turns_per_day: Option<u64> = None;
             let mut max_usd_micros_per_month: Option<u64> = None;
+            let mut api_providers: Vec<String> = Vec::new();
 
             let mut rest = args[1..].iter();
             while let Some(arg) = rest.next() {
@@ -110,22 +163,9 @@ pub fn parse(args: &[String]) -> Result<KeysAction, String> {
                 };
                 match arg.as_str() {
                     "--label" => label = Some(value()?),
-                    "--scope" | "--scopes" => {
-                        let raw = value()?;
-                        if raw.trim().eq_ignore_ascii_case("all") {
-                            scopes = KeyScope::all_scopes();
-                        } else {
-                            let mut parsed = Vec::new();
-                            for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                                parsed.push(KeyScope::parse(part).map_err(usage)?);
-                            }
-                            if parsed.is_empty() {
-                                return Err(usage("--scope needs at least one of sub, api, cli".into()));
-                            }
-                            parsed.sort();
-                            parsed.dedup();
-                            scopes = parsed;
-                        }
+                    "--scope" | "--scopes" => scopes = parse_scopes(&value()?).map_err(usage)?,
+                    "--api-provider" | "--api-providers" => {
+                        api_providers = parse_api_providers(&value()?).map_err(usage)?
                     }
                     "--max-turns" => {
                         let raw = value()?;
@@ -158,9 +198,33 @@ pub fn parse(args: &[String]) -> Result<KeysAction, String> {
                 allow_mcp,
                 max_turns_per_day,
                 max_usd_micros_per_month,
+                api_providers,
             })
         }
-        _ => Err(usage("say list, issue, or revoke".into())),
+        Some("update") if args.len() >= 2 && !args[1].starts_with("--") => {
+            let id = args[1].clone();
+            let mut scopes = None;
+            let mut api_providers = None;
+            let mut rest = args[2..].iter();
+            while let Some(arg) = rest.next() {
+                let value = rest
+                    .next()
+                    .cloned()
+                    .ok_or_else(|| usage(format!("{arg} needs a value")))?;
+                match arg.as_str() {
+                    "--scope" | "--scopes" => scopes = Some(parse_scopes(&value).map_err(usage)?),
+                    "--api-provider" | "--api-providers" => {
+                        api_providers = Some(parse_api_providers(&value).map_err(usage)?)
+                    }
+                    other => return Err(usage(format!("unknown argument {other}"))),
+                }
+            }
+            if scopes.is_none() && api_providers.is_none() {
+                return Err(usage("update needs --scope or --api-providers".into()));
+            }
+            Ok(KeysAction::Update { id, scopes, api_providers })
+        }
+        _ => Err(usage("say list, issue, update, or revoke".into())),
     }
 }
 
@@ -174,6 +238,7 @@ pub fn request(action: &KeysAction) -> Value {
             allow_mcp,
             max_turns_per_day,
             max_usd_micros_per_month,
+            api_providers,
         } => json!({
             "cmd": "gateway_keys_issue",
             "args": {
@@ -182,7 +247,12 @@ pub fn request(action: &KeysAction) -> Value {
                 "allowMcp": allow_mcp,
                 "maxTurnsPerDay": max_turns_per_day,
                 "maxUsdMicrosPerMonth": max_usd_micros_per_month,
+                "apiProviders": api_providers,
             }
+        }),
+        KeysAction::Update { id, scopes, api_providers } => json!({
+            "cmd": "gateway_keys_update",
+            "args": { "id": id, "scopes": scopes, "apiProviders": api_providers }
         }),
         KeysAction::Revoke { id } => json!({ "cmd": "gateway_keys_revoke", "args": { "id": id } }),
     }
@@ -231,6 +301,7 @@ pub fn execute(keys: &GatewayKeys, action: KeysAction) -> Result<Value, String> 
             allow_mcp,
             max_turns_per_day,
             max_usd_micros_per_month,
+            api_providers,
         } => {
             let issued = keys.issue(IssueSpec {
                 label,
@@ -238,8 +309,15 @@ pub fn execute(keys: &GatewayKeys, action: KeysAction) -> Result<Value, String> 
                 allow_mcp,
                 max_turns_per_day,
                 max_usd_micros_per_month,
+                api_providers,
             })?;
             Ok(serde_json::to_value(issued).map_err(|e| e.to_string())?)
+        }
+        KeysAction::Update { id, scopes, api_providers } => {
+            match keys.update(&id, UpdateSpec { scopes, api_providers })? {
+                Some(key) => Ok(json!({ "id": id, "updated": true, "key": key })),
+                None => Err(format!("no single gateway key matches '{id}'")),
+            }
         }
         KeysAction::Revoke { id } => {
             let revoked = keys.revoke(&id)?;
@@ -285,8 +363,47 @@ mod tests {
                 allow_mcp: false,
                 max_turns_per_day: Some(50),
                 max_usd_micros_per_month: Some(2_500_000),
+                api_providers: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn parses_api_provider_allowlist_and_update() {
+        let issued = parse_slice(&["issue", "--label", "f", "--scope", "sub,api", "--api-providers", "Venice-Sidecar,deepseek"]).unwrap();
+        let KeysAction::Issue { api_providers, .. } = &issued else { panic!("{issued:?}") };
+        assert_eq!(api_providers, &vec!["deepseek".to_string(), "venice-sidecar".to_string()]);
+        assert_eq!(request(&issued)["args"]["apiProviders"], json!(["deepseek", "venice-sidecar"]));
+
+        assert_eq!(
+            parse_slice(&["update", "friend", "--scope", "sub,api", "--api-provider", "venice-sidecar"]),
+            Ok(KeysAction::Update {
+                id: "friend".into(),
+                scopes: Some(vec![KeyScope::Sub, KeyScope::Api]),
+                api_providers: Some(vec!["venice-sidecar".into()]),
+            })
+        );
+        assert_eq!(
+            parse_slice(&["update", "friend", "--api-providers", "all"]),
+            Ok(KeysAction::Update { id: "friend".into(), scopes: None, api_providers: Some(vec![]) })
+        );
+        assert!(parse_slice(&["update", "friend"]).unwrap_err().contains("--scope or --api-providers"));
+        assert!(parse_slice(&["update", "--scope", "sub"]).is_err());
+        assert!(parse_slice(&["update", "friend", "--api-providers", "a b"]).is_err());
+
+        // The update request lands on the same action from the daemon side.
+        let dir = std::env::temp_dir().join(format!("apex-gateway-cli-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys = GatewayKeys::load(&dir).unwrap();
+        manage_gateway_keys_json(&keys, request(&parse_slice(&["issue", "--label", "friend", "--scope", "sub"]).unwrap())).unwrap();
+        let wire = request(&parse_slice(&["update", "friend", "--scope", "sub,api", "--api-providers", "venice-sidecar"]).unwrap());
+        assert_eq!(wire["cmd"], "gateway_keys_update");
+        let answer = manage_gateway_keys_json(&keys, wire).unwrap();
+        assert_eq!(answer["key"]["api_providers"], json!(["venice-sidecar"]));
+        assert_eq!(keys.list()[0].api_providers, vec!["venice-sidecar".to_string()]);
+        assert!(manage_gateway_keys_json(&keys, request(&KeysAction::Update { id: "nobody".into(), scopes: Some(vec![KeyScope::Sub]), api_providers: None })).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

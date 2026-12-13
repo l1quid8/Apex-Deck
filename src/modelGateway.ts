@@ -3,6 +3,8 @@
 export type GatewayScope = import("./generated/protocol").KeyScope;
 export interface GatewayKey {
   id: string; label: string; prefix: string; scopes: GatewayScope[];
+  /** API providers allowed under `api`; absent or empty allows all. */
+  api_providers?: string[];
   max_turns_per_day: number | null; max_usd_micros_per_month: number | null;
   turns_today: number; spend_micros_month: number; last_used_at: number | null; created_at: number;
 }
