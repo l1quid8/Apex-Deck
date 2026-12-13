@@ -80,6 +80,8 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     onSettingsChanged: (cb) => transport.listen("settings-changed", cb),
     artifactsLoad: (room) => call<unknown>("artifacts_load", { room }),
     artifactsSave: (room, artifacts) => call("artifacts_save", { room, artifacts }),
+    artifactsLoadVersioned: (room) => call("artifacts_load", { room, withRevision: true }),
+    artifactsSaveVersioned: (room, artifacts, revision) => call("artifacts_save", { room, artifacts, revision }),
     answersLoad: (room) => call<unknown>("answers_load", { room }),
     roomSteps: (room, seq) => call<unknown>("room_steps", { room, seq }),
     answerSave: (room, key, fingerprint, inputs, revision) => call<AnswerSaveResult>("answer_save", { room, key, fingerprint, inputs, revision }),

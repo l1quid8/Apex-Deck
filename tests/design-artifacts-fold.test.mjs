@@ -38,7 +38,13 @@ test('post-fold design changes and saved design changes appear in Artifacts and 
       onRoomEvent:async cb=>{window.emitRoom=event=>cb('one',event);return ()=>{};},
       onPtyData:async()=>()=>{},onPtyExit:async()=>()=>{},
       artifactsLoad:async()=>savedArtifacts,
-      artifactsSave:async(_room,next)=>{savedArtifacts=next;window.savedArtifacts=next;},
+      artifactsLoadVersioned:async()=>({revision:JSON.stringify(savedArtifacts),file:savedArtifacts}),
+      artifactsSaveVersioned:async(_room,next,revision)=>{
+        const current=JSON.stringify(savedArtifacts);
+        if(revision!==current)return {status:'conflict',revision:current,file:savedArtifacts};
+        savedArtifacts=next;window.savedArtifacts=next;
+        return {status:'saved',revision:JSON.stringify(next),file:next};
+      },
       workspaceRead:async(file)=>disk.get(file)??null};
     window.putDisk=(file,source)=>disk.set(file,source);
     window.savedArtifacts=savedArtifacts;

@@ -9,7 +9,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { parseBlocks } from './markdownText';
-import { EMPTY_ARTIFACTS, readArtifacts } from './artifacts';
+import { updateArtifacts, type ArtifactUpdateStore } from './artifactUpdates';
 import { assistantRoomId, loadOutputs, mergeOutputs, outputsFromArtifacts, promoteReply, type AssistantOutput, type OutputReply, type OutputsBackend, type OutputsTask } from './assistantOutputs';
 
 export interface AssistantOutputsState {
@@ -19,9 +19,7 @@ export interface AssistantOutputsState {
 }
 
 /** What promotion needs beyond reading: somewhere to put the artifacts. */
-export interface OutputsStore extends OutputsBackend {
-  artifactsSave(room: string, artifacts: unknown): Promise<void>;
-}
+export type OutputsStore = OutputsBackend & ArtifactUpdateStore;
 
 const newArtifactId = () => `art-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 
@@ -49,7 +47,7 @@ export function useAssistantOutputs(backend: (OutputsBackend & Partial<OutputsSt
   const lastId = messages.length > 0 ? messages[messages.length - 1].id : '';
   const messageKey = `${messages.length}:${lastId}`;
   useEffect(() => {
-    const writer = backend?.artifactsSave ? (backend as OutputsStore) : null;
+    const writer = backend?.artifactsLoadVersioned && backend.artifactsSaveVersioned ? (backend as OutputsStore) : null;
     if (!writer || !assistantId) return;
     const fresh = messages.filter((message) => message.role === 'assistant' && !seen.current.has(message.id));
     if (fresh.length === 0) return;
@@ -57,17 +55,24 @@ export function useAssistantOutputs(backend: (OutputsBackend & Partial<OutputsSt
     let live = true;
     void (async () => {
       try {
-        const raw = await writer.artifactsLoad(room).catch(() => null);
-        let file = raw === null ? EMPTY_ARTIFACTS : readArtifacts(raw);
-        let changed = false;
-        for (const message of fresh) {
-          const code = parseBlocks(message.text).flatMap((block) => (block.kind === 'code' ? [{ language: block.language, text: block.text }] : []));
-          const out = promoteReply(file, seen.current, message, code, assistantId, newArtifactId());
-          if (out.added) { file = out.file; changed = true; }
-        }
-        if (!changed) return;
-        await writer.artifactsSave(room, file);
+        const batch = fresh.map((message) => ({
+          message,
+          id: newArtifactId(),
+          code: parseBlocks(message.text).flatMap((block) => (block.kind === 'code' ? [{ language: block.language, text: block.text }] : [])),
+        }));
+        const { file, value: changed } = await updateArtifacts(writer, room, (current) => {
+          if (!live) return { file: current, value: false };
+          // A failed attempt must not consume reply IDs before the retry.
+          const attempted = new Set(seen.current);
+          let next = current;
+          for (const { message, id, code } of batch) {
+            next = promoteReply(next, attempted, message, code, assistantId, id).file;
+          }
+          return { file: next, value: next !== current };
+        });
         if (!live) return;
+        for (const message of fresh) seen.current.add(message.id);
+        if (!changed) return;
         const made = outputsFromArtifacts(file, room);
         setState((now) => ({ ...now, outputs: mergeOutputs(made, now.outputs) }));
       } catch {

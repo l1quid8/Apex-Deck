@@ -53,6 +53,7 @@ import { modHost } from "./mods/host";
 import { ArtifactsPanel, DEFAULT_VIEW, type ArtifactsHost, type PanelView } from "./ArtifactsPanel";
 import { MediaPinContext } from "./media/MediaView";
 import { useArtifactPins } from "./media/artifactPins";
+import { updateArtifacts } from "./artifactUpdates";
 import { EMPTY_ARTIFACTS, MAX_SOURCE, addArtifact, addVersion, codeChoices, kindForPath, kindOf, pickVersion, opensItself, readArtifacts, artifactAutoOpen, upsertFromFile, fromReply, type ArtifactFile } from "./artifacts";
 import { parseServerRequests, resolveServerRequests } from "./serverRequests";
 import { findServerUrls, isLocalHost, normalizeAddress } from "./previewAddress";
@@ -2379,7 +2380,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   // Artifacts: code from replies, opened on request, saved beside the thread.
   // A file that can't be read is never written over. See artifacts.ts.
   const [artifacts, setArtifacts] = useState<ArtifactFile>(EMPTY_ARTIFACTS);
-  /** The newest file, ahead of the next render, so two changes in a row both land. */
+  /** The newest confirmed file, ahead of the next render. */
   const latestArtifacts = useRef<ArtifactFile>(EMPTY_ARTIFACTS);
   const [artifactsLoaded, setArtifactsLoaded] = useState(false);
   const [artifactProblem, setArtifactProblem] = useState("");
@@ -2392,6 +2393,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const modDock = mods.hostPane === pane.id ? mods.panes.filter((p) => !p.focus) : [];
   const artifactsReadable = useRef(false);
   const artifactSaves = useRef<Promise<void>>(Promise.resolve());
+  const artifactScope = useRef(0);
   useEffect(() => {
     if (profileMode) return;
     let live = true;
@@ -2428,7 +2430,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       }
     };
     void load();
-    return () => { live = false; clearTimeout(timer); };
+    return () => { live = false; artifactScope.current++; clearTimeout(timer); };
   }, [backend, pane.id, profileMode, hostConnection.revision, followArtifacts]);
 
   // Settings people chose on the cards in this thread's replies. See src/interactiveAnswers.
@@ -2477,14 +2479,20 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       ? <ThreadCard source={code.text} seq={message.seq} author={message.speaker.kind === "bot" ? agentName(message.speaker.id) : "Human"} versions={versions} answers={answers} threadId={pane.id} hostId={backend.host?.id ?? "local"} executionEpoch={`${hostConnection.revision}:${goneBack}:${cwd}`} executionAllowed={!chatReadOnly && focused && ready && hostCanMutate(hostConnection.status)} autoStartKey={autoStartKey} readOnly={chatReadOnly || message.speaker.kind !== "bot"} onDiscuss={discussCard} onOpen={openTarget} />
       : undefined;
 
-  const changeArtifacts = (next: ArtifactFile) => {
-    if (talkOnly || followArtifacts) return;
-    latestArtifacts.current = next;
-    setArtifacts(next);
-    if (!artifactsReadable.current) return;
-    artifactSaves.current = artifactSaves.current
-      .then(() => backend.artifactsSave(pane.id, next))
-      .then(() => setArtifactProblem(""), (error) => setArtifactProblem(`Couldn't save artifacts: ${String(error)}`));
+  const changeArtifacts = <T,>(edit: (file: ArtifactFile) => { file: ArtifactFile; value: T }, done?: (value: T) => void) => {
+    if (talkOnly || followArtifacts || !artifactsReadable.current) return;
+    const scope = artifactScope.current;
+    artifactSaves.current = artifactSaves.current.then(async () => {
+      if (scope !== artifactScope.current) return;
+      const { file, value } = await updateArtifacts(backend, pane.id, edit);
+      if (scope !== artifactScope.current) return;
+      latestArtifacts.current = file;
+      setArtifacts(file);
+      setArtifactProblem("");
+      done?.(value);
+    }).catch((error) => {
+      if (scope === artifactScope.current) setArtifactProblem(`Couldn't save artifacts: ${String(error)}`);
+    });
   };
 
   // Files a bot wrote that the pane can show become artifacts when its turn
@@ -2539,10 +2547,14 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     for (const path of paths) {
       backend.workspaceRead(path, cwd || null).then((source) => {
         if (source === null) return;
-        const out = upsertFromFile(latestArtifacts.current, path, { source, by: bot, seq: null, at: Date.now() }, `art-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`);
-        if (!out.added) return;
-        changeArtifacts(out.file);
-        if (out.artifact) announceArtifactLatest.current(out.artifact.id, out.artifact.versions.length);
+        const version = { source, by: bot, seq: null, at: Date.now() };
+        const id = `art-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+        changeArtifacts((file) => {
+          const out = upsertFromFile(file, path, version, id);
+          return { file: out.file, value: out.added ? out.artifact : null };
+        }, (artifact) => {
+          if (artifact) announceArtifactLatest.current(artifact.id, artifact.versions.length);
+        });
       }, () => {});
     }
   };
@@ -2575,14 +2587,12 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       backfilledDesigns.current.add(path);
       backend.workspaceRead(path, cwd).then((source) => {
         if (gen !== backfillGen.current || source === null) return;
-        const out = upsertFromFile(
-          latestArtifacts.current,
-          path,
-          { source, by, seq: null, at: Date.now() },
-          `art-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`,
-        );
-        if (!out.added) return;
-        changeArtifacts(out.file);
+        const version = { source, by, seq: null, at: Date.now() };
+        const id = `art-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+        changeArtifacts((file) => ({
+          file: file.artifacts.some((artifact) => artifact.path === path) ? file : upsertFromFile(file, path, version, id).file,
+          value: undefined,
+        }));
       }, () => {});
     }
   }, [artifactsLoaded, backend, changes, cwd, followArtifacts, talkOnly]);
@@ -2594,10 +2604,12 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     if (!artifactsReadable.current || message.speaker.kind !== "bot") return;
     const code = parseBlocks(message.text).flatMap((block) => (block.kind === "code" ? [{ language: block.language, text: block.text }] : []));
     if (code.length === 0) return;
-    const out = fromReply(latestArtifacts.current, code, { source: "", by: message.speaker.id, seq: message.seq, at: Date.now() }, `art-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`);
-    if (!out.artifact) return;
-    changeArtifacts(out.file);
-    announceArtifact(out.artifact.id, 1);
+    const version = { source: "", by: message.speaker.id, seq: message.seq, at: Date.now() };
+    const id = `art-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    changeArtifacts((file) => {
+      const out = fromReply(file, code, version, id);
+      return { file: out.file, value: out.artifact };
+    }, (artifact) => { if (artifact) announceArtifactLatest.current(artifact.id, 1); });
   };
 
   const showVersion = (artifactId: string, n: number) => {
@@ -2605,7 +2617,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     artifactsHost?.show();
   };
   // Pin on media in the transcript puts it in Artifacts (src/media/artifactPins.ts).
-  const mediaPins = useArtifactPins({ enabled: !talkOnly && !followArtifacts, current: () => latestArtifacts.current, change: changeArtifacts, show: showVersion, readAttachment: backend.readAttachment, readReply: readReplyImage });
+  const mediaPins = useArtifactPins({ enabled: !talkOnly && !followArtifacts, change: changeArtifacts, show: showVersion, readAttachment: backend.readAttachment, readReply: readReplyImage });
   const toggleArtifacts = () => {
     if (!artifactsHost) { setPanel((view) => (view ? null : DEFAULT_VIEW)); return; }
     artifactsHost.show();
@@ -2619,17 +2631,17 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     }
     const version = { source: code.text, by: message.speaker.kind === "bot" ? message.speaker.id : null, seq: message.seq, at: Date.now() };
     if (choice.kind === "version") {
-      const added = addVersion(latestArtifacts.current, choice.artifactId, version);
-      if (added.n === 0) return;
-      changeArtifacts(added.file);
-      showVersion(choice.artifactId, added.n);
+      changeArtifacts((file) => {
+        const added = addVersion(file, choice.artifactId, version);
+        return { file: added.file, value: added.n };
+      }, (n) => { if (n !== 0) showVersion(choice.artifactId, n); });
       return;
     }
     const kind = kindOf(code.language, code.text);
     if (!kind || code.text.length > MAX_SOURCE) return;
-    const added = addArtifact(latestArtifacts.current, `art-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`, kind, version);
-    changeArtifacts(added.file);
-    showVersion(added.artifact.id, 1);
+    const id = `art-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    changeArtifacts((file) => ({ file: addArtifact(file, id, kind, version).file, value: id }),
+      (artifactId) => showVersion(artifactId, 1));
   };
 
   const shownVersion = liveView && !liveView.list ? pickVersion(artifacts, liveView.artifactId, liveView.n) : null;

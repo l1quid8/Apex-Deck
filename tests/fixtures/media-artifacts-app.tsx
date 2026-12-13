@@ -62,9 +62,18 @@ function Desktop() {
   t.view = view;
   t.addMessage = () => setExtra((n) => n + 1);
   t.openList = () => setView({ ...DEFAULT_VIEW, list: true });
-  const change = (next: ArtifactFile) => { latest.current = next; t.file = next; t.saves.push(next); setFile(next); };
+  const change = <T,>(edit: (file: ArtifactFile) => { file: ArtifactFile; value: T }, done?: (value: T) => void) => {
+    const { file: next, value } = edit(latest.current);
+    if (next !== latest.current) {
+      latest.current = next;
+      t.file = next;
+      t.saves.push(next);
+      setFile(next);
+    }
+    done?.(value);
+  };
   const pins = useArtifactPins({
-    enabled: true, current: () => t.file, change, readAttachment, readReply,
+    enabled: true, change, readAttachment, readReply,
     show: (artifactId, n) => setView((v) => ({ ...(v ?? DEFAULT_VIEW), artifactId, n, list: false })),
   });
   const row = (i: number) => <p key={i} className="fixture-msg">Message {i + 1}: a line of conversation to scroll past.</p>;
@@ -96,7 +105,13 @@ function Phone() {
   disk = pinMedia(disk, cover, Date.now() - 120_000, "cover").file;
   const backend = {
     artifactsLoad: async () => JSON.parse(JSON.stringify(disk)),
-    artifactsSave: async (_room: string, next: ArtifactFile) => { t.saves.push(next); disk = next; },
+    artifactsLoadVersioned: async () => ({ revision: String(t.saves.length), file: structuredClone(disk) }),
+    artifactsSaveVersioned: async (_room: string, next: ArtifactFile, revision: string) => {
+      if (revision !== String(t.saves.length)) return { status: "conflict", revision: String(t.saves.length), file: structuredClone(disk) };
+      t.saves.push(next);
+      disk = next;
+      return { status: "saved", revision: String(t.saves.length), file: structuredClone(disk) };
+    },
   };
   const [open, setOpen] = useState(true);
   t.closeSheet = () => setOpen(false);
