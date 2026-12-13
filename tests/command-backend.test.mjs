@@ -102,6 +102,8 @@ const COMMANDS = [
   ['settingsSave', [{ a: 1 }], 'settings_save', { settings: { a: 1 } }],
   ['artifactsLoad', ['r'], 'artifacts_load', { room: 'r' }],
   ['artifactsSave', ['r', [1]], 'artifacts_save', { room: 'r', artifacts: [1] }],
+  ['artifactsLoadVersioned', ['r'], 'artifacts_load', { room: 'r', withRevision: true }],
+  ['artifactsSaveVersioned', ['r', [1], 'missing'], 'artifacts_save', { room: 'r', artifacts: [1], revision: 'missing' }],
   ['answersLoad', ['r'], 'answers_load', { room: 'r' }],
   ['roomSteps', ['r', 7], 'room_steps', { room: 'r', seq: 7 }],
   ['answerSave', ['r', '1:c', '0a1b2c3d', { budget: 1 }, 0], 'answer_save', { room: 'r', key: '1:c', fingerprint: '0a1b2c3d', inputs: { budget: 1 }, revision: 0 }],
