@@ -1,3 +1,4 @@
+import type { ArtifactUpdateStore } from "./artifactUpdates.ts";
 import type { HostCommandArgs } from "./daemon/requests.ts";
 import type { ClientMessageState, ParticipantHold } from "./generated/protocol";
 import type { AnswerSaveResult, AnswersFile, InputValues } from "./interactiveAnswers/contract.ts";
@@ -42,7 +43,7 @@ const demoKeys = new Set<string>();
 /** `bytes` is the file's size, when the host could read it. */
 export type LibraryItem = { file: string; name?: string; kind: "image" | string; source: string; room: string; by?: string; created: number; path: string; bytes?: number };
 
-export interface Backend {
+export interface Backend extends ArtifactUpdateStore {
   /** Features in this host's latest handshake. Missing means support is unknown. */
   supports?(capability: string): boolean;
   /** Only the local desktop bridge may expose gateway administration. */
@@ -748,6 +749,19 @@ function demoBackend(): Backend {
     settingsSave: async (settings) => { localStorage.setItem("apex-deck.demo.settings.v1", JSON.stringify(settings)); },
     artifactsLoad: async (room) => JSON.parse(localStorage.getItem(`apex-deck.demo.artifacts.${room}`) ?? "null"),
     artifactsSave: async (room, artifacts) => { localStorage.setItem(`apex-deck.demo.artifacts.${room}`, JSON.stringify(artifacts)); },
+    artifactsLoadVersioned: async (room) => {
+      const raw = localStorage.getItem(`apex-deck.demo.artifacts.${room}`);
+      return { revision: raw === null ? "missing" : `file:${raw}`, file: JSON.parse(raw ?? "null") };
+    },
+    artifactsSaveVersioned: async (room, file, revision) => {
+      const key = `apex-deck.demo.artifacts.${room}`;
+      const current = localStorage.getItem(key);
+      const currentRevision = current === null ? "missing" : `file:${current}`;
+      if (revision !== currentRevision) return { status: "conflict", revision: currentRevision, file: JSON.parse(current ?? "null") };
+      const raw = JSON.stringify(file);
+      localStorage.setItem(key, raw);
+      return { status: "saved", revision: `file:${raw}`, file };
+    },
     answersLoad: async (room) => JSON.parse(localStorage.getItem(`apex-deck.demo.answers.${room}`) ?? "null"),
     roomSteps: async () => null,
     answerSave: async (room, key, fingerprint, inputs, revision) => {

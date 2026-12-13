@@ -6,7 +6,8 @@
 // pinMedia, for what counts as the same media and what makes a new version.
 
 import { useCallback, useMemo, useRef } from "react";
-import { pinMedia, readArtifacts, removeArtifact, type ArtifactFile } from "../artifacts.ts";
+import { pinMedia, removeArtifact, type ArtifactFile } from "../artifacts.ts";
+import { updateArtifacts, type ArtifactUpdateStore } from "../artifactUpdates.ts";
 import type { MediaRef } from "./kinds";
 import type { MediaRead } from "./useMediaUrl";
 
@@ -23,9 +24,7 @@ export interface ArtifactMedia {
 interface DesktopPins {
   /** False where nothing may be saved: a talk-only pane, a standalone tab that only follows. */
   enabled: boolean;
-  /** The newest artifacts, ahead of the next render. */
-  current(): ArtifactFile;
-  change(next: ArtifactFile): void;
+  change<T>(edit: (file: ArtifactFile) => { file: ArtifactFile; value: T }, done?: (value: T) => void): void;
   show(artifactId: string, n: number): void;
   readAttachment: MediaRead;
   readReply(by: string): MediaRead;
@@ -42,47 +41,39 @@ export function useArtifactPins(options: DesktopPins): { pin: ((item: MediaRef) 
   latest.current = options;
   const pin = useCallback((item: MediaRef) => {
     const now = latest.current;
-    const out = pinMedia(now.current(), item, Date.now(), newId());
-    if (out.added) now.change(out.file);
-    now.show(out.artifactId, out.n);
+    const at = Date.now();
+    const id = newId();
+    now.change((file) => {
+      const out = pinMedia(file, item, at, id);
+      return { file: out.file, value: { artifactId: out.artifactId, n: out.n } };
+    }, ({ artifactId, n }) => now.show(artifactId, n));
   }, []);
   const media = useMemo<ArtifactMedia>(() => ({
     read: (by) => (by ? latest.current.readReply(by) : latest.current.readAttachment),
     remove: (artifactId) => {
-      const now = latest.current;
-      const next = removeArtifact(now.current(), artifactId);
-      if (next !== now.current()) now.change(next);
+      latest.current.change((file) => ({ file: removeArtifact(file, artifactId), value: undefined }));
     },
   }), []);
   return { pin: options.enabled ? pin : null, media };
 }
 
 /** What a phone pin needs from the thread's machine. */
-export interface PinStore {
-  artifactsLoad(room: string): Promise<unknown>;
-  artifactsSave(room: string, artifacts: unknown): Promise<void>;
-}
+export type PinStore = ArtifactUpdateStore;
 
-/**
- * The phone: read the thread's artifacts fresh from its machine, add the pin,
- * write them back. Reading first keeps what the Mac saved since the sheet was
- * last opened. A file that can't be read is not written over.
- */
+/** Read fresh, then replay the pin if another device saves first. */
 export async function pinOnHost(store: PinStore, room: string, item: MediaRef): Promise<{ artifactId: string; n: number }> {
-  const raw = await store.artifactsLoad(room);
-  const file = raw == null ? { version: 1 as const, artifacts: [] } : readArtifacts(raw);
-  const out = pinMedia(file, item, Date.now(), newId());
-  if (out.added) await store.artifactsSave(room, out.file);
-  return { artifactId: out.artifactId, n: out.n };
+  const at = Date.now();
+  const id = newId();
+  const { value } = await updateArtifacts(store, room, (file) => {
+    const out = pinMedia(file, item, at, id);
+    return { file: out.added ? out.file : file, value: { artifactId: out.artifactId, n: out.n } };
+  });
+  return value;
 }
 
-/** Remove a pin on the phone the same way: fresh read, then write. */
+/** Remove only this pin, even if another device adds one concurrently. */
 export async function removeOnHost(store: PinStore, room: string, artifactId: string): Promise<void> {
-  const raw = await store.artifactsLoad(room);
-  if (raw == null) return;
-  const file = readArtifacts(raw);
-  const next = removeArtifact(file, artifactId);
-  if (next !== file) await store.artifactsSave(room, next);
+  await updateArtifacts(store, room, (file) => ({ file: removeArtifact(file, artifactId), value: undefined }));
 }
 
 /**

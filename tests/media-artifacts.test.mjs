@@ -124,7 +124,16 @@ test("Outputs leave pins out; the phone list names them and where they point", (
 test("the phone pins against a fresh read of the thread's file, so the Mac's changes are kept", async () => {
   const saved = [];
   let disk = addArtifact(EMPTY_ARTIFACTS, "mac", "html", page).file;
-  const store = { artifactsLoad: async () => JSON.parse(JSON.stringify(disk)), artifactsSave: async (room, next) => { saved.push(room); disk = next; } };
+  const snapshot = () => ({ revision: String(saved.length), file: structuredClone(disk) });
+  const store = {
+    artifactsLoadVersioned: async () => snapshot(),
+    artifactsSaveVersioned: async (room, next, revision) => {
+      if (revision !== snapshot().revision) return { status: "conflict", ...snapshot() };
+      saved.push(room);
+      disk = next;
+      return { status: "saved", ...snapshot() };
+    },
+  };
   const first = await pinOnHost(store, "room-1", song);
   assert.deepEqual(disk.artifacts.map((a) => a.id), ["mac", first.artifactId]);
   const again = await pinOnHost(store, "room-1", song);
@@ -132,6 +141,6 @@ test("the phone pins against a fresh read of the thread's file, so the Mac's cha
   assert.deepEqual(saved, ["room-1"], "pinning twice writes once");
   await removeOnHost(store, "room-1", first.artifactId);
   assert.deepEqual(disk.artifacts.map((a) => a.id), ["mac"]);
-  const broken = { artifactsLoad: async () => { throw new Error("offline"); }, artifactsSave: async () => { throw new Error("must not write"); } };
+  const broken = { artifactsLoadVersioned: async () => { throw new Error("offline"); }, artifactsSaveVersioned: async () => { assert.fail("must not write"); } };
   await assert.rejects(pinOnHost(broken, "room-1", song), /offline/);
 });
