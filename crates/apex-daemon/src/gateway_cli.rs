@@ -111,7 +111,11 @@ usage: apex-daemon keys list
        apex-daemon keys revoke <key-id>
 
 --api-providers limits the api scope to these model prefixes (for example
-deepseek or venice-sidecar). Without it a key may use every API provider.";
+deepseek or venice-sidecar). Without it a key may use every API provider.
+
+These are the gateway's own apx_sk_… client keys. For the provider keys bots
+read (OPENAI_API_KEY, VENICE_SIDECAR_API_KEY, …) use `apex-daemon keys set`
+or `apex-daemon keys provider set`; `apex-daemon keys provider list` shows them.";
 
 fn parse_scopes(raw: &str) -> Result<Vec<KeyScope>, String> {
     if raw.trim().eq_ignore_ascii_case("all") {
@@ -224,6 +228,10 @@ pub fn parse(args: &[String]) -> Result<KeysAction, String> {
             }
             Ok(KeysAction::Update { id, scopes, api_providers })
         }
+        Some("set" | "remove" | "provider") => Err(usage(format!(
+            "`keys {}` manages provider API keys; `keys set|remove|provider …` explains how",
+            args[0]
+        ))),
         _ => Err(usage("say list, issue, update, or revoke".into())),
     }
 }
