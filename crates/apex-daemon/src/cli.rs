@@ -10,7 +10,8 @@ usage: apex-daemon serve [--port N] [--bind ADDR] [--insecure-bind] [--exit-on-s
        apex-daemon data-dir [--data-dir PATH]
        apex-daemon endpoint [--data-dir PATH]
        apex-daemon devices list|add|revoke … [--data-dir PATH]
-       apex-daemon keys list|issue|revoke … [--data-dir PATH]
+       apex-daemon keys list|issue|update|revoke … [--data-dir PATH]
+       apex-daemon keys provider list|set|remove … [--data-dir PATH]
        apex-daemon allow-root <folder>|list|remove … [--data-dir PATH]
        apex-daemon pair [--json] [--data-dir PATH]
        apex-daemon remote info|advertise … [--data-dir PATH]
@@ -41,6 +42,10 @@ usage: apex-daemon serve [--port N] [--bind ADDR] [--insecure-bind] [--exit-on-s
   keys             list, issue or revoke model gateway API keys (`apx_sk_…`); only
                    from this machine, and the raw key is shown once
                    `apex-daemon keys` alone explains each
+  keys provider    list, set or remove the provider API keys bots and the gateway
+                   read (`OPENAI_API_KEY`, `VENICE_SIDECAR_API_KEY`, …); `set`
+                   takes the key from stdin and writes both stores by default;
+                   --gateway (or --scope deck) narrows the write to one store
   allow-root       allow a folder (and the folders inside it) for a phone's
                    \"Move to a Work thread\"; `apex-daemon allow-root` alone explains
   pair             pair a phone: shows a QR code, then asks you to approve the phone
@@ -64,6 +69,9 @@ pub enum Action {
     Devices(crate::devices_cli::DevicesAction),
     /// `keys list|issue|revoke`: the model gateway's API keys (local only).
     Keys(crate::gateway_cli::KeysAction),
+    /// `keys provider list|set|remove`: the provider API keys bots and the
+    /// gateway read, and the separate gateway app's copy of them.
+    ProviderKeys(crate::provider_keys_cli::ProviderKeysAction),
     /// `allow-root <folder>|list|remove`: folders a phone may promote a chat into.
     AllowRoot(crate::promote_cli::AllowRootAction),
     Pair(crate::pair_cli::PairOptions),
@@ -134,6 +142,10 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         return Ok(Cli { action: Action::Devices(crate::devices_cli::parse(&rest[1..])?), data_dir });
     }
     if rest.first().map(String::as_str) == Some("keys") {
+        if rest.get(1).map(String::as_str) == Some("provider") {
+            let action = crate::provider_keys_cli::parse(&rest[2..])?;
+            return Ok(Cli { action: Action::ProviderKeys(action), data_dir });
+        }
         return Ok(Cli { action: Action::Keys(crate::gateway_cli::parse(&rest[1..])?), data_dir });
     }
     if rest.first().map(String::as_str) == Some("allow-root") {
@@ -330,6 +342,32 @@ mod tests {
         assert!(parse(&["data-dir", "serve"]).unwrap_err().contains("data-dir"));
         assert!(parse(&["data-dir", "--attach"]).unwrap_err().contains("--attach"));
         assert!(parse(&["data-dir", "--port", "1"]).unwrap_err().contains("--port"));
+    }
+
+    #[test]
+    fn keys_provider_takes_its_own_words_and_the_data_dir() {
+        let cli = parse(&["--data-dir", "/d", "keys", "provider", "list"]).unwrap();
+        assert_eq!(
+            cli,
+            Cli {
+                action: Action::ProviderKeys(crate::provider_keys_cli::ProviderKeysAction::List {
+                    gateway_dir: None
+                }),
+                data_dir: Some(PathBuf::from("/d"))
+            }
+        );
+        let cli = parse(&["keys", "provider", "set", "OPENAI_API_KEY", "--scope", "both"]).unwrap();
+        assert_eq!(
+            cli.action,
+            Action::ProviderKeys(crate::provider_keys_cli::ProviderKeysAction::Set {
+                name: "OPENAI_API_KEY".into(),
+                scope: crate::provider_keys_cli::Scope::Both,
+                gateway_dir: None,
+            })
+        );
+        // `keys` without `provider` is still the gateway's own `apx_sk_` keys.
+        assert_eq!(parse(&["keys", "list"]).unwrap().action, Action::Keys(crate::gateway_cli::KeysAction::List));
+        assert!(parse(&["keys", "provider"]).unwrap_err().contains("say list"));
     }
 
     #[test]
