@@ -4428,7 +4428,13 @@ button.mod-status:hover { color: var(--text); }
 
 /* ── Settings v2: theme surfaces, grouped nav, search, mode cards ── */
 .settings.settings-v2 { background: var(--bg); }
-.settings-nav.settings-nav-v2 { background: var(--panel); border-right: 1px solid var(--line); width: 264px; }
+.settings-nav.settings-nav-v2 { background: var(--panel); border-right: 1px solid var(--line); width: 264px; overflow: hidden; min-height: 0; }
+/* Expanding several groups must never push the search box or the save state out of the window. */
+.settings-nav-v2 .settings-nav-head, .settings-nav-v2 .settings-search-wrap, .settings-nav-v2 .settings-nav-foot { flex-shrink: 0; }
+/* The section list scrolls on its own, so a tall list of expanded groups never pushes the footer out of the window. */
+@media (min-width: 861px) {
+  .settings-nav-v2 nav { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+}
 .settings-nav-v2 .settings-nav-head h1 { color: var(--text); }
 .settings-search-wrap { position: relative; margin: 6px 8px 10px; }
 .settings-search-wrap .search-icon { position: absolute; left: 9px; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 14px; pointer-events: none; }
@@ -4473,6 +4479,7 @@ button.mod-status:hover { color: var(--text); }
 .search-result { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; text-align: left; padding: 14px 18px; border: 0; border-bottom: 1px solid var(--line); background: var(--panel); border-radius: 0; }
 .search-result:last-child { border-bottom: 0; }
 .search-result:hover { background: var(--panel-2); }
+.search-result.active { background: var(--panel-2); box-shadow: inset 2px 0 0 var(--accent); }
 .search-result strong { font-size: 13px; }
 .search-result span { font-size: 11px; color: var(--muted); }
 .settings-empty { padding: 32px; text-align: center; color: var(--muted); display: flex; flex-direction: column; gap: 6px; }

@@ -176,8 +176,12 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
         setFocusedResultIdx(searchResults.length ? 0 : -1);
         return;
       }
-      // Search result keyboard navigation when search active
-      if (searchQuery && searchResults.length) {
+      // Search result keyboard navigation when search active.
+      // Only while focus is inside the search field or on a result button: never
+      // hijack Enter or the arrows once Tab moved focus to Clear, nav or Close.
+      const focusTarget = event.target instanceof Element ? event.target : null;
+      const inSearch = Boolean(focusTarget?.closest('.settings-search-wrap') || focusTarget?.closest('.search-result'));
+      if (inSearch && searchQuery && searchResults.length) {
         if (event.key === 'ArrowDown') {
           event.preventDefault();
           setFocusedResultIdx(prev => {
@@ -219,8 +223,10 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
           searchRef.current?.focus();
           return;
         }
-        // Close innermost disclosure or settings
-        const openDetails = mainRef.current?.querySelector('details[open]') as HTMLDetailsElement | null;
+        // Close the disclosure that actually holds focus, not the first one on the page.
+        const focusedEl = document.activeElement instanceof Element ? document.activeElement : null;
+        const candidate = focusedEl && mainRef.current?.contains(focusedEl) ? focusedEl.closest('details[open]') : null;
+        const openDetails = candidate instanceof HTMLDetailsElement ? candidate : null;
         if (openDetails) {
           event.preventDefault();
           openDetails.open = false;
@@ -247,6 +253,7 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
     if (targetSection !== resolvedSection) onSection(targetSection as SettingsSection);
     setSearchQuery('');
     setSearchResults([]);
+    setFocusedResultIdx(-1);
     setHighlightId(entry.anchorId);
     // Expand advanced if needed
     if (entry.advanced) {
@@ -363,7 +370,7 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
             <summary>{group.title}</summary>
             <div className="nav-group">
               {group.sections.map(s => (
-                <button key={s.id} className={s.id===resolvedSection ? "active nav-item" : "nav-item"} aria-current={s.id===resolvedSection ? "page" : undefined} onClick={()=>onSection(s.id as SettingsSection)} title={s.purpose}>
+                <button key={s.id} className={s.id===resolvedSection ? "active nav-item" : "nav-item"} aria-current={s.id===resolvedSection ? "page" : undefined} onClick={()=>{ setSearchQuery(''); setSearchResults([]); setFocusedResultIdx(-1); onSection(s.id as SettingsSection); }} title={s.purpose}>
                   <span className="nav-icon" aria-hidden="true">{ICONS[s.id] ?? '•'}</span>
                   <span className="nav-label">{s.label}</span>
                 {s.id==='appearance' && appearanceStudio.pending.length>0 && <span className="appearance-draft-count" aria-label={`${appearanceStudio.pending.length} unapplied`}>{appearanceStudio.pending.length}</span>}</button>
@@ -390,8 +397,8 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
               <p>{searchResults.length} {searchResults.length===1 ? 'result' : 'results'} for "{searchQuery}"</p>
             </div>
             <div className="settings-card search-results-card">
-              {searchResults.length ? searchResults.map(r=>(
-                <button key={r.id + r.section} className="search-result" onClick={()=>navigateToResult(r)}>
+              {searchResults.length ? searchResults.map((r, i)=>(
+                <button key={r.id + r.section} className={i===focusedResultIdx ? "search-result active" : "search-result"} data-result-index={i} onFocus={()=>setFocusedResultIdx(i)} onClick={()=>navigateToResult(r)}>
                   <strong>{r.label}</strong>
                   <span>{CATALOG_SECTIONS.find(s=>s.id===r.section)?.label} · {r.scopeLabel}{r.advanced ? ' · Advanced' : ''}</span>
                 </button>
