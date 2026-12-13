@@ -231,7 +231,7 @@ mod tests {
             v: 1,
             host: [7; 32],
             name: "Mac".into(),
-            relay: "https://relay.apex-terminal.xyz/".into(),
+            relay: "https://apex-terminal.xyz/".into(),
             addrs: vec!["127.0.0.1:41641".into()],
             inv: [1; 16],
             secret: [2; 32],

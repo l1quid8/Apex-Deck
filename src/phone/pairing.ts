@@ -6,7 +6,7 @@ import { addMachine, isPaired, withHints, type Machine, type MachineKind, type P
 import { CLOSE, type RemotePlugin } from "./remotePlugin.ts";
 
 /** Our relay. A link naming any other is refused (crates/apex-pairing/src/link.rs). */
-export const RELAY = "https://relay.apex-terminal.xyz/";
+export const RELAY = "https://apex-terminal.xyz/";
 const PREFIXES = ["apexdeck://pair?p=", "apexdeck-nightly://pair?p="] as const;
 /** Clock skew allowed past a link's expiry, as on the native side. */
 const SKEW_S = 120;

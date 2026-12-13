@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use serde::{Deserialize, Serialize};
 
-pub const RELAY: &str = "https://relay.apex-terminal.xyz/";
+pub const RELAY: &str = "https://apex-terminal.xyz/";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invite {
