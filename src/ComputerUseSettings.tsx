@@ -301,7 +301,7 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
         </div>}
         {(status?.appPromptsWarning || promptsError) && <p role="alert" className="danger-text">{status?.appPromptsWarning || promptsError}</p>}
       </div>}
-      {!windows && <div className="settings-row">
+      {!windows && <div className="settings-row" id="ucu-status" tabIndex={-1}>
         <div className="settings-label"><strong>Mac permissions</strong><small>Accessibility: {permission(status?.accessibilityTrusted)}<br />Input Monitoring: {permission(status?.listenEventAccess)}<br />Screen Recording: {permission(status?.screenCaptureAccess)}</small></div>
         <button disabled={busy || backend.demo || !status?.available} onClick={() => { void act('computer_setup'); }}>Open Unified Computer Use</button>
       </div>}
@@ -323,7 +323,7 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
       <div className="settings-row">
         <div className="settings-label"><strong>Preview</strong><small><span style={previewStyle} aria-hidden="true" /> <span style={{ marginLeft: 8 }}>{prefs.size.toFixed(1)}× · {prefs.accent} · {prefs.preset}</span>{prefs.customImage && <><br />Custom: {prefs.customImage.path.split('/').pop()}</>}</small></div>
         <div className="settings-label"><strong>Size</strong><small>Upstream range {0.5}–{4.0}</small></div>
-        <input type="range" min={0.5} max={4.0} step={0.1} value={prefs.size} disabled={busy} onChange={e=>{ const v=parseFloat(e.target.value); void commitPrefs({ ...prefs, size: v }); }} />
+        <input type="range" aria-label="Cursor size" aria-valuetext={`${prefs.size.toFixed(1)}×`} min={0.5} max={4.0} step={0.1} value={prefs.size} disabled={busy} onChange={e=>{ const v=parseFloat(e.target.value); void commitPrefs({ ...prefs, size: v }); }} />
       </div>
 
       <div className="settings-row">

@@ -2,6 +2,7 @@
 import { LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE } from './hostFacts.ts';
 
 export type SettingsScope = 'app' | 'host' | 'new-thread' | 'all';
+export type Platform = 'mac' | 'windows' | 'linux';
 export type SettingsSectionId = 
   | 'general' | 'appearance' | 'calls' | 'threads' | 'terminal'
   | 'models' | 'computers' | 'phones' | 'computer' | 'extensions' | 'gateway' | 'data' | 'about' | 'shortcuts';
@@ -26,6 +27,8 @@ export interface CatalogEntry {
   advanced?: boolean;
   anchorId: string;
   aliases?: string[];
+  /** Where the entry exists at all: omitted means everywhere. */
+  platforms?: Platform[];
 }
 
 export const CATALOG_SECTIONS: CatalogSection[] = [
@@ -93,11 +96,13 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
   { id: 'artifacts', section: 'general', label: 'New artifacts Open pane / Just notify', keywords: ['artifacts','files','pane','open','notify','new'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'artifacts' },
   { id: 'reply-suggestions', section: 'general', label: 'Suggestions after a reply', keywords: ['decision','card','next','steps','off','merge'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'reply-suggestions' },
   { id: 'run-buttons', section: 'general', label: 'Run buttons on code blocks', keywords: ['run','code','blocks','shell'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'run-buttons' },
-  { id: 'storage', section: 'general', label: 'Saved in / Show in Finder', keywords: ['saved','folder','location','finder','storage','data'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'storage' },
-  { id: 'remembered', section: 'general', label: 'Remembered models', keywords: ['remembered','models','clear','suggestions'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'remembered' },
-  { id: 'import', section: 'general', label: 'Older records / Review import', keywords: ['import','legacy','older','records','migration'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'import' },
-  { id: 'version', section: 'general', label: 'Version, check updates', keywords: ['version','updates','check','about'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'version' },
-  { id: 'theme-shortcut', section: 'general', label: 'Theme / Appearance shortcut', keywords: ['theme','appearance','skin'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'theme-shortcut' },
+  // General no longer holds storage, remembered models, import or version: those
+  // rows live on Data & storage and About, so the entries point at their real homes.
+  { id: 'storage', section: 'data', label: 'Saved work location', keywords: ['saved','folder','location','finder','storage','data','show'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'storage' },
+  { id: 'remembered', section: 'data', label: 'Remembered models', keywords: ['remembered','models','clear','suggestions'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'remembered', advanced: true },
+  { id: 'import', section: 'data', label: 'Older records / Review import', keywords: ['import','legacy','older','records','migration'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'older-records' },
+  { id: 'version', section: 'about', label: 'Version, check updates', keywords: ['version','updates','check','about'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'updates' },
+  { id: 'theme-shortcut', section: 'appearance', label: 'Theme / Appearance shortcut', keywords: ['theme','appearance','skin'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'mode' },
 
   // Calls
   { id: 'engine', section: 'calls', label: 'Call engine Local / GPT-Live', keywords: ['calls','engine','local','realtime','gpt-live','voice','microphone'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'engine' },
@@ -136,7 +141,7 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
   // Unified Computer Use
   { id: 'ucu-enable', section: 'computer', label: 'Enable Unified Computer Use', keywords: ['computer','use','enable','desktop','tools'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-enable' },
   { id: 'ucu-app-prompts', section: 'computer', label: 'App permissions: ask for each app or skip prompts', keywords: ['app','permissions','ask','skip','prompts','full','access','approval'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-app-prompts' },
-  { id: 'ucu-status', section: 'computer', label: 'Mac permissions and setup', keywords: ['setup','permissions','accessibility','screen','recording','input','monitoring'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-status' },
+  { id: 'ucu-status', section: 'computer', label: 'Mac permissions and setup', keywords: ['setup','permissions','accessibility','screen','recording','input','monitoring'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-status', platforms: ['mac'] },
   { id: 'ucu-away', section: 'computer', label: "Keep working while I'm away", keywords: ['away','lock','locked','idle','sleep','awake','shield','unattended','prompts'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-away' },
   { id: 'thread-grants', section: 'computer', label: 'Approval per Work thread', keywords: ['thread','grants','approval','allow','apps','permissions'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'thread-grants' },
   { id: 'cursor', section: 'computer', label: 'Cursor indicator and labels', keywords: ['cursor','pointer','mouse','labels','bubble','duration','indicator'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
@@ -173,11 +178,14 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
   { id: 'build-details', section: 'about', label: 'Build details and diagnostics', keywords: ['build','diagnostics','channel','test','local'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'build-details', advanced: true },
 ];
 
-export function searchSettings(query: string, entries: CatalogEntry[], visibleSectionIds?: Set<SettingsSectionId>): CatalogEntry[] {
+export function searchSettings(query: string, entries: CatalogEntry[], visibleSectionIds?: Set<SettingsSectionId>, platform?: Platform): CatalogEntry[] {
   const q = query.trim().toLowerCase();
   if (!q) return [];
   const tokens = q.split(/\s+/).filter(Boolean);
   let filtered = entries;
+  if (platform) {
+    filtered = filtered.filter(e => !e.platforms || e.platforms.includes(platform));
+  }
   if (visibleSectionIds) {
     filtered = filtered.filter(e => visibleSectionIds.has(e.section));
   }
