@@ -201,6 +201,8 @@ pub struct FinanceLinkCompleteReply {
 struct PendingLinkToken {
     link_token: String,
     created_at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exchanged_public_token_hashes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -219,9 +221,9 @@ impl Default for LinkWatchSchedule {
             fast_interval: Duration::from_secs(4),
             fast_window: Duration::from_secs(3 * 60),
             medium_interval: Duration::from_secs(15),
-            medium_window: Duration::from_secs(15 * 60),
+            medium_window: Duration::from_secs(10 * 60),
             slow_interval: Duration::from_secs(60),
-            max_watch: Duration::from_secs(60 * 60),
+            max_watch: Duration::from_secs(15 * 60),
         }
     }
 }
@@ -1053,6 +1055,7 @@ impl Finance {
             state.pending_link_tokens.push(PendingLinkToken {
                 link_token: token.to_string(),
                 created_at: now,
+                exchanged_public_token_hashes: Vec::new(),
             });
             if state.pending_link_tokens.len() > MAX_PENDING_LINK_TOKENS {
                 let excess = state.pending_link_tokens.len() - MAX_PENDING_LINK_TOKENS;
@@ -1090,6 +1093,39 @@ impl Finance {
             let _ = self.persist_current();
         }
         tokens
+    }
+
+    fn exchanged_public_token_hashes(&self, token: &str) -> HashSet<String> {
+        let state = self.state.lock().unwrap();
+        state
+            .pending_link_tokens
+            .iter()
+            .find(|entry| entry.link_token == token)
+            .map(|entry| entry.exchanged_public_token_hashes.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn record_exchanged_public_token(&self, token: &str, public_token_hash: String) {
+        let changed = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(entry) = state
+                .pending_link_tokens
+                .iter_mut()
+                .find(|entry| entry.link_token == token)
+            {
+                if !entry.exchanged_public_token_hashes.contains(&public_token_hash) {
+                    entry.exchanged_public_token_hashes.push(public_token_hash);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            let _ = self.persist_current();
+        }
     }
 
     fn remove_pending_link_token(&self, token: &str) {
@@ -1590,7 +1626,27 @@ impl Finance {
 
         let results = extract_hosted_public_tokens(&res);
         if results.is_empty() {
+            // Plaid returns empty link_sessions until the user finishes signing in / OAuth;
+            // keep the token pending so the watcher or later link_complete can recover it.
             return Ok(LinkTokenCheck::Pending);
+        }
+
+        let already_exchanged = self.exchanged_public_token_hashes(link_token);
+        let remaining: Vec<(String, String, Option<String>, Option<String>)> = results
+            .into_iter()
+            .filter_map(|(public_token, inst_id, inst_name)| {
+                let pt_hash = sha256_hex(public_token.trim());
+                if already_exchanged.contains(&pt_hash) {
+                    None
+                } else {
+                    Some((public_token, pt_hash, inst_id, inst_name))
+                }
+            })
+            .collect();
+
+        if remaining.is_empty() {
+            self.mark_link_token_completed(link_token);
+            return Ok(LinkTokenCheck::AlreadyCompleted);
         }
 
         let mut last_snapshot: Option<FinanceSnapshot> = None;
@@ -1599,12 +1655,15 @@ impl Finance {
         let mut any_transient_err = false;
         let mut all_permanent_token_err = true;
 
-        for (public_token, inst_id, inst_name) in results {
+        for (public_token, pt_hash, inst_id, inst_name) in remaining {
             match self
                 .link_exchange_checked(public_token, inst_id, inst_name)
                 .await
             {
                 Ok((item_id, snapshot)) => {
+                    // Record immediately so retries for another bank in the same Hosted Link
+                    // session never re-exchange this single-use public_token.
+                    self.record_exchanged_public_token(link_token, pt_hash);
                     item_ids.push(item_id);
                     last_snapshot = Some(snapshot);
                     all_permanent_token_err = false;
@@ -1629,7 +1688,11 @@ impl Finance {
         }
 
         if all_permanent_token_err {
-            self.remove_pending_link_token(link_token);
+            if !already_exchanged.is_empty() {
+                self.mark_link_token_completed(link_token);
+            } else {
+                self.remove_pending_link_token(link_token);
+            }
         }
         Err(first_err
             .map(|e| e.message)
@@ -2925,6 +2988,11 @@ mod tests {
         exchange_calls: AtomicUsize,
         fail_exchange_once: AtomicBool,
         invalid_link_token: AtomicBool,
+        link_token_get_calls: AtomicUsize,
+        hosted_second_bank: AtomicBool,
+        enforce_single_use_public_tokens: AtomicBool,
+        spent_public_tokens: std::sync::Mutex<HashSet<String>>,
+        fail_exchange_for_token_once: std::sync::Mutex<Option<String>>,
     }
 
     async fn spawn_mock_plaid(mock: Arc<MockPlaidState>) -> (String, String, tokio::task::JoinHandle<()>) {
@@ -3000,6 +3068,7 @@ mod tests {
                             }
                         }
                         "/link/token/get" => {
+                            mock.link_token_get_calls.fetch_add(1, Ordering::SeqCst);
                             if mock.invalid_link_token.load(Ordering::SeqCst) {
                                 ("400 Bad Request", json!({
                                     "error_type": "INVALID_INPUT",
@@ -3007,13 +3076,20 @@ mod tests {
                                     "error_message": "link_token has expired"
                                 }))
                             } else if mock.hosted_ready.load(Ordering::SeqCst) {
+                                let mut item_add_results = vec![json!({
+                                    "public_token": "public-production-abc",
+                                    "institution": { "institution_id": "ins_example1", "name": "Example Bank" }
+                                })];
+                                if mock.hosted_second_bank.load(Ordering::SeqCst) {
+                                    item_add_results.push(json!({
+                                        "public_token": "public-production-second",
+                                        "institution": { "institution_id": "ins_example2", "name": "Second Bank" }
+                                    }));
+                                }
                                 ("200 OK", json!({
                                     "link_sessions": [{
                                         "results": {
-                                            "item_add_results": [{
-                                                "public_token": "public-production-abc",
-                                                "institution": { "institution_id": "ins_example1", "name": "Example Bank" }
-                                            }]
+                                            "item_add_results": item_add_results
                                         }
                                     }]
                                 }))
@@ -3023,11 +3099,34 @@ mod tests {
                         }
                         "/item/public_token/exchange" => {
                             mock.exchange_calls.fetch_add(1, Ordering::SeqCst);
-                            if mock.fail_exchange_once.swap(false, Ordering::SeqCst) {
+                            let pt = body["public_token"].as_str().unwrap_or("");
+                            let fail_specific = {
+                                let mut guard = mock.fail_exchange_for_token_once.lock().unwrap();
+                                if guard.as_deref() == Some(pt) {
+                                    *guard = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if mock.fail_exchange_once.swap(false, Ordering::SeqCst) || fail_specific {
                                 ("500 Internal Server Error", json!({
                                     "error_type": "API_ERROR",
                                     "error_code": "INTERNAL_SERVER_ERROR",
                                     "error_message": "transient exchange failure"
+                                }))
+                            } else if mock.enforce_single_use_public_tokens.load(Ordering::SeqCst)
+                                && !mock.spent_public_tokens.lock().unwrap().insert(pt.to_string())
+                            {
+                                ("400 Bad Request", json!({
+                                    "error_type": "INVALID_INPUT",
+                                    "error_code": "INVALID_PUBLIC_TOKEN",
+                                    "error_message": "provided public token has already been exchanged"
+                                }))
+                            } else if pt == "public-production-second" {
+                                ("200 OK", json!({
+                                    "access_token": "access-production-second-token",
+                                    "item_id": "item-example-2"
                                 }))
                             } else {
                                 ("200 OK", json!({
@@ -3036,28 +3135,47 @@ mod tests {
                                 }))
                             }
                         }
-                        "/accounts/get" => ("200 OK", json!({
-                            "item": { "item_id": "item-example-1", "institution_id": "ins_example1" },
-                            "accounts": [
-                                {
-                                    "account_id": "acc_card_a",
-                                    "name": "Travel Card",
-                                    "official_name": "Travel Rewards Card",
-                                    "mask": "4242",
-                                    "type": "credit",
-                                    "subtype": "credit card",
-                                    "balances": { "current": 410.25, "available": 4589.75, "limit": 5000.0, "iso_currency_code": "USD" }
-                                },
-                                {
-                                    "account_id": "acc_card_b",
-                                    "name": "Dining Card",
-                                    "mask": "8899",
-                                    "type": "credit",
-                                    "subtype": "credit card",
-                                    "balances": { "current": 125.50, "available": 2874.50, "limit": 3000.0, "iso_currency_code": "USD" }
-                                }
-                            ]
-                        })),
+                        "/accounts/get" => {
+                            let is_second = body["access_token"].as_str() == Some("access-production-second-token");
+                            if is_second {
+                                ("200 OK", json!({
+                                    "item": { "item_id": "item-example-2", "institution_id": "ins_example2" },
+                                    "accounts": [
+                                        {
+                                            "account_id": "acc_second_checking",
+                                            "name": "Second Checking",
+                                            "mask": "1111",
+                                            "type": "depository",
+                                            "subtype": "checking",
+                                            "balances": { "current": 800.0, "available": 800.0, "iso_currency_code": "USD" }
+                                        }
+                                    ]
+                                }))
+                            } else {
+                                ("200 OK", json!({
+                                    "item": { "item_id": "item-example-1", "institution_id": "ins_example1" },
+                                    "accounts": [
+                                        {
+                                            "account_id": "acc_card_a",
+                                            "name": "Travel Card",
+                                            "official_name": "Travel Rewards Card",
+                                            "mask": "4242",
+                                            "type": "credit",
+                                            "subtype": "credit card",
+                                            "balances": { "current": 410.25, "available": 4589.75, "limit": 5000.0, "iso_currency_code": "USD" }
+                                        },
+                                        {
+                                            "account_id": "acc_card_b",
+                                            "name": "Dining Card",
+                                            "mask": "8899",
+                                            "type": "credit",
+                                            "subtype": "credit card",
+                                            "balances": { "current": 125.50, "available": 2874.50, "limit": 3000.0, "iso_currency_code": "USD" }
+                                        }
+                                    ]
+                                }))
+                            }
+                        }
                         "/transactions/sync" => {
                             let call_num = mock.sync_calls.fetch_add(1, Ordering::SeqCst);
                             let cursor = body["cursor"].as_str().unwrap_or("");
@@ -3248,6 +3366,11 @@ mod tests {
                 exchange_calls: AtomicUsize::new(0),
                 fail_exchange_once: AtomicBool::new(false),
                 invalid_link_token: AtomicBool::new(false),
+                link_token_get_calls: AtomicUsize::new(0),
+                hosted_second_bank: AtomicBool::new(false),
+                enforce_single_use_public_tokens: AtomicBool::new(false),
+                spent_public_tokens: std::sync::Mutex::new(HashSet::new()),
+                fail_exchange_for_token_once: std::sync::Mutex::new(None),
             });
             let (prod_url, sb_url, server_handle) = spawn_mock_plaid(Arc::clone(&mock)).await;
             let finance = Finance::with_endpoints(dir.path().to_path_buf(), prod_url, sb_url, false);
@@ -3562,6 +3685,11 @@ mod tests {
                 exchange_calls: AtomicUsize::new(0),
                 fail_exchange_once: AtomicBool::new(false),
                 invalid_link_token: AtomicBool::new(false),
+                link_token_get_calls: AtomicUsize::new(0),
+                hosted_second_bank: AtomicBool::new(false),
+                enforce_single_use_public_tokens: AtomicBool::new(false),
+                spent_public_tokens: std::sync::Mutex::new(HashSet::new()),
+                fail_exchange_for_token_once: std::sync::Mutex::new(None),
             });
             let (prod_url, sb_url, server_handle) = spawn_mock_plaid(Arc::clone(&mock)).await;
             let reload = || Finance::with_endpoints(dir.path().to_path_buf(), prod_url.clone(), sb_url.clone(), false);
@@ -3683,6 +3811,11 @@ mod tests {
                 exchange_calls: AtomicUsize::new(0),
                 fail_exchange_once: AtomicBool::new(false),
                 invalid_link_token: AtomicBool::new(false),
+                link_token_get_calls: AtomicUsize::new(0),
+                hosted_second_bank: AtomicBool::new(false),
+                enforce_single_use_public_tokens: AtomicBool::new(false),
+                spent_public_tokens: std::sync::Mutex::new(HashSet::new()),
+                fail_exchange_for_token_once: std::sync::Mutex::new(None),
             });
             let (prod_url, sb_url, server_handle) = spawn_mock_plaid(Arc::clone(&mock)).await;
             let fast_schedule = LinkWatchSchedule {
@@ -3720,11 +3853,58 @@ mod tests {
             assert_eq!(done.snapshot.items.len(), 1);
             assert!(load_state_file(&finance_path).pending_link_tokens.is_empty());
 
-            // 2. Background watcher recovers a completed Hosted Link even if the phone never calls link_complete
-            //    (e.g. Chase App-to-App OAuth completed in Safari after the iOS sheet was dismissed).
+            // 2. Multi-bank partial exchange: when bank 1 succeeds and bank 2 fails transiently,
+            //    retries (even after reload) MUST skip bank 1's single-use public_token and only exchange bank 2.
             finance.unlink_item("item-example-1".into()).await.unwrap();
             mock.hosted_ready.store(false, Ordering::SeqCst);
+            mock.hosted_second_bank.store(true, Ordering::SeqCst);
+            mock.spent_public_tokens.lock().unwrap().clear();
+            mock.enforce_single_use_public_tokens.store(true, Ordering::SeqCst);
+            *mock.fail_exchange_for_token_once.lock().unwrap() = Some("public-production-second".into());
+            let multi_exchanges_before = mock.exchange_calls.load(Ordering::SeqCst);
+
+            let multi_session = finance.link_begin(false, true, Arc::new(|| {})).await.unwrap();
+            let multi_token = multi_session.link_token.unwrap();
+            mock.hosted_ready.store(true, Ordering::SeqCst);
+
+            let partial = finance.link_complete(multi_token.clone()).await.unwrap();
+            assert!(partial.completed, "first bank succeeded immediately");
+            assert_eq!(partial.snapshot.items.len(), 1);
+            let persisted_partial = load_state_file(&finance_path);
+            assert_eq!(persisted_partial.pending_link_tokens.len(), 1, "pending token stays for second bank retry");
+            assert_eq!(
+                persisted_partial.pending_link_tokens[0].exchanged_public_token_hashes.len(),
+                1,
+                "first bank's public_token hash persisted so it is never re-exchanged"
+            );
+            assert!(
+                !std::fs::read_to_string(&finance_path).unwrap().contains("public-production-abc"),
+                "raw public_token must never be persisted to finance.json"
+            );
+
+            // Reload from disk and retry: bank 1 MUST NOT be re-exchanged (mock would reject with INVALID_PUBLIC_TOKEN).
+            let reloaded_multi =
+                Finance::with_endpoints(dir.path().to_path_buf(), prod_url.clone(), sb_url.clone(), false);
+            let multi_done = reloaded_multi.link_complete(multi_token).await.unwrap();
+            assert!(multi_done.completed);
+            assert_eq!(multi_done.snapshot.items.len(), 2, "both banks linked cleanly");
+            assert!(load_state_file(&finance_path).pending_link_tokens.is_empty());
+            assert_eq!(
+                mock.exchange_calls.load(Ordering::SeqCst),
+                multi_exchanges_before + 3,
+                "1 for bank1 + 1 failed bank2 + 1 retried bank2 (bank1 never retried)"
+            );
+
+            reloaded_multi.unlink_item("item-example-2".into()).await.unwrap();
+            reloaded_multi.unlink_item("item-example-1".into()).await.unwrap();
+            mock.hosted_second_bank.store(false, Ordering::SeqCst);
+            mock.enforce_single_use_public_tokens.store(false, Ordering::SeqCst);
+
+            // 3. Background watcher MUST keep the token across multiple Pending (empty) polls while
+            //    the user is still signing in, then recover once Plaid finishes (e.g. Chase App-to-App OAuth).
+            mock.hosted_ready.store(false, Ordering::SeqCst);
             let exchanges_before = mock.exchange_calls.load(Ordering::SeqCst);
+            let get_calls_before = mock.link_token_get_calls.load(Ordering::SeqCst);
 
             let watched = Finance::with_options(
                 dir.path().to_path_buf(),
@@ -3748,6 +3928,24 @@ mod tests {
             let watched_token = watched_session.link_token.unwrap();
             assert_eq!(load_state_file(&finance_path).pending_link_tokens.len(), 1);
 
+            // Wait for at least 3 Pending polls before user finishes OAuth; token MUST remain pending.
+            for _ in 0..100 {
+                if mock.link_token_get_calls.load(Ordering::SeqCst) >= get_calls_before + 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(
+                mock.link_token_get_calls.load(Ordering::SeqCst) >= get_calls_before + 3,
+                "watcher polled Plaid while user was signing in"
+            );
+            assert_eq!(
+                load_state_file(&finance_path).pending_link_tokens.len(),
+                1,
+                "Pending polls must NOT drop the link_token before sign-in finishes"
+            );
+            assert_eq!(changed_count.load(Ordering::SeqCst), 0);
+
             // Simulate user finishing Chase OAuth in Safari / Chase app later.
             mock.hosted_ready.store(true, Ordering::SeqCst);
             for _ in 0..100 {
@@ -3770,16 +3968,49 @@ mod tests {
                 "must not double-exchange after background recovery"
             );
 
-            // 3. Pending link token survives daemon restart and is rescued by sync(None) (and startup recovery).
+            // 4. Abandoned sign-in: watcher exits cleanly once max_watch elapses instead of polling forever,
+            //    while keeping the token persisted for manual sync(None) rescue until LINK_TOKEN_TTL_MS.
             watched.unlink_item("item-example-1".into()).await.unwrap();
             mock.hosted_ready.store(false, Ordering::SeqCst);
-            let before_restart =
-                Finance::with_endpoints(dir.path().to_path_buf(), prod_url.clone(), sb_url.clone(), false);
-            let restart_session = before_restart.link_begin(false, true, Arc::new(|| {})).await.unwrap();
-            assert!(restart_session.link_token.is_some());
+            let short_watch = LinkWatchSchedule {
+                fast_interval: Duration::from_millis(15),
+                fast_window: Duration::from_millis(40),
+                medium_interval: Duration::from_millis(20),
+                medium_window: Duration::from_millis(60),
+                slow_interval: Duration::from_millis(25),
+                max_watch: Duration::from_millis(75),
+            };
+            let bounded = Finance::with_options(
+                dir.path().to_path_buf(),
+                prod_url.clone(),
+                sb_url.clone(),
+                false,
+                Some(short_watch),
+            );
+            let abandoned_session = bounded.link_begin(false, true, Arc::new(|| {})).await.unwrap();
+            assert!(abandoned_session.link_token.is_some());
+            for _ in 0..50 {
+                if !bounded.link_watcher_running.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(
+                !bounded.link_watcher_running.load(Ordering::Acquire),
+                "watcher must exit after max_watch elapses"
+            );
+            let calls_after_exit = mock.link_token_get_calls.load(Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(
+                mock.link_token_get_calls.load(Ordering::SeqCst),
+                calls_after_exit,
+                "no further background Plaid calls after watcher exits"
+            );
+            // Token is still persisted until 6h TTL so sync(None) rescues it if user finishes later.
             assert_eq!(load_state_file(&finance_path).pending_link_tokens.len(), 1);
-            drop(before_restart);
+            drop(bounded);
 
+            // 5. Pending link token survives daemon restart and is rescued by sync(None).
             mock.hosted_ready.store(true, Ordering::SeqCst);
             let after_restart =
                 Finance::with_endpoints(dir.path().to_path_buf(), prod_url.clone(), sb_url.clone(), false);
@@ -3787,7 +4018,7 @@ mod tests {
             assert_eq!(rescued.items.len(), 1, "sync(None) rescues persisted Hosted Link across restart");
             assert!(load_state_file(&finance_path).pending_link_tokens.is_empty());
 
-            // 4. Permanent INVALID_LINK_TOKEN removes the pending token cleanly.
+            // 6. Permanent INVALID_LINK_TOKEN removes the pending token cleanly.
             mock.hosted_ready.store(false, Ordering::SeqCst);
             let expired_session = after_restart.link_begin(false, true, Arc::new(|| {})).await.unwrap();
             let expired_token = expired_session.link_token.unwrap();

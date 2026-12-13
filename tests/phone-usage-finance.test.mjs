@@ -87,6 +87,30 @@ test('completeInAppBankLink retries Plaid lag and transient reconnect errors on 
   });
   assert.equal(stopCalls, 1);
   assert.equal(stopped.reply?.completed, false);
+
+  // Stalled 28s RPC timeout stops retrying once maxTotalMs is exceeded instead of stacking 5×28s.
+  let clock = 1_000;
+  let timeoutCalls = 0;
+  const timeoutSlept = [];
+  const budgeted = await completeInAppBankLink({
+    complete: async () => {
+      timeoutCalls += 1;
+      clock += 28_000;
+      throw new Error('this Mac took too long to respond');
+    },
+    linkToken: 'lt-timeout',
+    outcome: 'completed',
+    delaysMs: [0, 1_000, 2_000, 3_000, 4_000],
+    maxTotalMs: 25_000,
+    now: () => clock,
+    sleep: async (ms) => {
+      timeoutSlept.push(ms);
+      clock += ms;
+    },
+  });
+  assert.equal(timeoutCalls, 1);
+  assert.deepEqual(timeoutSlept, []);
+  assert.match(String(budgeted.lastError), /took too long/);
 });
 
 test('finance balance visibility defaults hidden, never writes on load, and remembers explicit choices', () => {

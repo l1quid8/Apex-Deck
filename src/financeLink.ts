@@ -16,6 +16,12 @@ export const IN_APP_COMPLETED_POLL_DELAYS_MS: readonly number[] = [0, 1000, 2000
  */
 export const IN_APP_CANCELLED_POLL_DELAYS_MS: readonly number[] = [0, 1500];
 
+/**
+ * Total wall-clock budget (ms) across retries so a stalled 28s RPC timeout on Mac
+ * Settings or iPhone never stacks 5×28s (~140s) of spinning UI before surfacing an error.
+ */
+export const IN_APP_POLL_MAX_TOTAL_MS = 25_000;
+
 export const IN_APP_UNLINKED_NOTICE =
   "Bank sign-in closed before a bank was linked. If you just finished signing in, Apex Deck will keep checking in the background.";
 
@@ -24,6 +30,8 @@ export interface CompleteInAppBankLinkOptions {
   linkToken: string;
   outcome: "completed" | "cancelled";
   delaysMs?: readonly number[];
+  maxTotalMs?: number;
+  now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   shouldStop?: () => boolean;
 }
@@ -40,6 +48,8 @@ export async function completeInAppBankLink({
   linkToken,
   outcome,
   delaysMs,
+  maxTotalMs = IN_APP_POLL_MAX_TOTAL_MS,
+  now = Date.now,
   sleep = defaultSleep,
   shouldStop,
 }: CompleteInAppBankLinkOptions): Promise<CompleteInAppBankLinkResult> {
@@ -50,14 +60,18 @@ export async function completeInAppBankLink({
         ? IN_APP_COMPLETED_POLL_DELAYS_MS
         : IN_APP_CANCELLED_POLL_DELAYS_MS;
 
+  const startedAt = now();
   let lastReply: FinanceLinkCompleteReply | null = null;
   let lastError: unknown = null;
 
-  for (const delay of schedule) {
+  for (let i = 0; i < schedule.length; i += 1) {
+    const delay = schedule[i];
     if (shouldStop?.()) break;
+    if (i > 0 && now() - startedAt + delay >= maxTotalMs) break;
     if (delay > 0) {
       await sleep(delay);
       if (shouldStop?.()) break;
+      if (i > 0 && now() - startedAt >= maxTotalMs) break;
     }
     try {
       const reply = await complete(linkToken);

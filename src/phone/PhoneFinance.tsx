@@ -123,7 +123,6 @@ interface PendingHostedLink {
   token: string;
   url: string | null;
   itemCount: number;
-  slotsUsed: number;
   itemIds: string[];
 }
 
@@ -407,7 +406,6 @@ export function PhoneFinance({
     if (!pendingHosted || !snapshot || pendingHosted.hostId !== activeHostId) return;
     const addedNewBank =
       snapshot.items.length > pendingHosted.itemCount ||
-      snapshot.lifetimeSlotsUsed > pendingHosted.slotsUsed ||
       snapshot.items.some((i) => !pendingHosted.itemIds.includes(i.itemId));
     if (addedNewBank) {
       const knownIds = pendingHosted.itemIds;
@@ -541,7 +539,6 @@ export function PhoneFinance({
           token: session.linkToken,
           url: safeHostedUrl,
           itemCount: snapshot?.items.length ?? 0,
-          slotsUsed: snapshot?.lifetimeSlotsUsed ?? 0,
           itemIds: baselineIds,
         });
         window.open(safeHostedUrl, "_blank", "noopener,noreferrer");
