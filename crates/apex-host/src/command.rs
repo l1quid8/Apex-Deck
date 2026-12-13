@@ -48,8 +48,11 @@ pub enum Command {
     SettingsReplySuggestionsSet { mode: crate::reply_suggestions::Mode },
     /// Agent copies on this machine: on or off, and 1 to 4 per agent per thread.
     SettingsAgentCopiesSet { enabled: bool, max_per_agent: usize },
-    ArtifactsLoad { room: String },
-    ArtifactsSave { room: String, artifacts: Value },
+    /// With `withRevision: true`, `{revision, file}`; otherwise the raw saved file or null.
+    ArtifactsLoad { room: String, #[serde(default)] with_revision: bool },
+    /// With `revision`, a compare-and-save returning `{status, revision, file}`;
+    /// without it, the legacy unconditional save returning null.
+    ArtifactsSave { room: String, artifacts: Value, #[serde(default)] revision: Option<String> },
     AnswersLoad { room: String },
     /// The steps index, one reply's steps (`seq`), or one turn that ended without a reply (`ended`: its index in the `ended` list).
     RoomSteps { room: String, #[serde(default)] seq: Option<usize>, #[serde(default)] ended: Option<usize> },
@@ -919,8 +922,10 @@ impl Host {
             SettingsCodeModeSet { enabled } => reply(self.settings_code_mode_set(enabled)?),
             SettingsReplySuggestionsSet { mode } => reply(self.settings_reply_suggestions_set(mode)?),
             SettingsAgentCopiesSet { enabled, max_per_agent } => reply(self.settings_agent_copies_set(enabled, max_per_agent)?),
-            ArtifactsLoad { room } => reply(self.artifacts_load(room)?),
-            ArtifactsSave { room, artifacts } => reply(self.artifacts_save(room, artifacts)?),
+            ArtifactsLoad { room, with_revision: true } => reply(self.artifacts_load_with_revision(room)?),
+            ArtifactsLoad { room, with_revision: false } => reply(self.artifacts_load(room)?),
+            ArtifactsSave { room, artifacts, revision: Some(revision) } => reply(self.artifacts_save_if(room, artifacts, revision)?),
+            ArtifactsSave { room, artifacts, revision: None } => reply(self.artifacts_save(room, artifacts)?),
             AnswersLoad { room } => reply(self.answers_load(room)?),
             RoomSteps { room, seq, ended } => reply(self.steps_load(room, seq, ended)?),
             AnswerSave { room, key, fingerprint, inputs, revision } => reply(self.answer_save(room, key, fingerprint, inputs, revision)?),

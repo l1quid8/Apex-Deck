@@ -4042,6 +4042,17 @@ impl Host {
         self.store.save_artifacts(&room, &artifacts)
     }
 
+    /// A thread's artifacts with the revision a later conditional save must name.
+    pub fn artifacts_load_with_revision(&self, room: String) -> Result<crate::storage::ArtifactsSnapshot, String> {
+        self.store.artifacts_snapshot(&room)
+    }
+
+    /// Save only when `revision` is still current, so a stale window (say a
+    /// thread left open on the Mac) can't overwrite a pin made elsewhere.
+    pub fn artifacts_save_if(&self, room: String, artifacts: serde_json::Value, revision: String) -> Result<crate::storage::ArtifactsSave, String> {
+        self.store.save_artifacts_if(&room, &artifacts, &revision)
+    }
+
     /// The settings people chose on the cards in a thread's replies (src/interactiveAnswers).
     pub fn answers_load(&self, room: String) -> Result<Option<crate::storage::AnswersFile>, String> {
         self.store.answers(&room)
