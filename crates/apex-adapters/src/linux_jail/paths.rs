@@ -272,18 +272,23 @@ pub fn check_bindable_file(
     check_read(canonical, &strict_protected, mounts)?;
 
     let file_place = mounts.place(canonical);
-    let allowed_roots = [
-        home.join(".local/bin"),
-        home.join(".local/share/claude/versions"),
-        home.join(".grok/downloads"),
+    let allowed_subtrees: [(&Path, &str); 3] = [
+        (&local_root, "bin"),
+        (&local_root, "share/claude/versions"),
+        (&grok_root, "downloads"),
     ];
-    let in_allowed_cli_subtree = allowed_roots.iter().any(|root| {
-        let root_real = resolved(root);
-        if canonical == root_real || !canonical.starts_with(&root_real) {
+    let in_allowed_cli_subtree = allowed_subtrees.iter().any(|(parent_real, rel)| {
+        let expected = parent_real.join(rel);
+        // Refuse symlink or bind-mount redirection of the allowed directory itself.
+        if resolved(&expected) != expected {
             return false;
         }
-        let dir_place = mounts.place(&root_real);
-        file_place.0 == dir_place.0 && file_place.1.starts_with(&dir_place.1)
+        if canonical == expected || !canonical.starts_with(&expected) {
+            return false;
+        }
+        let parent_place = mounts.place(parent_real);
+        let expected_root = parent_place.1.join(rel);
+        file_place.0 == parent_place.0 && file_place.1.starts_with(&expected_root)
     });
     if in_allowed_cli_subtree {
         Ok(())
@@ -619,6 +624,19 @@ mod tests {
             // Bind-mount of ~/.grok/auth.json into ~/.grok/downloads
             "33 22 8:2 /me/.grok/auth.json /fake/me/.grok/downloads/auth-mnt rw - ext4 /dev/sda2 rw",
         ]);
+        // Bind-mount redirecting the allowed directory itself (~/.local/bin -> ~/.local/share/secrets)
+        let redirected_dir_mounts = table(&[
+            "34 22 8:2 /me/.local/share/secrets /fake/me/.local/bin rw - ext4 /dev/sda2 rw",
+            "35 22 8:2 /me/.grok/private /fake/me/.grok/downloads rw - ext4 /dev/sda2 rw",
+        ]);
+        assert!(
+            check_bindable_file(&home.join(".local/bin/secret-tool"), &home, &data, &protected, &redirected_dir_mounts).is_err(),
+            "bind-mounting another subtree directly onto ~/.local/bin must be refused"
+        );
+        assert!(
+            check_bindable_file(&home.join(".grok/downloads/secret-tool"), &home, &data, &protected, &redirected_dir_mounts).is_err(),
+            "bind-mounting another subtree directly onto ~/.grok/downloads must be refused"
+        );
 
         // Clean PATH binaries and known CLI install locations pass
         for allowed in [

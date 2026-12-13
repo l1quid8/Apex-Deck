@@ -373,6 +373,28 @@ fn check_bindable_file(
     Ok(())
 }
 
+fn read_small_regular_file(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 /// When the resolved program (or its symlink target) lives outside the clean
 /// directories `bwrap_args` will mount — e.g. under `~/.local/bin` or `~/.grok` —
 /// bind just that executable file (and Muse's sibling versioned binary, if any)
@@ -421,27 +443,27 @@ fn bind_program_if_needed(
     if name == std::ffi::OsStr::new("muse") {
         if let Some(parent) = canonical.parent() {
             let version_path = parent.join(".muse-version");
-            if let Ok(version) = std::fs::read_to_string(&version_path) {
-                let version = version.trim();
-                if !version.is_empty()
-                    && version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
-                {
-                    if let Ok(version_real) = version_path.canonicalize() {
-                        check_bindable_file(&version_real, home, data_dir, protected, mounts, false)?;
+            if let Ok(version_real) = version_path.canonicalize() {
+                check_bindable_file(&version_real, home, data_dir, protected, mounts, false)?;
+                if let Some(raw) = read_small_regular_file(&version_real, 64) {
+                    let version = raw.trim();
+                    if !version.is_empty()
+                        && version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+                    {
                         restored.push(Bind {
                             source: version_real,
                             target: bin_dir.join(".muse-version"),
                             writable: false,
                         });
-                    }
-                    let muse_bin = parent.join(format!("muse-bin-{version}"));
-                    if let Ok(muse_bin_real) = muse_bin.canonicalize() {
-                        check_bindable_file(&muse_bin_real, home, data_dir, protected, mounts, true)?;
-                        restored.push(Bind {
-                            source: muse_bin_real,
-                            target: bin_dir.join(format!("muse-bin-{version}")),
-                            writable: false,
-                        });
+                        let muse_bin = parent.join(format!("muse-bin-{version}"));
+                        if let Ok(muse_bin_real) = muse_bin.canonicalize() {
+                            check_bindable_file(&muse_bin_real, home, data_dir, protected, mounts, true)?;
+                            restored.push(Bind {
+                                source: muse_bin_real,
+                                target: bin_dir.join(format!("muse-bin-{version}")),
+                                writable: false,
+                            });
+                        }
                     }
                 }
             }
@@ -1040,6 +1062,30 @@ mod tests {
             symlink(&target, local_bin.join(link_name)).unwrap();
             assert!(build(link_name).is_err(), "expected refused: {dir_name}");
         }
+
+        // Oversized .muse-version is ignored rather than read unboundedly
+        std::fs::write(local_bin.join(".muse-version"), "a".repeat(256)).unwrap();
+        let muse_oversized = build("muse").unwrap();
+        assert!(!muse_oversized.restored.iter().any(|b| b.target == Path::new("/.apex/bin/.muse-version")));
+
+        // Redirecting ~/.local/bin itself via symlink to another protected .local subtree is refused
+        let alt_home = root.join("me-symlink");
+        let alt_data = alt_home.join(".local/share/apex");
+        let alt_secrets = alt_home.join(".local/share/secrets");
+        let alt_project = alt_home.join("work/app");
+        for dir in [&alt_data, &alt_secrets, &alt_project] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        make_exec(&alt_secrets.join("tool"), "#!/bin/sh\n");
+        symlink(&alt_secrets, alt_home.join(".local/bin")).unwrap();
+        let alt_path = std::env::join_paths([alt_home.join(".local/bin"), PathBuf::from("/usr/bin")]).unwrap();
+        assert!(
+            build_spec(
+                Path::new("tool"), &[], &alt_project, apex_core::Access::Read, None,
+                &alt_home, &alt_data, "r", "b", &alt_path, &[], &[], &[],
+            ).is_err(),
+            "symlinking ~/.local/bin itself to another protected .local subtree must be refused"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
