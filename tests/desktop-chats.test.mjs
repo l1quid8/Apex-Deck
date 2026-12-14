@@ -402,3 +402,17 @@ test('host fallback titles never replace legacy local titles and in-flight user 
  const pending=[{...panes[0],hostTitlePending:'My new title',title:'My new title'}];
  assert.equal(reconcileWorkPanes(pending,ws,catalog,emptyCatalog(),()=>true)[0].title,'My new title');
 });
+
+test('desktop Work pane adopts host instant auto-title and subsequent AI upgrade', () => {
+  const ws = [{ id: 'w', path: '/repo', name: 'P' }];
+  let panes = [{ id: 'a', workspaceId: 'w', kind: 'chat', title: 'Group chat' }];
+  const initial = listed(emptyCatalog(), 'local', [{ id: 'a', kind: 'work', cwd: '/repo', title: 'New chat', metadataRevision: 0, titleExplicit: false }], 1);
+  panes = reconcileWorkPanes(panes, ws, initial, emptyCatalog(), () => true);
+  assert.equal(panes[0].title, 'Group chat');
+  const instant = listed(initial, 'local', [{ id: 'a', kind: 'work', cwd: '/repo', title: 'Fix the desktop login timeout', metadataRevision: 1, titleExplicit: true }], 2);
+  panes = reconcileWorkPanes(panes, ws, instant, initial, () => true);
+  assert.equal(panes[0].title, 'Fix the desktop login timeout');
+  const upgraded = listed(instant, 'local', [{ id: 'a', kind: 'work', cwd: '/repo', title: 'Desktop login timeout', metadataRevision: 2, titleExplicit: true }], 3);
+  panes = reconcileWorkPanes(panes, ws, upgraded, instant, () => true);
+  assert.equal(panes[0].title, 'Desktop login timeout');
+});

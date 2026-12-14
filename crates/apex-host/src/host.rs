@@ -2110,16 +2110,32 @@ impl Host {
         self.room_event(id, event);
     }
 
-    async fn prepare_held_work_post(&self, id: &str, handle: &RoomHandle, participant: &ParticipantId, pause_id: &str, held: &apex_core::HeldMessage) -> Result<HeldWorkPost, String> {
+    async fn prepare_held_work_post(self: &Arc<Self>, id: &str, handle: &RoomHandle, participant: &ParticipantId, pause_id: &str, held: &apex_core::HeldMessage) -> Result<HeldWorkPost, String> {
         self.refuse_moved_chat(id)?;
         if handle.runtime.participant_slot_busy(participant) { return Ok(HeldWorkPost::Busy); }
         self.prepare_post_context(id, handle, &held.text, Some(std::slice::from_ref(participant))).await?;
+        let (had_prior_human_prompt, participants) = {
+            let room = handle.room.lock().await;
+            let transcript = room.transcript();
+            (crate::thread_titles::has_prior_human_prompt(transcript, transcript.len()), room.configs())
+        };
+        let added_human: Mutex<Option<apex_core::Message>> = Mutex::new(None);
         let outcome = handle.runtime.begin_held_work_post(
             participant, pause_id, &held.id,
             &|snapshot| self.commit_client_snapshot(id, handle, snapshot),
-            &|event| self.publish_committed_post(id, handle, event),
+            &|event| {
+                if let RoomEvent::MessageAdded { message } = &event {
+                    if matches!(message.speaker, apex_core::Speaker::Human) {
+                        *added_human.lock().unwrap() = Some(message.clone());
+                    }
+                }
+                self.publish_committed_post(id, handle, event);
+            },
         ).await?;
         if let HeldWorkPost::Ready(batch) = outcome {
+            if let Some(human_message) = added_human.into_inner().unwrap() {
+                crate::thread_titles::on_human_message(self, id, &human_message, had_prior_human_prompt, participants, vec![participant.clone()]);
+            }
             handle.observation_revision.fetch_add(1, Ordering::SeqCst);
             return Ok(HeldWorkPost::Ready(batch.with_answer_guidance(held.interactive_answers, apex_core::GeneratedUiCapability::Unsupported)));
         }
@@ -2128,17 +2144,38 @@ impl Host {
 
     /// `recipients` is `None` for a message the room already took: its
     /// record answers, whoever it went to.
-    async fn prepare_receipted_work_post(&self, id: &str, handle: &RoomHandle, recipients: Vec<ParticipantId>, held: &apex_core::HeldMessage) -> Result<(Option<TurnBatch>, apex_core::ClientMessageRecord), String> {
+    async fn prepare_receipted_work_post(self: &Arc<Self>, id: &str, handle: &RoomHandle, recipients: Vec<ParticipantId>, held: &apex_core::HeldMessage) -> Result<(Option<TurnBatch>, apex_core::ClientMessageRecord), String> {
         let known = handle.checkpoint.lock().unwrap().snapshot.client_messages.contains_key(&held.id);
         if !known {
             self.refuse_moved_chat(id)?;
             self.prepare_post_context(id, handle, &held.text, Some(&recipients)).await?;
         }
+        let (had_prior_human_prompt, participants) = if known {
+            (true, Vec::new())
+        } else {
+            let room = handle.room.lock().await;
+            let transcript = room.transcript();
+            (crate::thread_titles::has_prior_human_prompt(transcript, transcript.len()), room.configs())
+        };
+        let preferred_targets = recipients.clone();
+        let added_human: Mutex<Option<apex_core::Message>> = Mutex::new(None);
         let accepted = handle.runtime.begin_client_post_keeping_default(
             &held.text, Some(recipients), held.id.clone(), false, None, held.keep_default,
             &|snapshot| self.commit_client_snapshot(id, handle, snapshot),
-            &|event| self.publish_committed_post(id, handle, event),
+            &|event| {
+                if let RoomEvent::MessageAdded { message } = &event {
+                    if matches!(message.speaker, apex_core::Speaker::Human) {
+                        *added_human.lock().unwrap() = Some(message.clone());
+                    }
+                }
+                self.publish_committed_post(id, handle, event);
+            },
         ).await?;
+        if !known {
+            if let Some(human_message) = added_human.into_inner().unwrap() {
+                crate::thread_titles::on_human_message(self, id, &human_message, had_prior_human_prompt, participants, preferred_targets);
+            }
+        }
         if accepted.0.is_some() {
             handle.observation_revision.fetch_add(1, Ordering::SeqCst);
         }
