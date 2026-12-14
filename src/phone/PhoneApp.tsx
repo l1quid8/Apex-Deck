@@ -5031,7 +5031,8 @@ function ThreadView(props: {
   const short = useShortScreen();
   const [shortOpen, setShortOpen] = useState(false);
   useEffect(() => { if (!short) setShortOpen(false); }, [short]);
-  const crew = crewOpen(short ? !shortOpen : props.crewShut, typing);
+  // A new thread keeps its bar open: with no agents yet there are no title-bar avatars to tap.
+  const crew = crewOpen(props.draftThread ? false : short ? !shortOpen : props.crewShut, typing);
   const foldCrew = (shut: boolean) => { if (short) setShortOpen(!shut); else props.onCrew(shut); };
   const pill = usePillPress(JSON.stringify([props.link.id, props.paneId]));
   // Comparison settings stay read-only here. Built-in controls use local component state.
