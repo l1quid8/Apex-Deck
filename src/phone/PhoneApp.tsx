@@ -201,6 +201,21 @@ const DRAFT_KEY = "apex-deck.phone.drafts.v1";
 const FOLDS_KEY = "apex-deck.phone.folds.v1";
 /** The bot bar under a thread's title: "shut" when folded into the title bar. One choice for every thread, kept on this phone. */
 const CREW_KEY = "apex-deck.phone.crew.v1";
+
+/** The media query for a phone on its side. phone.css compacts the bars under the same one. */
+const SHORT_SCREEN = "(orientation: landscape) and (max-height: 500px)";
+function useShortScreen(): boolean {
+  const [short, setShort] = useState(() => typeof window !== "undefined" && !!window.matchMedia?.(SHORT_SCREEN).matches);
+  useEffect(() => {
+    const query = window.matchMedia?.(SHORT_SCREEN);
+    if (!query) return;
+    const update = () => setShort(query.matches);
+    update();
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  return short;
+}
 /** The threads open on this phone, in the order they were opened: swiping moves through these and no others. */
 const OPEN_KEY = "apex-deck.phone.openThreads.v1";
 const NEW_THREAD: RoomOptions = { policy: "mention", max_bot_hops: null };
@@ -5007,7 +5022,14 @@ function ThreadView(props: {
   );
   // The keyboard is up while the box has focus; the bot bar folds away until it goes down.
   const [typing, setTyping] = useState(false);
-  const crew = crewOpen(props.crewShut, typing);
+  // A phone on its side folds the bot bar into the title bar. That is decided here, every render,
+  // and never saved: rotating once must not change how the thread looks held upright.
+  const short = useShortScreen();
+  const [shortOpen, setShortOpen] = useState(false);
+  useEffect(() => { if (!short) setShortOpen(false); }, [short]);
+  // A new thread keeps its bar open: with no agents yet there are no title-bar avatars to tap.
+  const crew = crewOpen(props.draftThread ? false : short ? !shortOpen : props.crewShut, typing);
+  const foldCrew = (shut: boolean) => { if (short) setShortOpen(!shut); else props.onCrew(shut); };
   const pill = usePillPress(JSON.stringify([props.link.id, props.paneId]));
   // Comparison settings stay read-only here. Built-in controls use local component state.
   const versions = useMemo(() => cardVersions(props.messages), [props.messages]);
@@ -5328,7 +5350,7 @@ function ThreadView(props: {
           </p>
         </button>
         {!crew && props.participants.length > 0 && (
-          <button type="button" className="ph-cluster" aria-label={`Show the agents: ${props.participants.map((p) => p.display_name).join(", ")}`} onClick={() => { inputRef.current?.blur(); props.onCrew(false); }}>
+          <button type="button" className="ph-cluster" aria-label={`Show the agents: ${props.participants.map((p) => p.display_name).join(", ")}`} onClick={() => { inputRef.current?.blur(); foldCrew(false); }}>
             {props.participants.slice(0, 3).map((participant) => (
               <Avatar key={participant.id} seed={participant.look.seed} color={participant.look.color} size="sm" working={participant.id in props.working && !asking(participant.id)} />
             ))}
@@ -5380,7 +5402,7 @@ function ThreadView(props: {
               <span className="ph-crew-chip chip chip-name"><span className="ph-crew-control-icon" aria-hidden="true"><Plus size={15} /></span><span className="ph-crew-name chip-label">Agents</span></span>
             </button>
           </div>
-          <button type="button" className="ph-icon ph-crew-fold" aria-label="Fold the agents into the title bar" onClick={() => props.onCrew(true)}><ChevronUp size={18} /></button>
+          <button type="button" className="ph-icon ph-crew-fold" aria-label="Fold the agents into the title bar" onClick={() => foldCrew(true)}><ChevronUp size={18} /></button>
         </div>
       )}
       {/* Pinned for every model, folded to one line; a pin from a message jumps to it. */}

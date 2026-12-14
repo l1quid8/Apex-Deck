@@ -29,7 +29,11 @@ if (Capacitor.isPluginAvailable("Keyboard")) {
   // "none" and the app shortens itself by the height the plugin reports,
   // which also tells the tabs when to step aside. No Previous/Next/Done bar
   // over the keyboard, as in Messages.
+  // The plugin only reports on show and hide. Turning the phone with the keyboard up changes the
+  // screen height without either, so a resize fits again with the last height it reported.
+  let lastKeyboard = 0;
   const fit = (keyboard: number) => {
+    lastKeyboard = keyboard;
     if (keyboard > 0) root.style.setProperty("--ph-height", `${window.innerHeight - keyboard}px`);
     else root.style.removeProperty("--ph-height");
     root.toggleAttribute("data-keyboard", keyboard > 0);
@@ -39,6 +43,7 @@ if (Capacitor.isPluginAvailable("Keyboard")) {
   void Keyboard.addListener("keyboardWillShow", (info) => fit(info.keyboardHeight));
   void Keyboard.addListener("keyboardDidShow", (info) => fit(info.keyboardHeight));
   void Keyboard.addListener("keyboardWillHide", () => fit(0));
+  window.addEventListener("resize", () => { if (lastKeyboard > 0) fit(lastKeyboard); });
   // WKWebView may still nudge the page up to reveal the focused box.
   window.addEventListener("scroll", () => {
     if (window.scrollY !== 0) window.scrollTo(0, 0);
