@@ -378,6 +378,20 @@ impl EventReader {
         }
     }
 
+    /// End the helper cards of a workflow that are still running.
+    fn close_workflow_helpers(&mut self, call: &str, status: StepStatus, steps: &mut Vec<Step>) {
+        let prefix = format!("{call}:wf");
+        let running: Vec<String> = self
+            .work
+            .values()
+            .filter(|s| s.key.starts_with(&prefix) && s.status == StepStatus::Running)
+            .map(|s| s.key.clone())
+            .collect();
+        for key in running {
+            self.end_step(&key, status, steps);
+        }
+    }
+
     /// End a step that is still running.
     fn end_step(&mut self, key: &str, status: StepStatus, steps: &mut Vec<Step>) {
         if let Some(step) = self.work.get(key).filter(|s| s.status == StepStatus::Running) {
@@ -608,6 +622,7 @@ impl EventReader {
                 for task in gone {
                     if let Some(call) = self.background_tasks.remove(&task) {
                         self.background_calls.remove(&call);
+                        self.close_workflow_helpers(&call, StepStatus::Stopped, steps);
                         self.end_step(&call, StepStatus::Done, steps);
                     }
                 }
@@ -644,16 +659,10 @@ impl EventReader {
             Some("system") if event["subtype"] == "task_notification" => {
                 if let Some(call) = self.workflow_call(event) {
                     self.workflow_progress(&call, &event["workflow_progress"], steps);
-                    // Helpers the final list left running did not finish.
-                    let unfinished: Vec<String> = self
-                        .work
-                        .values()
-                        .filter(|s| s.parent.as_deref() == Some(call.as_str()) && s.status == StepStatus::Running)
-                        .map(|s| s.key.clone())
-                        .collect();
-                    for key in unfinished {
-                        self.end_step(&key, StepStatus::Stopped, steps);
-                    }
+                    // A completed workflow waited for every helper, including
+                    // any a long final list omitted; otherwise they were cut off.
+                    let left = if event["status"] == "completed" { StepStatus::Done } else { StepStatus::Stopped };
+                    self.close_workflow_helpers(&call, left, steps);
                 }
                 let Some(call) = event["task_id"]
                     .as_str()
@@ -2931,6 +2940,31 @@ mod tests {
         let all = work(&claude_steps(&cut, "/w"));
         let call = "toolu_01PD7hJuwrgBY9dcwRCYQMJq";
         assert_eq!(step(&all, call).status, StepStatus::Failed);
+        assert_eq!(step(&all, &format!("{call}:wf1")).status, StepStatus::Stopped);
+
+        // A completed workflow whose final list left a helper out: it finished.
+        let omitted: String = stream
+            .lines()
+            .filter(|l| !l.contains("\"task_progress\""))
+            .map(|l| if l.contains("\"task_notification\"") {
+                l.replace("\"state\":\"done\"", "\"state\":\"start\"")
+            } else { l.to_string() })
+            .map(|l| l + "\n")
+            .collect();
+        let first_progress = stream.lines().find(|l| l.contains("\"task_progress\"")).unwrap();
+        let omitted = omitted.replacen("{\"type\":\"system\",\"subtype\":\"task_updated\"",
+            &format!("{first_progress}\n{{\"type\":\"system\",\"subtype\":\"task_updated\""), 1);
+        let all = work(&claude_steps(&omitted, "/w"));
+        assert_eq!(step(&all, &format!("{call}:wf1")).status, StepStatus::Done);
+
+        // A workflow that leaves the task list with no notification.
+        let vanished: String = stream
+            .lines()
+            .filter(|l| !l.contains("\"task_notification\"") && !l.contains("\"state\":\"done\""))
+            .map(|l| l.to_string() + "\n")
+            .collect();
+        let all = work(&claude_steps(&vanished, "/w"));
+        assert_eq!(step(&all, call).status, StepStatus::Done);
         assert_eq!(step(&all, &format!("{call}:wf1")).status, StepStatus::Stopped);
     }
 
