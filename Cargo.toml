@@ -5,6 +5,15 @@ exclude = ["crates/iroh-mobile"]
 default-members = ["crates/apex-core", "crates/apex-adapters", "crates/apex-host", "crates/apex-daemon", "crates/apex-pairing", "crates/apex-provenance", "crates/apex-cli"]
 members = ["crates/apex-core", "crates/apex-adapters", "crates/apex-host", "crates/apex-daemon", "crates/apex-pairing", "crates/apex-provenance", "crates/apex-host-production-check", "crates/apex-ipc-check", "crates/apex-cli", "crates/apex-computer-helper-windows"]
 
+# Debug builds keep file and line numbers in backtraces but drop full debug
+# info, so each worktree's target/ stays several times smaller. Dependencies
+# carry no debug info at all. Tests inherit this; release builds are unchanged.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [workspace.package]
 version = "0.9.22"
 edition = "2021"

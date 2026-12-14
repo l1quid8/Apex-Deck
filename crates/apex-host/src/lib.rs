@@ -20,6 +20,7 @@ mod triage_review_ledger;
 pub mod pr_watch;
 pub mod command_wake;
 pub mod task_branches;
+pub mod merged_task_folders;
 mod plain_file;
 pub mod search;
 pub mod checkpoints;
