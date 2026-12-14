@@ -547,6 +547,67 @@ async fn api_provider_errors_and_key_revocation_survive_proxy() {
 }
 
 #[tokio::test]
+async fn upstream_401_is_mapped_to_502_without_blaming_gateway_key() {
+    for (streaming, upstream_body, expect_detail) in [
+        (
+            false,
+            json!({"error":"Authentication failed","venice_request_id":"req-123"}),
+            "Authentication failed",
+        ),
+        (
+            true,
+            json!({"error":{"message":"Incorrect API key provided: test-secret-value"}}),
+            "Incorrect API key provided",
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let provider = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut socket).await.unwrap();
+            write_json_response(&mut socket, 401, &upstream_body).await;
+        });
+        let (dir, keys, issued, address, server) = gateway_fixture(
+            json!({"kind":"open_ai_compatible","base_url":format!("http://{upstream}/v1"),"model":"fixture"}),
+            KeyScope::Api,
+        )
+        .await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{address}/v1/chat/completions"))
+            .bearer_auth(&issued.token)
+            .json(&json!({
+                "model": "profile/fixture",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": streaming,
+                "tools": [tool()]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 502);
+        let value: Value = response.json().await.unwrap();
+        assert_eq!(value["error"]["type"], "provider_error");
+        assert_eq!(value["error"]["code"], "upstream_authentication_error");
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(message.contains("fixture"), "{message}");
+        assert!(message.contains(expect_detail), "{message}");
+        assert_eq!(keys.list()[0].turns_today, 0);
+        server.abort();
+        provider.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    // Redact configured upstream secret if a provider echoes it in its 401 body.
+    let redacted = super::tools::upstream_auth_error_message(
+        Some("venice"),
+        Some("sk-super-secret-token"),
+        br#"{"error":{"message":"Invalid key sk-super-secret-token rejected"}}"#,
+    );
+    assert!(!redacted.contains("sk-super-secret-token"), "{redacted}");
+    assert!(redacted.contains("[redacted]"), "{redacted}");
+    assert!(redacted.contains("rejected the gateway's API key"), "{redacted}");
+}
+
+#[tokio::test]
 async fn invalid_tools_and_uncontained_cli_are_rejected_before_reservation() {
     let (dir, keys, issued, address, server) = gateway_fixture(
         json!({"kind":"cli","program":"unsupported","args":[]}),
@@ -595,6 +656,12 @@ if /usr/bin/printf '%s' "$input" | /usr/bin/grep -q 'garbled\|recover'; then
   else
     : > '{dir}/retried'
     /usr/bin/printf '%s' '{{"structured_output":{{"content":"","tool_calls":[{{"name":"add","arguments":"{{\"a\":19"}}]}},"total_cost_usd":0.001}}'
+  fi
+elif /usr/bin/printf '%s' "$input" | /usr/bin/grep -q 'schema_fix'; then
+  if /usr/bin/grep -q 'did not match its parameter schema' '{dir}/args'; then
+    /usr/bin/printf '%s' '{{"structured_output":{{"content":"","tool_calls":[{{"name":"add","arguments":"{{\"a\":19,\"b\":23}}"}}]}},"total_cost_usd":0.001}}'
+  else
+    /usr/bin/printf '%s' '{{"structured_output":{{"content":"","tool_calls":[{{"name":"add","arguments":"{{}}"}}]}},"total_cost_usd":0.001}}'
   fi
 elif /usr/bin/printf '%s' "$input" | /usr/bin/grep -q 'broken'; then
   /usr/bin/printf '%s' '{{"structured_output":{{"content":"","tool_calls":[{{"name":"add","arguments":"{{}}"}}]}},"total_cost_usd":0.001}}'
@@ -664,25 +731,65 @@ fi
     assert!(args.contains("--strict-mcp-config"));
     assert!(args.contains("--disable-slash-commands"));
     assert!(args.contains("disableAllHooks"));
-    let response=reqwest::Client::new().post(format!("http://{addr}/v1/chat/completions")).bearer_auth(&issued.token).json(&json!({"model":"claude/default","messages":[{"role":"user","content":"broken"}],"tools":[tool()]})).send().await.unwrap();
+    // An ignored tool_choice is not retried: only one attempt is billed.
+    let response=reqwest::Client::new().post(format!("http://{addr}/v1/chat/completions")).bearer_auth(&issued.token).json(&json!({"model":"claude/default","messages":[{"role":"user","content":"Add 19 and 23"}],"tools":[tool()],"tool_choice":"none"})).send().await.unwrap();
     assert_eq!(response.status(), 502);
-    // A schema mismatch can be forced by the request: no second attempt.
     assert_eq!(keys.list()[0].spend_micros_month, 5000);
     assert_eq!(keys.list()[0].turns_today, 5);
+    // Schema mismatches retry once with the masked validation reason; if the
+    // retry still fails, both attempts' spend is recorded under one turn.
+    let response=reqwest::Client::new().post(format!("http://{addr}/v1/chat/completions")).bearer_auth(&issued.token).json(&json!({"model":"claude/default","messages":[{"role":"user","content":"broken"}],"tools":[tool()]})).send().await.unwrap();
+    assert_eq!(response.status(), 502);
+    let broken_body: Value = response.json().await.unwrap();
+    let broken_msg = broken_body["error"]["message"].as_str().unwrap();
+    assert!(broken_msg.contains("add"), "{broken_msg}");
+    assert!(broken_msg.contains("required"), "{broken_msg}");
+    assert_eq!(keys.list()[0].spend_micros_month, 7000);
+    assert_eq!(keys.list()[0].turns_today, 6);
+    // When the retry uses the schema error hint to self-correct, the call succeeds.
+    let response=reqwest::Client::new().post(format!("http://{addr}/v1/chat/completions")).bearer_auth(&issued.token).json(&json!({"model":"claude/default","messages":[{"role":"user","content":"schema_fix"}],"tools":[tool()]})).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let fixed: Value = response.json().await.unwrap();
+    assert_eq!(fixed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], r#"{"a":19,"b":23}"#);
+    assert!((fixed["usage"]["cost"].as_f64().unwrap() - 0.002).abs() < 1e-12);
+    assert_eq!(keys.list()[0].spend_micros_month, 9000);
+    assert_eq!(keys.list()[0].turns_today, 7);
     // Unparseable arguments are sampled once more. A failed retry keeps the
     // billed first attempt's turn; a successful one reports both attempts.
     let ask = |content: &str| reqwest::Client::new().post(format!("http://{addr}/v1/chat/completions")).bearer_auth(&issued.token)
         .json(&json!({"model":"claude/default","messages":[{"role":"user","content":content}],"tools":[tool()]})).send();
     assert_eq!(ask("garbled").await.unwrap().status(), 502);
-    assert_eq!(keys.list()[0].spend_micros_month, 6000);
-    assert_eq!(keys.list()[0].turns_today, 6);
+    assert_eq!(keys.list()[0].spend_micros_month, 10000);
+    assert_eq!(keys.list()[0].turns_today, 8);
     let response = ask("recover").await.unwrap();
     assert_eq!(response.status(), 200);
     let v: Value = response.json().await.unwrap();
     assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], r#"{"a":19,"b":23}"#);
     assert!((v["usage"]["cost"].as_f64().unwrap() - 0.002).abs() < 1e-12);
-    assert_eq!(keys.list()[0].spend_micros_month, 8000);
-    assert_eq!(keys.list()[0].turns_today, 7);
+    assert_eq!(keys.list()[0].spend_micros_month, 12000);
+    assert_eq!(keys.list()[0].turns_today, 9);
+    // Schema-mismatch retries are skipped once the monthly spend cap is hit.
+    let capped = keys
+        .issue(crate::gateway_keys::IssueSpec {
+            label: "capped".into(),
+            scopes: vec![KeyScope::Sub],
+            allow_mcp: false,
+            max_turns_per_day: None,
+            max_usd_micros_per_month: Some(1000),
+            api_providers: Vec::new(),
+        })
+        .unwrap();
+    let capped_res = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .bearer_auth(&capped.token)
+        .json(&json!({"model":"claude/default","messages":[{"role":"user","content":"schema_fix"}],"tools":[tool()]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(capped_res.status(), 502);
+    let capped_key = keys.list().into_iter().find(|k| k.id == capped.key.id).unwrap();
+    assert_eq!(capped_key.spend_micros_month, 1000);
+    assert_eq!(capped_key.turns_today, 1);
     server.abort();
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -925,7 +1032,7 @@ fn codex_transport_removes_inherited_context_and_forbids_native_actions() {
     let conversation =
         json!({"messages":[{"role":"user","content":"Add two numbers"}],"tools":[tool()]});
     let mut body = json!({"input":[{"role":"developer","content":"private skills"}],"tools":[{"type":"function","name":"shell"}],"tool_choice":"auto","client_metadata":{"private":"data"},"previous_response_id":"previous"});
-    super::codex::constrain(&mut body, &conversation);
+    super::codex::constrain(&mut body, &conversation, None);
     assert_eq!(body["tools"], json!([]));
     assert_eq!(body["tool_choice"], "none");
     assert!(!body.to_string().contains("private"));
@@ -934,6 +1041,11 @@ fn codex_transport_removes_inherited_context_and_forbids_native_actions() {
         body["input"][0]["content"][0]["text"],
         conversation.to_string()
     );
+    super::codex::constrain(&mut body, &conversation, Some("Fix schema for add."));
+    assert!(body["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("Fix schema for add."));
     for kind in [
         "function_call",
         "custom_tool_call",

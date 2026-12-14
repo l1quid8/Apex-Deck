@@ -97,6 +97,43 @@ async fn spend(
     }
 }
 
+pub(super) fn upstream_auth_error_message(
+    provider: Option<&str>,
+    secret: Option<&str>,
+    body: &[u8],
+) -> String {
+    let provider = provider.unwrap_or("upstream");
+    let prefix = if secret.is_some() {
+        format!("Upstream provider '{provider}' rejected the gateway's API key (HTTP 401)")
+    } else {
+        format!("Upstream provider '{provider}' required authentication (HTTP 401)")
+    };
+    match upstream_error_detail(body, secret) {
+        Some(detail) => format!("{prefix}: {detail}"),
+        None => prefix,
+    }
+}
+
+fn upstream_error_detail(body: &[u8], secret: Option<&str>) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let raw = value["error"]["message"]
+        .as_str()
+        .or_else(|| value["error"].as_str())
+        .or_else(|| value["message"].as_str())?;
+    let sanitized = match secret.filter(|s| !s.is_empty()) {
+        Some(s) => raw.replace(s, "[redacted]"),
+        None => raw.to_owned(),
+    };
+    let flat = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return None;
+    }
+    match flat.char_indices().nth(200) {
+        Some((cut, _)) => Some(format!("{}…", &flat[..cut])),
+        None => Some(flat),
+    }
+}
+
 pub(super) async fn proxy(
     stream: &mut TcpStream,
     state: &GatewayHttpState,
@@ -151,6 +188,7 @@ pub(super) async fn proxy(
             }
         ))
         .json(&body);
+    let mut configured_secret: Option<String> = None;
     if let Some(name) = api_key_env.as_deref().filter(|s| !s.is_empty()) {
         let Some(secret) = apex_adapters::keys::lookup(name) else {
             state.keys.release_turn(&key.id);
@@ -163,7 +201,8 @@ pub(super) async fn proxy(
             .await;
             return;
         };
-        request = request.bearer_auth(secret);
+        request = request.bearer_auth(&secret);
+        configured_secret = Some(secret);
     }
     let mut revocations = state.keys.subscribe_revocations();
     let mut revoke_open = true;
@@ -188,6 +227,24 @@ pub(super) async fn proxy(
                     .await
                     .map_err(|_| "Provider reply failed")?
                     .to_vec();
+                if status == 401 {
+                    let message = upstream_auth_error_message(
+                        target.provider.as_deref(),
+                        configured_secret.as_deref(),
+                        &bytes,
+                    );
+                    eprintln!("[apex-deck] Gateway: {message}");
+                    status = 502;
+                    bytes = serde_json::to_vec(&json!({
+                        "error": {
+                            "message": message,
+                            "type": "provider_error",
+                            "param": Value::Null,
+                            "code": "upstream_authentication_error",
+                        }
+                    }))
+                    .map_err(|_| "Invalid provider error")?;
+                }
                 if status == 200 && responses {
                     let value: Value = serde_json::from_slice(&bytes)
                         .map_err(|_| "Invalid OpenAI Responses reply")?;
