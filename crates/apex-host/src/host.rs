@@ -8358,15 +8358,12 @@ done
         }
         #[track_caller]
         fn until(&self, done: impl Fn() -> bool) {
-            // A turn runs real Git commands, which can exceed five seconds on
-            // loaded Windows runners. Some predicates also sleep in notes().
+            // Real Git commands can take longer on loaded CI runners. Measure
+            // elapsed time because some predicates also wait in notes().
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            let mut attempts = 0;
             loop {
                 if done() { return; }
-                attempts += 1;
-                let expired = if cfg!(windows) { std::time::Instant::now() >= deadline } else { attempts >= 500 };
-                if expired { break; }
+                if std::time::Instant::now() >= deadline { break; }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             panic!("timed out; Deck's notes: {:?}", self.notes());
