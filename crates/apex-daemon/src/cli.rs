@@ -11,6 +11,8 @@ usage: apex-daemon serve [--port N] [--bind ADDR] [--insecure-bind] [--exit-on-s
        apex-daemon endpoint [--data-dir PATH]
        apex-daemon devices list|add|revoke … [--data-dir PATH]
        apex-daemon keys list|issue|update|revoke … [--data-dir PATH]
+       apex-daemon keys set NAME [--gateway] [--scope deck|gateway|both] [--data-dir PATH]
+       apex-daemon keys remove NAME [--gateway] [--scope deck|gateway|both] [--data-dir PATH]
        apex-daemon keys provider list|set|remove … [--data-dir PATH]
        apex-daemon allow-root <folder>|list|remove … [--data-dir PATH]
        apex-daemon pair [--json] [--data-dir PATH]
@@ -42,10 +44,11 @@ usage: apex-daemon serve [--port N] [--bind ADDR] [--insecure-bind] [--exit-on-s
   keys             list, issue or revoke model gateway API keys (`apx_sk_…`); only
                    from this machine, and the raw key is shown once
                    `apex-daemon keys` alone explains each
-  keys provider    list, set or remove the provider API keys bots and the gateway
-                   read (`OPENAI_API_KEY`, `VENICE_SIDECAR_API_KEY`, …); `set`
-                   takes the key from stdin and writes both stores by default;
+  keys set|remove  set or remove the provider API keys bots and the gateway read
+                   (`OPENAI_API_KEY`, `VENICE_SIDECAR_API_KEY`, …); the key comes
+                   from stdin, and both stores are written by default;
                    --gateway (or --scope deck) narrows the write to one store
+  keys provider    the same three words, spelled out: `keys provider list|set|remove`
   allow-root       allow a folder (and the folders inside it) for a phone's
                    \"Move to a Work thread\"; `apex-daemon allow-root` alone explains
   pair             pair a phone: shows a QR code, then asks you to approve the phone
@@ -142,9 +145,18 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         return Ok(Cli { action: Action::Devices(crate::devices_cli::parse(&rest[1..])?), data_dir });
     }
     if rest.first().map(String::as_str) == Some("keys") {
-        if rest.get(1).map(String::as_str) == Some("provider") {
-            let action = crate::provider_keys_cli::parse(&rest[2..])?;
-            return Ok(Cli { action: Action::ProviderKeys(action), data_dir });
+        // `keys set|remove` are provider keys; `list|issue|update|revoke` are the
+        // gateway's own `apx_sk_` client keys.
+        match rest.get(1).map(String::as_str) {
+            Some("provider") => {
+                let action = crate::provider_keys_cli::parse(&rest[2..])?;
+                return Ok(Cli { action: Action::ProviderKeys(action), data_dir });
+            }
+            Some("set" | "remove") => {
+                let action = crate::provider_keys_cli::parse(&rest[1..])?;
+                return Ok(Cli { action: Action::ProviderKeys(action), data_dir });
+            }
+            _ => {}
         }
         return Ok(Cli { action: Action::Keys(crate::gateway_cli::parse(&rest[1..])?), data_dir });
     }
@@ -365,7 +377,26 @@ mod tests {
                 gateway_dir: None,
             })
         );
-        // `keys` without `provider` is still the gateway's own `apx_sk_` keys.
+        // Direct `keys set|remove` also route to provider keys, defaulting to both stores.
+        let cli = parse(&["keys", "set", "OPENAI_API_KEY"]).unwrap();
+        assert_eq!(
+            cli.action,
+            Action::ProviderKeys(crate::provider_keys_cli::ProviderKeysAction::Set {
+                name: "OPENAI_API_KEY".into(),
+                scope: crate::provider_keys_cli::Scope::Both,
+                gateway_dir: None,
+            })
+        );
+        let cli = parse(&["keys", "remove", "OPENAI_API_KEY", "-mgw"]).unwrap();
+        assert_eq!(
+            cli.action,
+            Action::ProviderKeys(crate::provider_keys_cli::ProviderKeysAction::Remove {
+                name: "OPENAI_API_KEY".into(),
+                scope: crate::provider_keys_cli::Scope::Gateway,
+                gateway_dir: None,
+            })
+        );
+        // `keys` without `provider`/`set`/`remove` is still the gateway's own `apx_sk_` keys.
         assert_eq!(parse(&["keys", "list"]).unwrap().action, Action::Keys(crate::gateway_cli::KeysAction::List));
         assert!(parse(&["keys", "provider"]).unwrap_err().contains("say list"));
     }
