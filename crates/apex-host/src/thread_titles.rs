@@ -476,18 +476,12 @@ pub(crate) fn apply_instant_title(
     if host.assistant_tasks.execution(room_id).ok().flatten().is_some() {
         return None;
     }
-    // Only a name the host itself wrote may veto naming here. A Work thread's
-    // name can also live in the desktop layout's `session.json`, and desktop
-    // writes its own preview there before the first message; trusting that
-    // pane title would block auto-naming on desktop only. The commit check
-    // below still protects a real catalog title, managed or not.
-    if host
-        .store
-        .chat_meta(room_id)
-        .ok()
-        .flatten()
-        .is_some_and(|meta| meta.title_managed || !is_placeholder_title(&meta.title))
-    {
+    // A Work thread's name can live only in the desktop layout, with no
+    // catalog title yet. That name is the person's; never overwrite it.
+    // Desktop creates Work panes as "Group chat" or "New thread" and never
+    // writes a first-message preview into the pane, so those placeholders
+    // still let the thread be named here.
+    if host.thread_title(room_id).is_some_and(|shown| !is_placeholder_title(&shown)) {
         return None;
     }
     let instant_title = fallback_title(&message.text)?;
@@ -806,6 +800,25 @@ mod tests {
         });
         let manual_row = host.store().chat_list().unwrap().into_iter().find(|r| r.id == "work-manual").unwrap();
         assert_eq!(manual_row.title, "My Custom Name");
+
+        // 7b. A desktop Work pane still showing its creation placeholder is
+        // auto-named, while a name the person gave only in the desktop layout
+        // is never overwritten by the first message.
+        host.room_create("work-desktop-new".into(), vec![], RoomOptions::default(), Some(cwd.clone())).unwrap();
+        host.room_create("work-desktop-named".into(), vec![], RoomOptions::default(), Some(cwd.clone())).unwrap();
+        host.store().save_session(&serde_json::json!({"workspaces":[{"id":"w1","path":cwd}],"panes":[
+            {"kind":"chat","id":"work-desktop-new","title":"Group chat","workspaceId":"w1"},
+            {"kind":"chat","id":"work-desktop-named","title":"Checkout fix","workspaceId":"w1"}
+        ]})).unwrap();
+        runtime.block_on(async {
+            host.room_post("work-desktop-new".into(), "speed up the nightly build".into()).await.unwrap();
+            host.room_post("work-desktop-named".into(), "private first message".into()).await.unwrap();
+        });
+        let desktop_new = host.store().chat_meta("work-desktop-new").unwrap().unwrap();
+        assert_eq!(desktop_new.title, "Speed up the nightly build");
+        assert!(desktop_new.title_auto);
+        assert!(host.store().chat_meta("work-desktop-named").unwrap().map_or(true, |meta| is_placeholder_title(&meta.title)));
+        assert_eq!(host.thread_title("work-desktop-named").as_deref(), Some("Checkout fix"));
 
         // 8. Legacy Work thread with prior human messages and no ChatRoomMeta is never clobbered.
         let mut legacy_snapshot = apex_core::Room::new(vec![], RoomOptions::default()).snapshot();
