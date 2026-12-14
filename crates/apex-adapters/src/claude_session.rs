@@ -568,7 +568,7 @@ impl ClaudeProcess {
                 // after this turn, even if a new room message has just arrived.
                 if message["type"] == "system" && message["subtype"] == "background_tasks_changed"
                     && message["tasks"].as_array().is_some_and(|tasks| tasks.iter().any(|task|
-                        !task["task_type"].as_str().is_some_and(|kind| kind.contains("agent"))))
+                        !task["task_type"].as_str().is_some_and(crate::work_feed::claude_task_reports_back)))
                 {
                     self.spoiled = true;
                 }

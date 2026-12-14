@@ -359,6 +359,25 @@ impl EventReader {
         }
     }
 
+    /// The workflow card a Claude task event belongs to, when it has one.
+    fn workflow_call(&self, event: &Value) -> Option<String> {
+        if event["workflow_progress"].is_null() {
+            return None;
+        }
+        let call = event["tool_use_id"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| event["task_id"].as_str().and_then(|task| self.background_tasks.get(task).cloned()))?;
+        self.work.contains_key(&call).then_some(call)
+    }
+
+    /// Add or update one helper card per agent in a workflow's progress list.
+    fn workflow_progress(&mut self, call: &str, progress: &Value, steps: &mut Vec<Step>) {
+        for step in work_feed::workflow_helpers(call, progress) {
+            self.work_step(step, steps);
+        }
+    }
+
     /// End a step that is still running.
     fn end_step(&mut self, key: &str, status: StepStatus, steps: &mut Vec<Step>) {
         if let Some(step) = self.work.get(key).filter(|s| s.status == StepStatus::Running) {
@@ -564,14 +583,14 @@ impl EventReader {
             }
             Some("system") if event["subtype"] == "background_tasks_changed" => {
                 // Background shells (a dev server, say) can run for ever and
-                // need no reply; only helper agents report back.
+                // need no reply; only helper agents and workflows report back.
                 self.helpers = event["tasks"].as_array().map_or(0, |tasks| {
                     tasks
                         .iter()
                         .filter(|t| {
                             t["task_type"]
                                 .as_str()
-                                .is_some_and(|kind| kind.contains("agent"))
+                                .is_some_and(work_feed::claude_task_reports_back)
                         })
                         .count()
                 });
@@ -604,10 +623,38 @@ impl EventReader {
                         self.background_calls.insert(call.to_string());
                         self.background_tasks.insert(task.to_string(), call.to_string());
                     }
+                    // A workflow's card takes the description its script gave.
+                    if event["task_type"] == "local_workflow" {
+                        if let Some(label) = event["description"].as_str().filter(|d| !d.trim().is_empty()) {
+                            if let Some(step) = self.work.get(call).filter(|s| s.status == StepStatus::Running) {
+                                let step = WorkStep { label: work_feed::cap_label(label), ..step.clone() };
+                                self.work_step(step, steps);
+                            }
+                        }
+                    }
+                }
+            }
+            // A workflow's helpers starting and finishing.
+            Some("system") if event["subtype"] == "task_progress" => {
+                if let Some(call) = self.workflow_call(event) {
+                    self.workflow_progress(&call, &event["workflow_progress"], steps);
                 }
             }
             // A background helper reporting back.
             Some("system") if event["subtype"] == "task_notification" => {
+                if let Some(call) = self.workflow_call(event) {
+                    self.workflow_progress(&call, &event["workflow_progress"], steps);
+                    // Helpers the final list left running did not finish.
+                    let unfinished: Vec<String> = self
+                        .work
+                        .values()
+                        .filter(|s| s.parent.as_deref() == Some(call.as_str()) && s.status == StepStatus::Running)
+                        .map(|s| s.key.clone())
+                        .collect();
+                    for key in unfinished {
+                        self.end_step(&key, StepStatus::Stopped, steps);
+                    }
+                }
                 let Some(call) = event["task_id"]
                     .as_str()
                     .and_then(|task| self.background_tasks.remove(task))
@@ -675,7 +722,9 @@ impl EventReader {
             }
             return;
         }
-        if matches!(name, "Agent" | "Task") && input["run_in_background"].as_bool() == Some(true) {
+        if name == "Workflow"
+            || matches!(name, "Agent" | "Task") && input["run_in_background"].as_bool() == Some(true)
+        {
             self.background_calls.insert(id.to_string());
         }
         let step = if self.format == OutputFormat::GrokStream && name == "spawn_subagent" {
@@ -2828,6 +2877,61 @@ mod tests {
             ]
         );
         assert!(work(&steps).is_empty());
+    }
+
+    #[test]
+    fn claude_workflow_waits_and_shows_each_helper() {
+        let stream = include_str!("../tests/fixtures/work_steps/claude_workflow.jsonl");
+        let call = "toolu_01PD7hJuwrgBY9dcwRCYQMJq";
+        let mut lines = stream.lines();
+        let mut reader = EventReader::new(OutputFormat::ClaudeStream, Some("/w".into()));
+        // Launch, listing and start: the workflow counts as one helper.
+        for line in lines.by_ref().take(4) {
+            reader.push(&format!("{line}\n"));
+        }
+        assert_eq!(reader.helpers(), 1, "a workflow reports back, so Deck must wait");
+        for line in lines {
+            reader.push(&format!("{line}\n"));
+        }
+        assert_eq!(reader.helpers(), 0);
+
+        let steps = claude_steps(stream, "/w");
+        let all = work(&steps);
+        let workflow = step(&all, call);
+        assert_eq!(workflow.kind, StepKind::Helper);
+        assert_eq!(workflow.label, "Run 2 haiku agents that each reply hello");
+        assert_eq!(workflow.status, StepStatus::Done);
+        for (index, label) in [(1, "hello-0"), (2, "hello-1")] {
+            let helper = step(&all, &format!("{call}:wf{index}"));
+            assert_eq!(helper.kind, StepKind::Helper);
+            assert_eq!(helper.parent.as_deref(), Some(call));
+            assert_eq!(helper.label, label);
+            assert_eq!(helper.status, StepStatus::Done);
+            assert_eq!(helper.output.as_deref(), Some("hello"));
+            assert!(helper.duration_ms.is_some());
+        }
+        // While the first helper works, its card is shown running.
+        assert!(steps.iter().any(|s| matches!(s, Step::Work(w)
+            if w.key == format!("{call}:wf1") && w.status == StepStatus::Running)));
+    }
+
+    #[test]
+    fn claude_workflow_helpers_left_running_are_stopped() {
+        let stream = include_str!("../tests/fixtures/work_steps/claude_workflow.jsonl");
+        // Drop every progress update and turn the final list back to "start".
+        let cut: String = stream
+            .lines()
+            .filter(|l| !l.contains("\"task_progress\""))
+            .map(|l| if l.contains("\"task_notification\"") {
+                l.replace("\"state\":\"done\"", "\"state\":\"start\"")
+                    .replace("\"status\":\"completed\"", "\"status\":\"failed\"")
+            } else { l.to_string() })
+            .map(|l| l + "\n")
+            .collect();
+        let all = work(&claude_steps(&cut, "/w"));
+        let call = "toolu_01PD7hJuwrgBY9dcwRCYQMJq";
+        assert_eq!(step(&all, call).status, StepStatus::Failed);
+        assert_eq!(step(&all, &format!("{call}:wf1")).status, StepStatus::Stopped);
     }
 
     #[test]

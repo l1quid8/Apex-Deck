@@ -36,6 +36,18 @@ Agent input: `{description, prompt, subagent_type:"general-purpose", run_in_back
 - The helper's own tool calls are normal `assistant` / `user` events with top-level `parent_tool_use_id` = the Agent tool_use id and `agent_id` = task_id. The helper's first `user` event is its prompt text.
 - Background (`run_in_background:true`): the Agent tool_result returns immediately with the launch text. Then: `system/background_tasks_changed {tasks:[{task_id, run_id, task_type, subagent_type, description}]}` (**no tool_use_id**), `task_started` with `is_backgrounded:true` and `tool_use_id`, helper events (with `parent_tool_use_id`/`agent_id`), `task_updated`, `task_notification` (with `summary`, `output_file`), then `background_tasks_changed {tasks:[]}`. The Claude bot then continues with a new turn (a second `system/init` appears) once the notification arrives.
 
+### Workflow tool linkage
+
+`claude_workflow.jsonl` (Claude Code, 2026-12-14, a 2-agent Haiku workflow).
+The `Workflow` call always runs in the background. `background_tasks_changed`
+lists it with `task_type: "local_workflow"`, and `task_started` links its
+`task_id` to the `tool_use_id`. Each `task_progress` and the final
+`task_notification` carry `tool_use_id` and a full `workflow_progress` list:
+`workflow_phase` entries, then `workflow_agent` entries with `index`, `label`,
+`model`, `state` ("start", then "done"), `promptPreview`, and once done
+`durationMs` and `resultPreview`. Claude replies with a follow-up turn after
+the notification, so Deck must keep the session open while a workflow runs.
+
 ## Codex
 
 Fixtures: `codex_turn.jsonl` (all of reads/search/list/git status/failed read/plan/helper), `codex_plan_only.jsonl` (minimal `turn/plan/updated` example).
