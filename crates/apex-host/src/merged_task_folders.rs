@@ -6,7 +6,7 @@
 //! on disk. This sweep finds those folders and closes them as merged, which
 //! removes the folder when nothing in it is missing from the merge.
 
-use crate::task_branches::TaskFolder;
+use crate::task_branches::{Closed, TaskFolder};
 use crate::thread_git::Workflow;
 use serde::Deserialize;
 use std::time::Duration;
@@ -15,6 +15,7 @@ pub const EVERY: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Merge {
+    pub number: u64,
     pub head: String,
     pub oid: String,
 }
@@ -22,6 +23,7 @@ pub struct Merge {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Listed {
+    number: u64,
     state: String,
     head_ref_oid: String,
     is_cross_repository: bool,
@@ -33,7 +35,7 @@ struct Oid {
 }
 
 /// The fields `gh pr list --json` must return for [`merged_at_head`].
-pub const FIELDS: &str = "state,headRefOid,isCrossRepository,mergeCommit";
+pub const FIELDS: &str = "number,state,headRefOid,isCrossRepository,mergeCommit";
 
 /// The merged pull request whose head is the folder's own `head`. None while
 /// any same-repository pull request on the branch is still open, so a branch
@@ -47,7 +49,18 @@ pub fn merged_at_head(raw: &str, head: &str) -> Result<Option<Merge>, String> {
     Ok(pulls
         .into_iter()
         .filter(|pr| pr.state == "MERGED" && pr.head_ref_oid == head)
-        .find_map(|pr| pr.merge_commit.map(|c| Merge { head: pr.head_ref_oid, oid: c.oid })))
+        .find_map(|pr| pr.merge_commit.map(|c| Merge { number: pr.number, head: pr.head_ref_oid, oid: c.oid })))
+}
+
+/// The Deck note telling the thread what the sweep did with `folder`.
+pub fn note(folder: &TaskFolder, merge: &Merge, closed: &Closed) -> String {
+    let merged = format!("PR #{} merged, so Deck closed the task folder for {}.", merge.number, folder.branch);
+    let path = crate::assistant_git::external_path(&folder.path);
+    let what = match closed {
+        Closed::Removed => format!("{} was removed.", path.display()),
+        Closed::Kept { path, why } => format!("{} was kept: {why}.", crate::assistant_git::external_path(path).display()),
+    };
+    format!("{merged} {what}\nhttps://github.com/{}/pull/{}", folder.repo, merge.number)
 }
 
 /// Folders no active workflow follows. The PR watcher closes the others.
@@ -68,6 +81,7 @@ mod tests {
 
     fn pr(state: &str, head: &str, cross: bool, merge: Option<&str>) -> serde_json::Value {
         serde_json::json!({
+            "number": 7,
             "state": state,
             "headRefOid": head,
             "isCrossRepository": cross,
@@ -81,7 +95,7 @@ mod tests {
     #[test]
     fn a_merge_at_the_folders_head_is_found() {
         let raw = list(&[pr("CLOSED", "old", false, None), pr("MERGED", "abc", false, Some("m1"))]);
-        assert_eq!(merged_at_head(&raw, "abc").unwrap(), Some(Merge { head: "abc".into(), oid: "m1".into() }));
+        assert_eq!(merged_at_head(&raw, "abc").unwrap(), Some(Merge { number: 7, head: "abc".into(), oid: "m1".into() }));
     }
 
     #[test]
@@ -93,6 +107,25 @@ mod tests {
         assert_eq!(merged_at_head(&list(&[pr("MERGED", "abc", false, None)]), "abc").unwrap(), None, "no merge commit yet");
         assert_eq!(merged_at_head("[]", "abc").unwrap(), None);
         assert!(merged_at_head("not json", "abc").is_err());
+    }
+
+    #[test]
+    fn the_note_names_the_pr_and_what_happened_to_the_folder() {
+        let folder = TaskFolder {
+            thread: "t".into(),
+            agent: "a".into(),
+            branch: "fix/x".into(),
+            path: PathBuf::from("/w/fix-x"),
+            repo: "o/r".into(),
+            root: PathBuf::from("/r"),
+        };
+        let merge = Merge { number: 7, head: "abc".into(), oid: "m1".into() };
+        assert_eq!(
+            note(&folder, &merge, &Closed::Removed),
+            "PR #7 merged, so Deck closed the task folder for fix/x. /w/fix-x was removed.\nhttps://github.com/o/r/pull/7"
+        );
+        let kept = Closed::Kept { path: folder.path.clone(), why: "it has unsaved changes".into() };
+        assert!(note(&folder, &merge, &kept).contains("/w/fix-x was kept: it has unsaved changes."));
     }
 
     #[test]
