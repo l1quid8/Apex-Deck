@@ -52,7 +52,7 @@
 }
 .ph-call-bar-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ph-call-live { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--brand-mint); }
-/* Call looks, from mockups/phone-voice-call-controls-v2.html. --agent is the called bot's colour. */
+/* Voice call pill and controls. --agent is the called bot's colour. */
 .ph-call-ico { width: 20px; height: 20px; }
 .ph-call-wave { display: inline-flex; align-items: center; gap: 2px; height: 18px; flex: none; color: var(--muted); }
 .ph-call-wave i { display: block; width: 3px; height: 4px; border-radius: 2px; background: currentColor; }
@@ -83,25 +83,14 @@
 .muted .ph-call-status, .ph-call-sheet-status.muted { color: var(--danger); }
 .ph-app button.ph-call-round { width: 40px; height: 40px; min-width: 0; min-height: 0; padding: 0; border: 0; border-radius: 50%; display: inline-grid; place-items: center; background: var(--panel-2); color: var(--text); flex: none; }
 .ph-app button.ph-call-round[aria-pressed="true"] { background: color-mix(in srgb, var(--danger) 22%, transparent); color: var(--danger); }
+.ph-app .ph-call-pill button.ph-call-round[aria-pressed="false"] { background: color-mix(in srgb, var(--brand-mint) 16%, transparent); color: var(--brand-mint); }
 .ph-app button.ph-call-round.hang { background: #c4334a; color: #fff; }
 .ph-app button.ph-call-round.small { width: 32px; height: 32px; }
 .ph-app button.ph-call-round.small .ph-call-ico { width: 17px; height: 17px; }
-/* A: strip above the compose row */
-.ph-call-strip { display: flex; align-items: center; gap: 10px; margin: 0 0 8px; padding: 6px 6px 6px 14px; border-radius: 24px; background: var(--panel); border: 1px solid var(--line); }
-.ph-app .ph-call-strip-tap { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; }
-.ph-call-strip .ph-call-timer { margin-right: 2px; }
-/* B: the mic grows into a pill; TL;DR steps aside while it's there */
-.ph-call-pill { display: flex; align-items: center; gap: 2px; align-self: flex-end; margin: 0 0 3px; padding: 3px; border-radius: 22px; background: var(--panel-2); flex: none; }
+/* The mic grows into the in-box call pill; TL;DR steps aside while it's there. */
+.ph-call-pill { display: flex; align-items: center; gap: 2px; align-self: flex-end; margin: 0 3px 3px 0; padding: 3px; border-radius: 22px; background: var(--panel-2); flex: none; }
 .ph-app .ph-call-pill-mid { display: inline-flex; align-items: center; gap: 6px; padding: 0 8px; height: 32px; min-height: 0; border: 0; background: transparent; color: inherit; }
 .ph-input.ph-in-call > .tldr-pill { display: none; }
-/* C: capsule under the title, in place of the project line */
-.ph-call-capsule { display: inline-flex; align-items: center; gap: 8px; margin-top: 3px; padding: 3px 3px 3px 11px; border-radius: 999px; background: #000; border: 1px solid var(--line); max-width: 100%; }
-.ph-call-capsule-tap { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
-.ph-call-capsule .ph-call-status { font-size: 12.5px; }
-.ph-call-capsule .ph-call-timer { font-size: 12px; }
-.ph-nav-title.ph-has-capsule { display: flex; flex-direction: column; align-items: center; }
-.ph-app .ph-nav-title-tap { max-width: 100%; padding: 0; border: 0; background: transparent; color: inherit; }
-.ph-nav-title-tap:active { opacity: 0.6; }
 /* Dot header-docked active call banner */
 .ph-call-dot-banner {
   display: flex;

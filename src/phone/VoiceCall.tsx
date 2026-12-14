@@ -3,18 +3,18 @@ import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, 
 import { Avatar } from "../Avatar";
 import type { PhoneVoice } from "./phoneVoice.ts";
 import type { ServerVoiceLink, ServerVoiceStatus, VoiceCandidate } from "../voice/types.ts";
-import { CALL_LOOKS, callClock, callLine, pickNote, pickRows, voiceLabel, type CallLook, type WaveMode } from "../voice/callView.ts";
+import { callClock, callLine, pickNote, pickRows, voiceLabel, type WaveMode } from "../voice/callView.ts";
 import { CALL_ENGINES, DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_VOICE, REALTIME_MODELS, REALTIME_VOICES, chatVoice, preferenceFor, readRealtimeModel, readRealtimeVoice, realtimeVoiceLabel, voiceFor, withChatPreference } from "../voice/settings.ts";
 import { voiceCallView } from "./voiceCallView.ts";
 import "./voice-call.css";
 
-/** A bot's avatar seed and colour, for the call's name, the strip and Call who?. */
+/** A bot's avatar seed and colour, for the call's name and Call who?. */
 export type PhoneVoiceWho = (participantId: string) => { seed: string; color: string } | undefined;
 type SheetProps = { title: string; tag?: ReactNode; onClose(): void; children: ReactNode };
 type Base = { voice: PhoneVoice; hostId: string; roomId: string; who?: PhoneVoiceWho };
 export type PhoneCallHeader = (onClick: () => void, live: boolean, connecting?: boolean) => ReactNode;
 
-// One sheet for the whole call, shared by the mic, the pill, the strip (look A) and the capsule (look C).
+// One sheet for the whole call, shared by the mic, the pill and the header banner.
 type Open = "settings" | "pick" | "setup" | null;
 let open: Open = null;
 const openListeners = new Set<() => void>();
@@ -42,7 +42,7 @@ function usePhoneCall({ voice, hostId, roomId }: Base) {
   let line = callLine(state, name);
   if (voice.view().weak && !state.muted && ["listening", "hearing"].includes(state.status))
     line = { ...line, status: "Weak connection", hint: "Weak connection · some words may be lost", tone: "warn" };
-  return { state, here, live, candidates, candidate, name, settings, look: settings.look, line };
+  return { state, here, live, candidates, candidate, name, settings, line };
 }
 type Call = ReturnType<typeof usePhoneCall>;
 
@@ -109,55 +109,14 @@ function Face({ who, id }: { who?: PhoneVoiceWho; id?: string }) {
   return look ? <Avatar seed={look.seed} color={look.color} size="sm" /> : null;
 }
 
-/** Look A: a slim strip above the compose row. Tap it for the call settings. */
-export function PhoneCallStrip(props: Base) {
+/** Whether a call is running in this thread: the composer renders the in-box call pill beside Send. */
+export function usePhoneCallSlot(props: Base): { live: boolean; hint: string } {
   const call = usePhoneCall(props);
-  if (!call.live || call.look !== "bar") return null;
-  const id = call.state.scope?.participantId;
-  return (
-    <div className={`ph-call-strip${tone(call)}`} role="region" aria-label="Voice call" style={agentStyle(props.who, id)}>
-      <button type="button" className="ph-call-strip-tap" aria-label={`${call.name} · ${call.line.status}. Call settings`} onClick={() => setOpen("settings")}>
-        {call.line.tone === "warn" && <i className="ph-call-live" />}
-        <Face who={props.who} id={id} />
-        <span className="ph-call-who">{call.name}</span>
-        <span className="ph-call-status" role="status">{call.line.status}</span>
-      </button>
-      <Wave mode={call.line.wave} />
-      <Clock since={call.state.startedAt} />
-      <Mute muted={call.state.muted} voice={props.voice} />
-      <End voice={props.voice} />
-    </div>
-  );
-}
-
-/** Look C: a capsule under the thread title, in place of the project line. */
-export function PhoneCallCapsule(props: Base) {
-  const call = usePhoneCall(props);
-  if (!call.live || call.look !== "capsule") return null;
-  return (
-    <span className={`ph-call-capsule${tone(call)}`} role="region" aria-label="Voice call" style={agentStyle(props.who, call.state.scope?.participantId)}>
-      <span className="ph-call-capsule-tap" role="button" tabIndex={0} aria-label={`${call.name} · ${call.line.status}. Call settings`}
-        onClick={(e) => { e.stopPropagation(); setOpen("settings"); }}
-        onKeyDown={(e) => { if (e.key === "Enter") { e.stopPropagation(); setOpen("settings"); } }}>
-        <i className="ph-call-live" />
-        <Wave mode={call.line.wave} />
-        <span className="ph-call-who">{call.name}</span>
-        <span className="ph-call-status" role="status">{call.line.status}</span>
-        <Clock since={call.state.startedAt} />
-      </span>
-      <span onClick={(e) => e.stopPropagation()}><End voice={props.voice} small /></span>
-    </span>
-  );
-}
-
-/** Whether a call is running in this thread, and its look: the composer's round button follows it. */
-export function usePhoneCallSlot(props: Base): { live: boolean; look: CallLook; hint: string } {
-  const call = usePhoneCall(props);
-  return { live: call.live, look: call.look, hint: call.line.hint };
+  return { live: call.live, hint: call.line.hint };
 }
 
 /**
- * The mic beside Send, which in look B grows into the call pill, plus the call's one sheet.
+ * The mic beside Send, which grows into the in-box call pill while live, plus the call's one sheet.
  * `button: false` keeps only the sheet, while the composer shows Send in the mic's place.
  */
 export function VoiceCall(props: Base & {
@@ -270,7 +229,7 @@ export function VoiceCall(props: Base & {
   };
 
   const button =
-    props.button === false ? null : live && (props.inComposer || call.look === "pill") ? (
+    props.button === false ? null : live ? (
       <span className={`ph-call-pill${tone(call)}`} role="group" aria-label={`Voice call with ${call.name}`} style={agentStyle(who, state.scope?.participantId)}>
         <Mute muted={call.state.muted} voice={voice} small />
         <button type="button" className="ph-call-pill-mid" aria-label={`${call.line.status}. Call settings`} onClick={() => setOpen("settings")}>
@@ -280,7 +239,7 @@ export function VoiceCall(props: Base & {
         <End voice={voice} small />
       </span>
     ) : (
-      <button type="button" className={`ph-call-mic${live || shown === "pick" ? " active" : ""}`} aria-label={view.mic.label} disabled={props.disabled}
+      <button type="button" className={`ph-call-mic${shown === "pick" ? " active" : ""}`} aria-label={view.mic.label} disabled={props.disabled}
         onClick={onCallClick}>
         <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
           <rect x="9" y="2" width="6" height="13" rx="3" />
@@ -369,14 +328,6 @@ export function VoiceCall(props: Base & {
             <input type="text" placeholder="e.g. Nul, Knoll" defaultValue={pref(c).aliases.join(", ")}
               onBlur={(e) => savePref(c, { aliases: e.target.value.split(",").map((x) => x.trim()).filter(Boolean) })} />
           </label>
-          {!props.inComposer && !props.inHeaderBanner && <div className="ph-call-set">
-            <span>Call controls</span>
-            <span className="ph-call-seg">
-              {CALL_LOOKS.map((l) => (
-                <button type="button" key={l.id} aria-pressed={l.id === call.look} onClick={() => save({ look: l.id })}>{l.label}</button>
-              ))}
-            </span>
-          </div>}
           <p className="ph-call-note">{realtime ? "Settings follow your Mac · model and voice apply to the next call" : "Settings follow your Mac · the pause applies to the next call"}</p>
         </div>
       </Sheet>

@@ -23,8 +23,8 @@ import { PhoneInterruptedWorkReply, PhoneParticipantHold, type PhoneHoldAction }
 import { interruptedWorkReplies } from "../workParticipantHolds";
 import { postFromPhone } from './phonePost.ts';
 import { keepAwake } from './callScreen.ts';
-import { VoiceCall, PhoneCallBar, PhoneCallCapsule, PhoneCallStrip, usePhoneCallSlot, type PhoneVoiceWho } from './VoiceCall.tsx';
-import { composerButton, type CallLook } from '../voice/callView.ts';
+import { VoiceCall, PhoneCallBar, usePhoneCallSlot, type PhoneVoiceWho } from './VoiceCall.tsx';
+import { composerButton } from '../voice/callView.ts';
 import { Capacitor } from "@capacitor/core";
 import { App } from "@capacitor/app";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react";
@@ -3633,8 +3633,6 @@ export function PhoneApp() {
               <PhoneThreadGit key={queueKey(openHostId, openPane.id)} cacheKey={queueKey(openHostId, openPane.id)} backend={gitHost.backend} room={openPane.id} onReceipt={seq => { const key = queueKey(openHostId, openPane.id); setGitReceipt(old => old?.key === key && old.seq === seq ? old : seq === null ? null : {key, seq}); }} />}
             gitReceiptSeq={openPane && gitReceipt?.key === queueKey(openHostId, openPane.id) ? gitReceipt.seq : null}
             callSlot={callSlot}
-            callStrip={openPane ? <PhoneCallStrip voice={phoneVoice} hostId={openHostId} roomId={openPane.id} who={callWho} /> : null}
-            callCapsule={openPane ? <PhoneCallCapsule voice={phoneVoice} hostId={openHostId} roomId={openPane.id} who={callWho} /> : null}
             title={openPane?.title ?? "New thread"}
             draftThread={viewingPending}
             project={openChat ? "Chat" : openWorkspace.name}
@@ -4902,9 +4900,7 @@ function ThreadView(props: {
   onDecisionResult(message: string): void;
   /** The mic beside Send and the call's sheet; `button` is false while the box shows Send in its place. */
   call?: (button: boolean) => ReactNode;
-  callSlot: { live: boolean; look: CallLook; hint: string };
-  /** Look A's strip above the compose row, and look C's capsule under the title. Each draws only in its look. */
-  callStrip?: ReactNode; callCapsule?: ReactNode;
+  callSlot: { live: boolean; hint: string };
   title: string; draftThread: boolean; project: string; machine: string; path: string; kind: MachineKind; link: LinkView;
   cardHostId?: string; cardEpoch: string; cardSessionFresh: boolean;
   hostIcon: ReactNode; started: boolean; covered: boolean;
@@ -5291,7 +5287,6 @@ function ThreadView(props: {
   const onlyTarget = props.toIds?.length === 1 ? props.toIds[0] : null;
   const hold = onlyTarget ? props.holds?.participants?.[onlyTarget] : null;
   const heldTarget = onlyTarget && hold && !hold.draining ? person(onlyTarget).display_name : null;
-  const capsule = props.callSlot.live && props.callSlot.look === "capsule";
   // Where this thread sits among the open ones: one small dot each, the one on screen lit. No numbers
   // to read and nothing to tap — swiping is what moves you, so the dots only say where you are.
   const place = props.swipe.place;
@@ -5303,9 +5298,8 @@ function ThreadView(props: {
   const among = place ? `, ${place.at + 1} of ${place.of} open` : "";
 
   const queueCopy = props.queueing && props.to ? phoneQueueCopy(props.to) : null;
-  // One round button: the mic while the box is empty, Send once it has something.
-  const round = composerButton({ hasContent: props.draft.text.trim() !== "" || props.draft.files.length > 0, canCall: !!props.call, live: props.callSlot.live, look: props.callSlot.look });
-  const pillCall = props.callSlot.live && props.callSlot.look === "pill";
+  // One round button: the mic while the box is empty, Send once it has something; while live the call pill stays beside Send.
+  const round = composerButton({ hasContent: props.draft.text.trim() !== "" || props.draft.files.length > 0, canCall: !!props.call, live: props.callSlot.live, look: "pill" });
   const asking = (id: string) => props.approvals.some((card) => card.id === id);
   const by = (id: string, live = false) => {
     const who = person(id);
@@ -5323,16 +5317,7 @@ function ThreadView(props: {
       <header className="ph-nav" inert={props.covered}>
         <button type="button" className="ph-icon ph-nav-back" aria-label={props.backLabel ?? "Back to Threads"} onClick={props.onBack}><ChevronLeft size={26} /></button>
         {/* Tap the title for project and machine, like the model picker in the ChatGPT app. */}
-        {/* During a Top bar call the capsule takes the project line's place; its buttons can't sit inside the title button. */}
-        {capsule ? (
-          <div className="ph-nav-title ph-has-capsule">
-            <button type="button" className="ph-nav-title-tap" aria-label={`${props.draftThread ? "New thread" : props.title}. ${props.project} on ${props.machine}${among}. Change where this runs`} onClick={() => props.onSheet("where")}>
-              {dots}
-              <h2>{props.draftThread ? "New thread" : props.title}</h2>
-            </button>
-            {props.callCapsule}
-          </div>
-        ) : <button type="button" className="ph-nav-title" aria-label={`${props.draftThread ? "New thread" : props.title}. ${props.project} on ${props.machine}${among}. Change where this runs`} onClick={() => props.onSheet("where")}>
+        <button type="button" className="ph-nav-title" aria-label={`${props.draftThread ? "New thread" : props.title}. ${props.project} on ${props.machine}${among}. Change where this runs`} onClick={() => props.onSheet("where")}>
           {dots}
           <h2>{props.draftThread ? "New thread" : props.title}</h2>
           <p ref={contextRef} className="ph-context">
@@ -5341,7 +5326,7 @@ function ThreadView(props: {
             {machineFits && <span className="ph-context-machine">· {props.machine}</span>}
             <ChevronDown size={12} />
           </p>
-        </button>}
+        </button>
         {!crew && props.participants.length > 0 && (
           <button type="button" className="ph-cluster" aria-label={`Show the agents: ${props.participants.map((p) => p.display_name).join(", ")}`} onClick={() => { inputRef.current?.blur(); props.onCrew(false); }}>
             {props.participants.slice(0, 3).map((participant) => (
@@ -5693,12 +5678,11 @@ function ThreadView(props: {
             })}
           </div>
         )}
-        {props.callStrip}
         {/* One row, as in Messages: + for files and tools, then the message box. */}
         <PhoneComposerRow tools={!props.chat && <button type="button" className="ph-add" aria-label={props.draft.files.length > 0 ? `Add files or tools. ${props.draft.files.length} attached` : "Add files or tools"} onClick={props.onOpenComposer}>
             <Plus size={22} />
             {props.draft.files.length > 0 && <b className="ph-count">{props.draft.files.length}</b>}
-          </button>} inputClassName={pillCall ? "ph-in-call" : ""}>
+          </button>} inputClassName={props.callSlot.live ? "ph-in-call" : ""}>
             <textarea ref={inputRef} aria-label={props.to ? `Message ${props.to}` : "Message this thread"} rows={1} value={props.draft.text}
               onPaste={(event) => {
                 if (props.chat) return;
@@ -5714,7 +5698,7 @@ function ThreadView(props: {
                 event.preventDefault();
                 props.onPasteFiles(files);
               }}
-              placeholder={props.callSlot.live ? (pillCall ? props.callSlot.hint : "Speak or type…") : props.quotes.length ? "e.g. Check this against the tests and say what breaks" : props.plan ? "Plan with the agents — nothing gets changed…" : heldTarget ? `Hold for ${heldTarget}…` : queueCopy ? queueCopy.placeholder : props.tldr ? (props.to ? `TL;DR to ${props.to}…` : "TL;DR: short answers…") : props.to ? `Message ${props.to}…` : "Message the group…"}
+              placeholder={props.callSlot.live ? props.callSlot.hint : props.quotes.length ? "e.g. Check this against the tests and say what breaks" : props.plan ? "Plan with the agents — nothing gets changed…" : heldTarget ? `Hold for ${heldTarget}…` : queueCopy ? queueCopy.placeholder : props.tldr ? (props.to ? `TL;DR to ${props.to}…` : "TL;DR: short answers…") : props.to ? `Message ${props.to}…` : "Message the group…"}
               onChange={(event) => { composerHistory.setText(event.target.value); setCaret(event.target.selectionStart); }}
               onKeyDown={(event) => {
                 if (picking && picking.picks.length > 0) return;
