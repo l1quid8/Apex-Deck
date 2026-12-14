@@ -243,10 +243,10 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
   const handleSearch = useCallback((q: string) => {
     setSearchQuery(q);
     if (!q.trim()) { setSearchResults([]); setFocusedResultIdx(-1); return; }
-    const results = catalogSearch(q, CATALOG_ENTRIES, visibleSections);
+    const results = catalogSearch(q, CATALOG_ENTRIES, visibleSections, isWindows ? 'windows' : mac ? 'mac' : 'linux');
     setSearchResults(results);
     setFocusedResultIdx(results.length ? 0 : -1);
-  }, [visibleSections]);
+  }, [visibleSections, mac]);
 
   const navigateToResult = useCallback((entry: CatalogEntry) => {
     const targetSection = entry.section;
@@ -569,7 +569,7 @@ function PhonesSection({ backend: _backend }: { backend: Backend }) {
   const backend = _backend;
   return <>
     <div className="settings-card" id="paired"><PhonesSettings backend={backend} /></div>
-    <Advanced title="Connectivity & device details" id="phone-remote">
+    <Advanced title="Connectivity & device details">
       <Row label="Remote connections" note="Connection status is shown beside Pair phone above." id="phone-remote">
         <span className="pill">Managed in Phones settings above</span>
       </Row>
@@ -646,7 +646,11 @@ function AboutSection({ updates, onRestartToUpdate, highlightId }: { backend: Ba
     <div className={`settings-card ${highlightId==='updates' ? 'search-highlight' : ''}`} id="updates">
       {updates ? <VersionRow updates={updates} onRestart={onRestartToUpdate} /> : <Row label="Version" note={`Apex Deck ${typeof __APP_VERSION__!=='undefined' ? __APP_VERSION__ : ''}`} />}
     </div>
-    <Advanced title="Build details & diagnostics" id="build-details"><p className="settings-note">Local test builds and diagnostics are shown here when available. Update actions are truthful to the installed artifact.</p></Advanced>
+    <Advanced title="Build details & diagnostics" id="build-details">
+      <Row label="Installed version" note={`Apex Deck ${updates?.current || (typeof __APP_VERSION__!=='undefined' ? __APP_VERSION__ : 'unknown')}`} />
+      <Row label="Update status" note={updates ? updates.state : "No update status available yet."} />
+      <Row label="Update checks" note={updates?.state === 'disabled' ? (updates.disabledReason || "Update checks are disabled for this build.") : "Checks download only the artifact this app can install."} />
+    </Advanced>
   </>;
 }
 
@@ -687,8 +691,8 @@ function KeyRow({ name, note, state, backend, onChanged }: { name: string; note:
   return <>
     <Row label={name} note={error || note}>
       {!backend.demo && state && <span className={state==="missing" ? "key-state missing" : "key-state found"}><span className="dot" aria-hidden="true"/>{KEY_STATE_LABEL[state]}</span>}
-      {!editing && <button className="ghost" disabled={busy} onClick={()=>{ setError(""); setEditing(true); }}>{state==="saved" || state==="environment" ? "Replace" : "Add key"}</button>}
-      {state==="saved" && !editing && <button className="ghost" disabled={busy} onClick={remove}>Remove</button>}
+      {!editing && <button className="ghost" disabled={busy} aria-label={`${state==="saved" || state==="environment" ? "Replace" : "Add"} ${name} key`} onClick={()=>{ setError(""); setEditing(true); }}>{state==="saved" || state==="environment" ? "Replace" : "Add key"}</button>}
+      {state==="saved" && !editing && <button className="ghost" disabled={busy} aria-label={`Remove ${name} key`} onClick={remove}>Remove</button>}
     </Row>
     {editing && <Row label="New key" note="Enter saves. Deck never shows it again.">
       <input type="password" aria-label={`${name} value`} autoComplete="off" spellCheck={false} disabled={busy} value={draft} autoFocus onChange={e=>setDraft(e.target.value)} onKeyDown={e=>{ if(e.key==="Enter"){ e.preventDefault(); save(); } else if(e.key==="Escape"){ setDraft(""); setEditing(false); } }} />
@@ -737,7 +741,8 @@ function ProvidersSection({ settings, onChange, agents, profiles, backend, highl
       <span>Installed vs hidden is about the creation menu, not whether a saved agent still runs.</span>
     </div>
     <Advanced title="All tools & provider visibility" id="all-tools">
-      <p className="settings-note">All 14 provider/tool categories are listed above. Hidden items stay usable in existing chats.</p>
+      <p className="settings-note">All {rows.length} provider/tool categories are listed above. Hidden items stay usable in existing chats.</p>
+      <p className="settings-note"><a href="#provider-list" onClick={(e)=>{ e.preventDefault(); document.getElementById('provider-list')?.scrollIntoView({ block: 'start' }); }}>Jump to the provider list</a></p>
     </Advanced>
     <div className="settings-subhead"><h3>Provider credentials</h3><p>Keys your agents and /image use. Saved in this Mac's Keychain, or a private file on Linux servers. Deck never shows a saved key again.</p></div>
     <div className={`settings-card ${highlightId==='api-key' ? 'search-highlight' : ''}`} id="api-key">
@@ -975,7 +980,7 @@ function CallsSection({ settings, onChange, backend, highlightId }: { settings: 
       </span>
     </Row>
     <Row id="pause" label="Pause before reply" note="Silence before agent replies (local calls)." highlight={highlightId==='pause'}>
-      <input type="range" min={300} max={2000} step={50} value={voice.silenceMs} onChange={e=>onChange({ ...settings, voice: { ...voice, silenceMs: e.target.valueAsNumber } })} />
+      <input type="range" aria-label="Pause before reply" aria-valuetext={`${voice.silenceMs} milliseconds`} min={300} max={2000} step={50} value={voice.silenceMs} onChange={e=>onChange({ ...settings, voice: { ...voice, silenceMs: e.target.valueAsNumber } })} />
       <span>{voice.silenceMs} ms</span>
     </Row>
     <Row id="call-controls" label="Call controls" note="How a running call shows. Applies to all chats, including pop-outs." highlight={highlightId==='call-controls'}>
