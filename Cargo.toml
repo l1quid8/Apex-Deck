@@ -5,12 +5,11 @@ exclude = ["crates/iroh-mobile"]
 default-members = ["crates/apex-core", "crates/apex-adapters", "crates/apex-host", "crates/apex-daemon", "crates/apex-pairing", "crates/apex-provenance", "crates/apex-cli"]
 members = ["crates/apex-core", "crates/apex-adapters", "crates/apex-host", "crates/apex-daemon", "crates/apex-pairing", "crates/apex-provenance", "crates/apex-host-production-check", "crates/apex-ipc-check", "crates/apex-cli", "crates/apex-computer-helper-windows"]
 
-# Debug builds keep file and line numbers in backtraces but drop full debug
-# info, so each worktree's target/ stays several times smaller. Dependencies
-# carry no debug info at all. Tests inherit this; release builds are unchanged.
-[profile.dev]
-debug = "line-tables-only"
-
+# Dependencies make up most of a debug build's target/, so they carry no
+# debug info; each worktree's build stays several times smaller. Deck's own
+# crates keep full debug info: macOS backtraces need it to name their
+# functions, and the history-mismatch report depends on those names.
+# Release builds are unchanged.
 [profile.dev.package."*"]
 debug = false
 
