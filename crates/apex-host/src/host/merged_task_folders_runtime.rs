@@ -59,6 +59,10 @@ impl Host {
     /// what happened in a Deck note, as it does after a watched merge.
     async fn close_merged_folder(self: &Arc<Self>, folder: TaskFolder, merge: Merge) -> Result<(), String> {
         let thread = folder.thread.clone();
+        // Cheap early exits only. On a closed thread the room isn't loaded
+        // yet, so these two can't see its state. The real guarantee is the
+        // exclusive checkout lock and the busy checks below, taken after the
+        // room is open. finish_closed_pr uses the same order.
         if self.refuse_moved_chat(&thread).is_err() || self.active_runner(&thread)? {
             return Ok(());
         }
