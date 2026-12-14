@@ -42,8 +42,12 @@ pub(super) fn command(
     Ok((isolation, command))
 }
 
-pub(super) fn input(body: &Value) -> Result<Vec<u8>, String> {
-    let request = super::emulation::text_request(body)?;
+pub(super) fn input(body: &Value, retry_hint: Option<&str>) -> Result<Vec<u8>, String> {
+    let mut request = super::emulation::text_request(body)?;
+    if let Some(hint) = retry_hint {
+        request.system.push(' ');
+        request.system.push_str(hint);
+    }
     let prompt = format!("{}\n{}", request.system, request.turns[0].content);
     let mut bytes =
         serde_json::to_vec(&json!({"event":"user","message":{"role":"user","content":prompt}}))
@@ -97,7 +101,7 @@ mod tests {
     #[test]
     fn stream_input_carries_conversation_and_native_actions_fail_closed() {
         let body = json!({"messages":[{"role":"tool","tool_call_id":"windows-call","content":"WINDOWS_RECEIPT"}]});
-        let line = input(&body).unwrap();
+        let line = input(&body, None).unwrap();
         let event: Value = serde_json::from_slice(&line).unwrap();
         assert_eq!(event["event"], "user");
         assert!(event["message"]["content"]
