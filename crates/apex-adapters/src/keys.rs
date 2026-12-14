@@ -128,6 +128,45 @@ pub fn remove(name: &str) -> Result<(), String> {
     }
 }
 
+/// Every key saved in the file at `path`, in name order. Reads nothing else,
+/// so a tool can inspect a store without adopting it. A missing file is an
+/// empty map; a file that can't be read or parsed is an error, so a caller
+/// about to rewrite it never drops keys it merely failed to read.
+pub fn try_read_at(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let Value::Object(fields) = serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())? else {
+        return Err("not a JSON object".into());
+    };
+    Ok(fields
+        .into_iter()
+        .filter_map(|(name, key)| Some((name, key.as_str()?.to_string())))
+        .collect())
+}
+
+/// [`try_read_at`], with an unreadable file treated as empty.
+pub fn read_at(path: &Path) -> BTreeMap<String, String> {
+    try_read_at(path).unwrap_or_default()
+}
+
+/// The key saved under `name` in this platform's store, ignoring the
+/// environment. For tools that report where a key lives.
+pub fn saved_value(name: &str) -> Option<String> {
+    if !valid_name(name) {
+        return None;
+    }
+    saved(name)
+}
+
+/// Replace the file at `path` with `keys`, through the same private temp file
+/// `save` uses: `0600`, whole-file, atomic.
+pub fn write_at(path: &Path, keys: &BTreeMap<String, String>) -> Result<(), String> {
+    write_file(path, keys)
+}
+
 fn saved(name: &str) -> Option<String> {
     let key = match store()? {
         #[cfg(target_os = "macos")]
@@ -197,6 +236,29 @@ mod tests {
         assert_eq!(lookup(name), None);
         assert!(save(name, " ").is_err());
         assert!(save("BAD NAME", "k").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn try_read_at_rejects_corrupt_or_non_object_files() {
+        let dir = std::env::temp_dir().join(format!("apex-keys-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(FILE);
+
+        assert!(try_read_at(&file).unwrap().is_empty());
+
+        std::fs::write(&file, "{ bad json").unwrap();
+        assert!(try_read_at(&file).is_err());
+
+        std::fs::write(&file, "[]").unwrap();
+        assert_eq!(try_read_at(&file).unwrap_err(), "not a JSON object");
+
+        let mut map = BTreeMap::new();
+        map.insert("OPENAI_API_KEY".into(), "sk-test".into());
+        write_at(&file, &map).unwrap();
+        assert_eq!(try_read_at(&file).unwrap(), map);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

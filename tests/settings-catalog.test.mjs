@@ -71,6 +71,24 @@ test('every Appearance catalog entry maps to a real control', () => {
 test('labels use the new words', () => {
   for (const item of CATALOG_ENTRIES) assert.doesNotMatch(item.label, /\bskins?\b/i);
 });
+test('Mac-only entries drop out of Windows search results', () => {
+  const mac = searchSettings('permissions', CATALOG_ENTRIES, undefined, 'mac');
+  assert.ok(mac.some(r => r.id === 'ucu-status'), 'Mac search finds Mac permissions');
+  const win = searchSettings('permissions', CATALOG_ENTRIES, undefined, 'windows');
+  assert.ok(!win.some(r => r.id === 'ucu-status'), 'Windows search hides Mac permissions');
+});
+
+test('General entries point at the section that really holds them', () => {
+  // These rows no longer live in General: their anchors are on Data & storage and About.
+  const homes = { storage: 'data', remembered: 'data', import: 'data', version: 'about', 'theme-shortcut': 'appearance' };
+  for (const [id, section] of Object.entries(homes)) {
+    const entry = CATALOG_ENTRIES.find(e => e.id === id);
+    assert.equal(entry.section, section, `${id} should live in ${section}`);
+  }
+  assert.equal(CATALOG_ENTRIES.find(e => e.id === 'import').anchorId, 'older-records');
+  assert.equal(CATALOG_ENTRIES.find(e => e.id === 'version').anchorId, 'updates');
+});
+
 test('new Studio words can be searched, and skin still finds it', () => {
   const visible = new Set(['appearance']);
   for (const word of ['preset', 'reply', 'panel edges', 'skin']) assert.ok(searchSettings(word, CATALOG_ENTRIES, visible).some(r => r.section === 'appearance'), word);

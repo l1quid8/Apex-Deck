@@ -176,8 +176,12 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
         setFocusedResultIdx(searchResults.length ? 0 : -1);
         return;
       }
-      // Search result keyboard navigation when search active
-      if (searchQuery && searchResults.length) {
+      // Search result keyboard navigation when search active.
+      // Only while focus is inside the search field or on a result button: never
+      // hijack Enter or the arrows once Tab moved focus to Clear, nav or Close.
+      const focusTarget = event.target instanceof Element ? event.target : null;
+      const inSearch = Boolean(focusTarget?.closest('.settings-search-wrap') || focusTarget?.closest('.search-result'));
+      if (inSearch && searchQuery && searchResults.length) {
         if (event.key === 'ArrowDown') {
           event.preventDefault();
           setFocusedResultIdx(prev => {
@@ -219,8 +223,10 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
           searchRef.current?.focus();
           return;
         }
-        // Close innermost disclosure or settings
-        const openDetails = mainRef.current?.querySelector('details[open]') as HTMLDetailsElement | null;
+        // Close the disclosure that actually holds focus, not the first one on the page.
+        const focusedEl = document.activeElement instanceof Element ? document.activeElement : null;
+        const candidate = focusedEl && mainRef.current?.contains(focusedEl) ? focusedEl.closest('details[open]') : null;
+        const openDetails = candidate instanceof HTMLDetailsElement ? candidate : null;
         if (openDetails) {
           event.preventDefault();
           openDetails.open = false;
@@ -237,16 +243,17 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
   const handleSearch = useCallback((q: string) => {
     setSearchQuery(q);
     if (!q.trim()) { setSearchResults([]); setFocusedResultIdx(-1); return; }
-    const results = catalogSearch(q, CATALOG_ENTRIES, visibleSections);
+    const results = catalogSearch(q, CATALOG_ENTRIES, visibleSections, isWindows ? 'windows' : mac ? 'mac' : 'linux');
     setSearchResults(results);
     setFocusedResultIdx(results.length ? 0 : -1);
-  }, [visibleSections]);
+  }, [visibleSections, mac]);
 
   const navigateToResult = useCallback((entry: CatalogEntry) => {
     const targetSection = entry.section;
     if (targetSection !== resolvedSection) onSection(targetSection as SettingsSection);
     setSearchQuery('');
     setSearchResults([]);
+    setFocusedResultIdx(-1);
     setHighlightId(entry.anchorId);
     // Expand advanced if needed
     if (entry.advanced) {
@@ -363,7 +370,7 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
             <summary>{group.title}</summary>
             <div className="nav-group">
               {group.sections.map(s => (
-                <button key={s.id} className={s.id===resolvedSection ? "active nav-item" : "nav-item"} aria-current={s.id===resolvedSection ? "page" : undefined} onClick={()=>onSection(s.id as SettingsSection)} title={s.purpose}>
+                <button key={s.id} className={s.id===resolvedSection ? "active nav-item" : "nav-item"} aria-current={s.id===resolvedSection ? "page" : undefined} onClick={()=>{ setSearchQuery(''); setSearchResults([]); setFocusedResultIdx(-1); onSection(s.id as SettingsSection); }} title={s.purpose}>
                   <span className="nav-icon" aria-hidden="true">{ICONS[s.id] ?? '•'}</span>
                   <span className="nav-label">{s.label}</span>
                 {s.id==='appearance' && appearanceStudio.pending.length>0 && <span className="appearance-draft-count" aria-label={`${appearanceStudio.pending.length} unapplied`}>{appearanceStudio.pending.length}</span>}</button>
@@ -390,8 +397,8 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
               <p>{searchResults.length} {searchResults.length===1 ? 'result' : 'results'} for "{searchQuery}"</p>
             </div>
             <div className="settings-card search-results-card">
-              {searchResults.length ? searchResults.map(r=>(
-                <button key={r.id + r.section} className="search-result" onClick={()=>navigateToResult(r)}>
+              {searchResults.length ? searchResults.map((r, i)=>(
+                <button key={r.id + r.section} className={i===focusedResultIdx ? "search-result active" : "search-result"} data-result-index={i} onFocus={()=>setFocusedResultIdx(i)} onClick={()=>navigateToResult(r)}>
                   <strong>{r.label}</strong>
                   <span>{CATALOG_SECTIONS.find(s=>s.id===r.section)?.label} · {r.scopeLabel}{r.advanced ? ' · Advanced' : ''}</span>
                 </button>
@@ -438,17 +445,69 @@ function Advanced({ title, defaultOpen, id, children }: { title: string; default
   return <details className="settings-advanced" id={id} open={defaultOpen}><summary>{title}</summary><div className="advanced-body">{children}</div></details>;
 }
 
+type SitePermissionRow = { origin: string; kind: string; allowed: boolean };
+
+function permissionKindLabel(kind: string) {
+  return kind === "camera" ? "Camera" : kind === "microphone" ? "Microphone" : kind;
+}
+
 /** Sites the docked browser remembers an answer for; removing one asks again next time. */
 function SitePermissions() {
   const browser = window.apexDeck?.browser;
-  const [rows, setRows] = useState<{ origin: string; kind: string; allowed: boolean }[]>([]);
-  useEffect(() => { void browser?.sitePermissions().then(setRows).catch(() => {}); }, [browser]);
+  const [rows, setRows] = useState<SitePermissionRow[]>([]);
+  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [error, setError] = useState("");
+  const [removing, setRemoving] = useState<string | null>(null);
+  const [removeError, setRemoveError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    if (!browser) return;
+    let alive = true;
+    setStatus("loading");
+    setError("");
+    browser.sitePermissions().then(
+      (next) => { if (!alive) return; setRows(next); setStatus("ready"); },
+      (err: unknown) => { if (!alive) return; setStatus("error"); setError(errorMessage(err)); },
+    );
+    return () => { alive = false; };
+  }, [browser, attempt]);
+
+  if (!browser) return null;
+  if (status === "loading") return <div className="settings-card" role="status"><p className="settings-note">Checking site permissions…</p></div>;
+  if (status === "error") return <div className="settings-card">
+    <p className="settings-note" role="alert">Could not read site permissions. {error}</p>
+    <Row label="Site permissions" note="Camera and microphone answers saved per site."><button type="button" onClick={() => setAttempt((n) => n + 1)}>Retry</button></Row>
+  </div>;
   if (!rows.length) return null;
+
+  const remove = (row: SitePermissionRow) => {
+    const key = `${row.origin} ${row.kind}`;
+    setRemoving(key);
+    setRemoveError("");
+    browser.forgetSitePermission(row.origin, row.kind).then(
+      () => { setRows((all) => all.filter((other) => other !== row)); setRemoving(null); },
+      (err: unknown) => { setRemoving(null); setRemoveError(`Could not remove ${permissionKindLabel(row.kind)} for ${row.origin}. ${errorMessage(err)}`); },
+    );
+  };
+
   return <div className="settings-card">
-    {rows.map((row) => <Row key={`${row.origin} ${row.kind}`} id={`site-${row.origin}-${row.kind}`} label={row.origin} note={`${row.kind === "camera" ? "Camera" : "Microphone"}: ${row.allowed ? "allowed" : "denied"}`}>
-      <button type="button" onClick={() => void browser?.forgetSitePermission(row.origin, row.kind).then(() => setRows((all) => all.filter((other) => other !== row)))}>Remove</button>
+    {removeError && <p className="settings-note" role="alert">{removeError}</p>}
+    {rows.map((row) => <Row key={`${row.origin} ${row.kind}`} id={`site-${row.origin}-${row.kind}`} label={row.origin} note={`${permissionKindLabel(row.kind)}: ${row.allowed ? "allowed" : "denied"}`}>
+      <button
+        type="button"
+        aria-label={`Remove ${permissionKindLabel(row.kind)} permission for ${row.origin}`}
+        disabled={removing === `${row.origin} ${row.kind}`}
+        onClick={() => remove(row)}
+      >{removing === `${row.origin} ${row.kind}` ? "Removing…" : "Remove"}</button>
     </Row>)}
   </div>;
+}
+
+function errorMessage(err: unknown) {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === "string" && err) return err;
+  return "Try again.";
 }
 
 function General({ settings, onChange, backend: _backend, updates: _updates, onRestartToUpdate: _onRestart, onSection }: { settings: AppSettings; onChange: (s: AppSettings)=>void; backend: Backend; updates: UpdateStatus | null; onRestartToUpdate?: ()=>void; onSection: (s: SettingsSection)=>void }) {
@@ -510,7 +569,7 @@ function PhonesSection({ backend: _backend }: { backend: Backend }) {
   const backend = _backend;
   return <>
     <div className="settings-card" id="paired"><PhonesSettings backend={backend} /></div>
-    <Advanced title="Connectivity & device details" id="phone-remote">
+    <Advanced title="Connectivity & device details">
       <Row label="Remote connections" note="Connection status is shown beside Pair phone above." id="phone-remote">
         <span className="pill">Managed in Phones settings above</span>
       </Row>
@@ -540,16 +599,34 @@ function ExtensionsSection({ backend, highlightId }: { backend: Backend; highlig
 
 function DataSection({ backend }: { backend: Backend; settings: AppSettings; onChange: (s:AppSettings)=>void; onSection: (s:SettingsSection)=>void }) {
   const [folder, setFolder] = useState("");
+  const [folderState, setFolderState] = useState<"loading" | "ready" | "error">("loading");
+  const [folderError, setFolderError] = useState("");
+  const [openError, setOpenError] = useState("");
+  const [folderAttempt, setFolderAttempt] = useState(0);
   const [remembered, setRemembered] = useState(()=>Object.values(rememberedModels()).filter((list)=>Array.isArray(list) && list.length>0).length);
   const [importing, setImporting] = useState(false);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(()=>{ backend.dataFolder().then(setFolder, ()=>setFolder("")); }, []);
+  useEffect(()=>{
+    let alive = true;
+    setFolderState("loading");
+    setFolderError("");
+    backend.dataFolder().then(
+      (path) => { if (!alive) return; setFolder(path); setFolderState("ready"); },
+      (err: unknown) => { if (!alive) return; setFolder(""); setFolderState("error"); setFolderError(errorMessage(err)); },
+    );
+    return () => { alive = false; };
+  }, [backend, folderAttempt]);
   return <>
     <div className="settings-card" id="storage-location">
       <Row id="storage" label="Saved work location" note="Your chats, projects and local settings.">
-        <span className="mono small" style={{maxWidth:380,overflow:'hidden',textOverflow:'ellipsis'}}>{folder || "…"}</span>
-        {!backend.demo && <button disabled={!folder} onClick={()=>backend.openTarget(folder,null,false).catch(()=>{})}>{showInFileManagerLabel()}</button>}
+        {folderState === "loading" && <span className="mono small">Checking…</span>}
+        {folderState === "error" && <button type="button" onClick={()=>setFolderAttempt((n)=>n+1)}>Retry</button>}
+        {folderState === "ready" && <>
+          <span className="mono small" style={{maxWidth:380,overflow:'hidden',textOverflow:'ellipsis'}}>{folder || "…"}</span>
+          {!backend.demo && <button disabled={!folder} onClick={()=>{ setOpenError(""); backend.openTarget(folder,null,false).catch((err: unknown)=>setOpenError(`Could not open the folder. ${errorMessage(err)}`)); }}>{showInFileManagerLabel()}</button>}
+        </>}
       </Row>
+      {folderState === "error" && <p className="settings-note" role="alert">Could not find the saved work folder. {folderError}</p>}
+      {openError && <p className="settings-note" role="alert">{openError}</p>}
       <Row id="older-records" label="Older records / Review import" note="Tasks, conversations, group chats and assistants saved before this machine kept them safely. Nothing changes until you import, and the originals stay put.">
         <button onClick={()=>setImporting(true)}>Review…</button>
       </Row>
@@ -569,7 +646,11 @@ function AboutSection({ updates, onRestartToUpdate, highlightId }: { backend: Ba
     <div className={`settings-card ${highlightId==='updates' ? 'search-highlight' : ''}`} id="updates">
       {updates ? <VersionRow updates={updates} onRestart={onRestartToUpdate} /> : <Row label="Version" note={`Apex Deck ${typeof __APP_VERSION__!=='undefined' ? __APP_VERSION__ : ''}`} />}
     </div>
-    <Advanced title="Build details & diagnostics" id="build-details"><p className="settings-note">Local test builds and diagnostics are shown here when available. Update actions are truthful to the installed artifact.</p></Advanced>
+    <Advanced title="Build details & diagnostics" id="build-details">
+      <Row label="Installed version" note={`Apex Deck ${updates?.current || (typeof __APP_VERSION__!=='undefined' ? __APP_VERSION__ : 'unknown')}`} />
+      <Row label="Update status" note={updates ? updates.state : "No update status available yet."} />
+      <Row label="Update checks" note={updates?.state === 'disabled' ? (updates.disabledReason || "Update checks are disabled for this build.") : "Checks download only the artifact this app can install."} />
+    </Advanced>
   </>;
 }
 
@@ -610,8 +691,8 @@ function KeyRow({ name, note, state, backend, onChanged }: { name: string; note:
   return <>
     <Row label={name} note={error || note}>
       {!backend.demo && state && <span className={state==="missing" ? "key-state missing" : "key-state found"}><span className="dot" aria-hidden="true"/>{KEY_STATE_LABEL[state]}</span>}
-      {!editing && <button className="ghost" disabled={busy} onClick={()=>{ setError(""); setEditing(true); }}>{state==="saved" || state==="environment" ? "Replace" : "Add key"}</button>}
-      {state==="saved" && !editing && <button className="ghost" disabled={busy} onClick={remove}>Remove</button>}
+      {!editing && <button className="ghost" disabled={busy} aria-label={`${state==="saved" || state==="environment" ? "Replace" : "Add"} ${name} key`} onClick={()=>{ setError(""); setEditing(true); }}>{state==="saved" || state==="environment" ? "Replace" : "Add key"}</button>}
+      {state==="saved" && !editing && <button className="ghost" disabled={busy} aria-label={`Remove ${name} key`} onClick={remove}>Remove</button>}
     </Row>
     {editing && <Row label="New key" note="Enter saves. Deck never shows it again.">
       <input type="password" aria-label={`${name} value`} autoComplete="off" spellCheck={false} disabled={busy} value={draft} autoFocus onChange={e=>setDraft(e.target.value)} onKeyDown={e=>{ if(e.key==="Enter"){ e.preventDefault(); save(); } else if(e.key==="Escape"){ setDraft(""); setEditing(false); } }} />
@@ -660,7 +741,8 @@ function ProvidersSection({ settings, onChange, agents, profiles, backend, highl
       <span>Installed vs hidden is about the creation menu, not whether a saved agent still runs.</span>
     </div>
     <Advanced title="All tools & provider visibility" id="all-tools">
-      <p className="settings-note">All 14 provider/tool categories are listed above. Hidden items stay usable in existing chats.</p>
+      <p className="settings-note">All {rows.length} provider/tool categories are listed above. Hidden items stay usable in existing chats.</p>
+      <p className="settings-note"><a href="#provider-list" onClick={(e)=>{ e.preventDefault(); document.getElementById('provider-list')?.scrollIntoView({ block: 'start' }); }}>Jump to the provider list</a></p>
     </Advanced>
     <div className="settings-subhead"><h3>Provider credentials</h3><p>Keys your agents and /image use. Saved in this Mac's Keychain, or a private file on Linux servers. Deck never shows a saved key again.</p></div>
     <div className={`settings-card ${highlightId==='api-key' ? 'search-highlight' : ''}`} id="api-key">
@@ -898,7 +980,7 @@ function CallsSection({ settings, onChange, backend, highlightId }: { settings: 
       </span>
     </Row>
     <Row id="pause" label="Pause before reply" note="Silence before agent replies (local calls)." highlight={highlightId==='pause'}>
-      <input type="range" min={300} max={2000} step={50} value={voice.silenceMs} onChange={e=>onChange({ ...settings, voice: { ...voice, silenceMs: e.target.valueAsNumber } })} />
+      <input type="range" aria-label="Pause before reply" aria-valuetext={`${voice.silenceMs} milliseconds`} min={300} max={2000} step={50} value={voice.silenceMs} onChange={e=>onChange({ ...settings, voice: { ...voice, silenceMs: e.target.valueAsNumber } })} />
       <span>{voice.silenceMs} ms</span>
     </Row>
     <Row id="call-controls" label="Call controls" note="How a running call shows. Applies to all chats, including pop-outs." highlight={highlightId==='call-controls'}>

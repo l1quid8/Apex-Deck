@@ -149,6 +149,10 @@ test("the capability note tells the truth about each limit, with no switch of it
   assert.equal(computerSummary({ ...base, profile: claude, enabled: false }).state, "Off for every agent");
   assert.equal(computerSummary({ ...base, profile: claude, access: "read" }).state, "On · read only");
   assert.equal(computerSummary({ ...base, profile: claude, record: { ...record, rules: [{ class: "write", mode: "handOff" }] } }).state, "On · read only");
+  const windows = { ...base, profile: claude, platform: "windows", access: "full" };
+  assert.match(computerSummary(windows).notes.join(" "), /approval for each app, even with Full access/);
+  assert.equal(computerSummary({ ...windows, available: false }).state, "Windows helper unavailable");
+  assert.equal(computerSummary({ ...windows, platform: "macos", available: false }).state, "Needs the installed Mac app");
   assert.deepEqual(computerSummary({ ...base, profile: api }).notes, []);
   assert.deepEqual(computerSummary({ ...base, profile: { ...api, can_read_images: true } }).notes, []);
 });

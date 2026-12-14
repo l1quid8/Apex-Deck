@@ -18,7 +18,7 @@ test('Settings → Phones shows connections, turns them off and on, and asks aft
     import {PhonesSettings} from '/src/PhonesSettings.tsx'; import '/src/styles.css';
     const root=createRoot(document.getElementById('test-root'));
     const phone={endpointId:'ab'.repeat(32),label:'iPhone 16 Pro',addedAt:Date.UTC(2026,9,21),lastSeen:Date.now()};
-    const f=window.fixture={on:true,devices:[phone],calls:[],relay:{state:'unavailable',error:'DNS lookup failed: no DNS records found for relay.apex-terminal.xyz'},
+    const f=window.fixture={on:true,devices:[phone],calls:[],relay:{state:'unavailable',error:'DNS lookup failed: no DNS records found for apex-terminal.xyz'},
       mount(){root.render(React.createElement(PhonesSettings,{key:Math.random(),backend}));},
       count(name){return this.calls.filter(c=>c[0]===name).length;}};
     const info=()=>({enabled:f.on,endpoint_id:f.on?'cb414f8b'.repeat(8):null,port:41641,advertise:[],relay_status:f.on?f.relay:null});
@@ -68,7 +68,7 @@ test('Settings → Phones shows connections, turns them off and on, and asks aft
         // A bound endpoint with no relay must show the full failure outside Advanced.
         await wait(()=>document.querySelector('.phones-advanced'),'Advanced while on');
         assert.doesNotMatch(await status(),/from anywhere/);
-        assert.match(await status(),/DNS lookup failed: no DNS records found for relay.apex-terminal.xyz/);
+        assert.match(await status(),/DNS lookup failed: no DNS records found for apex-terminal.xyz/);
         assert.match(await status(),/same network.*direct.*still work/is);
         assert.equal(await run(()=>document.querySelector('.phones-advanced').open),false,'diagnostics are visible with Advanced closed');
 
