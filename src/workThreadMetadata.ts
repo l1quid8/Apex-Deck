@@ -74,6 +74,9 @@ export function reconcileWorkPanes(panes: Pane[], workspaces: readonly Workspace
     // from an unknown, offline, or incrementally updated list.
     if(!row){if(before?.listedAt!==undefined&&list.listedAt>before.listedAt&&before.rooms.some(r=>r.id===pane.id&&r.kind==='work')){changed=true;return [];}return [pane];}
     if(row.metadataRevision===undefined||row.metadataRevision<(pane.hostMetadataRevision??0))return [pane];
+    // A host title the person wrote, or one the host named automatically, wins
+    // over the pane's own title. An in-flight rename keeps its own text until
+    // the host confirms it.
     const title=row.titleExplicit&&!pane.hostTitlePending?row.title:pane.title;
     const archived=pane.hostArchivePending?pane.archived:row.archived?true:row.metadataRevision===0||row.archiveExplicit===false?pane.archived:undefined;
     const closed=archived||row.trashedAt?true:pane.closed;

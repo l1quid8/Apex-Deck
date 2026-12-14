@@ -478,6 +478,9 @@ pub(crate) fn apply_instant_title(
     }
     // A Work thread's name can live only in the desktop layout, with no
     // catalog title yet. That name is the person's; never overwrite it.
+    // Desktop creates Work panes as "Group chat" or "New thread" and never
+    // writes a first-message preview into the pane, so those placeholders
+    // still let the thread be named here.
     if host.thread_title(room_id).is_some_and(|shown| !is_placeholder_title(&shown)) {
         return None;
     }
@@ -798,6 +801,25 @@ mod tests {
         let manual_row = host.store().chat_list().unwrap().into_iter().find(|r| r.id == "work-manual").unwrap();
         assert_eq!(manual_row.title, "My Custom Name");
 
+        // 7b. A desktop Work pane still showing its creation placeholder is
+        // auto-named, while a name the person gave only in the desktop layout
+        // is never overwritten by the first message.
+        host.room_create("work-desktop-new".into(), vec![], RoomOptions::default(), Some(cwd.clone())).unwrap();
+        host.room_create("work-desktop-named".into(), vec![], RoomOptions::default(), Some(cwd.clone())).unwrap();
+        host.store().save_session(&serde_json::json!({"workspaces":[{"id":"w1","path":cwd}],"panes":[
+            {"kind":"chat","id":"work-desktop-new","title":"Group chat","workspaceId":"w1"},
+            {"kind":"chat","id":"work-desktop-named","title":"Checkout fix","workspaceId":"w1"}
+        ]})).unwrap();
+        runtime.block_on(async {
+            host.room_post("work-desktop-new".into(), "speed up the nightly build".into()).await.unwrap();
+            host.room_post("work-desktop-named".into(), "private first message".into()).await.unwrap();
+        });
+        let desktop_new = host.store().chat_meta("work-desktop-new").unwrap().unwrap();
+        assert_eq!(desktop_new.title, "Speed up the nightly build");
+        assert!(desktop_new.title_auto);
+        assert!(host.store().chat_meta("work-desktop-named").unwrap().map_or(true, |meta| is_placeholder_title(&meta.title)));
+        assert_eq!(host.thread_title("work-desktop-named").as_deref(), Some("Checkout fix"));
+
         // 8. Legacy Work thread with prior human messages and no ChatRoomMeta is never clobbered.
         let mut legacy_snapshot = apex_core::Room::new(vec![], RoomOptions::default()).snapshot();
         legacy_snapshot.transcript.push(apex_core::Message {
@@ -824,6 +846,127 @@ mod tests {
         let legacy_row = host.store().chat_list().unwrap().into_iter().find(|r| r.id == "legacy-work").unwrap();
         assert!(!legacy_row.title_explicit, "legacy thread with prior history must keep its session title");
 
+        drop(host);
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn host_auto_titles_receipted_and_held_work_posts() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("apex-hold-auto-title-{}-{nonce}", std::process::id()));
+        let cwd = root.join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let cwd = cwd.canonicalize().unwrap().to_string_lossy().into_owned();
+        let host = Host::new(
+            crate::HostPaths { data: root.clone(), downloads: None },
+            runtime.handle().clone(),
+        );
+        let sam = ScriptedParticipant::new("sam", &["ok", "ok"]).config().clone();
+        let sam_id = sam.id.clone();
+        let held = |id: &str, text: &str| apex_core::HeldMessage {
+            id: id.into(),
+            text: text.into(),
+            interactive_answers: None,
+            keep_default: false,
+        };
+        let unsupported = apex_core::GeneratedUiCapability::Unsupported;
+
+        host.room_create("work-hold".into(), vec![sam.clone()], RoomOptions::default(), Some(cwd.clone())).unwrap();
+        host.room_create("work-hold-named".into(), vec![sam.clone()], RoomOptions::default(), Some(cwd.clone())).unwrap();
+        host.room_create("work-held-drain".into(), vec![sam], RoomOptions::default(), Some(cwd.clone())).unwrap();
+        host.store().save_session(&serde_json::json!({"workspaces":[{"id":"w1","path":cwd}],"panes":[
+            {"kind":"chat","id":"work-hold","title":"Group chat","workspaceId":"w1"},
+            {"kind":"chat","id":"work-hold-named","title":"Checkout fix","workspaceId":"w1"},
+            {"kind":"chat","id":"work-held-drain","title":"Group chat","workspaceId":"w1"}
+        ]})).unwrap();
+
+        runtime.block_on(async {
+            // 1. Desktop single-agent Work sends use room_hold_post.
+            host.room_hold_post(
+                "work-hold".into(),
+                sam_id.clone(),
+                held("m1", "@sam fix the desktop login timeout"),
+                unsupported,
+            )
+            .await
+            .unwrap();
+            let row = host.store().chat_list().unwrap().into_iter().find(|r| r.id == "work-hold").unwrap();
+            assert!(row.title_explicit);
+            assert_eq!(row.title, "Fix the desktop login timeout");
+            let meta = host.store().chat_meta("work-hold").unwrap().unwrap();
+            assert!(meta.title_auto);
+            assert!(!meta.title_managed);
+
+            // Retrying the same receipted message after a manual rename leaves the manual name intact.
+            host.chat_update_meta("work-hold".into(), Some("Login hotfix".into()), None, None).unwrap();
+            host.room_hold_post(
+                "work-hold".into(),
+                sam_id.clone(),
+                held("m1", "@sam fix the desktop login timeout"),
+                unsupported,
+            )
+            .await
+            .unwrap();
+            let renamed = host.store().chat_list().unwrap().into_iter().find(|r| r.id == "work-hold").unwrap();
+            assert_eq!(renamed.title, "Login hotfix");
+
+            // 2. A layout-only user rename is still preserved on room_hold_post.
+            host.room_hold_post(
+                "work-hold-named".into(),
+                sam_id.clone(),
+                held("m2", "private first message"),
+                unsupported,
+            )
+            .await
+            .unwrap();
+            assert!(host.store().chat_meta("work-hold-named").unwrap().map_or(true, |m| is_placeholder_title(&m.title)));
+            assert_eq!(host.thread_title("work-hold-named").as_deref(), Some("Checkout fix"));
+
+            // 3. A first message queued while paused stays unnamed until resume commits it.
+            let pause = host.room_hold_pause("work-held-drain".into(), sam_id.clone()).await.unwrap();
+            let pause_id = pause["pauseId"].as_str().unwrap().to_string();
+            let queued = host
+                .room_hold_post(
+                    "work-held-drain".into(),
+                    sam_id.clone(),
+                    held("m3", "ship the release notes"),
+                    unsupported,
+                )
+                .await
+                .unwrap();
+            assert_eq!(queued["state"], "held");
+            let while_held = host.store().chat_list().unwrap().into_iter().find(|r| r.id == "work-held-drain").unwrap();
+            assert!(!while_held.title_explicit);
+
+            host.room_hold_resume("work-held-drain".into(), sam_id.clone(), pause_id)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if host
+                        .store()
+                        .chat_meta("work-held-drain")
+                        .unwrap()
+                        .is_some_and(|m| m.title_auto && m.title == "Ship the release notes")
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("resumed held first message should auto-title the Work thread");
+            let drained = host.store().chat_list().unwrap().into_iter().find(|r| r.id == "work-held-drain").unwrap();
+            assert!(drained.title_explicit);
+            assert_eq!(drained.title, "Ship the release notes");
+        });
+
+        runtime.block_on(host.wind_down(Duration::from_secs(2)));
         drop(host);
         drop(runtime);
         let _ = std::fs::remove_dir_all(root);
