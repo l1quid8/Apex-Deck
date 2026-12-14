@@ -202,6 +202,24 @@ fn git(data: &Path, cwd: &Path, writable: &[&Path], envs: &[(&str, &OsStr)], arg
     }
 }
 
+/// Remove `folder/target`, Cargo's build output, when it is a real folder
+/// that Git ignores and holds nothing tracked. The next build remakes it.
+/// Best effort: a failure is logged and the folder is otherwise untouched.
+fn drop_build_output(data: &Path, folder: &Path) {
+    let target = folder.join("target");
+    if !std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
+    let ignored = git(data, folder, &[], &[], &["check-ignore", "-q", "--", "target/"]).is_ok();
+    let tracked = git(data, folder, &[], &[], &["ls-files", "--", "target"]).map_or(true, |out| !out.is_empty());
+    if !ignored || tracked {
+        return;
+    }
+    if let Err(e) = std::fs::remove_dir_all(&target) {
+        eprintln!("[apex-deck] could not remove the build output in {}: {e}", folder.display());
+    }
+}
+
 /// Git that talks to GitHub: the person's own config, so their credential
 /// helper signs in, with hooks and fsmonitor still off.
 fn git_remote(data: &Path, cwd: &Path, args: &[&str]) -> Result<String, String> {
@@ -346,6 +364,12 @@ impl TaskBranches {
         })
     }
 
+    /// Every recorded task folder that still exists where it was made.
+    pub fn all(&self) -> Result<Vec<TaskFolder>, String> {
+        let named = self.edit(|folders| Ok(folders.iter().map(|f| (f.thread.clone(), f.agent.clone())).collect::<Vec<_>>()))?;
+        Ok(named.into_iter().filter_map(|(thread, agent)| self.get(&thread, &agent).ok().flatten()).collect())
+    }
+
     /// Release only the task folder that the caller inspected. Its checkout
     /// and branch remain available on disk.
     pub(crate) fn abandon(&self, expected: &TaskFolder) -> Result<(), String> {
@@ -373,10 +397,15 @@ impl TaskBranches {
             Ok(())
         })?;
         let Some(folder) = folder else { return Ok(Closed::Removed) };
-        let kept = |why: String| Ok(Closed::Kept { path: folder.path.clone(), why });
+        let leave = |why: String| Ok(Closed::Kept { path: folder.path.clone(), why });
+        // The task is over, so a folder kept for its source loses its build output.
+        let kept = |why: String| {
+            drop_build_output(data, &folder.path);
+            leave(why)
+        };
         let (head, result_oid) = match why {
             Close::Abandoned => return kept("the pull request was closed without merging".into()),
-            Close::Leave(why) => return kept(why),
+            Close::Leave(why) => return leave(why),
             Close::Merged { head, result_oid } => (head, result_oid),
         };
         let path = &folder.path;
@@ -397,7 +426,8 @@ impl TaskBranches {
         });
         match row {
             None => return kept("the registered worktree or branch changed".into()),
-            Some(row) if row.locked => return kept("Deck couldn't remove it: the worktree is locked".into()),
+            // Someone locked it on purpose: leave everything in it alone.
+            Some(row) if row.locked => return leave("Deck couldn't remove it: the worktree is locked".into()),
             _ => {}
         }
         // The links go first, so removing the folder can never reach what they point to.
@@ -872,6 +902,68 @@ mod tests {
         assert!(matches!(repo.store.close(repo.data.path(), "t", "c", Close::Abandoned).unwrap(), Closed::Kept { .. }));
         assert!(folder.is_dir());
         assert_eq!(repo.store.get("t", "c").unwrap(), None);
+    }
+
+    /// A Cargo build's output in `folder`, ignored the way the real repository ignores it.
+    fn built(repo: &Repo, folder: &Path) -> PathBuf {
+        let exclude = PathBuf::from(git(repo.root(), &["rev-parse", "--git-common-dir"]));
+        let exclude = if exclude.is_absolute() { exclude } else { repo.root().join(exclude) }.join("info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, "target\n").unwrap();
+        let target = folder.join("target/debug");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("apex-daemon"), "binary").unwrap();
+        folder.join("target")
+    }
+
+    #[test]
+    fn a_kept_task_folder_loses_its_build_output_once_the_task_is_over() {
+        let repo = Repo::new();
+        // Merged, but kept for unsaved work: the source stays, the build output goes.
+        let folder = repo.start(None, "a", "fix/dirty").unwrap().folder.path;
+        git(&folder, &["commit", "--allow-empty", "-qm", "the fix"]);
+        let head = git(&folder, &["rev-parse", "HEAD"]);
+        std::fs::write(folder.join("unsaved.txt"), "work in progress\n").unwrap();
+        let target = built(&repo, &folder);
+        assert!(matches!(merged(&repo, "a", &head, None), Closed::Kept { .. }));
+        assert!(!target.exists(), "the build output is gone");
+        assert!(folder.join("unsaved.txt").is_file(), "the unsaved work stays");
+
+        // Closed without merging: the same.
+        let folder = repo.start(None, "b", "fix/closed").unwrap().folder.path;
+        let target = built(&repo, &folder);
+        assert!(matches!(repo.store.close(repo.data.path(), "t", "b", Close::Abandoned).unwrap(), Closed::Kept { .. }));
+        assert!(!target.exists());
+
+        // An agent still working in it keeps its build.
+        let folder = repo.start(None, "c", "fix/busy").unwrap().folder.path;
+        let target = built(&repo, &folder);
+        assert!(matches!(repo.store.close(repo.data.path(), "t", "c", Close::Leave("busy".into())).unwrap(), Closed::Kept { .. }));
+        assert!(target.join("debug/apex-daemon").is_file());
+    }
+
+    #[test]
+    fn a_tracked_or_linked_target_folder_is_not_build_output() {
+        let repo = Repo::new();
+        // Tracked files under target/ are source, even if target is ignored.
+        let folder = repo.start(None, "a", "fix/tracked").unwrap().folder.path;
+        let target = built(&repo, &folder);
+        git(&folder, &["add", "-f", "target/debug/apex-daemon"]);
+        git(&folder, &["commit", "-qm", "track it"]);
+        assert!(matches!(repo.store.close(repo.data.path(), "t", "a", Close::Abandoned).unwrap(), Closed::Kept { .. }));
+        assert!(target.join("debug/apex-daemon").is_file());
+
+        // A link named target is followed nowhere.
+        let folder = repo.start(None, "b", "fix/linked-target").unwrap().folder.path;
+        let elsewhere = repo.parent().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("keep.txt"), "keep").unwrap();
+        built(&repo, &folder);
+        std::fs::remove_dir_all(folder.join("target")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere, folder.join("target")).unwrap();
+        repo.store.close(repo.data.path(), "t", "b", Close::Abandoned).unwrap();
+        assert!(elsewhere.join("keep.txt").is_file());
     }
 
     #[test]

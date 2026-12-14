@@ -171,6 +171,7 @@ mod runner_runtime;
 pub(crate) mod participant_holds;
 
 mod pr_watch_runtime;
+mod merged_task_folders_runtime;
 mod command_wake_runtime;
 
 #[path = "agent_instances.rs"]
@@ -580,6 +581,7 @@ impl Host {
             }
             host.start_thread_git_worker();
             host.start_pr_watcher();
+            host.start_merged_folder_sweep();
         }
         host.start_command_wake();
         host.resume_finance_pending_links();
