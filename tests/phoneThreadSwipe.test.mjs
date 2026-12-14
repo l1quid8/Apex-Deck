@@ -115,3 +115,10 @@ test("the thread's swipe box ends a swipe only on its own lost capture", async (
   assert.doesNotMatch(source, /onLostPointerCapture=\{swipeDrop\}/, "a bubbled lost-capture from a child must not drop the swipe");
   assert.match(source, /onLostPointerCapture=\{\(event\) => \{ if \(swipeLostCapture\(event\)\) swipeDrop\(\); \}\}/);
 });
+
+test("a phone on its side asks for the same slow drag as one held upright", () => {
+  // 874pt landscape frame: a quarter would be ~218pt; capped at a 440pt screen it stays 110pt.
+  assert.equal(swipeRelease({ dx: -105, dy: 2, width: 874, ms: 1200 }), "back");
+  assert.equal(swipeRelease({ dx: -115, dy: 2, width: 874, ms: 1200 }), "next");
+  assert.equal(swipeRelease({ dx: -115, dy: 2, width: 390, ms: 1200 }), "next");
+});

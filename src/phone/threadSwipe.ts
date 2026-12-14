@@ -69,6 +69,8 @@ export const FLICK = 0.5;
 
 /** How far of the width a slow drag has to reach before it switches threads. */
 export const REACH = 0.25;
+/** The widest screen the slow-drag distance is measured against: a large phone held upright. */
+export const REACH_WIDTH = 440;
 
 export interface SwipeRelease {
   dx: number;
@@ -82,13 +84,14 @@ export interface SwipeRelease {
 /**
  * What letting go does: switch to the next thread (a left swipe), the previous one, or spring back.
  * A slow drag has to pass a quarter of the screen; a flick switches however far it went, as long as
- * it was sideways at all.
+ * it was sideways at all. The screen counts as at most REACH_WIDTH wide, so a phone on its side
+ * (the frame is ~870pt there) doesn't ask for twice the drag it does held upright.
  */
 export function swipeRelease({ dx, dy, width, ms }: SwipeRelease): "next" | "previous" | "back" {
   const way = swipeIntent(dx, dy);
   if (way === null) return "back";
   const flicked = ms > 0 && Math.abs(dx) / ms >= FLICK;
-  if (!flicked && Math.abs(dx) < width * REACH) return "back";
+  if (!flicked && Math.abs(dx) < Math.min(width, REACH_WIDTH) * REACH) return "back";
   return way === "left" ? "next" : "previous";
 }
 

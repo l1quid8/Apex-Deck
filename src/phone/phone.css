@@ -1642,3 +1642,61 @@
 /* An agent copy sits under its original, indented; no box of its own. */
 .ph-bot-entry.ph-bot-copy { padding-left: 28px; }
 .ph-bot-entry.ph-bot-copy + .ph-bot-entry.ph-bot-copy { border-top: 0; }
+
+/* Wide screens: a phone on its side or an iPad uses its width (capped at 960px); a desktop browser
+   check keeps the 440px column. Bars still run edge to edge; their contents step in from the
+   Dynamic Island and the rounded corners. Held upright, the side insets are 0 and nothing moves. */
+@media (pointer: coarse) {
+  .phone-frame { width: min(100%, 960px); }
+}
+.ph-nav { padding-left: calc(4px + env(safe-area-inset-left)); padding-right: calc(4px + env(safe-area-inset-right)); }
+.ph-crew { padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); }
+.ph-head { padding-left: calc(20px + env(safe-area-inset-left)); padding-right: calc(8px + env(safe-area-inset-right)); }
+.ph-content { padding-left: calc(16px + env(safe-area-inset-left)); padding-right: calc(16px + env(safe-area-inset-right)); }
+.ph-content.ph-tl { padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); }
+.ph-composer { padding-left: calc(10px + env(safe-area-inset-left)); padding-right: calc(10px + env(safe-area-inset-right)); }
+
+/* Reading widths: sentences stay a comfortable length; code, tables, checklists and tool output use the full width. */
+.ph-msg.human { max-width: min(85%, 560px); }
+.ph-md p, .ph-md .md-list, .ph-md blockquote { max-width: 70ch; }
+
+/* Overlays: a sheet becomes a centred card, the Worktrees drawer stays a drawer, the toast stops stretching. */
+.ph-sheet-back { justify-content: center; }
+.ph-sheet { width: min(100%, 560px); }
+@container (min-width: 600px) {
+  .ph-sheet { border-left: 1px solid var(--line); border-right: 1px solid var(--line); }
+}
+.ph-wt-pane { width: min(86%, calc(420px + env(safe-area-inset-right))); padding-right: env(safe-area-inset-right); }
+.ph-toast {
+  left: max(calc(14px + env(safe-area-inset-left)), calc(50% - 260px));
+  right: max(calc(14px + env(safe-area-inset-right)), calc(50% - 260px));
+}
+.ph-viewer-bar { padding-left: calc(16px + env(safe-area-inset-left)); padding-right: calc(16px + env(safe-area-inset-right)); }
+
+/* Short screens (a phone on its side): compact bars. An iPad is wide but not short, so it keeps the
+   normal ones. ThreadView folds the bot bar into the title bar under the same query, at render time. */
+@media (orientation: landscape) and (max-height: 500px) {
+  /* Title over project · machine, left-aligned, no page dots. */
+  .ph-nav { min-height: 46px; padding-bottom: 0; gap: 0; }
+  .ph-nav-dots { display: none; }
+  .ph-nav-title.ph-nav-title { text-align: left; padding: 2px 4px; }
+  .ph-nav-title h2 { font-size: 15px; line-height: 1.25; }
+  .ph-context { justify-content: flex-start; font-size: 11.5px; line-height: 1.3; margin-top: 0 !important; }
+
+  .ph-head { min-height: 44px; padding-bottom: 0; }
+  .ph-large { font-size: 22px; margin-top: 0; }
+
+  .ph-content.ph-chat { padding-top: 8px; padding-bottom: 8px; }
+  .ph-compose-row { padding-top: 4px; }
+  .ph-composer { padding-top: 0; padding-bottom: max(6px, calc(env(safe-area-inset-bottom) - 8px)); }
+  .ph-tabs { padding: 4px 0 max(8px, calc(env(safe-area-inset-bottom) - 8px)); }
+  .ph-tabs::before { height: 64px; }
+
+  .ph-sheet { max-height: calc(100% - 10px); }
+
+  /* Typing: a thin title bar keeps Back and the name. */
+  :root[data-keyboard] .ph-nav { min-height: 32px; }
+  :root[data-keyboard] .ph-nav :is(.ph-icon, .ph-cluster) { min-height: 32px; padding-top: 0; padding-bottom: 0; }
+  :root[data-keyboard] .ph-nav .ph-context { display: none; }
+  :root[data-keyboard] .ph-nav-title.ph-nav-title { padding: 0 4px; }
+}
