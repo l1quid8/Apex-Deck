@@ -42,10 +42,17 @@ jobs:
           echo "phone=$phone"
           echo "phone=$phone" >> "$GITHUB_OUTPUT"
 
+  # Wiseup2Riseup's Mac when its runner is online, GitHub's macos-latest otherwise.
+  pick-runner:
+    uses: ./.github/workflows/pick-mac-runner.yml
+    with:
+      hosted: macos-latest
+    secrets: inherit
+
   iphone:
-    needs: changes
+    needs: [changes, pick-runner]
     if: needs.changes.outputs.phone == 'true'
-    runs-on: macos-latest
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner) }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
@@ -53,6 +60,17 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      # On the Mac, keep CI's Rust toolchains and cargo registry inside this runner's own
+      # folder: rust-toolchain would otherwise change the user's rustup default, and
+      # rust-cache prunes the cargo registry it finds.
+      - name: Keep Rust inside the runner on a self-hosted Mac
+        if: runner.environment == 'self-hosted'
+        run: |
+          {
+            echo "RUSTUP_HOME=$RUNNER_TOOL_CACHE/rustup"
+            echo "CARGO_HOME=$RUNNER_TOOL_CACHE/cargo"
+          } >> "$GITHUB_ENV"
+          echo "$RUNNER_TOOL_CACHE/cargo/bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
