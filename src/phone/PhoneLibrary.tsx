@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { Backend, LibraryItem } from "../backend";
 import { botsIn, filterLibrary, isAudioItem, isPictureItem, isVideoItem, itemKey, threadExists, workspaceForRoom, workspacesIn, type LibraryFilter, type LibraryThread, type MachineItem } from "../library";
 import { mediaType } from "../media/kinds";
@@ -105,6 +106,8 @@ export function PhoneLibrary({ machines, threads, workspaces, onOpenThread }: Pr
   const sourceOf = (id: string) => machines.find((m) => m.id === id);
   const viewingSource = viewing ? sourceOf(viewing.machine) : null;
   const cols = gridColumns(width);
+  // Keep the viewer out of the scrolling Library page and above the section tabs.
+  const viewerHost = viewing ? root.current?.closest(".phone-frame") : null;
 
   return <section ref={root} className="ph-lib">
     {machines.length > 0 && <div className="ph-lib-toolbar">
@@ -137,10 +140,10 @@ export function PhoneLibrary({ machines, threads, workspaces, onOpenThread }: Pr
       {shown.map((item) => { const source = sourceOf(item.machine); return source && <LibraryTile key={itemKey(item)} item={item} backend={source.backend} machine={source.name} onOpen={() => setViewing(item)} />; })}
     </div>}
 
-    {viewing && viewingSource && <PhoneLibraryViewer key={itemKey(viewing)} item={viewing} backend={viewingSource.backend} machine={viewingSource.name} threads={threads.filter((t) => (workspaces.find((w) => w.id === t.workspaceId)?.hostId ?? "local") === viewing.machine)} workspaceName={names.get(workspaceForRoom(viewing.room, threads) ?? "") ?? ""}
+    {viewing && viewingSource && viewerHost && createPortal(<PhoneLibraryViewer key={itemKey(viewing)} item={viewing} backend={viewingSource.backend} machine={viewingSource.name} threads={threads.filter((t) => (workspaces.find((w) => w.id === t.workspaceId)?.hostId ?? "local") === viewing.machine)} workspaceName={names.get(workspaceForRoom(viewing.room, threads) ?? "") ?? ""}
       onClose={() => setViewing(null)}
       onOpen={() => { setViewing(null); onOpenThread(viewing.room); }}
-      onDeleted={() => { setViewing(null); setRefresh((n) => n + 1); }} />}
+      onDeleted={() => { setViewing(null); setRefresh((n) => n + 1); }} />, viewerHost)}
   </section>;
 }
 

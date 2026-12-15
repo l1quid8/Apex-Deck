@@ -988,7 +988,7 @@
 .ph-lib-grid.is-list .ph-lib-thumb { width: 76px; height: 76px; aspect-ratio: auto; }
 .ph-lib-grid.is-list .ph-lib-caption { flex: 1; white-space: normal; }
 .ph-lib-viewer {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 50;
   display: flex;
@@ -1007,10 +1007,15 @@
   padding: calc(12px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) 12px calc(12px + env(safe-area-inset-left));
 }
 .ph-lib-viewer-image img, .ph-lib-viewer-image video { max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; }
-.ph-lib-viewer-image video { touch-action: auto; }
+.ph-lib-viewer-image :is(video, audio) { max-width: 100%; touch-action: auto; }
 .ph-lib-viewer-image img { transition: transform .12s ease-out; }
 .ph-lib-viewer-bar {
-  flex: none;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 100%;
+  overflow-wrap: anywhere;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1493,10 +1498,10 @@
 .ph-picture-missing strong { color: var(--text); font-weight: 500; overflow-wrap: anywhere; }
 .ph-app .ph-picture-missing button { justify-self: start; min-height: 32px; margin-top: 4px; padding: 0 10px; }
 .ph-viewer { position: fixed; inset: 0; z-index: 400; display: flex; flex-direction: column; background: #000; color: #fff; }
-.ph-viewer-bar { display: flex; align-items: center; gap: 12px; padding: calc(env(safe-area-inset-top) + 8px) 16px 8px; font-size: 14px; }
+.ph-viewer-bar { display: flex; align-items: center; gap: 12px; padding: calc(env(safe-area-inset-top) + 8px) calc(16px + env(safe-area-inset-right)) 8px calc(16px + env(safe-area-inset-left)); font-size: 14px; }
 .ph-viewer-bar span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #ffffffb0; }
-.ph-viewer-bar button { min-height: 44px; padding: 0 4px; border: 0; background: none; color: var(--accent, #3DEF91); font: inherit; font-weight: 600; }
-.ph-viewer-body { flex: 1; min-height: 0; display: grid; place-items: center; padding-bottom: env(safe-area-inset-bottom); overflow: hidden; }
+.ph-viewer-bar button { min-width: 44px; min-height: 44px; padding: 0 4px; border: 0; background: none; color: var(--accent, #3DEF91); font: inherit; font-weight: 600; }
+.ph-viewer-body { flex: 1; min-height: 0; display: grid; place-items: center; padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); overflow: hidden; }
 .ph-viewer-body img { max-width: 100%; max-height: 100%; object-fit: contain; }
 .ph-viewer-body.actual { place-items: start; overflow: auto; -webkit-overflow-scrolling: touch; }
 .ph-viewer-body.actual img { max-width: none; max-height: none; }
