@@ -590,14 +590,21 @@
 @keyframes ph-pulse { 50% { opacity: .35; } }
 @media (prefers-reduced-motion: reduce) { .ph-sheet, .ph-sheet-back, .ph-dot.wait, .ph-dot.busy { animation: none; } .ph-crew { transition: none; } }
 
-.ph-agent-pull-back { background: #0005; animation: none; }
+.ph-agent-pull-back {
+  /* The sheet and its arrow are absolutely positioned, so they ignore the
+     backdrop's safe-area padding; carry the side insets into their clamps. */
+  --pull-l: max(10px, env(safe-area-inset-left));
+  --pull-r: max(10px, env(safe-area-inset-right));
+  background: #0005;
+  animation: none;
+}
 .ph-agent-pull-back[data-preview] { background: transparent; pointer-events: none; }
 .ph-agent-pull-back::before {
   content: "";
   position: absolute;
   z-index: 1;
   top: calc(var(--agent-top) - 4px);
-  left: clamp(20px, calc(var(--agent-x) - 4px), 100% - 28px);
+  left: clamp(var(--pull-l) + 10px, calc(var(--agent-x) - 4px), 100% - var(--pull-r) - 18px);
   width: 8px;
   height: 8px;
   background: var(--panel);
@@ -609,9 +616,9 @@
 .ph-agent-pull-sheet {
   position: absolute;
   top: var(--agent-top);
-  left: clamp(10px, calc(var(--agent-x) - 170px), max(10px, 100% - 350px));
+  left: clamp(var(--pull-l), calc(var(--agent-x) - 170px), max(var(--pull-l), 100% - var(--pull-r) - 340px));
   box-sizing: border-box;
-  width: min(340px, 100% - 20px);
+  width: min(340px, 100% - var(--pull-l) - var(--pull-r));
   max-height: max(0px, calc(100% - var(--agent-top) - max(10px, env(safe-area-inset-bottom))));
   border: 1px solid var(--line);
   border-top-color: var(--agent-color, var(--line));
