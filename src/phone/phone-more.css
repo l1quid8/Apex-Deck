@@ -1,5 +1,6 @@
 /* The search field stays above the scrollable tile grid and results. */
-.ph-content.ph-more { display: flex; flex-direction: column; overflow: hidden; padding: 4px 16px 10px; }
+/* Only the top and bottom: the sides come from the .ph-content rule, which adds the landscape insets. */
+.ph-content.ph-more { display: flex; flex-direction: column; overflow: hidden; padding-top: 4px; padding-bottom: 10px; }
 .ph-more-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
 /* Overlay-style like .ph-content: a classic (Windows) scrollbar would narrow the tiles below the search bar. */
 .ph-more-body::-webkit-scrollbar { display: none; }
@@ -81,8 +82,10 @@
 .ph-fin-danger strong { color: var(--red, #f87171); }
 
 /* Finance tabs layout: Overview / Accounts / Transactions pinned above the scrolling tab body. */
+/* The tabbed page drops its own padding so the tab body scrolls edge to edge; the tab strip and body
+   step in from the Dynamic Island and the rounded corners themselves. */
 .ph-content.ph-finance.ph-fin-tabbed { display: flex; flex-direction: column; overflow: hidden; padding: 0; }
-.ph-fin-tabs { flex: none; padding: 4px 16px 0; }
+.ph-fin-tabs { flex: none; padding: 4px calc(16px + env(safe-area-inset-right)) 0 calc(16px + env(safe-area-inset-left)); }
 .ph-fin-tabs .ph-segment { margin-bottom: 8px; }
 .ph-fin-tabs .ph-segment button { min-height: 36px; padding: 6px 4px; font-size: 14px; }
 .ph-fin-body {
@@ -91,7 +94,7 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
-  padding: 4px 16px 24px;
+  padding: 4px calc(16px + env(safe-area-inset-right)) 24px calc(16px + env(safe-area-inset-left));
   scrollbar-width: none;
 }
 .ph-fin-body::-webkit-scrollbar { display: none; }
@@ -259,8 +262,8 @@
   gap: 8px;
   overflow-x: auto;
   scrollbar-width: none;
-  margin: 0 -16px 10px;
-  padding: 0 16px;
+  margin: 0 calc(-16px - env(safe-area-inset-right)) 10px calc(-16px - env(safe-area-inset-left));
+  padding: 0 calc(16px + env(safe-area-inset-right)) 0 calc(16px + env(safe-area-inset-left));
 }
 .ph-fin-chips::-webkit-scrollbar { display: none; }
 .ph-app .ph-fin-chip.on { border-color: var(--mint); color: var(--mint); }
