@@ -648,7 +648,10 @@ pub(crate) async fn run(project_data: &Path, cwd: &Path, program: &str, args: &[
     }
     Ok(stdout.trim().to_string())
 }
-/// The type check the card runs, unchanged from what the merge rules expect.
+/// Run the project compiler without relying on npm's Windows command shim.
+#[cfg(windows)]
+pub(crate) const TYPECHECK: [&str; 3] = ["node.exe", "node_modules/typescript/bin/tsc", "--noEmit"];
+#[cfg(not(windows))]
 pub(crate) const TYPECHECK: [&str; 4] = ["npx", "--no-install", "tsc", "--noEmit"];
 fn short(head: &str) -> &str {
     head.get(..7).unwrap_or(head)
