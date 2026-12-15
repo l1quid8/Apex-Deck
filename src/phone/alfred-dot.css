@@ -368,4 +368,8 @@
   .ph-app .apex-agent-dot .alfred-dot-avatar { width: 32px; height: 32px; }
   .ph-app .apex-agent-dot .alfred-dot-avatar > * { border-radius: 9px; }
   .ph-app .apex-agent-dot .alfred-dot-identity h1 { min-width: 0; padding: 3px 12px; font-size: 15px; }
+  /* The real chat header wraps avatar + name in the avatar-menu button. */
+  .ph-app .apex-agent-dot .alfred-avatar-trigger { flex-direction: row; gap: 8px; }
+  .ph-app .apex-agent-dot .alfred-avatar-trigger .alfred-dot-name { min-width: 0; padding: 3px 12px; font-size: 15px; }
+  .ph-app .apex-agent-dot .alfred-dot-header .alfred-dot-menu > div { top: calc(100% + 6px); }
 }
