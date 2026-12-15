@@ -63,6 +63,45 @@ pub(crate) fn helper_step(key: &str, parent: Option<&str>, label: &str, task: &s
     running(key, parent, StepKind::Helper, label, task)
 }
 
+/// Whether a Claude Code background task reports back with a follow-up turn:
+/// helper agents and workflows do, background shells do not.
+pub(crate) fn claude_task_reports_back(task_type: &str) -> bool {
+    task_type.contains("agent") || task_type == "local_workflow"
+}
+
+/// One helper card per agent in a Claude workflow's `workflow_progress`
+/// list, nested under the workflow's own card.
+pub(crate) fn workflow_helpers(call: &str, progress: &Value) -> Vec<WorkStep> {
+    let Some(entries) = progress.as_array() else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter(|entry| entry["type"] == "workflow_agent")
+        .filter_map(|entry| {
+            let index = entry["index"].as_u64()?;
+            let fallback = format!("Helper {index}");
+            let label = entry["label"].as_str().filter(|l| !l.trim().is_empty()).unwrap_or(&fallback);
+            let task = entry["promptPreview"].as_str().unwrap_or("");
+            let mut step = helper_step(&format!("{call}:wf{index}"), Some(call), label, task);
+            step.status = match entry["state"].as_str() {
+                Some("done") => StepStatus::Done,
+                Some("error" | "failed") => StepStatus::Failed,
+                Some("cancelled" | "canceled" | "stopped" | "skipped") => StepStatus::Stopped,
+                _ => StepStatus::Running,
+            };
+            if step.status != StepStatus::Running {
+                step.output = entry["resultPreview"]
+                    .as_str()
+                    .or(entry["error"].as_str())
+                    .and_then(output);
+                step.duration_ms = entry["durationMs"].as_u64();
+            }
+            Some(step)
+        })
+        .collect()
+}
+
 /// Some(cut output) when there is any output at all.
 fn output(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| cut_output(text))
@@ -179,6 +218,14 @@ pub(crate) fn claude_step(
             let label = field("description").unwrap_or("Helper");
             let detail = field("prompt").unwrap_or(label);
             helper_step(id, parent, label, detail)
+        }
+        // A workflow runs many helpers in the background; its card holds one
+        // card per helper once progress arrives. The task's own description
+        // replaces this label when the workflow starts.
+        "Workflow" => {
+            let label = field("name").map_or_else(|| "Workflow".to_string(), |name| format!("Workflow {name}"));
+            let detail = field("script").or(field("scriptPath")).unwrap_or("");
+            helper_step(id, parent, &label, detail)
         }
         _ => {
             let main = ["pattern", "query", "command", "url", "file_path", "path", "description"]
