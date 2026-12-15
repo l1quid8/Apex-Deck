@@ -349,3 +349,23 @@
   border: 0;
   border-top: 1px solid var(--line);
 }
+
+/* Landscape: keep every part of Alfred's chat clear of the Dynamic Island and
+   rounded corners. The insets sit on the outer wrapper once, so anything added
+   inside it later is covered too. Both insets are 0 in portrait. */
+.ph-app .ph-alfred {
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
+}
+
+/* Short landscape: one-row header (avatar beside the name) so more chat shows. */
+@media (orientation: landscape) and (max-height: 500px) {
+  .ph-app .apex-agent-dot {
+    --alfred-dot-header-height: calc(var(--alfred-dot-safe-top) + 50px);
+  }
+  .ph-app .apex-agent-dot .alfred-dot-header { padding-bottom: 6px; }
+  .ph-app .apex-agent-dot .alfred-dot-identity { flex-direction: row; justify-content: center; gap: 8px; }
+  .ph-app .apex-agent-dot .alfred-dot-avatar { width: 32px; height: 32px; }
+  .ph-app .apex-agent-dot .alfred-dot-avatar > * { border-radius: 9px; }
+  .ph-app .apex-agent-dot .alfred-dot-identity h1 { min-width: 0; padding: 3px 12px; font-size: 15px; }
+}
