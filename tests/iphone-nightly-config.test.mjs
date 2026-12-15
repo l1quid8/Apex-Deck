@@ -82,7 +82,7 @@ test('iPhone CI workflow builds both Stable and Nightly schemes', () => {
 test('iPhone CI skips the Mac build when no phone-related files changed', () => {
   const workflow = read('.github/workflows/iphone-build.yml');
   assert.ok(workflow.includes('phone: ${{ steps.filter.outputs.phone }}'));
-  assert.ok(workflow.includes('needs: changes'));
+  assert.match(workflow, /needs: \[?[^\n\]]*\bchanges\b/, 'the iphone job must need the changes filter');
   assert.ok(
     workflow.includes("if: needs.changes.outputs.phone == 'true'"),
     'the iphone job must be gated on the changes filter',

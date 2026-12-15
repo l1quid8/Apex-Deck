@@ -1,0 +1,65 @@
+# Picks where a macOS job runs: Wiseup2Riseup's Mac (self-hosted, label apex-mac) when its
+# runner is online, a GitHub-hosted macOS runner when it is off, asleep or disconnected.
+# Called by iphone-build.yml and nightly-macos.yml; pass the result to runs-on with fromJSON.
+#
+# GitHub only marks a runner offline after it misses heartbeats for a few minutes, so a Mac
+# that just dropped can still be picked once; the job then waits in its queue.
+#
+# Reading runner status needs a token with "Administration: read" on this repo; the default
+# GITHUB_TOKEN can't. Without the RUNNER_STATUS_TOKEN secret this uses the MAC_RUNNER
+# variable alone. `gh variable set MAC_RUNNER --body hosted` forces GitHub's runners whatever
+# the Mac is doing; `self-hosted` turns the Mac on.
+#
+# Pull requests from forks always get the hosted runner, so outside code never lands on the
+# Mac through this file. A fork could still edit this file in its PR, so the repo also
+# requires approval before any outside contributor's workflow runs.
+name: pick-mac-runner
+
+on:
+  workflow_call:
+    inputs:
+      hosted:
+        description: GitHub-hosted runner label to fall back to
+        type: string
+        required: true
+    outputs:
+      runner:
+        description: JSON runs-on value
+        value: ${{ jobs.pick.outputs.runner }}
+
+permissions: {}
+
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+          REPO: ${{ github.repository }}
+          MODE: ${{ vars.MAC_RUNNER }}
+          HOSTED: ${{ inputs.hosted }}
+          FROM_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          mac='["self-hosted","macOS","ARM64","apex-mac"]'
+          hosted=$(jq -cn --arg l "$HOSTED" '$l')
+          pick() { echo "runner=$1" >> "$GITHUB_OUTPUT"; echo "$2"; }
+          if [ "$FROM_FORK" = true ]; then
+            pick "$hosted" "Pull request from a fork: GitHub's runner."
+          elif [ "$MODE" != self-hosted ]; then
+            pick "$hosted" "MAC_RUNNER is '${MODE:-unset}': GitHub's runner."
+          elif [ -z "$GH_TOKEN" ]; then
+            pick "$mac" "No RUNNER_STATUS_TOKEN, so the Mac's status is unknown: using the Mac."
+          elif online=$(gh api "repos/$REPO/actions/runners" --paginate \
+                 --jq '[.runners[] | select(.status == "online" and any(.labels[]; .name == "apex-mac"))] | length'); then
+            if [ "$online" -gt 0 ]; then
+              pick "$mac" "The Mac's runner is online: using it."
+            else
+              pick "$hosted" "The Mac's runner is offline: falling back to GitHub's runner."
+            fi
+          else
+            pick "$hosted" "Couldn't read runner status: falling back to GitHub's runner."
+          fi

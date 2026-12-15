@@ -77,10 +77,19 @@ jobs:
           if [ -n "$INPUT_SHA" ]; then args+=(--sha "$INPUT_SHA"); fi
           node scripts/nightly-release.mjs "${args[@]}"
 
-  build-macos:
+  # Wiseup2Riseup's Mac when its runner is online, GitHub's macos-15 otherwise.
+  pick-runner:
     needs: plan
     if: needs.plan.outputs.should_build == 'true'
-    runs-on: macos-15
+    uses: ./.github/workflows/pick-mac-runner.yml
+    with:
+      hosted: macos-15
+    secrets: inherit
+
+  build-macos:
+    needs: [plan, pick-runner]
+    if: needs.plan.outputs.should_build == 'true'
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner) }}
     timeout-minutes: 60
     environment: macos-nightly-signing
     env:
@@ -96,6 +105,17 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      # On the Mac, keep CI's Rust toolchains and cargo registry inside this runner's own
+      # folder: rust-toolchain would otherwise change the user's rustup default, and
+      # rust-cache prunes the cargo registry it finds.
+      - name: Keep Rust inside the runner on a self-hosted Mac
+        if: runner.environment == 'self-hosted'
+        run: |
+          {
+            echo "RUSTUP_HOME=$RUNNER_TOOL_CACHE/rustup"
+            echo "CARGO_HOME=$RUNNER_TOOL_CACHE/cargo"
+          } >> "$GITHUB_ENV"
+          echo "$RUNNER_TOOL_CACHE/cargo/bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: npm ci
@@ -119,7 +139,24 @@ jobs:
             security unlock-keychain -p "$kc_pass" "$keychain"
             security import "$p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain"
-            security list-keychains -d user -s "$keychain" login.keychain-db
+            # Add the build keychain in front of the user's search list rather than replacing
+            # it: on a self-hosted Mac that list holds the user's own keychains. Deleting the
+            # build keychain in cleanup takes it back out of the list.
+            existing=()
+            while IFS= read -r line; do
+              line="${line#*\"}"; line="${line%\"*}"
+              [ -n "$line" ] && [ "$line" != "$keychain" ] && existing+=("$line")
+            done < <(security list-keychains -d user)
+            security list-keychains -d user -s "$keychain" ${existing[@]+"${existing[@]}"}
+            # Sign with the imported certificate by hash, so a Developer ID identity already in
+            # the user's login keychain can't make the choice ambiguous.
+            identity=$(security find-identity -v -p codesigning "$keychain" \
+              | sed -nE 's/^ *[0-9]+\) ([0-9A-F]{40}) "Developer ID Application:.*/\1/p' | head -n 1)
+            if [ -z "$identity" ]; then
+              echo "MACOS_CERT_P12_BASE64 holds no Developer ID Application identity." >&2
+              exit 1
+            fi
+            echo "APEX_DECK_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
             rm -f "$p12"
           elif [ "$DRY_RUN" != "true" ]; then
             echo "MACOS_CERT_P12_BASE64 is required to publish signed Nightly macOS builds." >&2
