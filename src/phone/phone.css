@@ -1397,7 +1397,7 @@
 .ph-term-keys button { min-width: 38px; height: 44px; padding: 0 7px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); color: var(--text); font-size: 12px; }
 .ph-term-keys button.active { border-color: var(--mint); color: var(--mint); }
 .ph-term-command { display: flex; gap: 8px; min-height: 44px; }
-.ph-term-command input { min-width: 0; flex: 1; height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); color: var(--text); font: inherit; font-size: 14px; }
+.ph-term-command input { min-width: 0; flex: 1; height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); color: var(--text); font: inherit; font-size: 16px; } /* 16px: smaller text makes iOS zoom in on focus */
 .ph-term-command button { width: 44px; border: 0; border-radius: 9px; background: var(--mint); color: #071014; font-size: 21px; }
 .ph-term-search { width: 100%; height: 40px; margin-bottom: 14px; padding: 0 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel-2); color: var(--text); font: inherit; }
 .ph-term-sheet mark { padding: 0 1px; border-radius: 2px; background: color-mix(in srgb, var(--amber) 35%, transparent); color: inherit; }
@@ -1707,4 +1707,26 @@
   :root[data-keyboard] .ph-nav .ph-context { display: none; }
   :root[data-keyboard] .ph-nav-title.ph-nav-title { min-height: 32px; display: flex; align-items: center; padding: 0 4px; }
   :root[data-keyboard] .ph-nav-title h2 { min-width: 0; }
+
+  /* An open terminal: title and project share one line, the keys sit beside the command box, and
+     the terminal takes whatever height is left. Rows are placed by number so hidden ones (the title
+     while typing, keys when the shell has ended) don't shift the terminal out of its 1fr row. */
+  .ph-term-root.viewing:not([hidden]) { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: auto auto auto minmax(0, 1fr) auto auto; gap: 6px 12px; }
+  .ph-term-root.viewing > .ph-term-title-row { grid-row: 1; grid-column: 1; gap: 4px; }
+  .ph-term-root.viewing > .ph-term-project-button { grid-row: 1; grid-column: 2; align-self: center; justify-self: start; min-height: 32px; margin-left: 0; }
+  .ph-term-root.viewing > .ph-term-strip { grid-row: 2; grid-column: 1 / -1; min-height: 28px; }
+  .ph-term-root.viewing > .ph-term-status { grid-row: 3; grid-column: 1 / -1; min-height: 28px; padding-top: 4px; padding-bottom: 4px; }
+  .ph-term-root.viewing > .ph-term-swipe { grid-row: 4; grid-column: 1 / -1; min-height: 72px; height: auto; }
+  .ph-term-root.viewing > .ph-term-keys { grid-row: 5; grid-column: 1; justify-content: flex-start; }
+  .ph-term-root.viewing > .ph-term-command { grid-row: 5; grid-column: 2; }
+  .ph-term-root.viewing > .ph-term-notice { grid-row: 6; grid-column: 1 / -1; }
+  .ph-term-root.viewing .ph-term-title { font-size: 17px; letter-spacing: -.02em; }
+  .ph-term-root.viewing .ph-term-title-row button { min-height: 32px; }
+  /* Too narrow for the keys beside the command box (a desktop browser's 440px frame): stack them. */
+  @container (max-width: 599px) {
+    .ph-term-root.viewing:not([hidden]) { grid-template-rows: auto auto auto minmax(0, 1fr) auto auto auto; }
+    .ph-term-root.viewing > .ph-term-keys { grid-column: 1 / -1; justify-content: space-between; }
+    .ph-term-root.viewing > .ph-term-command { grid-row: 6; grid-column: 1 / -1; }
+    .ph-term-root.viewing > .ph-term-notice { grid-row: 7; }
+  }
 }
