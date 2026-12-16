@@ -255,9 +255,63 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         });
         await wait(()=>!!document.querySelector('[data-message-id="newest-reply"]'));
         assert.ok(await run(()=>{const list=document.querySelector('.apex-agent-tabpanel');return list.scrollHeight-list.clientHeight-list.scrollTop<=2;}),'a new send returns to the newest reply');
+
+        // Landscape Alfred + menu stays inside the viewport, clear of the header, and does not raise the keyboard on tap.
+        await resize(874,402);
+        await run(()=>{document.querySelector('textarea').focus();document.querySelector('.composer-plus').click();});
+        await wait(()=>!!document.querySelector('.composer-menu [role="option"]'));
+        const landscapeMenu = await run(()=>{
+          const menu=document.querySelector('.composer-menu');
+          const header=document.querySelector('.alfred-dot-header');
+          const composer=document.querySelector('.apex-agent-all-composer');
+          const input=menu.querySelector('input');
+          const first=menu.querySelector('[role="option"]');
+          const mr=menu.getBoundingClientRect(), hr=header.getBoundingClientRect(), cr=composer.getBoundingClientRect(), fr=first.getBoundingClientRect();
+          const hit=document.elementFromPoint(fr.left+fr.width/2, fr.top+fr.height/2);
+          return {
+            activeTag: document.activeElement?.tagName ?? '',
+            menuTop: mr.top, menuBottom: mr.bottom, menuLeft: mr.left, menuRight: mr.right,
+            headerBottom: hr.bottom, composerTop: cr.top,
+            inputTop: input.getBoundingClientRect().top,
+            hitInMenu: !!hit && menu.contains(hit),
+          };
+        });
+        assert.notEqual(landscapeMenu.activeTag,'INPUT','tapping + on phone does not auto-focus the filter input');
+        assert.notEqual(landscapeMenu.activeTag,'TEXTAREA','tapping + on phone blurs the message box so the keyboard steps aside');
+        assert.ok(landscapeMenu.menuTop>=landscapeMenu.headerBottom-1,JSON.stringify(landscapeMenu));
+        assert.ok(landscapeMenu.menuBottom<=landscapeMenu.composerTop+1,JSON.stringify(landscapeMenu));
+        assert.ok(landscapeMenu.inputTop>=landscapeMenu.menuTop&&landscapeMenu.hitInMenu,JSON.stringify(landscapeMenu));
+
+        // When the keyboard IS up in landscape (e.g. tapping the filter input), the menu clamps inside the reduced viewport above the header.
+        await run(()=>{document.documentElement.style.setProperty('--ph-height','185px');document.documentElement.setAttribute('data-keyboard','');});
+        await wait(()=>document.querySelector('.composer-menu').getBoundingClientRect().height<=130);
+        const kbMenu = await run(()=>{
+          const menu=document.querySelector('.composer-menu');
+          const composer=document.querySelector('.apex-agent-all-composer');
+          const input=menu.querySelector('input');
+          const first=menu.querySelector('[role="option"]');
+          const mr=menu.getBoundingClientRect(), cr=composer.getBoundingClientRect(), ir=input.getBoundingClientRect(), fr=first.getBoundingClientRect();
+          const inputHit=document.elementFromPoint(ir.left+ir.width/2, ir.top+ir.height/2);
+          const firstHit=document.elementFromPoint(fr.left+fr.width/2, fr.top+fr.height/2);
+          return {
+            menuTop: mr.top, menuBottom: mr.bottom, composerTop: cr.top,
+            inputHitInMenu: !!inputHit && menu.contains(inputHit),
+            firstHitInMenu: !!firstHit && menu.contains(firstHit),
+          };
+        });
+        assert.ok(kbMenu.menuTop>=0&&kbMenu.menuBottom<=kbMenu.composerTop+1,JSON.stringify(kbMenu));
+        assert.ok(kbMenu.inputHitInMenu&&kbMenu.firstHitInMenu,JSON.stringify(kbMenu));
+        await run(()=>{document.documentElement.style.removeProperty('--ph-height');document.documentElement.removeAttribute('data-keyboard');document.querySelector('.composer-plus').click();});
+        await wait(()=>!document.querySelector('.composer-menu'));
+
         await run(()=>{window.fixture.phone=false;window.fixture.phoneTab=false;window.fixture.render()});
         await resize(1100,850);
         await wait(()=>!!document.querySelector('.apex-agent-all-send'));
+        await run(()=>document.querySelector('.composer-plus').click());
+        await wait(()=>!!document.querySelector('.composer-menu input'));
+        assert.equal(await run(()=>document.activeElement===document.querySelector('.composer-menu input')),true,'desktop + still auto-focuses the filter input');
+        await run(()=>document.querySelector('.composer-plus').click());
+        await wait(()=>!document.querySelector('.composer-menu'));
         assert.equal(await run(()=>document.querySelectorAll('.assistant-phone-send').length),0);
         assert.equal(await run(()=>document.querySelectorAll('.compact-actions').length),0);
         assert.ok(await run(()=>document.querySelectorAll('.message-primary-actions .copy').length)>0);

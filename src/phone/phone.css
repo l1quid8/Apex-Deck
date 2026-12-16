@@ -1289,6 +1289,7 @@
 .ph-app .apex-agent-all .apex-agent-project-tag { min-height: 44px; padding: 0 4px; font-size: inherit; vertical-align: middle; }
 /* Assistant uses the same phone Threads composer row and controls. */
 .ph-app .apex-agent-all .apex-agent-all-composer { display: block; min-width: 0; }
+.ph-app .apex-agent-all .apex-agent-all-composer:has(.composer-menu) { z-index: 6; }
 .ph-app .apex-agent-all .apex-agent-all-composer[hidden],
 .ph-app .apex-agent-all .apex-agent-all-compose-row[hidden] { display: none; }
 .ph-app .apex-agent-all .ph-compose-row { align-items: flex-end; gap: 6px; }
@@ -1296,7 +1297,27 @@
 .ph-app .apex-agent-all .ph-input textarea { width: 0; font-size: 16px; box-shadow: none; border-radius: 0; color: var(--text); }
 .ph-app .apex-agent-all .ph-add { font-size: 26px; }
 .ph-app .apex-agent-all .attachments { min-width: 0; flex-wrap: wrap; margin-bottom: 6px; }
-.ph-app .apex-agent-all .composer-menu { left: 0; right: auto; bottom: calc(100% + 8px); width: min(320px, calc(100vw - 48px)); max-height: 45vh; overflow: auto; }
+.ph-app .apex-agent-all .composer-menu {
+  left: 10px;
+  right: auto;
+  bottom: calc(100% + 8px);
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: min(320px, calc(100% - 20px));
+  max-height: min(360px, max(96px, calc(var(--ph-height, 100dvh) - var(--alfred-dot-header-height, 96px) - 88px)));
+  overflow: hidden;
+}
+.ph-app .apex-agent-all .composer-menu input,
+.ph-app .apex-agent-all .composer-menu-foot { flex: none; }
+.ph-app .apex-agent-all .composer-menu [role="listbox"] {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
 .ph-app .apex-agent-all .apex-agent-reply-quote { width: 100%; min-width: 0; box-sizing: border-box; }
 .ph-app .apex-agent-all .apex-agent-all-compose-row { display: flex; min-width: 0; padding: 0 4px; }
 .ph-app .apex-agent-all .apex-agent-all-destination { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; line-height: 18px; }

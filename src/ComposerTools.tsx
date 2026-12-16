@@ -1,7 +1,7 @@
 import { Plus } from './phone/icons';
 import type { ReactNode } from "react";
 import type { ToolServer } from "./types";
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 import { availableMenuItems, boxKeyGoesToMenu, clickCloses, menuItems, type MenuItem, type MenuPerson, type Trigger } from "./composerMenu";
 
 export type ComposerMenuHandle = { key: (event: React.KeyboardEvent) => boolean };
@@ -39,6 +39,7 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
   const root = useRef<HTMLDivElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const signature = trigger ? `${trigger.kind}:${trigger.start}:${trigger.end}:${trigger.query}` : null;
   const typing = !!trigger && (trigger.kind !== "thread" || !!threadItems) && signature !== dismissed && !open;
@@ -53,14 +54,71 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
   };
   useEffect(() => { setSelected(0); }, [signature, query]);
   useEffect(() => {
-    if (open) search.current?.focus();
+    if (open && !phone) search.current?.focus();
     if (!visible) return;
     const dismiss = (event: PointerEvent) => {
       if (clickCloses(open, Boolean(root.current?.contains(event.target as Node)), event.target instanceof HTMLTextAreaElement)) close();
     };
     document.addEventListener("pointerdown", dismiss);
     return () => document.removeEventListener("pointerdown", dismiss);
-  }, [visible, open, signature]);
+  }, [visible, open, phone, signature]);
+  useLayoutEffect(() => {
+    const el = menu.current;
+    if (!phone || !visible || !el) return;
+    const gap = 8;
+    const margin = 8;
+    const surface = el.closest<HTMLElement>(".apex-agent-all") ?? el.closest<HTMLElement>(".phone-frame");
+    const anchor = el.offsetParent instanceof HTMLElement ? el.offsetParent : null;
+    const headerSelectors = [".alfred-dot-header", ".alfred-dot-call-banner-slot", ".apex-agent-head"];
+    const fit = () => {
+      const currentAnchor = el.offsetParent instanceof HTMLElement ? el.offsetParent : anchor;
+      if (!currentAnchor) return;
+      const anchorRect = currentAnchor.getBoundingClientRect();
+      if (anchorRect.height <= 0) return;
+      const surfaceRect = surface?.getBoundingClientRect();
+      const surfaceTop = surfaceRect ? Math.max(0, surfaceRect.top) : 0;
+      let obstacleBottom = surfaceTop;
+      let safeTop = margin;
+      if (surface) {
+        for (const selector of headerSelectors) {
+          const node = surface.querySelector<HTMLElement>(selector);
+          if (!node) continue;
+          const rect = node.getBoundingClientRect();
+          if (rect.height <= 0) continue;
+          if (rect.bottom > obstacleBottom) obstacleBottom = rect.bottom;
+          if (selector !== ".alfred-dot-call-banner-slot") {
+            const padTop = Number.parseFloat(getComputedStyle(node).paddingTop);
+            if (Number.isFinite(padTop) && padTop > safeTop) safeTop = padTop;
+          }
+        }
+      }
+      const belowHeader = Math.floor(anchorRect.top - gap - obstacleBottom - margin);
+      const fromTop = Math.floor(anchorRect.top - gap - (surfaceTop + safeTop));
+      const minBelowHeader = open ? 120 : 88;
+      const available = belowHeader >= minBelowHeader ? belowHeader : fromTop;
+      el.style.maxHeight = `${Math.max(48, Math.min(360, available))}px`;
+    };
+    fit();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(fit) : null;
+    if (ro) {
+      if (surface) ro.observe(surface);
+      if (anchor) ro.observe(anchor);
+      if (surface) {
+        for (const selector of headerSelectors) {
+          const node = surface.querySelector<HTMLElement>(selector);
+          if (node) ro.observe(node);
+        }
+      }
+    }
+    window.addEventListener("resize", fit);
+    window.visualViewport?.addEventListener("resize", fit);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", fit);
+      window.visualViewport?.removeEventListener("resize", fit);
+      el.style.maxHeight = "";
+    };
+  }, [phone, visible, open]);
   const key = (event: React.KeyboardEvent) => {
     if (!visible || event.nativeEvent.isComposing) return false;
     if (event.key === "Escape") { event.preventDefault(); close(); return true; }
@@ -85,8 +143,14 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
   useImperativeHandle(ref, () => ({ key: boxKey }));
   return <div className="composer-tools" ref={root}>
     <button type="button" className={`icon composer-plus${phone ? " ph-add" : ""}`} disabled={disabled} aria-label="Files, tools, commands and mentions" aria-expanded={visible} aria-haspopup={phone ? undefined : "dialog"}
-      onClick={() => { if (visible) close(); else { setOpen(true); setQuery(""); setSelected(0); } }}>{phone ? <Plus size={22}/> : "+"}</button>
-    {visible && <div className="composer-menu" role="dialog" aria-label="Commands and mentions" onKeyDown={key}>
+      onClick={(event) => {
+        if (visible) close();
+        else {
+          if (phone && document.activeElement instanceof HTMLElement && document.activeElement !== event.currentTarget) document.activeElement.blur();
+          setOpen(true); setQuery(""); setSelected(0);
+        }
+      }}>{phone ? <Plus size={22}/> : "+"}</button>
+    {visible && <div ref={menu} className="composer-menu" role="dialog" aria-label="Commands and mentions" onKeyDown={key}>
       {open && <input ref={search} disabled={disabled} aria-label="Find command or participant" placeholder="Find a tool, command or @name…" value={query} onChange={e => setQuery(e.target.value)} />}
       <div role="listbox" aria-label={trigger?.kind === "thread" ? "Threads" : "Available commands and mentions"}>
         {!open && trigger?.kind === "thread" && threadNotice}
