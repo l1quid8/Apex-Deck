@@ -2841,15 +2841,16 @@ impl Host {
             return Err("Access on a task's worker applies after this reply.".into());
         }
         let handle = self.handle(&id)?;
-        // A deferred access change holds the runner gate while it waits for the
-        // reply and saves. Queue behind it, so this restart runs at the level the
-        // person picked rather than the one still in the room.
+        handle.observation_revision.fetch_add(1, Ordering::SeqCst);
+        // Apply now: end the reply here so the waiting access change can save.
+        handle.runtime.stop(Some(&participant));
+        // A deferred access change holds the runner gate until its new level is
+        // saved. Queue behind it, so this restart runs at the level the person
+        // picked rather than the one the stopped reply was using.
         let runner_gate = self.runner_gate(&id);
         let _runner = runner_gate.lock().await;
         let config = handle.checkpoint.lock().unwrap().snapshot.participants.iter().find(|p| p.id == participant).cloned()
             .ok_or("that participant is no longer in this room")?;
-        handle.observation_revision.fetch_add(1, Ordering::SeqCst);
-        handle.runtime.stop(Some(&participant));
         // Each bot's turns run one after another, so this starts once the stopped turn has let go.
         let batch = handle.runtime.begin_turn(vec![participant], None).await?.with_runner_context(apply_access_note(config.access), false);
         self.run_batch_in_background(id, handle, batch);
