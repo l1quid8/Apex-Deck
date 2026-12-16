@@ -2841,6 +2841,11 @@ impl Host {
             return Err("Access on a task's worker applies after this reply.".into());
         }
         let handle = self.handle(&id)?;
+        // A deferred access change holds the runner gate while it waits for the
+        // reply and saves. Queue behind it, so this restart runs at the level the
+        // person picked rather than the one still in the room.
+        let runner_gate = self.runner_gate(&id);
+        let _runner = runner_gate.lock().await;
         let config = handle.checkpoint.lock().unwrap().snapshot.participants.iter().find(|p| p.id == participant).cloned()
             .ok_or("that participant is no longer in this room")?;
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
@@ -3193,8 +3198,17 @@ impl Host {
         if handle.checkpoint.lock().unwrap().snapshot.kind.is_chat() {
             return Err("Use chat_update_participant for talk-only chat rooms.".into());
         }
-        let _action = handle.lock_checkout().await?;
+        // Runner admissions take the runner gate, so holding it keeps a runner
+        // from dispatching a turn with the old profile while this save lands.
+        let runner_gate = self.runner_gate(&id);
+        let _runner = runner_gate.lock().await;
         let name = participant.id.clone();
+        // The checkout stays shared, exactly as a room post holds it, so a settings
+        // edit never waits behind a reply. It still marks the room busy: room
+        // mounts and other exclusive actions are refused while this runs. An
+        // exclusive hold here would deadlock with a post that is finishing, since
+        // its copy sweep asks for the checkout again.
+        let _action = handle.lock_checkout().await?;
         let context = self.room_context(&id)?;
         let room = self.room(&id)?;
         let mut room = room.lock().await;
@@ -3230,29 +3244,48 @@ impl Host {
             if let Some(why) = apex_core::mention_clash(&next, &room.configs()) { return Err(why); }
         }
         self.ensure_task_read_access(&id, &next)?;
-        handle.observation_revision.fetch_add(1, Ordering::SeqCst);
-        if next.access != current.access { self.computer.revoke(Some(&id),Some(name.as_str())); }
-        let replacement = apex_adapters::participant_for_room(room.kind(), next.clone(), &context);
-        let access_moved = next.access != current.access && handle.runtime.busy();
-        if next.access != current.access {
-            // Step 1: Refuse new tool calls for that bot, and end its turn.
-            handle.approvals.reject_for(&name);
-            handle.runtime.stop(Some(&name));
-
-            // Step 2: Stop the whole process: group kill, then wait until it's reaped.
-            // If step 2 fails, the level stays as it was and the change reports the failure.
-            if let Some(existing) = room.participant(&name) {
-                if let Err(why) = existing.cancel_active_turn().await {
-                    return Err(format!("Could not stop process tree for {}: {why}", existing.config().display_name));
+        let access_changed = next.access != current.access;
+        if access_changed {
+            // Do not revoke the active turn's computer/MCP grants or stop its
+            // process. Let the reply in flight, and any prompt already queued
+            // behind it, finish with the old access, then retire the old process
+            // and save the new level before any later turn can start. The runner
+            // gate is held, so no runner attempt is admitted while we wait.
+            drop(room);
+            loop {
+                while handle.runtime.participant_slot_busy(&name) {
+                    handle.runtime.wait_for_participant_slot(&name).await;
                 }
+                check()?;
+                room = handle.room.lock().await;
+                let latest = room.configs().into_iter().find(|p| p.id == name)
+                    .ok_or_else(|| format!("no participant with the id `{name}` is in this chat"))?;
+                if latest.access != current.access {
+                    return Err("The agent's access changed. Refresh its settings before trying again.".into());
+                }
+                // Retire the old process tree and MCP links now that nothing is
+                // running. A prompt that slipped in meanwhile took the old
+                // participant, so let it unwind and go round again.
+                if let Some(existing) = room.participant(&name) {
+                    if let Err(why) = existing.cancel_active_turn().await {
+                        return Err(format!("Could not stop process tree for {}: {why}", existing.config().display_name));
+                    }
+                }
+                if !handle.runtime.participant_slot_busy(&name) { break; }
+                drop(room);
             }
-
-            // Step 3: Drop that bot's MCP links and clear their cached tool lists.
-            self.tool_inventory.clear_room_agent(&id, name.as_str());
         }
-        // Step 4: Save the new level.
-        // Cancellation above yields; a device revoked or reset while it waits
-        // cannot use the earlier authorization to commit a new saved level.
+        handle.observation_revision.fetch_add(1, Ordering::SeqCst);
+        if access_changed {
+            self.computer.revoke(Some(&id),Some(name.as_str()));
+            handle.approvals.reject_for(&name);
+            self.tool_inventory.clear_room_agent(&id, name.as_str());
+            // A cached live worker still holds the old level's MCP links. Drop
+            // it now that nothing is running, so the next turn starts fresh.
+            handle.context.retire_sessions(Some(&name));
+        }
+        let replacement = apex_adapters::participant_for_room(room.kind(), next.clone(), &context);
+        // Device authority may have been revoked while an active reply finished.
         check()?;
         if handle.runtime.busy() {
             if !room.replace_turn_settings(replacement) {
@@ -3261,15 +3294,16 @@ impl Host {
         } else { room.replace_participant(replacement); }
         // Routine turn-setting tweaks (name, model, reasoning, speed) take
         // effect on the next turn without stopping or pausing an active runner.
-        // Permission, backend, or structural edits still invalidate the runner.
-        if !current.is_turn_setting_update(&next) {
+        // Access changes wait for the reply above, then still invalidate the
+        // runner so it re-reads the level before dispatching again.
+        if access_changed || !current.is_turn_setting_update(&next) {
             self.invalidate_room_runner(&id)?;
         }
         self.tool_inventory.clear_room_agent(&id, name.as_str());
         // Save and broadcast under the same room lock as the merge so concurrent
         // devices cannot emit older settings after newer ones.
         self.commit_client_snapshot(&id, &handle, &room.snapshot())?;
-        if access_moved { self.room_event(&id, RoomEvent::AccessChanged { id: name.clone(), access: next.access }); }
+        if access_changed { self.room_event(&id, RoomEvent::AccessChanged { id: name.clone(), access: next.access }); }
         self.room_event(&id, RoomEvent::ParticipantChanged { participant: next.clone() });
         self.read_plans(&id, std::slice::from_ref(&next), &context);
         Ok(next)
@@ -6123,14 +6157,22 @@ mod tests {
 
         let mut updated = config.clone();
         updated.access = apex_core::Access::Read;
-        host.room_update_participant("chat".into(), updated).await.unwrap();
+        let update_host = Arc::clone(&host);
+        let update = tokio::spawn(async move { update_host.room_update_participant("chat".into(), updated).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!update.is_finished(), "the access change must let the attempt finish first");
+        assert!(!finished.load(Ordering::SeqCst));
 
+        // The attempt runs to its own end; only then is the new level saved.
+        release.notify_one();
+        update.await.unwrap().unwrap();
+        assert!(finished.load(Ordering::SeqCst), "the attempt must finish instead of being killed");
         let after = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
         assert_eq!(after.phase, RunnerPhase::Paused);
         assert_eq!(after.reason, RunnerReason::Configuration);
         assert!(after.in_flight.is_none());
         assert!(after.generation > during.generation);
-        assert!(!finished.load(Ordering::SeqCst));
+        assert_eq!(host.store.room("chat").unwrap().unwrap().snapshot.participants[0].access, apex_core::Access::Read);
         host.shutdown();
         std::fs::remove_dir_all(path).unwrap();
     }
@@ -7568,6 +7610,57 @@ mod host_tests {
         assert_eq!(settings[1]["payload"]["event"]["participant"], json);
         drop(events);
         let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn an_access_change_waits_for_the_agent_slot_before_retiring_its_process() {
+        struct TrackedBot {
+            config: ParticipantConfig,
+            retired: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl apex_core::Participant for TrackedBot {
+            fn config(&self) -> &ParticipantConfig { &self.config }
+            async fn respond(&self, _: apex_core::TurnRequest, _: apex_core::DeltaSink<'_>) -> Result<apex_core::Reply, apex_core::ParticipantError> {
+                Ok(apex_core::Reply::text("finished reply"))
+            }
+            async fn cancel_active_turn(&self) -> Result<bool, String> {
+                self.retired.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            }
+        }
+
+        let data = std::env::temp_dir().join(format!("apex-host-access-waits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let host = Host::new(HostPaths { data: data.clone(), downloads: None }, runtime.handle().clone());
+        let mut config = named_bot("bot", "Bot");
+        config.access = Access::Full;
+        host.room_create("r".into(), vec![config.clone()], RoomOptions::default(), None).unwrap();
+        let retired = Arc::new(AtomicUsize::new(0));
+        let bot = Arc::new(TrackedBot { config: config.clone(), retired: retired.clone() });
+        assert!(runtime.block_on(async { host.room("r").unwrap().lock().await.replace_participant(bot) }));
+
+        let handle = host.handle("r").unwrap();
+        let turn = runtime.block_on(handle.runtime.begin_turn(vec![config.id.clone()], Some(0))).unwrap();
+        let mut lowered = config.clone();
+        lowered.access = Access::Read;
+        let update_host = Arc::clone(&host);
+        let update = runtime.spawn(async move { update_host.room_update_participant("r".into(), lowered).await });
+        runtime.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(30)).await; });
+
+        assert!(!update.is_finished(), "the access update must wait for the active participant slot");
+        assert_eq!(retired.load(Ordering::SeqCst), 0, "the current process must not be retired mid-turn");
+        assert_eq!(host.store.room("r").unwrap().unwrap().snapshot.participants[0].access, Access::Full,
+            "the new privilege level must not be saved before the reply finishes");
+
+        drop(turn);
+        runtime.block_on(async { update.await.unwrap().unwrap(); });
+        assert_eq!(retired.load(Ordering::SeqCst), 1, "the old process is retired after the slot finishes");
+        assert_eq!(host.store.room("r").unwrap().unwrap().snapshot.participants[0].access, Access::Read);
+        host.shutdown();
+        drop(host);
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
