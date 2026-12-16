@@ -3259,7 +3259,12 @@ impl Host {
                 return Err("Only the name, model, reasoning, speed and access can change while models are replying".into());
             }
         } else { room.replace_participant(replacement); }
-        self.invalidate_room_runner(&id)?;
+        // Routine turn-setting tweaks (name, model, reasoning, speed) take
+        // effect on the next turn without stopping or pausing an active runner.
+        // Permission, backend, or structural edits still invalidate the runner.
+        if !current.is_turn_setting_update(&next) {
+            self.invalidate_room_runner(&id)?;
+        }
         self.tool_inventory.clear_room_agent(&id, name.as_str());
         // Save and broadcast under the same room lock as the merge so concurrent
         // devices cannot emit older settings after newer ones.
@@ -5964,6 +5969,230 @@ mod tests {
         let snapshot = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
         assert_eq!(snapshot.usage.invocations, 1);
         assert_eq!(snapshot.usage.turns, 1);
+        host.shutdown();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    struct HeldRunnerBot {
+        config: ParticipantConfig,
+        reply: String,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        finished: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl apex_core::Participant for HeldRunnerBot {
+        fn config(&self) -> &ParticipantConfig { &self.config }
+        async fn respond(&self, _: apex_core::TurnRequest, _: apex_core::DeltaSink<'_>) -> Result<apex_core::Reply, apex_core::ParticipantError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            self.finished.store(true, Ordering::SeqCst);
+            Ok(apex_core::Reply::text(self.reply.clone()))
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_mid_turn_reasoning_change_finishes_active_turn_and_updates_next_turn() {
+        use apex_core::Participant;
+        use crate::runner::{model::*, service::*};
+        let (mut handle, _, path) = checkpoint_fixture("runner-mid-turn-reasoning");
+        let working_reply = "Step 1 done.\n```apex-runner\n{\"version\":1,\"disposition\":\"working\",\"done\":\"Step 1\",\"next\":\"Step 2\",\"blocker\":null,\"criteria\":[{\"id\":\"result\",\"status\":\"pending\",\"evidence\":[]}]}\n```";
+        let done_reply = "Step 2 done.\n```apex-runner\n{\"version\":1,\"disposition\":\"done\",\"done\":\"Step 2\",\"next\":\"\",\"blocker\":null,\"criteria\":[{\"id\":\"result\",\"status\":\"done\",\"evidence\":[\"Verified with updated reasoning\"]}]}\n```";
+        let mut config = apex_core::testing::ScriptedParticipant::new("null", &[done_reply]).config().clone();
+        config.access = apex_core::Access::Ask;
+        config.effort = Some("low".into());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(AtomicBool::new(false));
+        let bot = Arc::new(HeldRunnerBot {
+            config: config.clone(),
+            reply: working_reply.into(),
+            started: started.clone(),
+            release: release.clone(),
+            finished: finished.clone(),
+        });
+        handle.runtime = ConcurrentRoom::new(Room::new(vec![bot], RoomOptions::default()));
+        handle.room = handle.runtime.room();
+        handle.approvals = handle.room.lock().await.approvals_handle();
+        handle.checkpoint.lock().unwrap().snapshot = handle.room.lock().await.snapshot();
+        let host = Host::new(HostPaths { data: path.join("data"), downloads: None }, tokio::runtime::Handle::current());
+        host.rooms.lock().unwrap().insert("chat".into(), handle.clone());
+        host.room_runner_start(RunnerStartInput {
+            id: "chat".into(),
+            request_id: "start".into(),
+            expected_room_revision: None,
+            runner: RunnerStartPayload {
+                schema_version: 1,
+                kind: RunnerKind::Goal,
+                objective: Some("Finish both steps".into()),
+                prompt: None,
+                interval_seconds: None,
+                workers: vec!["null".into()],
+                checker: None,
+                limits: RunnerLimits::default_limits(),
+                checks: vec![],
+            },
+        }).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), started.notified())
+            .await
+            .expect("runner must start the first worker turn");
+        let during = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
+        assert_eq!(during.phase, RunnerPhase::Running);
+        assert!(during.in_flight.is_some());
+
+        let mut updated = config.clone();
+        updated.effort = Some("high".into());
+        host.room_update_participant("chat".into(), updated).await.unwrap();
+
+        let after_update = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
+        assert_eq!(after_update.phase, RunnerPhase::Running, "changing reasoning mid-turn must not pause the active runner");
+        assert_eq!(after_update.generation, during.generation);
+        assert_eq!(after_update.in_flight, during.in_flight);
+
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if host.runner_service.lock().unwrap().state("chat").unwrap().unwrap().phase == RunnerPhase::Completed {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("runner must complete after active turn finishes and next turn uses updated settings");
+
+        assert!(finished.load(Ordering::SeqCst), "active turn must complete instead of being cancelled");
+        let completed = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
+        assert_eq!(completed.generation, during.generation + 1);
+        assert_eq!(completed.usage.invocations, 2);
+        assert_eq!(completed.usage.turns, 2);
+        let saved = handle.room.lock().await.configs();
+        assert_eq!(saved[0].effort.as_deref(), Some("high"));
+        let transcript = handle.room.lock().await.transcript().to_vec();
+        assert!(transcript.iter().any(|m| m.text.contains("Step 1 done.")));
+        assert!(transcript.iter().any(|m| m.text.contains("Step 2 done.")));
+        host.shutdown();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn runner_mid_turn_access_change_still_invalidates_active_runner() {
+        use apex_core::Participant;
+        use crate::runner::{model::*, service::*};
+        let (mut handle, _, path) = checkpoint_fixture("runner-mid-turn-access");
+        let working_reply = "Step 1 done.\n```apex-runner\n{\"version\":1,\"disposition\":\"working\",\"done\":\"Step 1\",\"next\":\"Step 2\",\"blocker\":null,\"criteria\":[{\"id\":\"result\",\"status\":\"pending\",\"evidence\":[]}]}\n```";
+        let mut config = apex_core::testing::ScriptedParticipant::new("null", &[]).config().clone();
+        config.access = apex_core::Access::Ask;
+        config.effort = Some("low".into());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(AtomicBool::new(false));
+        let bot = Arc::new(HeldRunnerBot {
+            config: config.clone(),
+            reply: working_reply.into(),
+            started: started.clone(),
+            release: release.clone(),
+            finished: finished.clone(),
+        });
+        handle.runtime = ConcurrentRoom::new(Room::new(vec![bot], RoomOptions::default()));
+        handle.room = handle.runtime.room();
+        handle.approvals = handle.room.lock().await.approvals_handle();
+        handle.checkpoint.lock().unwrap().snapshot = handle.room.lock().await.snapshot();
+        let host = Host::new(HostPaths { data: path.join("data"), downloads: None }, tokio::runtime::Handle::current());
+        host.rooms.lock().unwrap().insert("chat".into(), handle);
+        host.room_runner_start(RunnerStartInput {
+            id: "chat".into(),
+            request_id: "start".into(),
+            expected_room_revision: None,
+            runner: RunnerStartPayload {
+                schema_version: 1,
+                kind: RunnerKind::Goal,
+                objective: Some("Check access invalidation".into()),
+                prompt: None,
+                interval_seconds: None,
+                workers: vec!["null".into()],
+                checker: None,
+                limits: RunnerLimits::default_limits(),
+                checks: vec![],
+            },
+        }).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), started.notified())
+            .await
+            .expect("runner must start the worker turn");
+        let during = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
+        assert_eq!(during.phase, RunnerPhase::Running);
+
+        let mut updated = config.clone();
+        updated.access = apex_core::Access::Read;
+        host.room_update_participant("chat".into(), updated).await.unwrap();
+
+        let after = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
+        assert_eq!(after.phase, RunnerPhase::Paused);
+        assert_eq!(after.reason, RunnerReason::Configuration);
+        assert!(after.in_flight.is_none());
+        assert!(after.generation > during.generation);
+        assert!(!finished.load(Ordering::SeqCst));
+        host.shutdown();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn runner_scheduled_loop_survives_reasoning_change_but_invalidates_persona_change() {
+        use apex_core::Participant;
+        use crate::runner::{model::*, service::*};
+        let (mut handle, _, path) = checkpoint_fixture("runner-scheduled-loop-reasoning");
+        let reply = "Cycle done.\n```apex-runner\n{\"version\":1,\"disposition\":\"working\",\"done\":\"Checked status\",\"next\":\"Check again\",\"blocker\":null,\"criteria\":[{\"id\":\"status\",\"status\":\"pending\",\"evidence\":[]}]}\n```";
+        let mut config = apex_core::testing::ScriptedParticipant::new("null", &[reply]).config().clone();
+        config.effort = Some("low".into());
+        let bot = Arc::new(apex_core::testing::ScriptedParticipant::from_config(config.clone()));
+        handle.runtime = ConcurrentRoom::new(Room::new(vec![bot], RoomOptions::default()));
+        handle.room = handle.runtime.room();
+        handle.approvals = handle.room.lock().await.approvals_handle();
+        handle.checkpoint.lock().unwrap().snapshot = handle.room.lock().await.snapshot();
+        let host = Host::new(HostPaths { data: path.join("data"), downloads: None }, tokio::runtime::Handle::current());
+        host.rooms.lock().unwrap().insert("chat".into(), handle.clone());
+        host.room_runner_start(RunnerStartInput {
+            id: "chat".into(),
+            request_id: "start".into(),
+            expected_room_revision: None,
+            runner: RunnerStartPayload {
+                schema_version: 1,
+                kind: RunnerKind::Loop,
+                objective: None,
+                prompt: Some("Check status".into()),
+                interval_seconds: Some(60),
+                workers: vec!["null".into()],
+                checker: None,
+                limits: RunnerLimits::default_limits(),
+                checks: vec![],
+            },
+        }).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if host.runner_service.lock().unwrap().state("chat").unwrap().unwrap().phase == RunnerPhase::Scheduled {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("loop runner must enter scheduled phase after first run");
+        let before = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
+        assert!(before.next_run_at.is_some());
+
+        let mut updated = config.clone();
+        updated.effort = Some("high".into());
+        host.room_update_participant("chat".into(), updated.clone()).await.unwrap();
+        let after_effort = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
+        assert_eq!(after_effort.phase, RunnerPhase::Scheduled, "reasoning change must keep loop runner scheduled");
+        assert_eq!(after_effort.generation, before.generation);
+        assert_eq!(after_effort.next_run_at, before.next_run_at);
+        assert_eq!(handle.room.lock().await.configs()[0].effort.as_deref(), Some("high"));
+
+        let mut structural = updated;
+        structural.persona = "different role".into();
+        host.room_update_participant("chat".into(), structural).await.unwrap();
+        let after_persona = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
+        assert_eq!(after_persona.phase, RunnerPhase::Paused);
+        assert_eq!(after_persona.reason, RunnerReason::Configuration);
+        assert!(after_persona.generation > before.generation);
         host.shutdown();
         std::fs::remove_dir_all(path).unwrap();
     }

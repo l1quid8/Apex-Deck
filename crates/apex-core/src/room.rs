@@ -925,16 +925,8 @@ impl Room {
         let next = participant.config();
         let Some(current) = self.roster.iter().find(|p| p.config().id == next.id) else { return false; };
         let mut permitted = current.config().clone();
-        permitted.display_name = next.display_name.clone();
-        permitted.effort = next.effort.clone();
-        permitted.speed = next.speed;
         permitted.access = next.access;
-        match (&mut permitted.backend, &next.backend) {
-            (crate::Backend::Agent { model, .. }, crate::Backend::Agent { model: new, .. }) => *model = new.clone(),
-            (crate::Backend::OpenAiCompatible { model, .. }, crate::Backend::OpenAiCompatible { model: new, .. }) => *model = new.clone(),
-            _ => {}
-        }
-        if &permitted != next { return false; }
+        if !permitted.is_turn_setting_update(next) { return false; }
         self.replace_participant(participant)
     }
 
