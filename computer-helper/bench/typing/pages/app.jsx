@@ -1,75 +1,69 @@
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useState } from "react";
+import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
+import { FIELDS, createTrial, digest } from "./trial.mjs";
 
-const FIELDS = ["native", "react", "search"];
+// The trial in progress. Its bookkeeping is trial.mjs, which the tests run as it is.
+// Text typed into this page stays in this page: a report carries only lengths,
+// SHA-256 hashes and counts.
+const trial = createTrial();
+// React's own copy of the controlled field, as of its last commit.
+let reactState = "";
+let clearReact = () => {};
 
-// One batched report per burst of activity. Values leave the page as raw text and
-// are hashed by the server, so the page holds no bookkeeping of its own.
-function useReporter() {
-  const counts = useRef({ inputEvents: 0, submitCount: 0 });
-  const submits = useRef([]);
-  const timer = useRef(0);
-  const controlled = useRef("");
+/** What the page holds at this moment. */
+const holds = () => ({
+  values: Object.fromEntries(FIELDS.map((name) => [name, document.getElementById(name).value])),
+  state: reactState,
+  focus: document.activeElement?.id,
+});
 
-  const report = () => {
-    clearTimeout(timer.current);
-    timer.current = setTimeout(() => {
-      const values = Object.fromEntries(FIELDS.map((f) => [f, document.getElementById(f)?.value ?? ""]));
-      fetch("/state", {
+// One report at a time, and always one more after the last change. No timers:
+// a window behind other windows has its timers slowed, and must still report.
+let sending = false;
+let dirty = false;
+async function report() {
+  dirty = true;
+  if (sending || !trial.id) return;
+  sending = true;
+  try {
+    while (dirty) {
+      dirty = false;
+      // Taken in one go, before anything is waited for, so that its parts agree.
+      const snapshot = trial.snapshot(holds());
+      await fetch("/report", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          values,
-          reactState: controlled.current,
-          inputEvents: counts.current.inputEvents,
-          submitCount: counts.current.submitCount,
-          submits: submits.current.slice(-5),
-          focus: document.activeElement?.id || null,
-        }),
+        body: JSON.stringify(await digest(snapshot)),
       }).catch(() => {});
-    }, 25);
-  };
+    }
+  } finally {
+    sending = false;
+  }
+}
 
-  return { counts, submits, controlled, report };
+// A new trial starts from nothing: no text, no counts, no field holding focus.
+function arm(id) {
+  trial.arm(id);
+  document.activeElement?.blur?.();
+  // Every field is emptied here, the React one included. React only rewrites its field
+  // when its own copy changes, so after a write it never heard about, resetting its
+  // copy alone would leave that text showing, and the page could never clear itself.
+  for (const name of FIELDS) document.getElementById(name).value = "";
+  clearReact();
+  report();
 }
 
 function App() {
-  const { counts, submits, controlled, report } = useReporter();
   const [value, setValue] = useState("");
   const [lastSubmit, setLastSubmit] = useState("");
-  controlled.current = value;
-
-  useEffect(() => {
-    const onInput = () => { counts.current.inputEvents += 1; report(); };
-    const onFocus = () => report();
-    const bound = [];
-    for (const field of FIELDS) {
-      const el = document.getElementById(field);
-      if (!el) continue;
-      el.addEventListener("input", onInput);
-      el.addEventListener("change", report);
-      el.addEventListener("focus", onFocus);
-      el.addEventListener("blur", onFocus);
-      bound.push([el, onInput, onFocus]);
-    }
-    window.addEventListener("pageshow", report);
-    report();
-    return () => {
-      for (const [el, onInput, onFocus] of bound) {
-        el.removeEventListener("input", onInput);
-        el.removeEventListener("change", report);
-        el.removeEventListener("focus", onFocus);
-        el.removeEventListener("blur", onFocus);
-      }
-      window.removeEventListener("pageshow", report);
-    };
-  }, []);
+  clearReact = () => flushSync(() => { setValue(""); setLastSubmit(""); });
+  useLayoutEffect(() => { reactState = value; report(); }, [value]);
 
   const onSubmit = (event) => {
     event.preventDefault();
     const query = document.getElementById("search").value;
-    counts.current.submitCount += 1;
-    submits.current.push(query);
+    trial.submit(query);
     setLastSubmit(query);
     report();
   };
@@ -78,23 +72,44 @@ function App() {
     <>
       <section>
         <label htmlFor="react">React controlled field</label>
-        {/* React owns this value. A write that skips the event system leaves it stale. */}
-        <input id="react" value={value} onChange={(e) => setValue(e.target.value)} autoComplete="off" spellCheck={false} placeholder="type here" />
-        <p className="note">The app keeps its own copy of this text. A silent write leaves that copy stale.</p>
-        <p className="mirror" aria-live="polite">react state: <span>{value === "" ? "—" : `${value.length} chars`}</span></p>
+        {/* React owns this value. A write that skips its events leaves its copy stale. */}
+        <input id="react" value={value} onChange={(event) => setValue(event.target.value)} autoComplete="off" spellCheck={false} />
+        <p className="mirror">react state: <span>{value.length} units</span></p>
       </section>
 
       <section>
-        <form id="searchform" autoComplete="off" onSubmit={onSubmit}>
-          <label htmlFor="search">Search field (submits on Return)</label>
-          <input id="search" name="q" autoComplete="off" spellCheck={false} placeholder="query" />
+        <form autoComplete="off" onSubmit={onSubmit}>
+          <label htmlFor="search">Search field</label>
+          <input id="search" name="q" autoComplete="off" spellCheck={false} />
           <button type="submit">Search</button>
         </form>
-        <p className="note">Return must submit exactly once, with the right query.</p>
-        <p className="last" aria-live="polite">last submit: <span>{lastSubmit === "" ? "—" : `${lastSubmit.length} chars`}</span></p>
+        <p className="mirror">last submit: <span>{lastSubmit.length} units</span></p>
       </section>
     </>
   );
 }
 
-createRoot(document.getElementById("app")).render(<App />);
+if (!globalThis.crypto?.subtle) {
+  // Hashing is the only way out of this page, so without it nothing is sent.
+  document.getElementById("app").textContent = "This page cannot hash here, so it reports nothing.";
+} else {
+  flushSync(() => createRoot(document.getElementById("app")).render(<App />));
+  for (const name of FIELDS) {
+    // The value is read here, as the event fires: this is the moment the app is told, and
+    // this is what it is told. Reading it later, when a report is put together, would let
+    // text written afterwards with no event pass for text the app had heard.
+    document.getElementById(name).addEventListener("input", (event) => {
+      trial.input(name, event.currentTarget.value);
+      report();
+    });
+  }
+  document.addEventListener("focusin", report);
+  document.addEventListener("focusout", report);
+  const events = new EventSource("/events");
+  events.addEventListener("arm", (event) => arm(JSON.parse(event.data).trial));
+  // The server asks what the page holds before it grades, since a change that
+  // fired no event was never reported.
+  events.addEventListener("probe", (event) => {
+    if (trial.probe(JSON.parse(event.data))) report();
+  });
+}
