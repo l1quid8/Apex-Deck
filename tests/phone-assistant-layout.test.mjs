@@ -282,26 +282,136 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         assert.ok(landscapeMenu.menuBottom<=landscapeMenu.composerTop+1,JSON.stringify(landscapeMenu));
         assert.ok(landscapeMenu.inputTop>=landscapeMenu.menuTop&&landscapeMenu.hitInMenu,JSON.stringify(landscapeMenu));
 
-        // When the keyboard IS up in landscape (e.g. tapping the filter input), the menu clamps inside the reduced viewport above the header.
+        // When the keyboard IS up in landscape (e.g. tapping the filter input), the menu fits cleanly inside the 185px viewport with both filter and full first option reachable.
         await run(()=>{document.documentElement.style.setProperty('--ph-height','185px');document.documentElement.setAttribute('data-keyboard','');});
-        await wait(()=>document.querySelector('.composer-menu').getBoundingClientRect().height<=130);
+        await wait(()=>{
+          const m=document.querySelector('.composer-menu');
+          return !!m && m.getBoundingClientRect().top>=0 && m.getBoundingClientRect().bottom<=185;
+        });
         const kbMenu = await run(()=>{
           const menu=document.querySelector('.composer-menu');
-          const composer=document.querySelector('.apex-agent-all-composer');
           const input=menu.querySelector('input');
+          const list=menu.querySelector('[role="listbox"]');
           const first=menu.querySelector('[role="option"]');
-          const mr=menu.getBoundingClientRect(), cr=composer.getBoundingClientRect(), ir=input.getBoundingClientRect(), fr=first.getBoundingClientRect();
+          const mr=menu.getBoundingClientRect(), ir=input.getBoundingClientRect(), lr=list.getBoundingClientRect(), fr=first.getBoundingClientRect();
           const inputHit=document.elementFromPoint(ir.left+ir.width/2, ir.top+ir.height/2);
           const firstHit=document.elementFromPoint(fr.left+fr.width/2, fr.top+fr.height/2);
           return {
-            menuTop: mr.top, menuBottom: mr.bottom, composerTop: cr.top,
+            menuTop: mr.top, menuBottom: mr.bottom,
+            listHeight: lr.height,
+            firstVisibleHeight: Math.min(fr.bottom, lr.bottom) - Math.max(fr.top, lr.top),
             inputHitInMenu: !!inputHit && menu.contains(inputHit),
             firstHitInMenu: !!firstHit && menu.contains(firstHit),
           };
         });
-        assert.ok(kbMenu.menuTop>=0&&kbMenu.menuBottom<=kbMenu.composerTop+1,JSON.stringify(kbMenu));
+        assert.ok(kbMenu.menuTop>=0&&kbMenu.menuBottom<=185,JSON.stringify(kbMenu));
+        assert.ok(kbMenu.listHeight>=44&&kbMenu.firstVisibleHeight>=40,JSON.stringify(kbMenu));
         assert.ok(kbMenu.inputHitInMenu&&kbMenu.firstHitInMenu,JSON.stringify(kbMenu));
-        await run(()=>{document.documentElement.style.removeProperty('--ph-height');document.documentElement.removeAttribute('data-keyboard');document.querySelector('.composer-plus').click();});
+
+        // Multiline draft (6 lines) + simulated 185px keyboard viewport: filter and results must remain visible, non-collapsed, and hit-testable.
+        await run(()=>{
+          document.documentElement.style.removeProperty('--ph-height');
+          document.documentElement.removeAttribute('data-keyboard');
+          document.querySelector('.composer-plus').click();
+        });
+        await wait(()=>!document.querySelector('.composer-menu'));
+        await run(()=>{window.fixture.type('Line 1\\nLine 2\\nLine 3\\nLine 4\\nLine 5\\nLine 6');});
+        await wait(()=>document.querySelector('textarea').getBoundingClientRect().height>=120);
+        await run(()=>{document.querySelector('.composer-plus').click();});
+        await wait(()=>!!document.querySelector('.composer-menu [role="option"]'));
+        // Without keyboard, the 6-line draft menu still fits cleanly above the composer.
+        const multilineNoKb = await run(()=>{
+          const m=document.querySelector('.composer-menu').getBoundingClientRect();
+          const c=document.querySelector('.apex-agent-all-composer').getBoundingClientRect();
+          return {menuTop: m.top, menuBottom: m.bottom, composerTop: c.top};
+        });
+        assert.ok(multilineNoKb.menuTop>=0&&multilineNoKb.menuBottom<=multilineNoKb.composerTop+1,JSON.stringify(multilineNoKb));
+        await run(()=>{
+          document.querySelector('.composer-menu input').focus();
+          document.documentElement.style.setProperty('--ph-height','185px');
+          document.documentElement.setAttribute('data-keyboard','');
+        });
+        await wait(()=>{
+          const m=document.querySelector('.composer-menu');
+          return !!m && m.getBoundingClientRect().bottom<=185 && m.getBoundingClientRect().top>=0;
+        });
+        const multilineKbMenu = await run(()=>{
+          const menu=document.querySelector('.composer-menu');
+          const input=menu.querySelector('input');
+          const list=menu.querySelector('[role="listbox"]');
+          const first=menu.querySelector('[role="option"]');
+          const mr=menu.getBoundingClientRect(), ir=input.getBoundingClientRect(), lr=list.getBoundingClientRect(), fr=first.getBoundingClientRect();
+          const inputHit=document.elementFromPoint(ir.left+ir.width/2, ir.top+ir.height/2);
+          const firstHit=document.elementFromPoint(fr.left+fr.width/2, fr.top+fr.height/2);
+          return {
+            menuTop: mr.top, menuBottom: mr.bottom,
+            listHeight: lr.height,
+            firstVisibleHeight: Math.min(fr.bottom, lr.bottom) - Math.max(fr.top, lr.top),
+            inputHitInMenu: !!inputHit && menu.contains(inputHit),
+            firstHitInMenu: !!firstHit && menu.contains(firstHit),
+          };
+        });
+        assert.ok(multilineKbMenu.menuTop>=0&&multilineKbMenu.menuBottom<=185,JSON.stringify(multilineKbMenu));
+        assert.ok(multilineKbMenu.listHeight>=44&&multilineKbMenu.firstVisibleHeight>=40,JSON.stringify(multilineKbMenu));
+        assert.ok(multilineKbMenu.inputHitInMenu&&multilineKbMenu.firstHitInMenu,JSON.stringify(multilineKbMenu));
+
+        // Typing a filter query keeps the matched option visible and hit-testable.
+        await run(()=>{
+          const input=document.querySelector('.composer-menu input');
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'photo');
+          input.dispatchEvent(new Event('input',{bubbles:true}));
+        });
+        await wait(()=>document.querySelectorAll('.composer-menu [role="option"]').length===1);
+        const filteredKbMenu = await run(()=>{
+          const menu=document.querySelector('.composer-menu');
+          const first=menu.querySelector('[role="option"]');
+          const mr=menu.getBoundingClientRect(), fr=first.getBoundingClientRect();
+          const hit=document.elementFromPoint(fr.left+fr.width/2, fr.top+fr.height/2);
+          return {menuTop: mr.top, menuBottom: mr.bottom, label: first.querySelector('span')?.textContent ?? '', hitInMenu: !!hit && menu.contains(hit)};
+        });
+        assert.ok(filteredKbMenu.menuTop>=0&&filteredKbMenu.menuBottom<=185&&filteredKbMenu.hitInMenu,JSON.stringify(filteredKbMenu));
+
+        // Even tighter keyboard viewport (140px) keeps filter + first option reachable inside the visible surface.
+        await run(()=>{
+          const input=document.querySelector('.composer-menu input');
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'');
+          input.dispatchEvent(new Event('input',{bubbles:true}));
+          document.documentElement.style.setProperty('--ph-height','140px');
+        });
+        await wait(()=>{
+          const m=document.querySelector('.composer-menu');
+          return !!m && m.getBoundingClientRect().bottom<=140 && m.getBoundingClientRect().top>=0;
+        });
+        const tightKbMenu = await run(()=>{
+          const menu=document.querySelector('.composer-menu');
+          const input=menu.querySelector('input');
+          const list=menu.querySelector('[role="listbox"]');
+          const first=menu.querySelector('[role="option"]');
+          const mr=menu.getBoundingClientRect(), ir=input.getBoundingClientRect(), lr=list.getBoundingClientRect(), fr=first.getBoundingClientRect();
+          const inputHit=document.elementFromPoint(ir.left+ir.width/2, ir.top+ir.height/2);
+          const firstHit=document.elementFromPoint(fr.left+fr.width/2, fr.top+Math.min(fr.height/2, Math.max(2, lr.bottom-fr.top-2)));
+          return {
+            menuTop: mr.top, menuBottom: mr.bottom,
+            listHeight: lr.height,
+            inputHitInMenu: !!inputHit && menu.contains(inputHit),
+            firstHitInMenu: !!firstHit && menu.contains(firstHit),
+          };
+        });
+        assert.ok(tightKbMenu.menuTop>=0&&tightKbMenu.menuBottom<=140,JSON.stringify(tightKbMenu));
+        assert.ok(tightKbMenu.listHeight>=44&&tightKbMenu.inputHitInMenu&&tightKbMenu.firstHitInMenu,JSON.stringify(tightKbMenu));
+
+        // Clearing the keyboard and draft returns the menu cleanly above the composer.
+        await run(()=>{
+          document.documentElement.style.removeProperty('--ph-height');
+          document.documentElement.removeAttribute('data-keyboard');
+          window.fixture.type('');
+        });
+        await wait(()=>{
+          const m=document.querySelector('.composer-menu');
+          const c=document.querySelector('.apex-agent-all-composer');
+          return !!m && m.getBoundingClientRect().bottom<=c.getBoundingClientRect().top+1;
+        });
+        await run(()=>{document.querySelector('.composer-plus').click();});
         await wait(()=>!document.querySelector('.composer-menu'));
 
         await run(()=>{window.fixture.phone=false;window.fixture.phoneTab=false;window.fixture.render()});
