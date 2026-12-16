@@ -1167,7 +1167,7 @@ fn turn_settings_change_during_reply_preserves_current_turn_and_next_context() {
         config.backend = apex_core::Backend::Agent { tool: apex_core::AgentTool::Codex, model: Some("old-model".into()) };
         config.effort = Some("low".into());
         let original = config.clone();
-        let runtime = ConcurrentRoom::new(Room::new(vec![Arc::new(Held { config, release: Mutex::new(Some(rx)), started: None, cleanup_error: false })], RoomOptions::default()));
+        let runtime = ConcurrentRoom::new(Room::new(vec![Arc::new(ReasoningHeld { config, release: Mutex::new(Some(rx)) })], RoomOptions::default()));
         let events = Mutex::new(Vec::new());
         let sink = |event| events.lock().unwrap().push(event);
         let batch = runtime.begin_post("@null remember this", None, &sink).await.unwrap();
@@ -1195,6 +1195,22 @@ fn turn_settings_change_during_reply_preserves_current_turn_and_next_context() {
         assert_eq!(room.transcript()[2].text, "slow finished");
         assert_eq!(room.transcript()[3].text, "new settings replied");
     });
+}
+
+struct ReasoningHeld {
+    config: ParticipantConfig,
+    release: Mutex<Option<oneshot::Receiver<()>>>,
+}
+#[async_trait]
+impl Participant for ReasoningHeld {
+    fn config(&self) -> &ParticipantConfig { &self.config }
+    async fn respond(&self, _: TurnRequest, _: DeltaSink<'_>) -> Result<Reply, ParticipantError> {
+        assert_eq!(self.config.effort.as_deref(), Some("low"), "the active participant keeps its original reasoning setting");
+        let release = self.release.lock().unwrap().take();
+        if let Some(release) = release { let _ = release.await; }
+        assert_eq!(self.config.effort.as_deref(), Some("low"), "changing saved settings must not affect the active participant");
+        Ok(Reply::text("slow finished"))
+    }
 }
 
 struct SettingsReply { config: ParticipantConfig }
