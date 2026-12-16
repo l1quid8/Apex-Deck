@@ -584,6 +584,26 @@ test("every trial ends exactly one way: passed, failed or refused", () => {
   assert.equal(cell.passed + cell.failed + Object.values(cell.refused).reduce((a, b) => a + b, 0), cell.trials);
 });
 
+test("a refusal after full input still records delivery when Return never arrives", () => {
+  const text = "sample-search";
+  const refused = (search, submits = []) => ran({
+    ...evaluate("search", report({ fields: { search }, submits }), expectedFor(text)),
+    declined: "field_focus_changed", toolMs: null,
+  });
+  const delivered = held(text, 2);
+  const cell = tally([
+    refused(delivered),
+    refused(delivered, [sent(text), sent(text)]),
+    refused(held(text, 1, "sample")),
+    refused(held(text, 0)),
+    refused(held("sample", 1)),
+  ]);
+  assert.equal(cell.refusedLanded, 2);
+  assert.deepEqual(cell.refused, { field_focus_changed: 5 });
+  assert.equal(cell.passed, 0);
+  assert.equal(cell.failed, 0);
+});
+
 test("a failure says whether the helper gave any sign of it", () => {
   const cell = tally([
     failed(["no_submit"], { cautions: ["no_visible_change"] }),

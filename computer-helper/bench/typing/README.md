@@ -178,8 +178,9 @@ Every trial ends in exactly one of three ways:
   typed, with no hint that the app does not hold the text.
 - **refused**: the helper declined the action, for example because you touched the
   window. Never a pass, whatever the page holds, because an agent told no tries
-  again. When the text went in all the same, the row says so (`text went in anyway`):
-  that is the case where trying again types it twice.
+  again. The row reports `text went in anyway` when the field and app both received
+  the full text and the other fields stayed untouched, even if Return never arrived
+  or the form submitted incorrectly. This count confirms text delivery only.
 
 Three more things are counted beside those:
 

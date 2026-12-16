@@ -37,6 +37,13 @@ export function parseTrial(input) {
   };
 }
 
+// A refusal can arrive after the field accepted the full text but before Return.
+// Only submission errors leave the target's input and displayed value verified.
+// Unknown reasons must not count as proof of delivery.
+const submissionErrors = new Set([
+  "no_submit", "submit_repeated", "submitted_value_mismatch", "submit_before_input", "unexpected_submit",
+]);
+
 /**
  * What one cell's trials added up to. Every trial ends exactly one way:
  *
@@ -60,7 +67,9 @@ export function tally(trials) {
     for (const [why, n] of Object.entries(trial.readRetries)) add(cell.readRetries, why, n);
     if (trial.declined !== null) {
       add(cell.refused, trial.declined);
-      if (trial.pass) cell.refusedLanded += 1;
+      if (trial.pass || (trial.reasons.length > 0 && trial.reasons.every((reason) => submissionErrors.has(reason)))) {
+        cell.refusedLanded += 1;
+      }
     } else if (trial.pass) {
       cell.passed += 1;
       // A caution on a call that worked is a false alarm.
