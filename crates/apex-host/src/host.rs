@@ -3267,9 +3267,16 @@ impl Host {
         // Routine turn-setting tweaks (name, model, reasoning, speed) take
         // effect on the next turn without stopping or pausing an active runner.
         // Permission, backend, or structural edits still invalidate the runner.
-        // An access change mid-reply pauses the runner without stopping the
-        // attempt, so it finishes at its old level and nothing new dispatches.
-        if after_reply {
+        // An access change pauses the runner without stopping its attempt,
+        // whichever agent is replying: the edited agent's own reply finishes
+        // at its old level, another agent's reply is not touched, and nothing
+        // new dispatches.
+        let access_edit = {
+            let mut permitted = current.clone();
+            permitted.access = next.access;
+            next.access != current.access && permitted.is_turn_setting_update(&next)
+        };
+        if after_reply || access_edit {
             self.invalidate_room_runner_keeping_turn(&id)?;
         } else if !current.is_turn_setting_update(&next) {
             self.invalidate_room_runner(&id)?;
@@ -6181,6 +6188,92 @@ mod tests {
         let later = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
         assert_eq!(later.phase, RunnerPhase::Paused, "no new attempt dispatches at the changed level");
         assert_eq!(later.reason, RunnerReason::Configuration);
+        host.shutdown();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// A Goal attempt is replying through one agent while the user changes a
+    /// different, idle agent's Access. The reply finishes, the idle agent's
+    /// old worker stops at once, and the runner pauses before its next attempt.
+    #[tokio::test]
+    async fn an_idle_agents_access_change_does_not_stop_another_agents_runner_reply() {
+        use apex_core::Participant;
+        use crate::runner::{model::*, service::*};
+        let (mut handle, _, path) = checkpoint_fixture("runner-idle-access");
+        let working_reply = "Step 1 done.\n```apex-runner\n{\"version\":1,\"disposition\":\"working\",\"done\":\"Step 1\",\"next\":\"Step 2\",\"blocker\":null,\"criteria\":[{\"id\":\"result\",\"status\":\"pending\",\"evidence\":[]}]}\n```";
+        let mut worker = apex_core::testing::ScriptedParticipant::new("null", &[]).config().clone();
+        worker.access = apex_core::Access::Ask;
+        let mut idle = apex_core::testing::ScriptedParticipant::new("flash", &[]).config().clone();
+        idle.access = apex_core::Access::Full;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_retired = Arc::new(AtomicUsize::new(0));
+        let idle_retired = Arc::new(AtomicUsize::new(0));
+        let replying = Arc::new(HeldRunnerBot {
+            config: worker.clone(),
+            reply: working_reply.into(),
+            started: started.clone(),
+            release: release.clone(),
+            finished: finished.clone(),
+            retired: worker_retired.clone(),
+        });
+        let waiting = Arc::new(HeldRunnerBot {
+            config: idle.clone(),
+            reply: String::new(),
+            started: Arc::default(),
+            release: Arc::default(),
+            // Not replying, so stopping it is allowed at any time.
+            finished: Arc::new(AtomicBool::new(true)),
+            retired: idle_retired.clone(),
+        });
+        handle.runtime = ConcurrentRoom::new(Room::new(vec![replying, waiting], RoomOptions::default()));
+        handle.room = handle.runtime.room();
+        handle.approvals = handle.room.lock().await.approvals_handle();
+        handle.checkpoint.lock().unwrap().snapshot = handle.room.lock().await.snapshot();
+        let host = Host::new(HostPaths { data: path.join("data"), downloads: None }, tokio::runtime::Handle::current());
+        host.rooms.lock().unwrap().insert("chat".into(), handle.clone());
+        host.room_runner_start(RunnerStartInput {
+            id: "chat".into(),
+            request_id: "start".into(),
+            expected_room_revision: None,
+            runner: RunnerStartPayload {
+                schema_version: 1,
+                kind: RunnerKind::Goal,
+                objective: Some("Keep replying through a nearby access change".into()),
+                prompt: None,
+                interval_seconds: None,
+                workers: vec!["null".into()],
+                checker: None,
+                limits: RunnerLimits::default_limits(),
+                checks: vec![],
+            },
+        }).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), started.notified())
+            .await
+            .expect("runner must start the worker turn");
+
+        let mut lowered = idle.clone();
+        lowered.access = apex_core::Access::Read;
+        host.room_update_participant("chat".into(), lowered).await.unwrap();
+
+        assert_eq!(idle_retired.load(Ordering::SeqCst), 1, "the idle agent's old worker stops at once");
+        assert!(!finished.load(Ordering::SeqCst), "the other agent is still replying");
+        let after = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
+        assert_eq!(after.phase, RunnerPhase::Paused);
+        assert_eq!(after.reason, RunnerReason::Configuration);
+
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !handle.room.lock().await.transcript().iter().any(|m| m.text.contains("Step 1 done.")) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("the runner's reply must finish instead of being stopped");
+        assert!(finished.load(Ordering::SeqCst));
+        assert_eq!(worker_retired.load(Ordering::SeqCst), 0, "the replying agent's settings did not change");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let later = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
+        assert_eq!(later.phase, RunnerPhase::Paused, "no new attempt dispatches after the change");
         host.shutdown();
         std::fs::remove_dir_all(path).unwrap();
     }
