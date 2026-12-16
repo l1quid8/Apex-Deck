@@ -49,7 +49,7 @@ jobs:
           while IFS=$'\t' read -r id name; do
             [ -n "$id" ] || continue
             notes=$(gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[].message' 2>/dev/null || true)
-            if grep -qiE 'not acquired by runner|awaiting a runner|no runner' <<< "$notes"; then
+            if grep -qiE 'not acquired by runner|awaiting a runner' <<< "$notes"; then
               echo "Stranded, no runner: $name"
               stranded=$((stranded + 1))
             else
@@ -60,14 +60,15 @@ jobs:
             echo "No job was stranded waiting for a runner. Nothing to retry."
             exit 0
           fi
+          # Give the runner pool a moment before asking again.
+          sleep 120
           # A newer push makes this run obsolete; its own run reports instead.
-          if [ -n "$HEAD_BRANCH" ] && head=$(gh api "repos/$HEAD_REPO/branches/$HEAD_BRANCH" --jq .commit.sha 2>/dev/null); then
+          branch=$(jq -rn --arg b "$HEAD_BRANCH" '$b | @uri')
+          if [ -n "$HEAD_BRANCH" ] && head=$(gh api "repos/$HEAD_REPO/branches/$branch" --jq .commit.sha 2>/dev/null); then
             if [ "$head" != "$HEAD_SHA" ]; then
               echo "$HEAD_BRANCH has moved on to $head. Not retrying $HEAD_SHA."
               exit 0
             fi
           fi
-          # Give the runner pool a moment before asking again.
-          sleep 120
           echo "Re-running failed jobs of run $RUN (attempt $ATTEMPT)."
           gh run rerun "$RUN" --repo "$REPO" --failed
