@@ -1,0 +1,11 @@
+body { font: 15px/1.5 -apple-system, system-ui, sans-serif; margin: 0; padding: 24px; color: #111; background: #fff; }
+main { max-width: 620px; margin: 0 auto; }
+h1 { font-size: 20px; margin: 0 0 4px; }
+.lede { color: #555; margin: 0 0 20px; }
+section { border: 1px solid #ddd; border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; }
+label { display: block; font-weight: 600; margin-bottom: 6px; }
+input { width: 100%; box-sizing: border-box; font: inherit; padding: 8px 10px; border: 1px solid #bbb; border-radius: 7px; }
+input:focus { outline: 2px solid #3b82f6; outline-offset: 1px; }
+button { margin-top: 8px; font: inherit; padding: 6px 14px; border-radius: 7px; border: 1px solid #bbb; background: #f6f6f6; }
+.note { color: #666; font-size: 13px; margin: 8px 0 0; }
+.mirror, .last { font-family: ui-monospace, monospace; font-size: 12px; margin: 6px 0 0; color: #333; }
