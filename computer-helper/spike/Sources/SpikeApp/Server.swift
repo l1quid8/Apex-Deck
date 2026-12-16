@@ -34,7 +34,7 @@ final class Server {
   let turns: TurnRegistry
   /// Where finished action traces go; nil (no tracing) unless the Dev-channel switch is on.
   let traceSink: ActionTraceSink?
-  init(turns: TurnRegistry = TurnRegistry(sessionAvailable: Server.sessionAvailable), traceSink: ActionTraceSink? = ActionTraceFile.sinkIfEnabled()) {
+  init(turns: TurnRegistry = TurnRegistry(sessionAvailable: Server.sessionAvailable), traceSink: ActionTraceSink? = nil) {
     self.turns = turns
     self.traceSink = traceSink
   }
@@ -285,7 +285,7 @@ final class Server {
         if !busy || ProcessInfo.processInfo.systemUptime >= until { break }
         Thread.sleep(forTimeInterval: 0.05)
       }
-      if busy { trace?.finish(.busy); self.queue.async { self.fail(id, "action_busy", client); if let trace { self.traceSink?.write(trace) } }; return }
+      if busy { trace?.finish(.busy); self.queue.async { ActionTrace.span(trace, .reply) { self.fail(id, "action_busy", client) }; if let trace { self.traceSink?.write(trace) } }; return }
       trace?.mark(.admitted)
       self.queue.async {
         trace?.mark(.queue)
@@ -306,10 +306,10 @@ final class Server {
           let request = String(describing: id)
           let result = try ActionTrace.span(trace, .call) { try self.call(params, id: request) }
           if tool == "request_app" { self.activeLock.lock(); state.usingBrowser = false; self.activeLock.unlock() }
-          _ = ActionTrace.span(trace, .reply) { Wire.publishScreenshot(["jsonrpc": "2.0", "id": id, "result": result], fd: client, output: self.output,
+          let sent = ActionTrace.span(trace, .reply) { Wire.publishScreenshot(["jsonrpc": "2.0", "id": id, "result": result], fd: client, output: self.output,
             check: { try self.replyCheck(state, request) },
             invalidate: { state.clearObservations(); state.latch.stop() }) }
-          trace?.finish(.ok)
+          if sent { trace?.finish(.ok) } else { trace?.finish(.refused, code: "reply_aborted") }
         } catch let error as Refusal {
           // Each action owns its observation lifetime. A partial replacement
           // consumes its reading even when the final result is a refusal.

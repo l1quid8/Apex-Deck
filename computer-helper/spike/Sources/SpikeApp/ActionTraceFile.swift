@@ -8,7 +8,7 @@ import SpikeCore
 /// (see computer-helper/bench/baseline/SCHEMA.md).
 enum ActionTraceFile {
   static func sinkIfEnabled() -> ActionTraceSink? {
-    #if APEX_DEV_HMR
+    #if APEX_DEV_HMR && !APEX_NIGHTLY
     return FileSink.open()
     #else
     return nil
@@ -16,7 +16,7 @@ enum ActionTraceFile {
   }
 }
 
-#if APEX_DEV_HMR
+#if APEX_DEV_HMR && !APEX_NIGHTLY
 private final class FileSink: ActionTraceSink {
   static let limit: Int64 = 16 * 1024 * 1024
 
@@ -42,6 +42,8 @@ private final class FileSink: ActionTraceSink {
   private var size: Int64
 
   private init(fd: Int32, size: Int64) { self.fd = fd; self.size = size }
+
+  deinit { if fd >= 0 { close(fd) } }
 
   func write(_ trace: ActionTrace) {
     queue.async { [self] in
