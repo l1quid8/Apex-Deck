@@ -32,20 +32,25 @@ final class Server {
     return session["CGSSessionScreenIsLocked"] as? Bool != true
   }
   let turns: TurnRegistry
-  init(turns: TurnRegistry = TurnRegistry(sessionAvailable: Server.sessionAvailable)) {
+  /// Where finished action traces go; nil (no tracing) unless the Dev-channel switch is on.
+  let traceSink: ActionTraceSink?
+  init(turns: TurnRegistry = TurnRegistry(sessionAvailable: Server.sessionAvailable), traceSink: ActionTraceSink? = nil) {
     self.turns = turns
+    self.traceSink = traceSink
   }
   let promptsDisplay = AppPromptsDisplay()
   let browser = BrowserBroker()
   let electron = ElectronAccess()
   lazy var activity = ActivityTap(latch)
-  var input: Input { Input(ax: ax, latch: latch, fullAccess: turns.isFullAccess(activeState.token)) }
+  var input: Input { Input(ax: ax, latch: latch, fullAccess: turns.isFullAccess(activeState.token), trace: activeTrace) }
   let queue = DispatchQueue(label: "unified-computer.actions")
   let lease = ActionLease()
   let output = NSLock()
   let activeLock = NSLock()
   var activeID: String?
   var activeState = ClientSession()
+  /// The running action's trace, nil when tracing is off. Only touched on the action queue, like `activeState`.
+  var activeTrace: ActionTrace?
   var snapshot: Snapshot? { get { activeState.snapshot } set { activeState.snapshot = newValue } }
   var fd: Int32 = -1
   var showDialog: (() -> Void)?
@@ -265,6 +270,8 @@ final class Server {
       let brokered = BrowserBroker.routes(tool, toolArguments, active: state.usingBrowser)
       self.activeLock.unlock()
       if brokered { DispatchQueue.global().async { self.browserCall(id, tool, toolArguments, state: state, client: client) }; return }
+      let trace = self.traceSink.map { _ in ActionTrace(tool: tool) }
+      trace?.mark(.request)
       // One action runs at a time. A second call waits briefly for its turn
       // instead of failing at once, which bots read as a broken tool.
       DispatchQueue.global().async {
@@ -278,9 +285,15 @@ final class Server {
         if !busy || ProcessInfo.processInfo.systemUptime >= until { break }
         Thread.sleep(forTimeInterval: 0.05)
       }
-      if busy { self.queue.async { self.fail(id, "action_busy", client) }; return }
+      if busy { trace?.finish(.busy); self.queue.async { ActionTrace.span(trace, .reply) { self.fail(id, "action_busy", client) }; if let trace { self.traceSink?.write(trace) } }; return }
+      trace?.mark(.admitted)
       self.queue.async {
+        trace?.mark(.queue)
         self.activeState = state
+        self.activeTrace = trace
+        // Defers run last-declared first: the slot is released below, and only then is the
+        // finished trace handed to the sink, so tracing never holds the action slot longer.
+        defer { self.activeTrace = nil; if let trace { self.traceSink?.write(trace) } }
         defer { self.activeLock.lock(); self.activeID = nil; self.activeLock.unlock() }
         do {
           try self.turns.check(state.token)
@@ -291,19 +304,22 @@ final class Server {
             try self.turns.identity(app.bundleIdentifier ?? "", token: token).validate(app)
           }
           let request = String(describing: id)
-          let result = try self.call(params, id: request)
+          let result = try ActionTrace.span(trace, .call) { try self.call(params, id: request) }
           if tool == "request_app" { self.activeLock.lock(); state.usingBrowser = false; self.activeLock.unlock() }
-          _ = Wire.publishScreenshot(["jsonrpc": "2.0", "id": id, "result": result], fd: client, output: self.output,
+          let sent = ActionTrace.span(trace, .reply) { Wire.publishScreenshot(["jsonrpc": "2.0", "id": id, "result": result], fd: client, output: self.output,
             check: { try self.replyCheck(state, request) },
-            invalidate: { state.clearObservations(); state.latch.stop() })
+            invalidate: { state.clearObservations(); state.latch.stop() }) }
+          if sent { trace?.finish(.ok) } else { trace?.finish(.refused, code: "reply_aborted") }
         } catch let error as Refusal {
           // Each action owns its observation lifetime. A partial replacement
           // consumes its reading even when the final result is a refusal.
           CursorOverlayIntegration.cleanupOnStop()
-          self.fail(id, error.code, client)
+          trace?.finish(.refused, code: error.code)
+          ActionTrace.span(trace, .reply) { self.fail(id, error.code, client) }
         } catch {
           CursorOverlayIntegration.cleanupOnStop()
-          self.fail(id, "internal_error", client)
+          trace?.finish(.error)
+          ActionTrace.span(trace, .reply) { self.fail(id, "internal_error", client) }
         }
       }
       }
@@ -425,33 +441,44 @@ final class Server {
     validate: () throws -> Void, prepare: (DeliveryMode) throws -> Void = { _ in }, _ body: (DeliveryMode) throws -> Void) throws -> [String: Any] {
     let app = target.app
     var mode = DeliveryMode.background
+    let trace = activeTrace
+    // Ordinals for the repeating spans; plain counters, so they cost nothing that matters untraced.
+    var observations = ActionTrace.Counter(), waits = ActionTrace.Counter()
     // Real input in the target from here on means the person took over; their front app is theirs.
     let latch = self.latch
     let hands = latch.handsMark()
     let tookOver = { latch.handsMoved(since: hands) }
-    let (before, after, strayFront) = try ActionCheck.run(targetPID: app.processIdentifier, background: !foreground, validate: {
+    let (before, after, strayFront) = try ActionCheck.run(targetPID: app.processIdentifier, background: !foreground, validate: { try ActionTrace.span(trace, .validate) {
       try validate()
       mode = try input.mode(for: target, foreground: foreground)
-    }, focus: {
+    } }, focus: { try ActionTrace.span(trace, .focus) {
       guard mode == .foreground else { return }
       let wasFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
       try ax.focus(target)
       // Coming to the front repaints the title bar; that must not count as the action's effect.
       if !wasFront { Thread.sleep(forTimeInterval: 0.15) }
-    }, front: {
+    } }, front: {
       let app = NSWorkspace.shared.frontmostApplication
       return (app?.processIdentifier, app?.localizedName ?? "")
-    }, prepare: { try prepare(mode) }, observe: { observe(target, id: id) }, act: { try body(mode) },
-      wait: { Thread.sleep(forTimeInterval: $0) }, now: { ProcessInfo.processInfo.systemUptime },
+    }, prepare: { try ActionTrace.span(trace, .prepare) { try prepare(mode) } },
+      observe: { ActionTrace.span(trace, .observe, n: observations.next()) { observe(target, id: id) } },
+      act: { try ActionTrace.span(trace, .act) { try body(mode) } },
+      wait: { seconds in ActionTrace.span(trace, .wait, n: waits.next(), ms: Int((seconds * 1000).rounded())) { Thread.sleep(forTimeInterval: seconds) } },
+      now: { ProcessInfo.processInfo.systemUptime },
       recover: { original in
         guard mode == .background else { return }
-        _ = restoreFront(target: app, original: original?.pid, originalName: original?.name ?? "", tookOver: tookOver)
+        _ = ActionTrace.span(trace, .restore) { restoreFront(target: app, original: original?.pid, originalName: original?.name ?? "", tookOver: tookOver) }
       })
     var note = ActionCheck.note(action: action, target: app.localizedName ?? app.bundleIdentifier ?? "the app",
       targetPID: app.processIdentifier, before: before, after: after, strayFront: strayFront, background: mode == .background)
     if mode == .background,
-      let line = restoreFront(target: app, original: before.frontPID, originalName: before.frontName, tookOver: tookOver) {
+      let line = ActionTrace.span(trace, .restore, { restoreFront(target: app, original: before.frontPID, originalName: before.frontName, tookOver: tookOver) }) {
       note += "\n" + line
+    }
+    if let trace {
+      trace.note(.mode, mode.rawValue)
+      trace.note(.change, ActionCheck.changed(before, after).map { $0 ? "changed" : "unchanged" } ?? "unchecked")
+      trace.note(.stray, strayFront == nil ? "no" : "yes")
     }
     return done("\(verb) (\(mode.rawValue))", note)
   }
@@ -507,7 +534,7 @@ final class Server {
       electron.ensure(try ax.running(activeState.target), token: token)
       let target = try ax.window()
       activeState.clearObservations()
-      let reading = activeState.read(ax, target)
+      let reading = ActionTrace.span(activeTrace, .axRead) { activeState.read(ax, target) }
       return ["content": [["type": "text", "text": reading.output + (launchTookFocus ? "\nlaunch_took_focus" : "")]]]
     }
     // Naming an app on get_app_state attaches before either guard below: a target that has
@@ -558,19 +585,20 @@ final class Server {
       guard Set(args.keys).isSubset(of: ["window_id"]) else { throw Refusal("invalid_arguments") }
       guard #available(macOS 14.2, *) else { throw Refusal("screenshot_requires_macOS_14_2") }
       let target = try ax.window(id: try WindowChoice.parse(args["window_id"]).id)
-      let (result, scope) = try WindowScreenshot(latch: latch).capture(id: id, target: target, snapshot: UUID().uuidString)
+      let (result, scope) = try ActionTrace.span(activeTrace, .capture) { try WindowScreenshot(latch: latch).capture(id: id, target: target, snapshot: UUID().uuidString) }
       activeState.imageScope = scope; activeState.imageTarget = target
       return result
     case "read_screen":
       guard Set(args.keys).isSubset(of: ["window_id"]) else { throw Refusal("invalid_arguments") }
-      let reading = activeState.read(ax, try ax.window(id: try WindowChoice.parse(args["window_id"]).id))
+      let window = try ax.window(id: try WindowChoice.parse(args["window_id"]).id)
+      let reading = ActionTrace.span(activeTrace, .axRead) { activeState.read(ax, window) }
       return ["content": [["type": "text", "text": reading.output]]]
     case "get_app_state":
       guard Set(args.keys).isSubset(of: ["app", "window_id", "include_screenshot"]) else { throw Refusal("invalid_arguments") }
       let wanted = try wantScreenshot(args)
       let launchNote = attached
       let target = try ax.window(id: try WindowChoice.parse(args["window_id"]).id)
-      let reading = activeState.read(ax, target)
+      let reading = ActionTrace.span(activeTrace, .axRead) { activeState.read(ax, target) }
       guard wanted else {
         return text(reading.output + launchNote + "\nscreenshot: skipped (include_screenshot is false)")
       }
@@ -578,7 +606,7 @@ final class Server {
         return text(reading.output + launchNote + "\nscreenshot_unavailable: screenshot_requires_macOS_14_2")
       }
       do {
-        let (shot, scope) = try WindowScreenshot(latch: latch).capture(id: id, target: target, snapshot: UUID().uuidString)
+        let (shot, scope) = try ActionTrace.span(activeTrace, .capture) { try WindowScreenshot(latch: latch).capture(id: id, target: target, snapshot: UUID().uuidString) }
         activeState.imageScope = scope; activeState.imageTarget = target
         var content: [[String: Any]] = [["type": "text", "text": reading.output + launchNote]]
         content.append(contentsOf: shot["content"] as? [[String: Any]] ?? [])

@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ApexDriver HUD · mockup v1</title>
+<link rel="stylesheet" href="mk-hud.css">
+<style>
+  /* Page-only rules for the index. */
+  .mk-pages { margin: 0; padding: 0; list-style: none; max-width: 760px; }
+  .mk-pages li { display: grid; grid-template-columns: 150px 1fr; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+  .mk-pages li:first-child { border-top: 1px solid var(--line); }
+  .mk-pages a { font-weight: 600; text-decoration: none; }
+  .mk-pages a:hover, .mk-pages a:focus-visible { text-decoration: underline; }
+  .mk-pages span { color: var(--muted); }
+  .mk-checks { margin: 0; padding-left: 20px; max-width: 76ch; }
+  .mk-checks li { margin: 5px 0; }
+  .mk-checks li::marker { color: var(--muted); }
+  .mk-not { margin: 0; padding-left: 20px; max-width: 76ch; color: var(--muted); }
+  .mk-not li { margin: 4px 0; }
+  .mk-not strong { color: var(--text); font-weight: 600; }
+  /* A still image of the focus ring the shell draws on :focus-visible, so it shows without a real keyboard. */
+  .mk-force-focus { outline: 2px solid var(--accent); outline-offset: 2px; }
+  @media (max-width: 640px) { .mk-pages li { grid-template-columns: 1fr; gap: 2px; } }
+</style>
+</head>
+<body>
+<nav class="mk-nav" aria-label="Mockup pages">
+  <a href="index.html" aria-current="page">Index</a>
+  <a href="launcher.html">Launcher</a>
+  <a href="hud-voice.html">HUD: voice states</a>
+  <a href="hud-other.html">HUD: other states</a>
+  <a href="consent.html">Consent</a>
+</nav>
+
+<h1>ApexDriver HUD · mockup v1</h1>
+<p>ApexDriver is a standalone Mac app: you open a small floating panel (the HUD), say or type what you want done in one app window, and an agent looks at that window and, if you allow it, clicks and types there while you watch and can steer or stop it. It shares the signed helper that Deck's Unified Computer Use already uses, but it is not tied to a Deck thread. This is a mockup for review before any of it is built: nothing here runs, listens or sends anything.</p>
+
+<h2>Pages</h2>
+<ul class="mk-pages">
+  <li><a href="launcher.html">launcher.html</a><span>The new button at the bottom-left of Deck's sidebar that reveals the HUD, and nothing more.</span></li>
+  <li><a href="hud-voice.html">hud-voice.html</a><span>The voice states: Ready, Listening, Thinking, Acting, Steering, Muted.</span></li>
+  <li><a href="hud-other.html">hud-other.html</a><span>The other states: Text, Confirmation, Minimized, Ended.</span></li>
+  <li><a href="consent.html">consent.html</a><span>ApexDriver's own consent panel: local and remote audio, a new destination, keyboard focus, mic turned off in macOS.</span></li>
+</ul>
+
+<h2>What to check</h2>
+<p>Each one should be a plain yes or no.</p>
+<ol class="mk-checks">
+  <li>Is Stop reachable in every active state, including Minimized and Confirmation?</li>
+  <li>Can you tell local transcription from remote audio at a glance, without relying on colour?</li>
+  <li>Does each state say in words what it is, so the colour is never the only signal?</li>
+  <li>Does the consent panel name the one window, what it may do, where images and audio go, how long it lasts and how to stop, each on its own line?</li>
+  <li>Is it clear that nothing but a click or key press on the consent panel can allow a session (not the launcher, the shortcut, a voice "yes", the model, or text on screen)?</li>
+  <li>Does Muted say how to stop without unmuting?</li>
+  <li>Does Ended offer only Discard?</li>
+  <li>With reduced motion, does the mic meter stay still but still show the mic is live?</li>
+</ol>
+
+<h2>Live frames</h2>
+<p>Built from the shared shell classes, so they match the other pages.</p>
+<div class="mk-grid">
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>Listening</strong><span>Normal motion: the meter moves.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><span>Ledgerly</span><span>File</span><span>Edit</span><span class="mk-spacer"></span><span class="mk-menu-extra" data-on="true">ApexDriver · mic on</span><span>9:41</span></div>
+      <div class="mk-app" aria-hidden="true"><div class="mk-app-bar"></div></div>
+      <div class="mk-hud" data-state="listening" role="region" aria-label="ApexDriver HUD, Listening">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" aria-hidden="true"></span>
+          <span class="mk-hud-model">Gemini</span>
+          <span class="mk-hud-target" title="Ledgerly · Q3 budget draft">Ledgerly · Q3 budget draft</span>
+          <span class="mk-hud-status">Listening</span>
+          <span class="mk-hud-route" data-route="local">On this Mac</span>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-hud-mic" data-mic="live" role="img" aria-label="Mic live"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-words" data-provisional="true">put the totals in column D…</span>
+          <button type="button" class="mk-hud-btn" aria-pressed="false">Mute</button>
+          <button type="button" class="mk-hud-btn">Text</button>
+          <button type="button" class="mk-hud-stop">Stop</button>
+        </div>
+      </div>
+    </div>
+  </figure>
+
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>Listening, reduced motion</strong><span>Same HUD inside <code>.mk-reduced</code>: static meter.</span></figcaption>
+    <div class="mk-stage mk-reduced">
+      <div class="mk-menubar"><span>Ledgerly</span><span>File</span><span>Edit</span><span class="mk-spacer"></span><span class="mk-menu-extra" data-on="true">ApexDriver · mic on</span><span>9:41</span></div>
+      <div class="mk-app" aria-hidden="true"><div class="mk-app-bar"></div></div>
+      <div class="mk-hud" data-state="listening" role="region" aria-label="ApexDriver HUD, Listening, reduced motion">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" aria-hidden="true"></span>
+          <span class="mk-hud-model">Gemini</span>
+          <span class="mk-hud-target" title="Ledgerly · Q3 budget draft">Ledgerly · Q3 budget draft</span>
+          <span class="mk-hud-status">Listening</span>
+          <span class="mk-hud-route" data-route="local">On this Mac</span>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-hud-mic" data-mic="live" role="img" aria-label="Mic live"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-words" data-provisional="true">put the totals in column D…</span>
+          <button type="button" class="mk-hud-btn" aria-pressed="false">Mute</button>
+          <button type="button" class="mk-hud-btn">Text</button>
+          <button type="button" class="mk-hud-stop">Stop</button>
+        </div>
+      </div>
+    </div>
+  </figure>
+
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>Keyboard focus</strong><span>Remote audio route; focus is on Mute.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><span>Ledgerly</span><span>File</span><span>Edit</span><span class="mk-spacer"></span><span class="mk-menu-extra" data-on="true">ApexDriver · mic on</span><span>9:41</span></div>
+      <div class="mk-app" aria-hidden="true"><div class="mk-app-bar"></div></div>
+      <div class="mk-hud" data-state="listening" role="region" aria-label="ApexDriver HUD, Listening, remote audio">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" aria-hidden="true"></span>
+          <span class="mk-hud-model">OpenAI Realtime</span>
+          <span class="mk-hud-target" title="Ledgerly · Q3 budget draft">Ledgerly · Q3 budget draft</span>
+          <span class="mk-hud-status">Listening</span>
+          <span class="mk-hud-route" data-route="remote">Voice sent to OpenAI</span>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-hud-mic" data-mic="live" role="img" aria-label="Mic live"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-words">Make the header bold</span>
+          <button type="button" class="mk-hud-btn mk-force-focus" aria-pressed="false">Mute</button>
+          <button type="button" class="mk-hud-btn">Text</button>
+          <button type="button" class="mk-hud-stop">Stop</button>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">The ring is the shell's <code>:focus-visible</code> style, drawn here as a still. Press <span class="mk-kbd">Tab</span> on the frames above to see the real one.</p>
+  </figure>
+</div>
+
+<h2>Not in this mockup</h2>
+<ul class="mk-not">
+  <li><strong>Real voice.</strong> No mic, no transcription, no provider. The words in the HUD are typed into the page.</li>
+  <li><strong>The real native panel.</strong> The HUD and consent panel are AppKit windows in the app; these pages draw stand-ins.</li>
+  <li><strong>macOS permission dialogs.</strong> Screen Recording, Accessibility and Microphone are asked by macOS, not ApexDriver.</li>
+  <li><strong>Draft export to Alfred.</strong> Off in v1. Ended offers Discard only.</li>
+</ul>
+</body>
+</html>

@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ApexDriver consent prompt · mockup v1</title>
+<link rel="stylesheet" href="mk-hud.css">
+<style>
+  /* Page-only rules for the native consent panel. The panel is drawn in macOS dark appearance;
+     the default button uses the system accent blue because AppKit draws it, not Deck. */
+  :root { --mk-sys-blue: #0a84ff; --mk-sys-panel: #2a2a2c; --mk-sys-line: rgba(255, 255, 255, 0.10); }
+  .mk-cs-grid { grid-template-columns: repeat(auto-fill, minmax(600px, 1fr)); }
+  @media (max-width: 680px) { .mk-cs-grid { grid-template-columns: 1fr; } }
+  /* The consent stage grows with the panel instead of the shell's fixed 250px. */
+  .mk-stage.mk-cs-stage { height: auto; min-height: 250px; padding: 44px 18px 26px; display: flex; flex-direction: column; align-items: center; gap: 14px; }
+  .mk-cs-stage .mk-app { top: 70px; opacity: 0.55; }
+  .mk-cs-dim { position: absolute; inset: 24px 0 0 0; background: rgba(0, 0, 0, 0.28); }
+
+  .mk-panel { position: relative; width: 100%; max-width: 520px; border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 12px;
+    background: var(--mk-sys-panel); color: #ececec; box-shadow: 0 22px 60px rgba(0, 0, 0, 0.6), 0 0 0 0.5px rgba(0, 0, 0, 0.8); }
+  .mk-panel-titlebar { position: relative; height: 28px; display: flex; align-items: center; justify-content: center;
+    font-size: 12px; font-weight: 600; color: #b8b8b8; border-bottom: 1px solid var(--mk-sys-line); }
+  .mk-lights { position: absolute; left: 10px; top: 8px; display: flex; gap: 7px; }
+  .mk-lights i { width: 12px; height: 12px; border-radius: 50%; background: #ff5f57; }
+  .mk-lights i + i { background: #4a4a4c; }
+  .mk-panel-body { display: flex; gap: 14px; padding: 16px 18px 6px; }
+  .mk-panel-icon { flex: none; width: 52px; height: 52px; border-radius: 12px; display: grid; place-items: center;
+    background: linear-gradient(150deg, #2f5f5c, #12302e); border: 1px solid rgba(128, 206, 202, 0.45);
+    font: 700 17px/1 -apple-system, system-ui, sans-serif; color: var(--accent); letter-spacing: 0.5px; }
+  .mk-panel-main { flex: 1; min-width: 0; }
+  .mk-panel h3 { margin: 2px 0 4px; font-size: 14px; font-weight: 700; color: #f5f5f5; }
+  .mk-panel-lead { margin: 0 0 10px; font-size: 12px; color: #a8a8a8; }
+  .mk-badge { display: inline-block; margin: 0 0 6px; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    color: var(--warn); border: 1px solid rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.12); }
+
+  /* The agreement, one line per thing agreed to. */
+  .mk-terms { margin: 0; display: grid; grid-template-columns: 134px 1fr; border-top: 1px solid var(--mk-sys-line); }
+  .mk-terms dt, .mk-terms dd { margin: 0; padding: 7px 0; border-bottom: 1px solid var(--mk-sys-line); font-size: 12px; }
+  .mk-terms dt { color: #9d9d9d; padding-right: 10px; }
+  .mk-terms dd { color: #ececec; }
+  .mk-terms dd small { display: block; color: #a0a0a0; font-size: 11px; margin-top: 2px; }
+  .mk-terms .mk-changed { color: var(--warn); }
+  .mk-terms s { color: #8a8a8a; }
+  .mk-warn-box { margin: 10px 0 0; padding: 8px 10px; border: 1px solid rgba(245, 158, 11, 0.55); border-radius: 8px;
+    background: rgba(245, 158, 11, 0.10); font-size: 12px; color: #f6d9a6; }
+  .mk-warn-box strong { color: var(--warn); }
+  .mk-info-box { margin: 10px 0 0; padding: 8px 10px; border: 1px solid var(--mk-sys-line); border-radius: 8px; background: rgba(255, 255, 255, 0.04); font-size: 12px; color: #cfcfcf; }
+  .mk-path { font-weight: 600; color: #f0f0f0; }
+
+  /* AppKit push buttons, right-aligned, default on the right. */
+  .mk-panel-buttons { display: flex; justify-content: flex-end; gap: 10px; padding: 12px 18px 16px; }
+  .mk-sysbtn { position: relative; min-width: 92px; height: 24px; padding: 0 14px; border-radius: 6px; border: 0.5px solid rgba(255, 255, 255, 0.10);
+    background: #5a5a5c; color: #f2f2f2; font: 13px/1 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; box-shadow: 0 1px 1px rgba(0, 0, 0, 0.35); }
+  .mk-sysbtn[data-default="true"] { background: linear-gradient(#2b8cff, var(--mk-sys-blue)); border-color: #0a6fe0; color: #fff; }
+  .mk-sysbtn:focus-visible, .mk-sysbtn.mk-focus-ring { outline: 3px solid rgba(10, 132, 255, 0.6); outline-offset: 1px; }
+  .mk-tab-no { position: absolute; top: -10px; right: -8px; width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center;
+    background: var(--warn); color: #1b1200; font: 700 11px/1 ui-monospace, Menlo, monospace; }
+  .mk-tab-legend { margin: 0; padding: 0 18px 14px; font-size: 11px; color: #a8a8a8; }
+
+  /* Frame 5: a stand-in for the macOS system permission dialog, deliberately not drawn. */
+  .mk-sys-placeholder { position: relative; width: 100%; max-width: 520px; padding: 10px 12px; border: 1px dashed #8a8a8a; border-radius: 10px;
+    background: repeating-linear-gradient(135deg, #3a3a3c 0 8px, #333335 8px 16px); color: #d0d0d0; font-size: 12px; text-align: center; }
+  .mk-sys-placeholder strong { display: block; color: #f0f0f0; }
+
+  .mk-cannot { margin: 8px 0 0; padding: 8px 10px; border-left: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 12px; color: var(--muted); }
+  .mk-cannot strong { color: var(--text); }
+  .mk-intro ul { margin: 0 0 10px; padding-left: 18px; color: var(--muted); max-width: 80ch; }
+  .mk-intro li { margin: 2px 0; }
+</style>
+</head>
+<body>
+<nav class="mk-nav" aria-label="Mockup pages">
+  <a href="index.html">Index</a>
+  <a href="launcher.html">Launcher</a>
+  <a href="hud-voice.html">HUD: voice states</a>
+  <a href="hud-other.html">HUD: other states</a>
+  <a href="consent.html" aria-current="page">Consent</a>
+</nav>
+
+<h1>ApexDriver consent prompt</h1>
+<div class="mk-intro">
+  <p>This is ApexDriver's own native panel. It appears after you open the HUD and say or type a goal, and before anything is looked at, heard by a provider, or clicked. Each line is one thing you are agreeing to, so you can check them one by one. Nothing starts until you press <strong>Allow for this session</strong>.</p>
+  <ul>
+    <li>There is no "always allow". Every new session asks again.</li>
+    <li>macOS's own permission dialogs (Screen Recording, Accessibility, Microphone) are separate and are not drawn here, except as a grey placeholder in frame 5.</li>
+    <li>All names are synthetic. Time limits use the spec's proposed lab budget (2 minutes per session); real limits are not decided yet.</li>
+  </ul>
+</div>
+
+<div class="mk-grid mk-cs-grid">
+
+<!-- Frame 1: local speech route -->
+<figure class="mk-frame">
+  <figcaption class="mk-caption"><strong>1 · Local speech route</strong><span>Speech is transcribed on this Mac; screen images go to the chosen model.</span></figcaption>
+  <div class="mk-stage mk-cs-stage">
+    <div class="mk-menubar"><span>Ledgerly</span><span>File</span><span>Edit</span><span class="mk-spacer"></span><span class="mk-menu-extra" data-on="true">ApexDriver</span><span>9:41</span></div>
+    <div class="mk-app" aria-hidden="true"><div class="mk-app-bar"></div></div>
+    <div class="mk-cs-dim" aria-hidden="true"></div>
+    <section class="mk-panel" role="dialog" aria-labelledby="f1-title" aria-describedby="f1-lead">
+      <div class="mk-panel-titlebar"><span class="mk-lights" aria-hidden="true"><i></i><i></i><i></i></span>ApexDriver</div>
+      <div class="mk-panel-body">
+        <div class="mk-panel-icon" aria-hidden="true">AD</div>
+        <div class="mk-panel-main">
+          <h3 id="f1-title">Let ApexDriver work in Ledgerly for this session?</h3>
+          <p class="mk-panel-lead" id="f1-lead">Check each line. Nothing starts until you choose.</p>
+          <dl class="mk-terms">
+            <dt>Where</dt><dd>Ledgerly, window "Q3 budget draft" only<small>Not other windows, not other apps.</small></dd>
+            <dt>What it may do</dt><dd>Look and act: click and type in that window<small>You review each action before it happens.</small></dd>
+            <dt>Screen images go to</dt><dd>Gemini (Google), sent over the internet<small>Only pictures of that window.</small></dd>
+            <dt>Your voice goes to</dt><dd>On-device transcription. Audio stays on this Mac.<small>Only the written words go to Gemini.</small></dd>
+            <dt>How long</dt><dd>This session only<small>Ends on Stop, closing the HUD, locking the Mac, or after 2 minutes.</small></dd>
+            <dt>To stop</dt><dd>Press Stop, press <span class="mk-kbd">Esc</span> twice, or say "stop"</dd>
+          </dl>
+        </div>
+      </div>
+      <div class="mk-panel-buttons">
+        <button type="button" class="mk-sysbtn">Don't allow</button>
+        <button type="button" class="mk-sysbtn" data-default="true">Allow for this session</button>
+      </div>
+    </section>
+  </div>
+  <p class="mk-cannot"><strong>Cannot grant this consent:</strong> the Deck launcher, the shortcut, a voice "yes", the model, or text on screen. Only a click or key press on this panel can.</p>
+</figure>
+
+<!-- Frame 2: remote audio route -->
+<figure class="mk-frame">
+  <figcaption class="mk-caption"><strong>2 · Remote audio route</strong><span>Your voice streams to the provider as you speak.</span></figcaption>
+  <div class="mk-stage mk-cs-stage">
+    <div class="mk-menubar"><span>Ledgerly</span><span>File</span><span>Edit</span><span class="mk-spacer"></span><span class="mk-menu-extra" data-on="true">ApexDriver</span><span>9:41</span></div>
+    <div class="mk-app" aria-hidden="true"><div class="mk-app-bar"></div></div>
+    <div class="mk-cs-dim" aria-hidden="true"></div>
+    <section class="mk-panel" role="dialog" aria-labelledby="f2-title" aria-describedby="f2-warn">
+      <div class="mk-panel-titlebar"><span class="mk-lights" aria-hidden="true"><i></i><i></i><i></i></span>ApexDriver</div>
+      <div class="mk-panel-body">
+        <div class="mk-panel-icon" aria-hidden="true">AD</div>
+        <div class="mk-panel-main">
+          <h3 id="f2-title">Let ApexDriver look at Ledgerly and send your voice to OpenAI?</h3>
+          <p class="mk-panel-lead">Check each line. Nothing starts until you choose.</p>
+          <dl class="mk-terms">
+            <dt>Where</dt><dd>Ledgerly, window "Q3 budget draft" only</dd>
+            <dt>What it may do</dt><dd>Look only<small>No clicks, no typing. It can describe and point.</small></dd>
+            <dt>Screen images go to</dt><dd>OpenAI Realtime (OpenAI), over the internet</dd>
+            <dt>Your voice goes to</dt><dd class="mk-changed">OpenAI Realtime (OpenAI), live, as you speak</dd>
+            <dt>How long</dt><dd>This session only<small>Ends on Stop, closing the HUD, locking the Mac, or after 2 minutes.</small></dd>
+            <dt>To stop</dt><dd>Press Stop, press <span class="mk-kbd">Esc</span> twice, or say "stop"<small>"Stop" is heard on this Mac first.</small></dd>
+          </dl>
+          <p class="mk-warn-box" id="f2-warn"><strong>Your words leave this Mac before anything can filter them.</strong> While the mic is on, everything it hears goes to OpenAI, including other people and anything private you say. Mute when you need to.</p>
+        </div>
+      </div>
+      <div class="mk-panel-buttons">
+        <button type="button" class="mk-sysbtn">Don't allow</button>
+        <button type="button" class="mk-sysbtn" data-default="true">Allow for this session</button>
+      </div>
+    </section>
+  </div>
+  <p class="mk-cannot"><strong>Cannot grant this consent:</strong> the Deck launcher, the shortcut, a voice "yes", the model, or text on screen. A spoken "yes" is ignored here, even though the mic route is the subject.</p>
+</figure>
+
+<!-- Frame 3: model changed mid-session -->
+<figure class="mk-frame">
+  <figcaption class="mk-caption"><strong>3 · New destination</strong><span>The model was changed mid-session, so ApexDriver asks again.</span></figcaption>
+  <div class="mk-stage mk-cs-stage">
+    <div class="mk-menubar"><span>Ledgerly</span><span>File</span><span>Edit</span><span class="mk-spacer"></span><span class="mk-menu-extra" data-on="true">ApexDriver · paused</span><span>9:44</span></div>
+    <div class="mk-app" aria-hidden="true"><div class="mk-app-bar"></div></div>
+    <div class="mk-cs-dim" aria-hidden="true"></div>
+    <section class="mk-panel" role="dialog" aria-labelledby="f3-title">
+      <div class="mk-panel-titlebar"><span class="mk-lights" aria-hidden="true"><i></i><i></i><i></i></span>ApexDriver</div>
+      <div class="mk-panel-body">
+        <div class="mk-panel-icon" aria-hidden="true">AD</div>
+        <div class="mk-panel-main">
+          <span class="mk-badge">New destination</span>
+          <h3 id="f3-title">Send this session to a different model?</h3>
+          <p class="mk-panel-lead">Actions are paused. Nothing has been sent to the new model yet.</p>
+          <dl class="mk-terms">
+            <dt>Where</dt><dd>Ledgerly, window "Q3 budget draft" only<small>Unchanged.</small></dd>
+            <dt>What it may do</dt><dd>Look and act, you review each action<small>Unchanged.</small></dd>
+            <dt>Screen images go to</dt><dd class="mk-changed"><s>Gemini (Google)</s> → OpenAI Realtime (OpenAI)</dd>
+            <dt>Your voice goes to</dt><dd class="mk-changed"><s>On-device transcription</s> → OpenAI Realtime, live, as you speak<small>Your words will leave this Mac before anything can filter them.</small></dd>
+            <dt>How long</dt><dd>The rest of this session<small>Ends on Stop, closing the HUD, locking the Mac, or at the same 2-minute limit.</small></dd>
+            <dt>To stop</dt><dd>Press Stop, press <span class="mk-kbd">Esc</span> twice, or say "stop"</dd>
+          </dl>
+          <p class="mk-info-box">Don't allow ends this session. Nothing goes to OpenAI.</p>
+        </div>
+      </div>
+      <div class="mk-panel-buttons">
+        <button type="button" class="mk-sysbtn">Don't allow</button>
+        <button type="button" class="mk-sysbtn" data-default="true">Allow for this session</button>
+      </div>
+    </section>
+  </div>
+  <p class="mk-cannot"><strong>Cannot grant this consent:</strong> the Deck launcher, the shortcut, a voice "yes", the model, or text on screen. The model asking to switch is never the approval; the earlier Allow does not carry over.</p>
+</figure>
+
+<!-- Frame 4: keyboard focus -->
+<figure class="mk-frame">
+  <figcaption class="mk-caption"><strong>4 · Keyboard focus</strong><span>Frame 1 as a keyboard user sees it. Numbers show tab order.</span></figcaption>
+  <div class="mk-stage mk-cs-stage">
+    <div class="mk-menubar"><span>Ledgerly</span><span>File</span><span>Edit</span><span class="mk-spacer"></span><span class="mk-menu-extra" data-on="true">ApexDriver</span><span>9:41</span></div>
+    <div class="mk-app" aria-hidden="true"><div class="mk-app-bar"></div></div>
+    <div class="mk-cs-dim" aria-hidden="true"></div>
+    <section class="mk-panel" role="dialog" aria-labelledby="f4-title">
+      <div class="mk-panel-titlebar"><span class="mk-lights" aria-hidden="true"><i></i><i></i><i></i></span>ApexDriver</div>
+      <div class="mk-panel-body">
+        <div class="mk-panel-icon" aria-hidden="true">AD</div>
+        <div class="mk-panel-main">
+          <h3 id="f4-title">Let ApexDriver work in Ledgerly for this session?</h3>
+          <p class="mk-panel-lead">Check each line. Nothing starts until you choose.</p>
+          <dl class="mk-terms">
+            <dt>Where</dt><dd>Ledgerly, window "Q3 budget draft" only</dd>
+            <dt>What it may do</dt><dd>Look and act, you review each action</dd>
+            <dt>Screen images go to</dt><dd>Gemini (Google), over the internet</dd>
+            <dt>Your voice goes to</dt><dd>On-device transcription. Audio stays on this Mac.</dd>
+            <dt>How long</dt><dd>This session only; ends on Stop, close, lock or 2 minutes</dd>
+            <dt>To stop</dt><dd>Stop, <span class="mk-kbd">Esc</span> twice, or say "stop"</dd>
+          </dl>
+        </div>
+      </div>
+      <div class="mk-panel-buttons">
+        <button type="button" class="mk-sysbtn">Don't allow<span class="mk-tab-no" aria-hidden="true">2</span></button>
+        <button type="button" class="mk-sysbtn mk-focus-ring" data-default="true">Allow for this session<span class="mk-tab-no" aria-hidden="true">1</span></button>
+      </div>
+      <p class="mk-tab-legend">1 has focus when the panel opens; <span class="mk-kbd">Return</span> or <span class="mk-kbd">Space</span> presses it. <span class="mk-kbd">Tab</span> moves to 2. <span class="mk-kbd">Esc</span> once = Don't allow. A key already held down when the panel opens is ignored, so typing in Ledgerly cannot answer it. VoiceOver reads the title, then each line in order.</p>
+    </section>
+  </div>
+  <p class="mk-cannot"><strong>Cannot grant this consent:</strong> the Deck launcher, the shortcut, a voice "yes", the model, or text on screen. The panel does not take keys from the app behind it.</p>
+</figure>
+
+<!-- Frame 5: microphone denied at the system level -->
+<figure class="mk-frame">
+  <figcaption class="mk-caption"><strong>5 · Microphone turned off in macOS</strong><span>No nagging. ApexDriver offers text and names one place to change it.</span></figcaption>
+  <div class="mk-stage mk-cs-stage">
+    <div class="mk-menubar"><span>Ledgerly</span><span>File</span><span>Edit</span><span class="mk-spacer"></span><span class="mk-menu-extra" data-on="true">ApexDriver</span><span>9:41</span></div>
+    <div class="mk-app" aria-hidden="true"><div class="mk-app-bar"></div></div>
+    <div class="mk-cs-dim" aria-hidden="true"></div>
+    <div class="mk-sys-placeholder" role="note"><strong>macOS system permission dialog: not drawn</strong>Placeholder. macOS asked once, earlier, and the answer was "Don't Allow". ApexDriver does not ask macOS again.</div>
+    <section class="mk-panel" role="dialog" aria-labelledby="f5-title">
+      <div class="mk-panel-titlebar"><span class="mk-lights" aria-hidden="true"><i></i><i></i><i></i></span>ApexDriver</div>
+      <div class="mk-panel-body">
+        <div class="mk-panel-icon" aria-hidden="true">AD</div>
+        <div class="mk-panel-main">
+          <h3 id="f5-title">Let ApexDriver work in Ledgerly for this session, by typing?</h3>
+          <p class="mk-panel-lead">The microphone is off for ApexDriver in macOS, so this session uses text mode.</p>
+          <dl class="mk-terms">
+            <dt>Where</dt><dd>Ledgerly, window "Q3 budget draft" only</dd>
+            <dt>What it may do</dt><dd>Look and act, you review each action</dd>
+            <dt>Screen images go to</dt><dd>Gemini (Google), over the internet</dd>
+            <dt>Your voice goes to</dt><dd>Nowhere. The mic is not used.<small>You type your goal in the HUD instead.</small></dd>
+            <dt>How long</dt><dd>This session only<small>Ends on Stop, closing the HUD, locking the Mac, or after 2 minutes.</small></dd>
+            <dt>To stop</dt><dd>Press Stop or press <span class="mk-kbd">Esc</span> twice</dd>
+          </dl>
+          <p class="mk-info-box">To use your voice later, turn on ApexDriver in <span class="mk-path">System Settings › Privacy &amp; Security › Microphone</span>.</p>
+        </div>
+      </div>
+      <div class="mk-panel-buttons">
+        <button type="button" class="mk-sysbtn">Don't allow</button>
+        <button type="button" class="mk-sysbtn" data-default="true">Allow for this session</button>
+      </div>
+    </section>
+  </div>
+  <p class="mk-cannot"><strong>Cannot grant this consent:</strong> the Deck launcher, the shortcut, a voice "yes", the model, or text on screen. Granting the mic in System Settings later does not switch this session to voice; the next session asks again.</p>
+</figure>
+
+</div>
+</body>
+</html>

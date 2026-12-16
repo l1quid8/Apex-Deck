@@ -6,7 +6,7 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 final class Delegate: NSObject, NSApplicationDelegate {
   var item: NSStatusItem!
-  let server = Server()
+  let server = Server(traceSink: ActionTraceFile.sinkIfEnabled())
   var setupPanel: SetupPanel?
   var cursorOverlayItem: NSMenuItem!
   var awayItem: NSMenuItem!
