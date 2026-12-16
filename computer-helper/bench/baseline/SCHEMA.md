@@ -135,6 +135,12 @@ to `$APEX_BASELINE_OUT` when set.
 - `change_seen`: the trace's `change` note. `note`: `none`, `no_visible_change`,
   `change_not_checked` or `front_app_changed`, read from the tool's reply text.
 - A missing time is `null`, never 0.
+- `outside_events`: how many mouse events the fixture received outside every row. A background
+  left click posts an off-screen primer pair first and the fixture sees both, so 2 is normal there.
+- `focus_moved`: present and `true` only when the fixture reported a `focus` event in the trial.
+- `primer` is `primer_down` to `primer_up`. `click_hold` is `pointer_down` n=1 to `pointer_up` n=1.
+- `t8` is written just after the post call returns, so the fixture can log `t9` a fraction of a
+  millisecond earlier. The summarizer allows 2 ms on that one pair before calling it out of order.
 
 | Key | Source | Verification mark |
 |---|---|---|
@@ -176,4 +182,13 @@ out of order, is listed as a defect and left out of the percentiles.
 {"ev":"done","wall_ms":1797400000161,"n":1,"tool":"click"}
 ```
 
-`n` counts requests from 1. No request or response bodies are logged, only sizes.
+`n` counts chat requests from 1. Every line also carries `mono_ms` (`performance.now()`), for
+intervals inside the provider. The first line is `{"ev":"start","delay_ms":N}`. No request or
+response bodies are logged, only sizes.
+
+## 6. Environment record (`environment.mjs --json`)
+
+One object, `{"v":1,"case":"B01",...}`: source commit and distance from the spec snapshot, each
+helper bundle and app with version, embedded commit and signature class, the machine, each
+running helper's permission state, and a `drift` list. Home paths are written with `~`; signer
+names and team IDs are never written.

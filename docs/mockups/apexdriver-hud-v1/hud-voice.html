@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ApexDriver HUD v1 · Voice states</title>
+<link rel="stylesheet" href="mk-hud.css">
+<style>
+  /* Page-only pieces: the notch, a stand-in chart editor and a few HUD helpers. */
+  .mk-notch { position: absolute; top: 0; left: 50%; transform: translateX(-50%); width: 120px; height: 24px; border-radius: 0 0 10px 10px; background: #000; }
+  .mk-menu-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .mk-menu-extra[data-muted="true"] { color: var(--danger); }
+  .mk-menu-extra[data-steer="true"] { color: var(--warn); }
+  .mk-hud-fill { flex: 1; min-width: 0; }
+  .mk-hud-status[data-tone="steer"] { color: var(--warn); flex: 0 1 auto; }
+  .mk-hud-status[data-tone="muted"] { color: var(--danger); }
+  .mk-hud-status[data-tone="quiet"] { color: var(--muted); font-weight: 400; }
+  .mk-hud-label { font-size: 11px; color: var(--muted); white-space: nowrap; }
+  .mk-hud-mic { flex: none; }
+  .mk-hud-spin { flex: none; }
+  .mk-hud-btn .mk-kbd { padding: 0 4px; font-size: 10px; line-height: 1.4; }
+  /* Stand-in chart editor inside .mk-app. Synthetic shapes only. */
+  .mk-chart { position: absolute; left: 22px; right: 160px; top: 52px; height: 110px; display: flex; align-items: flex-end; gap: 10px;
+    border-left: 1px solid #c9c9cf; border-bottom: 1px solid #c9c9cf; padding: 0 10px; }
+  .mk-chart i { flex: 1; border-radius: 3px 3px 0 0; background: #9fb8c9; }
+  .mk-chart i:nth-child(2n) { background: #c7a98a; }
+  .mk-legend { position: absolute; left: 26px; top: 40px; display: flex; gap: 10px; font-size: 10px; color: #555; }
+  .mk-legend span::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 4px; border-radius: 2px; background: #9fb8c9; }
+  .mk-legend span + span::before { background: #c7a98a; }
+  .mk-pop { position: absolute; right: 22px; top: 50px; width: 124px; padding: 4px; border: 1px solid #d0d0d6; border-radius: 8px; background: #fff;
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.18); font-size: 11px; color: #333; }
+  .mk-pop div { position: relative; padding: 3px 8px; border-radius: 5px; }
+  .mk-pop .mk-pop-head { color: #888; font-size: 10px; }
+  .mk-pop .mk-outline { inset: -2px; }
+</style>
+</head>
+<body>
+<h1>ApexDriver HUD v1 · Voice states</h1>
+<p>These frames show the native HUD while the person talks to ApexDriver: ready, listening on each audio route, thinking, acting, steering with a spoken correction, and muted. The HUD is a small native macOS panel at the top centre of the screen, drawn here as a stand-in. Every label, app and goal on this page is made up.</p>
+<nav class="mk-nav" aria-label="Mockup pages">
+  <a href="index.html">Overview</a>
+  <a href="launcher.html">Deck launcher</a>
+  <a href="hud-voice.html" aria-current="page">HUD voice states</a>
+  <a href="hud-other.html">HUD other states</a>
+  <a href="consent.html">Consent</a>
+</nav>
+
+<div class="mk-grid">
+
+  <!-- 1. Ready -->
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>1 · Ready</strong><span>Top centre of the active display, below the menu bar and clear of the notch.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><span>Chart editor</span><span>File</span><span>Edit</span><span class="mk-spacer"></span>
+        <span class="mk-menu-extra" aria-label="ApexDriver menu bar item: ready"><span class="mk-menu-dot"></span>ApexDriver · Ready</span></div>
+      <div class="mk-notch" aria-hidden="true"></div>
+      <div class="mk-app" aria-hidden="true"><div class="mk-app-bar"></div>
+        <div class="mk-legend"><span>Series A</span><span>Series B</span></div>
+        <div class="mk-chart"><i style="height:40%"></i><i style="height:65%"></i><i style="height:52%"></i><i style="height:80%"></i><i style="height:60%"></i></div></div>
+      <div class="mk-hud" data-state="ready" role="region" aria-label="ApexDriver HUD">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" title="Drag to move" aria-hidden="true"></span>
+          <span class="mk-hud-mic" data-mic="off" aria-label="Microphone off"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-model">OpenAI Realtime</span>
+          <span class="mk-hud-target" title="Target app">Chart editor</span>
+          <span class="mk-hud-fill"></span>
+          <button class="mk-hud-btn" type="button" aria-label="Mute microphone" aria-pressed="false">Mute</button>
+          <button class="mk-hud-btn" type="button" aria-label="Type instead (T)">Text <span class="mk-kbd">T</span></button>
+          <button class="mk-hud-btn" type="button" aria-label="Close ApexDriver">✕</button>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-hud-status" data-tone="quiet">Say what to do, or press <span class="mk-kbd">T</span> to type</span>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">Nothing is running yet, so there is no Stop. Drag the dotted handle to move the HUD; it stays inside the visible screen and moves back if a display goes away.</p>
+  </figure>
+
+  <!-- 2a. Listening, local -->
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>2a · Listening, local route</strong><span>Raw audio stays on this Mac.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><span>Chart editor</span><span>File</span><span>Edit</span><span class="mk-spacer"></span>
+        <span class="mk-menu-extra" data-on="true" aria-label="ApexDriver menu bar item: listening"><span class="mk-menu-dot"></span>ApexDriver · Listening</span></div>
+      <div class="mk-notch" aria-hidden="true"></div>
+      <div class="mk-app" aria-hidden="true"><div class="mk-app-bar"></div>
+        <div class="mk-legend"><span>Series A</span><span>Series B</span></div>
+        <div class="mk-chart"><i style="height:40%"></i><i style="height:65%"></i><i style="height:52%"></i><i style="height:80%"></i><i style="height:60%"></i></div></div>
+      <div class="mk-hud" data-state="listening" role="region" aria-label="ApexDriver HUD">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" title="Drag to move" aria-hidden="true"></span>
+          <span class="mk-hud-mic" data-mic="live" aria-label="Microphone live"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-model">Local model</span>
+          <span class="mk-hud-target" title="Target app">Chart editor</span>
+          <span class="mk-hud-fill"></span>
+          <button class="mk-hud-btn" type="button" aria-label="Mute microphone" aria-pressed="false">Mute</button>
+          <button class="mk-hud-btn" type="button" aria-label="Type instead (T)">Text</button>
+          <button class="mk-hud-stop" type="button" aria-label="Stop the session">Stop</button>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-hud-words" data-provisional="true">move the legend over to the left side of the</span>
+          <span class="mk-hud-route" data-route="local">On-device transcription</span>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">Your words appear grey while they are still being heard. Say "stop" or press Stop or <span class="mk-kbd">Esc</span> <span class="mk-kbd">Esc</span> at any time; nothing is sent to the cloud on this route.</p>
+  </figure>
+
+  <!-- 2b. Listening, remote -->
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>2b · Listening, remote route</strong><span>The route label names who receives the audio.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><span>Chart editor</span><span>File</span><span>Edit</span><span class="mk-spacer"></span>
+        <span class="mk-menu-extra" data-on="true" aria-label="ApexDriver menu bar item: listening, audio sent to OpenAI Realtime"><span class="mk-menu-dot"></span>ApexDriver · Listening</span></div>
+      <div class="mk-notch" aria-hidden="true"></div>
+      <div class="mk-app" aria-hidden="true"><div class="mk-app-bar"></div>
+        <div class="mk-legend"><span>Series A</span><span>Series B</span></div>
+        <div class="mk-chart"><i style="height:40%"></i><i style="height:65%"></i><i style="height:52%"></i><i style="height:80%"></i><i style="height:60%"></i></div></div>
+      <div class="mk-hud" data-state="listening" role="region" aria-label="ApexDriver HUD">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" title="Drag to move" aria-hidden="true"></span>
+          <span class="mk-hud-mic" data-mic="live" aria-label="Microphone live"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-model">OpenAI Realtime</span>
+          <span class="mk-hud-target" title="Target app">Chart editor</span>
+          <span class="mk-hud-fill"></span>
+          <button class="mk-hud-btn" type="button" aria-label="Mute microphone" aria-pressed="false">Mute</button>
+          <button class="mk-hud-btn" type="button" aria-label="Type instead (T)">Text</button>
+          <button class="mk-hud-stop" type="button" aria-label="Stop the session">Stop</button>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-hud-words" data-provisional="true">move the legend over to the left side of the</span>
+          <span class="mk-hud-route" data-route="remote">Audio goes to OpenAI Realtime</span>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">Your voice leaves this Mac for the named service while you are unmuted. "Stop" is still heard on this Mac first, so it works without waiting for the service.</p>
+  </figure>
+
+  <!-- 3. Thinking -->
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>3 · Thinking</strong><span>One local status line; the mic keeps listening.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><span>Chart editor</span><span>File</span><span>Edit</span><span class="mk-spacer"></span>
+        <span class="mk-menu-extra" data-on="true" aria-label="ApexDriver menu bar item: thinking"><span class="mk-menu-dot"></span>ApexDriver · Thinking</span></div>
+      <div class="mk-notch" aria-hidden="true"></div>
+      <div class="mk-app" aria-hidden="true"><div class="mk-app-bar"></div>
+        <div class="mk-legend"><span>Series A</span><span>Series B</span></div>
+        <div class="mk-chart"><i style="height:40%"></i><i style="height:65%"></i><i style="height:52%"></i><i style="height:80%"></i><i style="height:60%"></i></div></div>
+      <div class="mk-hud" data-state="thinking" role="region" aria-label="ApexDriver HUD">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" title="Drag to move" aria-hidden="true"></span>
+          <span class="mk-hud-mic" data-mic="live" aria-label="Microphone live"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-model">OpenAI Realtime</span>
+          <span class="mk-hud-target" title="Target app">Chart editor</span>
+          <span class="mk-hud-fill"></span>
+          <button class="mk-hud-btn" type="button" aria-label="Mute microphone" aria-pressed="false">Mute</button>
+          <button class="mk-hud-btn" type="button" aria-label="Type instead (T)">Text</button>
+          <button class="mk-hud-stop" type="button" aria-label="Stop the session">Stop</button>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-hud-spin" aria-hidden="true"></span>
+          <span class="mk-hud-status" role="status">Thinking…</span>
+          <span class="mk-hud-route" data-route="remote">Audio goes to OpenAI Realtime</span>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">Start talking to change the goal; actions pause the moment you speak. The HUD never reads out the model's reasoning.</p>
+  </figure>
+
+  <!-- 4. Acting -->
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>4 · Acting</strong><span>Visual feedback only: no speech output, no sounds.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><span>Chart editor</span><span>File</span><span>Edit</span><span class="mk-spacer"></span>
+        <span class="mk-menu-extra" data-on="true" aria-label="ApexDriver menu bar item: acting"><span class="mk-menu-dot"></span>ApexDriver · Acting</span></div>
+      <div class="mk-notch" aria-hidden="true"></div>
+      <div class="mk-app" aria-hidden="true"><div class="mk-app-bar"></div>
+        <div class="mk-legend"><span>Series A</span><span>Series B</span></div>
+        <div class="mk-chart"><i style="height:40%"></i><i style="height:65%"></i><i style="height:52%"></i><i style="height:80%"></i><i style="height:60%"></i></div>
+        <div class="mk-pop"><div class="mk-pop-head">Legend</div><div>None</div><div>Left<span class="mk-outline"></span></div><div>Right</div></div></div>
+      <div class="mk-hud" data-state="acting" role="region" aria-label="ApexDriver HUD">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" title="Drag to move" aria-hidden="true"></span>
+          <span class="mk-hud-mic" data-mic="live" aria-label="Microphone live"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-model">OpenAI Realtime</span>
+          <span class="mk-hud-target" title="Target app">Chart editor</span>
+          <span class="mk-hud-fill"></span>
+          <button class="mk-hud-btn" type="button" aria-label="Mute microphone" aria-pressed="false">Mute</button>
+          <button class="mk-hud-btn" type="button" aria-label="Type instead (T)">Text</button>
+          <button class="mk-hud-stop" type="button" aria-label="Stop the session">Stop</button>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-hud-status" role="status">Clicking Legend ▸ Left</span>
+          <span class="mk-hud-route" data-route="remote">Audio goes to OpenAI Realtime</span>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">The teal outline marks the one item about to be clicked. Moving your mouse or pressing a key takes control back at once; <span class="mk-kbd">Esc</span> <span class="mk-kbd">Esc</span> ends the session.</p>
+  </figure>
+
+  <!-- 5a. Steering, provisional -->
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>5a · Steering</strong><span>Shown the instant you start speaking; the words replace themselves as you talk.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><span>Chart editor</span><span>File</span><span>Edit</span><span class="mk-spacer"></span>
+        <span class="mk-menu-extra" data-steer="true" aria-label="ApexDriver menu bar item: actions paused"><span class="mk-menu-dot"></span>ApexDriver · Paused</span></div>
+      <div class="mk-notch" aria-hidden="true"></div>
+      <div class="mk-app" aria-hidden="true"><div class="mk-app-bar"></div>
+        <div class="mk-legend"><span>Series A</span><span>Series B</span></div>
+        <div class="mk-chart"><i style="height:40%"></i><i style="height:65%"></i><i style="height:52%"></i><i style="height:80%"></i><i style="height:60%"></i></div></div>
+      <div class="mk-hud" data-state="steering" role="region" aria-label="ApexDriver HUD">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" title="Drag to move" aria-hidden="true"></span>
+          <span class="mk-hud-mic" data-mic="live" aria-label="Microphone live"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-model">OpenAI Realtime</span>
+          <span class="mk-hud-target" title="Target app">Chart editor</span>
+          <span class="mk-hud-fill"></span>
+          <button class="mk-hud-btn" type="button" aria-label="Mute microphone" aria-pressed="false">Mute</button>
+          <button class="mk-hud-btn" type="button" aria-label="Type instead (T)">Text</button>
+          <button class="mk-hud-stop" type="button" aria-label="Stop the session">Stop</button>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-hud-status" data-tone="steer" role="status">Listening · Actions paused</span>
+          <span class="mk-hud-fill"></span>
+          <span class="mk-hud-route" data-route="remote">Audio goes to OpenAI Realtime</span>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-hud-words" data-provisional="true" aria-live="polite">actually, put the legend on the right</span>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">The click that was about to happen is cancelled and nothing new runs until you finish. Speech can steer or stop. It cannot approve an action.</p>
+  </figure>
+
+  <!-- 5b. Steering, after the final -->
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>5b · Steering, after the final</strong><span>The revised goal replaces the old one; the screen is checked again first.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><span>Chart editor</span><span>File</span><span>Edit</span><span class="mk-spacer"></span>
+        <span class="mk-menu-extra" data-on="true" aria-label="ApexDriver menu bar item: thinking"><span class="mk-menu-dot"></span>ApexDriver · Thinking</span></div>
+      <div class="mk-notch" aria-hidden="true"></div>
+      <div class="mk-app" aria-hidden="true"><div class="mk-app-bar"></div>
+        <div class="mk-legend"><span>Series A</span><span>Series B</span></div>
+        <div class="mk-chart"><i style="height:40%"></i><i style="height:65%"></i><i style="height:52%"></i><i style="height:80%"></i><i style="height:60%"></i></div></div>
+      <div class="mk-hud" data-state="steering" role="region" aria-label="ApexDriver HUD">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" title="Drag to move" aria-hidden="true"></span>
+          <span class="mk-hud-mic" data-mic="live" aria-label="Microphone live"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-model">OpenAI Realtime</span>
+          <span class="mk-hud-target" title="Target app">Chart editor</span>
+          <span class="mk-hud-fill"></span>
+          <button class="mk-hud-btn" type="button" aria-label="Mute microphone" aria-pressed="false">Mute</button>
+          <button class="mk-hud-btn" type="button" aria-label="Type instead (T)">Text</button>
+          <button class="mk-hud-stop" type="button" aria-label="Stop the session">Stop</button>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-hud-spin" aria-hidden="true"></span>
+          <span class="mk-hud-status" role="status">Goal updated · Looking at the chart again</span>
+          <span class="mk-hud-route" data-route="remote">Audio goes to OpenAI Realtime</span>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-hud-label">New goal</span>
+          <span class="mk-hud-words" data-provisional="false">Put the chart legend on the right</span>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">Only a move to the right can be proposed now. If the correction had pointed at a different app or window, ApexDriver would pause and ask for consent again.</p>
+  </figure>
+
+  <!-- 6a. Muted -->
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>6a · Muted</strong><span>Work on the goal already given keeps going.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><span>Chart editor</span><span>File</span><span>Edit</span><span class="mk-spacer"></span>
+        <span class="mk-menu-extra" data-muted="true" aria-label="ApexDriver menu bar item: mic muted"><span class="mk-menu-dot"></span>ApexDriver · Muted</span></div>
+      <div class="mk-notch" aria-hidden="true"></div>
+      <div class="mk-app" aria-hidden="true"><div class="mk-app-bar"></div>
+        <div class="mk-legend"><span>Series A</span><span>Series B</span></div>
+        <div class="mk-chart"><i style="height:40%"></i><i style="height:65%"></i><i style="height:52%"></i><i style="height:80%"></i><i style="height:60%"></i></div></div>
+      <div class="mk-hud" data-state="muted" role="region" aria-label="ApexDriver HUD">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" title="Drag to move" aria-hidden="true"></span>
+          <span class="mk-hud-mic" data-mic="muted" aria-label="Microphone muted"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-model">OpenAI Realtime</span>
+          <span class="mk-hud-target" title="Target app">Chart editor</span>
+          <span class="mk-hud-fill"></span>
+          <button class="mk-hud-btn" type="button" aria-label="Mute microphone" aria-pressed="true">Muted</button>
+          <button class="mk-hud-btn" type="button" aria-label="Type instead (T)">Text</button>
+          <button class="mk-hud-stop" type="button" aria-label="Stop the session">Stop</button>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-hud-status" data-tone="muted" role="status">Mic muted · Use Stop or Esc.</span>
+          <span class="mk-hud-route">No audio leaves the Mac</span>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">While muted, saying "stop" does nothing, so use the Stop button or <span class="mk-kbd">Esc</span>. Unmuting starts fresh; nothing said while muted is kept or sent.</p>
+  </figure>
+
+  <!-- 6b. Muted with a held correction -->
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>6b · Muted, correction held</strong><span>A correction you had not finished waits for you.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><span>Chart editor</span><span>File</span><span>Edit</span><span class="mk-spacer"></span>
+        <span class="mk-menu-extra" data-muted="true" aria-label="ApexDriver menu bar item: mic muted, correction held"><span class="mk-menu-dot"></span>ApexDriver · Held</span></div>
+      <div class="mk-notch" aria-hidden="true"></div>
+      <div class="mk-app" aria-hidden="true"><div class="mk-app-bar"></div>
+        <div class="mk-legend"><span>Series A</span><span>Series B</span></div>
+        <div class="mk-chart"><i style="height:40%"></i><i style="height:65%"></i><i style="height:52%"></i><i style="height:80%"></i><i style="height:60%"></i></div></div>
+      <div class="mk-hud" data-state="muted" role="region" aria-label="ApexDriver HUD">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" title="Drag to move" aria-hidden="true"></span>
+          <span class="mk-hud-mic" data-mic="muted" aria-label="Microphone muted"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-model">OpenAI Realtime</span>
+          <span class="mk-hud-target" title="Target app">Chart editor</span>
+          <span class="mk-hud-fill"></span>
+          <button class="mk-hud-btn" type="button" aria-label="Mute microphone" aria-pressed="true">Muted</button>
+          <button class="mk-hud-btn" type="button" aria-label="Type instead (T)">Text</button>
+          <button class="mk-hud-stop" type="button" aria-label="Stop the session">Stop</button>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-hud-status" data-tone="muted" role="status">Correction held · Unmute or discard</span>
+          <button class="mk-hud-btn" type="button" aria-label="Discard the held correction">Discard</button>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-hud-label">Held</span>
+          <span class="mk-hud-words" data-provisional="true">actually, put the legend on the right</span>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">Actions stay paused until you unmute and finish the correction or discard it. A held correction never runs on its own.</p>
+  </figure>
+
+</div>
+</body>
+</html>

@@ -359,4 +359,172 @@ final class ActionCheckTests: XCTestCase {
       strayFront: stray, background: true)
     XCTAssertTrue(text.contains("front_app_changed: TextEdit came to the front during this typing"), text)
   }
+
+  // PR 0: Server.checked wraps every ActionCheck.run closure in ActionTrace.span. These run the same
+  // scenario with and without a trace and require that exactly the same work happens, in the same order.
+
+  /// What one run did: every closure call in order, each wait asked for, and what came back.
+  struct SpanOutcome {
+    var log = [String](); var waits = [Double]()
+    var before: ActionView?; var after: ActionView?; var stray: ActionView?; var error: String?
+  }
+  /// `ActionCheck.run` with each closure wrapped the way Server.checked wraps it, around a fake
+  /// clock that only `wait` advances. `views(i)` is the i-th observation (0 is the baseline).
+  func spanRun(_ trace: ActionTrace?, views: (Int) -> ActionView, validate: () throws -> Void = {},
+    prepare: () throws -> Void = {}, act: () throws -> Void = {}) -> SpanOutcome {
+    var out = SpanOutcome(), clock = 0.0, observed = 0
+    var observes = ActionTrace.Counter(), waits = ActionTrace.Counter()
+    do {
+      let (before, after, stray) = try ActionCheck.run(targetPID: 7,
+        validate: { try ActionTrace.span(trace, .validate) { out.log.append("validate"); try validate() } },
+        focus: { ActionTrace.span(trace, .focus) { out.log.append("focus") } },
+        prepare: { try ActionTrace.span(trace, .prepare) { out.log.append("prepare"); try prepare() } },
+        observe: {
+          ActionTrace.span(trace, .observe, n: observes.next()) {
+            out.log.append("observe \(observed)"); defer { observed += 1 }; return views(observed)
+          }
+        },
+        act: { try ActionTrace.span(trace, .act) { out.log.append("act"); try act() } },
+        wait: { seconds in
+          ActionTrace.span(trace, .wait, n: waits.next(), ms: Int((seconds * 1000).rounded())) {
+            out.log.append("wait \(seconds)"); out.waits.append(seconds); clock += seconds
+          }
+        },
+        now: { out.log.append("now"); return clock },
+        recover: { original in
+          ActionTrace.span(trace, .restore) { out.log.append(original == nil ? "recover nil" : "recover front") }
+        })
+      out.before = before; out.after = after; out.stray = stray
+    } catch {
+      out.error = (error as? Refusal)?.code ?? "\(error)"
+    }
+    return out
+  }
+  /// A trace whose own clock counts its reads and touches nothing else.
+  func countingTrace() -> (ActionTrace, () -> Int) {
+    var reads = 0
+    let trace = ActionTrace(tool: "click", now: { reads += 1; return Double(reads) })
+    return (trace, { reads })
+  }
+  func assertSameRun(_ plain: SpanOutcome, _ traced: SpanOutcome, file: StaticString = #filePath, line: UInt = #line) {
+    XCTAssertEqual(plain.log, traced.log, "closure calls", file: file, line: line)
+    XCTAssertEqual(plain.waits, traced.waits, "wait durations", file: file, line: line)
+    XCTAssertEqual(plain.before, traced.before, "before", file: file, line: line)
+    XCTAssertEqual(plain.after, traced.after, "after", file: file, line: line)
+    XCTAssertEqual(plain.stray, traced.stray, "strayFront", file: file, line: line)
+    XCTAssertEqual(plain.error, traced.error, "error", file: file, line: line)
+  }
+  /// Every start has a matching end (same phase and n) before the next start, observe and wait
+  /// count 0, 1, 2…, wait ms are 250 then 200s, the starts follow the closure log, and the trace
+  /// clock was read once per mark and nowhere else.
+  func assertWellFormed(_ trace: ActionTrace, reads: Int, log: [String], file: StaticString = #filePath, line: UInt = #line) {
+    let marks = trace.marks
+    XCTAssertEqual(reads, marks.count, "one trace clock read per mark", file: file, line: line)
+    XCTAssertEqual(marks.map(\.t), (0..<marks.count).map { Double($0 + 1) }, "marks in clock order", file: file, line: line)
+    var open: TraceMark?
+    for mark in marks {
+      switch mark.edge {
+      case .start:
+        XCTAssertNil(open, "\(mark.phase) started inside \(open.map { "\($0.phase)" } ?? "")", file: file, line: line)
+        open = mark
+      case .end:
+        XCTAssertEqual(open?.phase, mark.phase, "end matches start", file: file, line: line)
+        XCTAssertEqual(open?.n, mark.n, "end n matches start n", file: file, line: line)
+        XCTAssertNil(mark.ms, "ms is only on the start", file: file, line: line)
+        open = nil
+      case .point:
+        XCTFail("ActionCheck.run wrapping writes no point marks", file: file, line: line)
+      }
+    }
+    XCTAssertNil(open, "every start has an end", file: file, line: line)
+    let starts = marks.filter { $0.edge == .start }
+    let observeN = starts.filter { $0.phase == .observe }.map(\.n)
+    XCTAssertEqual(observeN, (0..<observeN.count).map { Optional($0) }, "observe n", file: file, line: line)
+    let waitStarts = starts.filter { $0.phase == .wait }
+    XCTAssertEqual(waitStarts.map(\.n), (0..<waitStarts.count).map { Optional($0) }, "wait n", file: file, line: line)
+    XCTAssertEqual(waitStarts.map(\.ms), waitStarts.indices.map { Optional($0 == 0 ? 250 : 200) }, "wait ms", file: file, line: line)
+    XCTAssertTrue(starts.allSatisfy { $0.phase == .wait || $0.ms == nil }, "ms only on waits", file: file, line: line)
+    // The fake action clock (`now`) is not wrapped; everything else maps one-to-one onto a span.
+    let phases: [String: TracePhase] = ["validate": .validate, "focus": .focus, "prepare": .prepare, "observe": .observe,
+      "act": .act, "wait": .wait, "recover": .restore]
+    let expected = log.compactMap { phases[String($0.split(separator: " ")[0])] }
+    XCTAssertEqual(starts.map(\.phase.rawValue), expected.map(\.rawValue), "one span per closure call, in order", file: file, line: line)
+  }
+  /// Runs a scenario plain and traced, requires both to match, and returns the traced one.
+  func compareTraced(views: (Int) -> ActionView, validate: () throws -> Void = {}, prepare: () throws -> Void = {},
+    act: () throws -> Void = {}, file: StaticString = #filePath, line: UInt = #line) -> SpanOutcome {
+    let plain = spanRun(nil, views: views, validate: validate, prepare: prepare, act: act)
+    let (trace, reads) = countingTrace()
+    let traced = spanRun(trace, views: views, validate: validate, prepare: prepare, act: act)
+    assertSameRun(plain, traced, file: file, line: line)
+    assertWellFormed(trace, reads: reads(), log: traced.log, file: file, line: line)
+    return traced
+  }
+  func spanView(_ value: Int, pixels: [UInt8]? = [UInt8](repeating: 40, count: 96 * 60)) -> ActionView {
+    ActionView(frontPID: 7, frontName: "TextEdit", windowID: 3, windowTitle: "Doc", windowCount: 1, focusedElement: 11,
+      focusedRole: "AXTextField", focusedValue: value, pixels: pixels)
+  }
+
+  func testTracedRunMatchesWhenChangeIsSeenFirst() {
+    let run = compareTraced(views: { spanView($0 == 0 ? 1 : 2) })
+    XCTAssertEqual(run.log, ["validate", "focus", "prepare", "observe 0", "act", "now", "wait 0.25", "observe 1"])
+    XCTAssertEqual(run.waits, [0.25])
+    XCTAssertEqual(run.after?.focusedValue, 2)
+    XCTAssertNil(run.stray); XCTAssertNil(run.error)
+  }
+  func testTracedRunMatchesWhenChangeAppearsOnThirdPoll() {
+    // observe 1 follows the fixed wait; polls are observes 2, 3 and 4.
+    let run = compareTraced(views: { spanView($0 >= 4 ? 2 : 1) })
+    XCTAssertEqual(run.log, ["validate", "focus", "prepare", "observe 0", "act", "now", "wait 0.25", "observe 1",
+      "now", "wait 0.2", "observe 2", "now", "wait 0.2", "observe 3", "now", "wait 0.2", "observe 4"])
+    XCTAssertEqual(run.waits, [0.25, 0.2, 0.2, 0.2])
+    XCTAssertEqual(run.after?.focusedValue, 2)
+  }
+  func testTracedRunMatchesWhenNothingEverChanges() {
+    // until = 1. Fake clock after each wait: 0.25, 0.45, 0.65, 0.85, 1.05; the loop checks now() < 1
+    // before each poll, so four polls run and the check at 1.05 ends it.
+    let run = compareTraced(views: { _ in spanView(1) })
+    XCTAssertEqual(run.waits, [0.25, 0.2, 0.2, 0.2, 0.2])
+    XCTAssertEqual(run.log, ["validate", "focus", "prepare", "observe 0", "act", "now", "wait 0.25", "observe 1",
+      "now", "wait 0.2", "observe 2", "now", "wait 0.2", "observe 3", "now", "wait 0.2", "observe 4",
+      "now", "wait 0.2", "observe 5", "now"])
+    XCTAssertEqual(run.before, run.after)
+    XCTAssertEqual(ActionCheck.changed(run.before!, run.after!), false)
+  }
+  func testTracedRunMatchesWhenChangeCannotBeChecked() {
+    // No thumbnails and the same accessibility view: changed is nil, so no polling.
+    let run = compareTraced(views: { _ in spanView(1, pixels: nil) })
+    XCTAssertEqual(run.log, ["validate", "focus", "prepare", "observe 0", "act", "now", "wait 0.25", "observe 1"])
+    XCTAssertEqual(run.waits, [0.25])
+    XCTAssertNil(ActionCheck.changed(run.before!, run.after!))
+  }
+  func testTracedRunMatchesWhenValidateThrows() {
+    let run = compareTraced(views: { _ in spanView(1) }, validate: { throw Refusal("unsupported_key") })
+    XCTAssertEqual(run.log, ["validate"])
+    XCTAssertEqual(run.waits, [])
+    XCTAssertEqual(run.error, "unsupported_key")
+    XCTAssertNil(run.before)
+  }
+  func testTracedRunMatchesWhenPrepareOrActThrows() {
+    let prepared = compareTraced(views: { _ in spanView(1) }, prepare: { throw Refusal("prepare_failed_example") })
+    XCTAssertEqual(prepared.log, ["validate", "focus", "prepare", "recover nil"])
+    XCTAssertEqual(prepared.error, "prepare_failed_example")
+    let acted = compareTraced(views: { _ in spanView(1) }, act: { throw Refusal("typing_failed_example") })
+    XCTAssertEqual(acted.log, ["validate", "focus", "prepare", "observe 0", "act", "recover nil"])
+    XCTAssertEqual(acted.error, "typing_failed_example")
+    XCTAssertEqual(prepared.waits + acted.waits, [])
+  }
+  func testSpanWithoutTraceOnlyRunsBody() {
+    var runs = 0, reads = 0
+    let clock: () -> Double = { reads += 1; return 0 }  // would be a trace's clock; nil path has no trace
+    XCTAssertEqual(ActionTrace.span(nil, .act) { runs += 1; return 5 }, 5)
+    XCTAssertEqual(runs, 1)
+    XCTAssertThrowsError(try ActionTrace.span(nil, .act) { runs += 1; throw Refusal("act_failed_example") }) {
+      XCTAssertEqual(($0 as? Refusal)?.code, "act_failed_example")
+    }
+    XCTAssertEqual(runs, 2, "a throwing body runs once")
+    _ = spanRun(nil, views: { _ in spanView(1) })
+    XCTAssertEqual(reads, 0, "no trace clock is read without a trace")
+    _ = clock
+  }
 }

@@ -120,7 +120,8 @@ public final class ActionTrace {
   public func finish(_ outcome: TraceOutcome, code: String? = nil) {
     lock.lock(); defer { lock.unlock() }
     guard result == nil else { return }
-    result = (outcome, code.map(Self.token))
+    // SCHEMA.md: `code` is absent when ok.
+    result = (outcome, outcome == .ok ? nil : code.map(Self.token))
   }
 
   public var marks: [TraceMark] { lock.lock(); defer { lock.unlock() }; return stored }
@@ -160,6 +161,9 @@ public final class ActionTrace {
       }]
     if let code = result?.code { object["code"] = code }
     if !notes.isEmpty { object["notes"] = Dictionary(uniqueKeysWithValues: notes.map { ($0.key.rawValue, $0.value) }) }
+    // A NaN or infinite `t` (only possible from an injected clock) makes JSONSerialization raise an
+    // Objective-C exception that `try?` cannot catch, so check first.
+    guard JSONSerialization.isValidJSONObject(object) else { return Data("{}".utf8) }
     return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
   }
 }

@@ -139,11 +139,13 @@ final class Input {
   let ax: Accessibility
   let latch: Latch
   let fullAccess: Bool
+  let trace: ActionTrace?
   private let source = CGEventSource(stateID: .privateState)
-  init(ax: Accessibility, latch: Latch, fullAccess: Bool) {
+  init(ax: Accessibility, latch: Latch, fullAccess: Bool, trace: ActionTrace? = nil) {
     self.ax = ax
     self.latch = latch
     self.fullAccess = fullAccess
+    self.trace = trace
   }
 
   static let backgroundUnavailable = "background_input_unavailable; this Mac's SkyLight input functions didn't load. Pass foreground: true to use the real pointer and keyboard"
@@ -238,7 +240,7 @@ final class Input {
     ][button] else { throw Refusal("invalid_arguments") }
     try InputRequest.click(button: button, count: count)
     try validPoint(point, target)
-    try prepare(target, id: id, points: [point], mode: mode)
+    try ActionTrace.span(trace, .inputPrepare) { try prepare(target, id: id, points: [point], mode: mode) }
     CursorOverlayIntegration.show(at: point, pid: target.app.processIdentifier, label: "Click", action: .point)
     latch.beginAction(id)
     defer { latch.endAction(id) }
@@ -262,11 +264,22 @@ final class Input {
           gestureID: gestureID, phase: step.phase, clickState: step.clickState,
           buttonNumber: step.buttonNumber, subtype: step.subtype)
         try postBackground(ev, pid: pid, attachAuth: false)
+        if let trace {
+          // Primer marks stay separate so the real button down isn't read ~116 ms early.
+          switch step.kind {
+          case .move: trace.mark(.move)
+          case .primerDown: trace.mark(.primerDown)
+          case .primerUp: trace.mark(.primerUp)
+          case .down: trace.mark(.pointerDown, n: Int(step.clickState))
+          case .up: trace.mark(.pointerUp, n: Int(step.clickState))
+          }
+        }
         if step.delayAfterSeconds > 0 { pause(step.delayAfterSeconds) }
       }
       return
     }
     try postGlobal(mouseEvent(.mouseMoved, point, .left))
+    trace?.mark(.move)
     pause(0.02)
     for i in 1...count {
       try latch.check(id)
@@ -274,8 +287,10 @@ final class Input {
       d?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
       u?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
       try postGlobal(d)
+      trace?.mark(.pointerDown, n: i)
       pause(0.03)
       try postGlobal(u)
+      trace?.mark(.pointerUp, n: i)
       if i < count { pause(0.06) }
     }
   }

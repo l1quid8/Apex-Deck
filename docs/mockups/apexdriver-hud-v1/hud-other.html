@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ApexDriver HUD v1 · Text, confirmation, minimized, ended</title>
+<link rel="stylesheet" href="mk-hud.css">
+<style>
+  /* Page-only helpers for this file. Everything else comes from mk-hud.css. */
+  .mk-menu-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; }
+  .mk-menu-extra[data-on="false"] { color: rgba(255, 255, 255, 0.6); }
+  .mk-menu-time { color: rgba(255, 255, 255, 0.7); }
+  /* Stand-in rows inside the app window. */
+  .mk-app-body { position: relative; padding: 10px 14px; }
+  .mk-app-line { height: 18px; margin: 0 0 6px; border-radius: 4px; background: #e2e2e6; }
+  .mk-app-line:nth-child(2n) { background: #ececef; }
+  /* A drawn caret after the typed words (an unfocused input shows none). */
+  .mk-field { position: relative; flex: 1; min-width: 0; display: flex; }
+  .mk-field .mk-hud-input { width: 100%; }
+  .mk-mirror { position: absolute; left: 9px; top: 0; line-height: 26px; color: transparent; white-space: pre; pointer-events: none; }
+  .mk-caret { display: inline-block; width: 1.5px; height: 15px; margin-left: 1px; vertical-align: -3px; background: var(--accent); animation: mk-blink 1s steps(1) infinite; }
+  @keyframes mk-blink { 50% { opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .mk-caret { animation: none; } }
+  /* Static stand-in for :focus-visible, so the screenshot shows the keyboard focus ring. */
+  .mk-focus-ring { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .mk-hud-input:not(.mk-focus-ring) { border-color: var(--mk-hud-line); }
+  .mk-hud-mic[data-mic="off"] + .mk-hud-route { color: var(--muted); }
+  .mk-confirm-text { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mk-expired { flex: 1; min-width: 0; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-decoration: line-through; text-decoration-color: rgba(255,255,255,0.35); }
+  .mk-expired-tag { font-size: 11px; color: var(--warn); white-space: nowrap; }
+  .mk-hud-recap { flex: 1; min-width: 0; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mk-hud[data-state="takeover"] { border-color: var(--warn); }
+  /* Menu-bar dropdown for the minimized frame: state plus a reachable Stop. */
+  .mk-menu-drop { position: absolute; top: 26px; right: 54px; width: 250px; padding: 6px; border: 1px solid var(--mk-hud-line); border-radius: 10px;
+    background: var(--mk-hud-bg); box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5); font-size: 12px; z-index: 2; }
+  .mk-menu-drop p { margin: 2px 6px 6px; color: var(--muted); font-size: 11px; }
+  .mk-menu-drop strong { display: block; margin: 2px 6px 0; font-size: 12px; font-weight: 600; color: var(--text); }
+  .mk-menu-drop .mk-menu-actions { display: flex; gap: 6px; }
+  .mk-menu-drop .mk-menu-actions > * { flex: 1; white-space: nowrap; }
+  .mk-hud-pill-at-top { top: 34px; left: 32%; }
+  /* HUD-over-target frame: the app sits higher so the target lies where the HUD was. */
+  .mk-app-high { top: 30px; }
+  .mk-ghost { position: absolute; top: 34px; left: 50%; transform: translateX(-50%); width: 380px; height: 46px; border: 1.5px dashed rgba(128, 206, 202, 0.55);
+    border-radius: 16px; font-size: 10px; color: #4d6463; background: rgba(128, 206, 202, 0.06); }
+  .mk-ghost span { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); }
+  .mk-fake-btn { position: absolute; display: flex; align-items: center; justify-content: center; border-radius: 5px; background: #d4d4da; color: #222; font-size: 11px; font-weight: 600; }
+  .mk-hud-aside { top: auto; bottom: 14px; left: 14px; transform: none; min-width: 0; }
+  .mk-moved { position: absolute; color: var(--accent); }
+  .mk-cursor { position: absolute; width: 16px; height: 22px; }
+</style>
+</head>
+<body>
+<h1>ApexDriver HUD v1 · Text, confirmation, minimized, ended</h1>
+<p>These are the non-voice states of the ApexDriver HUD. The real HUD is a small native macOS panel at the top centre of the screen, not a Deck web view, so these frames are a designed stand-in. Every name, app and number here is made up.</p>
+<nav class="mk-nav" aria-label="Mockup pages">
+  <a href="index.html">Overview</a>
+  <a href="launcher.html">Deck launcher</a>
+  <a href="hud-voice.html">HUD · voice states</a>
+  <a href="hud-other.html" aria-current="page">HUD · other states</a>
+  <a href="consent.html">Consent</a>
+</nav>
+
+<div class="mk-grid">
+
+  <!-- 1a. Text -->
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>Text</strong><span>Typing pauses everything; the mic is gated.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><strong>Sheets</strong><span>File</span><span>Edit</span><span class="mk-spacer"></span>
+        <span class="mk-menu-extra" data-on="true"><span class="mk-menu-dot"></span>ApexDriver · Typing</span><span class="mk-menu-time">Wed 10:42</span></div>
+      <div class="mk-app"><div class="mk-app-bar"></div><div class="mk-app-body"><div class="mk-app-line"></div><div class="mk-app-line"></div><div class="mk-app-line"></div></div></div>
+      <div class="mk-hud" data-state="text" role="dialog" aria-label="ApexDriver, typing">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" aria-hidden="true"></span>
+          <span class="mk-hud-model">Model A</span>
+          <span class="mk-hud-target">Inventory</span>
+          <span class="mk-hud-status">Typing · Actions paused</span>
+          <span class="mk-hud-mic" data-mic="off" role="img" aria-label="Mic gated while typing"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-route">Mic gated</span>
+          <button class="mk-hud-stop" type="button">Stop</button>
+        </div>
+        <div class="mk-hud-row">
+          <label class="mk-field"><span class="mk-mirror" aria-hidden="true">Only fill the Qty column<span class="mk-caret"></span></span>
+            <input class="mk-hud-input" type="text" value="Only fill the Qty column" aria-label="Instruction for ApexDriver"></label>
+          <button class="mk-hud-btn" type="button" data-primary="true">Commit</button>
+          <button class="mk-hud-btn" type="button">Discard</button>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">While you edit, nothing is sent or clicked and the mic is gated. The HUD takes key focus only because you chose to type, your words never go to the app behind it, and your previous mute setting comes back when you commit or discard.</p>
+  </figure>
+
+  <!-- 1b. Text, keyboard focus -->
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>Text · keyboard focus</strong><span>Reached with the text shortcut, not the mouse.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><strong>Sheets</strong><span>File</span><span>Edit</span><span class="mk-spacer"></span>
+        <span class="mk-menu-extra" data-on="true"><span class="mk-menu-dot"></span>ApexDriver · Typing</span><span class="mk-menu-time">Wed 10:42</span></div>
+      <div class="mk-app"><div class="mk-app-bar"></div><div class="mk-app-body"><div class="mk-app-line"></div><div class="mk-app-line"></div><div class="mk-app-line"></div></div></div>
+      <div class="mk-hud" data-state="text" role="dialog" aria-label="ApexDriver, typing">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" aria-hidden="true"></span>
+          <span class="mk-hud-model">Model A</span>
+          <span class="mk-hud-target">Inventory</span>
+          <span class="mk-hud-status">Typing · Actions paused</span>
+          <span class="mk-hud-mic" data-mic="off" role="img" aria-label="Mic gated while typing"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-route">Mic gated</span>
+          <button class="mk-hud-stop" type="button">Stop</button>
+        </div>
+        <div class="mk-hud-row">
+          <label class="mk-field"><span class="mk-mirror" aria-hidden="true"><span class="mk-caret"></span></span>
+            <input class="mk-hud-input mk-focus-ring" type="text" value="" placeholder="Type an instruction" aria-label="Instruction for ApexDriver"></label>
+          <button class="mk-hud-btn" type="button" data-primary="true">Commit</button>
+          <button class="mk-hud-btn" type="button">Discard</button>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">The field shows a clear focus ring and every control is reachable by keyboard. <span class="mk-kbd">Esc</span> <span class="mk-kbd">Esc</span> still ends the session from inside the field.</p>
+  </figure>
+
+  <!-- 2a. Confirmation -->
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>Confirmation</strong><span>One action, in plain words, with its target.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><strong>Sheets</strong><span>File</span><span>Edit</span><span class="mk-spacer"></span>
+        <span class="mk-menu-extra" data-on="true"><span class="mk-menu-dot"></span>ApexDriver · Waiting</span><span class="mk-menu-time">Wed 10:43</span></div>
+      <div class="mk-app"><div class="mk-app-bar"></div><div class="mk-app-body"><div class="mk-app-line"></div><div class="mk-app-line"></div><div class="mk-app-line"></div></div>
+        <div class="mk-outline" style="left: 12px; right: 40%; top: 62px; height: 70px;"></div></div>
+      <div class="mk-hud" data-state="confirm" role="alertdialog" aria-label="ApexDriver needs one approval">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" aria-hidden="true"></span>
+          <span class="mk-hud-model">Model A</span>
+          <span class="mk-hud-target">Inventory</span>
+          <span class="mk-hud-status">Waiting for you · Actions paused</span>
+          <span class="mk-hud-mic" data-mic="live" role="img" aria-label="Mic on, stop words only"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-route">On this Mac</span>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-confirm-text">Delete 3 rows in Inventory?</span>
+          <button class="mk-hud-btn" type="button" data-primary="true">Approve once</button>
+          <button class="mk-hud-stop" type="button">Stop</button>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">Approving lets exactly this one action happen once. Voice and model output cannot approve, so saying "yes" does nothing; only the button does.</p>
+  </figure>
+
+  <!-- 2b. Confirmation expired -->
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>Confirmation · expired</strong><span>You spoke while it was up.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><strong>Sheets</strong><span>File</span><span>Edit</span><span class="mk-spacer"></span>
+        <span class="mk-menu-extra" data-on="true"><span class="mk-menu-dot"></span>ApexDriver · Listening</span><span class="mk-menu-time">Wed 10:43</span></div>
+      <div class="mk-app"><div class="mk-app-bar"></div><div class="mk-app-body"><div class="mk-app-line"></div><div class="mk-app-line"></div><div class="mk-app-line"></div></div></div>
+      <div class="mk-hud" data-state="steering" role="dialog" aria-label="ApexDriver, approval expired">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" aria-hidden="true"></span>
+          <span class="mk-hud-model">Model A</span>
+          <span class="mk-hud-words" data-provisional="true">actually, only the last two</span>
+          <span class="mk-hud-mic" data-mic="live" role="img" aria-label="Mic on"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-route">On this Mac</span>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-expired">Delete 3 rows in Inventory?</span>
+          <span class="mk-expired-tag">Expired · a new instruction arrived</span>
+          <button class="mk-hud-stop" type="button">Stop</button>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">New speech cancels the pending approval at once, so there is no approve button any more. Any next action needs a fresh look and a new confirmation.</p>
+  </figure>
+
+  <!-- 3. Minimized -->
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>Minimized</strong><span>Parked as a pill; Stop stays in the menu bar.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><strong>Sheets</strong><span>File</span><span>Edit</span><span class="mk-spacer"></span>
+        <span class="mk-menu-extra" data-on="true"><span class="mk-menu-dot"></span>ApexDriver · Parked</span><span class="mk-menu-time">Wed 10:44</span></div>
+      <div class="mk-menu-drop" role="menu" aria-label="ApexDriver menu">
+        <strong>Parked · nothing is running</strong>
+        <p>Mic gated · screen images paused</p>
+        <div class="mk-menu-actions">
+          <button class="mk-hud-btn" type="button" role="menuitem">Show and continue</button>
+          <button class="mk-hud-stop" type="button" role="menuitem">Stop</button>
+        </div>
+      </div>
+      <div class="mk-app"><div class="mk-app-bar"></div><div class="mk-app-body"><div class="mk-app-line"></div><div class="mk-app-line"></div><div class="mk-app-line"></div></div></div>
+      <div class="mk-hud mk-hud-pill-at-top" data-state="minimized" role="status" aria-label="ApexDriver parked">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" aria-hidden="true"></span>
+          <span class="mk-hud-mic" data-mic="off" role="img" aria-label="Mic gated"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-status">Parked</span>
+          <button class="mk-hud-btn" type="button">Continue</button>
+          <button class="mk-hud-stop" type="button">Stop</button>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">While parked the mic is gated, old proposals are dropped, screen images pause and nothing drives. Bringing it back needs an explicit Continue and a fresh look before any input.</p>
+  </figure>
+
+  <!-- 4a. Ended -->
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>Ended</strong><span>Discard is the only action in v1.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><strong>Sheets</strong><span>File</span><span>Edit</span><span class="mk-spacer"></span>
+        <span class="mk-menu-extra" data-on="false"><span class="mk-menu-dot"></span>ApexDriver · Ended</span><span class="mk-menu-time">Wed 10:46</span></div>
+      <div class="mk-app"><div class="mk-app-bar"></div><div class="mk-app-body"><div class="mk-app-line"></div><div class="mk-app-line"></div><div class="mk-app-line"></div></div></div>
+      <div class="mk-hud" data-state="ended" role="dialog" aria-label="ApexDriver session ended">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" aria-hidden="true"></span>
+          <span class="mk-hud-status">Session ended</span>
+          <span class="mk-hud-mic" data-mic="off" role="img" aria-label="Mic closed"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-route">Mic closed</span>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-hud-recap">Filled 12 Qty cells in Inventory · 1 row left unchanged</span>
+          <button class="mk-hud-btn" type="button" data-primary="true">Discard</button>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">The mic, screen access and control are already released. The recap lives only in memory, is never saved and expires on its own; sending a draft to Alfred is off in v1.</p>
+  </figure>
+
+  <!-- 4b. Ended by Stop -->
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>Ended by Stop</strong><span><span class="mk-kbd">Esc</span> <span class="mk-kbd">Esc</span> pressed mid-action.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><strong>Sheets</strong><span>File</span><span>Edit</span><span class="mk-spacer"></span>
+        <span class="mk-menu-extra" data-on="false"><span class="mk-menu-dot"></span>ApexDriver · Stopped</span><span class="mk-menu-time">Wed 10:47</span></div>
+      <div class="mk-app"><div class="mk-app-bar"></div><div class="mk-app-body"><div class="mk-app-line"></div><div class="mk-app-line"></div><div class="mk-app-line"></div></div></div>
+      <div class="mk-hud" data-state="ended" role="dialog" aria-label="ApexDriver stopped">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" aria-hidden="true"></span>
+          <span class="mk-hud-status">Stopped · Input released</span>
+          <span class="mk-hud-mic" data-mic="off" role="img" aria-label="Mic closed"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-route">Mic closed</span>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-hud-recap">Stopped after 4 of 12 cells · the 5th was not typed</span>
+          <button class="mk-hud-btn" type="button" data-primary="true">Discard</button>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">Double Escape ends the session from anywhere and outranks everything else. Keyboard and mouse are yours again at once, and the recap says plainly where it stopped.</p>
+  </figure>
+
+  <!-- 5. Takeover -->
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>Takeover</strong><span>You moved the pointer during an action.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><strong>Sheets</strong><span>File</span><span>Edit</span><span class="mk-spacer"></span>
+        <span class="mk-menu-extra" data-on="false"><span class="mk-menu-dot"></span>ApexDriver · Stopped</span><span class="mk-menu-time">Wed 10:48</span></div>
+      <div class="mk-app"><div class="mk-app-bar"></div><div class="mk-app-body"><div class="mk-app-line"></div><div class="mk-app-line"></div><div class="mk-app-line"></div></div>
+        <svg class="mk-cursor" style="left: 62%; top: 58px;" viewBox="0 0 16 22" aria-hidden="true"><path d="M1 1 L1 17 L5 13 L8 20 L11 19 L8 12 L14 12 Z" fill="#111" stroke="#fff" stroke-width="1.2"/></svg></div>
+      <div class="mk-hud" data-state="takeover" role="alert" aria-label="You took over">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" aria-hidden="true"></span>
+          <span class="mk-hud-status">You took over · Actions stopped</span>
+          <span class="mk-hud-mic" data-mic="off" role="img" aria-label="Mic closed"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="mk-hud-route">Mic closed</span>
+        </div>
+        <div class="mk-hud-row">
+          <span class="mk-hud-recap">Stopped before the next click · nothing else was sent</span>
+          <button class="mk-hud-btn" type="button" data-primary="true">Discard</button>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">Any mouse, key or scroll outside the HUD during an action counts as you taking over, so the session ends at the first movement. ApexDriver never fights you for the pointer.</p>
+  </figure>
+
+  <!-- 6. HUD over a target -->
+  <figure class="mk-frame">
+    <figcaption class="mk-caption"><strong>HUD over a target</strong><span>It never sits on what it is about to click.</span></figcaption>
+    <div class="mk-stage">
+      <div class="mk-menubar"><strong>Sheets</strong><span>File</span><span>Edit</span><span class="mk-spacer"></span>
+        <span class="mk-menu-extra" data-on="true"><span class="mk-menu-dot"></span>ApexDriver · Looking</span><span class="mk-menu-time">Wed 10:49</span></div>
+      <div class="mk-app mk-app-high"><div class="mk-app-bar"></div><div class="mk-app-body"><div class="mk-app-line"></div><div class="mk-app-line"></div><div class="mk-app-line"></div><div class="mk-app-line"></div><div class="mk-app-line"></div></div></div>
+      <div class="mk-ghost" aria-hidden="true"><span>Where the HUD was</span></div>
+      <div class="mk-fake-btn" style="left: calc(50% + 40px); width: 70px; top: 49px; height: 22px;" aria-hidden="true">Sort</div>
+      <div class="mk-outline" style="left: calc(50% + 36px); width: 78px; top: 45px; height: 30px;" role="img" aria-label="Target: Sort button"></div>
+      <div class="mk-hud mk-hud-aside" data-state="thinking" role="status" aria-label="ApexDriver moved out of the way">
+        <div class="mk-hud-row">
+          <span class="mk-hud-drag" aria-hidden="true"></span>
+          <span class="mk-hud-spin" aria-hidden="true"></span>
+          <span class="mk-hud-status">Moved out of the way · Looking again</span>
+          <button class="mk-hud-stop" type="button">Stop</button>
+        </div>
+      </div>
+    </div>
+    <p class="mk-note">The next click falls where the HUD was, so ApexDriver moved out of the way and takes a fresh look before acting. It never clicks through itself into the app behind.</p>
+  </figure>
+
+</div>
+</body>
+</html>
