@@ -154,6 +154,23 @@ pub struct ParticipantConfig {
     pub voice: Option<String>,
 }
 
+impl ParticipantConfig {
+    /// Whether `next` changes only non-permission turn settings (display name,
+    /// model within the same backend, reasoning effort, and speed).
+    pub fn is_turn_setting_update(&self, next: &Self) -> bool {
+        let mut permitted = self.clone();
+        permitted.display_name = next.display_name.clone();
+        permitted.effort = next.effort.clone();
+        permitted.speed = next.speed;
+        match (&mut permitted.backend, &next.backend) {
+            (Backend::Agent { model, .. }, Backend::Agent { model: new, .. }) => *model = new.clone(),
+            (Backend::OpenAiCompatible { model, .. }, Backend::OpenAiCompatible { model: new, .. }) => *model = new.clone(),
+            _ => {}
+        }
+        &permitted == next
+    }
+}
+
 impl Backend {
     pub fn enforces_print_read(&self) -> bool {
         match self {
@@ -436,4 +453,71 @@ mod token_totals_tests {
 pub struct AgentAppearance {
     pub seed: String,
     pub color: String,
+}
+
+#[cfg(test)]
+mod turn_setting_update_tests {
+    use super::*;
+
+    fn agent_config() -> ParticipantConfig {
+        ParticipantConfig {
+            id: ParticipantId::new("a"),
+            display_name: "Alpha".into(),
+            backend: Backend::Agent { tool: AgentTool::Codex, model: Some("gpt-5.4".into()) },
+            persona: "helpful".into(),
+            access: Access::Ask,
+            can_read_images: false,
+            effort: Some("low".into()),
+            speed: Some(Speed::Standard),
+            appearance: None,
+            media: None,
+            voice: None,
+        }
+    }
+
+    #[test]
+    fn turn_setting_update_allows_only_non_permission_turn_fields() {
+        let base = agent_config();
+
+        let mut next = base.clone();
+        next.display_name = "Alpha 2".into();
+        next.effort = Some("high".into());
+        next.speed = Some(Speed::Fast);
+        next.backend = Backend::Agent { tool: AgentTool::Codex, model: Some("gpt-5.4-mini".into()) };
+        assert!(base.is_turn_setting_update(&next));
+
+        let mut access_changed = base.clone();
+        access_changed.access = Access::Read;
+        assert!(!base.is_turn_setting_update(&access_changed));
+
+        let mut tool_changed = base.clone();
+        tool_changed.backend = Backend::Agent { tool: AgentTool::ClaudeCode, model: Some("gpt-5.4".into()) };
+        assert!(!base.is_turn_setting_update(&tool_changed));
+
+        let mut persona_changed = base.clone();
+        persona_changed.persona = "strict".into();
+        assert!(!base.is_turn_setting_update(&persona_changed));
+
+        let mut api_base = base.clone();
+        api_base.backend = Backend::OpenAiCompatible {
+            base_url: "https://api.example.com/v1".into(),
+            model: "m1".into(),
+            api_key_env: Some("KEY_A".into()),
+        };
+        let mut api_model = api_base.clone();
+        api_model.backend = Backend::OpenAiCompatible {
+            base_url: "https://api.example.com/v1".into(),
+            model: "m2".into(),
+            api_key_env: Some("KEY_A".into()),
+        };
+        assert!(api_base.is_turn_setting_update(&api_model));
+
+        let mut api_url = api_base.clone();
+        api_url.backend = Backend::OpenAiCompatible {
+            base_url: "https://other.example.com/v1".into(),
+            model: "m1".into(),
+            api_key_env: Some("KEY_A".into()),
+        };
+        assert!(!api_base.is_turn_setting_update(&api_url));
+    }
 }
