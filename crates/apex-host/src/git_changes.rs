@@ -648,18 +648,36 @@ pub(crate) async fn run(project_data: &Path, cwd: &Path, program: &str, args: &[
     }
     Ok(stdout.trim().to_string())
 }
-/// Run the project compiler without relying on npm's Windows command shim.
+/// The project compiler: the Node that runs the commit's own TypeScript.
+/// On Windows it is resolved to an absolute path first. `npx` is a shell shim
+/// (`.cmd`) that a bare spawn cannot run, and npm's folder is missing from the
+/// PATH of a host started before Node was installed, so neither is relied on.
 #[cfg(windows)]
-pub(crate) const TYPECHECK: [&str; 3] = ["node.exe", "node_modules/typescript/bin/tsc", "--noEmit"];
+pub(crate) fn typecheck() -> Result<Vec<String>, String> {
+    let node = crate::agents::search_path()
+        .split(';')
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| Path::new(dir).join("node.exe"))
+        .find(|candidate| candidate.is_file())
+        .ok_or("The TypeScript check needs node.exe, which is not on the host's PATH.")?;
+    Ok(vec![
+        node.to_string_lossy().into_owned(),
+        "node_modules/typescript/bin/tsc".into(),
+        "--noEmit".into(),
+    ])
+}
 #[cfg(not(windows))]
-pub(crate) const TYPECHECK: [&str; 4] = ["npx", "--no-install", "tsc", "--noEmit"];
+pub(crate) fn typecheck() -> Result<Vec<String>, String> {
+    Ok(vec!["npx".into(), "--no-install".into(), "tsc".into(), "--noEmit".into()])
+}
 fn short(head: &str) -> &str {
     head.get(..7).unwrap_or(head)
 }
 /// Runs `command` in a throwaway checkout of the commit under review, then records
 /// the pass against that commit. The working tree is never an input, so unrelated
 /// uncommitted work can neither block checks nor vouch for untested code.
-pub(crate) async fn check_commit(project_data: &Path, cwd: &Path, expected: &State, command: &[&str]) -> Result<String, String> {
+pub(crate) async fn check_commit(project_data: &Path, cwd: &Path, expected: &State, command: &[String]) -> Result<String, String> {
     let work = cwd.to_path_buf();
     let before = expected.clone();
     let now = crate::project_process::spawn_blocking(project_data, move |project_data| current(project_data, &work, &before))
@@ -672,7 +690,8 @@ pub(crate) async fn check_commit(project_data: &Path, cwd: &Path, expected: &Sta
         .await
         .map_err(|e| e.to_string())??;
     let (program, args) = command.split_first().ok_or("No check command was given.")?;
-    let outcome = run(project_data, &checkout.dir, program, args).await;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = run(project_data, &checkout.dir, program, &args).await;
     drop(checkout);
     outcome.map_err(|e| {
         format!(
@@ -712,7 +731,7 @@ pub async fn perform(project_data: &Path, cwd: PathBuf, action: Action) -> Resul
                 .await
                 .map_err(|e| e.to_string())??
         }
-        Action::Checks { expected } => check_commit(project_data, &cwd, &expected, &TYPECHECK).await?,
+        Action::Checks { expected } => check_commit(project_data, &cwd, &expected, &typecheck()?).await?,
         Action::Pr { expected } => {
             let work = cwd.clone();
             let now = crate::project_process::spawn_blocking(project_data, move |project_data| current(project_data, &work, &expected))
@@ -1089,6 +1108,22 @@ mod tests {
         assert!(!dir.exists(), "the scratch checkout is removed");
     }
 
+    /// A bare spawn cannot run the `npx` shell shim, and a host started before
+    /// Node was installed has no npm folder on its PATH, so the Windows check
+    /// runs node.exe by absolute path and never the shim.
+    #[test]
+    #[cfg(windows)]
+    fn typecheck_runs_node_directly_rather_than_the_npx_shim() {
+        let command = typecheck().unwrap();
+        assert!(
+            Path::new(&command[0]).is_absolute()
+                && command[0].to_ascii_lowercase().ends_with("node.exe"),
+            "{command:?}"
+        );
+        assert_eq!(command[1], "node_modules/typescript/bin/tsc");
+        assert_eq!(command[2], "--noEmit");
+    }
+
     #[tokio::test]
     async fn checks_read_the_commit_so_a_dirty_fix_cannot_green_light_it() {
         let r = Repo::new();
@@ -1096,7 +1131,9 @@ mod tests {
         r.write("one.txt", "BROKEN\n");
         r.git(&["commit", "-qam", "broken"]);
         r.write("one.txt", "FIXED\n");
-        let probe = ["sh", "-c", "test \"$(cat one.txt)\" = FIXED"];
+        let probe: Vec<String> = ["sh", "-c", "test \"$(cat one.txt)\" = FIXED"]
+            .map(str::to_owned)
+            .to_vec();
         let dirty = status(r.1.path(), &r.0).unwrap();
         assert!(check_commit(r.1.path(), &r.0, &dirty, &probe).await.is_err());
         assert!(
