@@ -1,0 +1,141 @@
+import XCTest
+import SpikeCore
+@testable import SpikeApp
+
+final class ApexDriverTests: XCTestCase {
+  private let args: [String: Any] = ["snapshot": "read", "element": 1, "text": "secret"]
+  private let selected = ApexDriver.State(value: "old", selection: NSRange(location: 0, length: 3))
+
+  func testOnlyDeclaredSingleLineReplacementsAreAccepted() throws {
+    XCTAssertFalse(try ApexDriver(args).submit)
+    for (key, value): (String, Any) in [
+      ("text", ""), ("text", "x\t"), ("text", "send\n"), ("text", "x\r\n"), ("text", "a\u{2028}b"),
+      ("text", "x\0"), ("text", String(repeating: "a", count: 4097)), ("text", "z" + String(repeating: "\u{301}", count: 18)),
+      ("foreground", true), ("submit", 1), ("submit", "true"), ("element", true), ("element", 0),
+      ("element", 1.5), ("snapshot", "")] {
+      XCTAssertThrowsError(try ApexDriver(args.merging([key: value]) { $1 }))
+    }
+    for key in args.keys { XCTAssertThrowsError(try ApexDriver(args.filter { $0.key != key })) }
+  }
+
+  func testSessionLockReadOnlyStaleReadingAndBrowserAreRefusedBeforeInput() throws {
+    for access in ["ask", "read"] {
+      var unlocked = true
+      let server = Server(turns: TurnRegistry(sessionAvailable: { unlocked }))
+      let turn: [String: Any] = ["threadId": "t", "participantId": "p", "turnToken": String(repeating: "e", count: 64),
+        "enabled": true, "effectiveAccess": access, "grantScope": "test"]
+      _ = try server.turns.register(turn, control: -1)
+      server.activeState.token = try server.turns.bind(turn, latch: server.latch)
+      server.latch.setTap(true)
+      func refused(_ reason: String) {
+        XCTAssertThrowsError(try server.call(["name": "enter_text", "arguments": args], id: "enter")) {
+          let code = ($0 as? Refusal)?.code ?? ""
+          XCTAssertTrue(code.hasPrefix(reason), code)
+          XCTAssertFalse(code.contains("secret"))
+        }
+      }
+      refused(access == "read" ? "observation_only_access" : "reading_required")
+      server.activeState.usingBrowser = true
+      refused("browser_target")
+      unlocked = false
+      refused("session_locked_or_unavailable")
+    }
+  }
+
+  func testMutatingNativeToolOnly() throws {
+    let tool = try XCTUnwrap(Server.tools.first { $0["name"] as? String == "enter_text" })
+    XCTAssertEqual((tool["annotations"] as? [String: Bool])?["readOnlyHint"], false)
+    let schema = try XCTUnwrap(tool["inputSchema"] as? [String: Any])
+    XCTAssertEqual(schema["required"] as? [String], ["snapshot", "element", "text"])
+    XCTAssertEqual(schema["additionalProperties"] as? Bool, false)
+    XCTAssertTrue(BrowserBroker.nativeOnly("enter_text"))
+    XCTAssertFalse(BrowserBroker.routes("enter_text", args, active: true))
+  }
+
+  func testNoKeysOnStaleValuePartialSelectionOrAlreadyMatchingText() throws {
+    let driver = try ApexDriver(args)
+    for state in [ApexDriver.State(value: "new", selection: selected.selection),
+      ApexDriver.State(value: "old", selection: NSRange(location: 1, length: 2)), selected] {
+      let original = state.value == "old" && state.selection == selected.selection ? "secret" : "old"
+      XCTAssertThrowsError(try driver.replace(original: original, inspect: { state },
+        post: { _ in XCTFail("unexpected event") }, wait: {}))
+    }
+  }
+
+  func testDelayedReadbackAndUnicodeWithAndWithoutSubmit() throws {
+    let text = String(repeating: "a", count: 15) + "🌍e\u{301}👩🏽‍💻"
+    for submit in [false, true] {
+      let request = try ApexDriver(["text": text, "submit": submit, "element": 1, "snapshot": "id"])
+      var value = "", returns = 0, chunks = 0, waits = 0
+      var state = selected
+      let reply = try request.replace(original: "old", inspect: { state }, post: { key in
+        switch key {
+        case .enter:
+          XCTAssertEqual(value, text)
+          returns += 1
+        case .text(let units):
+          XCTAssertLessThanOrEqual(units.count, 16)
+          let part = String(decoding: units, as: UTF16.self)
+          if chunks == 0 { XCTAssertEqual(part.count, 15) }
+          value += part
+          chunks += 1
+        }
+      }, wait: {
+        waits += 1
+        state = ApexDriver.State(value: value, selection: NSRange(location: value.utf16.count, length: 0))
+      })
+      XCTAssertEqual(waits, chunks)
+      XCTAssertEqual(returns, submit ? 1 : 0)
+      XCTAssertTrue(value.utf16.elementsEqual(text.utf16))
+      XCTAssertTrue(reply.contains("field=verified"))
+      XCTAssertEqual(reply.contains("submission=unknown"), submit)
+      XCTAssertFalse(reply.contains(text))
+    }
+  }
+
+  func testWrongReadbackOrLostFocusNeverRetriesOrSubmits() throws {
+    let driver = try ApexDriver(args.merging(["submit": true]) { $1 })
+    for failure in ["field_focus_changed", "cancelled_or_stopped", "human_input_during_action", "wrong_value", "wrong_caret"] {
+      var posts = [ApexDriver.Key]()
+      XCTAssertThrowsError(try driver.replace(original: "old", inspect: {
+        if posts.isEmpty { return self.selected }
+        if failure == "wrong_value" { return .init(value: "WRONG!", selection: NSRange(location: 6, length: 0)) }
+        if failure == "wrong_caret" { return .init(value: "secret", selection: NSRange(location: 0, length: 0)) }
+        throw Refusal(failure)
+      }, post: { posts.append($0) }, wait: {})) { error in
+        let code = (error as? Refusal)?.code ?? ""
+        XCTAssertTrue(code.contains("retry=unsafe"))
+        XCTAssertFalse(code.contains("secret"))
+      }
+      XCTAssertEqual(posts, [.text(Array("secret".utf16))])
+    }
+  }
+
+  func testHumanTakeoverBetweenChunksStopsDelivery() throws {
+    let latch = Latch()
+    latch.start()
+    latch.setTap(true)
+    let epoch = latch.state().0
+    latch.beginAction("trial")
+    defer { latch.endAction("trial") }
+    let request = try ApexDriver(["snapshot": "id", "element": 1, "text": String(repeating: "x", count: 32), "submit": true])
+    var count = 0
+    XCTAssertThrowsError(try request.replace(original: "old", inspect: {
+      try latch.check("trial", epoch: epoch)
+      return self.selected
+    }, post: { _ in count += 1; latch.motion() }, wait: {}))
+    XCTAssertEqual(count, 1)
+  }
+
+  func testRepaintIsInsufficientEvenWhenTheLegacyCheckSeesAChange() throws {
+    let before = ActionView(windowTitle: "first", focusedValue: 1)
+    let after = ActionView(windowTitle: "second", focusedValue: 1)
+    XCTAssertEqual(ActionCheck.changed(before, after), true)
+    let driver = try ApexDriver(args.merging(["submit": true]) { $1 })
+    var events = [ApexDriver.Key]()
+    XCTAssertThrowsError(try driver.replace(original: "old", inspect: { self.selected },
+      post: { events.append($0) }, wait: {}))
+    XCTAssertEqual(events.count, 1)
+    XCTAssertFalse(events.contains(.enter))
+  }
+}

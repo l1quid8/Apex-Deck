@@ -203,7 +203,7 @@ final class Input {
   }
   /// Common prologue. Background: verify, then make the window key for input without raising it.
   /// Foreground: bring the window in front, verify, and guard this helper's own prompts.
-  private func prepare(_ target: WindowTarget, id: String, points: [CGPoint] = [], mode: DeliveryMode) throws {
+  private func prepare(_ target: WindowTarget, id: String, points: [CGPoint] = [], mode: DeliveryMode, beforeFocus: () throws -> Void = {}) throws {
     try latch.check(id)
     switch mode {
     case .background:
@@ -212,6 +212,7 @@ final class Input {
       if !fullAccess && target.app.processIdentifier == ProcessInfo.processInfo.processIdentifier {
         throw Refusal("point_on_computer_use_prompt")
       }
+      try beforeFocus()
       try Self.requireBackgroundFocus(
         BackgroundFocusManager.shared.activate(pid: target.app.processIdentifier, windowID: target.windowID)
       )
@@ -392,6 +393,65 @@ final class Input {
     try postGlobal(down)
     pause(0.03) // Chromium can drop a key whose up arrives with its down.
     try postGlobal(up)
+  }
+
+  /// Route once. No second prepare between verified typing and Return, and no
+  /// pointer clicks, clipboard or global shortcuts to select the old value.
+  func enter(_ driver: ApexDriver, ref: ElementRef, target: WindowTarget, id: String,
+    check: () throws -> Void) throws -> String {
+    let owner = target.app.processIdentifier
+    let mode = try mode(for: target, foreground: false)
+    guard SkyLight.isKeyboardAuthAvailable else { throw Refusal("background_keyboard_auth_unavailable") }
+    let field = try ax.entryField(target, ref, focused: false)
+    guard let original = string(field, kAXValueAttribute), Array(original.utf16).hashValue == ref.valueHash
+    else { throw Refusal("field_value_changed; read_screen again") }
+    guard !original.utf16.elementsEqual(driver.text.utf16) else { throw Refusal("field_already_matches; no keys sent") }
+    try prepare(target, id: id, mode: mode, beforeFocus: check)
+    func set(_ attribute: String, _ value: CFTypeRef, focused: Bool) throws {
+      _ = try ax.entryField(target, ref, focused: focused)
+      try check()
+      let result = AXUIElementSetAttributeValue(field, attribute as CFString, value)
+      guard result == .success else { throw axRefusal("field_preparation_failed", result) }
+    }
+    let root = AXUIElementCreateApplication(owner)
+    if !same(element(root, kAXFocusedUIElementAttribute), field) {
+      try set(kAXFocusedAttribute, kCFBooleanTrue, focused: false)
+      for _ in 0..<10 {
+        try check()
+        if same(element(root, kAXFocusedUIElementAttribute), field) { break }
+        pause(0.02)
+      }
+    }
+    var range = CFRange(location: 0, length: original.utf16.count)
+    guard let selection = AXValueCreate(.cfRange, &range) else { throw Refusal("invalid_selection") }
+    try set(kAXSelectedTextRangeAttribute, selection, focused: true)
+
+    return try driver.replace(original: original, inspect: {
+      try check()
+      _ = try ax.entryField(target, ref, focused: true)
+      guard let value = string(field, kAXValueAttribute), let caret = selectedRange(field) else {
+        throw Refusal("field_not_readable")
+      }
+      try check()
+      return ApexDriver.State(value: value, selection: NSRange(location: caret.location, length: caret.length))
+    }, post: { key in
+      let code: CGKeyCode = key == .enter ? 36 : 0
+      guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
+        let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
+      else { throw Refusal("event_creation_failed") }
+      for event in [down, up] {
+        event.flags = []
+        if case let .text(chunk) = key {
+          event.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+        }
+      }
+      try SkyLight.postKeyPair(owner, down: down, up: up) {
+        guard same(element(root, kAXFocusedWindowAttribute), target.window),
+          same(element(root, kAXFocusedUIElementAttribute), field)
+        else { throw Refusal("field_focus_changed") }
+        try check()
+      }
+    })
   }
 
   func type(_ rawText: String, target: WindowTarget, id: String, mode: DeliveryMode) throws {

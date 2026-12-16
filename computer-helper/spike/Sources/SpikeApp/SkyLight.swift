@@ -1,3 +1,4 @@
+import SpikeCore
 import AppKit
 import CoreGraphics
 import Darwin
@@ -237,21 +238,31 @@ enum SkyLight {
   @discardableResult
   static func postToPid(_ pid: pid_t, event: CGEvent, attachAuth: Bool) -> Bool {
     guard let postFn = symbols.postToPid else { return false }
-    if attachAuth,
-      let cls = symbols.authMessageClass,
-      let setAuth = symbols.setAuthMsg,
-      let msgSend = symbols.factoryMsgSend,
-      (cls as AnyObject).responds(to: symbols.authMessageSelector),
-      let record = extractEventRecord(event)
-    {
-      autoreleasepool {
-        if let msg = msgSend(cls, symbols.authMessageSelector, record, pid, 0)?.takeUnretainedValue() {
-          setAuth(event, msg)
-        }
-      }
-    }
+    if attachAuth { _ = authenticate(event, pid: pid) }
     postFn(pid, event)
     return true
+  }
+
+  /// Prepare both events before posting either. A missing auth message must
+  /// never leave a key down or silently downgrade an ApexDriver operation.
+  private static func authenticate(_ event: CGEvent, pid: pid_t) -> Bool {
+    guard let cls = symbols.authMessageClass, let setAuth = symbols.setAuthMsg,
+      let msgSend = symbols.factoryMsgSend, (cls as AnyObject).responds(to: symbols.authMessageSelector),
+      let record = extractEventRecord(event) else { return false }
+    return autoreleasepool {
+      guard let msg = msgSend(cls, symbols.authMessageSelector, record, pid, 0)?.takeUnretainedValue() else { return false }
+      setAuth(event, msg)
+      return true
+    }
+  }
+
+  static func postKeyPair(_ pid: pid_t, down: CGEvent, up: CGEvent, check: () throws -> Void) throws {
+    guard let post = symbols.postToPid, authenticate(down, pid: pid), authenticate(up, pid: pid)
+    else { throw Refusal("background_keyboard_auth_unavailable") }
+    try check()
+    post(pid, down)
+    defer { post(pid, up) }
+    Thread.sleep(forTimeInterval: 0.008)
   }
 
   /// Stamp `CGEventSetWindowLocation` on `event`.

@@ -41,7 +41,10 @@ final class TypingBenchmarkTests: XCTestCase {
     server.activeState.target = bundle
     UserDefaults.standard.register(defaults: [CursorOverlaySettings.defaultsKey: false])
     server.activity.start()
-    defer { server.turns.end(token) }
+    defer {
+      if let tap = server.activity.tap { CFMachPortInvalidate(tap) }
+      server.turns.end(token)
+    }
     func call(_ name: String, _ args: [String: Any]) throws {
       _ = try server.call(["name": name, "arguments": args], id: UUID().uuidString)
     }
@@ -89,7 +92,8 @@ final class TypingBenchmarkTests: XCTestCase {
           if new.count > 1 { duplicates += 1 }
           if new.count == 1 && new.first == "\(label) \(digest)" { successes += 1; times.append(elapsed) }
         }
-        let median = times.isEmpty ? "n/a" : String(times.sorted()[times.count / 2])
+        times.sort()
+        let median = times.isEmpty ? "n/a" : String((times[(times.count - 1) / 2] + times[times.count / 2]) / 2)
         print("BENCH \(label) \(method) correct=\(successes)/\(trials) duplicates=\(duplicates) successful_p50_ms=\(median)")
       }
     }
