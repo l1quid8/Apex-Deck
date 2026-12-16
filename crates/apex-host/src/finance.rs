@@ -202,6 +202,11 @@ pub struct FinanceLinkCompleteReply {
 struct PendingLinkToken {
     link_token: String,
     minted_at: i64,
+    /// SHA-256 of each single-use `public_token` already exchanged for this
+    /// sign-in session. Persisted so a retry after a restart never re-sends a
+    /// spent token to `/item/public_token/exchange`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exchanged_public_token_hashes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1018,6 +1023,7 @@ impl Finance {
             state.pending_link_tokens.push(PendingLinkToken {
                 link_token: token.to_string(),
                 minted_at: now,
+                exchanged_public_token_hashes: Vec::new(),
             });
             if state.pending_link_tokens.len() > MAX_PENDING_LINK_TOKENS {
                 let drop_count = state.pending_link_tokens.len() - MAX_PENDING_LINK_TOKENS;
@@ -1098,6 +1104,54 @@ impl Finance {
             completed.insert(token.to_string(), Instant::now());
         }
         self.forget_pending_link_token(token);
+    }
+
+    fn persisted_exchanged_public_token_hashes(&self, token: &str) -> HashSet<String> {
+        let state = self.state.lock().unwrap();
+        state
+            .pending_link_tokens
+            .iter()
+            .find(|entry| entry.link_token == token)
+            .map(|entry| {
+                entry
+                    .exchanged_public_token_hashes
+                    .iter()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn record_exchanged_public_token(&self, token: &str, public_token_hash: &str) {
+        let changed = {
+            let mut state = self.state.lock().unwrap();
+            match state
+                .pending_link_tokens
+                .iter_mut()
+                .find(|entry| entry.link_token == token)
+            {
+                Some(entry) => {
+                    if entry
+                        .exchanged_public_token_hashes
+                        .iter()
+                        .any(|h| h == public_token_hash)
+                    {
+                        false
+                    } else {
+                        entry
+                            .exchanged_public_token_hashes
+                            .push(public_token_hash.to_string());
+                        true
+                    }
+                }
+                None => false,
+            }
+        };
+        if changed {
+            if let Err(err) = self.persist_current() {
+                eprintln!("[apex-deck] could not record spent bank sign-in token: {err}");
+            }
+        }
     }
 
     fn forget_pending_link_token(&self, token: &str) {
@@ -1636,15 +1690,34 @@ impl Finance {
             return Ok(LinkTokenOutcome::Pending);
         }
 
+        // Skip every `public_token` this session already exchanged. The spent list is
+        // persisted on the pending entry, so a retry after a daemon restart (or after a
+        // second bank failed transiently) never re-sends a single-use token and gets
+        // INVALID_PUBLIC_TOKEN back.
+        let spent_hashes = self.persisted_exchanged_public_token_hashes(link_token);
+        let spent_in_memory = self.exchanged_public_tokens.lock().unwrap().clone();
+        let remaining: Vec<(String, Option<String>, Option<String>)> = found
+            .into_iter()
+            .filter(|(public_token, _, _)| {
+                let pt_hash = sha256_hex(public_token);
+                !spent_in_memory.contains(&pt_hash) && !spent_hashes.contains(&pt_hash)
+            })
+            .collect();
+
+        if remaining.is_empty() {
+            self.mark_link_token_completed(link_token);
+            return Ok(LinkTokenOutcome::Completed {
+                newly_linked: false,
+            });
+        }
+
         let mut newly_linked = false;
-        for (public_token, inst_id, inst_name) in found {
+        for (public_token, inst_id, inst_name) in remaining {
             let pt_hash = sha256_hex(&public_token);
-            if self.exchanged_public_tokens.lock().unwrap().contains(&pt_hash) {
-                continue;
-            }
             // Keep `link_token` pending until `/item/public_token/exchange` and Keychain
             // persistence succeed, so transient failures can retry without losing a Trial slot.
             self.link_exchange(public_token, inst_id, inst_name).await?;
+            self.record_exchanged_public_token(link_token, &pt_hash);
             self.exchanged_public_tokens.lock().unwrap().insert(pt_hash);
             newly_linked = true;
         }
@@ -2888,6 +2961,9 @@ mod tests {
         fail_institution_logo_once: AtomicBool,
         institution_logo_options: std::sync::Mutex<Vec<Value>>,
         fail_exchange_once: AtomicBool,
+        fail_exchange_for_token_once: std::sync::Mutex<Option<String>>,
+        enforce_single_use_public_tokens: AtomicBool,
+        spent_public_tokens: std::sync::Mutex<HashSet<String>>,
         exchange_calls: AtomicUsize,
         invalid_link_token: AtomicBool,
         hosted_link_get_body: std::sync::Mutex<Option<Value>>,
@@ -2991,11 +3067,38 @@ mod tests {
                         }
                         "/item/public_token/exchange" => {
                             mock.exchange_calls.fetch_add(1, Ordering::SeqCst);
-                            if mock.fail_exchange_once.swap(false, Ordering::SeqCst) {
+                            let public_token = body["public_token"].as_str().unwrap_or_default();
+                            let fail_for_this_token = {
+                                let mut guard = mock.fail_exchange_for_token_once.lock().unwrap();
+                                if guard.as_deref() == Some(public_token) {
+                                    *guard = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if mock.fail_exchange_once.swap(false, Ordering::SeqCst) || fail_for_this_token {
                                 ("500 Internal Server Error", json!({
                                     "error_type": "API_ERROR",
                                     "error_code": "INTERNAL_SERVER_ERROR",
                                     "error_message": "temporary exchange failure"
+                                }))
+                            } else if mock.enforce_single_use_public_tokens.load(Ordering::SeqCst)
+                                && !mock
+                                    .spent_public_tokens
+                                    .lock()
+                                    .unwrap()
+                                    .insert(public_token.to_string())
+                            {
+                                ("400 Bad Request", json!({
+                                    "error_type": "INVALID_INPUT",
+                                    "error_code": "INVALID_PUBLIC_TOKEN",
+                                    "error_message": "provided public token has already been exchanged"
+                                }))
+                            } else if public_token == "public-production-second" {
+                                ("200 OK", json!({
+                                    "access_token": "access-production-second-token",
+                                    "item_id": "item-example-2"
                                 }))
                             } else {
                                 ("200 OK", json!({
@@ -3003,6 +3106,21 @@ mod tests {
                                     "item_id": "item-example-1"
                                 }))
                             }
+                        }
+                        "/accounts/get" if body["access_token"].as_str() == Some("access-production-second-token") => {
+                            ("200 OK", json!({
+                                "item": { "item_id": "item-example-2", "institution_id": "ins_example2" },
+                                "accounts": [
+                                    {
+                                        "account_id": "acc_second_checking",
+                                        "name": "Second Checking",
+                                        "mask": "1111",
+                                        "type": "depository",
+                                        "subtype": "checking",
+                                        "balances": { "current": 800.0, "available": 800.0, "iso_currency_code": "USD" }
+                                    }
+                                ]
+                            }))
                         }
                         "/accounts/get" => ("200 OK", json!({
                             "item": { "item_id": "item-example-1", "institution_id": "ins_example1" },
@@ -3214,6 +3332,9 @@ mod tests {
                 fail_institution_logo_once: AtomicBool::new(false),
                 institution_logo_options: std::sync::Mutex::new(Vec::new()),
                 fail_exchange_once: AtomicBool::new(false),
+                fail_exchange_for_token_once: std::sync::Mutex::new(None),
+                enforce_single_use_public_tokens: AtomicBool::new(false),
+                spent_public_tokens: std::sync::Mutex::new(HashSet::new()),
                 exchange_calls: AtomicUsize::new(0),
                 invalid_link_token: AtomicBool::new(false),
                 hosted_link_get_body: std::sync::Mutex::new(None),
@@ -3529,6 +3650,9 @@ mod tests {
                 fail_institution_logo_once: AtomicBool::new(false),
                 institution_logo_options: std::sync::Mutex::new(Vec::new()),
                 fail_exchange_once: AtomicBool::new(false),
+                fail_exchange_for_token_once: std::sync::Mutex::new(None),
+                enforce_single_use_public_tokens: AtomicBool::new(false),
+                spent_public_tokens: std::sync::Mutex::new(HashSet::new()),
                 exchange_calls: AtomicUsize::new(0),
                 invalid_link_token: AtomicBool::new(false),
                 hosted_link_get_body: std::sync::Mutex::new(None),
@@ -3651,6 +3775,9 @@ mod tests {
                 fail_institution_logo_once: AtomicBool::new(false),
                 institution_logo_options: std::sync::Mutex::new(Vec::new()),
                 fail_exchange_once: AtomicBool::new(false),
+                fail_exchange_for_token_once: std::sync::Mutex::new(None),
+                enforce_single_use_public_tokens: AtomicBool::new(false),
+                spent_public_tokens: std::sync::Mutex::new(HashSet::new()),
                 exchange_calls: AtomicUsize::new(0),
                 invalid_link_token: AtomicBool::new(false),
                 hosted_link_get_body: std::sync::Mutex::new(None),
@@ -3736,7 +3863,88 @@ mod tests {
             *mock.hosted_link_get_body.lock().unwrap() = None;
             mock.hosted_ready.store(false, Ordering::SeqCst);
 
-            // 3. Pending Hosted Link token persists across daemon reload and is recovered by `sync(None)`.
+            // 3. Two banks in one sign-in: bank 1 links, bank 2 fails transiently, then the
+            //    daemon restarts. The retry MUST skip bank 1's single-use public_token (Plaid
+            //    would answer INVALID_PUBLIC_TOKEN) and only exchange bank 2.
+            let quiet = Finance::with_endpoints(
+                dir.path().to_path_buf(),
+                prod_url.clone(),
+                sb_url.clone(),
+                false,
+            );
+            mock.spent_public_tokens.lock().unwrap().clear();
+            mock.enforce_single_use_public_tokens.store(true, Ordering::SeqCst);
+            *mock.fail_exchange_for_token_once.lock().unwrap() = Some("public-production-second".into());
+            let multi_exchanges_before = mock.exchange_calls.load(Ordering::SeqCst);
+            *mock.hosted_link_get_body.lock().unwrap() = Some(json!({
+                "link_sessions": [{
+                    "results": {
+                        "item_add_results": [
+                            {
+                                "public_token": "public-production-abc",
+                                "institution": { "institution_id": "ins_example1", "name": "Example Bank" }
+                            },
+                            {
+                                "public_token": "public-production-second",
+                                "institution": { "institution_id": "ins_example2", "name": "Second Bank" }
+                            }
+                        ]
+                    }
+                }]
+            }));
+            let multi_session = quiet.link_begin(false, true, Arc::new(|| {})).await.unwrap();
+            let multi_token = multi_session.link_token.unwrap();
+
+            let partial_err = quiet.link_complete(multi_token.clone()).await.unwrap_err();
+            assert!(
+                partial_err.contains("Could not finish linking bank"),
+                "got: {partial_err}"
+            );
+            let persisted_partial = load_state_file(&finance_path);
+            assert_eq!(
+                persisted_partial.pending_link_tokens.len(),
+                1,
+                "pending token must survive so bank 2 can be retried"
+            );
+            assert_eq!(
+                persisted_partial.pending_link_tokens[0]
+                    .exchanged_public_token_hashes
+                    .len(),
+                1,
+                "bank 1's public_token hash must be persisted"
+            );
+            assert!(
+                !std::fs::read_to_string(&finance_path)
+                    .unwrap()
+                    .contains("public-production-abc"),
+                "raw public_token must never be written to finance.json"
+            );
+            drop(quiet);
+
+            // Restart: the retry must skip bank 1 entirely.
+            let retried = Finance::with_endpoints(
+                dir.path().to_path_buf(),
+                prod_url.clone(),
+                sb_url.clone(),
+                false,
+            );
+            let multi_done = retried.link_complete(multi_token).await.unwrap();
+            assert!(multi_done.completed);
+            assert_eq!(multi_done.snapshot.items.len(), 2, "both banks linked cleanly");
+            assert!(load_state_file(&finance_path).pending_link_tokens.is_empty());
+            assert_eq!(
+                mock.exchange_calls.load(Ordering::SeqCst),
+                multi_exchanges_before + 3,
+                "1 for bank 1 + 1 failed bank 2 + 1 retried bank 2 (bank 1 never re-exchanged)"
+            );
+
+            retried.unlink_item("item-example-2".into()).await.unwrap();
+            retried.unlink_item("item-example-1".into()).await.unwrap();
+            *mock.hosted_link_get_body.lock().unwrap() = None;
+            mock.enforce_single_use_public_tokens.store(false, Ordering::SeqCst);
+            mock.spent_public_tokens.lock().unwrap().clear();
+
+            // 4. Pending Hosted Link token persists across daemon reload and is recovered by `sync(None)`.
             let before_restart = make_finance();
             let s2 = before_restart.link_begin(false, true, Arc::new(|| {})).await.unwrap();
             let token2 = s2.link_token.unwrap();
@@ -3751,7 +3959,7 @@ mod tests {
             // Late client check still sees completed: true on this instance.
             assert!(after_restart.link_complete(token2).await.unwrap().completed);
 
-            // 4. `INVALID_LINK_TOKEN` prunes a dead token cleanly instead of polling forever.
+            // 5. `INVALID_LINK_TOKEN` prunes a dead token cleanly instead of polling forever.
             after_restart.unlink_item("item-example-1".into()).await.unwrap();
             mock.hosted_ready.store(false, Ordering::SeqCst);
             let s3 = after_restart.link_begin(false, true, Arc::new(|| {})).await.unwrap();
@@ -3762,7 +3970,7 @@ mod tests {
             assert!(load_state_file(&finance_path).pending_link_tokens.is_empty());
             mock.invalid_link_token.store(false, Ordering::SeqCst);
 
-            // 5. `remove_keys` clears persisted pending link tokens.
+            // 6. `remove_keys` clears persisted pending link tokens.
             let _s4 = after_restart.link_begin(false, true, Arc::new(|| {})).await.unwrap();
             assert_eq!(load_state_file(&finance_path).pending_link_tokens.len(), 1);
             after_restart.remove_keys().await.unwrap();
