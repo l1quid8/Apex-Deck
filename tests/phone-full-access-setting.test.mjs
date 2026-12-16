@@ -19,14 +19,14 @@ test('phone Full is one setting, without a separate approval block or prompt', {
     import React from 'react';import {createRoot} from 'react-dom/client';
     import {BotSheet} from '/src/phone/PhoneApp.tsx';import '/src/phone/phone.css';
     const root=createRoot(document.getElementById('root'));
-    const f=window.fixture={saves:[],prompts:0,restarts:0};
+    const f=window.fixture={saves:[],prompts:0};
     window.confirm=()=>{f.prompts++;throw Error('Unexpected second confirmation');};
     let config={id:'null',display_name:'Null',access:'ask',backend:{kind:'agent',tool:'codex'}};
     function render(){root.render(React.createElement(BotSheet,{
       who:{id:'null',display_name:'Null',look:{seed:'null',color:'#9955dd'}},config,reported:[],apiModels:[],
       status:'Ready',statusWarn:false,working:false,asking:false,meters:[],shared:'',tokens:'',resets:null,offline:'',
       onSave:async change=>{f.saves.push(change);config={...config,...change};render();},
-      onApplyAccess:async()=>{f.restarts++;},onMention(){},onStop(){},onClose(){}
+      accessEditable:true,onMention(){},onStop(){},onClose(){}
     }));}render();
   </script></body></html>`;
   try{
@@ -50,7 +50,7 @@ test('phone Full is one setting, without a separate approval block or prompt', {
         // Existing Full remains usable without a second save, prompt, or restart.
         await run(()=>[...document.querySelectorAll('[aria-label="Access"] button')].find(b=>b.textContent==='Full').click());
         assert.equal(await run(()=>window.fixture.saves.length),1);
-        assert.equal(await run(()=>window.fixture.restarts),0);
+        assert.equal(await run(()=>/Apply now/.test(document.body.textContent)),false,'no Apply now');
         await run(()=>[...document.querySelectorAll('[aria-label="Access"] button')].find(b=>b.textContent==='Read-only').click());
         await wait(()=>window.fixture.saves.length===2);
         assert.equal(await run(()=>window.fixture.saves[1].access),'read');

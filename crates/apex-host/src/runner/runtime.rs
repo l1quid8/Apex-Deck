@@ -15,12 +15,23 @@ impl Host {
     }
 
     pub(crate) fn invalidate_room_runner(&self,room:&str)->Result<(),String>{
+        self.invalidate_runner(room,true)
+    }
+
+    /// Pause the runner for a configuration change but let an in-flight
+    /// attempt finish. Its stale generation keeps it from being verified or
+    /// followed by another attempt.
+    pub(crate) fn invalidate_room_runner_keeping_turn(&self,room:&str)->Result<(),String>{
+        self.invalidate_runner(room,false)
+    }
+
+    fn invalidate_runner(&self,room:&str,stop_turn:bool)->Result<(),String>{
         let service=self.runner_service.lock().unwrap();
         if !service.is_available() { return Ok(()); }
         let current=service.state(room)?;
         let running=current.as_ref().is_some_and(|s|!s.is_terminal()&&s.in_flight.is_some());
         service.invalidate(room,now())?;
-        if running {if let Ok(handle)=self.handle(room){handle.runtime.stop(None);handle.approvals.reject_all();}}
+        if running && stop_turn {if let Ok(handle)=self.handle(room){handle.runtime.stop(None);handle.approvals.reject_all();}}
         drop(service);self.runner_changed(room);Ok(())
     }
 

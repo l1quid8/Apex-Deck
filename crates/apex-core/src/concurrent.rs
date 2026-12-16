@@ -33,6 +33,12 @@ struct Slot {
     tail: Mutex<Ready>,
     stop: Arc<AtomicBool>,
     generation: AtomicU64,
+    /// Workers replaced by an access change while a turn was reserved. Each
+    /// must be stopped before this participant's next turn may start.
+    retiring: Mutex<Vec<Arc<dyn Participant>>>,
+    /// One retirement at a time, so a turn never starts while another task is
+    /// still stopping the old worker.
+    retire_lock: AsyncMutex<()>,
 }
 impl Default for Slot {
     fn default() -> Self {
@@ -40,6 +46,8 @@ impl Default for Slot {
             tail: Mutex::new(futures::future::ready(()).boxed().shared()),
             stop: Arc::default(),
             generation: AtomicU64::default(),
+            retiring: Mutex::default(),
+            retire_lock: AsyncMutex::new(()),
         }
     }
 }
@@ -361,6 +369,36 @@ impl ConcurrentRoom {
     pub async fn wait_for_participant_slot(&self, id: &ParticipantId) {
         let tail = self.slot(id).tail.lock().unwrap().clone();
         tail.await;
+    }
+    /// Queue `old` to stop once this participant's reserved turns let go of
+    /// it. Returns false when no turn is reserved; the caller retires it now.
+    /// The running turn keeps `old`; the next turn waits for it to stop.
+    pub fn retire_after_turn(&self, id: &ParticipantId, old: Arc<dyn Participant>) -> bool {
+        let slot = self.slot(id);
+        let mut retiring = slot.retiring.lock().unwrap();
+        let reserved = slot.tail.lock().unwrap().clone().now_or_never().is_none();
+        if !reserved && retiring.is_empty() { return false; }
+        if !retiring.iter().any(|queued| Arc::ptr_eq(queued, &old)) { retiring.push(old); }
+        true
+    }
+    pub fn retirement_pending(&self, id: &ParticipantId) -> bool {
+        !self.slot(id).retiring.lock().unwrap().is_empty()
+    }
+    /// Stop every queued old worker after the participant's reserved turns
+    /// finish. A later turn that starts first retires them itself.
+    pub async fn retire_when_idle(&self, id: &ParticipantId) -> Result<(), String> {
+        self.wait_for_participant_slot(id).await;
+        Self::retire_pending(&self.slot(id)).await
+    }
+    async fn retire_pending(slot: &Slot) -> Result<(), String> {
+        let _serial = slot.retire_lock.lock().await;
+        loop {
+            let Some(old) = slot.retiring.lock().unwrap().first().cloned() else { return Ok(()); };
+            if let Err(why) = old.cancel_active_turn().await {
+                return Err(format!("Could not stop the old process tree for {}: {why}", old.config().display_name));
+            }
+            slot.retiring.lock().unwrap().retain(|queued| !Arc::ptr_eq(queued, &old));
+        }
     }
     fn reserve(id: ParticipantId, slot: Arc<Slot>, generation: u64) -> Ticket {
         let (release, done) = oneshot::channel();
@@ -1116,6 +1154,14 @@ impl ConcurrentRoom {
             ticket.previous.clone().await;
             None
         };
+        // An access change during the previous reply left its old worker for
+        // this point: stop it before anything runs at the new level. If it
+        // will not stop, this turn does not run.
+        if let Err(error) = Self::retire_pending(&ticket.slot).await {
+            sink(RoomEvent::Failed { id: ticket.id.clone(), error });
+            sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
+            return (Vec::new(), Vec::new());
+        }
         let cancelled = {
             // Start and stop share this short critical section; a start cannot
             // accidentally clear cancellation arriving between its checks.
@@ -1445,8 +1491,11 @@ impl ConcurrentRoom {
                     && !interacted.load(Ordering::Relaxed)
             }) {
                 let mut room = self.room.lock().await;
+                // After an access change, the old worker must not take
+                // another step: the continuation would run at the old level.
                 let current = !room.plan_handle().load(Ordering::SeqCst)
                     && !request_stop.load(Ordering::SeqCst)
+                    && !self.retirement_pending(&ticket.id)
                     && !room.transcript().iter().rev().take_while(|m| m.seq > *source_seq).any(|m| m.speaker == Speaker::Human)
                     && desk.waiting() == 0 && desk.questions_waiting() == 0;
                 if current {

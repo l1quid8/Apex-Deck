@@ -56,7 +56,7 @@ import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phonePers
 import { currentAssistantRegistry, emptyAssistantRegistry, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState, type AssistantVisiblePane } from "../assistantRegistry";
 import { ReasoningSlider } from "../ReasoningSlider";
 import { SPEED_OPTIONS, speedHint } from "../speed";
-import { accessOptions, applyNowFirst, saveQueue } from "../accessChange";
+import { accessOptions } from "../accessChange";
 import { latestSaveQueue } from "../settingsSave";
 import { elapsed, phoneQueueCopy } from "../composerStatus";
 import { legacyAppearance } from "../identicon";
@@ -4238,11 +4238,7 @@ export function PhoneApp() {
               })()}
               offline={openLink.status !== "online" ? downLine(openLink) : ""}
               onSave={(change) => openChat ? saveChatTurn(openChat, who.id)({ change, reported, apiModels }) : saveTurn(room.id, openLink.id, who.id)({ change, reported, apiModels })}
-              onApplyAccess={openChat ? undefined : async () => {
-                const host = phoneHost(openLink.id);
-                if (!host || openLink.status !== "online") throw new Error(`${downLine(openLink)}. Nothing changed.`);
-                await host.backend.roomApplyAccess(room.id, who.id);
-              }}
+              accessEditable={!openChat}
               extra={openChat ? <TalkOnlyRow name={who.display_name} onMove={openChat.promotedTo ? undefined : () => { setBotPanel(null); setChatSheet({ kind: "move" }); }} /> : undefined}
               onMention={() => { if (openKey) setDraft(openKey, { ...draft, text: tagFromBar(draft.text, who, room.participants) }); setBotPanel(null); }}
               onStop={() => { void stopBot(who.id); setBotPanel(null); }}
@@ -4664,8 +4660,8 @@ function BotSheet(props: {
   onSave(change: TurnChange): Promise<void>; onMention(): void; onStop(): void; onClose(): void;
   /** Shown above Mention: a chat's locked Access row. */
   extra?: ReactNode;
-  /** A Work thread's bot: restart it now with the Access just saved, instead of after its reply. Absent in a chat. */
-  onApplyAccess?: () => Promise<void>;
+  /** A Work thread's bot can change Access here; a chat's Access is fixed. */
+  accessEditable?: boolean;
 }) {
   const backend = props.config.backend;
   const tool = backend.kind === "agent" ? backend.tool : null;
@@ -4676,7 +4672,6 @@ function BotSheet(props: {
   const [access, setAccess] = useState<Access>(props.config.access);
   // The Access the bot had when it was changed mid-reply; the change waits for that reply to end.
   const [accessFrom, setAccessFrom] = useState<Access | null>(null);
-  const [applying, setApplying] = useState("");
   const [typed, setTyped] = useState(savedModel);
   const [view, setView] = useState<"bot" | "models">("bot");
   const [result, setResult] = useState<{ saving: boolean; error: string; saved: boolean }>({ saving: false, error: "", saved: false });
@@ -4684,8 +4679,6 @@ function BotSheet(props: {
   // Once saved they're dropped, so a later write doesn't undo a change made on the Mac since.
   const touched = useRef<TurnChange>({});
   const version = useRef(0);
-  // Apply now restarts the bot with the Access its machine holds, so it waits for these to land.
-  const saves = useRef(saveQueue());
   const saved = useRef(props.config);
   saved.current = props.config;
   // Bumped once a save lands and its picks leave `touched`, so the effect below runs again after that.
@@ -4728,9 +4721,7 @@ function BotSheet(props: {
     const mine = ++version.current;
     setResult({ saving: true, error: "", saved: false });
     try {
-      const save = props.onSave(sent);
-      saves.current.track(save);
-      await save;
+      await props.onSave(sent);
       const left: TurnChange = { ...touched.current };
       if (left.model === sent.model) delete left.model;
       if (left.effort === sent.effort) delete left.effort;
@@ -4758,13 +4749,6 @@ function BotSheet(props: {
     if (props.working) setAccessFrom((from) => from ?? access);
     setAccess(value);
     void apply({ access: value });
-  };
-  const applyNow = () => {
-    if (!props.onApplyAccess) return;
-    const restart = props.onApplyAccess;
-    setApplying("…");
-    // A failed save has already put the old Access back and said why, so there's nothing to restart.
-    saves.current.afterSaves(restart).then((applied) => { if (applied) setAccessFrom(null); setApplying(""); }, (error) => setApplying(`Couldn't apply now: ${words(error)}`));
   };
   const accessWaits = accessFrom !== null && accessFrom !== access && props.working;
   const pick = (id: string) => {
@@ -4825,7 +4809,7 @@ function BotSheet(props: {
       {props.resets}
       {editable ? <>
         <div className="ph-section">Model and reasoning</div>
-        <fieldset className="ph-group ph-turn" disabled={Boolean(props.offline) || applying === "…"} aria-busy={result.saving}>
+        <fieldset className="ph-group ph-turn" disabled={Boolean(props.offline)} aria-busy={result.saving}>
           {choices ? (
             <button type="button" className="ph-srow" onClick={() => setView("models")}>
               <span className="ph-grow"><strong>Model</strong></span>
@@ -4852,7 +4836,7 @@ function BotSheet(props: {
               <small>{speedHint(tool!)}</small>
             </div>
           )}
-          {props.onApplyAccess && (
+          {props.accessEditable && (
             <div className="ph-speed ph-access">
               <strong>Access</strong>
               <div className="ph-segment" role="radiogroup" aria-label="Access">
@@ -4864,19 +4848,10 @@ function BotSheet(props: {
             </div>
           )}
         </fieldset>
-        {accessWaits && (
-          <div className="ph-access-wait" role="group" aria-label="When to apply this access">
-            <p className="ph-sheet-text ph-quiet">Applies after this reply. Apply now stops {name} and restarts it from the thread, so it loses track of its current steps and a running command is cut off.</p>
-            <div className="ph-access-wait-row">
-              <button type="button" className={applyNowFirst(accessFrom!, access) ? "primary" : ""} disabled={applying === "…"} onClick={applyNow}>{applying === "…" ? "Applying…" : "Apply now"}</button>
-              <button type="button" className={applyNowFirst(accessFrom!, access) ? "" : "primary"} onClick={() => setAccessFrom(null)}>After this reply</button>
-            </div>
-            {applying && applying !== "…" && <p className="ph-sheet-text ph-red" role="alert">{applying}</p>}
-          </div>
-        )}
+        {accessWaits && <p className="ph-sheet-text ph-quiet ph-access-wait" role="status">Applies after this reply. {name} finishes it with its current Access.</p>}
         {note && <p className="ph-sheet-text ph-quiet">{note}</p>}
         <p className={`ph-sheet-text ph-turn-note${result.error ? " ph-red" : props.offline ? " ph-amber" : ""}`} role={result.error ? "alert" : "status"}>
-          {props.offline ? `${props.offline}. ${props.onApplyAccess ? "Model, reasoning, speed and access" : "Model, reasoning and speed"} can change once it's back.`
+          {props.offline ? `${props.offline}. ${props.accessEditable ? "Model, reasoning, speed and access" : "Model, reasoning and speed"} can change once it's back.`
             : result.error ? `Couldn't save: ${result.error}`
             : result.saving ? "Saving…"
             : result.saved ? props.working ? `Saved. ${name} finishes this reply first, then uses it.` : `Saved. ${name} uses it from its next reply.`
