@@ -41,16 +41,47 @@ struct ApexDriver {
     }
   }
 
-  /// No repeat on timeouts. Poll only the named control, including the caret,
-  /// so an unrelated repaint or another field accepting input cannot count.
+  enum Focus { case matched, absent, other }
+
+  /// Only a window that started without app-level focus and stayed that way
+  /// can take the single recovery click. Never chase focus after losing it.
+  static func acquireFocus(read: () throws -> Focus, request: () throws -> Void,
+    recover: () throws -> Void, wait: () -> Void,
+    now: () -> Double = { ProcessInfo.processInfo.systemUptime }) throws {
+    let initial = try read()
+    if initial == .matched { return }
+    try request()
+    var canRecover = initial == .absent
+    func converged() throws -> Bool {
+      let deadline = now() + 0.2
+      while true {
+        switch try read() {
+        case .matched: return true
+        case .other: canRecover = false
+        case .absent: break
+        }
+        if now() >= deadline { return false }
+        wait()
+      }
+    }
+    if try converged() { return }
+    guard canRecover else { throw Refusal("field_focus_changed") }
+    try recover()
+    guard try converged() else { throw Refusal("field_focus_changed") }
+  }
+
+  /// Re-read the named control and caret after every wake. Bursts of events
+  /// must not use up the settling budget before the renderer updates.
   func replace(original: String, inspect: () throws -> State, post: (Key, State) throws -> Void,
     wait: () -> Void = { Thread.sleep(forTimeInterval: 0.02) }) throws -> String {
     var sent = false
     var remaining = text[...]
     func settle(_ value: String, _ selection: NSRange) throws {
-      for attempt in 0...15 {
+      let deadline = ProcessInfo.processInfo.systemUptime + 0.3
+      while true {
         if try inspect().matches(value, selection) { return }
-        if attempt < 15 { wait() }
+        if ProcessInfo.processInfo.systemUptime >= deadline { break }
+        wait()
       }
       throw Refusal(sent ? "field_unverified" : "selection_unverified")
     }
@@ -88,6 +119,22 @@ struct ApexDriver {
 }
 
 extension Accessibility {
+  /// A timeout, unsupported attribute or another target must never be
+  /// mistaken for Electron explicitly reporting no keyboard destination.
+  func entryFocus(root: AXUIElement, window: AXUIElement, field: AXUIElement) -> ApexDriver.Focus {
+    func read(_ name: String, _ expected: AXUIElement) -> ApexDriver.Focus {
+      var result: CFTypeRef?
+      let status = AXUIElementCopyAttributeValue(root, name as CFString, &result)
+      if status == .noValue { return .absent }
+      guard status == .success, let result, CFEqual(result, expected) else { return .other }
+      return .matched
+    }
+    AXUIElementSetMessagingTimeout(root, 0.1)
+    let focusedWindow = read(kAXFocusedWindowAttribute, window)
+    let focusedField = read(kAXFocusedUIElementAttribute, field)
+    return focusedWindow == focusedField ? focusedWindow : .other
+  }
+
   /// Secure fields have no retained reference. Recheck the live role and full
   /// ancestry as well, since a page can replace or protect a field after a read.
   func entryField(_ target: WindowTarget, _ ref: ElementRef, focused: Bool) throws -> AXUIElement {

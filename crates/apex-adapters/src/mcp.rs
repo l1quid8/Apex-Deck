@@ -25,8 +25,8 @@ pub(crate) fn redacted_step(tool: &str, arguments: &Value) -> RedactedStep {
         "enter_text" => {
             let verb = if arguments["submit"] == true { "Replace field and press Return" } else { "Replace field" };
             match arguments["text"].as_str() {
-                Some(text) => format!("{verb} ({} characters)", text.chars().count()),
-                None => verb.into(),
+                Some(text) => format!("{verb} ({} characters, may click field to focus)", text.chars().count()),
+                None => format!("{verb} (may click field to focus)"),
             }
         }
         "type_text" => match arguments["text"].as_str() {
@@ -406,6 +406,7 @@ mod tests {
             assert!(step.risky);
             assert_eq!(step.detail, "");
             assert_eq!(step.title.contains("Return"), submit);
+            assert!(step.title.contains("may click field to focus"));
             assert!(!step.title.contains("SECRET"));
             assert!(step.title.contains("6 characters"));
         }

@@ -265,6 +265,23 @@ enum SkyLight {
     Thread.sleep(forTimeInterval: 0.008)
   }
 
+  /// One window-local click for a hit-tested text field. No move, off-screen
+  /// primer, global input or fallback when routing symbols are unavailable.
+  static func postFocusClick(_ pid: pid_t, windowID: CGWindowID, location: CGPoint,
+    down: CGEvent, up: CGEvent, check: () throws -> Void) throws {
+    guard let post = symbols.postToPid, symbols.setWindowLoc != nil, symbols.setIntField != nil,
+      windowID != 0 else { throw Refusal("background_click_unavailable") }
+    let gesture = nextGestureID()
+    for event in [down, up] {
+      stampMouseEvent(event, pid: pid, windowID: windowID, windowLocation: location,
+        gestureID: gesture, phase: 3, clickState: 1, buttonNumber: 0, subtype: 3)
+    }
+    try check()
+    post(pid, down)
+    defer { post(pid, up) }
+    Thread.sleep(forTimeInterval: 0.028)
+  }
+
   /// Stamp `CGEventSetWindowLocation` on `event`.
   @discardableResult
   static func setWindowLocation(_ event: CGEvent, _ point: CGPoint) -> Bool {

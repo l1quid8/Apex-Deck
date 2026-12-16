@@ -395,10 +395,23 @@ final class Input {
     try postGlobal(up)
   }
 
-  /// Route once. No second prepare between verified typing and Return, and no
-  /// pointer clicks, clipboard or global shortcuts to select the old value.
+  /// Route once. Focus recovery is allowed only before selection or typing.
+  /// Never use the clipboard or global shortcuts to replace the old value.
   func enter(_ driver: ApexDriver, ref: ElementRef, target: WindowTarget, id: String,
     check: () throws -> Void) throws -> String {
+    var clicked = false
+    do {
+      let result = try performEntry(driver, ref: ref, target: target, id: id, clicked: &clicked, check: check)
+      return clicked ? "focus_click=posted " + result : result
+    } catch let error as Refusal where clicked {
+      // A field click can trigger an app handler even when no key followed.
+      let warning = error.code.contains("retry=unsafe") ? "" : "; retry=unsafe; read_screen before continuing"
+      throw Refusal(error.code + "; focus_click=posted" + warning)
+    }
+  }
+
+  private func performEntry(_ driver: ApexDriver, ref: ElementRef, target: WindowTarget, id: String,
+    clicked: inout Bool, check: () throws -> Void) throws -> String {
     let owner = target.app.processIdentifier
     let mode = try mode(for: target, foreground: false)
     guard SkyLight.isKeyboardAuthAvailable else { throw Refusal("background_keyboard_auth_unavailable") }
@@ -407,21 +420,54 @@ final class Input {
     else { throw Refusal("field_value_changed; read_screen again") }
     guard !original.utf16.elementsEqual(driver.text.utf16) else { throw Refusal("field_already_matches; no keys sent") }
     try prepare(target, id: id, mode: mode, beforeFocus: check)
-    func set(_ attribute: String, _ value: CFTypeRef, focused: Bool) throws {
-      _ = try ax.entryField(target, ref, focused: focused)
+    let root = AXUIElementCreateApplication(owner)
+    let events = EntryEvents(root: root, field: field)
+    func unchanged(focused: Bool) throws {
       try check()
+      _ = try ax.entryField(target, ref, focused: focused)
+      guard let current = string(field, kAXValueAttribute), current.utf16.elementsEqual(original.utf16)
+      else { throw Refusal("field_value_changed; read_screen again") }
+      try check()
+    }
+    func set(_ attribute: String, _ value: CFTypeRef, focused: Bool) throws {
+      try unchanged(focused: focused)
       let result = AXUIElementSetAttributeValue(field, attribute as CFString, value)
       guard result == .success else { throw axRefusal("field_preparation_failed", result) }
     }
-    let root = AXUIElementCreateApplication(owner)
-    if !same(element(root, kAXFocusedUIElementAttribute), field) {
-      try set(kAXFocusedAttribute, kCFBooleanTrue, focused: false)
-      for _ in 0..<10 {
-        try check()
-        if same(element(root, kAXFocusedUIElementAttribute), field) { break }
-        pause(0.02)
-      }
+    func focus() throws -> ApexDriver.Focus {
+      try check()
+      return ax.entryFocus(root: root, window: target.window, field: field)
     }
+    try ApexDriver.acquireFocus(read: focus, request: {
+      try set(kAXFocusedAttribute, kCFBooleanTrue, focused: false)
+    }, recover: {
+      // A fresh Electron renderer can report AXFocused on the field while
+      // its application still has neither a focused window nor a responder.
+      guard ElectronAccess.bundled(target.app) else { throw Refusal("field_focus_changed") }
+      let point = CGPoint(x: ref.frame.midX, y: ref.frame.midY)
+      try validPoint(point, target)
+      guard let down = mouseEvent(.leftMouseDown, point, .left),
+        let up = mouseEvent(.leftMouseUp, point, .left) else { throw Refusal("event_creation_failed") }
+      guard point != CGPoint(x: -1, y: -1) else { throw Refusal("field_focus_changed") }
+      let location = SkyLight.stampedWindowLocation(screen: point, windowOrigin: target.frame.origin)
+      try SkyLight.postFocusClick(owner, windowID: target.windowID, location: location, down: down, up: up) {
+        try check()
+        try ax.verify(target)
+        _ = try self.mode(for: target, foreground: false)
+        try unchanged(focused: false)
+        var hit: AXUIElement?
+        guard windowNumber(target.window) == target.windowID,
+          attr(field, kAXFocusedAttribute) as? Bool == true, try focus() == .absent
+        else { throw Refusal("field_focus_changed") }
+        guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success,
+          same(hit, field) else { throw Refusal("field_hit_unverified") }
+        try check()
+      }
+      clicked = true
+      try check()
+      try ax.verify(target)
+      try unchanged(focused: false)
+    }, wait: events.wait)
     var range = CFRange(location: 0, length: original.utf16.count)
     guard let selection = AXValueCreate(.cfRange, &range) else { throw Refusal("invalid_selection") }
     try set(kAXSelectedTextRangeAttribute, selection, focused: true)
@@ -455,7 +501,7 @@ final class Input {
         else { throw Refusal("field_focus_changed") }
         try check()
       }
-    })
+    }, wait: events.wait)
   }
 
   func type(_ rawText: String, target: WindowTarget, id: String, mode: DeliveryMode) throws {
