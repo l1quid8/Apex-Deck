@@ -210,7 +210,7 @@ pub struct Host {
     pub(crate) search: crate::search::Search,
     snapshots: Arc<checkpoints::Snapshots>,
     quit: QuitGate,
-    tool_inventory: crate::tool_inventory::ToolInventoryStore,
+    pub(crate) tool_inventory: crate::tool_inventory::ToolInventoryStore,
     ptys: PtyManager,
     pub(crate) rooms: Mutex<HashMap<String, RoomHandle>>,
     /// Turn chains running now, counted until they have saved.
@@ -3293,13 +3293,12 @@ impl Host {
             let runtime = handle.runtime.clone();
             let (room_id, agent) = (id.clone(), name.clone());
             self.runtime.spawn(async move {
-                match runtime.retire_when_idle(&agent).await {
-                    Ok(true) => {
-                        // The finished reply may have re-listed its old tools.
-                        host.tool_inventory.clear_room_agent(&room_id, agent.as_str());
-                    }
-                    Ok(false) => {}
-                    Err(error) => host.room_event(&room_id, RoomEvent::Failed { id: agent, error }),
+                // `retire_pending` clears the old tool inventory through
+                // `TurnLifecycleHook::on_retired` while it still owns the
+                // agent's slot, so a queued reply's tools are never wiped
+                // after the slot opens.
+                if let Err(error) = runtime.retire_when_idle(&agent).await {
+                    host.room_event(&room_id, RoomEvent::Failed { id: agent, error });
                 }
             });
         }
@@ -6368,6 +6367,158 @@ mod tests {
         assert_eq!(host.computer.grant_scope(&host.computer.admission("chat", "flash")), flash_scope, "flash keeps its remembered computer approvals");
         host.shutdown();
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// Background retirement clears the finished reply's stale tool list inside
+    /// `TurnLifecycleHook::on_retired` while it still owns the agent's slot, so
+    /// tools published by the next reply survive whether background retirement
+    /// runs before or after that next reply.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn next_reply_published_tools_survive_background_retirement() {
+        use apex_core::Participant;
+        struct ToolBot {
+            config: ParticipantConfig,
+            reply: String,
+            tools: Vec<apex_core::server_request::ToolServer>,
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            done: Arc<tokio::sync::Notify>,
+            retired: Arc<AtomicUsize>,
+            on_start: Option<Arc<dyn Fn() + Send + Sync>>,
+            on_cancel: Option<Arc<dyn Fn() + Send + Sync>>,
+        }
+        #[async_trait::async_trait]
+        impl apex_core::Participant for ToolBot {
+            fn config(&self) -> &ParticipantConfig { &self.config }
+            async fn respond(&self, _: apex_core::TurnRequest, _: apex_core::DeltaSink<'_>) -> Result<apex_core::Reply, apex_core::ParticipantError> {
+                unreachable!("room calls respond_with_progress")
+            }
+            async fn respond_with_progress(
+                &self,
+                _: apex_core::TurnRequest,
+                on_progress: apex_core::ProgressSink<'_>,
+            ) -> Result<apex_core::Reply, apex_core::ParticipantError> {
+                if let Some(check) = &self.on_start { check(); }
+                self.started.notify_one();
+                self.release.notified().await;
+                on_progress(apex_core::Progress::ToolServers(&self.tools));
+                self.done.notify_one();
+                Ok(apex_core::Reply::text(self.reply.clone()))
+            }
+            async fn cancel_active_turn(&self) -> Result<bool, String> {
+                if let Some(check) = &self.on_cancel { check(); }
+                self.retired.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            }
+        }
+
+        for queued_before_update in [false, true] {
+            let label = if queued_before_update { "tools-survive-queued-first" } else { "tools-survive-bg-first" };
+            let (mut handle, _, path) = checkpoint_fixture(label);
+            let mut full_cfg = apex_core::testing::ScriptedParticipant::new("null", &[]).config().clone();
+            full_cfg.access = apex_core::Access::Full;
+            let mut read_cfg = full_cfg.clone();
+            read_cfg.access = apex_core::Access::Read;
+
+            let host = Host::new(HostPaths { data: path.join("data"), downloads: None }, tokio::runtime::Handle::current());
+            let turn1_started = Arc::new(tokio::sync::Notify::new());
+            let turn1_release = Arc::new(tokio::sync::Notify::new());
+            let turn1_retired = Arc::new(AtomicUsize::new(0));
+            let turn1_saw_old_tools = Arc::new(AtomicBool::new(false));
+            let turn1_host = Arc::clone(&host);
+            let turn1_flag = Arc::clone(&turn1_saw_old_tools);
+            let turn1_bot = Arc::new(ToolBot {
+                config: full_cfg.clone(),
+                reply: "Turn 1 done.".into(),
+                tools: vec![apex_core::server_request::ToolServer::from("old-tool".to_string())],
+                started: turn1_started.clone(),
+                release: turn1_release.clone(),
+                done: Arc::default(),
+                retired: turn1_retired.clone(),
+                on_start: None,
+                on_cancel: Some(Arc::new(move || {
+                    let had_old = turn1_host
+                        .tool_inventory
+                        .lookup_live_for_room("chat", "null")
+                        .is_some_and(|list| list.iter().any(|s| s.token == "old-tool"));
+                    turn1_flag.store(had_old, Ordering::SeqCst);
+                })),
+            });
+
+            let hook = Arc::new(crate::computer::TurnHook {
+                host: Arc::downgrade(&host),
+                computer: Arc::clone(&host.computer),
+                thread: "chat".into(),
+                work_room: true,
+                ended: None,
+            });
+            handle.runtime = ConcurrentRoom::new(Room::new(vec![turn1_bot], RoomOptions::default()))
+                .with_turn_lifecycle(hook);
+            handle.room = handle.runtime.room();
+            handle.approvals = handle.room.lock().await.approvals_handle();
+            handle.checkpoint.lock().unwrap().snapshot = handle.room.lock().await.snapshot();
+            host.rooms.lock().unwrap().insert("chat".into(), handle.clone());
+
+            let batch1 = handle.runtime.begin_post("@null first", None, &|_| {}).await.unwrap();
+            host.run_batch_in_background("chat".into(), handle.clone(), batch1);
+            tokio::time::timeout(std::time::Duration::from_secs(3), turn1_started.notified())
+                .await
+                .expect("turn 1 must start");
+
+            let turn2_done = Arc::new(tokio::sync::Notify::new());
+            let turn2_saw_cleared = Arc::new(AtomicBool::new(false));
+            let turn2_host = Arc::clone(&host);
+            let turn2_flag = Arc::clone(&turn2_saw_cleared);
+            let turn2_bot = Arc::new(ToolBot {
+                config: read_cfg.clone(),
+                reply: "Turn 2 done.".into(),
+                tools: vec![apex_core::server_request::ToolServer::from("new-tool".to_string())],
+                started: Arc::default(),
+                release: Arc::new(tokio::sync::Notify::new()),
+                done: turn2_done.clone(),
+                retired: Arc::default(),
+                on_start: Some(Arc::new(move || {
+                    let cleared = turn2_host.tool_inventory.lookup_live_for_room("chat", "null").is_none();
+                    turn2_flag.store(cleared, Ordering::SeqCst);
+                })),
+                on_cancel: None,
+            });
+            turn2_bot.release.notify_one();
+
+            if queued_before_update {
+                let batch2 = handle.runtime.begin_post("@null second", None, &|_| {}).await.unwrap();
+                host.run_batch_in_background("chat".into(), handle.clone(), batch2);
+                host.room_update_participant("chat".into(), read_cfg.clone()).await.unwrap();
+                assert!(handle.room.lock().await.replace_turn_settings(turn2_bot));
+            } else {
+                host.room_update_participant("chat".into(), read_cfg.clone()).await.unwrap();
+                // Let the spawned `retire_when_idle` task reserve its slot boundary ahead of turn 2.
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                assert!(handle.room.lock().await.replace_turn_settings(turn2_bot));
+                let batch2 = handle.runtime.begin_post("@null second", None, &|_| {}).await.unwrap();
+                host.run_batch_in_background("chat".into(), handle.clone(), batch2);
+            }
+
+            turn1_release.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(3), turn2_done.notified())
+                .await
+                .expect("turn 2 must finish");
+            // Wait for any trailing background retirement task to settle.
+            handle.runtime.wait_for_participant_slot(&ParticipantId::new("null")).await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+            assert_eq!(turn1_retired.load(Ordering::SeqCst), 1, "{label}: old worker retired once");
+            assert!(turn1_saw_old_tools.load(Ordering::SeqCst), "{label}: turn 1 re-published old-tool before retirement");
+            assert!(turn2_saw_cleared.load(Ordering::SeqCst), "{label}: old reply's re-published tools were cleared before turn 2 started");
+            let live = host
+                .tool_inventory
+                .lookup_live_for_room("chat", "null")
+                .expect("turn 2's published tools must survive background retirement");
+            assert!(live.iter().any(|s| s.token == "new-tool"), "{label}: expected new-tool in {live:?}");
+            assert!(!live.iter().any(|s| s.token == "old-tool"), "{label}: stale old-tool remained in {live:?}");
+            host.shutdown();
+            std::fs::remove_dir_all(path).unwrap();
+        }
     }
 
     #[tokio::test]
