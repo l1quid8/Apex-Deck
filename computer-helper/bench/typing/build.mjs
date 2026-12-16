@@ -1,5 +1,5 @@
-// Bundles the fixture page for the Electron half of the bench.
-// The Brave half needs no build: it serves the same HTML and uses plain React.
+// Bundles the fixture page (pages/app.jsx, with React) into dist/app.js, which the
+// fixture server hands to the bench window. run.mjs calls this before every run.
 
 import { execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
