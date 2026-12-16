@@ -391,26 +391,32 @@ capture timeout (`change_not_checked`). Notice also that because each `observe` 
 
 ### Probe overhead
 
-`TypingBenchmarkTests` (`scripts/benchmark-typing.sh`, `APEX_TYPING_TRIALS=5`) run after the hooks
-and PR review fixes, with tracing off (`Server()` defaults to `traceSink: nil`, so `ActionTrace.span`
-is an `@inline(__always)` pass-through with zero clock reads or allocations; verified in
-`ActionCheckTests`). Every scenario passed `5/5` (`40/40` total, `0` missed, `0` duplicates):
+**Before-and-after hook overhead was not measured.** Neither the pre-hook (`origin/main`) baseline
+nor a tracing-on comparison run was executed.
+
+The table below is a **correctness check** of `TypingBenchmarkTests` (`scripts/benchmark-typing.sh`,
+`APEX_TYPING_TRIALS=5`) run after the hooks and PR review fixes with tracing off (`Server()`
+defaults to `traceSink: nil`, so no `ActionTrace` object is allocated per request). Every scenario
+passed `5/5` (`40/40` total, `0` missed, `0` duplicates):
 
 | Scenario (`n = 5` each) | Before hooks | After hooks, tracing off (`submit_p50` / `tool_p50` / `tool_max` ms) | After hooks, tracing on |
 |---|---|---|---|
-| AppKit `set_value` | not run separately | `323 / 827 / 1252` (`5/5`) | not run separately |
-| AppKit `type_text` | not run separately | `1797 / 2237 / 2609` (`5/5`) | not run separately |
-| AppKit `enter_text` | not run separately | `148 / 166 / 216` (`5/5`) | not run separately |
-| AppKit `enter_text_unfocused_512` | not run separately | `948 / 956 / 1017` (`5/5`) | not run separately |
-| SwiftUI `set_value` | not run separately | `247 / 711 / 766` (`5/5`) | not run separately |
-| SwiftUI `type_text` | not run separately | `1715 / 2219 / 2255` (`5/5`) | not run separately |
-| SwiftUI `enter_text` | not run separately | `157 / 179 / 191` (`5/5`) | not run separately |
-| SwiftUI `enter_text_unfocused_512` | not run separately | `1147 / 1157 / 1235` (`5/5`) | not run separately |
+| AppKit `set_value` | not run | `323 / 827 / 1252` (`5/5`) | not run |
+| AppKit `type_text` | not run | `1797 / 2237 / 2609` (`5/5`) | not run |
+| AppKit `enter_text` | not run | `148 / 166 / 216` (`5/5`) | not run |
+| AppKit `enter_text_unfocused_512` | not run | `948 / 956 / 1017` (`5/5`) | not run |
+| SwiftUI `set_value` | not run | `247 / 711 / 766` (`5/5`) | not run |
+| SwiftUI `type_text` | not run | `1715 / 2219 / 2255` (`5/5`) | not run |
+| SwiftUI `enter_text` | not run | `157 / 179 / 191` (`5/5`) | not run |
+| SwiftUI `enter_text_unfocused_512` | not run | `1147 / 1157 / 1235` (`5/5`) | not run |
 
 Note: an earlier attempt while the iOS Simulator load spike was active hit `app_has_no_window` on
-AppKit `type_text`; this clean `40/40` pass ran immediately afterwards as load dropped. Pre-hook
-(`origin/main`) and tracing-on typing runs were not executed separately because `ActionTrace` is
-compiled out of Stable/Nightly and bypassed completely when `traceSink == nil`.
+AppKit `type_text`; this clean `40/40` pass ran immediately afterwards as load dropped. This run
+confirms typing correctness with tracing off, not probe overhead. For channel compilation scope:
+`ActionTrace` lives in `SpikeCore` and is compiled into every channel; only the Dev-only file sink
+(`ActionTraceFile.swift`, guarded by `#if APEX_DEV_HMR && !APEX_NIGHTLY`) is compiled out of
+Stable and Nightly. Untraced calls skip instrumentation at runtime because `traceSink` is `nil`
+and no per-request `ActionTrace` is created.
 
 ## 9. B04
 
@@ -475,6 +481,11 @@ compiled out of Stable/Nightly and bypassed completely when `traceSink == nil`.
   Recording is granted on this Mac (and PR 0 must not alter OS grants). **Evidence:** preflight
   logs (`screen_recording: true`); `change_not_checked` was still observed 11 times under load.
   **Next step:** none in PR 0.
+- **Case:** before-and-after probe overhead comparison (`TypingBenchmarkTests` on `origin/main` vs
+  after hooks tracing off vs tracing on). **What happened:** not run. Only the post-hook tracing-off
+  correctness check (`40/40` passed) was run. **Evidence:** Section 8 ("Probe overhead").
+  **Next step:** run the paired pre-hook / tracing-off / tracing-on comparison on an idle Mac if
+  numeric hook overhead is required before PR 1.
 - **Case:** V20 (draft handoff to Alfred). **What happened:** not run. It is disabled in v1, so
   it is untested by design. **Evidence:** product decision (draft export off in v1). **Next step:**
   none in PR 0.
