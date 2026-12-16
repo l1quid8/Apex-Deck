@@ -426,7 +426,7 @@ final class Input {
     guard let selection = AXValueCreate(.cfRange, &range) else { throw Refusal("invalid_selection") }
     try set(kAXSelectedTextRangeAttribute, selection, focused: true)
 
-    return try driver.replace(original: original, inspect: {
+    func inspect() throws -> ApexDriver.State {
       try check()
       _ = try ax.entryField(target, ref, focused: true)
       guard let value = string(field, kAXValueAttribute), let caret = selectedRange(field) else {
@@ -434,7 +434,8 @@ final class Input {
       }
       try check()
       return ApexDriver.State(value: value, selection: NSRange(location: caret.location, length: caret.length))
-    }, post: { key in
+    }
+    return try driver.replace(original: original, inspect: inspect, post: { key, expected in
       let code: CGKeyCode = key == .enter ? 36 : 0
       guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
         let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
@@ -446,6 +447,9 @@ final class Input {
         }
       }
       try SkyLight.postKeyPair(owner, down: down, up: up) {
+        // Autocomplete can change a field without changing focus while macOS
+        // prepares authentication. Never send a stale prefix or Return.
+        try expected.validateDispatch(inspect())
         guard same(element(root, kAXFocusedWindowAttribute), target.window),
           same(element(root, kAXFocusedUIElementAttribute), field)
         else { throw Refusal("field_focus_changed") }

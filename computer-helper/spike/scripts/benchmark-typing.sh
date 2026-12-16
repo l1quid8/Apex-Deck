@@ -15,5 +15,5 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 swiftc Benchmarks/TypingFixture.swift -o "$app/Contents/MacOS/TypingFixture"
-codesign --sign - "$app"
+codesign --force --sign - "$app"
 APEX_TYPING_FIXTURE="$app" swift test --filter TypingBenchmarkTests

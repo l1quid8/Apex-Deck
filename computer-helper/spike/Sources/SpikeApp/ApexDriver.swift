@@ -24,8 +24,11 @@ struct ApexDriver {
 
   enum Key: Equatable { case text([UInt16]), enter }
   struct State {
-    var value: String
-    var selection: NSRange
+    let value: String
+    let selection: NSRange
+    func validateDispatch(_ live: State) throws {
+      guard matches(live.value, live.selection) else { throw Refusal("field_changed_before_dispatch") }
+    }
     func matches(_ expected: String, _ range: NSRange) -> Bool {
       selection == range && value.utf16.elementsEqual(expected.utf16)
     }
@@ -33,7 +36,7 @@ struct ApexDriver {
 
   /// No repeat on timeouts. Poll only the named control, including the caret,
   /// so an unrelated repaint or another field accepting input cannot count.
-  func replace(original: String, inspect: () throws -> State, post: (Key) throws -> Void,
+  func replace(original: String, inspect: () throws -> State, post: (Key, State) throws -> Void,
     wait: () -> Void = { Thread.sleep(forTimeInterval: 0.02) }) throws -> String {
     var sent = false
     var remaining = text[...]
@@ -59,13 +62,14 @@ struct ApexDriver {
         }
         guard !chunk.isEmpty else { throw Refusal("character_too_long") }
         try settle(expected, selection)
+        let before = State(value: expected, selection: selection)
         expected = sent ? expected + chunk : chunk
         sent = true
-        try post(.text(Array(chunk.utf16)))
+        try post(.text(Array(chunk.utf16)), before)
         selection = NSRange(location: expected.utf16.count, length: 0)
       }
       try settle(expected, selection)
-      if submit { try post(.enter) }
+      if submit { try post(.enter, State(value: expected, selection: selection)) }
       let result = submit ? "return=posted submission=unknown; verify the destination or outcome before continuing"
         : "return=not_requested"
       return "method=background_keyboard field=verified \(result)"

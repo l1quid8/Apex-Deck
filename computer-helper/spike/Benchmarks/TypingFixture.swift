@@ -3,11 +3,12 @@ import CryptoKit
 import SwiftUI
 
 // Report from the app's submit handlers, independently of what Accessibility reads back.
-// Only a digest and the field name cross the process boundary.
+// Only the time, digest and field name cross the process boundary.
 let report = URL(fileURLWithPath: CommandLine.arguments[1])
 func record(_ field: String, _ text: String) {
+  let submitted = ProcessInfo.processInfo.systemUptime
   let digest = Data(SHA256.hash(data: Data(text.utf8))).base64EncodedString()
-  let line = Data("\(field) \(digest)\n".utf8)
+  let line = Data("\(field) \(digest) \(submitted)\n".utf8)
   FileHandle.standardOutput.write(line)
 }
 

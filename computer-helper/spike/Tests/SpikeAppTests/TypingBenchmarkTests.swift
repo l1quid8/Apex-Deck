@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CryptoKit
 import SpikeCore
 import XCTest
@@ -45,30 +46,54 @@ final class TypingBenchmarkTests: XCTestCase {
       if let tap = server.activity.tap { CFMachPortInvalidate(tap) }
       server.turns.end(token)
     }
+    let trials = min(50, max(1, Int(environment["APEX_TYPING_TRIALS"] ?? "") ?? 10))
+    // The tap lives on the main run loop. Just like the real helper, run
+    // synchronous AX calls on the action queue and leave the main loop free.
+    let finished = expectation(description: "typing benchmark")
+    server.queue.async {
+      defer { finished.fulfill() }
+      do { try self.runTrials(server, log: log, trials: trials) }
+      catch { XCTFail("benchmark failed: \(error)") }
+    }
+    wait(for: [finished], timeout: Double(trials) * 90 + 30)
+  }
+
+  private func runTrials(_ server: Server, log: URL, trials: Int) throws {
+    func median(_ times: [Int]) -> String {
+      guard !times.isEmpty else { return "n/a" }
+      let sorted = times.sorted()
+      return String((sorted[(sorted.count - 1) / 2] + sorted[sorted.count / 2]) / 2)
+    }
     func call(_ name: String, _ args: [String: Any]) throws {
       _ = try server.call(["name": name, "arguments": args], id: UUID().uuidString)
     }
-    func field(_ index: Int) throws -> [String: Any] {
+    func field(_ index: Int, focus: Bool = false) throws -> [String: Any] {
       try call("read_screen", [:])
       let reading = try XCTUnwrap(server.snapshot)
       let fields = reading.elements.enumerated().filter { $0.element.role == "AXTextField" }
         .sorted { $0.element.frame.minY < $1.element.frame.minY }
       guard fields.count == 2 else { throw Refusal("fixture_fields_missing") }
+      let ref = fields[index].element
+      let root = AXUIElementCreateApplication(reading.target.app.processIdentifier)
+      let control = try XCTUnwrap(ref.element)
+      if focus && !same(element(root, kAXFocusedUIElementAttribute), control) {
+        try call("click", ["snapshot": reading.id, "element": fields[index].offset + 1])
+        guard same(element(root, kAXFocusedUIElementAttribute), control) else { throw Refusal("fixture_focus_failed") }
+        return try field(index)
+      }
       return ["snapshot": reading.id, "element": fields[index].offset + 1]
     }
-    let trials = min(50, max(1, Int(environment["APEX_TYPING_TRIALS"] ?? "") ?? 10))
     var methods = ["set_value", "type_text"]
     if Server.tools.contains(where: { $0["name"] as? String == "enter_text" }) { methods.append("enter_text") }
     func reports() throws -> [String] { try String(contentsOf: log, encoding: .utf8).components(separatedBy: "\n").filter { !$0.isEmpty } }
     for (index, label) in ["AppKit", "SwiftUI"].enumerated() {
       for (methodIndex, method) in methods.enumerated() {
-        var successes = 0, duplicates = 0, times = [Int]()
+        var successes = 0, duplicates = 0, missed = 0, submitTimes = [Int](), toolTimes = [Int]()
         for trial in 1...trials {
           let expected = "Deck-\(methodIndex)-\(trial)-sample-🌍é"
           let digest = Data(SHA256.hash(data: Data(expected.utf8))).base64EncodedString()
           // Give all methods the same focused, non-empty starting field.
-          try call("click", field(index))
-          let args = try field(index)
+          let args = try field(index, focus: true)
           let before = try reports().count
           let start = ProcessInfo.processInfo.systemUptime
           do {
@@ -85,19 +110,26 @@ final class TypingBenchmarkTests: XCTestCase {
           } catch let error as Refusal {
             print("BENCH refused", label, method, error.code.components(separatedBy: ";")[0])
           }
+          let completed = ProcessInfo.processInfo.systemUptime
           for _ in 0..<25 { if try reports().count > before { break }; pause(0.02) }
-          let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
           pause(0.1)
           let new = try reports().dropFirst(before)
+          if new.isEmpty { missed += 1 }
           if new.count > 1 { duplicates += 1 }
-          if new.count == 1 && new.first == "\(label) \(digest)" { successes += 1; times.append(elapsed) }
+          guard new.count == 1, let report = new.first else { continue }
+          let parts = report.split(separator: " ")
+          if parts.count == 3, parts[0] == label, parts[1] == digest,
+            let accepted = Double(parts[2]), accepted >= start {
+            successes += 1
+            submitTimes.append(Int((accepted - start) * 1000))
+            toolTimes.append(Int((completed - start) * 1000))
+          }
         }
-        times.sort()
-        let median = times.isEmpty ? "n/a" : String((times[(times.count - 1) / 2] + times[times.count / 2]) / 2)
-        print("BENCH \(label) \(method) correct=\(successes)/\(trials) duplicates=\(duplicates) successful_p50_ms=\(median)")
+        print("BENCH \(label) \(method) correct=\(successes)/\(trials) missed=\(missed) duplicates=\(duplicates)"
+          + " submit_p50_ms=\(median(submitTimes)) tool_p50_ms=\(median(toolTimes))")
       }
     }
   }
 
-  private func pause(_ seconds: Double) { RunLoop.current.run(until: Date(timeIntervalSinceNow: seconds)) }
+  private func pause(_ seconds: Double) { Thread.sleep(forTimeInterval: seconds) }
 }

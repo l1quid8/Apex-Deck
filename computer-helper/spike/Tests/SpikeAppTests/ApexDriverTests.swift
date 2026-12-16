@@ -58,7 +58,7 @@ final class ApexDriverTests: XCTestCase {
       ApexDriver.State(value: "old", selection: NSRange(location: 1, length: 2)), selected] {
       let original = state.value == "old" && state.selection == selected.selection ? "secret" : "old"
       XCTAssertThrowsError(try driver.replace(original: original, inspect: { state },
-        post: { _ in XCTFail("unexpected event") }, wait: {}))
+        post: { _, _ in XCTFail("unexpected event") }, wait: {}))
     }
   }
 
@@ -68,7 +68,8 @@ final class ApexDriverTests: XCTestCase {
       let request = try ApexDriver(["text": text, "submit": submit, "element": 1, "snapshot": "id"])
       var value = "", returns = 0, chunks = 0, waits = 0
       var state = selected
-      let reply = try request.replace(original: "old", inspect: { state }, post: { key in
+      let reply = try request.replace(original: "old", inspect: { state }, post: { key, expected in
+        try expected.validateDispatch(state)
         switch key {
         case .enter:
           XCTAssertEqual(value, text)
@@ -102,12 +103,33 @@ final class ApexDriverTests: XCTestCase {
         if failure == "wrong_value" { return .init(value: "WRONG!", selection: NSRange(location: 6, length: 0)) }
         if failure == "wrong_caret" { return .init(value: "secret", selection: NSRange(location: 0, length: 0)) }
         throw Refusal(failure)
-      }, post: { posts.append($0) }, wait: {})) { error in
+      }, post: { key, _ in posts.append(key) }, wait: {})) { error in
         let code = (error as? Refusal)?.code ?? ""
         XCTAssertTrue(code.contains("retry=unsafe"))
         XCTAssertFalse(code.contains("secret"))
       }
       XCTAssertEqual(posts, [.text(Array("secret".utf16))])
+    }
+  }
+
+  func testAutocompleteAfterVerificationBlocksReturnEvenWithFocusIntact() throws {
+    let request = try ApexDriver(args.merging(["submit": true]) { $1 })
+    for change in ["autocomplete", "selection"] {
+      var state = selected
+      var events = [ApexDriver.Key]()
+      XCTAssertThrowsError(try request.replace(original: "old", inspect: { state }, post: { key, expected in
+        if key == .enter {
+          state = change == "autocomplete"
+            ? .init(value: "secret.com", selection: state.selection)
+            : .init(value: state.value, selection: NSRange(location: 0, length: 6))
+        }
+        try expected.validateDispatch(state)
+        events.append(key)
+        state = .init(value: "secret", selection: NSRange(location: 6, length: 0))
+      }, wait: {})) { error in
+        XCTAssertTrue((error as? Refusal)?.code.contains("field_changed_before_dispatch") == true)
+      }
+      XCTAssertEqual(events, [.text(Array("secret".utf16))])
     }
   }
 
@@ -123,7 +145,7 @@ final class ApexDriverTests: XCTestCase {
     XCTAssertThrowsError(try request.replace(original: "old", inspect: {
       try latch.check("trial", epoch: epoch)
       return self.selected
-    }, post: { _ in count += 1; latch.motion() }, wait: {}))
+    }, post: { _, _ in count += 1; latch.motion() }, wait: {}))
     XCTAssertEqual(count, 1)
   }
 
@@ -134,7 +156,7 @@ final class ApexDriverTests: XCTestCase {
     let driver = try ApexDriver(args.merging(["submit": true]) { $1 })
     var events = [ApexDriver.Key]()
     XCTAssertThrowsError(try driver.replace(original: "old", inspect: { self.selected },
-      post: { events.append($0) }, wait: {}))
+      post: { key, _ in events.append(key) }, wait: {}))
     XCTAssertEqual(events.count, 1)
     XCTAssertFalse(events.contains(.enter))
   }

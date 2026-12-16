@@ -11,7 +11,7 @@ final class AXReaderTests: XCTestCase {
     var frame: CGRect? = CGRect(x: 0, y: 0, width: 100, height: 20)
     var title: String = ""
     var description: String = ""
-    var value: String = ""
+    var value: String? = ""
     var pressable: Bool = false
     var children: [Int] = []
   }
@@ -50,6 +50,18 @@ final class AXReaderTests: XCTestCase {
         children: { onChildren?(id); return n.children }
       )
     }
+  }
+
+  func testMissingValueCannotAuthorizeReplacingAnEmptyField() throws {
+    var reader = makeReader(tree: [
+      0: FakeNode(children: [1, 2]),
+      1: FakeNode(role: "AXTextField", value: nil),
+      2: FakeNode(role: "AXTextField", value: ""),
+    ])
+    reader.walk(0, depth: 0)
+    XCTAssertEqual(reader.elements.count, 2)
+    XCTAssertNil(try XCTUnwrap(reader.elements.first).valueHash)
+    XCTAssertNotNil(try XCTUnwrap(reader.elements.last).valueHash)
   }
 
   func testDepthLimitClipsOnlyOverDeepBranchAndStillReadsSiblings() {

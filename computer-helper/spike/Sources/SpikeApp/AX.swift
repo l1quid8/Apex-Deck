@@ -172,7 +172,7 @@ struct AXNodeInfo<Node: Hashable> {
   let frame: CGRect?
   let title: String
   let description: String
-  let value: () -> String
+  let value: () -> String?
   let pressable: () -> Bool
   let children: () -> [Node]
   /// The element itself, kept so `set_value` can write into the control that was read.
@@ -226,11 +226,11 @@ private func batchAttrs(_ e: AXUIElement) -> [CFTypeRef?]? {
   }
 }
 
-private func axValueString(_ e: AXUIElement) -> String {
-  guard let v = attr(e, kAXValueAttribute) else { return "" }
+private func axValueString(_ e: AXUIElement) -> String? {
+  guard let v = attr(e, kAXValueAttribute) else { return nil }
   if let s = v as? String { return s }
   if let n = v as? NSNumber { return "\(n)" }
-  return ""
+  return nil
 }
 
 private func inspectAXElement(_ e: AXUIElement) -> AXNodeInfo<AXUIElement> {
@@ -360,7 +360,11 @@ struct AXTreeReader<Node: Hashable> {
     }
     if !info.role.isEmpty, let f = info.frame {
       let label = info.title.isEmpty ? info.description : info.title
-      let value = info.value()
+      let observed = info.value()
+      let value = observed ?? ""
+      // An unavailable value can still be listed, but must never stand in
+      // for a known empty field when authorizing a replacement.
+      let valueHash = info.role == kAXTextFieldRole ? observed.map { Array($0.utf16).hashValue } : nil
       if Self.textRoles.contains(info.role) || !label.isEmpty || !value.isEmpty || info.pressable() {
         let n = elements.count + 1
         var line = "\(n). \(info.role) \"\(oneLine(label, limit: 200))\""
@@ -369,7 +373,7 @@ struct AXTreeReader<Node: Hashable> {
         add(
           ElementRef(
             frame: f, role: info.role, label: oneLine(label, limit: 200), element: info.element,
-            ownerPID: info.pid, valueHash: info.role == kAXTextFieldRole ? Array(value.utf16).hashValue : nil), line)
+            ownerPID: info.pid, valueHash: valueHash), line)
         if stopped { return }
       }
     }
