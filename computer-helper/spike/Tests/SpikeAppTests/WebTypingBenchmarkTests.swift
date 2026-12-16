@@ -10,16 +10,31 @@ import XCTest
 /// window; this test only ever reads or types into the one process it is handed, and tells the
 /// fixture nothing about the text but its length and hash.
 final class WebTypingBenchmarkTests: XCTestCase {
+  /// Asked before any window opens: which tools does this helper have?
+  private struct Probe: Decodable {
+    let probe: Bool
+    let rows: String
+  }
+  /// One window, and what to do in it. run.mjs opens the window and writes one of these for it,
+  /// so this process only ever meets the one window.
   private struct Plan: Decodable {
     let url: URL
     let app: String
     let pid: Int32
-    let trials: Int
-    let fields: [String]
-    let methods: [String]
+    let field: String
+    let method: String
+    /// "untouched": nothing has clicked, typed or written in this window since it opened; the
+    /// helper has only read it. The plan is then exactly one trial, because after one trial the
+    /// window is no longer untouched.
+    /// "reused": the helper clicks the field once, in the background, and then every trial runs
+    /// in this same window, one after another.
+    let window: String
+    /// The number of the first trial here, and how many there are.
+    let first: Int
+    let count: Int
     /// "mixed" adds an emoji and an accented letter; "ascii" does not.
     let text: String
-    /// A file run.mjs made for the results, one line per cell, so they never have to be
+    /// A file run.mjs made for the results, one line per trial, so they never have to be
     /// picked out of this process's other output.
     let rows: String
   }
@@ -33,44 +48,11 @@ final class WebTypingBenchmarkTests: XCTestCase {
   private static let fronts: Set<String> = ["bench_window_came_forward", "another_app_came_forward",
     "front_app_restored", "front_app_not_restored", "front_app_kept"]
 
-  /// What one cell's trials added up to: counts and times, nothing typed.
-  private struct Tally {
-    var passed = 0, failedSilently = 0, refusedLanded = 0
-    var reasons = [String: Int](), refused = [String: Int](), readRetries = [String: Int]()
-    var flaggedPassed = [String: Int](), flaggedFailed = [String: Int](), front = [String: Int]()
-    var times = [Int](), readTimes = [Int]()
-
-    /// Every trial ends exactly one way: refused, passed or failed.
-    mutating func record(declined: String?, grade: (pass: Bool, reasons: [String]), said: Set<String>) {
-      for note in said.intersection(WebTypingBenchmarkTests.fronts) { front[note, default: 0] += 1 }
-      let flagged = said.intersection(WebTypingBenchmarkTests.cautions)
-      if let declined = declined {
-        // The helper said no. That is a result of its own, kept apart from typing that went
-        // wrong, and it is never a pass: an agent told no tries again. Whether the text went
-        // in anyway is counted, because then trying again types it twice.
-        refused[declined, default: 0] += 1
-        if grade.pass { refusedLanded += 1 }
-      } else if grade.pass {
-        passed += 1
-        // A caution on a call that worked is a false alarm.
-        for note in flagged { flaggedPassed[note, default: 0] += 1 }
-      } else {
-        for reason in grade.reasons { reasons[reason, default: 0] += 1 }
-        // The worst kind: the helper gave no sign that anything was wrong.
-        if flagged.isEmpty { failedSilently += 1 }
-        for note in flagged { flaggedFailed[note, default: 0] += 1 }
-      }
-    }
-
-    func cell(field: String, method: String, trials: Int) -> [String: Any] {
-      let times = self.times.sorted(), readTimes = self.readTimes.sorted()
-      var cell: [String: Any] = ["field": field, "method": method, "trials": trials, "passed": passed,
-        "reasons": reasons, "failedSilently": failedSilently, "flagged": ["passed": flaggedPassed, "failed": flaggedFailed],
-        "refused": refused, "refusedLanded": refusedLanded, "front": front, "readRetries": readRetries,
-        "readP50Ms": readTimes[readTimes.count / 2]]
-      if !times.isEmpty { cell["toolP50Ms"] = times[times.count / 2]; cell["toolMaxMs"] = times[times.count - 1] }
-      return cell
-    }
+  /// A refusal's code as a bare name. A few of the helper's refusals are whole sentences; those
+  /// are all counted under one name, so that a row never carries a sentence.
+  private static func name(_ refusal: Refusal) -> String {
+    let code = refusal.code.components(separatedBy: ";")[0]
+    return code.range(of: "^[A-Za-z][A-Za-z0-9_]{0,79}$", options: .regularExpression) == nil ? "unnamed_refusal" : code
   }
 
   func testTypeIntoWebFields() throws {
@@ -84,9 +66,14 @@ final class WebTypingBenchmarkTests: XCTestCase {
   }
 
   private func drive(_ raw: String) throws {
+    if let asked = try? JSONDecoder().decode(Probe.self, from: Data(raw.utf8)), asked.probe {
+      return try emit(["tools": Server.tools.compactMap { $0["name"] as? String }.sorted()], to: asked.rows)
+    }
     let plan = try JSONDecoder().decode(Plan.self, from: Data(raw.utf8))
-    guard plan.trials >= 1, plan.trials <= 50, !plan.fields.isEmpty, !plan.methods.isEmpty,
-      plan.fields.allSatisfy({ Self.labels[$0] != nil }), plan.methods.allSatisfy(Self.methods.contains),
+    guard plan.first >= 1, plan.count >= 1, plan.first + plan.count - 1 <= 50,
+      Self.labels[plan.field] != nil, Self.methods.contains(plan.method),
+      // An untouched window is good for one trial. More would be counted under the wrong name.
+      plan.window == "reused" || (plan.window == "untouched" && plan.count == 1),
       ["mixed", "ascii"].contains(plan.text), plan.url.host == "127.0.0.1"
     else { throw Refusal("invalid_plan") }
     guard Server.sessionAvailable() else { throw Refusal("session_locked_or_unavailable") }
@@ -131,7 +118,7 @@ final class WebTypingBenchmarkTests: XCTestCase {
       catch let refusal as Refusal { XCTFail("benchmark stopped: \(refusal.code)") }
       catch { XCTFail("benchmark stopped: \(error)") }
     }
-    wait(for: [finished], timeout: Double(plan.trials * plan.fields.count * plan.methods.count) * 30 + 60)
+    wait(for: [finished], timeout: Double(plan.count) * 30 + 60)
   }
 
   private func run(_ plan: Plan, server: Server, app: NSRunningApplication, token: String) throws {
@@ -151,12 +138,16 @@ final class WebTypingBenchmarkTests: XCTestCase {
       })
     }
     /// A fresh reading, the number it gives the field with this label, and how long the read took.
-    /// A read that is refused or comes back without the field is tried again for a few seconds
-    /// and counted in `retried`: the window is there, so that is the helper's reading going wrong.
+    /// A read that is refused or comes back without the field is tried again, long enough to
+    /// ride out a busy Mac, and counted in `retried`: the window is there, so that is the
+    /// helper's reading going wrong.
     func locate(_ label: String, retried: inout [String: Int]) throws -> (target: [String: Any], ms: Int) {
       var last = ""
-      let deadline = ProcessInfo.processInfo.systemUptime + 5
+      let deadline = ProcessInfo.processInfo.systemUptime + 15
       repeat {
+        // With its window gone there is nothing left to read, and nothing to wait for:
+        // run.mjs closed it, or was killed and took it along. Asking sends the process nothing.
+        guard kill(plan.pid, 0) == 0 else { throw Refusal("fixture_window_gone") }
         let started = ProcessInfo.processInfo.systemUptime
         do {
           try call("read_screen", [:])
@@ -174,56 +165,72 @@ final class WebTypingBenchmarkTests: XCTestCase {
           } else {
             last = "field_not_in_reading"
           }
+          retried[last, default: 0] += 1
         } catch let refusal as Refusal {
+          // Counted under its name. Its own words are only for the person, if the run stops here.
           last = refusal.code.components(separatedBy: ";")[0]
+          retried[Self.name(refusal), default: 0] += 1
         }
-        retried[last, default: 0] += 1
         pause(0.25)
       } while ProcessInfo.processInfo.systemUptime < deadline
       throw Refusal("fixture_not_readable; \(last)")
     }
-    let tools = Set(Server.tools.compactMap { $0["name"] as? String })
+    guard Set(Server.tools.compactMap { $0["name"] as? String }).contains(plan.method) else {
+      throw Refusal("tool_not_in_this_helper")
+    }
     // The same switch request_app throws for an Electron app; without it the page reads as empty.
     server.electron.ensure(app, token: token)
-    // Chromium builds the page's tree a moment after that. Wait for it here, so a retry
-    // counted in a cell is never just the page arriving.
+    let label = Self.labels[plan.field] ?? ""
+    let submit = plan.field == "search"
+    // Chromium builds the page's tree a moment after that. Wait for it here, so a reading
+    // counted as repeated in a trial is never just the page arriving. Reading is all this does:
+    // an untouched window is still untouched after it.
     var arriving = [String: Int]()
-    _ = try locate(Self.labels[plan.fields[0]] ?? "", retried: &arriving)
-    for field in plan.fields {
-      let label = Self.labels[field] ?? ""
-      let submit = field == "search"
-      for method in plan.methods {
-        guard tools.contains(method) else {
-          try emit(["field": field, "method": method, "skipped": "tool_not_in_this_helper"], to: plan.rows)
-          continue
+    _ = try locate(label, retried: &arriving)
+    if plan.window == "reused" {
+      // Stands in for a window that has been worked in: one background click on the field,
+      // through the helper. Each trial still begins with nothing focused, because arming a
+      // trial clears the page.
+      var last = ""
+      for attempt in 1...5 {
+        let (target, _) = try locate(label, retried: &arriving)
+        do { try call("click", target); last = ""; break }
+        catch let refusal as Refusal {
+          last = refusal.code.components(separatedBy: ";")[0]
+          if attempt < 5 { pause(0.5) }
         }
-        var tally = Tally()
-        for trial in 1...plan.trials {
-          let text = Self.sample(plan.text, trial)
-          let armed = try arm(plan.url, field: field, text: text)
-          let (target, readMs) = try locate(label, retried: &tally.readRetries)
-          tally.readTimes.append(readMs)
-          let started = ProcessInfo.processInfo.systemUptime
-          var declined: String?
-          var said = Set<String>()
-          do {
-            switch method {
-            case "set_value":
-              said.formUnion(try call(method, target.merging(["value": text]) { $1 }))
-              if submit { said.formUnion(try call("press_key", ["snapshot": target["snapshot"]!, "key": "Return"])) }
-            case "type_text":
-              said.formUnion(try call(method, target.merging(["text": submit ? text + "\n" : text]) { $1 }))
-            default:
-              said.formUnion(try call(method, target.merging(["text": text, "submit": submit]) { $1 }))
-            }
-            tally.times.append(Int((ProcessInfo.processInfo.systemUptime - started) * 1000))
-          } catch let refusal as Refusal {
-            declined = refusal.code.components(separatedBy: ";")[0]
-          }
-          tally.record(declined: declined, grade: try score(plan.url, trial: armed), said: said)
-        }
-        try emit(tally.cell(field: field, method: method, trials: plan.trials), to: plan.rows)
       }
+      guard last.isEmpty else { throw Refusal("fixture_touch_failed; \(last)") }
+    }
+    for trial in plan.first..<(plan.first + plan.count) {
+      let text = Self.sample(plan.text, trial)
+      let armed = try arm(plan.url, field: plan.field, text: text)
+      var retried = [String: Int]()
+      let (target, readMs) = try locate(label, retried: &retried)
+      let started = ProcessInfo.processInfo.systemUptime
+      var declined: String?, toolMs: Int?
+      var said = Set<String>()
+      do {
+        switch plan.method {
+        case "set_value":
+          said.formUnion(try call(plan.method, target.merging(["value": text]) { $1 }))
+          if submit { said.formUnion(try call("press_key", ["snapshot": target["snapshot"]!, "key": "Return"])) }
+        case "type_text":
+          said.formUnion(try call(plan.method, target.merging(["text": submit ? text + "\n" : text]) { $1 }))
+        default:
+          said.formUnion(try call(plan.method, target.merging(["text": text, "submit": submit]) { $1 }))
+        }
+        toolMs = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+      } catch let refusal as Refusal {
+        // The helper said no. That is a result of its own, and the page is graded all the same:
+        // whether the text went in anyway is worth knowing, because trying again then types it twice.
+        declined = Self.name(refusal)
+      }
+      let grade = try score(plan.url, trial: armed)
+      // What happened in this trial, in names, counts and times. run.mjs adds a cell's trials up.
+      try emit(["trial": trial, "declined": declined ?? NSNull(), "pass": grade.pass, "reasons": grade.reasons,
+        "cautions": said.intersection(Self.cautions).sorted(), "front": said.intersection(Self.fronts).sorted(),
+        "toolMs": toolMs ?? NSNull(), "readMs": readMs, "readRetries": retried], to: plan.rows)
     }
   }
 
@@ -274,9 +281,9 @@ final class WebTypingBenchmarkTests: XCTestCase {
     return value
   }
 
-  /// One line per cell for run.mjs. Counts and times only.
-  private func emit(_ cell: [String: Any], to rows: String) throws {
-    var line = try JSONSerialization.data(withJSONObject: cell, options: [.sortedKeys])
+  /// One line for run.mjs. Names, counts and times only.
+  private func emit(_ row: [String: Any], to rows: String) throws {
+    var line = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
     line.append(10)
     guard let file = FileHandle(forWritingAtPath: rows) else { throw Refusal("rows_file_missing") }
     defer { try? file.close() }

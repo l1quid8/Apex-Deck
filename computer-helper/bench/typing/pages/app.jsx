@@ -1,22 +1,22 @@
 import { useLayoutEffect, useState } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
+import { FIELDS, createTrial, digest } from "./trial.mjs";
 
-const FIELDS = ["native", "react", "search"];
-const SUBMITS_KEPT = 8;
-
-// The trial in progress. Text typed into this page stays in this page: a report
-// carries only each value's length and SHA-256 hash, plus counts.
-const zeroes = () => Object.fromEntries(FIELDS.map((name) => [name, 0]));
-const trial = { id: null, seq: 0, inputs: zeroes(), submits: [], submitCount: 0, probe: 0 };
+// The trial in progress. Its bookkeeping is trial.mjs, which the tests run as it is.
+// Text typed into this page stays in this page: a report carries only lengths,
+// SHA-256 hashes and counts.
+const trial = createTrial();
 // React's own copy of the controlled field, as of its last commit.
 let reactState = "";
 let clearReact = () => {};
 
-async function held(text) {
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
-  return { len: text.length, hash: Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("") };
-}
+/** What the page holds at this moment. */
+const holds = () => ({
+  values: Object.fromEntries(FIELDS.map((name) => [name, document.getElementById(name).value])),
+  state: reactState,
+  focus: document.activeElement?.id,
+});
 
 // One report at a time, and always one more after the last change. No timers:
 // a window behind other windows has its timers slowed, and must still report.
@@ -29,25 +29,12 @@ async function report() {
   try {
     while (dirty) {
       dirty = false;
-      const id = trial.id;
-      const seq = (trial.seq += 1);
-      const now = {
-        values: FIELDS.map((name) => document.getElementById(name).value),
-        inputs: { ...trial.inputs },
-        state: reactState,
-        submits: trial.submits.slice(),
-        submitCount: trial.submitCount,
-        focus: FIELDS.includes(document.activeElement?.id) ? document.activeElement.id : null,
-        probe: trial.probe,
-      };
-      const fields = {};
-      for (const [index, name] of FIELDS.entries()) fields[name] = { ...(await held(now.values[index])), inputs: now.inputs[name] };
-      fields.react.state = await held(now.state);
-      const submits = await Promise.all(now.submits.map(held));
+      // Taken in one go, before anything is waited for, so that its parts agree.
+      const snapshot = trial.snapshot(holds());
       await fetch("/report", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ trial: id, seq, fields, submits, submitCount: now.submitCount, focus: now.focus, probe: now.probe }),
+        body: JSON.stringify(await digest(snapshot)),
       }).catch(() => {});
     }
   } finally {
@@ -57,15 +44,12 @@ async function report() {
 
 // A new trial starts from nothing: no text, no counts, no field holding focus.
 function arm(id) {
-  trial.id = id;
-  trial.seq = 0;
-  trial.inputs = zeroes();
-  trial.submits = [];
-  trial.submitCount = 0;
-  trial.probe = 0;
+  trial.arm(id);
   document.activeElement?.blur?.();
-  document.getElementById("native").value = "";
-  document.getElementById("search").value = "";
+  // Every field is emptied here, the React one included. React only rewrites its field
+  // when its own copy changes, so after a write it never heard about, resetting its
+  // copy alone would leave that text showing, and the page could never clear itself.
+  for (const name of FIELDS) document.getElementById(name).value = "";
   clearReact();
   report();
 }
@@ -79,8 +63,7 @@ function App() {
   const onSubmit = (event) => {
     event.preventDefault();
     const query = document.getElementById("search").value;
-    trial.submitCount += 1;
-    if (trial.submits.length < SUBMITS_KEPT) trial.submits.push(query);
+    trial.submit(query);
     setLastSubmit(query);
     report();
   };
@@ -112,7 +95,13 @@ if (!globalThis.crypto?.subtle) {
 } else {
   flushSync(() => createRoot(document.getElementById("app")).render(<App />));
   for (const name of FIELDS) {
-    document.getElementById(name).addEventListener("input", () => { trial.inputs[name] += 1; report(); });
+    // The value is read here, as the event fires: this is the moment the app is told, and
+    // this is what it is told. Reading it later, when a report is put together, would let
+    // text written afterwards with no event pass for text the app had heard.
+    document.getElementById(name).addEventListener("input", (event) => {
+      trial.input(name, event.currentTarget.value);
+      report();
+    });
   }
   document.addEventListener("focusin", report);
   document.addEventListener("focusout", report);
@@ -121,9 +110,6 @@ if (!globalThis.crypto?.subtle) {
   // The server asks what the page holds before it grades, since a change that
   // fired no event was never reported.
   events.addEventListener("probe", (event) => {
-    const asked = JSON.parse(event.data);
-    if (asked.trial !== trial.id) return;
-    trial.probe = Math.max(trial.probe, asked.probe);
-    report();
+    if (trial.probe(JSON.parse(event.data))) report();
   });
 }

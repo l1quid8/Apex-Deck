@@ -79,6 +79,8 @@ export async function start({ port = 0, ackMs = 5000, quietMs = 250, settleMs = 
     const state = parseReport(await body(req));
     if (!state) return json(res, 400, { error: "bad_report" });
     if (!trial || state.trial !== trial.id) return json(res, 409, { error: "stale_trial" });
+    // A report already in flight cannot answer a probe we have yet to send.
+    if (state.probe > trial.probe) return json(res, 409, { error: "unknown_probe" });
     if (state.seq <= trial.seq) return json(res, 409, { error: "stale_report" });
     trial.state = state;
     trial.seq = state.seq;

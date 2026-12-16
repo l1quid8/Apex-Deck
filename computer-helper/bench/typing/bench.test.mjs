@@ -1,7 +1,8 @@
-// Scoring, fixture-server and sweeper tests. They run in the normal suite: no
-// browser, no app, no Accessibility permission. The server tests bind a loopback
-// port and play the page's part with fetch; the sweeper tests only ever touch
-// folders they made themselves.
+// Scoring, page-bookkeeping, fixture-server and sweeper tests. They run in the
+// normal suite: no browser, no app, no Accessibility permission. The page tests
+// run the page's own bookkeeping (pages/trial.mjs) with no DOM. The server tests
+// bind a loopback port and play the page's part with fetch; the sweeper tests
+// only ever touch folders they made themselves.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -11,11 +12,19 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { FIELDS, evaluate, expectedFor, parseReport, sha256 } from "./score.mjs";
+import { SUBMITS_KEPT, createTrial, digest, held as hashedInPage } from "./pages/trial.mjs";
+import { FIELDS, cleared, evaluate, expectedFor, parseHeld, parseReport, sha256 } from "./score.mjs";
 import { start } from "./server.mjs";
+import { parseTrial, tally } from "./tally.mjs";
 
 const EMPTY = sha256("");
-const held = (text = "", inputs = 0) => ({ len: text.length, hash: sha256(text), inputs });
+/**
+ * One field as the page reports it: what it shows, how many input events it fired, and
+ * what the last of them carried. Unless a test says otherwise the last event carried
+ * everything the field shows, which is what typing does.
+ */
+const held = (text = "", inputs = 0, heard = text) =>
+  ({ len: text.length, hash: sha256(text), inputs, lastInput: inputs ? expectedFor(heard) : null });
 
 /** What the page reports for one trial. `over` replaces whole fields. */
 function report(over = {}) {
@@ -34,7 +43,12 @@ function report(over = {}) {
     probe: over.probe ?? 0,
   };
 }
-const reactHeld = (text, inputs, state = text) => ({ ...held(text, inputs), state: { len: state.length, hash: sha256(state) } });
+const reactHeld = (text, inputs, state = text, heard = text) => ({ ...held(text, inputs, heard), state: { len: state.length, hash: sha256(state) } });
+/**
+ * One submit as the page reports it: what the form sent, and what the search field's last
+ * input event had carried by then. Unless a test says otherwise the two are the same text.
+ */
+const sent = (text, heard = text) => ({ sent: expectedFor(text), heard: heard === null ? null : expectedFor(heard) });
 
 // -- scoring -----------------------------------------------------------------
 
@@ -43,7 +57,7 @@ test("typing that reaches the app passes on each field", () => {
   const expected = expectedFor(text);
   assert.deepEqual(evaluate("native", report({ fields: { native: held(text, 4) } }), expected), { pass: true, reasons: [] });
   assert.deepEqual(evaluate("react", report({ fields: { react: reactHeld(text, 4) } }), expected), { pass: true, reasons: [] });
-  const searched = report({ fields: { search: held(text, 4) }, submits: [expected] });
+  const searched = report({ fields: { search: held(text, 4) }, submits: [sent(text)] });
   assert.deepEqual(evaluate("search", searched, expected), { pass: true, reasons: [] });
 });
 
@@ -61,6 +75,50 @@ test("another field's input event cannot stand in for the target's", () => {
   const result = evaluate("native", state, expectedFor(text));
   assert.equal(result.pass, false);
   assert.deepEqual(result.reasons, ["no_input_events", "other_field_changed"]);
+});
+
+test("a field told only part of the text fails, whatever it ends up showing", () => {
+  // The false pass from the PR #277 review. The field's input event carried the first 16
+  // units, the rest was written with no event, and the field ends up showing all of it.
+  // The app was only ever told the first 16.
+  const text = "Deck-3f9a-1-sample-🌍é";
+  const expected = expectedFor(text);
+  const part = text.slice(0, 16);
+  const native = evaluate("native", report({ fields: { native: held(text, 1, part) } }), expected);
+  assert.deepEqual(native, { pass: false, reasons: ["input_value_mismatch"] });
+  // React heard the same event, so its copy is the part as well.
+  const react = evaluate("react", report({ fields: { react: reactHeld(text, 1, part, part) } }), expected);
+  assert.deepEqual(react, { pass: false, reasons: ["input_value_mismatch", "react_state_stale"] });
+  // A Return afterwards sends what the field shows. The form is right and the app's own picture is not.
+  const search = evaluate("search", report({ fields: { search: held(text, 1, part) }, submits: [sent(text, part)] }), expected);
+  assert.deepEqual(search, { pass: false, reasons: ["input_value_mismatch", "submit_before_input"] });
+});
+
+test("a form sent before the app had heard the text fails, even if it hears it afterwards", () => {
+  // The text is written with no event, Return sends it, and only then does an input event
+  // carry it. Everything ends up right. But at the moment of the submit the app had heard
+  // nothing, and an app that sends its own copy of the query would have sent the old one:
+  // the failure first seen in the Brave address bar.
+  const text = "pocket-grain-330";
+  const expected = expectedFor(text);
+  const late = evaluate("search", report({ fields: { search: held(text, 1) }, submits: [sent(text, null)] }), expected);
+  assert.deepEqual(late, { pass: false, reasons: ["submit_before_input"] });
+  // The same when it had heard only part of it by then.
+  const partly = evaluate("search", report({ fields: { search: held(text, 2) }, submits: [sent(text, "pocket")] }), expected);
+  assert.deepEqual(partly, { pass: false, reasons: ["submit_before_input"] });
+});
+
+test("the last input event is the one that counts", () => {
+  const text = "copper-lantern-118";
+  const expected = expectedFor(text);
+  // Many events, as typing fires: only the last has to carry the whole text.
+  assert.equal(evaluate("native", report({ fields: { native: held(text, 18) } }), expected).pass, true);
+  // An event after the right one, carrying something else, leaves the app wrong
+  // even if the right text is then put back with no event.
+  const undone = evaluate("native", report({ fields: { native: held(text, 19, `${text}x`) } }), expected);
+  assert.deepEqual(undone.reasons, ["input_value_mismatch"]);
+  // No event at all is its own reason, and the only one given.
+  assert.deepEqual(evaluate("native", report({ fields: { native: held(text, 0) } }), expected).reasons, ["no_input_events"]);
 });
 
 test("text that lands in a different field fails the target", () => {
@@ -83,18 +141,19 @@ test("the search field needs exactly one submit, of the right text", () => {
   const expected = expectedFor(text);
   const typed = { fields: { search: held(text, 4) } };
   assert.deepEqual(evaluate("search", report(typed), expected).reasons, ["no_submit"]);
-  const twice = report({ ...typed, submits: [expected, expected] });
+  const twice = report({ ...typed, submits: [sent(text), sent(text)] });
   assert.deepEqual(evaluate("search", twice, expected).reasons, ["submit_repeated"]);
-  const wrong = report({ ...typed, submits: [expectedFor("hollow-saddle-902")] });
+  // The form sent something else, though the field had heard the right text.
+  const wrong = report({ ...typed, submits: [sent("hollow-saddle-902", text)] });
   assert.deepEqual(evaluate("search", wrong, expected).reasons, ["submitted_value_mismatch"]);
   // An early Return submits the half-typed query even though the field ends up right.
-  const early = report({ ...typed, submits: [expectedFor("pocket")] });
-  assert.deepEqual(evaluate("search", early, expected).reasons, ["submitted_value_mismatch"]);
+  const early = report({ ...typed, submits: [sent("pocket")] });
+  assert.deepEqual(evaluate("search", early, expected).reasons, ["submitted_value_mismatch", "submit_before_input"]);
 });
 
 test("typing into a plain field must not submit the form", () => {
   const text = "meadow-gravel-441";
-  const state = report({ fields: { native: held(text, 4) }, submits: [expectedFor("")] });
+  const state = report({ fields: { native: held(text, 4) }, submits: [sent("", null)] });
   assert.deepEqual(evaluate("native", state, expectedFor(text)).reasons, ["unexpected_submit"]);
 });
 
@@ -121,6 +180,187 @@ test("a report is lengths, hashes and counts, and nothing else", () => {
   assert.equal(tamper((r) => { r.probe = "1"; }), null);
   assert.equal(parseReport(null), null);
   assert.equal(parseReport("maple-river-204"), null);
+});
+
+test("what an input event carried is reported as a length and hash, or not at all", () => {
+  const text = "maple-river-204";
+  const typed = () => report({ fields: { native: held(text, 3), react: reactHeld(text, 3), search: held(text, 3) } });
+  assert.deepEqual(parseReport(typed()).fields.native.lastInput, expectedFor(text));
+  assert.equal(parseReport(report()).fields.native.lastInput, null);
+  const tamper = (edit) => { const r = typed(); edit(r); return parseReport(r); };
+  for (const field of FIELDS) {
+    // Raw text where the hash belongs, or in place of the pair, is refused.
+    assert.equal(tamper((r) => { r.fields[field].lastInput = text; }), null, field);
+    assert.equal(tamper((r) => { r.fields[field].lastInput.hash = text; }), null, field);
+    assert.equal(tamper((r) => { r.fields[field].lastInput.value = text; }), null, field);
+    assert.equal(tamper((r) => { delete r.fields[field].lastInput; }), null, field);
+    // Events with nothing carried, or something carried with no event, cannot both be true.
+    assert.equal(tamper((r) => { r.fields[field].lastInput = null; }), null, field);
+    assert.equal(tamper((r) => { r.fields[field].inputs = 0; }), null, field);
+  }
+});
+
+test("a submit is what the form sent and what the field had heard by then, and nothing else", () => {
+  const text = "maple-river-204";
+  const submitted = (edit) => {
+    const r = report({ fields: { search: held(text, 3) }, submits: [sent(text)] });
+    edit(r);
+    return parseReport(r);
+  };
+  assert.deepEqual(submitted(() => {}).submits, [sent(text)]);
+  assert.deepEqual(submitted((r) => { r.submits = [sent(text, "maple")]; }).submits, [sent(text, "maple")]);
+  // Raw text, a bare pair or a missing part is refused.
+  assert.equal(submitted((r) => { r.submits = [text]; }), null);
+  assert.equal(submitted((r) => { r.submits = [expectedFor(text)]; }), null);
+  assert.equal(submitted((r) => { r.submits[0].sent = text; }), null);
+  assert.equal(submitted((r) => { r.submits[0].heard = text; }), null);
+  assert.equal(submitted((r) => { delete r.submits[0].heard; }), null);
+  assert.equal(submitted((r) => { r.submits[0].query = text; }), null);
+  // A field that fired no event cannot have been heard from by the time of a submit.
+  assert.equal(submitted((r) => { r.fields.search = held(text, 0); }), null);
+  assert.ok(submitted((r) => { r.fields.search = held(text, 0); r.submits = [sent(text, null)]; }));
+});
+
+test("a length and a hash that cannot both be true are refused", () => {
+  assert.deepEqual(parseHeld({ len: 0, hash: EMPTY }), { len: 0, hash: EMPTY });
+  assert.equal(parseHeld({ len: 0, hash: sha256("x") }), null, "nothing, with the hash of something");
+  assert.equal(parseHeld({ len: 3, hash: EMPTY }), null, "something, with the hash of nothing");
+  assert.equal(parseHeld({ len: 1.5, hash: sha256("x") }), null);
+  assert.equal(parseHeld({ len: 1, hash: sha256("x").toUpperCase() }), null);
+  assert.equal(parseHeld({ len: 1, hash: sha256("x"), text: "x" }), null);
+});
+
+// -- the page's bookkeeping ---------------------------------------------------
+
+const A = "a".repeat(32);
+const B = "b".repeat(32);
+/** What the fields hold when a report is taken; a test changes the part it is about. */
+const shows = (over = {}) => ({ values: { native: "", react: "", search: "", ...over.values }, state: over.state ?? "", focus: over.focus ?? null });
+const reported = async (page, over) => digest(page.snapshot(shows(over)));
+
+test("the page hashes text the same way the scoring does", async () => {
+  for (const text of ["", "maple-river-204", "Deck-3f9a-1-sample-🌍é"]) {
+    assert.deepEqual(await hashedInPage(text), expectedFor(text), JSON.stringify(text));
+  }
+});
+
+test("a field that heard part of the text and was then written to silently fails", async () => {
+  // The same false pass, through the page's own reporting and the real scoring: one input
+  // event while the field held 16 units, then the rest of the text with no event.
+  const text = "Deck-3f9a-1-sample-🌍é";
+  const part = text.slice(0, 16);
+  const reasons = { native: ["input_value_mismatch"], react: ["input_value_mismatch", "react_state_stale"], search: ["input_value_mismatch", "submit_before_input"] };
+  for (const field of FIELDS) {
+    const page = createTrial();
+    page.arm(A);
+    page.input(field, part);
+    if (field === "search") page.submit(text);
+    // The report is taken afterwards, when the field shows everything.
+    const state = parseReport(await reported(page, { values: { [field]: text }, state: field === "react" ? part : "" }));
+    assert.deepEqual(state.fields[field].lastInput, expectedFor(part), `${field}: the value is the one the event carried`);
+    assert.deepEqual({ len: state.fields[field].len, hash: state.fields[field].hash }, expectedFor(text), `${field}: the field shows all of it`);
+    assert.deepEqual(evaluate(field, state, expectedFor(text)), { pass: false, reasons: reasons[field] }, field);
+  }
+});
+
+test("the page notes what the search field had heard at the moment of each submit", async () => {
+  const text = "pocket-grain-330";
+  const page = createTrial();
+  page.arm(A);
+  // Written with no event and sent; the event carrying the text only comes afterwards.
+  page.submit(text);
+  page.input("search", text);
+  const state = parseReport(await reported(page, { values: { search: text } }));
+  assert.deepEqual(state.submits, [{ sent: expectedFor(text), heard: null }]);
+  assert.deepEqual(evaluate("search", state, expectedFor(text)), { pass: false, reasons: ["submit_before_input"] });
+
+  // Typed, then sent: the field had heard all of it.
+  page.arm(B);
+  page.input("search", "pocket");
+  page.input("search", text);
+  page.submit(text);
+  const typed = parseReport(await reported(page, { values: { search: text } }));
+  assert.deepEqual(typed.submits, [{ sent: expectedFor(text), heard: expectedFor(text) }]);
+  assert.deepEqual(evaluate("search", typed, expectedFor(text)), { pass: true, reasons: [] });
+});
+
+test("typing that the page hears in full passes through its own reporting", async () => {
+  const text = "Deck-3f9a-1-sample-🌍é";
+  for (const field of FIELDS) {
+    const page = createTrial();
+    page.arm(A);
+    // One event per unit, each carrying the text so far, as typing does.
+    for (let end = 1; end <= text.length; end += 1) page.input(field, text.slice(0, end));
+    if (field === "search") page.submit(text);
+    const state = parseReport(await reported(page, { values: { [field]: text }, state: field === "react" ? text : "", focus: field }));
+    assert.equal(state.fields[field].inputs, text.length);
+    assert.deepEqual(evaluate(field, state, expectedFor(text)), { pass: true, reasons: [] }, field);
+  }
+});
+
+test("each field keeps its own last input", async () => {
+  const page = createTrial();
+  page.arm(A);
+  page.input("native", "maple");
+  page.input("search", "river");
+  page.input("native", "maple-river");
+  const state = parseReport(await reported(page, { values: { native: "maple-river", search: "river" } }));
+  assert.deepEqual(state.fields.native.lastInput, expectedFor("maple-river"));
+  assert.deepEqual(state.fields.search.lastInput, expectedFor("river"));
+  assert.equal(state.fields.react.lastInput, null);
+  assert.deepEqual([state.fields.native.inputs, state.fields.react.inputs, state.fields.search.inputs], [2, 0, 1]);
+  // An event that carried nothing (the field was emptied) is still an event.
+  page.input("search", "");
+  const emptied = parseReport(await reported(page, { values: { native: "maple-river" } }));
+  assert.deepEqual(emptied.fields.search.lastInput, { len: 0, hash: EMPTY });
+  assert.equal(emptied.fields.search.inputs, 2);
+});
+
+test("a new trial starts with nothing heard, counted or submitted", async () => {
+  const page = createTrial();
+  assert.equal(page.id, null);
+  page.arm(A);
+  for (const field of FIELDS) page.input(field, "maple-river-204");
+  page.submit("maple-river-204");
+  assert.equal(page.probe({ trial: A, probe: 2 }), true);
+  const before = parseReport(await reported(page, { values: { native: "maple-river-204" } }));
+  assert.equal(cleared(before), false);
+  assert.equal(before.probe, 2);
+
+  page.arm(B);
+  assert.equal(page.id, B);
+  const after = parseReport(await reported(page));
+  assert.equal(after.trial, B);
+  assert.equal(after.seq, 1, "reports are numbered from the start of their own trial");
+  assert.equal(after.probe, 0);
+  assert.equal(cleared(after), true);
+  for (const field of FIELDS) assert.equal(after.fields[field].lastInput, null, field);
+});
+
+test("a probe for another trial is not answered", () => {
+  const page = createTrial();
+  page.arm(A);
+  assert.equal(page.probe({ trial: B, probe: 5 }), false);
+  assert.equal(page.probe({ trial: A, probe: 3 }), true);
+  // A probe arriving late cannot wind the number back.
+  assert.equal(page.probe({ trial: A, probe: 1 }), true);
+  assert.equal(page.snapshot(shows()).probe, 3);
+});
+
+test("only lengths, hashes and counts leave the page", async () => {
+  const text = "maple-river-204";
+  const page = createTrial();
+  page.arm(A);
+  page.input("react", text);
+  page.input("search", text);
+  for (let n = 0; n < SUBMITS_KEPT + 3; n += 1) page.submit(text);
+  const body = await reported(page, { values: { react: text, search: text }, state: text, focus: "search" });
+  const state = parseReport(body);
+  assert.ok(state, "the page's own report is one the server accepts");
+  assert.equal(JSON.stringify(body).includes("maple"), false, "the text itself is nowhere in it");
+  // The count is exact; only the first few submitted values are kept.
+  assert.equal(state.submitCount, SUBMITS_KEPT + 3);
+  assert.equal(state.submits.length, SUBMITS_KEPT);
 });
 
 // -- fixture server ----------------------------------------------------------
@@ -230,6 +470,15 @@ test("a page that stops answering is an error, not a grade", async (t) => {
   assert.equal(graded.pass, undefined);
 });
 
+test("a page cannot answer a grading probe before it is sent", async (t) => {
+  const { page, arm, score } = await fixture(t, { settleMs: 200 });
+  const { trial } = await arm("native", "sample");
+  page.answers = false;
+  const early = await page.send({ probe: 1, fields: report({ fields: { native: held("sample", 1) } }).fields });
+  assert.equal(early.status, 409);
+  assert.equal((await score(trial)).error, "page_not_answering");
+});
+
 test("an older report cannot overwrite a newer one", async (t) => {
   const { page, arm, score } = await fixture(t);
   const trial = (await arm("native", "maple-river-204")).trial;
@@ -251,6 +500,28 @@ test("arming fails when the page does not answer with a cleared state", async (t
   page.clears = false;
   page.held = { fields: { native: held("left-over", 0) } };
   assert.equal((await arm("native", "maple-river-204")).status, 503);
+  // Nor has one that emptied its fields but still carries what the last trial's events said.
+  page.held = { fields: { native: held("", 2, "left-over") } };
+  assert.equal((await arm("native", "maple-river-204")).status, 503);
+  page.held = { fields: { search: { ...held(), lastInput: expectedFor("left-over") } } };
+  assert.equal((await arm("native", "maple-river-204")).status, 503);
+  // Cleared properly, the same page is accepted.
+  page.clears = true;
+  assert.equal((await arm("native", "maple-river-204")).status, 200);
+});
+
+test("the server fails a field that heard only part of the text", async (t) => {
+  const { page, arm, score } = await fixture(t);
+  const text = "Deck-3f9a-1-sample-🌍é";
+  const part = text.slice(0, 16);
+  const trial = (await arm("native", text)).trial;
+  // The event is reported as it happens: 16 units heard, 16 showing.
+  await page.hold({ fields: { native: held(part, 1) } });
+  // Then the rest is written with no event, so the page says nothing until it is asked.
+  page.held = { fields: { native: held(text, 1, part) } };
+  const graded = await score(trial);
+  assert.equal(graded.pass, false);
+  assert.deepEqual(graded.reasons, ["input_value_mismatch"]);
 });
 
 test("the server refuses raw text, other origins and unknown routes", async (t) => {
@@ -285,6 +556,107 @@ test("every field can be armed, and an untouched page never passes", async (t) =
     assert.equal(graded.field, field);
     assert.equal(graded.pass, false);
   }
+});
+
+// -- adding a cell up ---------------------------------------------------------
+
+/** One trial as the driver reports it: typed, and the page agreed, unless a test says otherwise. */
+const ran = (over = {}) => ({ trial: 1, declined: null, pass: true, reasons: [], cautions: [], front: [], toolMs: 20, readMs: 10, readRetries: {}, ...over });
+const failed = (reasons, over = {}) => ran({ pass: false, reasons, ...over });
+
+test("every trial ends exactly one way: passed, failed or refused", () => {
+  const cell = tally([
+    ran(),
+    ran(),
+    failed(["no_submit"]),
+    ran({ declined: "human_input_detected", toolMs: null }),
+    // Refused, though the text went in all the same.
+    ran({ declined: "stale_snapshot", toolMs: null }),
+    failed(["dom_value_mismatch"], { declined: "stale_snapshot", toolMs: null }),
+  ]);
+  assert.equal(cell.trials, 6);
+  assert.equal(cell.passed, 2);
+  assert.deepEqual(cell.reasons, { no_submit: 1 });
+  assert.deepEqual(cell.refused, { human_input_detected: 1, stale_snapshot: 2 });
+  // A refusal is never a pass, whatever the page holds; the text going in anyway is counted apart.
+  assert.equal(cell.refusedLanded, 2);
+  assert.equal(cell.failed, 1);
+  assert.equal(cell.passed + cell.failed + Object.values(cell.refused).reduce((a, b) => a + b, 0), cell.trials);
+});
+
+test("a failure says whether the helper gave any sign of it", () => {
+  const cell = tally([
+    failed(["no_submit"], { cautions: ["no_visible_change"] }),
+    failed(["no_submit"], { cautions: ["no_visible_change"] }),
+    failed(["no_submit", "input_value_mismatch"]),
+    ran({ cautions: ["no_visible_change"] }),
+  ]);
+  assert.deepEqual(cell.reasons, { no_submit: 3, input_value_mismatch: 1 });
+  assert.deepEqual(cell.flagged.failed, { no_visible_change: 2 });
+  // The worst kind: the helper said nothing was wrong.
+  assert.equal(cell.failedSilently, 1);
+  assert.equal(cell.failed, 3);
+  // A caution on a trial that worked is a false alarm.
+  assert.deepEqual(cell.flagged.passed, { no_visible_change: 1 });
+  assert.equal(cell.passed, 1);
+});
+
+test("times are medians over the calls that returned, and readings over every trial", () => {
+  const cell = tally([
+    ran({ toolMs: 30, readMs: 5 }),
+    ran({ toolMs: 10, readMs: 7 }),
+    ran({ toolMs: 20, readMs: 9 }),
+    ran({ declined: "stale_snapshot", toolMs: null, readMs: 100 }),
+  ]);
+  assert.equal(cell.toolP50Ms, 20);
+  assert.equal(cell.toolMaxMs, 30);
+  assert.equal(cell.readP50Ms, 8);
+  const pair = tally([ran({ toolMs: 10 }), ran({ toolMs: 13 })]);
+  assert.equal(pair.toolP50Ms, 11.5);
+  // With no call that returned there is no tool time to give.
+  const refused = tally([ran({ declined: "stale_snapshot", toolMs: null })]);
+  assert.equal(refused.toolP50Ms, undefined);
+  assert.equal(refused.toolMaxMs, undefined);
+  assert.equal(refused.readP50Ms, 10);
+});
+
+test("notes about the front app and repeated readings are counted on every trial", () => {
+  const cell = tally([
+    ran({ front: ["another_app_came_forward", "front_app_restored"], readRetries: { field_not_in_reading: 2 } }),
+    failed(["no_submit"], { front: ["bench_window_came_forward"], readRetries: { field_not_in_reading: 1, stale_snapshot: 1 } }),
+    ran({ declined: "stale_snapshot", toolMs: null, front: ["another_app_came_forward"] }),
+  ]);
+  assert.deepEqual(cell.front, { another_app_came_forward: 2, front_app_restored: 1, bench_window_came_forward: 1 });
+  assert.deepEqual(cell.readRetries, { field_not_in_reading: 3, stale_snapshot: 1 });
+});
+
+test("a cell with no trials is not a result", () => {
+  assert.throws(() => tally([]), /no trials/);
+});
+
+test("a trial row is names, counts and times, and nothing else", () => {
+  assert.deepEqual(parseTrial(ran()), ran());
+  assert.deepEqual(parseTrial(failed(["no_submit"], { cautions: ["no_visible_change"] })), failed(["no_submit"], { cautions: ["no_visible_change"] }));
+  const refused = ran({ declined: "screenshot_requires_macOS_14_2", toolMs: null });
+  assert.deepEqual(parseTrial(refused), refused);
+  const tamper = (edit) => { const row = ran(); edit(row); return parseTrial(row); };
+  // Free text has no place to ride: a reply's words, or what was typed, is refused.
+  assert.equal(tamper((r) => { r.declined = "the person used Notes during this action"; r.toolMs = null; }), null);
+  assert.equal(tamper((r) => { r.cautions = ["no_visible_change: the window looked the same"]; }), null);
+  assert.equal(tamper((r) => { r.front = ["Notes came to the front"]; }), null);
+  assert.equal(tamper((r) => { r.readRetries = { "maple river": 1 }; }), null);
+  assert.equal(tamper((r) => { r.text = "maple-river-204"; }), null);
+  // The parts have to agree with each other.
+  assert.equal(tamper((r) => { r.pass = false; }), null, "a failure gives its reasons");
+  assert.equal(tamper((r) => { r.reasons = ["no_submit"]; }), null, "a pass has none");
+  assert.equal(tamper((r) => { r.declined = "stale_snapshot"; }), null, "a refused call has no time");
+  assert.equal(tamper((r) => { r.toolMs = null; }), null, "a call that returned has one");
+  assert.equal(tamper((r) => { r.trial = 0; }), null);
+  assert.equal(tamper((r) => { r.readMs = -1; }), null);
+  assert.equal(tamper((r) => { r.readRetries = { stale_snapshot: 0 }; }), null);
+  assert.equal(tamper((r) => { delete r.front; }), null);
+  assert.equal(parseTrial(null), null);
+  assert.equal(parseTrial("no_submit"), null);
 });
 
 // -- the sweeper -------------------------------------------------------------
