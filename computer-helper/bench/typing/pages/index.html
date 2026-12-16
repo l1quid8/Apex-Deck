@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UCU typing bench</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main>
+  <h1>UCU typing bench</h1>
+  <p class="lede">Every keystroke is reported to the local fixture server as a hash. No typed text is stored.</p>
+
+  <section>
+    <label for="native">Native field (uncontrolled)</label>
+    <input id="native" autocomplete="off" spellcheck="false" placeholder="type here">
+    <p class="note">Displayed value only. This is the field a silent write appears to fix.</p>
+  </section>
+
+  <div id="app"></div>
+</main>
+<script src="/dist/app.js" defer></script>
+</body>
+</html>
