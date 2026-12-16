@@ -1,0 +1,102 @@
+/* ApexDriver HUD mockup v1: shared shell.
+   The HUD is a native AppKit panel, not a Deck web view, so this file draws a stand-in for it.
+   Colours come from Deck's own variables (src/styles.css :root); the values are repeated here
+   because these pages load without Deck's stylesheet. Mockup-only names use the mk- prefix. */
+:root {
+  --bg: #000000;
+  --panel: #101010;
+  --panel-2: #181818;
+  --line: #2a2a2a;
+  --text: #f2f2f2;
+  --muted: #9a9a9a;
+  --accent: #80ceca;
+  --accent-ink: #04211d;
+  --warn: #f59e0b;
+  --danger: #f87171;
+  --radius: 12px;
+  --mk-hud-bg: rgba(22, 22, 24, 0.86);
+  --mk-hud-line: rgba(255, 255, 255, 0.14);
+  --mk-desk: #1b2733;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; }
+body { padding: 28px 24px 56px; }
+h1 { font-size: 20px; font-weight: 600; margin: 0 0 4px; }
+h2 { font-size: 15px; font-weight: 600; margin: 36px 0 10px; }
+p { margin: 0 0 10px; color: var(--muted); max-width: 76ch; }
+a { color: var(--accent); }
+.mk-nav { display: flex; flex-wrap: wrap; gap: 14px; margin: 0 0 22px; font-size: 12px; }
+.mk-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(560px, 1fr)); gap: 22px; }
+
+/* One labelled frame: a caption above a slice of desktop with the HUD on it. */
+.mk-frame { margin: 0; }
+.mk-caption { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; }
+.mk-caption strong { font-size: 13px; font-weight: 600; }
+.mk-caption span { color: var(--muted); font-size: 12px; }
+.mk-note { margin: 8px 0 0; font-size: 12px; color: var(--muted); }
+.mk-kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--line); border-radius: 5px; font: 11px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); background: var(--panel-2); }
+
+/* The desktop slice. Fixed aspect so every frame lines up. */
+.mk-stage { position: relative; height: 250px; overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius);
+  background: linear-gradient(160deg, #22384a 0%, var(--mk-desk) 45%, #10161d 100%); }
+.mk-menubar { position: absolute; inset: 0 0 auto 0; height: 24px; display: flex; align-items: center; gap: 14px; padding: 0 12px;
+  background: rgba(0, 0, 0, 0.42); font-size: 12px; color: rgba(255, 255, 255, 0.86); }
+.mk-menubar .mk-spacer { flex: 1; }
+.mk-menu-extra { display: inline-flex; align-items: center; gap: 5px; }
+.mk-menu-extra[data-on="true"] { color: var(--accent); }
+/* A stand-in app window behind the HUD, with the outlined target inside it. */
+.mk-app { position: absolute; left: 9%; right: 9%; top: 96px; bottom: -30px; border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px 10px 0 0; background: #f4f4f5; }
+.mk-app-bar { height: 26px; border-bottom: 1px solid #d9d9de; border-radius: 10px 10px 0 0; background: #e7e7ea; }
+.mk-outline { position: absolute; border: 2px solid var(--accent); border-radius: 6px; box-shadow: 0 0 0 3px rgba(128, 206, 202, 0.22); }
+
+/* The HUD. Top-centre, below the menu bar. data-state drives what shows. */
+.mk-hud { position: absolute; top: 34px; left: 50%; transform: translateX(-50%); min-width: 380px; max-width: calc(100% - 32px);
+  padding: 8px 10px; border: 1px solid var(--mk-hud-line); border-radius: 16px; background: var(--mk-hud-bg);
+  -webkit-backdrop-filter: blur(24px) saturate(1.5); backdrop-filter: blur(24px) saturate(1.5);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); color: var(--text); }
+.mk-hud-row { display: flex; align-items: center; gap: 8px; min-height: 28px; }
+.mk-hud-row + .mk-hud-row { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--mk-hud-line); }
+.mk-hud-drag { width: 14px; align-self: stretch; border-radius: 4px; cursor: grab; opacity: 0.5;
+  background: radial-gradient(circle, currentColor 1px, transparent 1.4px) 0 0 / 5px 5px; }
+.mk-hud-model, .mk-hud-target { padding: 2px 8px; border: 1px solid var(--mk-hud-line); border-radius: 999px; font-size: 11px; white-space: nowrap; color: var(--muted); }
+.mk-hud-target { color: var(--text); max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
+.mk-hud-status { flex: 1; min-width: 0; font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mk-hud-words { flex: 1; min-width: 0; font-size: 13px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mk-hud-words[data-provisional="true"] { color: var(--muted); font-style: italic; }
+.mk-hud-route { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.mk-hud-route[data-route="remote"] { color: var(--warn); }
+.mk-hud-btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 26px; min-width: 26px; padding: 0 8px;
+  border: 1px solid var(--mk-hud-line); border-radius: 8px; background: rgba(255, 255, 255, 0.06); color: var(--text); font: inherit; font-size: 12px; }
+.mk-hud-btn[data-primary="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.mk-hud-btn[aria-pressed="true"] { background: rgba(248, 113, 113, 0.16); border-color: var(--danger); color: var(--danger); }
+.mk-hud-btn:focus-visible, .mk-hud-stop:focus-visible, .mk-hud-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.mk-hud-stop { height: 26px; padding: 0 10px; border: 1px solid var(--danger); border-radius: 8px; background: rgba(248, 113, 113, 0.16); color: var(--danger); font: inherit; font-size: 12px; font-weight: 600; }
+.mk-hud-input { flex: 1; min-width: 0; height: 26px; padding: 0 8px; border: 1px solid var(--accent); border-radius: 8px; background: rgba(0, 0, 0, 0.35); color: var(--text); font: inherit; }
+/* Mic level meter: five bars. data-mic is live, muted or off. */
+.mk-hud-mic { display: inline-flex; align-items: center; gap: 2px; height: 16px; }
+.mk-hud-mic i { width: 3px; height: 5px; border-radius: 2px; background: var(--accent); animation: mk-level 0.9s ease-in-out infinite; }
+.mk-hud-mic i:nth-child(2) { animation-delay: 0.12s; } .mk-hud-mic i:nth-child(3) { animation-delay: 0.24s; }
+.mk-hud-mic i:nth-child(4) { animation-delay: 0.36s; } .mk-hud-mic i:nth-child(5) { animation-delay: 0.48s; }
+.mk-hud-mic[data-mic="muted"] i, .mk-hud-mic[data-mic="off"] i { animation: none; height: 3px; background: var(--muted); }
+.mk-hud-mic[data-mic="muted"] i { background: var(--danger); }
+@keyframes mk-level { 0%, 100% { height: 4px; } 50% { height: 15px; } }
+.mk-hud-spin { width: 12px; height: 12px; border: 2px solid var(--mk-hud-line); border-top-color: var(--accent); border-radius: 50%; animation: mk-spin 0.8s linear infinite; }
+@keyframes mk-spin { to { transform: rotate(360deg); } }
+
+/* State accents. The words always say the state too; colour is never the only signal. */
+.mk-hud[data-state="steering"] { border-color: var(--warn); }
+.mk-hud[data-state="muted"] { border-color: rgba(248, 113, 113, 0.55); }
+.mk-hud[data-state="confirm"] { border-color: var(--accent); }
+.mk-hud[data-state="minimized"] { min-width: 0; padding: 4px 8px; border-radius: 999px; }
+.mk-hud[data-state="ended"] { opacity: 0.96; }
+
+@media (prefers-reduced-motion: reduce) {
+  .mk-hud-mic i { animation: none; height: 9px; }
+  .mk-hud-spin { animation: none; border-top-color: var(--accent); }
+}
+/* Force the reduced-motion look inside a frame, for the variant shown on the index page. */
+.mk-reduced .mk-hud-mic i { animation: none; height: 9px; }
+.mk-reduced .mk-hud-spin { animation: none; }
+@media (max-width: 640px) { .mk-grid { grid-template-columns: 1fr; } .mk-hud { min-width: 0; width: calc(100% - 24px); } }
