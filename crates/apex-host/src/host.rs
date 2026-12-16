@@ -6383,6 +6383,8 @@ mod tests {
             started: Arc<tokio::sync::Notify>,
             release: Arc<tokio::sync::Notify>,
             done: Arc<tokio::sync::Notify>,
+            cancel_entered: Option<Arc<tokio::sync::Notify>>,
+            cancel_release: Option<Arc<tokio::sync::Notify>>,
             retired: Arc<AtomicUsize>,
             on_start: Option<Arc<dyn Fn() + Send + Sync>>,
             on_cancel: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -6407,6 +6409,8 @@ mod tests {
             }
             async fn cancel_active_turn(&self) -> Result<bool, String> {
                 if let Some(check) = &self.on_cancel { check(); }
+                if let Some(entered) = &self.cancel_entered { entered.notify_one(); }
+                if let Some(release) = &self.cancel_release { release.notified().await; }
                 self.retired.fetch_add(1, Ordering::SeqCst);
                 Ok(true)
             }
@@ -6423,6 +6427,8 @@ mod tests {
             let host = Host::new(HostPaths { data: path.join("data"), downloads: None }, tokio::runtime::Handle::current());
             let turn1_started = Arc::new(tokio::sync::Notify::new());
             let turn1_release = Arc::new(tokio::sync::Notify::new());
+            let turn1_cancel_entered = (!queued_before_update).then(|| Arc::new(tokio::sync::Notify::new()));
+            let turn1_cancel_release = (!queued_before_update).then(|| Arc::new(tokio::sync::Notify::new()));
             let turn1_retired = Arc::new(AtomicUsize::new(0));
             let turn1_saw_old_tools = Arc::new(AtomicBool::new(false));
             let turn1_host = Arc::clone(&host);
@@ -6434,6 +6440,8 @@ mod tests {
                 started: turn1_started.clone(),
                 release: turn1_release.clone(),
                 done: Arc::default(),
+                cancel_entered: turn1_cancel_entered.clone(),
+                cancel_release: turn1_cancel_release.clone(),
                 retired: turn1_retired.clone(),
                 on_start: None,
                 on_cancel: Some(Arc::new(move || {
@@ -6459,8 +6467,7 @@ mod tests {
             handle.checkpoint.lock().unwrap().snapshot = handle.room.lock().await.snapshot();
             host.rooms.lock().unwrap().insert("chat".into(), handle.clone());
 
-            let batch1 = handle.runtime.begin_post("@null first", None, &|_| {}).await.unwrap();
-            host.run_batch_in_background("chat".into(), handle.clone(), batch1);
+            host.room_post_to("chat".into(), "@null first".into(), vec![ParticipantId::new("null")]).await.unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(3), turn1_started.notified())
                 .await
                 .expect("turn 1 must start");
@@ -6476,6 +6483,8 @@ mod tests {
                 started: Arc::default(),
                 release: Arc::new(tokio::sync::Notify::new()),
                 done: turn2_done.clone(),
+                cancel_entered: None,
+                cancel_release: None,
                 retired: Arc::default(),
                 on_start: Some(Arc::new(move || {
                     let cleared = turn2_host.tool_inventory.lookup_live_for_room("chat", "null").is_none();
@@ -6486,20 +6495,27 @@ mod tests {
             turn2_bot.release.notify_one();
 
             if queued_before_update {
-                let batch2 = handle.runtime.begin_post("@null second", None, &|_| {}).await.unwrap();
-                host.run_batch_in_background("chat".into(), handle.clone(), batch2);
+                host.room_post_to("chat".into(), "@null second".into(), vec![ParticipantId::new("null")]).await.unwrap();
                 host.room_update_participant("chat".into(), read_cfg.clone()).await.unwrap();
                 assert!(handle.room.lock().await.replace_turn_settings(turn2_bot));
+                turn1_release.notify_one();
             } else {
                 host.room_update_participant("chat".into(), read_cfg.clone()).await.unwrap();
-                // Let the spawned `retire_when_idle` task reserve its slot boundary ahead of turn 2.
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 assert!(handle.room.lock().await.replace_turn_settings(turn2_bot));
-                let batch2 = handle.runtime.begin_post("@null second", None, &|_| {}).await.unwrap();
-                host.run_batch_in_background("chat".into(), handle.clone(), batch2);
+                turn1_release.notify_one();
+                // Deterministically wait for the spawned `retire_when_idle` task to hold
+                // the agent's slot in `cancel_active_turn`, then queue turn 2 directly
+                // behind it so turn 2 runs as soon as background retirement releases the slot.
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    turn1_cancel_entered.as_ref().unwrap().notified(),
+                )
+                .await
+                .expect("background retirement must enter cancel_active_turn");
+                host.room_post_to("chat".into(), "@null second".into(), vec![ParticipantId::new("null")]).await.unwrap();
+                turn1_cancel_release.as_ref().unwrap().notify_one();
             }
 
-            turn1_release.notify_one();
             tokio::time::timeout(std::time::Duration::from_secs(3), turn2_done.notified())
                 .await
                 .expect("turn 2 must finish");
