@@ -1173,6 +1173,8 @@ fn turn_settings_change_during_reply_preserves_current_turn_and_next_context() {
         let batch = runtime.begin_post("@null remember this", None, &sink).await.unwrap();
         let control = async {
             let next = runtime.begin_post("@null next", None, &sink).await.unwrap();
+            let mut next_run = Box::pin(runtime.run(next, &sink));
+            assert!(futures::poll!(&mut next_run).is_pending(), "the second runner is waiting behind the active reply");
             let mut config = original.clone();
             config.backend = apex_core::Backend::Agent { tool: apex_core::AgentTool::Codex, model: Some("new-model".into()) };
             config.effort = Some("high".into());
@@ -1187,7 +1189,7 @@ fn turn_settings_change_during_reply_preserves_current_turn_and_next_context() {
                 assert_eq!(room.configs()[0].access, apex_core::Access::Full);
             }
             release.send(()).unwrap();
-            runtime.run(next, &sink).await;
+            next_run.await;
         };
         futures::join!(runtime.run(batch, &sink), control);
         let room = runtime.room();
@@ -1204,11 +1206,11 @@ struct ReasoningHeld {
 #[async_trait]
 impl Participant for ReasoningHeld {
     fn config(&self) -> &ParticipantConfig { &self.config }
-    async fn respond(&self, _: TurnRequest, _: DeltaSink<'_>) -> Result<Reply, ParticipantError> {
-        assert_eq!(self.config.effort.as_deref(), Some("low"), "the active participant keeps its original reasoning setting");
+    async fn respond(&self, request: TurnRequest, _: DeltaSink<'_>) -> Result<Reply, ParticipantError> {
+        assert_eq!(request.effort_override.as_deref().or(self.config.effort.as_deref()), Some("low"), "the active turn keeps its original effective reasoning setting");
         let release = self.release.lock().unwrap().take();
         if let Some(release) = release { let _ = release.await; }
-        assert_eq!(self.config.effort.as_deref(), Some("low"), "changing saved settings must not affect the active participant");
+        assert_eq!(request.effort_override.as_deref().or(self.config.effort.as_deref()), Some("low"), "changing saved settings must not affect the active turn");
         Ok(Reply::text("slow finished"))
     }
 }
@@ -1219,7 +1221,7 @@ impl Participant for SettingsReply {
     fn config(&self) -> &ParticipantConfig { &self.config }
     async fn respond(&self, request: TurnRequest, _: DeltaSink<'_>) -> Result<Reply, ParticipantError> {
         assert!(format!("{request:?}").contains("remember this"));
-        assert_eq!(self.config.effort.as_deref(), Some("high"));
+        assert_eq!(request.effort_override.as_deref().or(self.config.effort.as_deref()), Some("high"), "the queued turn receives the updated effective reasoning setting");
         assert!(matches!(&self.config.backend, apex_core::Backend::Agent { model: Some(model), .. } if model == "new-model"));
         Ok(Reply::text("new settings replied"))
     }
