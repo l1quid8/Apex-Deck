@@ -44,6 +44,7 @@ struct ActiveTurn {
     input_cutoff: usize,
     source_done: Ready,
     checkout: Checkout,
+    write_admission: Arc<AsyncMutex<()>>,
     write_owner: String,
     answers: bool,
     generated_ui: GeneratedUiCapability,
@@ -143,6 +144,7 @@ impl ConcurrentRoom {
                 input_cutoff: cutoff,
                 source_done: ticket.finished.clone(),
                 checkout: batch.checkout.clone(),
+                write_admission: batch.write_admission.clone(),
                 write_owner: batch.write_owner.clone(),
                 answers: batch.answers,
                 generated_ui: batch.generated_ui,
@@ -339,6 +341,7 @@ impl ConcurrentRoom {
         });
         batch.client_message_id = active.reply_to_client_message.clone();
         batch.checkout = active.checkout.clone();
+        batch.write_admission = active.write_admission.clone();
         batch.write_owner = active.write_owner.clone();
         batch.generated_ui = active.generated_ui;
         active.assigned.insert(id, assignment.to_owned());
@@ -351,15 +354,13 @@ impl ConcurrentRoom {
     }
 
     /// Freeze the worker's normal profile and transcript together, just as a
-    /// concurrent wave does. A reader can release its checkout reference as
-    /// soon as this snapshot fixes its effective access.
+    /// concurrent wave does. A reader keeps the parent's checkout reference:
+    /// if its Access is raised before it starts, it writes under the parent's
+    /// reservation instead of queueing for a gate its own parent holds.
     pub(super) async fn prepare_delegated_request(&self, batch: &mut TurnBatch) -> Option<Prepared> {
         batch.assignment.as_ref()?;
         let room = self.room.lock().await;
         let (participant, request, shown) = batch.request_for(&room, &batch.tickets[0].id)?;
-        if request.access == Some(Access::Read) && !request.plan {
-            batch.checkout = Arc::default();
-        }
         Some((participant, request, shown, room.approvals_handle()))
     }
 

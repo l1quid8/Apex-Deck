@@ -311,6 +311,35 @@ fn rejected_delegations_do_not_persist_or_reserve_a_recipient() {
     assert!(!runtime.busy());
 }
 
+/// A Read worker keeps its parent's checkout reservation. If its Access is
+/// raised before it starts, it writes under that reservation rather than
+/// queueing for a gate its own parent holds.
+#[test]
+fn a_read_worker_keeps_its_parents_checkout_reservation() {
+    let (lead, release_lead) = HeldAgent::new("lead");
+    let mut reader_config = ScriptedParticipant::new("reader", &[]).config().clone();
+    reader_config.access = Access::Read;
+    reader_config.backend = Backend::Agent { tool: AgentTool::Codex, model: None };
+    let (reader, release_reader) = HeldAgent::with_config(reader_config);
+    let gate = CheckoutWriteGate::new();
+    let runtime = room(vec![lead.clone(), reader.clone()], TurnPolicy::Mention, &gate);
+    let mut pool = LocalPool::new();
+    start_lead(&mut pool, &runtime);
+    let turn = lead.started_request(&mut pool).delegation_turn.unwrap();
+    let batch = delegate(&runtime, &lead, &turn, "@reader", "Read the parser", &|_| Ok(())).unwrap().unwrap();
+    start(&mut pool, &runtime, batch);
+    let request = reader.started_request(&mut pool);
+    assert_eq!(request.access, Some(Access::Read));
+    let mut outside = Box::pin(gate.acquire("another room", Default::default()));
+    release_lead.send("The reader has its assignment.".into()).unwrap();
+    pool.run_until_stalled();
+    assert!(outside.as_mut().now_or_never().is_none(), "the reader still holds its parent's reservation");
+    release_reader.send("The parser reads fine.".into()).unwrap();
+    pool.run_until_stalled();
+    assert!(!runtime.busy());
+    assert_eq!(outside.now_or_never().unwrap().unwrap().owner(), "another room");
+}
+
 #[test]
 fn delegated_writers_without_copies_take_turns_in_the_shared_checkout() {
     let (lead, release_lead) = HeldAgent::new("lead");

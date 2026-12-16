@@ -1211,10 +1211,18 @@ impl ConcurrentRoom {
             }
             // A snapshot taken before this turn reached the front of its
             // queue, or before a write-gate wait, can predate an access change.
+            // The host queues an old worker and swaps in its replacement under
+            // the room lock, so check both under it: a worker queued since the
+            // drain above must be stopped before this snapshot is accepted.
+            let room = self.room.lock().await;
+            if !ticket.slot.retiring.lock().unwrap().is_empty() {
+                drop(room);
+                continue;
+            }
             let current = match prepared.take() {
                 Some(snapshot) if ticket.review_profile.is_some() => Some(snapshot),
                 Some(snapshot) => {
-                    let current = self.room.lock().await.participant(&ticket.id);
+                    let current = room.participant(&ticket.id);
                     if current.is_some_and(|current| Arc::ptr_eq(&current, &snapshot.0)) {
                         Some(snapshot)
                     } else {
@@ -1227,7 +1235,6 @@ impl ConcurrentRoom {
             let current = match current {
                 Some(current) => current,
                 None => {
-                    let room = self.room.lock().await;
                     let Some((participant, request, shown)) = batch.request_for(&room, &ticket.id) else {
                         // Even a canceled/removed turn owns a recipient reservation.
                         // Release it before dropping the ticket, so clients can safely
@@ -1238,6 +1245,7 @@ impl ConcurrentRoom {
                     (participant, request, shown, room.approvals_handle())
                 }
             };
+            drop(room);
             // A level raised after the snapshot may need the write gate the
             // snapshot did not. Waiting for it is another window: check again.
             if refreshed && self.acquire_write(&ticket, batch, &current.0, &current.1).await {

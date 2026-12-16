@@ -1385,6 +1385,40 @@ fn background_cleanup_never_stops_a_later_reply() {
     });
 }
 
+/// The queued turn has drained retirements and is waiting for the room lock
+/// when the host, holding that lock, queues the Full worker and swaps in Read.
+/// The turn must stop the Full worker before it starts at Read.
+#[test]
+fn an_access_change_made_under_the_room_lock_at_turn_start_is_retired_first() {
+    block_on(async {
+        let log: Log = Arc::default();
+        let (release_first, first_rx) = oneshot::channel();
+        let config = ScriptedParticipant::new("null", &[]).config().clone();
+        let full = access_worker(&config, apex_core::Access::Full, &log, Some(first_rx));
+        let runtime = ConcurrentRoom::new(Room::new(vec![full.clone()], RoomOptions::default()));
+        let sink = |_| {};
+        let id = ParticipantId::new("null");
+        let first = runtime.begin_post("@null first", None, &sink).await.unwrap();
+        let mut first_run = Box::pin(runtime.run(first, &sink));
+        assert!(futures::poll!(&mut first_run).is_pending());
+        let second = runtime.begin_post("@null second", None, &sink).await.unwrap();
+        let mut second_run = Box::pin(runtime.run(second, &sink));
+        assert!(futures::poll!(&mut second_run).is_pending());
+        release_first.send(()).unwrap();
+        first_run.await;
+
+        let room = runtime.room();
+        let mut held = room.lock().await;
+        assert!(futures::poll!(&mut second_run).is_pending(), "the next turn waits for the room lock");
+        assert!(runtime.retire_after_turn(&id, full.clone()));
+        assert!(held.replace_turn_settings(access_worker(&config, apex_core::Access::Read, &log, None)));
+        drop(held);
+        second_run.await;
+        assert_eq!(*log.lock().unwrap(), ["reply at Full", "finished at Full", "stopped Full worker", "reply at Read", "finished at Read"]);
+        assert!(!runtime.retirement_pending(&id));
+    });
+}
+
 /// An old worker whose stop waits for the test, holding the reader at the
 /// start of its turn so its access can be changed there.
 struct SlowStop {
