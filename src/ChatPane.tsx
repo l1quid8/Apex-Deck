@@ -4188,7 +4188,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       }} key={quickSettings.id} roomId={pane.id} config={participants.find(p => p.id === quickSettings.id)!} anchor={quickSettings.anchor} backend={backend} close={closeQuickSettings} resets={resetsFor(configOf(quickSettings.id))} avatar={<Avatar seed={appearance(quickSettings.id).seed} color={color(quickSettings.id)} working={Boolean(working[quickSettings.id]) && !asks[quickSettings.id]?.length} levels={levelsFor(quickSettings.id)} refills={refillsFor(quickSettings.id)} />} meters={(() => { const levels = levelsFor(quickSettings.id); const now = Date.now() / 1000; const row = (name: string, level: number | null, title: string, resetsAt?: number | null, used = false) => { const shown = level === null ? null : used ? 1 - level : level; return <span key={title} className="bot-meter" title={shown === null ? `${title}: Not reported` : resetsAt != null ? `${title} · ${resetTooltip(resetsAt, now)}` : title}>{name}<span className="bot-meter-track" aria-hidden="true">{shown !== null && <span style={{ width: `${percent(shown)}%` }} className={isLow(level!) ? "low" : undefined} />}</span>{shown === null ? "—" : `${percent(shown)}%`}<span className="bot-meter-when">{resetsAt != null && <><span>in <b>{countdown(resetsAt, now)}</b></span><span>· {resetLabel(resetsAt, new Date(now * 1000))}</span></>}</span></span>; }; const windows = liveWindows(planStateOf(configOf(quickSettings.id))?.windows ?? [], now)
           .sort((a, b) => (a.window_minutes ?? Infinity) - (b.window_minutes ?? Infinity)); return <span className={windows.length ? "bot-meters bot-meters-rows" : "bot-meters"}>{!makesMedia(configOf(quickSettings.id)) && row("ctx", levels.context, "Context used", null, true)}{windows.length ? windows.map(w => row(w.window_minutes === 10_080 ? "wk" : w.window_minutes === 300 ? "5h" : windowLabel(w), 1 - Math.min(100, w.used_percent) / 100, `${windowLabel(w)} limit left`, w.resets_at)) : moneyRow(configOf(quickSettings.id)) ?? (accountOf(configOf(quickSettings.id)) ? null : row("plan", levels.plan, "Plan left"))}</span>; })()} save={async (config, base) => {
         const previous = participants.find(p => p.id === config.id)?.access;
-        const waits = previous && previous !== config.access && turnQueue.state[config.id] === "working" ? previous : null;
+        const waits = previous && previous !== config.access && turnQueue.state[config.id] === "working" ? previous : undefined;
         // The host saves an Access change only once the reply ends, so show the
         // new level and its Apply now / After this reply choice straight away
         // instead of leaving the picker on the old level while it waits.
@@ -4197,7 +4197,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           setPendingSettings(all => ({ ...all, [config.id]: true }));
           setAccessFrom(all => ({ ...all, [config.id]: all[config.id] ?? waits }));
         }
-        let saved: ParticipantConfig | undefined;
+        let saved: ParticipantConfig | null | void = undefined;
         try {
           saved = await backend.roomUpdateParticipant(pane.id, config, base, cwd);
         } catch (error) {
