@@ -384,11 +384,21 @@ impl ConcurrentRoom {
     pub fn retirement_pending(&self, id: &ParticipantId) -> bool {
         !self.slot(id).retiring.lock().unwrap().is_empty()
     }
-    /// Stop every queued old worker after the participant's reserved turns
-    /// finish. A later turn that starts first retires them itself.
+    /// Stop every queued old worker at a turn boundary. The cleanup takes its
+    /// own place in this participant's queue, so no turn is running or can
+    /// start while it stops workers. A turn queued ahead of it retires them
+    /// itself before it starts.
     pub async fn retire_when_idle(&self, id: &ParticipantId) -> Result<(), String> {
-        self.wait_for_participant_slot(id).await;
-        Self::retire_pending(&self.slot(id)).await
+        let slot = self.slot(id);
+        let boundary = {
+            let _slots = self.slots.lock().unwrap();
+            let generation = slot.generation.load(Ordering::SeqCst);
+            Self::reserve(id.clone(), slot.clone(), generation)
+        };
+        boundary.previous.clone().await;
+        let result = Self::retire_pending(&slot).await;
+        drop(boundary);
+        result
     }
     async fn retire_pending(slot: &Slot) -> Result<(), String> {
         let _serial = slot.retire_lock.lock().await;
@@ -1074,15 +1084,15 @@ impl ConcurrentRoom {
         finished
     }
     async fn admit_writer(&self, ticket: &Ticket, batch: &TurnBatch, prepared: Option<Prepared>) -> Option<Prepared> {
-        let Some(gate) = &self.write_gate else { return prepared; };
+        if self.write_gate.is_none() { return prepared; }
         ticket.previous.clone().await;
         {
             let _slots = self.slots.lock().unwrap();
             if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) || ticket.origin.as_ref().is_some_and(|(_, stop, _)| stop.load(Ordering::SeqCst)) { return prepared; }
             ticket.slot.stop.store(false, Ordering::SeqCst);
         }
-        // Admission and execution must use the same participant/access snapshot.
-        // Later settings replacements belong to a subsequent turn.
+        // Admission uses this snapshot. `run_one` rechecks it after the gate
+        // wait: an access change made meanwhile applies to this turn.
         let prepared = match prepared {
             Some(prepared) => Some(prepared),
             None => {
@@ -1091,11 +1101,18 @@ impl ConcurrentRoom {
                     .map(|(p, r, shown)| (p, r, shown, room.approvals_handle()))
             }
         };
-        let should_admit = prepared.as_ref().is_some_and(|(participant, request, _, _)| {
-            request.access != Some(Access::Read)
-                || (request.plan && batch.access_override != Some(Access::Read) && participant.config().access != Access::Read)
-        });
-        if ticket.review_profile.is_some() || batch.checkout.lock().unwrap().is_some() || !should_admit { return prepared; }
+        if let Some((participant, request, _, _)) = &prepared {
+            self.acquire_write(ticket, batch, participant, request).await;
+        }
+        prepared
+    }
+    /// Hold the shared-folder write gate for a turn that may write. No-op when
+    /// the room has no gate, the batch already holds it, or the turn is Read.
+    async fn acquire_write(&self, ticket: &Ticket, batch: &TurnBatch, participant: &Arc<dyn Participant>, request: &TurnRequest) {
+        let Some(gate) = &self.write_gate else { return; };
+        let should_admit = request.access != Some(Access::Read)
+            || (request.plan && batch.access_override != Some(Access::Read) && participant.config().access != Access::Read);
+        if ticket.review_profile.is_some() || batch.checkout.lock().unwrap().is_some() || !should_admit { return; }
         let stop = ticket.origin.as_ref().map(|(_, stop, _)| stop.clone()).unwrap_or_else(|| ticket.slot.stop.clone());
         // Cancellation while queued removes the waiter; never reduce access to Read.
         let acquired = if batch.retained_owner {
@@ -1108,7 +1125,6 @@ impl ConcurrentRoom {
             Err(crate::WriteWaitError::Cancelled) => {},
             Err(crate::WriteWaitError::Occupied(_)) => unreachable!("acquisition queues behind its owner"),
         }
-        prepared
     }
     async fn run_one(
         &self,
@@ -1178,6 +1194,18 @@ impl ConcurrentRoom {
             sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
             return (Vec::new(), Vec::new());
         }
+        // A snapshot taken before this turn reached the front of its queue,
+        // or before it waited for the write gate, can predate an access
+        // change. The turn must run as the participant now in the roster.
+        let had_snapshot = prepared.is_some();
+        let prepared = match prepared {
+            Some(prepared) if ticket.review_profile.is_none() => {
+                let current = self.room.lock().await.participant(&ticket.id);
+                current.is_some_and(|current| Arc::ptr_eq(&current, &prepared.0)).then_some(prepared)
+            }
+            prepared => prepared,
+        };
+        let stale = had_snapshot && prepared.is_none();
         let (participant, mut request, shown, desk) = if let Some(prepared) = prepared {
             prepared
         } else {
@@ -1196,6 +1224,9 @@ impl ConcurrentRoom {
                 room.approvals_handle(),
             )
         };
+        // A raised level may now need the shared-folder write gate that the
+        // old snapshot did not.
+        if stale { self.acquire_write(&ticket, batch, &participant, &request).await; }
         if access_override == Some(Access::Read)
             && !participant.config().backend.enforces_print_read()
         {
