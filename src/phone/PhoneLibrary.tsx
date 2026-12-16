@@ -107,7 +107,8 @@ export function PhoneLibrary({ machines, threads, workspaces, onOpenThread }: Pr
   const viewingSource = viewing ? sourceOf(viewing.machine) : null;
   const cols = gridColumns(width);
   // Keep the viewer out of the scrolling Library page and above the section tabs.
-  const viewerHost = viewing ? root.current?.closest(".phone-frame") : null;
+  // Fall back like Finance's sheets, so the viewer never silently fails to open.
+  const viewerHost = viewing ? root.current?.closest(".phone-frame") ?? document.querySelector(".ph-app") ?? document.body : null;
 
   return <section ref={root} className="ph-lib">
     {machines.length > 0 && <div className="ph-lib-toolbar">

@@ -178,7 +178,8 @@
 .ph-composer:has(.runner-strip) .ph-input {border-top-left-radius:0;border-top-right-radius:0;}
 .ph-composer .runner-setup button,.ph-composer .runner-setup input {min-height:44px;}
 .ph-runner-review-backdrop {position:fixed;inset:0;z-index:100;background:#0008;display:flex;align-items:flex-end;}
-.ph-runner-review {background:var(--panel);color:var(--text);width:100%;max-height:85dvh;overflow:auto;padding:16px;box-sizing:border-box;}
+/* Full width, so the sheet itself steps in from the Dynamic Island, the rounded corners and the home indicator. */
+.ph-runner-review {background:var(--panel);color:var(--text);width:100%;max-height:85dvh;overflow:auto;padding:16px calc(16px + env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left));box-sizing:border-box;}
 .ph-runner-review button {min-height:44px;}.ph-runner-review pre {white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;}
 .runner-advanced {width:100%;max-height:40dvh;overflow:auto;display:grid;gap:8px;}
 .runner-advanced fieldset{display:flex;flex-wrap:wrap;gap:10px;border:1px solid var(--line,#8884);border-radius:6px;}
