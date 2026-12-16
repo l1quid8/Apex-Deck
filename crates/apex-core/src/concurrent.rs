@@ -111,6 +111,8 @@ pub struct TurnBatch {
     tickets: Vec<Ticket>,
     /// Isolated children keep the checkout reserved through their own fold/cleanup.
     checkout: Arc<Mutex<Option<crate::WriteLease>>>,
+    /// Serializes this batch's write-gate acquisitions; see `acquire_write`.
+    write_admission: Arc<AsyncMutex<()>>,
     human_dispatch: bool,
     assignment: Option<DelegatedAssignment>,
     assigned_workers: AssignedWorkers,
@@ -846,6 +848,7 @@ impl ConcurrentRoom {
             client_message_id: None,
             tickets,
             checkout: Arc::default(),
+            write_admission: Arc::new(AsyncMutex::new(())),
             human_dispatch: false,
             assignment: None,
             assigned_workers: AssignedWorkers::default(),
@@ -1108,11 +1111,16 @@ impl ConcurrentRoom {
     }
     /// Hold the shared-folder write gate for a turn that may write. No-op when
     /// the room has no gate, the batch already holds it, or the turn is Read.
-    async fn acquire_write(&self, ticket: &Ticket, batch: &TurnBatch, participant: &Arc<dyn Participant>, request: &TurnRequest) {
-        let Some(gate) = &self.write_gate else { return; };
+    /// Turns of one batch acquire one at a time: the first stores the batch's
+    /// lease and the rest find it, so two branches never queue for the same
+    /// gate under the same owner. Returns true when it had to wait.
+    async fn acquire_write(&self, ticket: &Ticket, batch: &TurnBatch, participant: &Arc<dyn Participant>, request: &TurnRequest) -> bool {
+        let Some(gate) = &self.write_gate else { return false; };
         let should_admit = request.access != Some(Access::Read)
             || (request.plan && batch.access_override != Some(Access::Read) && participant.config().access != Access::Read);
-        if ticket.review_profile.is_some() || batch.checkout.lock().unwrap().is_some() || !should_admit { return; }
+        if ticket.review_profile.is_some() || batch.checkout.lock().unwrap().is_some() || !should_admit { return false; }
+        let _admission = batch.write_admission.lock().await;
+        if batch.checkout.lock().unwrap().is_some() { return true; }
         let stop = ticket.origin.as_ref().map(|(_, stop, _)| stop.clone()).unwrap_or_else(|| ticket.slot.stop.clone());
         // Cancellation while queued removes the waiter; never reduce access to Read.
         let acquired = if batch.retained_owner {
@@ -1125,6 +1133,7 @@ impl ConcurrentRoom {
             Err(crate::WriteWaitError::Cancelled) => {},
             Err(crate::WriteWaitError::Occupied(_)) => unreachable!("acquisition queues behind its owner"),
         }
+        true
     }
     async fn run_one(
         &self,
@@ -1170,63 +1179,73 @@ impl ConcurrentRoom {
             ticket.previous.clone().await;
             None
         };
-        // An access change during the previous reply left its old worker for
-        // this point: stop it before anything runs at the new level. If it
-        // will not stop, this turn does not run.
-        if let Err(error) = Self::retire_pending(&ticket.slot).await {
-            sink(RoomEvent::Failed { id: ticket.id.clone(), error });
-            sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
-            return (Vec::new(), Vec::new());
-        }
-        let cancelled = {
-            // Start and stop share this short critical section; a start cannot
-            // accidentally clear cancellation arriving between its checks.
-            let _slots = self.slots.lock().unwrap();
-            if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) || (ticket.origin.is_some() && request_stop.load(Ordering::SeqCst)) {
-                true
-            } else {
-                ticket.slot.stop.store(false, Ordering::SeqCst);
-                false
-            }
-        };
-        if cancelled {
-            // Notify outside the slot lock, while this ticket still owns FIFO.
-            sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
-            return (Vec::new(), Vec::new());
-        }
-        // A snapshot taken before this turn reached the front of its queue,
-        // or before it waited for the write gate, can predate an access
-        // change. The turn must run as the participant now in the roster.
-        let had_snapshot = prepared.is_some();
-        let prepared = match prepared {
-            Some(prepared) if ticket.review_profile.is_none() => {
-                let current = self.room.lock().await.participant(&ticket.id);
-                current.is_some_and(|current| Arc::ptr_eq(&current, &prepared.0)).then_some(prepared)
-            }
-            prepared => prepared,
-        };
-        let stale = had_snapshot && prepared.is_none();
-        let (participant, mut request, shown, desk) = if let Some(prepared) = prepared {
-            prepared
-        } else {
-            let room = self.room.lock().await;
-            let Some((participant, request, shown)) = batch.request_for(&room, &ticket.id) else {
-                // Even a canceled/removed turn owns a recipient reservation.
-                // Release it before dropping the ticket, so clients can safely
-                // dispatch the next turn without relying on unversioned Idle.
+        // Admit the turn as the participant now in the roster. Every await in
+        // this loop is a window for an access change, so after any wait the
+        // loop retires old workers and rechecks the snapshot again.
+        let mut prepared = prepared;
+        let mut refreshed = false;
+        let (participant, mut request, shown, desk) = loop {
+            // An access change during the previous reply left its old worker
+            // for this point: stop it before anything runs at the new level.
+            // If it will not stop, this turn does not run.
+            if let Err(error) = Self::retire_pending(&ticket.slot).await {
+                sink(RoomEvent::Failed { id: ticket.id.clone(), error });
                 sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
                 return (Vec::new(), Vec::new());
+            }
+            let cancelled = {
+                // Start and stop share this short critical section; a start cannot
+                // accidentally clear cancellation arriving between its checks.
+                let _slots = self.slots.lock().unwrap();
+                if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) || (ticket.origin.is_some() && request_stop.load(Ordering::SeqCst)) {
+                    true
+                } else {
+                    ticket.slot.stop.store(false, Ordering::SeqCst);
+                    false
+                }
             };
-            (
-                participant,
-                request,
-                shown,
-                room.approvals_handle(),
-            )
+            if cancelled {
+                // Notify outside the slot lock, while this ticket still owns FIFO.
+                sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
+                return (Vec::new(), Vec::new());
+            }
+            // A snapshot taken before this turn reached the front of its
+            // queue, or before a write-gate wait, can predate an access change.
+            let current = match prepared.take() {
+                Some(snapshot) if ticket.review_profile.is_some() => Some(snapshot),
+                Some(snapshot) => {
+                    let current = self.room.lock().await.participant(&ticket.id);
+                    if current.is_some_and(|current| Arc::ptr_eq(&current, &snapshot.0)) {
+                        Some(snapshot)
+                    } else {
+                        refreshed = true;
+                        None
+                    }
+                }
+                None => None,
+            };
+            let current = match current {
+                Some(current) => current,
+                None => {
+                    let room = self.room.lock().await;
+                    let Some((participant, request, shown)) = batch.request_for(&room, &ticket.id) else {
+                        // Even a canceled/removed turn owns a recipient reservation.
+                        // Release it before dropping the ticket, so clients can safely
+                        // dispatch the next turn without relying on unversioned Idle.
+                        sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
+                        return (Vec::new(), Vec::new());
+                    };
+                    (participant, request, shown, room.approvals_handle())
+                }
+            };
+            // A level raised after the snapshot may need the write gate the
+            // snapshot did not. Waiting for it is another window: check again.
+            if refreshed && self.acquire_write(&ticket, batch, &current.0, &current.1).await {
+                prepared = Some(current);
+                continue;
+            }
+            break current;
         };
-        // A raised level may now need the shared-folder write gate that the
-        // old snapshot did not.
-        if stale { self.acquire_write(&ticket, batch, &participant, &request).await; }
         if access_override == Some(Access::Read)
             && !participant.config().backend.enforces_print_read()
         {

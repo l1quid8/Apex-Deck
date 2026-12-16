@@ -1385,6 +1385,74 @@ fn background_cleanup_never_stops_a_later_reply() {
     });
 }
 
+/// An old worker whose stop waits for the test, holding the reader at the
+/// start of its turn so its access can be changed there.
+struct SlowStop {
+    config: ParticipantConfig,
+    log: Log,
+    release: Mutex<Option<oneshot::Receiver<()>>>,
+}
+#[async_trait]
+impl Participant for SlowStop {
+    fn config(&self) -> &ParticipantConfig { &self.config }
+    async fn respond(&self, _: TurnRequest, _: DeltaSink<'_>) -> Result<Reply, ParticipantError> {
+        unreachable!("a retired worker never replies")
+    }
+    async fn cancel_active_turn(&self) -> Result<bool, String> {
+        let release = self.release.lock().unwrap().take();
+        if let Some(release) = release { let _ = release.await; }
+        self.log.lock().unwrap().push("stopped slow worker".into());
+        Ok(true)
+    }
+}
+
+/// A Read reader in a batch whose writer is waiting for the write gate is
+/// raised to Full at the start of its turn, then lowered back to Read while it
+/// waits to write. It must not deadlock against its own batch's writer, and
+/// it must run at Read with both old workers stopped first.
+#[test]
+fn a_reader_raised_then_lowered_while_its_batch_waits_to_write_runs_at_read() {
+    block_on(async {
+        let (writer_log, reader_log): (Log, Log) = (Arc::default(), Arc::default());
+        let writer_config = ScriptedParticipant::new("writer", &[]).config().clone();
+        let reader_config = ScriptedParticipant::new("reader", &[]).config().clone();
+        let writer = access_worker(&writer_config, apex_core::Access::Full, &writer_log, None);
+        let reader = access_worker(&reader_config, apex_core::Access::Read, &reader_log, None);
+        let gate = apex_core::CheckoutWriteGate::new();
+        let held = gate.acquire("another task", Arc::default()).await.unwrap();
+        let room = Room::new(vec![writer, reader.clone()], RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0) });
+        let runtime = ConcurrentRoom::new(room).with_write_gate(gate.clone(), None);
+        let sink = |_| {};
+        let id = ParticipantId::new("reader");
+        let batch = runtime.begin_post("hello", None, &sink).await.unwrap();
+        let (release_slow, slow_rx) = oneshot::channel();
+        let slow = Arc::new(SlowStop { config: reader_config.clone(), log: reader_log.clone(), release: Mutex::new(Some(slow_rx)) });
+        assert!(runtime.retire_after_turn(&id, slow));
+        let mut run = Box::pin(runtime.run(batch, &sink));
+        assert!(futures::poll!(&mut run).is_pending(), "the writer waits for the gate; the reader is stopping an old worker");
+        assert!(reader_log.lock().unwrap().is_empty());
+
+        // Raised to Full at the start of the reader's turn.
+        assert!(runtime.retire_after_turn(&id, reader.clone()));
+        let full = access_worker(&reader_config, apex_core::Access::Full, &reader_log, None);
+        assert!(runtime.room().lock().await.replace_turn_settings(full.clone()));
+        release_slow.send(()).unwrap();
+        assert!(futures::poll!(&mut run).is_pending(), "the raised reader now waits to write");
+        assert_eq!(*reader_log.lock().unwrap(), ["stopped slow worker", "stopped Read worker"]);
+
+        // Lowered back to Read during that wait.
+        assert!(runtime.retire_after_turn(&id, full));
+        assert!(runtime.room().lock().await.replace_turn_settings(access_worker(&reader_config, apex_core::Access::Read, &reader_log, None)));
+        drop(held);
+        run.await;
+        assert_eq!(*writer_log.lock().unwrap(), ["reply at Full", "finished at Full"]);
+        assert_eq!(*reader_log.lock().unwrap(), [
+            "stopped slow worker", "stopped Read worker", "stopped Full worker", "reply at Read", "finished at Read",
+        ]);
+        assert!(!runtime.retirement_pending(&id));
+    });
+}
+
 #[test]
 fn an_idle_agent_is_retired_by_its_caller() {
     let runtime = ConcurrentRoom::new(Room::new(vec![Arc::new(ScriptedParticipant::new("null", &[]))], RoomOptions::default()));
