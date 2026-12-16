@@ -11,7 +11,14 @@ final class ClientSession {
   var imageTarget: WindowTarget?
   /// The last read_screen, whose numbered elements `click`, `scroll` and `type_text` can name.
   var snapshot: Snapshot?
-  func clearObservations() { imageScope = nil; imageTarget = nil; snapshot = nil }
+  var entryEpoch: UInt64?
+  func read(_ ax: Accessibility, _ target: WindowTarget) -> Snapshot {
+    entryEpoch = latch.state().0
+    let reading = ax.read(target)
+    snapshot = reading
+    return reading
+  }
+  func clearObservations() { imageScope = nil; imageTarget = nil; snapshot = nil; entryEpoch = nil }
   /// The bot chose Deck's own browser. Guarded by the server's `activeLock`.
   var usingBrowser = false
 }
@@ -24,7 +31,10 @@ final class Server {
       session[kCGSessionLoginDoneKey as String] as? Bool == true else { return false }
     return session["CGSSessionScreenIsLocked"] as? Bool != true
   }
-  let turns = TurnRegistry(sessionAvailable: Server.sessionAvailable)
+  let turns: TurnRegistry
+  init(turns: TurnRegistry = TurnRegistry(sessionAvailable: Server.sessionAvailable)) {
+    self.turns = turns
+  }
   let promptsDisplay = AppPromptsDisplay()
   let browser = BrowserBroker()
   let electron = ElectronAccess()
@@ -287,8 +297,8 @@ final class Server {
             check: { try self.replyCheck(state, request) },
             invalidate: { state.clearObservations(); state.latch.stop() })
         } catch let error as Refusal {
-          // A refusal never invalidates the last screenshot or reading: the window check
-          // before the next action decides whether they still apply.
+          // Each action owns its observation lifetime. A partial replacement
+          // consumes its reading even when the final result is a refusal.
           CursorOverlayIntegration.cleanupOnStop()
           self.fail(id, error.code, client)
         } catch {
@@ -497,8 +507,7 @@ final class Server {
       electron.ensure(try ax.running(activeState.target), token: token)
       let target = try ax.window()
       activeState.clearObservations()
-      let reading = ax.read(target)
-      activeState.snapshot = reading
+      let reading = activeState.read(ax, target)
       return ["content": [["type": "text", "text": reading.output + (launchTookFocus ? "\nlaunch_took_focus" : "")]]]
     }
     // Naming an app on get_app_state attaches before either guard below: a target that has
@@ -530,6 +539,9 @@ final class Server {
       throw Refusal("browser_target; Deck's browser has no window or accessibility tree. Use read_screen and get_screenshot there, and type_text or press_key to change something")
     }
     try checkProofHost()
+    if ["click", "click_point", "drag", "scroll", "set_value", "type_text", "press_key"].contains(name) {
+      activeState.entryEpoch = nil
+    }
     switch name {
     case "list_windows":
       guard args.isEmpty else { throw Refusal("unexpected_arguments") }
@@ -551,16 +563,14 @@ final class Server {
       return result
     case "read_screen":
       guard Set(args.keys).isSubset(of: ["window_id"]) else { throw Refusal("invalid_arguments") }
-      let reading = ax.read(try ax.window(id: try WindowChoice.parse(args["window_id"]).id))
-      activeState.snapshot = reading
+      let reading = activeState.read(ax, try ax.window(id: try WindowChoice.parse(args["window_id"]).id))
       return ["content": [["type": "text", "text": reading.output]]]
     case "get_app_state":
       guard Set(args.keys).isSubset(of: ["app", "window_id", "include_screenshot"]) else { throw Refusal("invalid_arguments") }
       let wanted = try wantScreenshot(args)
       let launchNote = attached
       let target = try ax.window(id: try WindowChoice.parse(args["window_id"]).id)
-      let reading = ax.read(target)
-      activeState.snapshot = reading
+      let reading = activeState.read(ax, target)
       guard wanted else {
         return text(reading.output + launchNote + "\nscreenshot: skipped (include_screenshot is false)")
       }
@@ -578,6 +588,40 @@ final class Server {
         // window must not cost the agent the reading it already has.
         try replyCheck(activeState, id)
         return text(reading.output + launchNote + "\nscreenshot_unavailable: \(refusal.code)")
+      }
+    case "enter_text":
+      let token = try controlToken()
+      let driver = try ApexDriver(args)
+      let (ref, target) = try elementRef(args)
+      guard let epoch = activeState.entryEpoch, target.app.bundleIdentifier == activeState.target else {
+        throw Refusal("reading_required; read_screen before enter_text")
+      }
+      let front = NSWorkspace.shared.frontmostApplication
+      let hands = latch.handsMark()
+      let deadline = ProcessInfo.processInfo.systemUptime + 8
+      latch.beginAction(id)
+      defer { latch.endAction(id); activeState.clearObservations() }
+      func check() throws {
+        try turns.check(token)
+        try lease.check(token)
+        guard ProcessInfo.processInfo.systemUptime < deadline else { throw Refusal("entry_timeout") }
+        activeLock.lock()
+        let browser = activeState.usingBrowser
+        activeLock.unlock()
+        guard !browser else { throw Refusal("browser_target") }
+        try latch.check(id, epoch: epoch)
+      }
+      func restore() -> String {
+        restoreFront(target: target.app, original: front?.processIdentifier, originalName: front?.localizedName ?? "",
+          tookOver: { self.latch.handsMoved(since: hands) }).map { "\n" + $0 } ?? ""
+      }
+      do {
+        try check()
+        let reply = try input.enter(driver, ref: ref, target: target, id: id, check: check)
+        return done(reply, restore())
+      } catch {
+        _ = restore()
+        throw error
       }
     case "set_value":
       _ = try controlToken()
@@ -723,7 +767,7 @@ final class Server {
       tool("browser_new_tab", "Open a new tab in Deck's browser for this thread and work in it. The url is optional.", ["url": str], []),
       tool("browser_use_tab", "Switch to working in another tab this thread may use. If another bot holds it, you can read it but not act on it.", ["tab": str], ["tab"]),
       tool("browser_close_tab", "Close a tab this thread may use, unless someone else holds it.", ["tab": str], ["tab"]),
-      tool("read_screen", "Read the target window as text: numbered elements with role, label, value and frame. Fast and bounded; large windows end with truncated. Use the numbers with click, scroll, type_text or set_value and this reading's snapshot id. Sheets, dialogs and popovers shown by the window are included even when another process draws them. Pass window_id to read another window of the same app. For anything drawn rather than labelled, use get_screenshot.", windowArg, [], true),
+      tool("read_screen", "Read the target window as text: numbered elements with role, label, value and frame. Fast and bounded; large windows end with truncated. Use the numbers with click, scroll, enter_text, type_text or set_value and this reading's snapshot id. Sheets, dialogs and popovers shown by the window are included even when another process draws them. Pass window_id to read another window of the same app. For anything drawn rather than labelled, use get_screenshot.", windowArg, [], true),
       tool("get_app_state", "Read a window and, when this Mac allows it, capture it, in one call: the numbered text reading plus the JPEG. Optionally name an app to attach to first; that asks for app access exactly as request_app does. If Screen Recording is off or the window is minimized the reading still comes back, with a screenshot_unavailable note.",
         ["app": str].merging(windowArg) { $1 }.merging(["include_screenshot": ["type": "boolean"]]) { $1 }, [], true),
       tool("list_windows", "List windows of the granted app with minimized/focused state.", [:], [], true),
@@ -731,7 +775,10 @@ final class Server {
       tool("click", "Click the middle of a numbered element from read_screen. Runs in the background by default; foreground: true brings the app forward and uses the real pointer and keyboard, so use it only when background input had no effect.", snap.merging(["element": element]) { $1 }.merging(button) { $1 }.merging(fg) { $1 }, ["snapshot", "element"]),
       tool("click_point", "Click at x/y image pixels of the current screenshot. button is left, right or middle; clicks is 1 to 3 (2 = double-click). Works on canvases and custom-drawn controls. Runs in the background by default; foreground: true brings the app forward and uses the real pointer and keyboard, so use it only when background input had no effect.", snap.merging(["x": pixel, "y": pixel]) { $1 }.merging(button) { $1 }.merging(fg) { $1 }, ["snapshot", "x", "y"]),
       tool("drag", "Press at one image point of the current screenshot, move to another and release. Runs in the background by default; foreground: true brings the app forward and uses the real pointer and keyboard, so use it only when background input had no effect.", snap.merging(["from_x": pixel, "from_y": pixel, "to_x": pixel, "to_y": pixel]) { $1 }.merging(fg) { $1 }, ["snapshot", "from_x", "from_y", "to_x", "to_y"]),
-      tool("set_value", "Write text straight into a numbered field from read_screen with the accessibility API: no pointer, no keystrokes, and the app needn't be in front. Steadier than type_text where background typing goes astray, and it replaces what the field holds. A control that only takes keystrokes is refused, so fall back to type_text. Password fields never take it.", snap.merging(["element": element, "value": ["type": "string", "maxLength": 65536]]) { $1 }, ["snapshot", "element", "value"]),
+      tool("enter_text", "Prefer this to replace a numbered, single-line AXTextField in a native Mac app, including browsers. Use a fresh read_screen. Background only. May click the verified field once to focus it. Maximum \(ApexDriver.maxUTF16Units) UTF-16 units. No tabs, newlines or password fields. Verifies the field, not app acceptance. Only set submit=true when authorized to press Return. Check the result with a fresh read and never blindly resubmit.",
+        snap.merging(["element": element, "text": ["type": "string", "minLength": 1, "maxLength": ApexDriver.maxUTF16Units], "submit": ["type": "boolean"]]) { $1 },
+        ["snapshot", "element", "text"]),
+      tool("set_value", "Write text straight into a numbered field from read_screen with the accessibility API: no pointer, no keystrokes, and the app needn't be in front. Replaces the displayed value only. Prefer enter_text for single-line fields that need keyboard events. A control that only takes keystrokes is refused, so fall back to type_text. Password fields never take it.", snap.merging(["element": element, "value": ["type": "string", "maxLength": 65536]]) { $1 }, ["snapshot", "element", "value"]),
       tool("type_text", "Type text into the focused control. With element, clicks that read_screen element first. A newline presses Return. macOS blocks typing into password fields. Runs in the background by default; foreground: true brings the app forward and uses the real pointer and keyboard, so use it only when background input had no effect.", snap.merging(["text": ["type": "string", "maxLength": 65536], "element": element]) { $1 }.merging(fg) { $1 }, ["snapshot", "text"]),
       tool("press_key", "Press a key or shortcut, such as Return, Tab, PageDown, Shift-Tab or Cmd-L. Quit and force-quit are blocked. snapshot is the latest screenshot or reading. Runs in the background by default; foreground: true brings the app forward and uses the real pointer and keyboard, so use it only when background input had no effect.", snap.merging(["key": str]) { $1 }.merging(fg) { $1 }, ["snapshot", "key"]),
       tool("scroll", "Scroll at x/y image pixels of the current screenshot, or over a numbered read_screen element. amount is 1 to 20 steps. Runs in the background by default; foreground: true brings the app forward and uses the real pointer and keyboard, so use it only when background input had no effect.", snap.merging(["element": element, "x": pixel, "y": pixel, "direction": ["type": "string", "enum": ["up", "down", "left", "right"]], "amount": ["type": "integer", "minimum": 1, "maximum": 20]]) { $1 }.merging(fg) { $1 }, ["snapshot", "direction", "amount"]),

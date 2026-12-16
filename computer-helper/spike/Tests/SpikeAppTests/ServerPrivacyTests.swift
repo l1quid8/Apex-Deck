@@ -50,7 +50,7 @@ final class ServerPrivacyTests: XCTestCase {
   }
 
   func testStoppedReadScreenIsRefusedBeforeAccessibilityRead() {
-    let server = Server()
+    let server = Server(turns: TurnRegistry(sessionAvailable: { true }))
     XCTAssertThrowsError(try server.call(["name": "read_screen"], id: "read")) {
       XCTAssertTrue(["cancelled_or_stopped", "turn_unregistered_or_ended"].contains(($0 as? Refusal)?.code ?? ""))
     }
@@ -58,7 +58,7 @@ final class ServerPrivacyTests: XCTestCase {
   }
 
   func testHumanInputNeverEndsAReplyButStopDoes() throws {
-    let server = Server()
+    let server = Server(turns: TurnRegistry(sessionAvailable: { true }))
     let state = ClientSession()
     let turn: [String: Any] = ["threadId": "thread", "participantId": "agent", "turnToken": String(repeating: "a", count: 64),
       "enabled": true, "effectiveAccess": "full", "grantScope": "scope"]
@@ -86,7 +86,7 @@ final class ServerPrivacyTests: XCTestCase {
 
   func testRefusedRequestContainsOnlyFailureCode() throws {
     signal(SIGPIPE, SIG_IGN)
-    let server = Server()
+    let server = Server(turns: TurnRegistry(sessionAvailable: { true }))
     var sockets: [Int32] = [-1, -1]
     XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets), 0)
     let sender = sockets[0], client = sockets[1]

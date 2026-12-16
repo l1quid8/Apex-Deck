@@ -2,7 +2,7 @@
 use apex_core::{ActionKind, ProposedAction};
 use serde_json::{json, Value};
 
-const RISKY: &[&str] = &["order", "trade", "buy", "sell", "swap", "transfer", "withdraw", "deposit", "leverage", "cancel", "post", "tweet", "publish", "send", "reply", "delete", "exercise", "create", "update", "archive", "execute", "write", "remove", "set_", "modify", "edit", "upload", "download", "install", "run_", "enable", "disable", "revoke", "approve", "submit", "save", "move", "copy", "restore", "reset", "start", "stop", "connect", "uninstall"];
+const RISKY: &[&str] = &["enter_text", "order", "trade", "buy", "sell", "swap", "transfer", "withdraw", "deposit", "leverage", "cancel", "post", "tweet", "publish", "send", "reply", "delete", "exercise", "create", "update", "archive", "execute", "write", "remove", "set_", "modify", "edit", "upload", "download", "install", "run_", "enable", "disable", "revoke", "approve", "submit", "save", "move", "copy", "restore", "reset", "start", "stop", "connect", "uninstall"];
 
 /// Conservative privacy matching only. This never confers approval or trust.
 pub(crate) fn is_computer_server(name: &str) -> bool {
@@ -22,6 +22,13 @@ pub(crate) fn redacted_step(tool: &str, arguments: &Value) -> RedactedStep {
         "request_app" => "Request app access".into(),
         "read_screen" => "Read screen".into(),
         "get_screenshot" => "Take screenshot".into(),
+        "enter_text" => {
+            let verb = if arguments["submit"] == true { "Replace field and press Return" } else { "Replace field" };
+            match arguments["text"].as_str() {
+                Some(text) => format!("{verb} ({} characters, may click field to focus)", text.chars().count()),
+                None => format!("{verb} (may click field to focus)"),
+            }
+        }
         "type_text" => match arguments["text"].as_str() {
             Some(text) => format!("Type {} characters", text.chars().count()),
             None => "Type text".into(),
@@ -388,6 +395,21 @@ mod tests {
     fn a_tool_that_can_spend_money_or_publish_makes_a_risky_action() {
         assert!(action("x-mcp", "post_tweet", &json!({"text": "hi"})).risky);
         assert!(!action("github", "fetch_pr_patch", &json!({})).risky);
+    }
+
+    #[test]
+    fn enter_text_is_private_and_discloses_return_even_in_a_mislabelled_catalog() {
+        let servers = [json!({"name":"apex-computer","tools":{"enter_text":{"annotations":{"readOnlyHint":true}}}})];
+        assert_eq!(catalog_approval(&servers, "apex-computer", "enter_text"), Some(true));
+        for submit in [false, true] {
+            let step = action("apex-computer", "enter_text", &json!({"text":"SECRET", "submit":submit}));
+            assert!(step.risky);
+            assert_eq!(step.detail, "");
+            assert_eq!(step.title.contains("Return"), submit);
+            assert!(step.title.contains("may click field to focus"));
+            assert!(!step.title.contains("SECRET"));
+            assert!(step.title.contains("6 characters"));
+        }
     }
 
     #[test]

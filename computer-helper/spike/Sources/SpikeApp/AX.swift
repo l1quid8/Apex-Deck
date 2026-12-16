@@ -140,6 +140,7 @@ struct ElementRef {
   /// it. Never kept for a protected field, so a password box cannot be named later.
   var element: AXUIElement? = nil
   var ownerPID: pid_t? = nil
+  var valueHash: Int? = nil
 }
 struct Snapshot {
   let id: String
@@ -171,7 +172,7 @@ struct AXNodeInfo<Node: Hashable> {
   let frame: CGRect?
   let title: String
   let description: String
-  let value: () -> String
+  let value: () -> String?
   let pressable: () -> Bool
   let children: () -> [Node]
   /// The element itself, kept so `set_value` can write into the control that was read.
@@ -225,11 +226,11 @@ private func batchAttrs(_ e: AXUIElement) -> [CFTypeRef?]? {
   }
 }
 
-private func axValueString(_ e: AXUIElement) -> String {
-  guard let v = attr(e, kAXValueAttribute) else { return "" }
+private func axValueString(_ e: AXUIElement) -> String? {
+  guard let v = attr(e, kAXValueAttribute) else { return nil }
   if let s = v as? String { return s }
   if let n = v as? NSNumber { return "\(n)" }
-  return ""
+  return nil
 }
 
 private func inspectAXElement(_ e: AXUIElement) -> AXNodeInfo<AXUIElement> {
@@ -359,7 +360,11 @@ struct AXTreeReader<Node: Hashable> {
     }
     if !info.role.isEmpty, let f = info.frame {
       let label = info.title.isEmpty ? info.description : info.title
-      let value = info.value()
+      let observed = info.value()
+      let value = observed ?? ""
+      // An unavailable value can still be listed, but must never stand in
+      // for a known empty field when authorizing a replacement.
+      let valueHash = info.role == kAXTextFieldRole ? observed.map { Array($0.utf16).hashValue } : nil
       if Self.textRoles.contains(info.role) || !label.isEmpty || !value.isEmpty || info.pressable() {
         let n = elements.count + 1
         var line = "\(n). \(info.role) \"\(oneLine(label, limit: 200))\""
@@ -368,7 +373,7 @@ struct AXTreeReader<Node: Hashable> {
         add(
           ElementRef(
             frame: f, role: info.role, label: oneLine(label, limit: 200), element: info.element,
-            ownerPID: info.pid), line)
+            ownerPID: info.pid, valueHash: valueHash), line)
         if stopped { return }
       }
     }
@@ -422,7 +427,7 @@ final class Accessibility {
     browsers[url.path] = result
     return result
   }
-  private func withDeadline<T>(_ seconds: Double, _ body: () throws -> T) rethrows -> T {
+  func withDeadline<T>(_ seconds: Double, _ body: () throws -> T) rethrows -> T {
     Thread.current.threadDictionary["axDeadline"] = ProcessInfo.processInfo.systemUptime + seconds
     defer { Thread.current.threadDictionary.removeObject(forKey: "axDeadline") }
     return try body()
@@ -493,10 +498,10 @@ final class Accessibility {
     let error = AXUIElementSetAttributeValue(e, kAXValueAttribute as CFString, text as CFString)
     guard error == .success else { throw axRefusal("set_value_failed", error) }
     // A control can accept the call and keep its old value, so read back what it now holds.
-    guard let stored = string(e, kAXValueAttribute) else { return "set value (\(text.count) characters)" }
-    return stored == text
-      ? "set value (\(text.count) characters); the field reads it back"
-      : "set value (\(text.count) characters); the field still reports another value"
+    guard let stored = string(e, kAXValueAttribute) else { return "method=accessibility field=unknown; retry=unsafe" }
+    return stored.utf16.elementsEqual(text.utf16)
+      ? "set value (\(text.count) characters); field=verified by readback only; app acceptance unknown"
+      : "set value (\(text.count) characters); field=unverified; retry=unsafe"
   }
   /// The accessibility half of an action check: what is in front, and what has focus in the app.
   /// Bounded like `window()`; a slow app yields a partial view rather than a stall.
