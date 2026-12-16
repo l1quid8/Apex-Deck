@@ -1,0 +1,73 @@
+# Re-runs jobs that GitHub never gave a machine to. GitHub's hosted macOS pool sometimes
+# cancels a queued job with "The job was not acquired by Runner of type hosted even after
+# multiple attempts", before a single step runs. That is a capacity problem, not a test
+# result, so this waits a couple of minutes and re-runs the failed jobs (and the jobs that
+# depend on them, such as all-checks-passed).
+#
+# It never retries a job that ran: a failing test stays red. A job counts as stranded only
+# when it has no steps AND GitHub's annotation says no runner picked it up, so a job someone
+# cancelled by hand stays cancelled. It stops after attempt 3, so a long outage can't loop,
+# and it skips runs for a commit that is no longer the head of its branch.
+#
+# workflow_run only fires for this file as it is on the default branch, and it runs with
+# the base repository's token without checking out any pull request code.
+name: ci-retry
+
+on:
+  workflow_run:
+    workflows: [daemon, iPhone build]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.conclusion != 'skipped' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          # Jobs from the latest attempt that failed or were cancelled without running a step.
+          candidates=$(gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --paginate \
+            --jq '.jobs[] | select((.conclusion == "cancelled" or .conclusion == "failure") and ((.steps // []) | length == 0)) | "\(.id)\t\(.name)"')
+          stranded=0
+          while IFS=$'\t' read -r id name; do
+            [ -n "$id" ] || continue
+            notes=$(gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[].message' 2>/dev/null || true)
+            if grep -qiE 'not acquired by runner|awaiting a runner|no runner' <<< "$notes"; then
+              echo "Stranded, no runner: $name"
+              stranded=$((stranded + 1))
+            else
+              echo "Not retried, no runner note: $name"
+            fi
+          done <<< "$candidates"
+          if [ "$stranded" -eq 0 ]; then
+            echo "No job was stranded waiting for a runner. Nothing to retry."
+            exit 0
+          fi
+          # A newer push makes this run obsolete; its own run reports instead.
+          if [ -n "$HEAD_BRANCH" ] && head=$(gh api "repos/$HEAD_REPO/branches/$HEAD_BRANCH" --jq .commit.sha 2>/dev/null); then
+            if [ "$head" != "$HEAD_SHA" ]; then
+              echo "$HEAD_BRANCH has moved on to $head. Not retrying $HEAD_SHA."
+              exit 0
+            fi
+          fi
+          # Give the runner pool a moment before asking again.
+          sleep 120
+          echo "Re-running failed jobs of run $RUN (attempt $ATTEMPT)."
+          gh run rerun "$RUN" --repo "$REPO" --failed

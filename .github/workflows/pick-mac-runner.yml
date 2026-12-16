@@ -1,6 +1,6 @@
 # Picks where a macOS job runs: Wiseup2Riseup's Mac (self-hosted, label apex-mac) when its
 # runner is online, a GitHub-hosted macOS runner when it is off, asleep or disconnected.
-# Called by iphone-build.yml and nightly-macos.yml; pass the result to runs-on with fromJSON.
+# Called by iphone-build.yml, daemon.yml and nightly-macos.yml; pass the result to runs-on with fromJSON.
 #
 # GitHub only marks a runner offline after it misses heartbeats for a few minutes, so a Mac
 # that just dropped can still be picked once; the job then waits in its queue.

@@ -106,8 +106,16 @@ jobs:
       - name: Run pipe security and transport tests on Windows
         run: cargo test --locked -p apex-ipc-check --lib -- --nocapture
 
+  # Wiseup2Riseup's Mac when its runner is online, GitHub's macos-latest otherwise.
+  # GitHub's macOS pool sometimes never hands a job a machine; the Mac avoids that queue.
+  pick-runner:
+    uses: ./.github/workflows/pick-mac-runner.yml
+    with:
+      hosted: macos-latest
+    secrets: inherit
+
   test:
-    needs: changes
+    needs: [changes, pick-runner]
     if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
@@ -122,10 +130,22 @@ jobs:
           - { os: macos-latest, suite: host }
           - { os: macos-latest, suite: daemon }
           - { os: macos-latest, suite: mobile }
+    # The check name keeps saying macos-latest wherever the job runs, so required checks still match.
     name: test (${{ matrix.os }}, ${{ matrix.suite }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && fromJSON(needs.pick-runner.outputs.runner) || matrix.os }}
     steps:
       - uses: actions/checkout@v5
+      # On the Mac, keep CI's Rust toolchains and cargo registry inside this runner's own
+      # folder: rust-toolchain would otherwise change the user's rustup default, and
+      # rust-cache prunes the cargo registry it finds.
+      - name: Keep Rust inside the runner on a self-hosted Mac
+        if: runner.environment == 'self-hosted'
+        run: |
+          {
+            echo "RUSTUP_HOME=$RUNNER_TOOL_CACHE/rustup"
+            echo "CARGO_HOME=$RUNNER_TOOL_CACHE/cargo"
+          } >> "$GITHUB_ENV"
+          echo "$RUNNER_TOOL_CACHE/cargo/bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Linux gateway and talk-only integration tests require the real sandbox.
@@ -336,7 +356,7 @@ jobs:
 
   all-checks-passed:
     if: always()
-    needs: [changes, versions-agree, protocol-types, test-windows-ipc, test, test-windows, test-windows-checks, test-windows-daemon, test-windows-app, build]
+    needs: [changes, pick-runner, versions-agree, protocol-types, test-windows-ipc, test, test-windows, test-windows-checks, test-windows-daemon, test-windows-app, build]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any job failed or was cancelled
