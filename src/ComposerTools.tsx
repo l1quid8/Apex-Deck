@@ -76,7 +76,9 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
       const anchorRect = currentAnchor.getBoundingClientRect();
       if (anchorRect.height <= 0) return;
       const surfaceRect = surface?.getBoundingClientRect();
+      if (surfaceRect && surfaceRect.height <= 0) return;
       const surfaceTop = surfaceRect ? Math.max(0, surfaceRect.top) : 0;
+      const surfaceBottom = surfaceRect ? Math.min(window.innerHeight, surfaceRect.bottom) : window.innerHeight;
       let obstacleBottom = surfaceTop;
       let safeTop = margin;
       if (surface) {
@@ -92,17 +94,55 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
           }
         }
       }
+      const topBound = surfaceTop + safeTop;
+      const bottomBound = Math.max(topBound, surfaceBottom - margin);
       const belowHeader = Math.floor(anchorRect.top - gap - obstacleBottom - margin);
-      const fromTop = Math.floor(anchorRect.top - gap - (surfaceTop + safeTop));
-      const minBelowHeader = open ? 120 : 88;
-      const available = belowHeader >= minBelowHeader ? belowHeader : fromTop;
-      el.style.maxHeight = `${Math.max(48, Math.min(360, available))}px`;
+      const aboveComposer = Math.floor(anchorRect.top - gap - topBound);
+      const menuStyle = getComputedStyle(el);
+      const chrome =
+        (Number.parseFloat(menuStyle.paddingTop) || 0) +
+        (Number.parseFloat(menuStyle.paddingBottom) || 0) +
+        (Number.parseFloat(menuStyle.borderTopWidth) || 0) +
+        (Number.parseFloat(menuStyle.borderBottomWidth) || 0);
+      const searchHeight = search.current
+        ? search.current.getBoundingClientRect().height + (Number.parseFloat(getComputedStyle(search.current).marginBottom) || 0)
+        : 0;
+      const foot = el.querySelector<HTMLElement>(".composer-menu-foot");
+      const footHeight = foot
+        ? foot.getBoundingClientRect().height + (Number.parseFloat(getComputedStyle(foot).marginTop) || 0)
+        : 0;
+      const rowHeight = el.querySelector<HTMLElement>('[role="option"], [role="listbox"] > .muted')?.getBoundingClientRect().height || 36;
+      const minUsable = Math.ceil(chrome + searchHeight + footHeight + rowHeight);
+      const minBelowHeader = Math.max(open ? 120 : 88, minUsable);
+      if (belowHeader >= minBelowHeader) {
+        el.style.bottom = "";
+        el.style.maxHeight = `${Math.min(360, belowHeader)}px`;
+        return;
+      }
+      if (aboveComposer >= minUsable) {
+        el.style.bottom = "";
+        el.style.maxHeight = `${Math.min(360, aboveComposer)}px`;
+        return;
+      }
+      // When a multiline draft + keyboard leaves too little room above the composer,
+      // anchor inside the visible surface (first above the "+" button, then to the surface bottom).
+      const borderBottom = Number.parseFloat(getComputedStyle(currentAnchor).borderBottomWidth) || 0;
+      const anchorPaddingBottom = anchorRect.bottom - borderBottom;
+      const plusRect = root.current?.getBoundingClientRect();
+      const plusBottom = plusRect && plusRect.height > 0 ? Math.min(plusRect.top - gap, bottomBound) : topBound;
+      const abovePlus = Math.floor(plusBottom - topBound);
+      const surfaceAvailable = Math.floor(bottomBound - topBound);
+      const menuBottom = abovePlus >= minUsable || abovePlus >= surfaceAvailable ? plusBottom : bottomBound;
+      const available = Math.max(0, Math.min(360, Math.floor(menuBottom - topBound)));
+      el.style.bottom = `${Math.round(anchorPaddingBottom - menuBottom)}px`;
+      el.style.maxHeight = `${available}px`;
     };
     fit();
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(fit) : null;
     if (ro) {
       if (surface) ro.observe(surface);
       if (anchor) ro.observe(anchor);
+      if (root.current) ro.observe(root.current);
       if (surface) {
         for (const selector of headerSelectors) {
           const node = surface.querySelector<HTMLElement>(selector);
@@ -112,13 +152,16 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
     }
     window.addEventListener("resize", fit);
     window.visualViewport?.addEventListener("resize", fit);
+    window.visualViewport?.addEventListener("scroll", fit);
     return () => {
       ro?.disconnect();
       window.removeEventListener("resize", fit);
       window.visualViewport?.removeEventListener("resize", fit);
+      window.visualViewport?.removeEventListener("scroll", fit);
       el.style.maxHeight = "";
+      el.style.bottom = "";
     };
-  }, [phone, visible, open]);
+  }, [phone, visible, open, trigger?.kind === "server" && Boolean(serverMeta || onRefreshServers), entries.length > 0]);
   const key = (event: React.KeyboardEvent) => {
     if (!visible || event.nativeEvent.isComposing) return false;
     if (event.key === "Escape") { event.preventDefault(); close(); return true; }
