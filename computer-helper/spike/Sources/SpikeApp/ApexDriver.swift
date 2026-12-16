@@ -4,6 +4,8 @@ import SpikeCore
 /// One UCU replacement. A readback proves only the value in the field. It never
 /// proves that the app submitted a form or navigated to the intended destination.
 struct ApexDriver {
+  // Keep background event counts bounded within the eight-second action budget.
+  static let maxUTF16Units = 512
   let text: String
   let submit: Bool
 
@@ -12,9 +14,14 @@ struct ApexDriver {
       let snapshot = args["snapshot"] as? String, !snapshot.isEmpty,
       let number = args["element"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
       let index = Int(exactly: number.doubleValue), index > 0,
-      let text = args["text"] as? String, !text.isEmpty, text.utf16.count <= 4096,
-      text.allSatisfy({ $0.utf16.count <= 16 }), Policy.text(text), text.rangeOfCharacter(from: .newlines.union(CharacterSet(charactersIn: "\t"))) == nil
-    else { throw Refusal("invalid_arguments; enter_text requires one non-empty line and a numbered field") }
+      let text = args["text"] as? String, !text.isEmpty
+    else { throw Refusal("invalid_arguments; enter_text requires a numbered field and non-empty text") }
+    guard text.utf16.count <= Self.maxUTF16Units else {
+      throw Refusal("invalid_arguments; enter_text accepts at most \(Self.maxUTF16Units) UTF-16 units")
+    }
+    guard text.allSatisfy({ $0.utf16.count <= 16 }), Policy.text(text),
+      text.rangeOfCharacter(from: .newlines.union(CharacterSet(charactersIn: "\t"))) == nil
+    else { throw Refusal("invalid_arguments; enter_text requires one line without tabs or unsupported characters") }
     self.text = text
     if let raw = args["submit"] {
       guard let value = raw as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else { throw Refusal("invalid_arguments") }

@@ -4,7 +4,7 @@ import SwiftUI
 
 // Report from the app's submit handlers, independently of what Accessibility reads back.
 // Only the time, digest and field name cross the process boundary.
-let report = URL(fileURLWithPath: CommandLine.arguments[1])
+let ready = URL(fileURLWithPath: CommandLine.arguments[1])
 func record(_ field: String, _ text: String) {
   let submitted = ProcessInfo.processInfo.systemUptime
   let digest = Data(SHA256.hash(data: Data(text.utf8))).base64EncodedString()
@@ -31,6 +31,8 @@ window.title = "UCU typing benchmark"
 let receiver = Receiver()
 let native = NSTextField(string: "seed")
 native.frame = NSRect(x: 16, y: 70, width: 358, height: 24)
+// Measure Return only. Moving focus to SwiftUI must not submit the AppKit field.
+native.cell?.sendsActionOnEndEditing = false
 native.target = receiver
 native.action = #selector(Receiver.submit)
 let bound = NSHostingView(rootView: BoundField())
@@ -38,5 +40,5 @@ bound.frame = NSRect(x: 16, y: 20, width: 358, height: 28)
 window.contentView?.addSubview(native)
 window.contentView?.addSubview(bound)
 window.order(.below, relativeTo: 0)
-try Data().write(to: report)
+try Data().write(to: ready)
 app.run()

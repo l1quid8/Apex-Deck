@@ -67,33 +67,39 @@ final class TypingBenchmarkTests: XCTestCase {
     func call(_ name: String, _ args: [String: Any]) throws {
       _ = try server.call(["name": name, "arguments": args], id: UUID().uuidString)
     }
-    func field(_ index: Int, focus: Bool = false) throws -> [String: Any] {
+    func field(_ index: Int, startingFocus: Int, canClick: Bool = true) throws -> [String: Any] {
       try call("read_screen", [:])
       let reading = try XCTUnwrap(server.snapshot)
       let fields = reading.elements.enumerated().filter { $0.element.role == "AXTextField" }
         .sorted { $0.element.frame.minY < $1.element.frame.minY }
       guard fields.count == 2 else { throw Refusal("fixture_fields_missing") }
-      let ref = fields[index].element
+      let ref = fields[startingFocus].element
       let root = AXUIElementCreateApplication(reading.target.app.processIdentifier)
       let control = try XCTUnwrap(ref.element)
-      if focus && !same(element(root, kAXFocusedUIElementAttribute), control) {
-        try call("click", ["snapshot": reading.id, "element": fields[index].offset + 1])
-        guard same(element(root, kAXFocusedUIElementAttribute), control) else { throw Refusal("fixture_focus_failed") }
-        return try field(index)
+      if !same(element(root, kAXFocusedUIElementAttribute), control) {
+        guard canClick else { throw Refusal("fixture_focus_failed") }
+        try call("click", ["snapshot": reading.id, "element": fields[startingFocus].offset + 1])
+        return try field(index, startingFocus: startingFocus, canClick: false)
       }
       return ["snapshot": reading.id, "element": fields[index].offset + 1]
     }
-    var methods = ["set_value", "type_text"]
-    if Server.tools.contains(where: { $0["name"] as? String == "enter_text" }) { methods.append("enter_text") }
+    var cases: [(method: String, atLimit: Bool)] = [("set_value", false), ("type_text", false), ("enter_text", false),
+      ("enter_text", true)]
+    if ProcessInfo.processInfo.environment["APEX_TYPING_LIMIT_ONLY"] == "1" { cases.removeAll { !$0.atLimit } }
     func reports() throws -> [String] { try String(contentsOf: log, encoding: .utf8).components(separatedBy: "\n").filter { !$0.isEmpty } }
     for (index, label) in ["AppKit", "SwiftUI"].enumerated() {
-      for (methodIndex, method) in methods.enumerated() {
+      for (methodIndex, scenario) in cases.enumerated() {
+        let method = scenario.method
+        let name = scenario.atLimit ? "enter_text_unfocused_\(ApexDriver.maxUTF16Units)" : method
         var successes = 0, duplicates = 0, missed = 0, submitTimes = [Int](), toolTimes = [Int]()
         for trial in 1...trials {
-          let expected = "Deck-\(methodIndex)-\(trial)-sample-🌍é"
+          var expected = "Deck-\(methodIndex)-\(trial)-sample-🌍é"
+          if scenario.atLimit {
+            expected += String(repeating: "x", count: ApexDriver.maxUTF16Units - expected.utf16.count)
+          }
           let digest = Data(SHA256.hash(data: Data(expected.utf8))).base64EncodedString()
-          // Give all methods the same focused, non-empty starting field.
-          let args = try field(index, focus: true)
+          // Only the limit case requires the action itself to move focus.
+          let args = try field(index, startingFocus: scenario.atLimit ? 1 - index : index)
           let before = try reports().count
           let start = ProcessInfo.processInfo.systemUptime
           do {
@@ -108,7 +114,8 @@ final class TypingBenchmarkTests: XCTestCase {
               try call(method, args.merging(["text": expected, "submit": true]) { $1 })
             }
           } catch let error as Refusal {
-            print("BENCH refused", label, method, error.code.components(separatedBy: ";")[0])
+            print("BENCH refused", label, name, error.code.components(separatedBy: ";")[0])
+            if scenario.atLimit { throw error }
           }
           let completed = ProcessInfo.processInfo.systemUptime
           for _ in 0..<25 { if try reports().count > before { break }; pause(0.02) }
@@ -125,8 +132,10 @@ final class TypingBenchmarkTests: XCTestCase {
             toolTimes.append(Int((completed - start) * 1000))
           }
         }
-        print("BENCH \(label) \(method) correct=\(successes)/\(trials) missed=\(missed) duplicates=\(duplicates)"
-          + " submit_p50_ms=\(median(submitTimes)) tool_p50_ms=\(median(toolTimes))")
+        print("BENCH \(label) \(name) correct=\(successes)/\(trials) missed=\(missed) duplicates=\(duplicates)"
+          + " submit_p50_ms=\(median(submitTimes)) tool_p50_ms=\(median(toolTimes))"
+          + " tool_max_ms=\(toolTimes.max().map(String.init) ?? "n/a")")
+        if scenario.atLimit { XCTAssertEqual(successes, trials, "\(label) \(name)") }
       }
     }
   }

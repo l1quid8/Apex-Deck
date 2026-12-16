@@ -10,12 +10,21 @@ final class ApexDriverTests: XCTestCase {
     XCTAssertFalse(try ApexDriver(args).submit)
     for (key, value): (String, Any) in [
       ("text", ""), ("text", "x\t"), ("text", "send\n"), ("text", "x\r\n"), ("text", "a\u{2028}b"),
-      ("text", "x\0"), ("text", String(repeating: "a", count: 4097)), ("text", "z" + String(repeating: "\u{301}", count: 18)),
+      ("text", "x\0"), ("text", "z" + String(repeating: "\u{301}", count: 18)),
       ("foreground", true), ("submit", 1), ("submit", "true"), ("element", true), ("element", 0),
       ("element", 1.5), ("snapshot", "")] {
       XCTAssertThrowsError(try ApexDriver(args.merging([key: value]) { $1 }))
     }
     for key in args.keys { XCTAssertThrowsError(try ApexDriver(args.filter { $0.key != key })) }
+  }
+
+  func testUTF16LimitBeforeFieldAccess() throws {
+    let limit = String(repeating: "🌍", count: 256)
+    let valid = args.merging(["text": limit, "submit": true]) { $1 }
+    XCTAssertEqual(try ApexDriver(valid).text.utf16.count, 512)
+    for text in [limit + "a", String(repeating: "a", count: 513)] {
+      XCTAssertThrowsError(try ApexDriver(valid.merging(["text": text]) { $1 }))
+    }
   }
 
   func testSessionLockReadOnlyStaleReadingAndBrowserAreRefusedBeforeInput() throws {
@@ -46,6 +55,8 @@ final class ApexDriverTests: XCTestCase {
     let tool = try XCTUnwrap(Server.tools.first { $0["name"] as? String == "enter_text" })
     XCTAssertEqual((tool["annotations"] as? [String: Bool])?["readOnlyHint"], false)
     let schema = try XCTUnwrap(tool["inputSchema"] as? [String: Any])
+    let properties = try XCTUnwrap(schema["properties"] as? [String: [String: Any]])
+    XCTAssertEqual(properties["text"]?["maxLength"] as? Int, 512)
     XCTAssertEqual(schema["required"] as? [String], ["snapshot", "element", "text"])
     XCTAssertEqual(schema["additionalProperties"] as? Bool, false)
     XCTAssertTrue(BrowserBroker.nativeOnly("enter_text"))
