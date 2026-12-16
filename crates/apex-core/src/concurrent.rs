@@ -219,6 +219,7 @@ pub trait TurnStartHook: Send + Sync {
 /// The returned lease is dropped on every completion, error or cancellation.
 pub trait TurnLifecycleHook: Send + Sync {
     fn revoke(&self, _id: Option<&ParticipantId>) {}
+    fn on_retired(&self, _id: &ParticipantId) {}
     fn start<'a>(&'a self, id: &'a ParticipantId, request: &'a mut TurnRequest, access: Access) -> BoxFuture<'a, Option<Box<dyn Send>>>;
 }
 /// Where an agent's turn runs instead of the shared folder: its copy, or its
@@ -390,7 +391,7 @@ impl ConcurrentRoom {
     /// own place in this participant's queue, so no turn is running or can
     /// start while it stops workers. A turn queued ahead of it retires them
     /// itself before it starts.
-    pub async fn retire_when_idle(&self, id: &ParticipantId) -> Result<(), String> {
+    pub async fn retire_when_idle(&self, id: &ParticipantId) -> Result<bool, String> {
         let slot = self.slot(id);
         let boundary = {
             let _slots = self.slots.lock().unwrap();
@@ -398,19 +399,30 @@ impl ConcurrentRoom {
             Self::reserve(id.clone(), slot.clone(), generation)
         };
         boundary.previous.clone().await;
-        let result = Self::retire_pending(&slot).await;
+        let result = self.retire_pending(id, &slot).await;
         drop(boundary);
         result
     }
-    async fn retire_pending(slot: &Slot) -> Result<(), String> {
+    async fn retire_pending(&self, id: &ParticipantId, slot: &Slot) -> Result<bool, String> {
         let _serial = slot.retire_lock.lock().await;
+        let mut retired = false;
         loop {
-            let Some(old) = slot.retiring.lock().unwrap().first().cloned() else { return Ok(()); };
+            let Some(old) = slot.retiring.lock().unwrap().first().cloned() else { break; };
+            if let Some(hook) = &self.turn_lifecycle {
+                hook.revoke(Some(id));
+            }
             if let Err(why) = old.cancel_active_turn().await {
                 return Err(format!("Could not stop the old process tree for {}: {why}", old.config().display_name));
             }
             slot.retiring.lock().unwrap().retain(|queued| !Arc::ptr_eq(queued, &old));
+            retired = true;
         }
+        if retired {
+            if let Some(hook) = &self.turn_lifecycle {
+                hook.on_retired(id);
+            }
+        }
+        Ok(retired)
     }
     fn reserve(id: ParticipantId, slot: Arc<Slot>, generation: u64) -> Ticket {
         let (release, done) = oneshot::channel();
@@ -1188,7 +1200,7 @@ impl ConcurrentRoom {
             // An access change during the previous reply left its old worker
             // for this point: stop it before anything runs at the new level.
             // If it will not stop, this turn does not run.
-            if let Err(error) = Self::retire_pending(&ticket.slot).await {
+            if let Err(error) = self.retire_pending(&ticket.id, &ticket.slot).await {
                 sink(RoomEvent::Failed { id: ticket.id.clone(), error });
                 sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
                 return (Vec::new(), Vec::new());

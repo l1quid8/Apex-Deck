@@ -3294,10 +3294,11 @@ impl Host {
             let (room_id, agent) = (id.clone(), name.clone());
             self.runtime.spawn(async move {
                 match runtime.retire_when_idle(&agent).await {
-                    Ok(()) => {
+                    Ok(true) => {
                         // The finished reply may have re-listed its old tools.
                         host.tool_inventory.clear_room_agent(&room_id, agent.as_str());
                     }
+                    Ok(false) => {}
                     Err(error) => host.room_event(&room_id, RoomEvent::Failed { id: agent, error }),
                 }
             });
@@ -6232,7 +6233,12 @@ mod tests {
         handle.approvals = handle.room.lock().await.approvals_handle();
         handle.checkpoint.lock().unwrap().snapshot = handle.room.lock().await.snapshot();
         let host = Host::new(HostPaths { data: path.join("data"), downloads: None }, tokio::runtime::Handle::current());
+        host.computer.set_enabled(true).unwrap();
         host.rooms.lock().unwrap().insert("chat".into(), handle.clone());
+        let null_admission = host.computer.admission("chat", "null");
+        let flash_admission = host.computer.admission("chat", "flash");
+        let null_scope = host.computer.grant_scope(&null_admission);
+        let flash_scope = host.computer.grant_scope(&flash_admission);
         host.room_runner_start(RunnerStartInput {
             id: "chat".into(),
             request_id: "start".into(),
@@ -6258,6 +6264,10 @@ mod tests {
         host.room_update_participant("chat".into(), lowered).await.unwrap();
 
         assert_eq!(idle_retired.load(Ordering::SeqCst), 1, "the idle agent's old worker stops at once");
+        assert!(host.computer.ready(&null_admission), "lowering idle flash must not revoke null's computer/browser authority");
+        assert_eq!(host.computer.grant_scope(&host.computer.admission("chat", "null")), null_scope, "null keeps its remembered computer approvals");
+        assert!(!host.computer.ready(&flash_admission), "lowering idle flash revokes flash's computer authority");
+        assert_ne!(host.computer.grant_scope(&host.computer.admission("chat", "flash")), flash_scope, "flash gets a fresh grant scope");
         assert!(!finished.load(Ordering::SeqCst), "the other agent is still replying");
         let after = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
         assert_eq!(after.phase, RunnerPhase::Paused);
@@ -6274,6 +6284,88 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let later = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
         assert_eq!(later.phase, RunnerPhase::Paused, "no new attempt dispatches after the change");
+        host.shutdown();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// Changing a busy agent's Access leaves its current reply's Computer Use
+    /// authority alive, then revokes only that agent's Computer Use grant scope
+    /// once the reply finishes so the next turn cannot reuse old approvals.
+    #[tokio::test]
+    async fn busy_agents_access_change_revokes_its_computer_grants_only_after_reply_without_affecting_others() {
+        use apex_core::Participant;
+        let (mut handle, _, path) = checkpoint_fixture("busy-access-computer-revoke");
+        let mut null_cfg = apex_core::testing::ScriptedParticipant::new("null", &[]).config().clone();
+        null_cfg.access = apex_core::Access::Full;
+        let mut flash_cfg = apex_core::testing::ScriptedParticipant::new("flash", &[]).config().clone();
+        flash_cfg.access = apex_core::Access::Full;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(AtomicBool::new(false));
+        let retired = Arc::new(AtomicUsize::new(0));
+        let replying = Arc::new(HeldRunnerBot {
+            config: null_cfg.clone(),
+            reply: "Turn 1 complete.".into(),
+            started: started.clone(),
+            release: release.clone(),
+            finished: finished.clone(),
+            retired: retired.clone(),
+        });
+        let bystander = Arc::new(HeldRunnerBot {
+            config: flash_cfg.clone(),
+            reply: String::new(),
+            started: Arc::default(),
+            release: Arc::default(),
+            finished: Arc::new(AtomicBool::new(true)),
+            retired: Arc::default(),
+        });
+        let host = Host::new(HostPaths { data: path.join("data"), downloads: None }, tokio::runtime::Handle::current());
+        host.computer.set_enabled(true).unwrap();
+        let hook = Arc::new(crate::computer::TurnHook {
+            host: Arc::downgrade(&host),
+            computer: Arc::clone(&host.computer),
+            thread: "chat".into(),
+            work_room: true,
+            ended: None,
+        });
+        handle.runtime = ConcurrentRoom::new(Room::new(vec![replying, bystander], RoomOptions::default()))
+            .with_turn_lifecycle(hook);
+        handle.room = handle.runtime.room();
+        handle.approvals = handle.room.lock().await.approvals_handle();
+        handle.checkpoint.lock().unwrap().snapshot = handle.room.lock().await.snapshot();
+        host.rooms.lock().unwrap().insert("chat".into(), handle.clone());
+
+        let null_adm = host.computer.admission("chat", "null");
+        let flash_adm = host.computer.admission("chat", "flash");
+        let null_scope = host.computer.grant_scope(&null_adm);
+        let flash_scope = host.computer.grant_scope(&flash_adm);
+
+        let batch = handle.runtime.begin_post("@null work", None, &|_| {}).await.unwrap();
+        host.run_batch_in_background("chat".into(), handle.clone(), batch);
+        tokio::time::timeout(std::time::Duration::from_secs(3), started.notified())
+            .await
+            .expect("null must start replying");
+
+        let mut lowered = null_cfg.clone();
+        lowered.access = apex_core::Access::Read;
+        host.room_update_participant("chat".into(), lowered).await.unwrap();
+
+        assert!(host.computer.ready(&null_adm), "in-flight reply keeps its computer authority until it finishes");
+        assert!(host.computer.ready(&flash_adm), "other agent is untouched");
+        assert_eq!(retired.load(Ordering::SeqCst), 0);
+
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while retired.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("old worker must retire after the reply finishes");
+
+        assert!(finished.load(Ordering::SeqCst));
+        assert!(!host.computer.ready(&null_adm), "after reply ends, null's old computer authority is revoked");
+        assert_ne!(host.computer.grant_scope(&host.computer.admission("chat", "null")), null_scope, "null's next turn gets a fresh grant scope");
+        assert!(host.computer.ready(&flash_adm), "flash's computer authority remains valid");
+        assert_eq!(host.computer.grant_scope(&host.computer.admission("chat", "flash")), flash_scope, "flash keeps its remembered computer approvals");
         host.shutdown();
         std::fs::remove_dir_all(path).unwrap();
     }

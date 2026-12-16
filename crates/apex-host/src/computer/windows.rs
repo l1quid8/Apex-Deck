@@ -111,13 +111,13 @@ impl TurnHook {
             .maintenance
             .enter()
             .map_err(|_| TurnStartFailure::AuthorityChanged)?;
-        let mut admission = self.computer.admission(&self.thread);
+        let mut admission = self.computer.admission(&self.thread, id.as_str());
         // Windows always prompts, even for a saved Full assistant or a
         // setting imported from a Mac.
         admission.skip_prompts = false;
         let token = turn_token()?;
         let (mut child, mut stream, relay) = launch(&token).await?;
-        if !self.computer.ready(&self.thread, admission.generation) {
+        if !self.computer.ready(&admission) {
             return Err(TurnStartFailure::AuthorityChanged);
         }
         let names = (
@@ -132,7 +132,7 @@ impl TurnHook {
             access,
             self.ended.is_some(),
             false,
-            &self.computer.grant_scope(admission.generation),
+            &self.computer.grant_scope(&admission),
         );
         register_turn(&mut stream, params).await?;
         // EOF on this private handle revokes the turn synchronously. The
@@ -220,7 +220,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let computer = Computer::new(tmp.path());
         computer.set_enabled(true).unwrap();
-        let admission = computer.admission("thread");
+        let admission = computer.admission("thread", "bot");
         let ended = Arc::new(tokio::sync::Notify::new());
         let active = || Active {
             thread: "thread".into(),
@@ -248,6 +248,60 @@ mod tests {
         computer.set_enabled(true).unwrap();
         assert_eq!(
             computer.commit(&admission, active()),
+            Err(TurnStartFailure::AuthorityChanged)
+        );
+    }
+
+    #[tokio::test]
+    async fn participant_revoke_leaves_other_windows_agent_alive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let computer = Computer::new(tmp.path());
+        computer.set_enabled(true).unwrap();
+        let null_admission = computer.admission("thread", "null");
+        let flash_admission = computer.admission("thread", "flash");
+        let null_scope = computer.grant_scope(&null_admission);
+        let flash_scope = computer.grant_scope(&flash_admission);
+        let null_ended = Arc::new(tokio::sync::Notify::new());
+        let flash_ended = Arc::new(tokio::sync::Notify::new());
+        let active = |participant: &str, ended: Arc<tokio::sync::Notify>| Active {
+            thread: "thread".into(),
+            participant: participant.into(),
+            token: turn_token().unwrap(),
+            _control: Command::new(std::env::current_exe().unwrap())
+                .arg("--list")
+                .stdout(Stdio::null())
+                .stdin(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap()
+                .stdin
+                .take()
+                .unwrap(),
+            _revoked: tokio::sync::oneshot::channel().0,
+            ended: Some(ended),
+        };
+        computer
+            .commit(&null_admission, active("null", null_ended.clone()))
+            .unwrap();
+        computer
+            .commit(&flash_admission, active("flash", flash_ended.clone()))
+            .unwrap();
+        computer.revoke(Some("thread"), Some("flash"));
+        tokio::time::timeout(POLICY_DEADLINE, flash_ended.notified())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), null_ended.notified())
+                .await
+                .is_err(),
+            "revoking flash leaves null's active Windows helper alive"
+        );
+        assert!(computer.ready(&null_admission));
+        assert!(!computer.ready(&flash_admission));
+        assert_eq!(computer.grant_scope(&computer.admission("thread", "null")), null_scope);
+        assert_ne!(computer.grant_scope(&computer.admission("thread", "flash")), flash_scope);
+        assert_eq!(
+            computer.commit(&flash_admission, active("flash", flash_ended.clone())),
             Err(TurnStartFailure::AuthorityChanged)
         );
     }

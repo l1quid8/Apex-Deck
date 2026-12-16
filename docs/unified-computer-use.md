@@ -11,7 +11,7 @@ Unified Computer Use lets Deck bots read and control granted Mac applications th
 
 ## App access
 
-The helper asks before a bot first uses an app. **Allow Once** ends with that bot's turn. **Allow for This Work Thread** lets every supported bot in that thread use the app, including on follow-up turns, with no more prompts. It is held in memory for that thread only, and the app's identity is rechecked on every request and action. A read-only approval does not cover a turn that can control the app. Stopping the agent's output, switching App permissions to **Ask for each app**, revoking access (including removing a bot, changing its access, turning on Plan, closing the thread or turning the feature off) and restarting Deck's service or the helper all clear it.
+The helper asks before a bot first uses an app. **Allow Once** ends with that bot's turn. **Allow Agent in This Thread** lets that bot keep using the app in this thread, including on follow-up turns, with no more prompts. It is held in memory for that agent and thread only, and the app's identity is rechecked on every request and action. Other bots in the same thread still ask separately. A read-only approval does not cover a turn that can control the app. Stopping that bot, removing it, or changing its access clears only that bot's remembered approvals without disrupting other bots in the thread; stopping the whole thread, switching App permissions to **Ask for each app**, turning on Plan, closing the thread, turning the feature off, and restarting Deck's service or the helper clear every bot's approvals.
 
 The helper ships inside `Apex Deck.app/Contents/Resources/Unified Computer Use.app`. Approve the copy inside the installed Deck application, rather than an older prototype or a source-tree build. The macOS permission-list name is **Unified Computer Use**. Changing from the earlier Spike app requires new grants; the old app's grants do not establish permission for this one.
 
@@ -28,7 +28,7 @@ Agents on Read-only, Ask or Edit access always ask, whichever choice is set. The
 
 The choice is kept when you turn Unified Computer Use off and on, and across restarts. While prompts are skipped, the menu bar icon shows a dot and its tooltip reads "app prompts skipped".
 
-These still apply: protected apps (System Settings, Keychain, Passwords, sign-in and security windows), password fields, app identity checks, Plan staying read-only, and macOS's own Accessibility and Screen Recording permissions. Lowering an agent's access ends its current authority at once. Personal assistants keep their own Full-trust setting.
+These still apply: protected apps (System Settings, Keychain, Passwords, sign-in and security windows), password fields, app identity checks, Plan staying read-only, and macOS's own Accessibility and Screen Recording permissions. Changing an agent's access applies after its current reply finishes and clears its remembered app grants before its next turn; pressing Stop cuts off a running reply at once. Personal assistants keep their own Full-trust setting.
 
 Every bot also benefits from two reliability changes: a call that arrives while another bot's action is running now waits up to eight seconds instead of failing with `action_busy`, and a screen reading that is too large is cut at a line boundary instead of failing with `engine_output_too_large`.
 

@@ -174,7 +174,7 @@ final class TurnRegistryTests: XCTestCase {
     registry.takeoverSettled()
     XCTAssertNoThrow(try registry.register(args("c"), control: -1))
   }
-  func testThreadGrantsReachOtherBotsInTheThreadUntilRevoked() throws {
+  func testAgentGrantsStayScopedToThatAgentInThatThreadUntilRevoked() throws {
     let registry = TurnRegistry()
     let app = AppIdentity(bundle: "com.example.app", path: "/Applications/Example.app", executable: "/x", signature: Data([1]))
     var next = 0
@@ -191,18 +191,24 @@ final class TurnRegistryTests: XCTestCase {
     XCTAssertThrowsError(try registry.identity(app.bundle, token: try turn()), "Allow Once ends with its turn")
     let reader = try turn(access: "read")
     try registry.grant(app, token: reader, forThread: true)
-    XCTAssertThrowsError(try registry.identity(app.bundle, token: try turn(bot: "writer")), "read approval must not grant control")
+    XCTAssertThrowsError(try registry.identity(app.bundle, token: try turn(access: "full")), "read approval must not grant control")
     let writer = try turn()
     try registry.grant(app, token: writer, forThread: true)
     registry.end(writer)
-    XCTAssertEqual(try registry.identity(app.bundle, token: try turn()), app, "follow-up turn")
-    XCTAssertEqual(try registry.identity(app.bundle, token: try turn(bot: "other")), app, "other bot in the thread")
+    XCTAssertEqual(try registry.identity(app.bundle, token: try turn()), app, "follow-up turn for same agent")
+    XCTAssertThrowsError(try registry.identity(app.bundle, token: try turn(bot: "other")), "other bot in the same thread must ask separately")
     XCTAssertThrowsError(try registry.identity(app.bundle, token: try turn(thread: "other-thread")), "other thread")
-    XCTAssertThrowsError(try registry.identity(app.bundle, token: try turn(scope: "revoked")), "new scope after a revoke")
+    // Grant another bot its own approval, then revoke only the first bot: the other bot keeps its approval.
+    let otherWriter = try turn(bot: "other", scope: "other-scope")
+    try registry.grant(app, token: otherWriter, forThread: true)
+    registry.end(otherWriter)
+    XCTAssertThrowsError(try registry.identity(app.bundle, token: try turn(scope: "revoked")), "new scope after a revoke clears this agent")
+    XCTAssertEqual(try registry.identity(app.bundle, token: try turn(bot: "other", scope: "other-scope")), app, "revoking one agent leaves another agent's approval intact")
     let regrant = try turn(scope: "revoked")
     try registry.grant(app, token: regrant, forThread: true)
     _ = registry.stopAll()
-    XCTAssertThrowsError(try registry.identity(app.bundle, token: try turn(scope: "revoked")), "ending every turn clears thread grants")
+    XCTAssertThrowsError(try registry.identity(app.bundle, token: try turn(scope: "revoked")), "ending every turn clears all remembered grants")
+    XCTAssertThrowsError(try registry.identity(app.bundle, token: try turn(bot: "other", scope: "other-scope")), "stopAll clears other agents too")
   }
   func testWriterLeaseSpansObservationAndActionUntilExpiryOrOwnerRelease() throws {
     let lease = ActionLease()
@@ -349,20 +355,23 @@ final class SafariWebAppIdentityTests: XCTestCase {
       XCTAssertEqual(($0 as? Refusal)?.code, "cancelled_or_stopped")
     }
   }
-  func testBrowserGrantBelongsToItsThreadAndAReadApprovalNeverActs() throws {
+  func testBrowserGrantBelongsToItsAgentAndThreadAndAReadApprovalNeverActs() throws {
     let turns = TurnRegistry()
-    func turn(_ token: Character, _ thread: String, _ access: String) -> [String: Any] {
-      ["threadId": thread, "participantId": "p\(token)", "turnToken": String(repeating: token, count: 64), "enabled": true, "effectiveAccess": access, "grantScope": "s"]
+    func turn(_ token: Character, _ thread: String, _ access: String, bot: String = "agent", scope: String = "s") -> [String: Any] {
+      ["threadId": thread, "participantId": bot, "turnToken": String(repeating: token, count: 64), "enabled": true, "effectiveAccess": access, "grantScope": scope]
     }
     let reader = try turns.register(turn("a", "one", "read"), control: -1)
     try turns.grant(BrowserBroker.identity, token: reader, forThread: true)
     let writer = try turns.register(turn("b", "one", "full"), control: -1)
     XCTAssertThrowsError(try turns.identity(BrowserBroker.resource, token: writer), "read approval doesn't carry to control")
     try turns.grant(BrowserBroker.identity, token: writer, forThread: true)
+    let otherBot = try turns.register(turn("c", "one", "full", bot: "other"), control: -1)
+    XCTAssertThrowsError(try turns.identity(BrowserBroker.resource, token: otherBot), "other bots in the thread still ask")
     let elsewhere = try turns.register(turn("d", "two", "full"), control: -1)
     XCTAssertThrowsError(try turns.identity(BrowserBroker.resource, token: elsewhere), "other threads still ask")
+    _ = try turns.register(turn("f", "one", "read", bot: "other", scope: "other-revoked"), control: -1)
     let again = try turns.register(turn("e", "one", "full"), control: -1)
-    XCTAssertEqual(try turns.identity(BrowserBroker.resource, token: again), BrowserBroker.identity)
+    XCTAssertEqual(try turns.identity(BrowserBroker.resource, token: again), BrowserBroker.identity, "same agent keeps browser grant after another agent's scope changes")
   }
 
   /// Deck's launcher in /Applications hands off to its protected runtime, so the registered copy isn't what runs.

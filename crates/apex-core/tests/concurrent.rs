@@ -1807,6 +1807,100 @@ fn lifecycle_receives_read_scope_for_planning_turns_without_a_workspace() {
 }
 
 #[test]
+fn deferred_retirement_revokes_and_clears_between_turns_and_not_again_when_already_drained() {
+    struct OrderedLifecycle {
+        log: Log,
+    }
+    struct Lease(Log);
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push("lease dropped".into());
+        }
+    }
+    impl apex_core::TurnLifecycleHook for OrderedLifecycle {
+        fn revoke(&self, id: Option<&ParticipantId>) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("revoke {}", id.map_or("all", ParticipantId::as_str)));
+        }
+        fn on_retired(&self, id: &ParticipantId) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("on_retired {}", id.as_str()));
+        }
+        fn start<'a>(
+            &'a self,
+            id: &'a ParticipantId,
+            _: &'a mut TurnRequest,
+            access: apex_core::Access,
+        ) -> futures::future::BoxFuture<'a, Option<Box<dyn Send>>> {
+            let log = self.log.clone();
+            let who = id.as_str().to_owned();
+            Box::pin(async move {
+                log.lock().unwrap().push(format!("start {who} at {access:?}"));
+                Some(Box::new(Lease(log)) as Box<dyn Send>)
+            })
+        }
+    }
+
+    block_on(async {
+        let log: Log = Arc::default();
+        let (release_first, first_rx) = oneshot::channel();
+        let config = ScriptedParticipant::new("null", &[]).config().clone();
+        let full = access_worker(&config, apex_core::Access::Full, &log, Some(first_rx));
+        let runtime = ConcurrentRoom::new(Room::new(vec![full.clone()], RoomOptions::default()))
+            .with_turn_lifecycle(Arc::new(OrderedLifecycle { log: log.clone() }));
+        let sink = |_| {};
+        let id = ParticipantId::new("null");
+
+        let first = runtime.begin_post("@null first", None, &sink).await.unwrap();
+        let mut first_run = Box::pin(runtime.run(first, &sink));
+        assert!(futures::poll!(&mut first_run).is_pending());
+
+        let second = runtime.begin_post("@null second", None, &sink).await.unwrap();
+        let mut second_run = Box::pin(runtime.run(second, &sink));
+        assert!(futures::poll!(&mut second_run).is_pending());
+
+        // Lower Access mid-reply: Turn 1 keeps running with its lease; retirement waits.
+        assert!(runtime.retire_after_turn(&id, full.clone()));
+        assert!(runtime
+            .room()
+            .lock()
+            .await
+            .replace_turn_settings(access_worker(&config, apex_core::Access::Read, &log, None)));
+        assert!(
+            !log.lock().unwrap().iter().any(|entry| entry.starts_with("revoke")),
+            "changing Access mid-reply must not revoke Turn 1's active lease"
+        );
+
+        release_first.send(()).unwrap();
+        first_run.await;
+        second_run.await;
+
+        // Background cleanup after Turn 2 already drained retirement must be a no-op.
+        assert_eq!(runtime.retire_when_idle(&id).await.unwrap(), false);
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "start null at Full",
+                "reply at Full",
+                "finished at Full",
+                "lease dropped",
+                "revoke null",
+                "stopped Full worker",
+                "on_retired null",
+                "start null at Read",
+                "reply at Read",
+                "finished at Read",
+                "lease dropped",
+            ]
+        );
+    });
+}
+
+#[test]
 fn shared_folder_notice_is_said_once_per_agent_in_a_thread() {
     struct NotGit;
     impl apex_core::CopyProvider for NotGit {
