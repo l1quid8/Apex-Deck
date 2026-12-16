@@ -654,7 +654,7 @@ impl ThreadGit {
                     data,
                     root,
                     &state,
-                    &crate::git_changes::TYPECHECK,
+                    &crate::git_changes::typecheck()?,
                 )
                 .await
                 {

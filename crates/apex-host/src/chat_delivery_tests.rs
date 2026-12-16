@@ -54,8 +54,25 @@ async fn call(host: &Arc<Host>, mut value: Value) -> Result<Value, String> {
     host.call_assuming_verified_ui_for_test(serde_json::from_value(json!({"cmd":command,"args":value})).map_err(|e| e.to_string())?).await
 }
 
+/// How long a reply may take to reach the saved room. A warm local run lands
+/// in well under a second, but a loaded Windows CI runner has taken far longer,
+/// and a 5 second deadline failed tests that were only slow. A genuinely stuck
+/// reply still fails, and says what it saw when it gives up.
+const REPLY_DEADLINE: Duration = Duration::from_secs(90);
+
+fn stuck_reply(host: &Host, room: &str, message: &str) -> ! {
+    let saved = host.store.room(room).unwrap().unwrap().snapshot;
+    let record = saved.client_messages.get(message);
+    panic!(
+        "chat message {message} in {room} did not finish within {REPLY_DEADLINE:?}: state {:?}, replies {:?}, {} transcript entries",
+        record.map(|record| &record.state),
+        record.map(|record| &record.reply_seqs),
+        saved.transcript.len(),
+    );
+}
+
 async fn wait_for_chat_reply(host: &Host, room: &str, message: &str) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(REPLY_DEADLINE, async {
         loop {
             let saved = host.store.room(room).unwrap().unwrap().snapshot;
             if saved.client_messages[message].state == apex_core::ClientMessageState::Done {
@@ -63,7 +80,7 @@ async fn wait_for_chat_reply(host: &Host, room: &str, message: &str) {
             }
             tokio::task::yield_now().await;
         }
-    }).await.expect("the chat reply should finish");
+    }).await.unwrap_or_else(|_| stuck_reply(host, room, message));
 }
 
 #[test]
@@ -149,7 +166,7 @@ fn duplicate_group_posts_including_bot_hops_never_run_twice() {
 fn running_post_owns_the_id_against_claims_and_concurrent_replays() {
     let (runtime, host, path) = fixture("running");
     runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(REPLY_DEADLINE, async {
             let held = hold_bot(&host, "a").await;
             let post = json!({"command":"room_post_to","id":"r","text":"hello","targets":["a"],"maxBotHops":0,"clientMessageId":"m"});
             assert_eq!(call(&host, post.clone()).await.unwrap()["state"], "running");
@@ -221,14 +238,14 @@ fn restart_at_each_two_bot_durable_boundary_never_resumes_an_old_id() {
             handle_run.runtime.run(batch.unwrap(), &host_run.turn_sink("r", &handle_run, &error)).await;
             assert!(error.into_inner().unwrap().is_none());
         });
-        tokio::time::timeout(Duration::from_secs(5), held.started.notified()).await.expect("second bot started");
-        let first = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(REPLY_DEADLINE, held.started.notified()).await.expect("second bot started");
+        let first = tokio::time::timeout(REPLY_DEADLINE, async {
             loop {
                 let saved = host.store.room("r").unwrap().unwrap();
                 if saved.snapshot.client_messages["m"].reply_seqs.len() == 1 { break saved; }
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
+        }).await.expect("the first bot reply should be saved");
         held.release.notify_one();
         run.await.unwrap();
         let both = host.store.room("r").unwrap().unwrap();
@@ -602,12 +619,12 @@ fn voice_requests_use_the_same_durable_ledger_and_retain_content_binding() {
     runtime.block_on(async {
         let command = json!({"command":"room_post_to","id":"r","text":"spoken words","targets":["a"],"clientTurnId":"voice-1","maxBotHops":0});
         assert_eq!(call(&host, command.clone()).await.unwrap()["state"], "running");
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(REPLY_DEADLINE, async {
             loop {
                 if host.store.room("r").unwrap().unwrap().snapshot.client_messages["voice-1"].state == apex_core::ClientMessageState::Done { break; }
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
+        }).await.unwrap_or_else(|_| stuck_reply(&host, "r", "voice-1"));
         let before = host.store.room("r").unwrap().unwrap().snapshot.transcript;
         assert_eq!(call(&host, command.clone()).await.unwrap()["state"], "done");
         let mut mismatch = command;
@@ -644,14 +661,14 @@ fn chat_post_receipt_returns_while_the_agent_is_still_running() {
         assert_eq!(call(&host, post.clone()).await.unwrap()["state"], "running");
         assert_eq!(held.calls.load(Ordering::SeqCst), 1);
         held.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(REPLY_DEADLINE, async {
             loop {
                 if host.store.room("r").unwrap().unwrap().snapshot.client_messages["early"].state == apex_core::ClientMessageState::Done {
                     break;
                 }
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
+        }).await.unwrap_or_else(|_| stuck_reply(&host, "r", "early"));
         assert_eq!(call(&host, post).await.unwrap()["state"], "done");
         let saved = host.store.room("r").unwrap().unwrap().snapshot;
         assert_eq!(saved.transcript.len(), 2);
