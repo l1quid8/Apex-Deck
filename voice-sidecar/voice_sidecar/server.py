@@ -6,6 +6,48 @@ from .endpoint import EndpointDetector
 from .pipeline import Pipeline
 from .made_up import STOCK_PHRASES, made_up, stock_phrase, words_of
 
+
+def _watch_parent(pid):
+    """Exit with the app. Windows helpers survive a crashed parent otherwise."""
+    import threading, time
+    def watch():
+        try:
+            if os.name == 'nt':
+                import ctypes
+                from ctypes import wintypes
+                # Without argtypes/restype ctypes truncates handles to 32-bit ints and
+                # rejects 0xFFFFFFFF as a signed long, so the guard silently died.
+                kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+                kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+                kernel32.OpenProcess.restype = wintypes.HANDLE
+                kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+                kernel32.WaitForSingleObject.restype = wintypes.DWORD
+                kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+                kernel32.CloseHandle.restype = wintypes.BOOL
+                SYNCHRONIZE = 0x00100000
+                INFINITE = 0xFFFFFFFF
+                WAIT_OBJECT_0 = 0
+                ERROR_INVALID_PARAMETER = 87
+                handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+                if not handle:
+                    # 87 means no such process: the app exited before we looked.
+                    if ctypes.get_last_error() == ERROR_INVALID_PARAMETER:
+                        os._exit(0)
+                    return
+                try:
+                    if kernel32.WaitForSingleObject(handle, INFINITE) != WAIT_OBJECT_0:
+                        return
+                finally:
+                    kernel32.CloseHandle(handle)
+            else:
+                while os.getppid() == pid:
+                    time.sleep(1)
+        except Exception:
+            return
+        os._exit(0)
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def _voice_log(event, call_id='', generation=None, **fields):
     payload = {'ts': time.time(), 'type': 'voiceLog', 'event': event}
     if call_id:
@@ -63,6 +105,7 @@ async def run(args):
   from .engines_cpu import Engines
  else:
   from .engines import Engines
+ if getattr(args,'parent_pid',None):_watch_parent(args.parent_pid)
  token=os.read(args.token_fd,256).decode().strip();os.close(args.token_fd)
  if len(token)<32:raise ValueError('Missing runtime token')
  pool=concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -420,5 +463,5 @@ async def run(args):
   await asyncio.Future()
 
 if __name__=='__main__':
- p=argparse.ArgumentParser();p.add_argument('--engine',choices=['mlx','cpu'],default='mlx');p.add_argument('--port',type=int,default=0);p.add_argument('--token-fd',type=int,required=True);p.add_argument('--root',required=True);p.add_argument('--origin',action='append',default=[])
+ p=argparse.ArgumentParser();p.add_argument('--engine',choices=['mlx','cpu'],default='mlx');p.add_argument('--port',type=int,default=0);p.add_argument('--token-fd',type=int,required=True);p.add_argument('--root',required=True);p.add_argument('--origin',action='append',default=[]);p.add_argument('--parent-pid',type=int,default=None)
  asyncio.run(run(p.parse_args()))

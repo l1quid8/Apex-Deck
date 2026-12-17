@@ -15,6 +15,13 @@ path, extractor, import check, launch arguments, environment, and helper
 shutdown are covered by unit tests only, and the Windows acceptance pass on a
 real PC is still owed.
 
+The renderer is not gated to macOS any more either: the preload bridge exposes
+`voice` on every platform, Settings keeps its Calls section and the per-chat
+voice picker on Windows, and unsupported hosts read the reason the runtime
+reports instead of a hardcoded Apple Silicon message. A helper also watches the
+app's process id, so a crashed app leaves no `python.exe` behind even when
+`taskkill` never runs.
+
 ## Implemented
 
 - Composer microphone immediately beside Send; one agent starts directly, multiple agents show a recipient picker.

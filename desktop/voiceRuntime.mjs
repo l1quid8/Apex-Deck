@@ -492,6 +492,8 @@ export class VoiceRuntimeManager {
         "0",
         "--engine",
         target.engine,
+        // Windows helpers outlive a crashed app unless they watch our pid.
+        ...(this.windows ? ["--parent-pid", String(process.pid)] : []),
         ...this.origins.flatMap((x) => ["--origin", x]),
       ],
       {

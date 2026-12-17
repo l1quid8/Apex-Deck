@@ -66,6 +66,7 @@ included, follows the theme you pick.
 ## Requirements
 
 - macOS on Apple Silicon for the desktop app
+- Local voice calls also run on Windows 11 x64, CPU only; no GPU is needed
 - [Rust](https://rustup.rs) (stable) and [Node.js](https://nodejs.org) 22.13
   or newer to build from source
 - The command-line agents you want to use (`claude`, `codex`, `gemini`, ...),
