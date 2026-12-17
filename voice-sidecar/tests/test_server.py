@@ -125,3 +125,67 @@ class EchoTests(SocketTests):
   self.assertEqual(await self.utterance(True),[])
  async def test_stock_phrase_in_a_quiet_room_is_kept(self):
   self.assertEqual([e['text'] for e in await self.utterance(False)],['Thank you.'])
+
+
+class FakeFn:
+ def __init__(self,fn):self.fn=fn;self.argtypes=None;self.restype=None
+ def __call__(self,*a):return self.fn(*a)
+
+class FakeKernel32:
+ def __init__(self,handle=1234,wait_result=0,last_error=0):
+  self.handle=handle;self.wait_result=wait_result;self.last_error=last_error
+  self.closed=0;self.opened=[];self.waited=[]
+  self.OpenProcess=FakeFn(self._open)
+  self.WaitForSingleObject=FakeFn(self._wait)
+  self.CloseHandle=FakeFn(self._close)
+ def _open(self,access,inherit,pid):
+  self.opened.append((access,inherit,pid));return self.handle
+ def _wait(self,handle,millis):
+  self.waited.append((handle,millis));return self.wait_result
+ def _close(self,handle):self.closed+=1
+
+class ParentWatchTests(unittest.TestCase):
+ """The guard must exit with the app and never silently give up on Windows."""
+ def run_watch(self,kernel32,*,name='nt',parent=4321,parent_pids=None):
+  import ctypes, threading, time
+  from voice_sidecar import server
+  codes=[];slept=[];pids=list(parent_pids or [])
+  class InlineThread:
+   def __init__(self,target=None,daemon=None):self.target=target
+   def start(self):self.target()
+  wintypes=types.SimpleNamespace(DWORD=object,BOOL=object,HANDLE=object)
+  with patch.object(os,'name',name),\
+       patch.object(os,'_exit',codes.append),\
+       patch.object(os,'getppid',lambda:pids.pop(0) if pids else parent),\
+       patch.object(threading,'Thread',InlineThread),\
+       patch.object(time,'sleep',slept.append),\
+       patch.object(ctypes,'WinDLL',lambda *a,**k:kernel32,create=True),\
+       patch.object(ctypes,'get_last_error',lambda:kernel32.last_error,create=True),\
+       patch.object(ctypes,'wintypes',wintypes,create=True):
+   server._watch_parent(parent)
+  return codes,slept
+ def test_exits_when_the_app_closes(self):
+  k=FakeKernel32()
+  codes,_=self.run_watch(k)
+  self.assertEqual(codes,[0])
+  self.assertEqual(k.opened,[(0x00100000,False,4321)])
+  self.assertEqual(k.waited,[(1234,0xFFFFFFFF)])
+  self.assertEqual(k.closed,1)
+ def test_exits_when_the_app_was_already_gone(self):
+  k=FakeKernel32(handle=0,last_error=87)
+  codes,_=self.run_watch(k)
+  self.assertEqual(codes,[0]);self.assertEqual(k.closed,0)
+ def test_stays_when_open_fails_for_another_reason(self):
+  codes,_=self.run_watch(FakeKernel32(handle=0,last_error=5))
+  self.assertEqual(codes,[])
+ def test_stays_when_the_wait_fails(self):
+  k=FakeKernel32(wait_result=0xFFFFFFFF)
+  codes,_=self.run_watch(k)
+  self.assertEqual(codes,[]);self.assertEqual(k.closed,1)
+ def test_calls_are_typed_so_handles_are_not_truncated(self):
+  k=FakeKernel32();self.run_watch(k)
+  self.assertIsNotNone(k.OpenProcess.argtypes);self.assertIsNotNone(k.OpenProcess.restype)
+  self.assertIsNotNone(k.WaitForSingleObject.argtypes);self.assertIsNotNone(k.CloseHandle.argtypes)
+ def test_posix_exits_once_the_parent_changes(self):
+  codes,slept=self.run_watch(FakeKernel32(),name='posix',parent_pids=[4321,4321,999])
+  self.assertEqual(codes,[0]);self.assertEqual(len(slept),2)

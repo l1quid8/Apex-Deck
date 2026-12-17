@@ -14,10 +14,31 @@ def _watch_parent(pid):
         try:
             if os.name == 'nt':
                 import ctypes
-                handle = ctypes.windll.kernel32.OpenProcess(0x00100000, False, pid)
+                from ctypes import wintypes
+                # Without argtypes/restype ctypes truncates handles to 32-bit ints and
+                # rejects 0xFFFFFFFF as a signed long, so the guard silently died.
+                kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+                kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+                kernel32.OpenProcess.restype = wintypes.HANDLE
+                kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+                kernel32.WaitForSingleObject.restype = wintypes.DWORD
+                kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+                kernel32.CloseHandle.restype = wintypes.BOOL
+                SYNCHRONIZE = 0x00100000
+                INFINITE = 0xFFFFFFFF
+                WAIT_OBJECT_0 = 0
+                ERROR_INVALID_PARAMETER = 87
+                handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
                 if not handle:
+                    # 87 means no such process: the app exited before we looked.
+                    if ctypes.get_last_error() == ERROR_INVALID_PARAMETER:
+                        os._exit(0)
                     return
-                ctypes.windll.kernel32.WaitForSingleObject(handle, 0xFFFFFFFF)
+                try:
+                    if kernel32.WaitForSingleObject(handle, INFINITE) != WAIT_OBJECT_0:
+                        return
+                finally:
+                    kernel32.CloseHandle(handle)
             else:
                 while os.getppid() == pid:
                     time.sleep(1)
