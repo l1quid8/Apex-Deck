@@ -68,6 +68,26 @@ private struct Fixture: Sendable {
 }
 
 struct RuntimeSessionTests {
+    @Test func stopDuringInitialLookupSkipsActivation() async throws {
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let release = DispatchSemaphore(value: 0)
+        let client = RuntimeSession(connections: .init(
+            service: {
+                signal.yield(())
+                guard release.wait(timeout: .now() + 2) == .success else { throw Failure.disconnected }
+                throw Failure.unavailable
+            },
+            activate: { Issue.record("activated after Stop") },
+            helper: { Issue.record("connected after Stop"); throw Failure.unavailable }
+        ), onLoss: { Issue.record("reported a deliberate Stop as runtime loss") })
+        let attempt = Task { try await client.perform(.reserve) }
+        var iterator = started.makeAsyncIterator()
+        _ = await iterator.next()
+        client.stop()
+        release.signal()
+        await #expect(throws: Failure.cancelled) { try await attempt.value }
+    }
+
     @Test func coldStartRetriesOnlyBeforeReservation() async throws {
         let started = OSAllocatedUnfairLock(initialState: false)
         let daemon = try Pair(), helper = try Pair()
@@ -147,6 +167,21 @@ struct RuntimeSessionTests {
         let stop = try f.helper.server.reply(timeout: .milliseconds(250))
         #expect(String(decoding: stop, as: UTF8.self).contains("driver"))
         await #expect(throws: (any Error).self) { try await pending.value }
+    }
+
+    @Test func helperLossInterruptsBlockedDaemonReply() async throws {
+        let f = try Fixture()
+        try await f.step(.reserve, "reserve", "reserved")
+        try await f.step(.consent, "consent", "ready", seq: 1)
+        let pending = Task { try await f.client.perform(.pause) }
+        let op = try await Task.detached { try f.daemon.request()["op"] as? String }.value
+        #expect(op == "pause")
+        f.helper.server.interrupt()
+        // The loss callback must beat the two-second daemon reply timeout.
+        #expect(await f.waitForLoss())
+        #expect(f.daemon.server.hasPendingInput())
+        await #expect(throws: (any Error).self) { try await pending.value }
+        await #expect(throws: Failure.cancelled) { try await f.client.perform(.resume) }
     }
 
     @Test(arguments: [true, false]) func idleDisconnectRevokes(daemon: Bool) async throws {

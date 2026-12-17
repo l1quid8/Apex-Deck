@@ -90,11 +90,10 @@ final class RuntimeSession: @unchecked Sendable {
         if lost { onLoss() }
     }
 
-    private func watch(_ channel: RuntimeSocket) {
-        let monitor = DispatchSource.makeReadSource(fileDescriptor: channel.fd, queue: queue)
+    private func watch(_ channel: RuntimeSocket, on monitorQueue: DispatchQueue) {
+        let monitor = DispatchSource.makeReadSource(fileDescriptor: channel.fd, queue: monitorQueue)
         monitor.setEventHandler { [weak self, channel] in
-            // Replies are read synchronously on this same queue. Idle input
-            // can only mean revocation, EOF, or a protocol error.
+            // Idle input can only mean revocation, EOF, or a protocol error.
             if channel.hasPendingInput() { self?.finish(lost: true) }
         }
         monitor.setCancelHandler { [channel] in withExtendedLifetime(channel) {} }
@@ -123,6 +122,7 @@ final class RuntimeSession: @unchecked Sendable {
     private func connectService() throws -> RuntimeSocket {
         do { return try connections.service() }
         catch Failure.unavailable {
+            guard !gate.withLock({ stopped }) else { throw Failure.cancelled }
             try connections.activate()
             let deadline = ContinuousClock.now + .seconds(4)
             while ContinuousClock.now < deadline {
@@ -190,8 +190,10 @@ final class RuntimeSession: @unchecked Sendable {
                 fence = (helper, stopFrame)
             }
             session = id
-            watch(socket)
-            watch(helper)
+            // Only the daemon sends replies. Serialize its monitor with reply reads.
+            // The Stop channel must revoke even when a daemon read is stalled.
+            watch(socket, on: queue)
+            watch(helper, on: .global(qos: .userInitiated))
         } else if let id = reply.session, id != session {
             throw Failure.invalidReply
         }
