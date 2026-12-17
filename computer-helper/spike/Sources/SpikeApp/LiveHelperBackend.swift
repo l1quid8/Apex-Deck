@@ -1,0 +1,398 @@
+#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+import AppKit
+import ApplicationServices
+import SpikeCore
+
+/// Which window `driver/target` may bind (swarm spec §3.3, UCU-Live §06 I6). Pure so it is testable.
+enum LiveTargetChoice {
+  struct Row: Equatable {
+    let pid: Int32
+    let windowID: UInt32
+    let layer: Int
+    let alpha: Double
+    let frame: CGRect
+  }
+
+  /// OS authorization / security surfaces: never a Live target.
+  static let securityBundles: Set<String> = [
+    "com.apple.securityagent", "com.apple.loginwindow", "com.apple.systempreferences",
+    "com.apple.keychainaccess", "com.apple.passwords", "com.apple.usernotificationcenter",
+  ]
+
+  /// The Driver's own surfaces (consent window, Island, this helper). They are skipped, not refused:
+  /// the person's app sits behind them.
+  static func isOwnSurface(_ bundle: String?, pid: Int32, ownPID: Int32) -> Bool {
+    if pid == ownPID { return true }
+    guard let b = bundle?.lowercased() else { return false }
+    return b == "dev.apexdeck.driver" || b.hasPrefix("dev.apexdeck.unified-computer-use")
+  }
+
+  /// Anything else at `dev.apexdeck.` (Apex Deck itself), a security surface, or a missing or
+  /// malformed bundle ID is refused.
+  static func allowed(_ bundle: String?) -> Bool {
+    guard let bundle, Policy.target(bundle) else { return false }
+    let lower = bundle.lowercased()
+    return !lower.hasPrefix("dev.apexdeck.") && !securityBundles.contains(lower)
+  }
+
+  /// `rows` are front to back. The first visible layer-0 window that is not the Driver's own decides:
+  /// if its owner is not allowed the answer is nil (fail closed) — never "keep looking behind it".
+  static func choose(rows: [Row], ownPID: Int32, bundle: (Int32) -> String?) -> Row? {
+    for row in rows where row.layer == 0 && row.alpha > 0 && row.frame.width >= 1 && row.frame.height >= 1 {
+      let id = bundle(row.pid)
+      if isOwnSurface(id, pid: row.pid, ownPID: ownPID) { continue }
+      return allowed(id) ? row : nil
+    }
+    return nil
+  }
+}
+
+/// The real `LiveBackend`: binds the front-most allowed window, projects it, revalidates a ref
+/// right before input, and delivers one foreground effect verified by `ActionCheck`.
+/// Everything except `abortDial`/`close` runs on the session's serial action queue.
+final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
+  private let ax = Accessibility()
+  /// The reservation's own latch: real input in the target during an act refuses it.
+  private let latch = Latch()
+  private weak var activity: ActivityTap?
+  private var listener: UUID?
+  private let projector = LiveProjector()
+  private var table = ViewTable<AXUIElement>()
+  private var target: WindowTarget?
+  private var capture: LiveCapture?
+  private var captureStarted = false
+  private var appName = ""
+  private var observedWindowFrame = CGRect.zero
+  private var lastTitle = ""
+  private var lastElementCount = -1
+  /// Set by `revalidate`, used by `deliver` for the same ref in the same view.
+  private var resolved: (view: UInt64, ref: String, point: CGPoint)?
+  private let dialLock = NSLock()
+  private var openDial: (dial: AXDial, view: UInt64, ref: String)?
+  private var closed = false
+
+  init(activity: ActivityTap?) { self.activity = activity }
+
+  // MARK: target
+
+  static func windowRows() -> [LiveTargetChoice.Row] {
+    let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    return rows.compactMap { row in
+      guard let pid = row[kCGWindowOwnerPID as String] as? Int32, let number = row[kCGWindowNumber as String] as? Int,
+        let bounds = row[kCGWindowBounds as String] as? NSDictionary, let frame = CGRect(dictionaryRepresentation: bounds)
+      else { return nil }
+      return LiveTargetChoice.Row(pid: pid, windowID: UInt32(number), layer: row[kCGWindowLayer as String] as? Int ?? 0,
+        alpha: row[kCGWindowAlpha as String] as? Double ?? 1, frame: frame)
+    }
+  }
+
+  func bindTarget() throws -> LiveTargetInfo {
+    guard ax.trusted() else { throw Refusal("target_unavailable") }
+    guard let row = LiveTargetChoice.choose(rows: Self.windowRows(), ownPID: ProcessInfo.processInfo.processIdentifier,
+      bundle: { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }),
+      let app = NSRunningApplication(processIdentifier: row.pid), !app.isTerminated
+    else { throw Refusal("target_unavailable") }
+    let root = AXUIElementCreateApplication(row.pid)
+    let window = ax.withDeadline(1) { BackgroundSupport.allWindows(root: root).first { windowNumber($0) == CGWindowID(row.windowID) } }
+    guard let window, let frame = rect(window) else { throw Refusal("target_unavailable") }
+    let title = string(window, kAXTitleAttribute) ?? ""
+    target = WindowTarget(app: app, launch: app.launchDate, window: window, windowID: CGWindowID(row.windowID), frame: frame, title: title)
+    observedWindowFrame = frame; lastTitle = title
+    appName = LiveText.clean(app.localizedName ?? app.bundleIdentifier ?? "")
+    latch.setTarget(row.pid); latch.start()
+    listener = activity?.add(latch)
+    // Capture is optional: without Screen Recording the AX-only projection still works.
+    let capture = LiveCapture(windowID: CGWindowID(row.windowID))
+    self.capture = capture
+    let started = DispatchSemaphore(value: 0)
+    var ok = false
+    capture.start { result in if case .success = result { ok = true }; started.signal() }
+    _ = started.wait(timeout: .now() + 3)
+    captureStarted = ok
+    return LiveTargetInfo(app: appName, windowTitle: LiveText.clean(title))
+  }
+
+  // MARK: observe
+
+  private struct WindowState { let bounds: CGRect?; let onScreen: Bool }
+  private func windowState(_ id: CGWindowID) -> WindowState {
+    let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]]
+    guard let row = info?.first else { return WindowState(bounds: nil, onScreen: false) }
+    let bounds = (row[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) }
+    return WindowState(bounds: bounds, onScreen: row[kCGWindowIsOnscreen as String] as? Bool ?? false)
+  }
+
+  private static func identical(_ a: AXUIElement, _ b: AXUIElement) -> Bool { CFEqual(a, b) }
+
+  func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any] {
+    guard var t = target, let capture else { throw Refusal("target_unavailable") }
+    let wantImage = detail == "ax+image"
+    let state = windowState(t.windowID)
+    let live = !t.app.isTerminated && windowNumber(t.window) == t.windowID && rect(t.window) != nil
+    var withheld: LiveWithheld?
+    var read: LiveProjector.Read
+    var frozen: FrozenSample?
+    if !live || !state.onScreen {
+      withheld = .targetGone
+      read = LiveProjector.Read(nodes: [], ax: LiveAXRead(windowID: t.windowID, frame: observedWindowFrame, elements: [], childSurfaces: 0))
+    } else {
+      let frame = rect(t.window) ?? t.frame
+      t = WindowTarget(app: t.app, launch: t.launch, window: t.window, windowID: t.windowID, frame: frame,
+        title: string(t.window, kAXTitleAttribute) ?? "")
+      target = t
+      if !Self.near(frame, observedWindowFrame) { capture.noteScene(.geometry) }
+      if t.title != lastTitle { capture.noteScene(.identity); lastTitle = t.title }
+      observedWindowFrame = frame
+      read = projector.read(window: t.window, windowID: t.windowID, frame: frame)
+      if read.ax.elements.count != lastElementCount, lastElementCount >= 0 { capture.noteScene(.axStructure) }
+      lastElementCount = read.ax.elements.count
+      if windowFullyCovered(t.windowID) {
+        withheld = .occluded
+      } else if wantImage {
+        capture.noteWindow(frame: state.bounds ?? frame, visible: state.onScreen && !BackgroundSupport.isMinimized(t.window))
+        if captureStarted, let sample = capture.freeze() {
+          frozen = sample
+          // Coherence: AX before capture, the frozen sample, and an AX re-read after it.
+          let after = projector.read(window: t.window, windowID: t.windowID, frame: frame)
+          withheld = LiveVerifier.coherence(before: read.ax, sampleWindowFrame: sample.windowFrame, after: after.ax, same: Self.identical)
+        } else {
+          withheld = .captureUnavailable
+        }
+      }
+    }
+    let scene = capture.revisions.scene
+    let observation = try projector.project(view: view, scene: scene, app: appName, title: LiveText.clean(t.title), read: read,
+      frozen: frozen, wantImage: wantImage, withheld: withheld, table: &table)
+    resolved = nil
+    guard let data = try? JSONEncoder().encode(observation),
+      let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw Refusal("capture_unavailable") }
+    return object
+  }
+
+  private static func near(_ a: CGRect, _ b: CGRect, _ tolerance: CGFloat = LiveVerifier.frameTolerance) -> Bool {
+    abs(a.minX - b.minX) <= tolerance && abs(a.minY - b.minY) <= tolerance
+      && abs(a.width - b.width) <= tolerance && abs(a.height - b.height) <= tolerance
+  }
+
+  // MARK: revalidate
+
+  /// The element under `point` is `entry` or one of its descendants (a button's label, a row's cell).
+  private func hit(_ point: CGPoint, is entry: AXUIElement, pid: pid_t) -> Bool {
+    var found: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), Float(point.x), Float(point.y), &found) == .success,
+      var current = found else { return false }
+    for _ in 0..<8 {
+      if CFEqual(current, entry) { return true }
+      guard let parent = element(current, kAXParentAttribute) else { return false }
+      current = parent
+    }
+    return false
+  }
+
+  func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws {
+    guard let t = target, !t.app.isTerminated, windowNumber(t.window) == t.windowID, let windowFrame = rect(t.window)
+    else { throw Refusal("target_gone") }
+    guard Self.near(windowFrame, observedWindowFrame) else { throw Refusal("moved") }
+    let entry = try table.resolve(ref: ref, view: view)
+    let subrole = string(entry.handle, kAXSubroleAttribute) ?? ""
+    let role = string(entry.handle, kAXRoleAttribute) ?? ""
+    guard !Policy.protectedRole(role, subrole) else { throw Refusal("protected_field") }
+    let read = LiveElementRead(handle: entry.handle, role: role == "AXSecureTextField" ? "AXTextField" : role,
+      enabled: (attr(entry.handle, kAXEnabledAttribute) as? Bool) ?? true, frame: rect(entry.handle), windowFrame: windowFrame)
+    switch LiveVerifier.revalidate(entry, live: read, exempt: exempt, same: Self.identical) {
+    case .failure(let refusal): throw refusal
+    case .success(let ok):
+      // Hit-test: the point we would click must still land on this element, not on something over it.
+      guard hit(ok.point, is: entry.handle, pid: t.app.processIdentifier) else { throw Refusal("occluded") }
+      resolved = (view, ref, ok.point)
+    }
+  }
+
+  // MARK: deliver
+
+  /// Codes `Input` throws before posting anything. Everything else thrown inside an input call may
+  /// follow a posted event, so it stays `uncertain`.
+  private static let beforePosting = ["point_outside_window", "invalid_arguments", "target_changed", "window_moved_or_closed",
+    "app_would_not_come_forward", "point_on_computer_use_prompt", "event_creation_failed"]
+  static func shortCode(_ error: Error) -> String {
+    let raw = (error as? Refusal)?.code ?? "not_delivered"
+    let first = raw.split(whereSeparator: { $0 == ";" || $0 == " " }).first.map(String.init) ?? "not_delivered"
+    return String(first.prefix(48))
+  }
+
+  private func thumbnailView(_ t: WindowTarget, id: String) -> ActionView {
+    ActionCheck.observe(ax.view(t.app), targetWindowID: t.windowID) { windowID in
+      guard #available(macOS 14.2, *) else { return nil }
+      return WindowScreenshot(latch: self.latch).thumbnail(id: id, app: t.app, windowID: windowID)
+    }
+  }
+
+  func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
+    guard let t = target, let point = resolved, point.view == view, point.ref == act.ref else { throw LiveNotDelivered(code: "stale") }
+    let entry = try table.resolve(ref: act.ref, view: view)
+    let input = Input(ax: ax, latch: latch, fullAccess: false)
+    var watch: AXChangeWatch?
+    defer { watch?.stop(); CursorOverlayIntegration.hideAfterAction() }
+    var acting = false
+    var posted = false
+    do {
+      let (before, after, _) = try ActionCheck.run(targetPID: t.app.processIdentifier, background: false,
+        validate: {
+          try guardOpen(); try self.latch.check(id); try self.ax.verify(t)
+          guard Self.near(rect(entry.handle) ?? .zero, entry.frame) else { throw Refusal("moved") }
+        },
+        focus: {
+          try guardOpen()
+          let wasFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
+          try self.ax.focus(t)
+          // Coming to the front repaints the title bar; that must not count as the action's effect.
+          if !wasFront { Thread.sleep(forTimeInterval: 0.15) }
+        },
+        front: {
+          let app = NSWorkspace.shared.frontmostApplication
+          return (app?.processIdentifier, app?.localizedName ?? "")
+        },
+        prepare: {
+          try guardOpen()
+          if case .replace = act { try self.focusField(entry.handle, window: t) }
+        },
+        observe: { self.thumbnailView(t, id: id) },
+        act: {
+          acting = true
+          watch = AXChangeWatch(pid: t.app.processIdentifier)
+          try guardOpen()
+          switch act {
+          case .click:
+            do { try input.click(at: point.point, button: "left", count: 1, target: t, id: id, mode: .foreground) }
+            catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
+              throw LiveNotDelivered(code: Self.shortCode(e))
+            }
+          case .scroll(_, let direction, let steps):
+            do { try input.scroll(at: point.point, direction: direction, amount: steps, target: t, id: id, mode: .foreground) }
+            catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
+              throw LiveNotDelivered(code: Self.shortCode(e))
+            }
+          case .replace(_, let text):
+            try self.replace(text, field: entry.handle, window: t, id: id, input: input, guardOpen: guardOpen, posted: &posted)
+          }
+        },
+        wait: { seconds in if let watch { watch.wait(seconds) } else { Thread.sleep(forTimeInterval: seconds) } },
+        now: { ProcessInfo.processInfo.systemUptime })
+      return ActionCheck.changed(before, after)
+    } catch let e as LiveNotDelivered {
+      throw e
+    } catch {
+      // Before the act phase nothing was posted. Inside it, only the cases proven pre-post stay refusals.
+      if !acting { throw LiveNotDelivered(code: Self.shortCode(error)) }
+      throw error
+    }
+  }
+
+  // MARK: replace_field (foreground)
+
+  private func focusField(_ field: AXUIElement, window t: WindowTarget) throws {
+    let role = string(field, kAXRoleAttribute) ?? ""
+    guard ActionCheck.textRoles.contains(role) else { throw Refusal("not_a_text_field") }
+    guard attr(field, kAXEnabledAttribute) as? Bool != false else { throw Refusal("disabled") }
+    var settable: DarwinBoolean = false
+    guard AXUIElementIsAttributeSettable(field, kAXValueAttribute as CFString, &settable) == .success, settable.boolValue
+    else { throw Refusal("field_not_editable") }
+    let result = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    guard result == .success else { throw Refusal("field_focus_failed") }
+    guard let original = string(field, kAXValueAttribute) else { throw Refusal("field_not_readable") }
+    var range = CFRange(location: 0, length: original.utf16.count)
+    guard let selection = AXValueCreate(.cfRange, &range),
+      AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, selection) == .success
+    else { throw Refusal("selection_failed") }
+  }
+
+  private func replace(_ text: String, field: AXUIElement, window t: WindowTarget, id: String, input: Input,
+    guardOpen: () throws -> Void, posted: inout Bool) throws {
+    // Second, independent check of the text (the helper's own ApexDriver rules); no Return is ever sent.
+    let driver = try ApexDriver(["snapshot": "live", "element": 1, "text": text])
+    guard let original = string(field, kAXValueAttribute) else { throw Refusal("field_not_readable") }
+    let root = AXUIElementCreateApplication(t.app.processIdentifier)
+    func inspect() throws -> ApexDriver.State {
+      try guardOpen(); try self.latch.check(id)
+      guard let value = string(field, kAXValueAttribute), let caret = selectedRange(field) else { throw Refusal("field_not_readable") }
+      return ApexDriver.State(value: value, selection: NSRange(location: caret.location, length: caret.length))
+    }
+    var attempted = false
+    do {
+      _ = try driver.replace(original: original, inspect: inspect, post: { key, expected in
+        guard case .text(let units) = key else { throw Refusal("return_not_allowed") }
+        try expected.validateDispatch(inspect())
+        guard same(element(root, kAXFocusedUIElementAttribute), field),
+          NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
+        else { throw Refusal("field_focus_changed") }
+        try guardOpen()
+        attempted = true
+        try input.postForegroundText(units)
+      })
+    } catch let e as Refusal {
+      attempted = attempted || e.code.contains("delivery_uncertain")
+      posted = attempted
+      // `replace` already says "delivery_uncertain" once a key went out; before that it is a clean refusal.
+      if !attempted { throw LiveNotDelivered(code: Self.shortCode(e)) }
+      throw e
+    }
+    posted = attempted
+  }
+
+  // MARK: dial (By Feel)
+
+  func dial(view: UInt64, ref: String, op: String, value: Double?) throws -> (value: Double, min: Double, max: Double) {
+    guard target != nil else { throw Refusal("not_allowed") }
+    func done(_ r: AXDial.Reading) -> (value: Double, min: Double, max: Double) { (r.value, r.min, r.max) }
+    func refuse(_ error: Error) -> Refusal { Refusal((error as? DialRefusal)?.rawValue ?? "not_allowed") }
+    let entry = try table.resolve(ref: ref, view: view)
+    let live = AXDialElement(ax: entry.handle)
+    dialLock.lock()
+    defer { dialLock.unlock() }
+    if closed { throw Refusal("not_allowed") }
+    if op == "begin" {
+      guard openDial == nil else { throw Refusal("not_allowed") }
+      do {
+        let (dial, reading) = try AXDial.begin(live)
+        openDial = (dial, view, ref)
+        return done(reading)
+      } catch { throw refuse(error) }
+    }
+    guard let current = openDial, current.view == view, current.ref == ref else { throw Refusal("not_open") }
+    do {
+      switch op {
+      case "set":
+        guard let value else { throw DialRefusal.badValue }
+        return done(try current.dial.set(value, live: live))
+      case "end":
+        openDial = nil
+        return done(try current.dial.end(live: live))
+      default:
+        openDial = nil
+        return done(try current.dial.revert(live: live))
+      }
+    } catch {
+      if (error as? DialRefusal) != .badValue { openDial = nil }
+      throw refuse(error)
+    }
+  }
+
+  func abortDial() {
+    dialLock.lock(); defer { dialLock.unlock() }
+    openDial?.dial.abort()
+    openDial = nil
+  }
+
+  func close() {
+    dialLock.lock()
+    let already = closed
+    closed = true
+    openDial?.dial.abort(); openDial = nil
+    dialLock.unlock()
+    guard !already else { return }
+    capture?.stop()
+    if let listener { activity?.remove(listener) }
+    latch.stop()
+  }
+}
+#endif

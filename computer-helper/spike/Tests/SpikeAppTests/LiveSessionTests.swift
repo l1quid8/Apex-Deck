@@ -16,7 +16,11 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
     return LiveTargetInfo(app: "Calculator", windowTitle: "Calculator")
   }
   func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any] { ["view": view, "withheld": NSNull()] }
-  func revalidate(view: UInt64, ref: String) throws { if let revalidateError { throw revalidateError } }
+  var exempt = [CGRect]()
+  var aborts = 0, closes = 0
+  func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws { self.exempt = exempt; if let revalidateError { throw revalidateError } }
+  func abortDial() { aborts += 1 }
+  func close() { closes += 1 }
   func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
     try guardOpen()
     if let deliverError { throw deliverError }
@@ -56,7 +60,7 @@ final class LiveSessionTests: XCTestCase {
   var nextID = 2
 
   override func setUp() {
-    backend = FakeBackend(); capture = FakeCapture(); sent = []; ended = 0; escapes = 0; keysUp = true; nextID = 2
+    backend = FakeBackend(); capture = FakeCapture(); sent = []; ended = 0; escapes = 0; keysUp = true; nextID = 2; autoApprove = true
     var config = LiveSession.Config()
     config.releaseTimeout = 0.05; config.releasePoll = 0.005
     config.keysUp = { [unowned self] in keysUp }
@@ -87,7 +91,15 @@ final class LiveSessionTests: XCTestCase {
     ["owner": ["kind": "driver_session", "session": session], "planning_generation": gen, "intent_revision": intent,
      "view": view, "action_id": id ?? action1]
   }
+  /// What the person's ⌘↵ does: cue pending, approve key, keys already up.
+  private func approve(_ id: String) {
+    call("driver/cue", ["action_id": id, "pending": true])
+    capture.handler?(.approve)
+    drain()
+  }
+  var autoApprove = true
   private func act(_ proposal: [String: Any], value: String? = nil, gen: Int = 1, intent: Int = 1, view: Int = 1, id: String? = nil) -> [String: Any] {
+    if autoApprove, ["click", "scroll", "replace_field"].contains(proposal["verb"] as? String) { approve(id ?? action1) }
     var p: [String: Any] = ["binding": binding(gen: gen, intent: intent, view: view, id: id), "proposal": proposal]
     if let value { p["value"] = value }
     return result(call("driver/act", p))
@@ -220,6 +232,84 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertNil(call("driver/act", ["binding": b, "proposal": click])); XCTAssertEqual(ended, 1)
   }
 
+  // MARK: approval is minted only by the key capture, for one action
+  func testEffectWithoutApprovalIsRefusedWithZeroEffects() {
+    ready(); autoApprove = false
+    let r = act(click)
+    XCTAssertEqual(r["status"] as? String, "refused"); XCTAssertEqual(r["detail"] as? String, "not_approved")
+    XCTAssertEqual(r["effects"] as? Int, 0); XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testApprovalForAnotherActionDoesNotCount() {
+    ready(); autoApprove = false
+    approve(action2)
+    XCTAssertEqual(act(click)["detail"] as? String, "not_approved")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testDeclinedOrUnreleasedApprovalDoesNotCount() {
+    ready(); autoApprove = false
+    call("driver/cue", ["action_id": action1, "pending": true])
+    capture.handler?(.decline); drain()
+    XCTAssertEqual(act(click)["detail"] as? String, "not_approved")
+    keysUp = false
+    call("driver/cue", ["action_id": action1, "pending": true])
+    capture.handler?(.approve); drain()   // keys never released within the timeout ⇒ approved:false
+    XCTAssertEqual(act(click, id: action1)["detail"] as? String, "not_approved")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testOneApprovalSpendsOnOneActEvenWhenItIsRefused() {
+    ready(); autoApprove = false
+    approve(action1)
+    XCTAssertEqual(act(click, gen: 9)["status"] as? String, "stale")   // spent by the attempt
+    XCTAssertEqual(act(click)["detail"] as? String, "not_approved")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testClosingTheFenceVoidsAnApprovalAndAbortsDials() {
+    ready(); autoApprove = false
+    approve(action1)
+    call("driver/fence", ["open": false, "planning_generation": 1])   // onset closes it first
+    XCTAssertGreaterThanOrEqual(backend.aborts, 1)
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(click)["detail"] as? String, "not_approved")
+  }
+
+  func testTakeoverVoidsAnApprovalAndStopClosesTheBackend() {
+    ready(); autoApprove = false
+    approve(action1)
+    live.human(LiveHumanEvent(kind: .pointerButton, location: CGPoint(x: 900, y: 900)))
+    XCTAssertGreaterThanOrEqual(backend.aborts, 1)
+    live.shutdown()
+    XCTAssertEqual(backend.closes, 1)
+  }
+
+  func testIslandRectsReachRevalidate() {
+    ready()
+    call("driver/fence", ["open": true, "planning_generation": 1, "island_rects": [[0, 0, 300, 80]]])
+    XCTAssertEqual(act(click)["status"] as? String, "verified")
+    XCTAssertEqual(backend.exempt, [CGRect(x: 0, y: 0, width: 300, height: 80)])
+  }
+
+  func testExactIntentFromTheFenceIsEnforcedBothWays() {
+    ready()
+    call("driver/fence", ["open": true, "planning_generation": 1, "intent_revision": 4])
+    XCTAssertEqual(act(click, intent: 5)["status"] as? String, "stale")   // newer than the host says
+    call("driver/fence", ["open": true, "planning_generation": 1, "intent_revision": 4])
+    XCTAssertEqual(act(click, intent: 3, id: action2)["status"] as? String, "stale")
+    call("driver/fence", ["open": true, "planning_generation": 1, "intent_revision": 4])
+    XCTAssertEqual(act(click, intent: 4, id: String(repeating: "3", count: 32))["status"] as? String, "verified")
+    XCTAssertNil(call("driver/fence", ["open": true, "planning_generation": 1, "intent_revision": -1])); XCTAssertEqual(ended, 1)
+  }
+
+  func testStrictProposalDecoderRejectsWhatTheHostWouldReject() {
+    ready()
+    XCTAssertEqual(act(["verb": "click", "view": 1, "ref": "e1", "extra": 1])["detail"] as? String, "bad_proposal")
+    XCTAssertEqual(act(["verb": "click", "view": 1, "ref": "x1"], id: action2)["detail"] as? String, "bad_proposal")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
   func testClosedFenceRefuses() {
     call("driver/target"); call("driver/observe", ["view": 1, "detail": "ax"])
     call("driver/fence", ["open": false, "planning_generation": 1])
@@ -314,7 +404,7 @@ final class LiveSessionTests: XCTestCase {
       init(_ s: DispatchSemaphore, _ g: DispatchSemaphore) { started = s; gate = g }
       func bindTarget() throws -> LiveTargetInfo { LiveTargetInfo(app: "A", windowTitle: "A") }
       func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any] { [:] }
-      func revalidate(view: UInt64, ref: String) throws {}
+      func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws {}
       func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
         started.signal(); gate.wait()
         try guardOpen()
@@ -328,6 +418,7 @@ final class LiveSessionTests: XCTestCase {
     nextID = 2
     call("driver/target"); call("driver/observe", ["view": 1, "detail": "ax"])
     call("driver/fence", ["open": true, "planning_generation": 1])
+    approve(action1)
     live.receive(line("driver/act", ["binding": binding(), "proposal": click]))
     XCTAssertEqual(started.wait(timeout: .now() + 1), .success)
     live.human(LiveHumanEvent(kind: .key, keyCode: 0))
@@ -416,6 +507,7 @@ final class LiveSessionTests: XCTestCase {
     live.human(LiveHumanEvent(kind: .pointerButton)) // no fence/cue/act ⇒ not a takeover
     call("driver/fence", ["open": true, "planning_generation": 1])
     live.human(LiveHumanEvent(kind: .pointerButton, location: CGPoint(x: 9, y: 9)))
+    drain()   // the takeover notification is sent off-thread; let it land before the next reply
     XCTAssertEqual(error(call("driver/dial", ["view": 1, "ref": "e1", "op": "set", "value": 0.4])), "not_allowed")
     XCTAssertNotNil(call("driver/dial", ["view": 1, "ref": "e1", "op": "revert"])?["result"])
   }

@@ -2,7 +2,7 @@
 
 Standalone AppKit app used as the ground-truth target for ApexDriver Live checks (E01–E08, V04 bench). No network, no file writes; the only output is one JSON line per change on stdout.
 
-Run: `scripts/run.sh [--seed N] [--delay MS]`
+Run: `scripts/run.sh [--seed N] [--delay MS]` (wraps the binary in an ad-hoc-signed `.build/LiveFixture.app`, bundle ID `test.apexdriver.livefixture`, because Live only binds windows whose owner has a bundle ID outside `dev.apexdeck.`)
 
 - `--seed N` shuffles the order of the two inventory rows ("Blue adapter" / "Blue cable") deterministically.
 - `--delay MS` delays the effect of the "Apply" button (counter increments after MS ms).

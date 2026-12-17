@@ -92,6 +92,7 @@ final class Server {
     electron.isLive = { [unowned self] token in (try? self.turns.check(token)) != nil }
     #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
     driver.setAway(AwayMode.shared.enabled)
+    driver.backendFactory = { [unowned self] in LiveHelperBackend(activity: self.activity) }
     activity.onEscape = { [weak self] in self?.driver.escape(at: ProcessInfo.processInfo.systemUptime) }
     activity.onTapLoss = { [weak self] in self?.driver.stop() }
     activity.onHuman = { [weak self] event in self?.driver.human(event) }

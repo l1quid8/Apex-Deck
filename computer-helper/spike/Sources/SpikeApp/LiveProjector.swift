@@ -5,13 +5,6 @@ import ImageIO
 import SpikeCore
 import UniformTypeIdentifiers
 
-// SWARM-STUB(h3): h3's `FrozenSample` should conform to this. The integrator replaces the protocol
-// with the real type (or adds `extension FrozenSample: FrozenImageSource {}`).
-protocol FrozenImageSource {
-  var image: CGImage { get }
-  var windowFrame: CGRect { get }
-}
-
 /// Reads the bound window's AX tree (read-only, bounded) and builds the §3.2 projection.
 /// The only SpikeApp piece of h4; every decision lives in SpikeCore and is tested there.
 final class LiveProjector {
@@ -75,7 +68,7 @@ final class LiveProjector {
 
   /// Builds the observation, installs the table (latest view only) and returns the projection.
   /// `frozen` nil ⇒ AX-only with a virtual image size.
-  func project(view: UInt64, scene: UInt64, app: String, title: String, read: Read, frozen: FrozenImageSource?,
+  func project(view: UInt64, scene: UInt64, app: String, title: String, read: Read, frozen: FrozenSample?,
                wantImage: Bool, withheld: LiveWithheld?, table: inout ViewTable<AXUIElement>) throws -> LiveObservation {
     let frame = frozen?.windowFrame ?? read.ax.frame
     let geometry: LiveGeometry

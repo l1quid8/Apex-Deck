@@ -2,7 +2,7 @@
 import AppKit
 import SpikeCore
 
-// MARK: - Seams to lanes that are not in this worktree
+// MARK: - Backend seam (real implementation: LiveHelperBackend)
 
 /// Result of binding the target. `driver/target` is the ONLY place a target is chosen.
 struct LiveTargetInfo { let app: String; let windowTitle: String }
@@ -20,26 +20,37 @@ enum LiveAct: Equatable {
 /// Thrown by a backend when it refused BEFORE posting any input (zero effects).
 struct LiveNotDelivered: Error { let code: String }
 
-/// SWARM-STUB(h3,h4): LiveCapture / LiveObservation / LiveVerifier / AXDial are other lanes.
-/// The integrator replaces `LiveUnwiredBackend` with a backend built on them (or on `LiveHelperBackend`).
+/// What the session needs from the machine. `LiveHelperBackend` is the real one; tests use fakes.
+/// Every method runs on the session's serial action queue, except `abortDial` and `close`, which
+/// must be cheap, lock-protected and free of AX/IO (they run on tap callbacks and the registry).
 protocol LiveBackend: AnyObject {
   func bindTarget() throws -> LiveTargetInfo
   /// §3.2 projection as a JSON object.
   func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any]
-  /// LiveVerifier.revalidate: the ref still names the same live element in the latest view.
-  func revalidate(view: UInt64, ref: String) throws
+  /// LiveVerifier.revalidate: the ref still names the same live element in the latest view,
+  /// in the same place, and clear of the Island (`exempt`, global top-left points).
+  func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws
   /// Posts exactly one effect and verifies it. `guardOpen` must be called immediately before every
   /// posted input event and throws when the fence has closed. Returns ActionCheck's `changed`.
   func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool?
-  /// SWARM-STUB(h7): AXDial.
+  /// AXDial: AX value writes only, never input events.
   func dial(view: UInt64, ref: String, op: String, value: Double?) throws -> (value: Double, min: Double, max: Double)
+  /// Onset, takeover, stop: end any open dial with no further write.
+  func abortDial()
+  /// Session over: release capture, observers and the input latch. Idempotent.
+  func close()
 }
 
-/// Fails closed until a real backend is wired.
+extension LiveBackend {
+  func abortDial() {}
+  func close() {}
+}
+
+/// Fails closed. Only the default for a bare `DriverRegistry` (tests); `Server` installs the real backend.
 final class LiveUnwiredBackend: LiveBackend {
   func bindTarget() throws -> LiveTargetInfo { throw Refusal("target_unavailable") }
   func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any] { throw Refusal("target_unavailable") }
-  func revalidate(view: UInt64, ref: String) throws { throw Refusal("stale") }
+  func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws { throw Refusal("stale") }
   func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
     throw LiveNotDelivered(code: "target_unavailable")
   }
@@ -93,7 +104,7 @@ protocol LiveCueCapturing: AnyObject {
 final class LiveSession: @unchecked Sendable {
   static let maxRequestLine = 64 * 1024
   static let maxResponseLine = 4 * 1024 * 1024
-  static let ledgerLimit = 256
+  static let ledgerLimit = LiveActionLedger.capacity
 
   struct Config {
     var releaseTimeout: TimeInterval = 2
@@ -123,6 +134,8 @@ final class LiveSession: @unchecked Sendable {
   private var bound = false
   private var latestView: UInt64 = 0
   private var maxIntent: UInt64 = 0
+  /// The host's exact intent revision when its `driver/fence` carries one (optional, additive to §3.3).
+  private var fenceIntent: UInt64?
   private var fenceOpen = false
   private var generation: UInt64 = 0
   private var islandRects: [CGRect] = []
@@ -131,8 +144,9 @@ final class LiveSession: @unchecked Sendable {
   private var cueAction: String?
   private var cueSerial = 0
   private var releasing = false
-  private var ledger = [String]()
-  private var ledgerSet = Set<String>()
+  private let ledger = LiveActionLedger()
+  /// The one action ⌘↵ approved and no act has spent yet. Set only by the key capture.
+  private var approvedAction: String?
   private var stopping = false
 
   init(session: String, backend: LiveBackend, capture: LiveCueCapturing, config: Config = Config(),
@@ -215,9 +229,11 @@ final class LiveSession: @unchecked Sendable {
   /// Called by the registry from `endLocked`. Never blocks.
   func shutdown() {
     lock.lock()
-    ended = true; stopping = true; fenceOpen = false; cueAction = nil; cueSerial += 1
+    ended = true; stopping = true; fenceOpen = false; cueAction = nil; cueSerial += 1; approvedAction = nil
     lock.unlock()
     capture.stop()
+    backend.abortDial()
+    backend.close()
   }
 
   private func run(_ method: String, _ p: [String: Any]) -> Reply {
@@ -280,11 +296,18 @@ final class LiveSession: @unchecked Sendable {
         list.allSatisfy({ $0.count == 4 && $0.allSatisfy(\.isFinite) && $0[2] >= 0 && $0[3] >= 0 }) else { return .end }
       rects = list.map { CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) }
     }
+    var intent: UInt64?
+    if let raw = p["intent_revision"] { guard let n = Self.uint(raw) else { return .end }; intent = n }
     lock.lock(); defer { lock.unlock() }
     if let rects { islandRects = rects }
+    if let intent { fenceIntent = intent }
     if gen >= generation { generation = gen }
-    if !open { fenceOpen = false }
-    else {
+    if !open {
+      fenceOpen = false
+      // Onset closes the fence first: whatever was approved is void, and an open dial stops writing.
+      approvedAction = nil
+      backend.abortDial()
+    } else {
       // Open only for the current generation, never while a takeover/cue/stop is in force.
       fenceOpen = bound && gen == generation && !takeoverLatched && cueAction == nil && !stopping
     }
@@ -297,66 +320,84 @@ final class LiveSession: @unchecked Sendable {
     .ok(["action_id": id, "view": NSNumber(value: view), "status": status, "effects": effects, "detail": detail, "next_view": NSNull()])
   }
 
+  /// Verbs `driver/act` accepts. point/inspect post nothing; the rest of the proposal verbs are
+  /// host-side only (wait/ask/finish/stop never reach the helper).
+  private static let effectVerbs: Set<String> = ["click", "scroll", "replace_field"]
+  private static let actVerbs: Set<String> = ["click", "scroll", "replace_field", "point", "inspect"]
+
   private func act(_ p: [String: Any]) -> Reply {
-    guard let b = p["binding"] as? [String: Any], let owner = b["owner"] as? [String: Any],
-      owner["kind"] as? String == "driver_session", owner["session"] as? String == session,
-      let pg = Self.uint(b["planning_generation"]), let intent = Self.uint(b["intent_revision"]),
-      let view = Self.uint(b["view"]), let id = b["action_id"] as? String, Self.isHex(id, 32),
-      let proposal = p["proposal"] as? [String: Any], let verb = proposal["verb"] as? String
+    guard let rawBinding = p["binding"] as? [String: Any], let rawProposal = p["proposal"] as? [String: Any],
+      let verb = rawProposal["verb"] as? String,
+      let bindingData = try? JSONSerialization.data(withJSONObject: rawBinding),
+      let binding = try? LiveBinding.decode(bindingData),
+      case .driverSession(let owner) = binding.owner, owner == session
     else { return .end }
+    let id = binding.actionID, view = binding.view
     func fail(_ status: String, _ detail: String) -> Reply { receipt(id, view, status, 0, detail) }
     let value = p["value"]
     if value != nil, !(value is String) { return fail("refused", "bad_value") }
+    guard Self.actVerbs.contains(verb) else { return fail("refused", "verb_not_allowed") }
+    // The strict §3.1 decoder (same documents as the host's), on exactly what the host forwarded.
+    guard let proposalData = try? JSONSerialization.data(withJSONObject: rawProposal),
+      let proposal = try? LiveProposal.decode(proposalData)
+    else { return fail("refused", verb == "replace_field" ? "bad_value" : "bad_proposal") }
+    guard proposal.view == view else { return fail("stale", "view_mismatch") }
+    let text = value as? String
 
-    // SWARM-STUB(h5): LivePolicy / LiveProposal decode. Minimal strict check of the three effect verbs.
-    var act: LiveAct?
-    switch verb {
-    case "click":
-      guard Set(proposal.keys).subtracting(["note"]) == ["verb", "view", "ref"], let ref = proposal["ref"] as? String,
-        value == nil else { return fail("refused", "bad_proposal") }
-      act = .click(ref: ref)
-    case "scroll":
-      guard Set(proposal.keys).subtracting(["note"]) == ["verb", "view", "ref", "direction", "steps"],
-        let ref = proposal["ref"] as? String, let dir = proposal["direction"] as? String, dir == "up" || dir == "down",
-        let steps = (proposal["steps"] as? NSNumber)?.intValue, (1...5).contains(steps), value == nil
-      else { return fail("refused", "bad_proposal") }
-      act = .scroll(ref: ref, direction: dir, steps: steps)
-    case "replace_field":
-      // Independent second check: the same rules as the SpikeApp ApexDriver struct.
-      guard Set(proposal.keys).subtracting(["note"]) == ["verb", "view", "ref", "value"],
-        let ref = proposal["ref"] as? String, let text = value as? String,
-        (try? ApexDriver(["snapshot": "live", "element": 1, "text": text])) != nil
-      else { return fail("refused", "bad_value") }
-      act = .replace(ref: ref, text: text)
-    case "point", "inspect":
-      guard value == nil else { return fail("refused", "bad_proposal") }
-    default: return fail("refused", "verb_not_allowed")
-    }
-    guard (proposal["view"] as? NSNumber)?.uint64Value == view else { return fail("stale", "view_mismatch") }
-
-    // Atomic admission: all five binding fields, fence, cue, takeover, ledger. Then `executing`.
+    // Atomic admission: all five binding fields, fence, cue, takeover, approval, ledger. Then `executing`.
     lock.lock()
     guard !stopping, bound else { lock.unlock(); return fail("refused", "not_allowed") }
-    if pg != generation || intent < maxIntent || view != latestView { lock.unlock(); return fail("stale", "binding_mismatch") }
-    maxIntent = max(maxIntent, intent)
+    // With an exact revision from the fence, the binding must match it. Without one the helper cannot
+    // know it, so it is a monotonic high-water mark: an older revision is stale, a newer one raises it.
+    let intentStale = binding.intentRevision < maxIntent
+    maxIntent = max(maxIntent, binding.intentRevision)
+    // One approval covers exactly one action; any effect attempt spends it, whatever the outcome.
+    let approved = approvedAction == id
+    if Self.effectVerbs.contains(verb) { approvedAction = nil }
+    let state = LiveHelperState(session: session, generation: generation, intent: fenceIntent ?? (intentStale ? maxIntent : binding.intentRevision),
+      latestView: latestView, fenceOpen: fenceOpen, takeover: takeoverLatched)
     if cueAction != nil { lock.unlock(); return fail("refused", "cue_pending") }
-    guard fenceOpen, !takeoverLatched else { lock.unlock(); return fail("refused", "fence_closed") }
-    if ledgerSet.contains(id) { lock.unlock(); return fail("refused", "action_replayed") }
-    ledger.append(id); ledgerSet.insert(id)
-    if ledger.count > Self.ledgerLimit { ledgerSet.remove(ledger.removeFirst()) }
-    guard let act else {
+    var effect: LiveEffect?
+    switch LivePolicy.check(level: .supervised, binding: binding, state: state, proposal: proposal, value: text, ledger: ledger) {
+    case .refuse(let code):
+      lock.unlock()
+      switch code {
+      case "wrong_owner", "bad_binding", "wrong_session": return .end
+      case "stale": return fail("stale", "binding_mismatch")
+      case "takeover", "fence_closed": return fail("refused", "fence_closed")
+      case "replayed": return fail("refused", "action_replayed")
+      case "invalid_value": return fail("refused", "bad_value")
+      default: return fail("refused", "bad_proposal")
+      }
+    case .noEffect:
       // point/inspect never post input; the fence still closes after the call.
-      fenceOpen = false
+      _ = ledger.record(id); fenceOpen = false
       lock.unlock()
       return receipt(id, view, "verified", 0, "no_input")
+    case .allow(let allowed): effect = allowed
     }
+    guard let effect else { lock.unlock(); return fail("refused", "bad_proposal") }
+    // Speech, model output and screen text cannot approve: only the key capture's ⌘↵ for THIS action.
+    guard approved else { lock.unlock(); return fail("refused", "not_approved") }
+    guard ledger.record(id) else { lock.unlock(); return fail("refused", "action_replayed") }
     executing = true
+    let exempt = islandRects
     lock.unlock()
     defer {
       lock.lock(); executing = false; fenceOpen = false; lock.unlock()
     }
 
-    do { try backend.revalidate(view: view, ref: act.ref) } catch { return fail("stale", "revalidate_failed") }
+    // Second, independent check of the typed text: the same rules as the SpikeApp ApexDriver struct.
+    let act: LiveAct
+    switch effect {
+    case .click(let ref): act = .click(ref: ref)
+    case .scroll(let ref, let direction, let steps): act = .scroll(ref: ref, direction: direction, steps: steps)
+    case .replaceField(let ref, let typed):
+      guard (try? ApexDriver(["snapshot": "live", "element": 1, "text": typed])) != nil else { return fail("refused", "bad_value") }
+      act = .replace(ref: ref, text: typed)
+    }
+    do { try backend.revalidate(view: view, ref: act.ref, exempt: exempt) } catch { return fail("stale", "revalidate_failed") }
+    let pg = binding.planningGeneration
     let guardOpen: () throws -> Void = { [self] in
       lock.lock(); let open = fenceOpen && generation == pg && !takeoverLatched && !stopping; lock.unlock()
       guard open else { throw LiveNotDelivered(code: "fence_closed") }
@@ -408,13 +449,13 @@ final class LiveSession: @unchecked Sendable {
     guard !stopping else { lock.unlock(); return .fail("not_allowed") }
     if !pending {
       let was = cueAction != nil
-      cueAction = nil; cueSerial += 1; releasing = false
+      cueAction = nil; cueSerial += 1; releasing = false; approvedAction = nil
       lock.unlock()
       if was { capture.stop() }
       return .ok(["pending": false])
     }
     guard bound, !takeoverLatched, cueAction == nil else { lock.unlock(); return .fail("not_allowed") }
-    cueAction = id; cueSerial += 1; releasing = false
+    cueAction = id; cueSerial += 1; releasing = false; approvedAction = nil
     let serial = cueSerial
     lock.unlock()
     let started = capture.start { [weak self] key in self?.captured(key, serial: serial) }
@@ -431,9 +472,10 @@ final class LiveSession: @unchecked Sendable {
     guard !ended, cueSerial == serial, let action = cueAction, !releasing else { lock.unlock(); return }
     switch key {
     case .tapLost:
-      cueAction = nil; cueSerial += 1; fenceOpen = false; takeoverLatched = true
+      cueAction = nil; cueSerial += 1; fenceOpen = false; takeoverLatched = true; approvedAction = nil
       lock.unlock()
       capture.stop()
+      backend.abortDial()
       notify("driver/takeover", ["reason": "tap_lost"])
     case .decline:
       cueAction = nil; cueSerial += 1
@@ -458,6 +500,8 @@ final class LiveSession: @unchecked Sendable {
     guard !ended, cueSerial == serial, cueAction == action else { lock.unlock(); capture.stop(); return } // invalidated
     let approved = released && !takeoverLatched
     cueAction = nil; cueSerial += 1; releasing = false
+    // The only place an approval is minted: the helper's own key capture, after both keys are up.
+    approvedAction = approved ? action : nil
     lock.unlock()
     capture.stop()
     emit(["jsonrpc": "2.0", "method": "driver/confirmed",
@@ -489,9 +533,10 @@ final class LiveSession: @unchecked Sendable {
     if e.kind != .key, e.kind != .flags, islandRects.contains(where: { $0.contains(e.location) }) { lock.unlock(); return }
     guard let reason = Self.takeoverReason(e, releasing: releasing, cuePending: cueAction != nil) else { lock.unlock(); return }
     let hadCue = cueAction != nil
-    fenceOpen = false; takeoverLatched = true; cueAction = nil; cueSerial += 1; releasing = false
+    fenceOpen = false; takeoverLatched = true; cueAction = nil; cueSerial += 1; releasing = false; approvedAction = nil
     lock.unlock()
     if hadCue { capture.stop() }
+    backend.abortDial()
     notify("driver/takeover", ["reason": reason])
   }
 }

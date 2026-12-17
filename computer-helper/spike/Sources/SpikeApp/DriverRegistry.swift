@@ -12,7 +12,7 @@ final class DriverRegistry {
   private var lastEscape: TimeInterval?
   private var away = false
   private var live: LiveSession?
-  /// SWARM-STUB(h3,h4): the integrator points this at a backend built on LiveCapture/LiveObservation.
+  /// `Server.start` installs `LiveHelperBackend`; the default fails closed.
   var backendFactory: () -> LiveBackend = { LiveUnwiredBackend() }
   var captureFactory: () -> LiveCueCapturing = { LiveKeyCapture() }
 
