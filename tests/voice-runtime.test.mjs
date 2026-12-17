@@ -299,9 +299,12 @@ test("the Windows helper launch passes the CPU engine and a hidden console", asy
     assert.equal(seen.program, path.join(root, "1", "python", "python.exe"));
     const engine = seen.args.indexOf("--engine");
     assert.equal(seen.args[engine + 1], "cpu");
+    const parent = seen.args.indexOf("--parent-pid");
+    assert.equal(seen.args[parent + 1], String(process.pid));
     assert.equal(seen.options.windowsHide, true);
     assert.equal(seen.options.env.PYTHONNOUSERSITE, "1");
     assert.equal(seen.options.env.HOME, process.env.USERPROFILE);
+    assert.ok(seen.args.includes("--parent-pid"), "the helper watches our pid");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

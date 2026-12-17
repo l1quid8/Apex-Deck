@@ -6,6 +6,27 @@ from .endpoint import EndpointDetector
 from .pipeline import Pipeline
 from .made_up import STOCK_PHRASES, made_up, stock_phrase, words_of
 
+
+def _watch_parent(pid):
+    """Exit with the app. Windows helpers survive a crashed parent otherwise."""
+    import threading, time
+    def watch():
+        try:
+            if os.name == 'nt':
+                import ctypes
+                handle = ctypes.windll.kernel32.OpenProcess(0x00100000, False, pid)
+                if not handle:
+                    return
+                ctypes.windll.kernel32.WaitForSingleObject(handle, 0xFFFFFFFF)
+            else:
+                while os.getppid() == pid:
+                    time.sleep(1)
+        except Exception:
+            return
+        os._exit(0)
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def _voice_log(event, call_id='', generation=None, **fields):
     payload = {'ts': time.time(), 'type': 'voiceLog', 'event': event}
     if call_id:
@@ -63,6 +84,7 @@ async def run(args):
   from .engines_cpu import Engines
  else:
   from .engines import Engines
+ if getattr(args,'parent_pid',None):_watch_parent(args.parent_pid)
  token=os.read(args.token_fd,256).decode().strip();os.close(args.token_fd)
  if len(token)<32:raise ValueError('Missing runtime token')
  pool=concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -420,5 +442,5 @@ async def run(args):
   await asyncio.Future()
 
 if __name__=='__main__':
- p=argparse.ArgumentParser();p.add_argument('--engine',choices=['mlx','cpu'],default='mlx');p.add_argument('--port',type=int,default=0);p.add_argument('--token-fd',type=int,required=True);p.add_argument('--root',required=True);p.add_argument('--origin',action='append',default=[])
+ p=argparse.ArgumentParser();p.add_argument('--engine',choices=['mlx','cpu'],default='mlx');p.add_argument('--port',type=int,default=0);p.add_argument('--token-fd',type=int,required=True);p.add_argument('--root',required=True);p.add_argument('--origin',action='append',default=[]);p.add_argument('--parent-pid',type=int,default=None)
  asyncio.run(run(p.parse_args()))

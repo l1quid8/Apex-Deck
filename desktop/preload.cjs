@@ -52,18 +52,16 @@ try {
 
 contextBridge.exposeInMainWorld('apexDeck', {
   clipboard: { writeText: (text) => ipcRenderer.invoke('clipboard:write', text) },
-  ...(process.platform === 'win32' ? {} : {
-    voice: {
-      status: () => ipcRenderer.invoke('voice:status'),
-      install: () => ipcRenderer.invoke('voice:install'),
-      cancelInstall: () => ipcRenderer.invoke('voice:cancelInstall'),
-      start: () => ipcRenderer.invoke('voice:start'),
-      warm: () => ipcRenderer.invoke('voice:warm'),
-      stop: () => ipcRenderer.invoke('voice:stop'),
-      onProgress: (cb) => subscribe('voice:progress', cb),
-      onSuspend: (cb) => subscribe('voice:suspend', cb),
-    },
-  }),
+  voice: {
+    status: () => ipcRenderer.invoke('voice:status'),
+    install: () => ipcRenderer.invoke('voice:install'),
+    cancelInstall: () => ipcRenderer.invoke('voice:cancelInstall'),
+    start: () => ipcRenderer.invoke('voice:start'),
+    warm: () => ipcRenderer.invoke('voice:warm'),
+    stop: () => ipcRenderer.invoke('voice:stop'),
+    onProgress: (cb) => subscribe('voice:progress', cb),
+    onSuspend: (cb) => subscribe('voice:suspend', cb),
+  },
   generatedUI: {
     capability: () => ipcRenderer.invoke('generated-ui:capability'),
     run: (request) => ipcRenderer.invoke('generated-ui:run', request),
