@@ -1,0 +1,223 @@
+import Darwin
+import Foundation
+import os
+import Testing
+@testable import ApexDriverApp
+
+private let nonce = String(repeating: "a", count: 64)
+private typealias Failure = InstalledRuntime.Failure
+
+private struct Pair: Sendable {
+    let client: RuntimeSocket
+    let server: RuntimeSocket
+
+    init() throws {
+        var ends = [Int32](repeating: -1, count: 2)
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &ends) == 0 else { throw Failure.unavailable }
+        client = try RuntimeSocket(taking: ends[0])
+        server = try RuntimeSocket(taking: ends[1])
+    }
+
+    func answer(_ state: String, session: String = nonce, version: Int = 1) throws {
+        let reply = try JSONSerialization.data(withJSONObject: ["version": version, "state": state, "session": session] as [String: Any])
+        try server.sendLine(reply + [10])
+    }
+
+    func request() throws -> [String: Any] {
+        let data = try server.reply(timeout: .seconds(2))
+        return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+}
+
+private struct Fixture: Sendable {
+    let daemon: Pair
+    let helper: Pair
+    let client: RuntimeSession
+    let loss = DispatchSemaphore(value: 0)
+
+    init() throws {
+        let daemon = try Pair(), helper = try Pair(), lost = loss
+        self.daemon = daemon
+        self.helper = helper
+        client = RuntimeSession(connections: .init(
+            service: { daemon.client }, activate: { Issue.record("unexpected launch") }, helper: { helper.client }
+        ), onLoss: { lost.signal() })
+    }
+
+    func waitForLoss() async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { continuation.resume(returning: loss.wait(timeout: .now() + 1) == .success) }
+        }
+    }
+
+    func step(_ command: RuntimeSession.Command, _ op: String, _ state: String, seq: Int? = nil,
+              session: String = nonce, version: Int = 1) async throws {
+        let peer = Task.detached {
+            let message = try daemon.request()
+            #expect(message["version"] as? Int == 1)
+            #expect(message["op"] as? String == op)
+            #expect(message["seq"] as? Int == seq)
+            #expect(message["session"] as? String == (seq == nil ? nil : nonce))
+            if case .text(let value) = command { #expect(message["text"] as? String == value) }
+            else { #expect(message["text"] == nil) }
+            try daemon.answer(state, session: session, version: version)
+        }
+        try await client.perform(command)
+        try await peer.value
+    }
+}
+
+struct RuntimeSessionTests {
+    @Test func coldStartRetriesOnlyBeforeReservation() async throws {
+        let started = OSAllocatedUnfairLock(initialState: false)
+        let daemon = try Pair(), helper = try Pair()
+        let client = RuntimeSession(connections: .init(
+            service: {
+                guard started.withLock({ $0 }) else { throw Failure.unavailable }
+                return daemon.client
+            }, activate: {
+                started.withLock { value in
+                    #expect(!value)
+                    value = true
+                }
+            }, helper: { helper.client }
+        ), onLoss: {})
+        let responder = Task.detached {
+            let request = try daemon.request()
+            #expect(Set(request.keys) == ["op", "version"])
+            try daemon.answer("reserved")
+        }
+        try await client.perform(.reserve)
+        try await responder.value
+        daemon.server.interrupt()
+        await #expect(throws: (any Error).self) { try await client.perform(.consent) }
+        await #expect(throws: Failure.cancelled) { try await client.perform(.reserve) }
+    }
+
+    @Test func refusesConsentWithoutVerifiedStopChannel() async throws {
+        let daemon = try Pair()
+        let client = RuntimeSession(connections: .init(
+            service: { daemon.client }, activate: { Issue.record("unexpected launch") },
+            helper: { throw Failure.untrusted }
+        ), onLoss: {})
+        let responder = Task.detached {
+            _ = try daemon.request()
+            try daemon.answer("reserved")
+        }
+        await #expect(throws: Failure.untrusted) { try await client.perform(.reserve) }
+        try await responder.value
+        await #expect(throws: Failure.cancelled) { try await client.perform(.consent) }
+        #expect(throws: Failure.disconnected) { try daemon.server.reply(timeout: .milliseconds(100)) }
+    }
+
+    @Test func rejectsOversizedAndTrailingFrames() throws {
+        for line in [Data(repeating: 65, count: 4096) + [10], Data("{}\n{}\n".utf8)] {
+            let pair = try Pair()
+            try pair.server.sendLine(line)
+            #expect(throws: Failure.invalidReply) { try pair.client.reply(timeout: .seconds(1)) }
+        }
+    }
+
+    @Test func oneOwnerWithOrderedCommands() async throws {
+        let f = try Fixture()
+        try await f.step(.reserve, "reserve", "reserved")
+        try await f.step(.consent, "consent", "ready", seq: 1)
+        try await f.step(.pause, "pause", "paused", seq: 2)
+        try await f.step(.resume, "resume", "ready", seq: 3)
+        try await f.step(.mute, "mute", "ready", seq: 4)
+        try await f.step(.text("A little warmer"), "text", "ready", seq: 5)
+        try await f.step(.unmute, "unmute", "ready", seq: 6)
+        f.client.stop()
+        f.client.stop()
+        let stop = try f.helper.request()
+        #expect(stop["method"] as? String == "driver/stop")
+        #expect((stop["params"] as? [String: Any])?["session"] as? String == nonce)
+        #expect(!f.helper.server.hasPendingInput())
+        await #expect(throws: Failure.cancelled) { try await f.client.perform(.reserve) }
+    }
+
+    @Test func stopBypassesBlockedDaemon() async throws {
+        let f = try Fixture()
+        try await f.step(.reserve, "reserve", "reserved")
+        let pending = Task { try await f.client.perform(.consent) }
+        let read = Task.detached { try f.daemon.request()["op"] as? String }
+        let op = try await read.value
+        #expect(op == "consent")
+        f.client.stop()
+        let stop = try f.helper.server.reply(timeout: .milliseconds(250))
+        #expect(String(decoding: stop, as: UTF8.self).contains("driver"))
+        await #expect(throws: (any Error).self) { try await pending.value }
+    }
+
+    @Test(arguments: [true, false]) func idleDisconnectRevokes(daemon: Bool) async throws {
+        let f = try Fixture()
+        try await f.step(.reserve, "reserve", "reserved")
+        (daemon ? f.daemon : f.helper).server.interrupt()
+        #expect(await f.waitForLoss())
+        await #expect(throws: Failure.cancelled) { try await f.client.perform(.consent) }
+    }
+
+    @Test func noTextBeforeConsentOrAfterExpiry() async throws {
+        let f = try Fixture()
+        try await f.step(.reserve, "reserve", "reserved")
+        await #expect(throws: Failure.cancelled) { try await f.client.perform(.text("test")) }
+        let g = try Fixture()
+        try await g.step(.reserve, "reserve", "reserved")
+        await #expect(throws: Failure.invalidReply) {
+            try await g.step(.consent, "consent", "ready", seq: 1, session: String(repeating: "c", count: 64))
+        }
+        await #expect(throws: Failure.cancelled) { try await g.client.perform(.text("test")) }
+    }
+
+    @Test func rejectedReservations() async throws {
+        let a = try Fixture(), b = try Fixture(), c = try Fixture()
+        await #expect(throws: Failure.busy) { try await a.step(.reserve, "reserve", "busy") }
+        await #expect(throws: Failure.invalidReply) { try await b.step(.reserve, "reserve", "reserved", session: "thread") }
+        await #expect(throws: Failure.invalidReply) { try await c.step(.reserve, "reserve", "reserved", version: 2) }
+    }
+
+    @Test func sizeLimitIsInBytes() async throws {
+        let f = try Fixture()
+        try await f.step(.reserve, "reserve", "reserved")
+        try await f.step(.consent, "consent", "ready", seq: 1)
+        try await f.step(.text(String(repeating: "é", count: 512)), "text", "ready", seq: 2)
+        await #expect(throws: Failure.invalidReply) {
+            try await f.client.perform(.text(String(repeating: "é", count: 513)))
+        }
+    }
+
+    @Test func noLaunchForUntrustedPeer() async throws {
+        let client = RuntimeSession(connections: .init(
+            service: { throw Failure.untrusted }, activate: { Issue.record("restarted") },
+            helper: { Issue.record("connected"); throw Failure.unavailable }
+        ), onLoss: {})
+        await #expect(throws: Failure.untrusted) { try await client.perform(.reserve) }
+    }
+
+    @Test func wrongSignedPeer() throws {
+        let pair = try Pair()
+        for peer in [InstalledRuntime.Peer.service, .helper] {
+            #expect(throws: Failure.untrusted) { try InstalledRuntime.verify(pair.client.fd, as: peer) }
+        }
+    }
+
+    @Test func selectsOnlyExistingStoresWithoutFollowingMarkerLinks() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let desktop = home.appendingPathComponent("Library/Application Support/dev.apexdeck.app")
+        try fm.createDirectory(at: desktop, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: home) }
+        let marker = desktop.appendingPathComponent("shared-store-v1.json")
+        #expect(try InstalledRuntime.serviceSocket(home: home) == desktop.appendingPathComponent("driver.sock"))
+        #expect(!fm.fileExists(atPath: marker.path))
+        let fixture = Data(#"{"version":1,"store":"legacy-cli"}"#.utf8)
+        try fixture.write(to: marker)
+        #expect(throws: Failure.unavailable) { try InstalledRuntime.serviceSocket(home: home) }
+        try fm.createDirectory(at: home.appendingPathComponent(".apex"), withIntermediateDirectories: true)
+        #expect(try InstalledRuntime.serviceSocket(home: home) == home.appendingPathComponent(".apex/driver.sock"))
+        let source = home.appendingPathComponent("other")
+        try fm.moveItem(at: marker, to: source)
+        try fm.createSymbolicLink(at: marker, withDestinationURL: source)
+        #expect(throws: Failure.unavailable) { try InstalledRuntime.serviceSocket(home: home) }
+    }
+}

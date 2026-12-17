@@ -45,7 +45,7 @@ jobs:
             while IFS= read -r file; do
               echo "$file"
               case "$file" in
-                crates/*|computer-helper/*|shared/*|src/*|tests/*|voice-sidecar/*|scripts/*|Cargo.toml|Cargo.lock|.github/workflows/daemon.yml) rust=true ;;
+                apex-driver/*|crates/*|computer-helper/*|shared/*|src/*|tests/*|voice-sidecar/*|scripts/*|Cargo.toml|Cargo.lock|.github/workflows/daemon.yml) rust=true ;;
               esac
               case "$file" in
                 artifacts/*|screenshots/*) ;;
@@ -177,6 +177,9 @@ jobs:
       - name: Test macOS Computer Use helper TurnRegistry
         if: runner.os == 'macOS' && matrix.suite == 'host'
         run: swift test --package-path computer-helper/spike --filter 'TurnRegistryTests|testBrowserGrantBelongsToItsAgentAndThreadAndAReadApprovalNeverActs'
+      - name: Test ApexDriver preview with local fixtures
+        if: runner.os == 'macOS' && matrix.suite == 'host'
+        run: swift test --package-path apex-driver
       - if: matrix.suite == 'daemon'
         run: cargo test --locked -p apex-daemon --features remote
       - name: Test provenance platform boundary
