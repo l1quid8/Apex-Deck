@@ -27,11 +27,22 @@ struct IslandShortcut: Equatable, Sendable {
             && !(keyCode == UInt32(kVK_Return) && modifiers == UInt32(cmdKey))
     }
 
+    // macOS can include Fn on these keys even when Globe wasn't pressed.
+    // On ordinary keys Globe is a distinct shortcut, so preserve every flag.
+    private static let implicitFnKeys: Set<Int> = [
+        kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow,
+        kVK_Home, kVK_End, kVK_PageUp, kVK_PageDown, kVK_ForwardDelete, kVK_Help,
+        kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
+        kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20
+    ]
+
     func conflicts(with symbolicKeys: [[String: Any]]) -> Bool {
-        symbolicKeys.contains { entry in
-            entry[kHISymbolicHotKeyEnabled as String] as? Bool == true &&
-            entry[kHISymbolicHotKeyCode as String] as? UInt32 == keyCode &&
-            entry[kHISymbolicHotKeyModifiers as String] as? UInt32 == modifiers
+        let implicit = Self.implicitFnKeys.contains(Int(keyCode)) ? UInt32(kEventKeyModifierFnMask) : 0
+        return symbolicKeys.contains { entry in
+            guard entry[kHISymbolicHotKeyEnabled as String] as? Bool == true,
+                  entry[kHISymbolicHotKeyCode as String] as? UInt32 == keyCode,
+                  let flags = entry[kHISymbolicHotKeyModifiers as String] as? UInt32 else { return false }
+            return flags & ~implicit == modifiers
         }
     }
 

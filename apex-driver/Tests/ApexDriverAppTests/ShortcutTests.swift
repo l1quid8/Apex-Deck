@@ -72,6 +72,31 @@ struct ShortcutTests {
         #expect(!shortcut.conflicts(with: [entry]))
     }
 
+    @Test func symbolicShortcutsIgnoreOnlyImplicitFn() {
+        let control = UInt32(controlKey)
+        let fn = UInt32(kEventKeyModifierFnMask)
+        func conflicts(_ code: Int, _ flags: UInt32) -> Bool {
+            let shortcut = IslandShortcut(keyCode: UInt32(code), modifiers: control)
+            return shortcut.conflicts(with: [[
+                kHISymbolicHotKeyCode as String: shortcut.keyCode,
+                kHISymbolicHotKeyModifiers as String: flags,
+                kHISymbolicHotKeyEnabled as String: true
+            ]])
+        }
+
+        for code in [kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow,
+                     kVK_F1, kVK_F8, kVK_F12, kVK_F13, kVK_F20,
+                     kVK_Home, kVK_End, kVK_PageUp, kVK_PageDown, kVK_ForwardDelete, kVK_Help] {
+            #expect(conflicts(code, control | fn))
+            #expect(conflicts(code, control))
+            #expect(!conflicts(code, control | fn | UInt32(shiftKey)))
+        }
+        for code in [kVK_ANSI_F, kVK_ANSI_1, kVK_Space, kVK_Delete] {
+            #expect(!conflicts(code, control | fn))
+            #expect(conflicts(code, control))
+        }
+    }
+
     /// Opt in on a logged-in Mac. Never claim global shortcuts in unattended CI.
     @Test(.enabled(if: ProcessInfo.processInfo.environment["APEX_TEST_GLOBAL_SHORTCUTS"] == "1"))
     @MainActor func competingProcessCannotDisplaceExistingShortcut() throws {
