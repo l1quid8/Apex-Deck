@@ -1,0 +1,110 @@
+#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+import AppKit
+import Security
+import SpikeCore
+
+/// One control-only Preview owner. No turn token, writer lease or data socket.
+/// Count operations before routing, including queued work and browser replies.
+final class DriverRegistry {
+  private let gate = NSLock()
+  private var operations = 0
+  private var owner: (session: String, channel: Int32)?
+  private var lastEscape: TimeInterval?
+  private var away = false
+
+  func admitOperation() -> Bool {
+    gate.lock(); defer { gate.unlock() }
+    guard owner == nil else { return false }
+    operations += 1
+    return true
+  }
+
+  func finishOperation() {
+    gate.lock(); defer { gate.unlock() }
+    precondition(operations > 0)
+    operations -= 1
+  }
+
+  static func session(_ params: [String: Any]) -> String? {
+    guard params.count == 2, let version = params["version"] as? NSNumber,
+      CFGetTypeID(version) != CFBooleanGetTypeID(), version == 1,
+      let id = params["session"] as? String, id.utf8.count == 64,
+      id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+    return id
+  }
+
+  func reserve(_ session: String, channel: Int32, lifetime: TimeInterval = 120) -> Bool {
+    gate.lock(); defer { gate.unlock() }
+    guard !away, operations == 0, owner == nil else { return false }
+    // Darwin can block a Unix socket send despite MSG_DONTWAIT alone.
+    // Set O_NONBLOCK before publishing the descriptor to any Stop source.
+    let flags = fcntl(channel, F_GETFL)
+    guard flags >= 0, fcntl(channel, F_SETFL, flags | O_NONBLOCK) == 0 else { return false }
+    owner = (session, channel)
+    lastEscape = nil
+    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + lifetime) { [weak self] in
+      self?.stop(session)
+    }
+    return true
+  }
+
+  func setAway(_ value: Bool) {
+    gate.lock(); defer { gate.unlock() }
+    away = value
+    if value { endLocked() }
+  }
+
+  func escape(at now: TimeInterval) {
+    gate.lock(); defer { gate.unlock() }
+    guard owner != nil else { return }
+    if let lastEscape, now >= lastEscape, now - lastEscape < 0.4 { endLocked() }
+    else { lastEscape = now }
+  }
+
+  func stop(_ session: String? = nil) {
+    gate.lock(); defer { gate.unlock() }
+    if session == nil || owner?.session == session { endLocked() }
+  }
+
+  /// Called before the owner reader closes its descriptor. Never wait on the
+  /// server output lock, action queue, AX, or peer backpressure. EOF revokes
+  /// even when the best-effort notification cannot fit in the socket buffer.
+  private func endLocked() {
+    guard let current = owner else { return }
+    owner = nil
+    lastEscape = nil
+    let line = "{\"jsonrpc\":\"2.0\",\"method\":\"driver/ended\",\"params\":{\"session\":\"\(current.session)\"}}\n"
+    line.withCString { _ = Darwin.send(current.channel, $0, line.utf8.count, MSG_DONTWAIT) }
+    shutdown(current.channel, SHUT_RDWR)
+  }
+
+  /// The Driver app may only end a reservation. It never qualifies as the daemon.
+  static func authenticApp(_ socket: Int32) -> Bool {
+    var token = audit_token_t()
+    var size = socklen_t(MemoryLayout.size(ofValue: token))
+    guard getsockopt(socket, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &size) == 0,
+      size == MemoryLayout.size(ofValue: token), token.val.1 == geteuid() else { return false }
+    let attributes = [kSecGuestAttributeAudit: withUnsafeBytes(of: token) { Data($0) }]
+    let rule = """
+    anchor apple generic and identifier "dev.apexdeck.driver" and certificate leaf[subject.OU] = "75N5HW62JH" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[ApexDriverPreview] = "1"
+    """
+    var requirement: SecRequirement?
+    var code: SecCode?
+    var disk: SecStaticCode?
+    var raw: CFDictionary?
+    guard SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess, let requirement,
+      SecCodeCopyGuestWithAttributes(nil, attributes as CFDictionary, [], &code) == errSecSuccess, let code,
+      SecCodeCheckValidity(code, [], requirement) == errSecSuccess,
+      SecCodeCopyStaticCode(code, [], &disk) == errSecSuccess, let disk,
+      SecStaticCodeCheckValidity(disk, SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures), requirement) == errSecSuccess,
+      SecCodeCopySigningInformation(disk, SecCSFlags(rawValue: kSecCSSigningInformation), &raw) == errSecSuccess,
+      let info = raw as? [String: Any], let flags = info[kSecCodeInfoFlags as String] as? UInt32,
+      flags & 0x10004 == 0x10000,
+      let url = info[kSecCodeInfoMainExecutable as String] as? URL,
+      url.path == "/Applications/ApexDriver.app/Contents/MacOS/ApexDriverApp" else { return false }
+    let rights = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any] ?? [:]
+    return !["get-task-allow", "cs.disable-library-validation", "cs.allow-dyld-environment-variables",
+             "cs.allow-unsigned-executable-memory"].contains { rights["com.apple.security." + $0] as? Bool == true }
+  }
+}
+#endif

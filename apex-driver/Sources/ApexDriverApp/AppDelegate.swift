@@ -271,7 +271,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         consent = window
         window.title = "Start an ApexDriver preview?"
         let body = NSTextField(wrappingLabelWithString:
-            "This preview reserves the desktop for ApexDriver. Typed instructions go only to the local runtime. " +
+            "This local preview reserves the desktop for up to two minutes. Typed instructions stay on this Mac. " +
             "The microphone, screen capture and computer control stay off.")
         body.frame = NSRect(x: 20, y: 65, width: 360, height: 90)
         let start = NSButton(title: "Start Preview", target: self, action: #selector(consentGiven))

@@ -81,6 +81,7 @@ public enum Policy {
   /// Format checks only. The helper's own bundle is refused unless the turn has full access.
   public static func target(_ s: String, fullAccess: Bool = false) -> Bool {
     let lower = s.lowercased()
+    if lower == "dev.apexdeck.driver" { return false }
     if !fullAccess && (lower == "dev.apexdeck.unified-computer-use"
       || lower == "dev.apexdeck.unified-computer-use.nightly"
       || lower == "dev.apexdeck.unified-computer-use.dev") { return false }

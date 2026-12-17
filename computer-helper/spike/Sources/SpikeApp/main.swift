@@ -64,7 +64,13 @@ final class Delegate: NSObject, NSApplicationDelegate {
       NSApp.activate(ignoringOtherApps: true)
       guard alert.runModal() == .alertFirstButtonReturn else { return }
     }
+    #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+    if !AwayMode.shared.enabled { server.driver.setAway(true) }
+    #endif
     AwayMode.shared.enabled.toggle()
+    #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+    if !AwayMode.shared.enabled { server.driver.setAway(false) }
+    #endif
     awayItem.state = AwayMode.shared.enabled ? .on : .off
   }
   func application(_ sender: NSApplication, openFiles filenames: [String]) {}

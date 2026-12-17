@@ -179,7 +179,9 @@ jobs:
         run: swift test --package-path computer-helper/spike --filter 'TurnRegistryTests|testBrowserGrantBelongsToItsAgentAndThreadAndAReadApprovalNeverActs'
       - name: Test ApexDriver preview with local fixtures
         if: runner.os == 'macOS' && matrix.suite == 'host'
-        run: swift test --package-path apex-driver -Xswiftc -DAPEXDRIVER_PREVIEW
+        run: |
+          swift test --package-path apex-driver -Xswiftc -DAPEXDRIVER_PREVIEW
+          swift test --package-path computer-helper/spike -Xswiftc -DAPEXDRIVER_PREVIEW --filter 'DriverRegistryTests|TurnRegistryTests'
       - if: matrix.suite == 'daemon'
         run: cargo test --locked -p apex-daemon --features remote
       - name: Test provenance platform boundary

@@ -46,6 +46,9 @@ final class Server {
   let queue = DispatchQueue(label: "unified-computer.actions")
   let lease = ActionLease()
   let output = NSLock()
+  #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+  let driver = DriverRegistry()
+  #endif
   let activeLock = NSLock()
   var activeID: String?
   var activeState = ClientSession()
@@ -68,6 +71,9 @@ final class Server {
   func startIsolatedRun() -> Bool { false } // Session authority always comes from the signed daemon.
   /// `takeover` also holds new turns back until the away-mode lock is confirmed.
   func stopIsolatedRun(takeover: Bool = false) {
+    #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+    driver.stop()
+    #endif
     CursorOverlayIntegration.cleanupOnStop()
     activity.stopAll()
     lease.releaseAll()
@@ -84,6 +90,11 @@ final class Server {
   func start() {
     // Set before any connection is accepted, so every thread sees it.
     electron.isLive = { [unowned self] token in (try? self.turns.check(token)) != nil }
+    #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+    driver.setAway(AwayMode.shared.enabled)
+    activity.onEscape = { [weak self] in self?.driver.escape(at: ProcessInfo.processInfo.systemUptime) }
+    activity.onTapLoss = { [weak self] in self?.driver.stop() }
+    #endif
     activity.start()
     DispatchQueue.global().async { self.listen() }
   }
@@ -140,8 +151,15 @@ final class Server {
     let listener = activity.add(state.latch)
     var controlToken: String?
     let authenticated = TurnRegistry.authenticatedDaemon(client)
+    #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+    let stopOnly = !authenticated && DriverRegistry.authenticApp(client)
+    var reservation: String?
+    #endif
     var protocolStarted = false
     defer {
+      #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+      if let reservation { driver.stop(reservation) }
+      #endif
       if let token = controlToken { turns.end(token); electron.release(token); if lease.release(token) { activity.invalidateObservations() } }
       state.latch.stop()
       if let token = state.token { _ = lease.release(token) }
@@ -151,8 +169,32 @@ final class Server {
     }
     // Only the daemon sends frames as large as a screenshot.
     Wire.lines(fd: client, limit: authenticated ? Wire.screenshotResponseLineLimit : Wire.requestLineLimit) { data in
+      #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+      if let reservation { self.driver.stop(reservation); return }
+      #endif
       guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let method = object["method"] as? String else { return }
       let params = object["params"] as? [String: Any] ?? [:]
+      #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+      if stopOnly || method.hasPrefix("driver/") {
+        guard !protocolStarted, controlToken == nil, state.token == nil,
+          object["jsonrpc"] as? String == "2.0", object["id"] as? Int == 1,
+          let session = DriverRegistry.session(params) else { shutdown(client, SHUT_RDWR); return }
+        protocolStarted = true
+        if stopOnly, method == "driver/stop" {
+          self.driver.stop(session)
+          shutdown(client, SHUT_RDWR)
+          return
+        }
+        guard authenticated, method == "driver/reserve", Self.sessionAvailable() else {
+          shutdown(client, SHUT_RDWR); return
+        }
+        let held = self.driver.reserve(session, channel: client)
+        if held { reservation = session }
+        Wire.send(["jsonrpc": "2.0", "id": 1, "result": ["version": 1, "reserved": held] as [String: Any]], fd: client)
+        if !held { shutdown(client, SHUT_RDWR) }
+        return
+      }
+      #endif
       if method == "notifications/cancelled" { if let id = params["requestId"] { state.latch.cancel(String(describing: id)) }; return }
       if method == "unified/browser-result" {
         if authenticated, controlToken != nil, params["turnToken"] as? String == controlToken { self.browser.deliver(params) }
@@ -267,9 +309,24 @@ final class Server {
       guard method == "tools/call", controlToken == nil else { self.fail(id, "unsupported_method", client); return }
       let tool = params["name"] as? String ?? "", toolArguments = params["arguments"] as? [String: Any] ?? [:]
       self.activeLock.lock()
+      #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+      guard self.driver.admitOperation() else {
+        self.activeLock.unlock()
+        self.fail(id, "desktop_reserved", client)
+        return
+      }
+      #endif
       let brokered = BrowserBroker.routes(tool, toolArguments, active: state.usingBrowser)
       self.activeLock.unlock()
-      if brokered { DispatchQueue.global().async { self.browserCall(id, tool, toolArguments, state: state, client: client) }; return }
+      if brokered {
+        DispatchQueue.global().async {
+          #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+          defer { self.driver.finishOperation() }
+          #endif
+          self.browserCall(id, tool, toolArguments, state: state, client: client)
+        }
+        return
+      }
       let trace = self.traceSink.map { _ in ActionTrace(tool: tool) }
       trace?.mark(.request)
       // One action runs at a time. A second call waits briefly for its turn
@@ -285,9 +342,19 @@ final class Server {
         if !busy || ProcessInfo.processInfo.systemUptime >= until { break }
         Thread.sleep(forTimeInterval: 0.05)
       }
-      if busy { trace?.finish(.busy); self.queue.async { ActionTrace.span(trace, .reply) { self.fail(id, "action_busy", client) }; if let trace { self.traceSink?.write(trace) } }; return }
+      if busy {
+        #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+        self.driver.finishOperation()
+        #endif
+        trace?.finish(.busy)
+        self.queue.async { ActionTrace.span(trace, .reply) { self.fail(id, "action_busy", client) }; if let trace { self.traceSink?.write(trace) } }
+        return
+      }
       trace?.mark(.admitted)
       self.queue.async {
+        #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+        defer { self.driver.finishOperation() }
+        #endif
         trace?.mark(.queue)
         self.activeState = state
         self.activeTrace = trace
