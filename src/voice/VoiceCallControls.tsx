@@ -577,7 +577,7 @@ export function VoiceCallControls({ disabled = false, ...props }: Props & { disa
         <Popover anchor={wrap} className="voice-setup" label="Set up local voice" onClose={() => { if (!installing) void voiceController.end("setup closed"); }}>
           <div className="voice-pop-head">Set up local voice</div>
           <p>
-            Download local speech ({(download / 1e9).toFixed(2)} GB). Whisper listens and Kokoro speaks on this Mac; messages use your
+            Download local speech ({(download / 1e9).toFixed(2)} GB). Whisper listens and Kokoro speaks on this machine; messages use your
             agent’s existing provider. Allow about {((download * 3) / 1e9).toFixed(1)} GB of free disk space.
           </p>
           <div className="voice-pop-actions">
