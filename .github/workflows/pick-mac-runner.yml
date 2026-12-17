@@ -1,6 +1,6 @@
 # Picks where a macOS job runs: Wiseup2Riseup's Mac (self-hosted, label apex-mac) when its
 # runner is online, a GitHub-hosted macOS runner when it is off, asleep or disconnected.
-# Called by iphone-build.yml and nightly-macos.yml; pass the result to runs-on with fromJSON.
+# Called by iphone-build.yml, daemon.yml and nightly-macos.yml; pass the result to runs-on with fromJSON.
 #
 # GitHub only marks a runner offline after it misses heartbeats for a few minutes, so a Mac
 # that just dropped can still be picked once; the job then waits in its queue.
@@ -10,7 +10,7 @@
 # variable alone. `gh variable set MAC_RUNNER --body hosted` forces GitHub's runners whatever
 # the Mac is doing; `self-hosted` turns the Mac on.
 #
-# Pull requests from forks always get the hosted runner, so outside code never lands on the
+# Pull requests from forks and Dependabot always get the hosted runner, so outside code never lands on the
 # Mac through this file. A fork could still edit this file in its PR, so the repo also
 # requires approval before any outside contributor's workflow runs.
 name: pick-mac-runner
@@ -43,12 +43,16 @@ jobs:
           MODE: ${{ vars.MAC_RUNNER }}
           HOSTED: ${{ inputs.hosted }}
           FROM_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          ACTOR: ${{ github.actor }}
         run: |
           mac='["self-hosted","macOS","ARM64","apex-mac"]'
           hosted=$(jq -cn --arg l "$HOSTED" '$l')
           pick() { echo "runner=$1" >> "$GITHUB_OUTPUT"; echo "$2"; }
           if [ "$FROM_FORK" = true ]; then
             pick "$hosted" "Pull request from a fork: GitHub's runner."
+          elif [ "$ACTOR" = "dependabot[bot]" ]; then
+            # New dependency code (build scripts, proc macros) never runs on the Mac first.
+            pick "$hosted" "Dependabot update: GitHub's runner."
           elif [ "$MODE" != self-hosted ]; then
             pick "$hosted" "MAC_RUNNER is '${MODE:-unset}': GitHub's runner."
           elif [ -z "$GH_TOKEN" ]; then
