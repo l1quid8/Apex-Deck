@@ -3296,6 +3296,7 @@ export function App() {
       <div className={`body${reviewProject ? " project-review-open" : ""}${sidePanelFull && !chatShown ? " right-panel-expanded" : ""}${planStacked && !chatShown ? " plan-stacked" : ""}`} ref={bodyRef}>
         {railVisible && (
           <ProjectSidebar
+            onLauncherError={toast}
             search={backend ? <SearchDeck machines={searchMachines} portOf={searchPort} settings={settingMatches} onOpen={openSearchPlace} focusRequest={searchFocus}
               shortcut={/Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent) ? "⌘P" : "Ctrl+Shift+P"} /> : undefined}
             backend={backend}

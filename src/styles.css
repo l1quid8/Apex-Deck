@@ -3050,6 +3050,10 @@ div.ws-name:focus-visible { outline: 2px solid var(--accent); outline-offset: 1p
 .rail-controls { position: relative; margin-top: auto; display: flex; align-items: center; justify-content: flex-end; gap: 4px; padding: 8px 4px 0; }
 .rail-version { position: absolute; left: calc(50% - 52px); max-width: calc(100% - 80px); overflow: hidden; transform: translateX(-50%); color: var(--muted); font-size: 10px; line-height: 1; white-space: nowrap; text-overflow: ellipsis; }
 .rail-version span { margin-left: 3px; opacity: .72; }
+.rail-controls .apex-driver-launcher + .rail-version {
+  position: static; transform: none; flex: 1; min-width: 0; text-align: center;
+}
+.rail-controls:has(.apex-driver-launcher) button.icon { flex-shrink: 0; }
 .rail-controls button.icon { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; padding: 0; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--muted); box-shadow: none; }
 .rail-controls button.icon:hover:not(:disabled) { border-color: transparent; background: var(--panel-2); color: var(--text); }
 .rail-controls button.icon.active,

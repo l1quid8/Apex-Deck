@@ -46,6 +46,16 @@ struct IslandModel: Sendable {
     private(set) var cloudAudio = false
     private(set) var muted = false
     private(set) var draft = ""
+    var draftTooLong: Bool { draft.utf8.count > Self.maxDraft }
+    var canSubmitDraft: Bool {
+        phase == .typing && !draftTooLong && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    var acceptsTextRequest: Bool {
+        switch phase {
+        case .reserving, .consent, .consenting, .ready: return true
+        case .idle, .typing, .reviewing, .paused, .ended: return false
+        }
+    }
     private(set) var shelf: ShelfMessage?
     private(set) var pendingConfirm: ShelfMessage?
 
@@ -176,16 +186,16 @@ struct IslandModel: Sendable {
 
     mutating func updateDraft(_ value: String) {
         guard phase == .typing else { return }
-        guard value.utf8.count <= Self.maxDraft else { return }
+        // Keep the field and model in sync even on an oversized paste. Never
+        // submit the previous, shorter instruction in place of this edit.
         draft = value
         shelf = draftMessage()
     }
 
     /// Enter. Sends and retracts, keeping the field closed.
     mutating func submitDraft() -> [IslandEffect] {
-        guard phase == .typing else { return [] }
+        guard canSubmitDraft else { return [] }
         let words = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !words.isEmpty, words.utf8.count <= Self.maxDraft else { return [] }
         draft = ""
         phase = .ready
         shelf = nil
@@ -281,6 +291,6 @@ struct IslandModel: Sendable {
 
     private func draftMessage() -> ShelfMessage {
         let hint = muted ? "Type a correction · Mic muted" : "Type a correction"
-        return ShelfMessage(.text, draft.isEmpty ? hint : draft, cue: nil)
+        return ShelfMessage(.text, draftTooLong ? "Shorten the instruction" : hint)
     }
 }

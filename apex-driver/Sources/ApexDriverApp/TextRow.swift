@@ -22,7 +22,13 @@ struct TextRow: View {
                 .onSubmit { controller.submitDraft() }
                 .onExitCommand { controller.dismissText() }
                 .accessibilityLabel("Type a correction")
-            if !controller.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if controller.model.draftTooLong {
+                Text("Shorten to send")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(IslandView.cloud)
+                    .fixedSize()
+                    .accessibilityLabel("Instruction too long. Shorten it to send.")
+            } else if controller.model.canSubmitDraft {
                 Button(action: controller.submitDraft) {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 10, weight: .bold))
@@ -31,6 +37,7 @@ struct TextRow: View {
                         .background(.white, in: .circle)
                 }
                 .buttonStyle(.plain)
+                .disabled(controller.busy)
                 .accessibilityLabel("Send correction")
             }
         }

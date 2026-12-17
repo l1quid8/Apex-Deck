@@ -94,10 +94,14 @@ struct IslandModelTests {
     @Test func draftIsTrimmedBoundedAndSent() {
         var model = live()
         _ = model.openText()
-        model.updateDraft(String(repeating: "a", count: 2000))
-        #expect(model.draft.isEmpty)
-        model.updateDraft(String(repeating: "🌙", count: 257))
-        #expect(model.draft.isEmpty)
+        model.updateDraft("Earlier instruction")
+        for value in [String(repeating: "a", count: 2000), String(repeating: "🌙", count: 257)] {
+            model.updateDraft(value)
+            #expect(model.draft == value && model.draftTooLong)
+            #expect(!model.canSubmitDraft)
+            #expect(model.submitDraft().isEmpty)
+            #expect(model.canBecomeKey)
+        }
         model.updateDraft("   ")
         #expect(model.submitDraft().isEmpty)
         model.updateDraft("  a little higher  ")
@@ -105,6 +109,38 @@ struct IslandModelTests {
         #expect(model.draft.isEmpty)
         #expect(model.phase == .ready)
         #expect(!model.canBecomeKey)
+    }
+
+    @Test func shortcutNeverQueuesTypingAcrossPauseOrDismissal() {
+        var model = IslandModel()
+        _ = model.reveal()
+        #expect(model.acceptsTextRequest)
+        _ = model.reserved()
+        #expect(model.acceptsTextRequest)
+        _ = model.consentGiven()
+        #expect(model.acceptsTextRequest)
+        model.consentAccepted()
+        #expect(model.acceptsTextRequest)
+        _ = model.openText()
+        #expect(!model.acceptsTextRequest)
+        _ = model.dismissText()
+        _ = model.togglePause()
+        #expect(!model.acceptsTextRequest)
+        _ = model.stop()
+        #expect(!model.acceptsTextRequest)
+    }
+
+    @Test func oversizedPasteRemainsEditableAcrossEscape() {
+        var model = live()
+        _ = model.openText()
+        let limit = String(repeating: "🌙", count: 256)
+        model.updateDraft(limit + "!")
+        _ = model.dismissText()
+        _ = model.openText()
+        #expect(model.submitDraft().isEmpty)
+        model.updateDraft(limit)
+        #expect(model.canSubmitDraft)
+        #expect(model.submitDraft() == [.text(limit)])
     }
 
     @Test func escapeKeepsTheDraft() {

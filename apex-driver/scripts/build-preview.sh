@@ -13,6 +13,7 @@ cat > "$out/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>ApexDriverPreview</key><string>1</string>
   <key>CFBundleIdentifier</key><string>dev.apexdeck.driver</string>
   <key>CFBundleName</key><string>ApexDriver</string>
   <key>CFBundleExecutable</key><string>ApexDriverApp</string>

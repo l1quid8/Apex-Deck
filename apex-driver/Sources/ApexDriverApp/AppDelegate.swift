@@ -57,7 +57,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let twice = lastShortcut.map { now - $0 < .milliseconds(400) } ?? false
         lastShortcut = twice ? nil : now
         invoke()
-        if twice {
+        if twice && controller.model.acceptsTextRequest {
             textRequested = true
             openRequestedText()
         }
@@ -105,7 +105,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             consent?.close()
             consent = nil
         }
-        if controller.model.phase == .ended { textRequested = false }
+        if !controller.model.acceptsTextRequest { textRequested = false }
+        if controller.model.phase == .ended { lastShortcut = nil }
         syncEscape()
         if !controller.canBecomeKey, panel?.isKeyWindow == true {
             panel?.makeFirstResponder(nil)

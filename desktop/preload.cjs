@@ -51,6 +51,12 @@ try {
 }
 
 contextBridge.exposeInMainWorld('apexDeck', {
+  ...(process.platform === 'darwin' && process.isMainFrame ? {
+    apexDriver: {
+      available: () => ipcRenderer.invoke('apex-driver:available'),
+      reveal: (...args) => args.length ? Promise.resolve(false) : ipcRenderer.invoke('apex-driver:reveal'),
+    },
+  } : {}),
   clipboard: { writeText: (text) => ipcRenderer.invoke('clipboard:write', text) },
   voice: {
     status: () => ipcRenderer.invoke('voice:status'),

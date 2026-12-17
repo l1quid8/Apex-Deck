@@ -1,4 +1,5 @@
 import { channel } from './channel.mjs';
+import { installApexDriver } from './apexDriver.mjs';
 // Apex Deck's Electron main process: the windows, the app:// protocol that
 // serves the built UI, and a byte pipe between each window and apex-daemon.
 // A window speaks the protocol itself (src/daemon/client.ts); main only
@@ -438,6 +439,10 @@ ipcMain.on('apex:tauriStorage', (event) => {
 
 /** Every Deck window by BrowserWindow id: `{ win, host, browser, badge }`. */
 const windows = new Map();
+installApexDriver({
+  ipcMain, deckWindow, windows,
+  enabled: process.platform === 'darwin' && app.isPackaged && channel.name === 'stable' && !devUrl && !dataDir,
+});
 
 // Generated code lives in a dedicated host/session, never in the chat renderer.
 // Main admits only the independently verified runtime/policy registry tuple.
