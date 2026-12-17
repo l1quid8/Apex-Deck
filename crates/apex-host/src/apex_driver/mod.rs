@@ -329,5 +329,8 @@ async fn run(mut app: Channel, mut helper: Channel, mut state: Preview) -> Optio
     reply(&mut app, "ended", None).await
 }
 
+mod capabilities;
+mod voice_token;
+
 #[cfg(test)]
 mod tests;
