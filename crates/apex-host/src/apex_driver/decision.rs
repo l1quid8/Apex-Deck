@@ -1,0 +1,545 @@
+//! The decision loop: observe → one model proposal → (preview) sentence or
+//! (supervised) cue → approval → one act → receipt → next observation.
+//! Every await is followed by a planning-generation re-check; the session
+//! loop also aborts this task on any interrupt, so a stale task does nothing.
+use super::driver_rpc::{DriverRpc, RpcError};
+use super::protocol::{confirm_event, ended_event, phase_event, plain_label, shelf_event};
+use super::session::{random_hex, Cue, Goal, Shared, CUE_WINDOW};
+use serde_json::{json, Value};
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{timeout, timeout_at, Instant};
+
+/// Images stay off until a profile can say it may receive them (§3.2 asks for
+/// a per-profile image allowance that §3.7 does not define). Fail closed.
+pub(super) const ALLOW_IMAGE: bool = false;
+const MAX_STEPS: usize = 12;
+
+// The shared types, the adapter and the capability store are the real ones.
+pub(super) use apex_adapters::live_decision::{
+    decide as adapter_decide, Decision, DecisionConfig, DecisionError, DecisionRequest, Route, ADAPTER_VERSION,
+    SCHEMA_VERSION,
+};
+pub(super) use apex_adapters::live_qualify::{load_records, QualRecord};
+pub(super) use apex_core::computer_live::{
+    profile_id, AskReason, Direction, Observation, Proposal, Receipt, ReceiptStatus, StopReason, Target, Verb,
+    Withheld,
+};
+pub(crate) use super::capabilities::Capabilities;
+use super::voice_token::{self, Minted};
+
+/// The §3.2 projection as the helper sent it, parsed strictly. The helper
+/// stamps the view we asked for; any other view (or shape) is refused.
+pub(super) fn parse_observation(v: Value, view: u64) -> Option<Observation> {
+    serde_json::from_value::<Observation>(v).ok().filter(|o| o.view == view)
+}
+
+fn find_element<'a>(o: &'a Observation, target: &str) -> Option<&'a apex_core::computer_live::Element> {
+    o.elements.iter().find(|e| e.element_ref == target)
+}
+
+pub(super) fn has_ref(o: &Observation, target: &str) -> bool {
+    find_element(o, target).is_some()
+}
+
+pub(super) fn label(o: &Observation, target: &str) -> Option<String> {
+    plain_label(&find_element(o, target)?.label)
+}
+
+/// §3.1 wire form of the write verbs (the only ones sent to `driver/act`).
+fn act_json(p: &Proposal) -> Option<Value> {
+    let view = p.view;
+    Some(match &p.verb {
+        Verb::Click { target } => json!({"verb":"click","view":view,"ref":target}),
+        Verb::Scroll { target, direction, steps } => json!({"verb":"scroll","view":view,"ref":target,
+            "direction":match direction { Direction::Up => "up", Direction::Down => "down" },"steps":steps}),
+        Verb::ReplaceField { target, value } => json!({"verb":"replace_field","view":view,"ref":target,"value":value}),
+        _ => return None,
+    })
+}
+
+pub(super) type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The model call, behind a trait so tests never touch the network.
+pub(super) trait Decider: Send + Sync {
+    fn decide<'a>(
+        &'a self,
+        config: &'a DecisionConfig,
+        request: DecisionRequest,
+        cancel: watch::Receiver<bool>,
+    ) -> BoxFut<'a, Result<Decision, DecisionError>>;
+}
+
+struct AdapterDecider;
+impl Decider for AdapterDecider {
+    fn decide<'a>(
+        &'a self,
+        config: &'a DecisionConfig,
+        request: DecisionRequest,
+        cancel: watch::Receiver<bool>,
+    ) -> BoxFut<'a, Result<Decision, DecisionError>> {
+        Box::pin(adapter_decide(config, request, cancel))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Level {
+    Preview,
+    Supervised,
+}
+
+type CapsFn = Arc<dyn Fn() -> Capabilities + Send + Sync>;
+type ProfileFn = Arc<dyn Fn(Option<&str>) -> Option<(DecisionConfig, Level)> + Send + Sync>;
+type MintFn = Arc<dyn Fn(String) -> BoxFut<'static, Result<Minted, &'static str>> + Send + Sync>;
+
+/// Everything the loop consults outside the session: all injectable.
+#[derive(Clone)]
+pub(super) struct Deps {
+    pub decider: Arc<dyn Decider>,
+    pub caps: CapsFn,
+    pub profile: ProfileFn,
+    pub mint: MintFn,
+}
+
+impl Deps {
+    /// Nothing allowed, nothing qualified: the PR 1 shell behaviour.
+    pub(super) fn inert() -> Self {
+        Self {
+            decider: Arc::new(AdapterDecider),
+            caps: Arc::new(Capabilities::default),
+            profile: Arc::new(|_| None),
+            mint: Arc::new(|_| Box::pin(async { Err("unavailable") })),
+        }
+    }
+
+    pub(super) fn production(data: PathBuf) -> Self {
+        let caps_dir = data.clone();
+        let profile_dir = data;
+        Self {
+            decider: Arc::new(AdapterDecider),
+            caps: Arc::new(move || super::capabilities::current(&caps_dir)),
+            profile: Arc::new(move |id| {
+                let id = id?;
+                resolve_profile(&load_records(&profile_dir.join("driver-qualifications.json")), id)
+            }),
+            mint: Arc::new(|route| Box::pin(async move { voice_token::mint(&route).await })),
+        }
+    }
+}
+
+/// A profile must be recorded as `preview` or `supervised`; anything else
+/// (including no record at all) refuses with `unqualified`.
+pub(super) fn resolve_profile(records: &[QualRecord], id: &str) -> Option<(DecisionConfig, Level)> {
+    let record = records
+        .iter()
+        .find(|r| profile_id(&r.provider_id, &r.origin, &r.route, &r.model) == id)?;
+    // A record qualified against another adapter/schema version says nothing
+    // about this prompt and tool schema.
+    if record.adapter_version != ADAPTER_VERSION || record.schema_version != SCHEMA_VERSION {
+        return None;
+    }
+    let level = match record.level.as_str() {
+        "preview" => Level::Preview,
+        "supervised" => Level::Supervised,
+        _ => return None,
+    };
+    let route = match record.route.as_str() {
+        "chat_completions" => Route::ChatCompletions,
+        "responses" => Route::Responses,
+        _ => return None,
+    };
+    Some((
+        DecisionConfig {
+            base_url: record.base_url.clone(),
+            route,
+            model: record.model.clone(),
+            key_name: (!record.provider_id.is_empty()).then(|| record.provider_id.clone()),
+        },
+        level,
+    ))
+}
+
+/// The settings-opening `profiles` reply: only preview/supervised records.
+pub(super) fn list_profiles(path: &std::path::Path) -> Vec<Value> {
+    load_records(path)
+        .iter()
+        .filter(|r| matches!(r.level.as_str(), "preview" | "supervised"))
+        .filter(|r| r.adapter_version == ADAPTER_VERSION && r.schema_version == SCHEMA_VERSION)
+        .map(|r| json!({"id":profile_id(&r.provider_id,&r.origin,&r.route,&r.model),
+                        "name":r.model,"level":r.level}))
+        .collect()
+}
+
+pub(super) async fn mint_token(deps: &Deps, route: &str) -> Option<Minted> {
+    let caps = (deps.caps)();
+    if !caps.voice_cloud {
+        return None;
+    }
+    timeout(Duration::from_secs(10), (deps.mint)(route.to_string()))
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Send any pending cue-off to the helper (once). Safe to call repeatedly.
+pub(super) async fn ensure_cue_clear(rpc: &DriverRpc, core: &Shared) {
+    let id = core.lock().unwrap().cue_off.take();
+    if let Some(id) = id {
+        let _ = rpc.cue(&id, false).await;
+    }
+}
+
+pub(super) struct Run {
+    pub rpc: Arc<DriverRpc>,
+    pub core: Shared,
+    pub out: mpsc::UnboundedSender<Value>,
+    pub deps: Deps,
+    /// `Some(true)` once the helper bound a target, `Some(false)` if it refused.
+    pub target: watch::Receiver<Option<bool>>,
+}
+
+impl Run {
+    fn alive(&self, gen: u64) -> Option<()> {
+        (self.core.lock().unwrap().planning_generation == gen).then_some(())
+    }
+    fn emit(&self, value: Value) {
+        let _ = self.out.send(value);
+    }
+    /// Final sentence for this goal, then back to `ready`.
+    fn end(&self, gen: u64, kind: &str, text: &str) -> Option<()> {
+        self.alive(gen)?;
+        self.emit(shelf_event(kind, text));
+        self.emit(phase_event("ready"));
+        None
+    }
+}
+
+fn error_sentence(error: &DecisionError) -> Option<&'static str> {
+    Some(match error {
+        DecisionError::Cancelled => return None,
+        DecisionError::Proposal(_) => "I couldn't make sense of that answer — please try again",
+        DecisionError::NoKey => "No key is saved for this model yet",
+        DecisionError::Timeout => "The model took too long to answer",
+        DecisionError::Http(_) | DecisionError::Transport => "I couldn't reach the model",
+    })
+}
+
+fn withheld_sentence(reason: Withheld) -> &'static str {
+    match reason {
+        Withheld::ModalInserted => "Something popped up over that window, so I stopped",
+        Withheld::CaptureUnavailable => "I can't see that window right now",
+        Withheld::TargetGone => "That window went away",
+        Withheld::Occluded => "Something is covering that window",
+        Withheld::Incoherent => "The window changed while I was looking",
+    }
+}
+
+/// Runs one goal to its end. Returns when the goal is finished, stopped,
+/// interrupted or failed; shelf/phase events are emitted on the way.
+pub(super) async fn run_goal(run: Run, gen: u64, cancel: watch::Receiver<bool>) {
+    let _ = drive(&run, gen, cancel).await;
+}
+
+async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()> {
+    let mut last_receipt: Option<Receipt> = None;
+    for _ in 0..MAX_STEPS {
+        run.alive(gen)?;
+        run.emit(phase_event("thinking"));
+
+        let mut target = run.target.clone();
+        let bound = timeout(Duration::from_secs(10), target.wait_for(|t| t.is_some()))
+            .await
+            .ok()
+            .and_then(|r| r.ok().map(|v| *v == Some(true)))
+            .unwrap_or(false);
+        run.alive(gen)?;
+        if !bound {
+            return run.end(gen, "warn", "I couldn't find an app to work in");
+        }
+        ensure_cue_clear(&run.rpc, &run.core).await;
+        run.alive(gen)?;
+
+        let caps = (run.deps.caps)();
+        if !caps.decide {
+            return run.end(gen, "warn", "Model decisions are switched off");
+        }
+        let (profile, goal, rev) = {
+            let core = run.core.lock().unwrap();
+            (core.profile.clone(), core.goal.as_ref().map(|g| (g.text.clone(), g.handles.clone())), core.intent_revision)
+        };
+        let Some((config, level)) = (run.deps.profile)(profile.as_deref()) else {
+            return run.end(gen, "warn", "Choose a qualified model first");
+        };
+        let Some((goal_text, handles)) = goal else {
+            return run.end(gen, "steer", "Tell me what you'd like done");
+        };
+
+        let view = {
+            let mut core = run.core.lock().unwrap();
+            if core.planning_generation != gen {
+                return None;
+            }
+            let view = core.next_view;
+            core.next_view += 1;
+            view
+        };
+        let observed = run.rpc.observe(view, ALLOW_IMAGE).await;
+        run.alive(gen)?;
+        let Some(observation) = observed.ok().and_then(|v| parse_observation(v, view)) else {
+            return run.end(gen, "warn", "I lost sight of the window");
+        };
+        if let Some(reason) = observation.withheld {
+            return run.end(gen, "warn", withheld_sentence(reason));
+        }
+
+        let decided = run
+            .deps
+            .decider
+            .decide(
+                &config,
+                DecisionRequest {
+                    goal: goal_text,
+                    intent_revision: rev,
+                    last_receipt: last_receipt.take(),
+                    observation: observation.clone(),
+                    allow_image: ALLOW_IMAGE,
+                },
+                cancel.clone(),
+            )
+            .await;
+        run.alive(gen)?;
+        let proposal = match decided {
+            Ok(decision) => decision.proposal,
+            Err(error) => {
+                return match error_sentence(&error) {
+                    Some(text) => run.end(gen, "warn", text),
+                    None => None,
+                }
+            }
+        };
+        if proposal.view != view {
+            return run.end(gen, "warn", "The screen changed before I could act");
+        }
+
+        let (sentence, ask, value) = match &proposal.verb {
+            Verb::Inspect { .. } => continue,
+            Verb::Wait { seconds, .. } => {
+                tokio::time::sleep(Duration::from_secs(u64::from(*seconds).clamp(1, 10))).await;
+                run.alive(gen)?;
+                continue;
+            }
+            Verb::Point { target } => {
+                let text = match (match target { Target::Ref(t) => Some(t.as_str()), _ => None }).and_then(|t| label(&observation, t)) {
+                    Some(label) => format!("Pointing at “{label}”"),
+                    None => "Pointing at it on your screen".to_string(),
+                };
+                return run.end(gen, "status", &text);
+            }
+            Verb::Ask { reason, .. } => {
+                let text = match reason {
+                    AskReason::AmbiguousTarget => "I found more than one match — which one do you mean?",
+                    AskReason::TargetMissing => "I can't see what you're after — can you point me to it?",
+                    AskReason::NeedsValue => "What should I type?",
+                    AskReason::Other => "I need a little more from you",
+                };
+                return run.end(gen, "steer", text);
+            }
+            Verb::Finish { .. } => return run.end(gen, "status", "All done"),
+            Verb::Stop { reason } => {
+                let text = match reason {
+                    StopReason::GoalImpossible => "I don't think that can be done here",
+                    StopReason::Unsafe => "I stopped because that didn't look safe",
+                    StopReason::UserRequested => "Stopped",
+                    StopReason::Other => "I stopped here",
+                };
+                return run.end(gen, "status", text);
+            }
+            Verb::Click { target } => {
+                let who = label(&observation, target);
+                let ask = who.as_ref().map_or("Click that?".into(), |l| format!("Click “{l}”?"));
+                let doing = who.map_or("Clicking that".into(), |l| format!("Clicking “{l}”"));
+                (doing, ask, None)
+            }
+            Verb::Scroll { direction, .. } => {
+                let way = if *direction == Direction::Down { "down" } else { "up" };
+                (format!("Scrolling the list {way}"), format!("Scroll {way}?"), None)
+            }
+            Verb::ReplaceField { value, .. } => {
+                let literal = handles.get(value).filter(|v| {
+                    !v.contains(['\n', '\r']) && v.encode_utf16().count() <= 512
+                });
+                let Some(literal) = literal else {
+                    return run.end(gen, "warn", "I can't type that into a field");
+                };
+                ("Typing your note".into(), "Type your note?".into(), Some(literal.clone()))
+            }
+        };
+
+        // Write verbs only. Preview level (or supervised switched off) never acts.
+        let target = match &proposal.verb {
+            Verb::Click { target } | Verb::Scroll { target, .. } | Verb::ReplaceField { target, .. } => target,
+            _ => return None,
+        };
+        let supervised = (run.deps.caps)().supervised && level == Level::Supervised;
+        if !supervised {
+            return run.end(gen, "warn", "I can show you where, but clicking needs supervised mode");
+        }
+        if !has_ref(&observation, target) {
+            return run.end(gen, "warn", "I couldn't find that on screen");
+        }
+        if !run.core.lock().unwrap().budget_left() {
+            run.alive(gen)?;
+            run.emit(shelf_event("status", "That's my limit for this session"));
+            run.emit(ended_event("finished"));
+            return None;
+        }
+
+        let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref()).await?;
+        match receipt.status {
+            ReceiptStatus::Verified | ReceiptStatus::NotChecked => {}
+            ReceiptStatus::NoVisibleChange => {
+                run.emit(shelf_event("status", "That didn't seem to change anything"));
+            }
+            ReceiptStatus::Uncertain => return held(run, gen),
+            ReceiptStatus::Refused => return run.end(gen, "warn", "I wasn't able to do that"),
+            ReceiptStatus::Stale => return run.end(gen, "warn", "The screen moved on, so I didn't do it"),
+        }
+        last_receipt = Some(receipt);
+    }
+    run.end(gen, "steer", "I've taken a lot of steps — tell me what to do next")
+}
+
+/// Delivery may be partial: suspend, never retry.
+fn held(run: &Run, gen: u64) -> Option<()> {
+    run.alive(gen)?;
+    run.emit(shelf_event("warn", "I'm not sure that worked — paused"));
+    run.emit(phase_event("held"));
+    None
+}
+
+/// Cue → wait for the helper's key capture → fence open → act → receipt.
+/// `None` ends the goal (declined, expired, interrupted or already reported).
+async fn confirm_and_act(
+    run: &Run,
+    gen: u64,
+    view: u64,
+    proposal: &Proposal,
+    doing: &str,
+    ask: &str,
+    value: Option<&str>,
+) -> Option<Receipt> {
+    let action_id = random_hex(16)?;
+    let (answer, approval) = oneshot::channel();
+    let deadline = Instant::now() + CUE_WINDOW;
+    {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen || core.cue.is_some() {
+            return None;
+        }
+        core.cue = Some(Cue {
+            action_id: action_id.clone(),
+            deadline: deadline.into_std(),
+            answer: Some(answer),
+        });
+        core.cue_off = Some(action_id.clone());
+    }
+    let on = run.rpc.cue(&action_id, true).await;
+    run.alive(gen)?;
+    if on.is_err() {
+        run.end(gen, "warn", "I couldn't ask for your OK");
+        return None;
+    }
+    run.emit(confirm_event(&action_id, ask));
+
+    match timeout_at(deadline, approval).await {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => {
+            run.end(gen, "status", "Okay, I won't do that");
+            return None;
+        }
+        Ok(Err(_)) => return None, // invalidated; whoever took the cue reported it
+        Err(_) => {
+            let mut core = run.core.lock().unwrap();
+            if core.planning_generation == gen && core.cue.as_ref().is_some_and(|c| c.action_id == action_id) {
+                core.cue = None;
+                drop(core);
+                run.emit(super::protocol::confirm_cleared(&action_id, "expired"));
+                run.end(gen, "status", "Nothing was changed — ask again whenever you're ready");
+            }
+            return None;
+        }
+    }
+    run.alive(gen)?;
+    let (rev, session) = {
+        let mut core = run.core.lock().unwrap();
+        core.acting = true;
+        (core.intent_revision, core.session.clone())
+    };
+    run.emit(phase_event("acting"));
+    run.emit(shelf_event("status", doing));
+
+    let opened = run.rpc.fence(true, gen).await;
+    if run.alive(gen).is_none() {
+        return None;
+    }
+    if opened.is_err() {
+        let _ = run.rpc.fence(false, gen).await;
+        run.end(gen, "warn", "I couldn't start that");
+        return None;
+    }
+    let binding = json!({"owner":{"kind":"driver_session","session":session},
+        "planning_generation":gen,"intent_revision":rev,"view":view,"action_id":action_id});
+    let result = run.rpc.act(binding, act_json(proposal)?, value).await;
+    let receipt = match &result {
+        Ok(v) => serde_json::from_value::<Receipt>(v.clone())
+            .ok()
+            .filter(|r| r.action_id == action_id && r.view == view && r.effects <= 1),
+        _ => None,
+    };
+    {
+        // The effect happened even if the person interrupted meanwhile.
+        let mut core = run.core.lock().unwrap();
+        if let Some(r) = &receipt {
+            core.effects += u32::from(r.effects);
+        }
+        if core.planning_generation == gen {
+            core.acting = false;
+        }
+    }
+    run.alive(gen)?;
+    match (result, receipt) {
+        (_, Some(receipt)) => Some(receipt),
+        // A reply that is not ours (stale / foreign receipt) must never lead to another act.
+        (Ok(_), None) => {
+            run.end(gen, "warn", "That didn't go through, so I stopped");
+            None
+        }
+        (Err(RpcError::Timeout), _) => {
+            held(run, gen);
+            None
+        }
+        (Err(RpcError::Closed), _) => None,
+        (Err(RpcError::Refused(_)), _) => {
+            run.end(gen, "warn", "I wasn't able to do that");
+            None
+        }
+    }
+}
+
+pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) {
+    let (clean, values) = super::protocol::extract_literals(text);
+    let handles = values
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("v{}", i + 1), v))
+        .collect();
+    let mut core = core.lock().unwrap();
+    core.goal = Some(Goal { text: clean, handles });
+    core.intent_revision += 1;
+    // The caller has already interrupted; this is the generation to run under.
+    (core.planning_generation, watch::channel(false).0)
+}
