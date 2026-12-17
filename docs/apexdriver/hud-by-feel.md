@@ -14,7 +14,7 @@ PR 1 is the shell only. Nothing in it is draggable.
 |---|---|
 | Idle | Nothing on screen. No stub, chevron or Start button. Option+Space, the menu bar item, the Dock or the Deck launcher reveals it. |
 | Wings, 32 pt | On a notched display, two wings flank the camera inside the menu bar. Read `NSScreen.auxiliaryTopLeftArea` and `auxiliaryTopRightArea` for the real camera gap. Keep each wing narrow (about 125 pt to start) so app menus and menu extras stay visible. Left wing: mic waveform (click to mute), target app name. Right wing: keyboard, Pause, Stop. |
-| External display | When `safeAreaInsets.top == 0`, do not fake a notch. Draw the same view as a detached top-center pill about 8 pt below the top edge, with a hairline border. Same view, one geometry branch. |
+| External display | When `safeAreaInsets.top == 0`, do not fake a notch. Draw the same view as a detached top-center pill about 8 pt below the bottom of the menu bar (`visibleFrame.maxY`), or 8 pt below the top edge when the menu bar is hidden, with a hairline border. Same view, one geometry branch. |
 | Shelf, one row | An optional row of about 36–40 pt drops below the wings, then retracts back to 32 pt. It carries one thing at a time: a status sentence, a steering echo, a warning, a confirm cue, or the text field. |
 | Words, not readouts | The shelf always uses plain sentences. Write "Moved the title a little higher", not `Y 175 px`. Do not show coordinates, pixel values, IDs, or other code-style output. |
 | Text entry | The keyboard icon or Option+Space twice opens a borderless one-line field in the shelf. Enter sends and retracts. Esc retracts and keeps the draft. |
@@ -26,13 +26,13 @@ PR 1 is the shell only. Nothing in it is draggable.
 
 The shelf is an alert and information layer. It never shows Allow or Deny buttons.
 
-When a single action needs review, the shelf shows one line with a key cue, for example `Click "Export CSV" in Safari · ⌘↵ · Esc`. ⌘↵ approves once. Esc declines. This keeps V17: voice can stop, redirect or decline, but it cannot approve. Any change to V17 would need Tyler's explicit decision first.
+When a single action needs review, the shelf shows one line with a key cue, for example `Click "Export CSV" in Safari · ⌘↵ · Esc`. ⌘↵ approves once. Esc declines. While the cue is pending, ApexDriver captures and consumes exactly those two keys through the same session-scoped key capture that already handles Double Escape. They never reach the target app, where ⌘↵ often sends or submits. The Island does not become key for this, because taking focus can close the very popover the action is about. Capture ends the moment review ends, and every other key passes through untouched. This keeps V17: voice can stop, redirect or decline, but it cannot approve. Any change to V17 would need Tyler's explicit decision first.
 
 The one-time session consent stays on the native consent sheet at session start, never in the Island. In Bounded mode (§10.B), routine in-scope actions skip per-action review, so the shelf stays informational.
 
 ### Focus
 
-Build the Island as a nonactivating `NSPanel` at status-bar level. Exclude it from screen capture and helper targeting. It cannot become key during voice or working mode, so clicking Mute, Pause or Stop never takes focus from the target app or closes its popovers. It becomes key only when the user opens text entry. Dispatch is suspended while typing, and on Enter or Esc it gives key focus back to the target before anything acts.
+Build the Island as a nonactivating `NSPanel` at status-bar level. Exclude it from screen capture and helper targeting. It cannot become key during voice or working mode, so clicking Mute, Pause or Stop never takes focus from the target app or closes its popovers. It becomes key only when the user opens text entry. The confirm cue does not make it key; see the key capture rule above. Dispatch is suspended while typing, and on Enter or Esc it gives key focus back to the target before anything acts.
 
 ### Shelf message contract
 
@@ -58,7 +58,7 @@ A word becomes draggable only when ApexDriver has a real, reversible dial behind
 | Check during the drag | Read back `AXValue` on the pinned element only. Run full visual verification after release. If the element reference goes stale, abort the drag at once. |
 | One control only | A drag can only write the value of the one bound control. It can never click or retarget anything else. It stays inside the session's limits. |
 | Takeover exemption | A drag that starts inside the Island's panel is not physical takeover. The exemption ends when the drag ends. Pointer movement over the target app is takeover again right away. |
-| See the original | Hold the app name in the Island, or hold Option, to flip the dial to the value it had when the drag started. Show a clear `Original` cue while held. Only offer this if no other edit has landed since that value was captured. Never bind it to holding the target window, because that input belongs to the app. |
+| See the original | Hold the app name in the Island, or hold Option, to flip the dial to the value it had when the drag started. Show a clear `Original` cue while held. Only offer this if no other edit has landed since that value was captured. Option peek works only while the user is inspecting or scrubbing a bound dial, or the session is paused. During active autonomous driving, Option is an unexpected physical key and counts as takeover under §06. Never bind it to holding the target window, because that input belongs to the app. |
 | Voice nudges first | "A little higher… more… there" can work before drag scrubbing, using small bounded steps and the local "there" stop. This gives the By Feel experience in apps without a clean slider. |
 
 Start with one app that exposes clean controls. Add others one at a time.
@@ -70,7 +70,7 @@ Start with one app that exposes clean controls. Add others one at a time.
 
 ## Verification hooks
 
-- V04 covers the Island instead of a draggable panel: wings and shelf never steal focus or consume synthetic clicks, text entry is the only key-taking state, and the external-display pill behaves the same.
+- V04 covers the Island instead of a draggable panel: wings and shelf never steal focus or consume synthetic clicks, text entry is the only state where the Island becomes key, ⌘↵ and Esc during a confirm cue are consumed and never reach the target, and the external-display pill behaves the same.
 - PR 1 adds a copy check: no shelf message in any fixture state contains a pixel value, coordinate or raw identifier.
 - V17 is unchanged. The confirm cue accepts ⌘↵ only, never voice.
 
