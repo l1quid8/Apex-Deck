@@ -110,18 +110,21 @@ public enum ActionCheck {
     // pixel-only change must hold in two samples at least 150 ms apart, so the first sample alone
     // can never say "changed". Only "nothing changed yet" is worth waiting out.
     var persistence = ChangeEvidence.Persistence()
-    var sampledAt = now()
+    // One clock read per sample at most: the same reading stamps a pixel hit and ends the budget check.
+    var stamp: Double?
+    func clock() -> Double { if let stamp { return stamp }; let t = now(); stamp = t; return t }
     func sample() -> Bool? {  // nil: undecided, keep waiting
       if axChanged(before, after) { return true }
       guard let a = before.pixels, let b = after.pixels else { return false }  // can't tell: stop waiting
-      persistence.add(hit: ChangeEvidence.pixelsDiffer(a, b, mask: ambient), at: sampledAt)
+      let hit = ChangeEvidence.pixelsDiffer(a, b, mask: ambient)
+      persistence.add(hit: hit, at: hit ? clock() : 0)
       return persistence.confirmed ? true : nil
     }
     var verdict = sample()
-    while verdict == nil, now() < until {
+    while verdict == nil, clock() < until {
       wait(0.2)
       after = observe()
-      sampledAt = now()
+      stamp = nil
       if strayFront == nil, stray(after) { strayFront = after }
       verdict = sample()
     }
