@@ -277,28 +277,3 @@ final class CloudVoiceRoute: VoiceRoute, @unchecked Sendable {
         if failed { cb?(.routeLost(reason: "provider_error")) }
     }
 }
-
-// MARK: - SWARM-STUB(a1): C4 types, §3.5 verbatim. Delete when a1's VoiceTypes.swift merges.
-struct AudioFrame: Sendable { let epoch: UInt64; let seq: UInt64; let hostTime: UInt64; let samples: [Float] }
-enum VoiceEvent: Sendable, Equatable {
-    case onset(epoch: UInt64, utterance: UInt64)
-    case partial(text: String, epoch: UInt64, utterance: UInt64)
-    case final(text: String, epoch: UInt64, utterance: UInt64)
-    case end(epoch: UInt64, utterance: UInt64)
-    case hardStop(epoch: UInt64)
-    case routeLost(reason: String)
-}
-protocol VoiceRoute: AnyObject, Sendable {
-    var isCloud: Bool { get }
-    func start(onEvent: @escaping @Sendable (VoiceEvent) -> Void) throws
-    func accept(_ frame: AudioFrame)
-    func resetUtterance(epoch: UInt64)
-    func stop()
-}
-
-// MARK: - SWARM-STUB(a2): frozen shape of VoiceActivity. Delete when a2's VoiceActivity.swift merges.
-struct VoiceActivity: Sendable {
-    enum Event: Equatable, Sendable { case onset(utterance: UInt64), end(utterance: UInt64) }
-    init() {}
-    mutating func process(_ frame: AudioFrame) -> [VoiceActivity.Event] { [] }
-}

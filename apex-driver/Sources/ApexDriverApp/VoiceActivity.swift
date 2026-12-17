@@ -4,7 +4,7 @@ import Foundation
 /// clock, no audio APIs. Utterance IDs restart at 1 whenever the gate's epoch
 /// changes, and an utterance cut off by an epoch change is dropped silently
 /// (its end would carry a stale epoch anyway).
-struct VoiceActivity {
+struct VoiceActivity: Sendable {
     enum Event: Equatable { case onset(utterance: UInt64), end(utterance: UInt64) }
 
     static let onsetFrames = 3          // ≈ 96 ms of voiced frames

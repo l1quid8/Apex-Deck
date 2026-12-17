@@ -1,16 +1,5 @@
 import Foundation
 
-// SWARM-STUB(a1): verbatim copy of the §3.5 `VoiceEvent`; a1's VoiceTypes.swift owns it.
-// The integrator deletes this declaration when a1 merges.
-enum VoiceEvent: Sendable, Equatable {
-    case onset(epoch: UInt64, utterance: UInt64)
-    case partial(text: String, epoch: UInt64, utterance: UInt64)
-    case final(text: String, epoch: UInt64, utterance: UInt64)
-    case end(epoch: UInt64, utterance: UInt64)
-    case hardStop(epoch: UInt64)
-    case routeLost(reason: String)
-}
-
 enum GoalSource: String, Sendable, Equatable { case typed, speech }
 
 /// What the Island should look like. Mirrors the C3 `phase` event plus `idle`.
