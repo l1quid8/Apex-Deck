@@ -46,7 +46,7 @@ Changes beyond the stub removal:
 - `LiveBackend.revalidate` gained `exempt: [CGRect]`. `abortDial()` and `close()` were added (default no-ops).
 - `Package.swift`: `exclude: ["Fixtures"]` on `SpikeCoreTests`, which silences the unhandled-file warning for h5's fixture copy. No new dependencies.
 - `LiveFixture/scripts/run.sh` now wraps the binary in an ad-hoc-signed `.app` (bundle ID `test.apexdriver.livefixture`). A bare SwiftPM binary has no bundle ID, so `driver/target` would always refuse it. `bash -n` passes; it has not been run.
-- Tests: `LiveSessionTests` updated for the new backend signature and the approval flow, plus 10 new tests. New `LiveHelperBackendTests` has 5 tests (target choice, refusals, fail-closed before bind).
+- Tests: `LiveSessionTests` updated for the new backend signature and the approval flow, plus 9 new tests. New `LiveHelperBackendTests` has 5 tests (target choice, refusals, fail-closed before bind).
 
 ## Deviations kept and why
 - **h6 §3.3 cue: a bare ⌘ `flagsChanged` is not a takeover while a cue is pending or an approval is releasing.** Kept. ⌘↵ cannot be pressed without ⌘ arriving first, so the literal rule would make every approval a takeover.
