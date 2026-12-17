@@ -68,6 +68,13 @@ private struct Fixture: Sendable {
 }
 
 struct RuntimeSessionTests {
+    @Test func helperAlreadyClosedAtReserveDoesNotPublishAnIdleLoss() async throws {
+        let f = try Fixture()
+        f.helper.server.interrupt()
+        await #expect(throws: Failure.disconnected) { try await f.step(.reserve, "reserve", "reserved") }
+        #expect(await !f.waitForLoss(timeout: .now() + 0.05))
+    }
+
     @Test func stopDuringInitialLookupSkipsActivation() async throws {
         let (started, signal) = AsyncStream<Void>.makeStream()
         let release = DispatchSemaphore(value: 0)
@@ -304,5 +311,128 @@ struct RuntimeSessionTests {
         try fm.moveItem(at: marker, to: source)
         try fm.createSymbolicLink(at: marker, withDestinationURL: source)
         #expect(throws: Failure.unavailable) { try InstalledRuntime.serviceSocket(home: home) }
+    }
+}
+
+/// Exercise the shell through the wire protocol, including asynchronous loss
+/// while no button is pressed. Nothing here connects to the installed runtime.
+@MainActor
+struct IslandControllerTests {
+    private func waitUntil(_ ready: () -> Bool) async throws {
+        let end = ContinuousClock.now + .seconds(2)
+        while !ready() {
+            guard ContinuousClock.now < end else { throw Failure.disconnected }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
+    private func reserve() async throws -> (IslandController, Pair, Pair) {
+        let daemon = try Pair(), helper = try Pair()
+        let ui = IslandController(connections: .init(service: { daemon.client }, activate: {
+            Issue.record("unexpected launch")
+        }, helper: { helper.client }))
+        var prompts = 0
+        ui.onNeedsConsent = { prompts += 1 }
+        ui.reveal()
+        ui.reveal()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "reserve")
+        #expect(prompts == 0)
+        try daemon.answer("reserved")
+        try await waitUntil { ui.model.phase == .consent }
+        #expect(prompts == 1)
+        #expect(!ui.isLive)
+        #expect(!daemon.server.hasPendingInput())
+        return (ui, daemon, helper)
+    }
+
+    @Test func declineReleasesBeforeReturning() async throws {
+        let (ui, daemon, helper) = try await reserve()
+        ui.consentDeclined()
+        #expect(!ui.model.isVisible)
+        #expect(helper.server.hasPendingInput())
+        #expect(try helper.request()["method"] as? String == "driver/stop")
+        #expect(daemon.server.hasPendingInput())
+    }
+
+    @Test func lossDuringConsentCannotBeAcceptedLater() async throws {
+        let (ui, daemon, helper) = try await reserve()
+        helper.server.interrupt()
+        try await waitUntil { ui.model.phase == .ended }
+        ui.consentGiven()
+        #expect(!ui.isLive)
+        #expect(ui.shelf?.kind == .warn)
+        #expect(throws: Failure.disconnected) { try daemon.server.reply(timeout: .milliseconds(100)) }
+    }
+
+    @Test func stopInterruptsPendingConsent() async throws {
+        let (ui, daemon, helper) = try await reserve()
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "consent")
+        #expect(!ui.isLive)
+        ui.stop()
+        #expect(helper.server.hasPendingInput())
+        #expect(try helper.request()["method"] as? String == "driver/stop")
+        await Task.yield()
+        #expect(!ui.model.isVisible)
+    }
+
+    @Test func typingMutePauseAndDoubleEscape() async throws {
+        let (ui, daemon, helper) = try await reserve()
+        func accept(_ op: String, _ state: String, seq: Int) async throws {
+            try await waitUntil { daemon.server.hasPendingInput() }
+            let request = try daemon.request()
+            #expect(request["op"] as? String == op)
+            #expect(request["seq"] as? Int == seq)
+            if op == "text" { #expect(request["text"] as? String == "A little warmer") }
+            try daemon.answer(state)
+            try await waitUntil { !ui.busy }
+        }
+        ui.consentGiven()
+        try await accept("consent", "ready", seq: 1)
+        ui.toggleMute()
+        try await accept("mute", "ready", seq: 2)
+        ui.togglePause()
+        ui.togglePause()
+        try await accept("pause", "paused", seq: 3)
+        ui.openText()
+        #expect(ui.paused && !ui.canBecomeKey)
+        ui.togglePause()
+        try await accept("resume", "ready", seq: 4)
+        ui.openText()
+        ui.updateDraft("A little warmer")
+        let start = ContinuousClock.now
+        #expect(ui.escapePressed(at: start))
+        #expect(!ui.canBecomeKey && ui.draft == "A little warmer")
+        ui.openText()
+        ui.submitDraft()
+        #expect(!ui.canBecomeKey && ui.shelf == nil)
+        try await accept("text", "ready", seq: 5)
+        #expect(ui.muted)
+        ui.escapePressed(at: start + .seconds(1))
+        #expect(ui.isLive)
+        ui.escapePressed(at: start + .milliseconds(1250))
+        #expect(!ui.model.isVisible)
+        #expect(try helper.request()["method"] as? String == "driver/stop")
+    }
+
+    @Test func busyAllowsExplicitRetry() async throws {
+        let first = try Pair(), second = try Pair()
+        let retry = OSAllocatedUnfairLock(initialState: false)
+        let ui = IslandController(connections: .init(service: {
+            retry.withLock { $0 ? second.client : first.client }
+        }, activate: { Issue.record("unexpected launch") }, helper: { throw Failure.untrusted }))
+        ui.reveal()
+        try await waitUntil { first.server.hasPendingInput() }
+        _ = try first.request()
+        try first.answer("busy")
+        try await waitUntil { ui.model.phase == .ended }
+        #expect(ui.shelf?.words.contains("busy") == true)
+        retry.withLock { $0 = true }
+        ui.reveal()
+        try await waitUntil { second.server.hasPendingInput() }
+        #expect(try second.request()["op"] as? String == "reserve")
+        ui.stop()
     }
 }

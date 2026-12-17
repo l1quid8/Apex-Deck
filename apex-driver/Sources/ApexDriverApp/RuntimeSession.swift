@@ -187,10 +187,6 @@ final class RuntimeSession: @unchecked Sendable {
             try gate.withLock {
                 guard !stopped else { throw Failure.cancelled }
                 fence = (helper, stopFrame)
-                // Only the daemon sends replies. Serialize its monitor with reply reads.
-                // The Stop channel must revoke even when a daemon read is stalled.
-                watch(socket, on: queue)
-                watch(helper, on: .global(qos: .userInitiated))
             }
             session = id
         } else if let id = reply.session, id != session {
@@ -199,6 +195,12 @@ final class RuntimeSession: @unchecked Sendable {
         try gate.withLock {
             guard !stopped, let fence, !socket.hasPendingInput(), !fence.socket.hasPendingInput()
             else { throw Failure.disconnected }
+            if expected == .reserved {
+                // Only the daemon sends replies. Serialize its monitor with reply reads.
+                // The Stop channel must revoke even when a daemon read is stalled.
+                watch(socket, on: queue)
+                watch(fence.socket, on: .global(qos: .userInitiated))
+            }
             state = expected
         }
     }

@@ -1,0 +1,146 @@
+import AppKit
+import Carbon.HIToolbox
+
+/// One global shortcut. Option+Space by default; the user can pick another.
+/// Nothing here changes a system shortcut, it only reports what is taken.
+struct IslandShortcut: Equatable, Sendable {
+    static let standard = IslandShortcut(keyCode: UInt32(kVK_Space),
+                                         modifiers: UInt32(optionKey))
+
+    let keyCode: UInt32
+    let modifiers: UInt32
+
+    /// Only Option, Command, Control and Shift count.
+    static let allowed: UInt32 = UInt32(cmdKey | optionKey | controlKey | shiftKey)
+
+    var isUsable: Bool {
+        keyCode <= UInt32(kVK_ANSI_KeypadClear) && keyCode != UInt32(kVK_Escape)
+            && modifiers & ~Self.allowed == 0 && modifiers & UInt32(cmdKey | optionKey | controlKey) != 0
+            && !(keyCode == UInt32(kVK_Return) && modifiers == UInt32(cmdKey))
+    }
+
+    var label: String {
+        var text = ""
+        if modifiers & UInt32(controlKey) != 0 { text += "⌃" }
+        if modifiers & UInt32(optionKey) != 0 { text += "⌥" }
+        if modifiers & UInt32(shiftKey) != 0 { text += "⇧" }
+        if modifiers & UInt32(cmdKey) != 0 { text += "⌘" }
+        return text + Self.name(keyCode)
+    }
+
+    /// Recognised from a key event. Returns nil for modifier-only or unknown keys.
+    static func from(_ event: NSEvent) -> IslandShortcut? {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        var modifiers: UInt32 = 0
+        if flags.contains(.control) { modifiers |= UInt32(controlKey) }
+        if flags.contains(.option) { modifiers |= UInt32(optionKey) }
+        if flags.contains(.shift) { modifiers |= UInt32(shiftKey) }
+        if flags.contains(.command) { modifiers |= UInt32(cmdKey) }
+        let shortcut = IslandShortcut(keyCode: UInt32(event.keyCode), modifiers: modifiers)
+        return shortcut.isUsable ? shortcut : nil
+    }
+
+    private static func name(_ code: UInt32) -> String {
+        switch Int(code) {
+        case kVK_Space: return "Space"
+        case kVK_Return: return "Return"
+        case kVK_Tab: return "Tab"
+        case kVK_Escape: return "Esc"
+        case kVK_Delete: return "Delete"
+        default:
+            let source = TISCopyCurrentKeyboardLayoutInputSource().takeRetainedValue()
+            guard let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
+                return "Key"
+            }
+            let layout = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+            var dead: UInt32 = 0
+            var length = 0
+            var units = [UniChar](repeating: 0, count: 4)
+            let status = layout.withUnsafeBytes { buffer -> OSStatus in
+                guard let table = buffer.bindMemory(to: UCKeyboardLayout.self).baseAddress else {
+                    return OSStatus(-1)
+                }
+                return UCKeyTranslate(table, UInt16(code), UInt16(kUCKeyActionDisplay), 0,
+                                      UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysMask),
+                                      &dead, 4, &length, &units)
+            }
+            guard status == noErr, length > 0 else { return "Key" }
+            return String(utf16CodeUnits: units, count: length).uppercased()
+        }
+    }
+}
+
+/// Keeps exactly one global hot key registered, and says so when it fails.
+@MainActor
+final class ShortcutRegistrar {
+    enum Result: Equatable { case registered, taken, invalid }
+
+    private(set) var current: IslandShortcut?
+    private var hotKey: EventHotKeyRef?
+    private var handler: EventHandlerRef?
+    private let action: () -> Void
+
+    init(action: @escaping () -> Void) {
+        self.action = action
+    }
+
+    /// Another app, or macOS itself, holding the shortcut shows up here as `.taken`.
+    /// We never try to change the other app's setting.
+    func register(_ shortcut: IslandShortcut) -> Result {
+        if current == shortcut { return .registered }
+        guard shortcut.isUsable else { return .invalid }
+        var reference: EventHotKeyRef?
+        let identifier = EventHotKeyID(signature: OSType(0x4150_4452), id: 1) // "APDR"
+        let status = RegisterEventHotKey(shortcut.keyCode, shortcut.modifiers, identifier,
+                                         GetApplicationEventTarget(), 0, &reference)
+        guard status == noErr, let reference else { return .taken }
+        if handler == nil {
+            var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
+                                     eventKind: UInt32(kEventHotKeyPressed))
+            let box = Unmanaged.passUnretained(self).toOpaque()
+            let installed = InstallEventHandler(GetApplicationEventTarget(), { _, event, user in
+                var key = EventHotKeyID()
+                guard let user, let event,
+                      GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                                        EventParamType(typeEventHotKeyID), nil,
+                                        MemoryLayout<EventHotKeyID>.size, nil, &key) == noErr,
+                      key.signature == 0x4150_4452, key.id == 1 else { return OSStatus(eventNotHandledErr) }
+                let registrar = Unmanaged<ShortcutRegistrar>.fromOpaque(user).takeUnretainedValue()
+                MainActor.assumeIsolated { registrar.action() }
+                return noErr
+            }, 1, &spec, box, &handler)
+            guard installed == noErr else {
+                UnregisterEventHotKey(reference)
+                return .invalid
+            }
+        }
+        if let hotKey { UnregisterEventHotKey(hotKey) }
+        hotKey = reference
+        current = shortcut
+        return .registered
+    }
+
+    func unregister() {
+        if let hotKey { UnregisterEventHotKey(hotKey) }
+        if let handler { RemoveEventHandler(handler) }
+        handler = nil
+        hotKey = nil
+        current = nil
+    }
+}
+
+@MainActor
+final class ShortcutField: NSView {
+    var onChange: ((IslandShortcut?) -> Void)?
+    override var acceptsFirstResponder: Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == UInt16(kVK_Escape) {
+            onChange?(nil)
+        } else if let next = IslandShortcut.from(event) {
+            onChange?(next)
+        } else {
+            NSSound.beep()
+        }
+    }
+}
