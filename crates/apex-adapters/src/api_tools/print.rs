@@ -172,7 +172,8 @@ impl Turn<'_> {
             }) else {
                 return self.print_refusal(call, ActionKind::Command, "Run a command", &detail);
             };
-            let step = self.step(call, StepKind::Command, &argv.join(" "), &detail);
+            let label = crate::step_labels::plain_command_summary(&argv.join(" "));
+            let step = self.step(call, StepKind::Command, &label, &detail);
             (self.progress)(Progress::Work(&step));
             let timeout = args["timeout_seconds"]
                 .as_u64()

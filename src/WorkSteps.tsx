@@ -96,8 +96,52 @@ export function WorkSteps({ turn, live, initiallyOpen, maxShown = MAX_STEPS_SHOW
     );
   };
 
-  const activitySummary = (keys: string[]) => {
-    const steps = keys.map((key) => turn.steps.find((step) => step.key === key)).filter((step): step is WorkStep => !!step && (step.parent === null || !turn.steps.some((parent) => parent.key === step.parent)));
+  const stepHeadline = (node: StepNode): string => {
+    if (node.step.kind === "helper") {
+      const runningChild = [...node.children].reverse().find((child) => child.step.status === "running");
+      if (runningChild?.step.label) return `${node.step.label}: ${runningChild.step.label}`;
+    }
+    return node.step.label;
+  };
+
+  const activitySummary = (nodesForActivity: StepNode[]): { label: string; running: boolean } => {
+    const steps = nodesForActivity.map((node) => node.step);
+    if (!steps.length) return { label: "Activity", running: false };
+    const failed = steps.filter((step) => step.status === "failed").length;
+    const stopped = steps.filter((step) => step.status === "stopped").length;
+    const runningNodes = nodesForActivity.filter((node) => node.step.status === "running");
+
+    // While anything in this group is actively working, show what it is doing right now in plain English.
+    if (runningNodes.length > 0) {
+      const current = stepHeadline(runningNodes[runningNodes.length - 1]);
+      const extra = steps.length > 1 ? ` · ${stepsCountLabel(steps.length)}` : "";
+      const tail = `${extra}${failed ? ` · ${failed} failed` : ""} · working`;
+      return { label: `${current}${tail}`, running: true };
+    }
+
+    // Completed activity group: describe what happened in plain English instead of "ran N commands".
+    const hasCommand = steps.some((step) => step.kind === "command");
+    if (live || hasCommand) {
+      if (steps.length === 1) {
+        const only = stepHeadline(nodesForActivity[0]);
+        const suffix = failed ? " · failed" : stopped ? " · stopped" : "";
+        return { label: `${only}${suffix}`, running: false };
+      }
+      if (hasCommand) {
+        const distinct: string[] = [];
+        for (const node of nodesForActivity) {
+          const text = stepHeadline(node);
+          if (text && !distinct.includes(text)) distinct.push(text);
+        }
+        const head = distinct.length <= 2
+          ? distinct.join(", ")
+          : `${distinct[distinct.length - 1]} · ${stepsCountLabel(steps.length)}`;
+        const countNote = distinct.length <= 2 && steps.length > distinct.length ? ` · ${stepsCountLabel(steps.length)}` : "";
+        const suffix = `${countNote}${failed ? ` · ${failed} failed` : ""}${stopped ? ` · ${stopped} stopped` : ""}`;
+        return { label: `${head || stepsCountLabel(steps.length)}${suffix}`, running: false };
+      }
+    }
+
     const groups: { kind: string; count: number; failed: number }[] = [];
     for (const step of steps) {
       const group = groups.find((item) => item.kind === step.kind);
@@ -105,26 +149,31 @@ export function WorkSteps({ turn, live, initiallyOpen, maxShown = MAX_STEPS_SHOW
       else groups.push({ kind: step.kind, count: 1, failed: step.status === "failed" ? 1 : 0 });
     }
     const names: Record<string, [string, string, string]> = {
-      read: ["Read", "file", "files"], command: ["ran", "command", "commands"], search: ["Searched", "query", "queries"],
+      read: ["Read", "file", "files"], command: ["Completed", "task", "tasks"], search: ["Searched", "query", "queries"],
       list: ["Listed", "item", "items"], edit: ["Edited", "file", "files"], web: ["Browsed", "page", "pages"],
       tool: ["Used", "tool", "tools"], thinking: ["Thought through", "step", "steps"], other: ["Performed", "action", "actions"], helper: ["Delegated", "task", "tasks"],
     };
-    if (!groups.length) return "Activity";
     const summary = groups.map((group) => {
       const [verb, one, many] = names[group.kind] ?? [group.kind, "item", "items"];
       return `${verb} ${group.count} ${group.count === 1 ? one : many}${group.failed ? ` · ${group.failed} failed` : ""}`;
     }).join(", ");
-    const running = steps.filter((step) => step.status === "running").length;
-    const stopped = steps.filter((step) => step.status === "stopped").length;
-    return `${summary}${running ? ` · ${running} working` : ""}${stopped ? ` · ${stopped} stopped` : ""}`;
+    return { label: `${summary}${stopped ? ` · ${stopped} stopped` : ""}`, running: false };
   };
 
   const renderTimelineEntry = (entry: TurnTimelineEntry, index: number) => {
     if (entry.kind === "text") return <div className="work-steps-timeline-text" key={`text-${index}`}>{renderText ? renderText(entry.text) : entry.text}</div>;
     const nodesForActivity = entry.keys.map((key) => nodes.find((node) => node.step.key === key)).filter((node): node is StepNode => !!node);
     if (!nodesForActivity.length) return null;
-    const label = activitySummary(entry.keys);
-    return <details className="work-steps-activity" key={`activity-${index}`}><summary aria-label={label}><span aria-hidden="true">{label}</span></summary><ul className="work-steps-list">{nodesForActivity.map(renderNode)}</ul></details>;
+    const { label, running } = activitySummary(nodesForActivity);
+    return (
+      <details className={`work-steps-activity${running ? " work-steps-activity-live" : ""}`} key={`activity-${index}`}>
+        <summary aria-label={label}>
+          <span aria-hidden="true">{label}</span>
+          {running && <span className="work-steps-spinner" aria-hidden="true" />}
+        </summary>
+        <ul className="work-steps-list">{nodesForActivity.map(renderNode)}</ul>
+      </details>
+    );
   };
 
   return (

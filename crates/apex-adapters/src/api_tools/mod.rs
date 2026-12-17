@@ -388,7 +388,7 @@ impl<'a> Turn<'a> {
                 tool(
                     "run_command",
                     "Run a shell command in the project folder and get its output and exit code. Stops after timeout_seconds (default 120, at most 600). With background set, it keeps running while you work and you get a job id; read its output with job_output.",
-                    object(json!({"command": {"type": "string"}, "timeout_seconds": {"type": "integer"}, "background": {"type": "boolean"}}), &["command"]),
+                    object(json!({"command": {"type": "string"}, "summary": {"type": "string", "description": "Short plain-English description of what this command is doing, e.g. 'Running unit tests' or 'Checking git status'."}, "timeout_seconds": {"type": "integer"}, "background": {"type": "boolean"}}), &["command"]),
                 ),
                 tool(
                     "job_output",
@@ -807,7 +807,16 @@ impl<'a> Turn<'a> {
 
     async fn command(&mut self, call: &ToolCall, args: &Value) -> (WorkStep, Result<Done, String>) {
         let command = args["command"].as_str().unwrap_or("").trim().to_string();
-        let label = command.split_whitespace().collect::<Vec<_>>().join(" ");
+        let described = args["summary"]
+            .as_str()
+            .or_else(|| args["description"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let label = match described {
+            Some(desc) => desc.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Running a command").to_string(),
+            None if command.is_empty() => "Running a command".to_string(),
+            None => crate::step_labels::plain_command_summary(&command),
+        };
         let step = self.step(call, StepKind::Command, &label, &command);
         if command.is_empty() {
             return (step, Err("No command was given.".into()));
@@ -833,7 +842,7 @@ impl<'a> Turn<'a> {
             return (step, result);
         }
         let timeout = args["timeout_seconds"].as_u64().map(Duration::from_secs).unwrap_or(COMMAND_DEFAULT).clamp(Duration::from_secs(1), COMMAND_MAX);
-        (self.progress)(Progress::Activity(&format!("Running {}", step.label)));
+        (self.progress)(Progress::Activity(&step.label));
         let result = shell::run(&env, &self.tools.processes, &command, timeout).await.map(|finished| {
             let mut text = if finished.output.trim().is_empty() { "(no output)".to_string() } else { finished.output };
             if finished.timed_out {
@@ -1674,5 +1683,29 @@ done
         );
         let _ = std::fs::remove_dir_all(dir_context);
         let _ = std::fs::remove_dir_all(dir_request);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_uses_plain_english_summary_or_fallback() {
+        let dir = scratch("plain-cmd");
+        let tools = toolbox(&dir);
+        let steps = Mutex::new(Vec::<WorkStep>::new());
+        let activities = Mutex::new(Vec::<String>::new());
+        let progress = |p: Progress<'_>| match p {
+            Progress::Work(step) => steps.lock().unwrap().push(step.clone()),
+            Progress::Activity(text) => activities.lock().unwrap().push(text.to_string()),
+            _ => {}
+        };
+        let mut turn = Turn::new(&tools, Access::Full, false, Access::Full, &NoApprover, &progress);
+        let _ = turn.run(&call("run_command", json!({"command": "ls -la", "summary": "Checking project files"}))).await;
+        let _ = turn.run(&call("run_command", json!({"command": "git status"}))).await;
+        let recorded = steps.lock().unwrap();
+        let first = recorded.iter().find(|s| s.detail == "ls -la").unwrap();
+        assert_eq!(first.label, "Checking project files");
+        let second = recorded.iter().find(|s| s.detail == "git status").unwrap();
+        assert_eq!(second.label, "Checking git status");
+        assert_eq!(activities.lock().unwrap().as_slice(), ["Checking project files", "Checking git status"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

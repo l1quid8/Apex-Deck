@@ -165,7 +165,7 @@ test('the to-do list sits above the steps with the current item marked', () => {
   assert.ok(flat.indexOf('Run the tests') < flat.indexOf('Ran step 1'));
 });
 
-test('ordered timeline interleaves text and collapsed summaries, with todo underneath', () => {
+test('ordered timeline interleaves text and plain-English summaries, with todo underneath', () => {
   const steps = [step(1, { key: 'r1', kind: 'read', label: 'Read a.ts' }), step(2, { key: 'r2', kind: 'read', label: 'Read b.ts' }), step(3, { key: 'c1', kind: 'command', label: 'Run tests', status: 'failed' })];
   const timeline = [
     { kind: 'text', text: 'I will inspect the files.' },
@@ -177,9 +177,68 @@ test('ordered timeline interleaves text and collapsed summaries, with todo under
   const flat = text(tree);
   assert.ok(flat.indexOf('I will inspect') < flat.indexOf('Read 2 files'));
   assert.ok(flat.indexOf('Read 2 files') < flat.indexOf('Now running'));
-  assert.match(flat, /ran 1 command · 1 failed/);
+  assert.match(flat, /Run tests · failed/);
+  assert.doesNotMatch(flat, /ran 1 command/i);
   assert.ok(flat.indexOf('Finish work') > flat.indexOf('Now running'));
   assert.equal(all(tree, (n) => n.type === 'details').length, 2);
+});
+
+test('live activity summary shows what is currently running in plain English instead of command counts', () => {
+  const steps = [
+    step(1, { key: 'c1', kind: 'command', label: 'Checking git status', status: 'done' }),
+    step(2, { key: 'c2', kind: 'command', label: 'Running Rust tests', status: 'running' }),
+  ];
+  const timeline = [{ kind: 'activity', keys: ['c1', 'c2'] }];
+  const tree = mount({ turn: { ...turn(steps, [{ text: 'Keep checklist', status: 'in_progress' }]), timeline }, live: true })();
+  const summary = all(tree, (n) => n.type === 'summary')[0];
+  assert.equal(summary.props['aria-label'], 'Running Rust tests · 2 steps · working');
+  assert.doesNotMatch(text(summary), /command/i);
+  assert.equal(all(summary, (n) => n.props?.className === 'work-steps-spinner').length, 1);
+  // Checklist remains visible alongside live activity.
+  assert.match(text(tree), /Keep checklist/);
+
+  // Completed multi-command block also uses plain English, never "ran N commands".
+  const doneSteps = [
+    step(1, { key: 'c1', kind: 'command', label: 'Checking git status', status: 'done' }),
+    step(2, { key: 'c2', kind: 'command', label: 'Running Rust tests', status: 'done' }),
+  ];
+  const doneTree = mount({ turn: { ...turn(doneSteps), timeline }, live: true })();
+  const doneSummary = all(doneTree, (n) => n.type === 'summary')[0];
+  assert.equal(doneSummary.props['aria-label'], 'Checking git status, Running Rust tests');
+  assert.equal(all(doneSummary, (n) => n.props?.className === 'work-steps-spinner').length, 0);
+
+  // Running helper shows its active child step.
+  const helperSteps = [
+    step(1, { key: 'h1', kind: 'helper', label: 'Codebase Researcher', status: 'running' }),
+    step(2, { key: 'r1', parent: 'h1', kind: 'read', label: 'Reading WorkSteps.tsx', status: 'running' }),
+  ];
+  const helperTree = mount({ turn: { ...turn(helperSteps), timeline: [{ kind: 'activity', keys: ['h1'] }] }, live: true })();
+  assert.equal(all(helperTree, (n) => n.type === 'summary')[0].props['aria-label'], 'Codebase Researcher: Reading WorkSteps.tsx · working');
+});
+
+test('currentActivityLabel picks the active plain-English task for live status lines', () => {
+  const runningTurn = turn([
+    step(1, { key: 'c1', kind: 'command', label: 'Checking git status', status: 'done' }),
+    step(2, { key: 'c2', kind: 'command', label: 'Typechecking TypeScript', status: 'running' }),
+  ]);
+  assert.equal(model.currentActivityLabel(runningTurn, ['old'], 'tool'), 'Typechecking TypeScript');
+  assert.equal(model.currentActivityLabel(runningTurn, ['old'], 'thinking'), 'Typechecking TypeScript');
+  assert.equal(model.currentActivityLabel(runningTurn, ['old'], 'writing'), null);
+
+  // When structured steps are all finished, do not linger on stale activity text.
+  const finishedTurn = turn([step(1, { key: 'c1', kind: 'command', label: 'Checking git status', status: 'done' })]);
+  assert.equal(model.currentActivityLabel(finishedTurn, ['Checking git status'], 'tool'), null);
+
+  // Legacy turns without structured steps use the latest non-approval activity string.
+  assert.equal(model.currentActivityLabel(model.emptyTurnSteps, ['Checking git status'], 'tool'), 'Checking git status');
+  assert.equal(model.currentActivityLabel(model.emptyTurnSteps, ['Waiting for approval: git push'], 'tool'), null);
+
+  // Running helper includes its running child label.
+  const helperTurn = turn([
+    step(1, { key: 'h1', kind: 'helper', label: 'Reviewer', status: 'running' }),
+    step(2, { key: 'c1', parent: 'h1', kind: 'command', label: 'Running Rust tests', status: 'running' }),
+  ]);
+  assert.equal(model.currentActivityLabel(helperTurn, [], 'tool'), 'Reviewer: Running Rust tests');
 });
 
 test('initiallyOpen shows every row', () => {

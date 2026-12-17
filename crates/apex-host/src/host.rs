@@ -1735,6 +1735,7 @@ impl Host {
 
     fn turn_sink_with_receipts<'a>(&'a self, id: &'a str, handle: &'a RoomHandle, error: &'a Mutex<Option<String>>, allow_receipts: bool) -> impl Fn(RoomEvent) + Send + Sync + 'a {
         let turn_models = Mutex::new(HashMap::new());
+        let noted_command_steps = Mutex::new(std::collections::HashSet::new());
         move |mut event| {
             // The desktop emits room-wide Idle only after the final snapshot
             // (including cursors) is saved by run_batch.
@@ -1743,6 +1744,15 @@ impl Host {
                 if let Some(command) = text.strip_prefix("Running: ") {
                     let seq = handle.checkpoint.lock().unwrap().snapshot.transcript.len();
                     self.snapshots.note_command(id, seq, bot, command);
+                }
+            }
+            if let RoomEvent::WorkStep { id: bot, step } = &event {
+                if step.kind == apex_core::work_steps::StepKind::Command
+                    && !step.detail.is_empty()
+                    && noted_command_steps.lock().unwrap().insert(step.key.clone())
+                {
+                    let seq = handle.checkpoint.lock().unwrap().snapshot.transcript.len();
+                    self.snapshots.note_command(id, seq, bot, &step.detail);
                 }
             }
             if let RoomEvent::ToolServers { id: agent, servers } = &mut event {

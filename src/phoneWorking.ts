@@ -4,7 +4,7 @@
 // turn until its reply lands or the turn ends some other way.
 
 import type { RoomEvent } from "./types";
-import { applyStepEvent, emptyTurnSteps, restoreTurnSteps, type TurnSteps } from "./workSteps.ts";
+import { applyStepEvent, currentActivityLabel, emptyTurnSteps, restoreTurnSteps, type TurnSteps } from "./workSteps.ts";
 
 export interface PhoneTurn {
   startedAt: number;
@@ -62,7 +62,8 @@ export function applyTurnEvent(working: PhoneWorking, event: RoomEvent, now: num
       const turn = working[event.id];
       if (!turn) return working;
       const work = applyStepEvent(turn.work, event);
-      return work === turn.work ? working : { ...working, [event.id]: { ...turn, work } };
+      const phase = event.type === "work_step" && event.step.status === "running" ? "tool" : turn.phase;
+      return work === turn.work && phase === turn.phase ? working : { ...working, [event.id]: { ...turn, work, phase } };
     }
     case "message_added":
       return event.message.speaker.kind === "bot" ? without(working, event.message.speaker.id) : working;
@@ -82,7 +83,8 @@ export function applyTurnEvent(working: PhoneWorking, event: RoomEvent, now: num
 /** "Thinking", "Writing", or the step it named. A step waiting on an approval reads as waiting. */
 export function turnWords(turn: PhoneTurn, asking: boolean, planning: boolean): string {
   if (asking) return "Waiting for you";
-  if (turn.phase === "tool" && turn.step && !turn.step.startsWith("Waiting for approval: ")) return turn.step;
+  const active = currentActivityLabel(turn.work, turn.step ? [turn.step] : [], turn.phase);
+  if (active) return active;
   if (planning && turn.phase !== "writing") return "Planning";
   return turn.phase === "writing" ? "Writing" : turn.phase === "tool" ? "Working" : "Thinking";
 }

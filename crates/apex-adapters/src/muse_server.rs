@@ -238,7 +238,7 @@ pub(crate) fn plan(usage: &Value) -> Option<PlanUsage> {
     (!windows.is_empty()).then_some(PlanUsage { provider: AgentTool::Muse, windows, partial: false, reset_credits: None })
 }
 
-/// The line shown while a tool runs, such as "Running ls -la".
+/// The line shown while a tool runs, such as "Listing files".
 pub(crate) fn activity(item: &Value) -> Option<String> {
     let tool = item["tool"].as_str()?;
     let args: Value = item["args"].as_str().and_then(|a| serde_json::from_str(a).ok()).unwrap_or(Value::Null);
@@ -247,10 +247,14 @@ pub(crate) fn activity(item: &Value) -> Option<String> {
     }
     let path = args["path"].as_str().or(args["file_path"].as_str());
     let line = match (tool, path) {
-        ("bash" | "shell", _) => match args["command"].as_str() {
-            Some(command) => format!("Running {}", first_line(command)),
-            None => "Running a command".to_string(),
-        },
+        ("bash" | "shell", _) => args["description"]
+            .as_str()
+            .or_else(|| args["summary"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(first_line)
+            .or_else(|| args["command"].as_str().map(crate::step_labels::plain_command_summary))
+            .unwrap_or_else(|| "Running a command".to_string()),
         ("write_file", Some(path)) => format!("Writing {path}"),
         ("edit_file", Some(path)) => format!("Editing {path}"),
         ("read_file", Some(path)) => format!("Reading {path}"),
@@ -720,7 +724,8 @@ mod tests {
     #[test]
     fn tool_calls_are_described_in_plain_words() {
         let item = |tool: &str, args: Value| json!({"tool": tool, "args": args.to_string()});
-        assert_eq!(activity(&item("bash", json!({"command": "ls -la\necho hi"}))).unwrap(), "Running ls -la");
+        assert_eq!(activity(&item("bash", json!({"command": "ls -la\necho hi"}))).unwrap(), "Listing files");
+        assert_eq!(activity(&item("bash", json!({"command": "ls -la", "description": "Checking project files"}))).unwrap(), "Checking project files");
         assert_eq!(activity(&item("write_file", json!({"path": "a.txt", "content": "hi"}))).unwrap(), "Writing a.txt");
         assert_eq!(activity(&item("subagent_spawn", json!({}))).unwrap(), "Using subagent_spawn");
     }
@@ -790,7 +795,8 @@ mod tests {
             assert!(s.label.chars().count() <= 120, "{s:?}");
         }
 
-        let cat = muse_step(&all, "cat missing.txt");
+        let cat = muse_step(&all, "Read missing file (expected fail)");
+        assert_eq!(cat.detail, "cat missing.txt");
         assert_eq!((cat.kind, cat.status, cat.exit_code), (StepKind::Command, StepStatus::Failed, Some(1)));
         assert_eq!(cat.output.as_deref(), Some("cat: missing.txt: No such file or directory\n"));
 
@@ -798,7 +804,8 @@ mod tests {
         let read = muse_step(&all, "Read a.txt");
         assert_eq!(read.status, StepStatus::Done);
         assert!(read.output.as_deref().unwrap().starts_with("Read text file"));
-        let ls = muse_step(&all, "ls sub");
+        let ls = muse_step(&all, "List sub directory");
+        assert_eq!(ls.detail, "ls sub");
         assert_eq!(ls.output.as_deref(), Some("b.txt\n"));
 
         let search = muse_step(&all, "Search alpha");
