@@ -19,8 +19,14 @@ function mount(props) {
     if (!(i in slots)) slots[i] = typeof initial === 'function' ? initial() : initial;
     return [slots[i], (value) => { slots[i] = typeof value === 'function' ? value(slots[i]) : value; }];
   };
-  const { WorkSteps } = new Function('React', 'useState', 'stepTree', 'stepsCountLabel', `${compiled}\nreturn { WorkSteps };`)(
-    React, useState, model.stepTree, model.stepsCountLabel,
+  const useRef = (initial) => {
+    const i = at++;
+    if (!(i in slots)) slots[i] = { current: initial };
+    return slots[i];
+  };
+  const useLayoutEffect = () => {};
+  const { WorkSteps } = new Function('React', 'useLayoutEffect', 'useRef', 'useState', 'liveWindowTimelineIndex', 'stepTree', 'stepsCountLabel', `${compiled}\nreturn { WorkSteps };`)(
+    React, useLayoutEffect, useRef, useState, model.liveWindowTimelineIndex, model.stepTree, model.stepsCountLabel,
   );
   return (updates = {}) => { Object.assign(props, updates); at = 0; return WorkSteps(props); };
 }
@@ -197,15 +203,24 @@ test('live activity summary shows what is currently running in plain English ins
   // Checklist remains visible alongside live activity.
   assert.match(text(tree), /Keep checklist/);
 
-  // Completed multi-command block also uses plain English, never "ran N commands".
+  // Completed multi-command block stays concise without repeating every row name or saying "ran N commands".
   const doneSteps = [
     step(1, { key: 'c1', kind: 'command', label: 'Checking git status', status: 'done' }),
     step(2, { key: 'c2', kind: 'command', label: 'Running Rust tests', status: 'done' }),
   ];
   const doneTree = mount({ turn: { ...turn(doneSteps), timeline }, live: true })();
   const doneSummary = all(doneTree, (n) => n.type === 'summary')[0];
-  assert.equal(doneSummary.props['aria-label'], 'Checking git status, Running Rust tests');
+  assert.equal(doneSummary.props['aria-label'], '2 steps done');
+  assert.doesNotMatch(text(doneSummary), /command/i);
   assert.equal(all(doneSummary, (n) => n.props?.className === 'work-steps-spinner').length, 0);
+
+  // Completed multi-command block with a failure still surfaces the failure count.
+  const failedDoneSteps = [
+    step(1, { key: 'c1', kind: 'command', label: 'Checking git status', status: 'done' }),
+    step(2, { key: 'c2', kind: 'command', label: 'Running Rust tests', status: 'failed' }),
+  ];
+  const failedDoneTree = mount({ turn: { ...turn(failedDoneSteps), timeline }, live: true })();
+  assert.equal(all(failedDoneTree, (n) => n.type === 'summary')[0].props['aria-label'], '2 steps · 1 failed');
 
   // Running helper shows its active child step.
   const helperSteps = [
@@ -214,6 +229,98 @@ test('live activity summary shows what is currently running in plain English ins
   ];
   const helperTree = mount({ turn: { ...turn(helperSteps), timeline: [{ kind: 'activity', keys: ['h1'] }] }, live: true })();
   assert.equal(all(helperTree, (n) => n.type === 'summary')[0].props['aria-label'], 'Codebase Researcher: Reading WorkSteps.tsx · working');
+});
+
+test('desktop liveWindow anchors newest steps at the bottom, keeps checklist above, and expands on row click', () => {
+  const steps = [
+    step(1, { key: 's1', label: 'Checked git status', status: 'done', detail: 'git status --short' }),
+    step(2, { key: 's2', label: 'Read login test', status: 'done', detail: 'cat login.rs' }),
+    step(3, { key: 's3', label: 'Found failing fixture', status: 'done', detail: 'rg login' }),
+    step(4, { key: 's4', label: 'Updated fixture', status: 'done', detail: 'apply_patch users.json' }),
+    step(5, { key: 's5', label: 'Re-running login tests', status: 'running', detail: 'cargo test login' }),
+  ];
+  const todo = [
+    { text: 'Find the failing test', status: 'completed' },
+    { text: 'Fix the stale fixture', status: 'in_progress' },
+  ];
+  const timeline = [
+    { kind: 'text', text: 'Running the suite now.' },
+    { kind: 'activity', keys: ['s1', 's2', 's3', 's4', 's5'] },
+  ];
+  const render = mount({ turn: { ...turn(steps, todo), timeline }, live: true, liveWindow: true });
+  let tree = render();
+
+  // Leading text -> checklist -> fixed-height live window (no <details> wrapper for the live group).
+  assert.equal(all(tree, (n) => n.type === 'details').length, 0);
+  const flat = text(tree);
+  assert.ok(flat.indexOf('Running the suite now.') < flat.indexOf('Fix the stale fixture'));
+  assert.ok(flat.indexOf('Fix the stale fixture') < flat.indexOf('Activity'));
+  assert.match(flat, /4 done/);
+
+  // Window shows the latest 4 rows with newest at the bottom and soft top-edge clipping.
+  const win = all(tree, (n) => n.type === 'ul' && n.props.className?.includes('work-steps-window'))[0];
+  assert.ok(win);
+  assert.ok(win.props.className.includes('work-steps-window-clipped'));
+  assert.ok(!win.props.className.includes('work-steps-window-inspecting'));
+  const visibleRows = rows(win);
+  assert.equal(visibleRows.length, 4);
+  assert.deepEqual(
+    visibleRows.map((r) => text(all(r, (n) => n.props?.className === 'work-steps-label')[0])),
+    ['Read login test', 'Found failing fixture', 'Updated fixture', 'Re-running login tests'],
+  );
+  // Done rows show ✓ and the running bottom row shows the spinner.
+  assert.equal(all(visibleRows[0], (n) => n.props?.className === 'work-steps-done-mark').length, 1);
+  assert.equal(all(visibleRows[3], (n) => n.props?.className === 'work-steps-spinner').length, 1);
+
+  // Clicking a row switches the window into inspecting mode and reveals the raw command; clicking again folds back.
+  visibleRows[3].props.onClick();
+  tree = render();
+  const openWin = all(tree, (n) => n.type === 'ul' && n.props.className?.includes('work-steps-window'))[0];
+  assert.ok(openWin.props.className.includes('work-steps-window-inspecting'));
+  assert.ok(!openWin.props.className.includes('work-steps-window-clipped'));
+  assert.match(text(openWin), /cargo test login/);
+
+  rows(openWin)[3].props.onClick();
+  tree = render();
+  const closedWin = all(tree, (n) => n.type === 'ul' && n.props.className?.includes('work-steps-window'))[0];
+  assert.ok(!closedWin.props.className.includes('work-steps-window-inspecting'));
+  assert.ok(closedWin.props.className.includes('work-steps-window-clipped'));
+
+  // "Show all" opens all 5 rows; "Show recent" returns to the fixed 4-row window.
+  button(tree, 'Show all').props.onClick();
+  tree = render();
+  assert.equal(rows(tree).length, 5);
+  button(tree, 'Show recent').props.onClick();
+  tree = render();
+  assert.equal(rows(tree).length, 4);
+});
+
+test('desktop liveWindow folds earlier activity groups and keeps trailing activity pinned between steps', () => {
+  const steps = [
+    step(1, { key: 'a1', label: 'Checked git status', status: 'done' }),
+    step(2, { key: 'a2', label: 'Read README.md', status: 'done' }),
+    step(3, { key: 'b1', label: 'Running Rust tests', status: 'done' }),
+  ];
+  const timeline = [
+    { kind: 'activity', keys: ['a1', 'a2'] },
+    { kind: 'text', text: 'Checking tests next.' },
+    { kind: 'activity', keys: ['b1'] },
+  ];
+  const liveTurn = { ...turn(steps), timeline };
+  assert.equal(model.hasLiveActivityWindow(liveTurn), true);
+
+  const tree = mount({ turn: liveTurn, live: true, liveWindow: true })();
+  // Earlier activity folds into a compact details summary ("2 steps done"); trailing group stays in the live window.
+  const summaries = all(tree, (n) => n.type === 'summary');
+  assert.equal(summaries.length, 1);
+  assert.equal(summaries[0].props['aria-label'], '2 steps done');
+  const win = all(tree, (n) => n.type === 'ul' && n.props.className?.includes('work-steps-window'))[0];
+  assert.ok(win);
+  assert.equal(rows(win).length, 1);
+
+  // Once text follows finished activity, hasLiveActivityWindow turns false so working-line can show "Writing".
+  const writingTurn = { ...turn(steps), timeline: [...timeline, { kind: 'text', text: 'All tests pass.' }] };
+  assert.equal(model.hasLiveActivityWindow(writingTurn), false);
 });
 
 test('currentActivityLabel picks the active plain-English task for live status lines', () => {
@@ -253,7 +360,9 @@ test('a phone can show more rows', () => {
 });
 
 test('durations read compactly', () => {
-  const { formatDuration } = new Function('React', 'useState', 'stepTree', 'stepsCountLabel', `${compiled}\nreturn { formatDuration };`)(React, () => [], model.stepTree, model.stepsCountLabel);
+  const { formatDuration } = new Function('React', 'useLayoutEffect', 'useRef', 'useState', 'liveWindowTimelineIndex', 'stepTree', 'stepsCountLabel', `${compiled}\nreturn { formatDuration };`)(
+    React, () => {}, (v) => ({ current: v }), () => [], model.liveWindowTimelineIndex, model.stepTree, model.stepsCountLabel,
+  );
   assert.deepEqual([400, 12_000, 65_000, 9_960, 59_700].map(formatDuration), ['0.4s', '12s', '1m 05s', '10s', '1m 00s']);
 });
 
@@ -266,10 +375,16 @@ function mountSaved(props) {
     if (!(i in slots)) slots[i] = typeof initial === 'function' ? initial() : initial;
     return [slots[i], (value) => { slots[i] = typeof value === 'function' ? value(slots[i]) : value; }];
   };
+  const useRef = (initial) => {
+    const i = at++;
+    if (!(i in slots)) slots[i] = { current: initial };
+    return slots[i];
+  };
+  const useLayoutEffect = () => {};
   // A nested component is expanded in place, sharing the hook slots.
   const Nested = { createElement: (type, p, ...kids) => (typeof type === 'function' ? type(p ?? {}) : React.createElement(type, p, ...kids)) };
-  const { SavedSteps } = new Function('React', 'useState', 'stepTree', 'stepsCountLabel', `${compiled}\nreturn { SavedSteps };`)(
-    Nested, useState, model.stepTree, model.stepsCountLabel,
+  const { SavedSteps } = new Function('React', 'useLayoutEffect', 'useRef', 'useState', 'liveWindowTimelineIndex', 'stepTree', 'stepsCountLabel', `${compiled}\nreturn { SavedSteps };`)(
+    Nested, useLayoutEffect, useRef, useState, model.liveWindowTimelineIndex, model.stepTree, model.stepsCountLabel,
   );
   return () => { at = 0; return SavedSteps(props); };
 }

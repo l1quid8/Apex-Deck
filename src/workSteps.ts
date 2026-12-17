@@ -77,6 +77,33 @@ export function stepsCountLabel(count: number): string {
   return `${count} ${count === 1 ? "step" : "steps"}`;
 }
 
+/**
+ * Index of the timeline activity entry rendered as the desktop fixed-height live window,
+ * or -1 when the turn has moved past activity (for example, streaming text after finished steps).
+ */
+export function liveWindowTimelineIndex(turn: TurnSteps, nodes: readonly StepNode[]): number {
+  const timeline = turn.timeline;
+  if (!timeline || timeline.length === 0) return -1;
+  const byKey = new Map(nodes.map((node) => [node.step.key, node]));
+  for (let i = timeline.length - 1; i >= 0; i--) {
+    const entry = timeline[i];
+    if (entry.kind !== "activity") continue;
+    if (entry.keys.some((key) => byKey.get(key)?.step.status === "running")) return i;
+  }
+  const last = timeline[timeline.length - 1];
+  if (last.kind === "activity" && last.keys.some((key) => byKey.has(key))) return timeline.length - 1;
+  return -1;
+}
+
+/** Whether the desktop live activity window is actively rendered for this turn. */
+export function hasLiveActivityWindow(turn: TurnSteps | undefined): boolean {
+  if (!turn || (!turn.structured && turn.todo.length === 0)) return false;
+  const nodes = stepTree(turn.steps);
+  if (nodes.length === 0) return false;
+  if (!turn.timeline) return true;
+  return liveWindowTimelineIndex(turn, nodes) >= 0;
+}
+
 /** The plain-English label of what a live turn is actively doing right now, if any. */
 export function currentActivityLabel(
   turn: TurnSteps | undefined,

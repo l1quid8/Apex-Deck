@@ -119,7 +119,7 @@ import { DiffPanel } from "./DiffPanel";
 import { ChangedFilesStrip } from "./ChangedFilesStrip";
 import { GitChangesMenu, type GitMenuRequest } from "./GitChangesMenu";
 import { MAX_STEPS_SHOWN, SavedSteps, WorkSteps, InterruptedSteps } from "./WorkSteps.tsx";
-import { applyStepEvent, createStepsIndexLoader, currentActivityLabel, dropStepsFrom, emptyTurnSteps, restoreTurnSteps, readReplySteps, savedEntry, type TurnSteps } from "./workSteps.ts";
+import { applyStepEvent, createStepsIndexLoader, currentActivityLabel, dropStepsFrom, emptyTurnSteps, hasLiveActivityWindow, restoreTurnSteps, readReplySteps, savedEntry, type TurnSteps } from "./workSteps.ts";
 import { applyProgressEvent, restoreProgress, type TurnProgress as TurnProgressMap } from "./turnProgress.ts";
 import { turnFilesFor } from "./turnChanges";
 import { nextReviewNumber, reviewDraft, reviewFileNames, reviewPatch, reviewPatches, reviewerRows } from "./review";
@@ -4363,6 +4363,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           const quiet = turn && !asks[id]?.length && config && isCommandLine(config.backend) ? quietLine(heard.current.get(id) ?? turn.startedAt, now) : null;
           const curating = isCurating(steps);
           const liveActivity = turn ? currentActivityLabel(turn.work, steps, turn.phase) : null;
+          const showingLiveActivity = Boolean(turn && hasLiveActivityWindow(turn.work) && liveActivity && !asks[id]?.length && !quiet && !curating);
           return (
             <div key={`d${id}`} className="bot-row">
               <Avatar seed={appearance(id).seed} color={color(id)} working={!asks[id]?.length} levels={levelsFor(id)} refills={refillsFor(id)} />
@@ -4371,7 +4372,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                   {agentName(id)}
                 </span>
                 {turn && (turn.work.structured || turn.work.todo.length > 0) ? (
-                  <WorkSteps turn={turn.work} live renderText={(text) => <Markdown text={text} onOpen={openTarget} />} />
+                  <WorkSteps turn={turn.work} live liveWindow renderText={(text) => <Markdown text={text} onOpen={openTarget} />} />
                 ) : steps.length > 0 && !curating && (
                   <ul className="steps" aria-label="Steps so far">
                     {hidden > 0 && <li className="step done">{hidden === 1 ? "1 earlier step" : `${hidden} earlier steps`}</li>}
@@ -4400,13 +4401,17 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                   />
                 ))}
                 {answered[id] && <div className="qform-answered">You answered: {answered[id]}</div>}
-                <div className={`working-line ${asks[id]?.length ? "asking" : quiet ? "quiet" : ""}`} role="status">
-                  <span className="working-dots" aria-hidden="true">
-                    <i />
-                    <i />
-                    <i />
-                  </span>
-                  <span className="working-status">{asks[id]?.length ? "Waiting for you" : quiet ?? (curating ? CURATE_WORKING : liveActivity ? toolLine(liveActivity) : planOn ? "Planning" : phaseLabel(turn?.phase))}</span>
+                <div className={`working-line ${asks[id]?.length ? "asking" : quiet ? "quiet" : ""}${showingLiveActivity ? " working-line-compact" : ""}`} role={showingLiveActivity ? undefined : "status"}>
+                  {!showingLiveActivity && (
+                    <>
+                      <span className="working-dots" aria-hidden="true">
+                        <i />
+                        <i />
+                        <i />
+                      </span>
+                      <span className="working-status">{asks[id]?.length ? "Waiting for you" : quiet ?? (curating ? CURATE_WORKING : liveActivity ? toolLine(liveActivity) : planOn ? "Planning" : phaseLabel(turn?.phase))}</span>
+                    </>
+                  )}
                   {turn && !quiet && <span className="working-time">{elapsed(now - turn.startedAt)}</span>}
                   {turn && <button type="button" className="bubble-stop" aria-label={`Stop ${agentName(id)}`} title={chargeWarning([id]) ? `Stop ${agentName(id)}. ${chargeWarning([id])}` : `Stop ${agentName(id)}`} onClick={() => stopBots(id)}><StopSquare /> Stop</button>}
                 </div>

@@ -1259,7 +1259,8 @@ html[data-platform="windows"] .titlebar {
   color: var(--muted);
   opacity: 0.7;
 }
-.work-steps-step > :is(.work-steps-spinner, .work-steps-fail-mark, .work-steps-stop-mark) { margin-left: auto; flex: none; padding-left: 6px; }
+.work-steps-step > :is(.work-steps-spinner, .work-steps-done-mark, .work-steps-fail-mark, .work-steps-stop-mark) { margin-left: auto; flex: none; padding-left: 6px; }
+.work-steps-done-mark { color: var(--accent); font-size: 11px; }
 .work-steps-fail-mark { color: var(--danger); }
 .work-steps-stop-mark { color: var(--muted); }
 .work-steps-spinner {
@@ -1362,6 +1363,84 @@ html[data-platform="windows"] .titlebar {
 .work-steps-interrupted { color: var(--muted); margin: 10px 0; font-size: 13px; overflow-wrap: anywhere; }
 .work-steps-interrupted > summary { cursor: pointer; padding: 8px 0; }
 .work-steps-activity > .work-steps-list { margin: 4px 0 2px 12px; }
+/* Desktop live activity window: fixed height anchored to the bottom edge so
+   newest steps arrive at the bottom and finished steps glide up without
+   shifting the thread or composer underneath. */
+.work-steps-activity-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 20px;
+  font-family: var(--deck-font-reading, system-ui, sans-serif);
+  font-size: 12px;
+  line-height: 1;
+  color: var(--muted);
+  padding: 0;
+}
+.work-steps-activity-head > span:first-child { margin-right: auto; }
+.work-steps-done-count {
+  color: var(--muted);
+  font-size: 11px;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.work-steps-window-toggle {
+  flex: none;
+  padding: 0 4px;
+  border: 0;
+  color: var(--muted);
+  font-family: var(--deck-font-reading, system-ui, sans-serif);
+  font-size: 11px;
+  line-height: 1;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.work-steps-window-toggle:hover { color: var(--text); }
+.work-steps-activity > .work-steps-window {
+  --work-steps-row-h: 22px;
+  height: calc(var(--work-steps-row-h) * var(--work-steps-window-rows, 4));
+  margin: 5px 0 2px 12px;
+  gap: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  overflow: hidden;
+}
+.work-steps-window.work-steps-window-clipped {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 12px);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 12px);
+}
+.work-steps-window > .work-steps-item {
+  flex: none;
+  height: var(--work-steps-row-h);
+  overflow: hidden;
+}
+.work-steps-window > .work-steps-helper { flex: none; }
+.work-steps-window > .work-steps-item > .work-steps-step {
+  height: var(--work-steps-row-h);
+  align-items: center;
+}
+.work-steps-window > .work-steps-item-enter {
+  animation: work-steps-row-in 320ms cubic-bezier(0.22, 0.61, 0.36, 1) both;
+}
+.work-steps-activity > .work-steps-window.work-steps-window-inspecting {
+  height: auto;
+  overflow: visible;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+.work-steps-window.work-steps-window-inspecting > .work-steps-item {
+  height: auto;
+  overflow: visible;
+}
+@keyframes work-steps-row-in {
+  from { opacity: 0; transform: translateY(9px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .work-steps-window > .work-steps-item-enter { animation: none; }
+}
 .work-steps-saved-final { min-width: 0; }
 .work-steps-note { color: var(--muted); font-size: 11px; }
 .work-steps-outcome { font-size: 11px; color: var(--muted); }
@@ -1385,6 +1464,11 @@ html[data-platform="windows"] .titlebar {
   border-top: 0;
   padding-top: 0;
   margin-top: 0;
+}
+.work-steps + .working-line.working-line-compact {
+  margin-top: 6px;
+  padding-top: 7px;
+  border-top: 1px solid var(--line);
 }
 .working-status {
   min-width: 0;
