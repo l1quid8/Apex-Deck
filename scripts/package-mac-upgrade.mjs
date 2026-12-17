@@ -65,10 +65,10 @@ export function renderVerifierScript(target = activeChannel) {
 }
 
 export function validateManifest(value, target = activeChannel) {
-  for (const key of ['ui', 'daemon', 'broker', ...('cli' in value ? ['cli'] : [])]) if (!/^[a-f0-9]{40}$/.test(value[key] ?? '')) throw new Error(`Invalid ${key} CDHash`);
+  for (const key of ['ui', 'daemon', 'broker', ...('cli' in value ? ['cli'] : []), ...('driver' in value ? ['driver'] : [])]) if (!/^[a-f0-9]{40}$/.test(value[key] ?? '')) throw new Error(`Invalid ${key} CDHash`);
   if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value.id ?? '')) throw new Error('Invalid upgrade id');
   if (!/^\d+(?:\.\d+){1,3}$/.test(value.version ?? '')) throw new Error('Invalid version');
-  const out = { id: value.id, version: value.version, ui: value.ui, daemon: value.daemon, broker: value.broker, ...('cli' in value ? { cli: value.cli } : {}) };
+  const out = { id: value.id, version: value.version, ui: value.ui, daemon: value.daemon, broker: value.broker, ...('cli' in value ? { cli: value.cli } : {}), ...('driver' in value ? { driver: value.driver } : {}) };
   if ('channel' in value) {
     if (value.channel !== target.name) throw new Error(`Upgrade channel mismatch: expected ${target.name}`);
     out.channel = value.channel;
@@ -99,7 +99,7 @@ export function upgradeScripts(input, target = activeChannel) {
   return { worker, preinstall: wrapper('preflight'), postinstall: wrapper('install') };
 }
 
-export function buildUpgrade(appPath, outputPath, target = activeChannel) {
+export function buildUpgrade(appPath, outputPath, target = activeChannel, options = {}) {
   const output = validateOutput(outputPath);
   const installerIdentity = process.env.APEX_DECK_INSTALLER_IDENTITY;
   const notaryProfile = process.env.APEX_DECK_NOTARY_PROFILE;
@@ -118,6 +118,21 @@ export function buildUpgrade(appPath, outputPath, target = activeChannel) {
   if (info.CFBundleIdentifier !== target.APP_ID) {
     throw new Error(`Expected CFBundleIdentifier ${target.APP_ID}, found ${info.CFBundleIdentifier ?? 'missing'}`);
   }
+  // ApexDriver Preview is an opt-in add-on package: the stable app gains the
+  // preview-marked ApexDriver.app in /Applications beside it. Ordinary packages
+  // never carry it, so an update cannot install or authorize it by accident.
+  let driverApp = null;
+  if (options.driverApp !== undefined && options.driverApp !== null) {
+    driverApp = path.resolve(options.driverApp);
+    if (fs.lstatSync(driverApp).isSymbolicLink() || path.basename(driverApp) !== 'ApexDriver.app') throw new Error('Expected an unlinked ApexDriver.app bundle');
+    if (target.nightly) throw new Error('ApexDriver Preview is stable channel only');
+    const driverInfo = JSON.parse(run('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path.join(driverApp, 'Contents/Info.plist')]));
+    if (driverInfo.CFBundleIdentifier !== 'dev.apexdeck.driver' || String(driverInfo.ApexDriverPreview ?? '') !== '1') {
+      throw new Error('ApexDriver.app is not a preview-marked dev.apexdeck.driver bundle');
+    }
+    const details = run('/usr/bin/codesign', ['-d', '--verbose=4', driverApp]);
+    if (!details.includes('(runtime)')) throw new Error('ApexDriver.app hardened runtime is absent');
+  }
   const nightlyMeta = {};
   if (target.nightly) {
     const rawBuild = String(info.CFBundleVersion ?? '').trim();
@@ -129,13 +144,15 @@ export function buildUpgrade(appPath, outputPath, target = activeChannel) {
   }
   const cliPath = path.join(app, 'Contents/Resources/bin/apex');
   const cli = fs.existsSync(cliPath) ? { cli: cdhash(cliPath) } : {};
-  const manifest = validateManifest({ ...cli, ...nightlyMeta, id: randomUUID(), version: info.CFBundleShortVersionString, ui: cdhash(app), daemon: cdhash(path.join(app, 'Contents/Resources/bin/apex-daemon')), broker: cdhash(path.join(app, 'Contents/Resources/bin/apex-provenance')) }, target);
+  const driver = driverApp ? { driver: cdhash(driverApp) } : {};
+  const manifest = validateManifest({ ...cli, ...driver, ...nightlyMeta, id: randomUUID(), version: info.CFBundleShortVersionString, ui: cdhash(app), daemon: cdhash(path.join(app, 'Contents/Resources/bin/apex-daemon')), broker: cdhash(path.join(app, 'Contents/Resources/bin/apex-provenance')) }, target);
   run('/bin/bash', [verifier, '--channel', target.name, app, manifest.ui, manifest.daemon, path.join(app, 'Contents/Resources/bin/apex-provenance'), manifest.broker, ...(manifest.cli ? [manifest.cli] : [])]);
   const work = fs.mkdtempSync(path.join(release, '.native-upgrade-'));
   try {
     const payload = path.join(work, 'payload'); const scripts = path.join(work, 'scripts');
     fs.mkdirSync(payload); fs.mkdirSync(scripts);
     run('/usr/bin/ditto', [app, path.join(payload, expectedBundle)]);
+    if (driverApp) run('/usr/bin/ditto', [driverApp, path.join(payload, 'ApexDriver.app')]);
     const rendered = upgradeScripts(manifest, target);
     for (const [name, content] of Object.entries({ 'upgrade.py': rendered.worker, preinstall: rendered.preinstall, postinstall: rendered.postinstall })) fs.writeFileSync(path.join(scripts, name), content, { mode: 0o755 });
     fs.writeFileSync(path.join(scripts, 'verify-protected-bundle.sh'), renderVerifierScript(target), { mode: 0o755 });

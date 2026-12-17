@@ -40,6 +40,11 @@ STAGED = UPGRADES / M['id'] / (PRODUCT + '.app') if M else None
 TRUSTED = ROOT / 'TrustedUI' / (PRODUCT + '.app')
 DAEMON = TRUSTED / 'Contents/Resources/bin/apex-daemon'
 APPLICATION = Path('/Applications') / (PRODUCT + '.app')
+# ApexDriver Preview (opt-in, local only). A package that carries it also places
+# /Applications/ApexDriver.app; ordinary updates never set DRIVER in the manifest.
+DRIVER_STAGED = UPGRADES / M['id'] / 'ApexDriver.app' if M and 'driver' in M else None
+DRIVER_APPLICATION = Path('/Applications') / 'ApexDriver.app'
+DRIVER_BUNDLE_ID = 'dev.apexdeck.driver'
 BROKER_PLIST = Path('/Library/LaunchDaemons') / (BROKER_LABEL + '.plist')
 AUTHORITY = ('private-key','public-key','journal.json')
 JOURNAL_LOG = 'journal.log'  # Optional on older installations; absence is part of the snapshot.
@@ -100,6 +105,20 @@ def validate_bundle(app):
         run('/usr/bin/codesign','--verify','--strict','-R='+REQUIREMENT,image)
     channel_args=('--channel',CHANNEL) if CHANNEL=='nightly' else ()
     run('/bin/bash',VERIFIER,*channel_args,app,M['ui'],M['daemon'],Path(app)/'Contents/Resources/bin/apex-provenance',M['broker'],*([M['cli']] if 'cli' in M else []))
+
+def validate_driver(app):
+    """ApexDriver Preview only: a signed Developer ID app with the preview marker
+    in its Info.plist and the exact CDHash the package was built with. The broker
+    and the helper check the same identifier and marker on every connection."""
+    app = Path(app)
+    bundle_links(app)
+    run('/usr/bin/codesign','--verify','--strict','-R='+REQUIREMENT,app)
+    info = bundle_info(app)
+    if info.get('CFBundleIdentifier') != DRIVER_BUNDLE_ID or str(info.get('ApexDriverPreview','')) != '1':
+        raise RuntimeError('ApexDriver bundle lacks the preview identity')
+    details = codesign_details(app,4)
+    if '(runtime)' not in details: raise RuntimeError('ApexDriver hardened runtime is absent')
+    if cdhash(app) != M['driver']: raise RuntimeError('ApexDriver CDHash differs from the selected candidate')
 
 def update_config(config_path,ui,daemon,cli=None):
     regular(config_path)
@@ -182,6 +201,8 @@ def preflight(payload=False):
     if config_agent.get('Label')!=AGENT_LABEL or config_agent.get('ProgramArguments',[None])[0]!=str(TRUSTED/'Contents/Resources/bin/apex-daemon'): raise RuntimeError('The existing user service does not target the protected daemon; stop and inspect.')
     if payload:
         protected(STAGED); validate_bundle(STAGED)
+        if DRIVER_STAGED is not None:
+            protected(DRIVER_STAGED); validate_driver(DRIVER_STAGED)
     return user,agent
 
 def repair_broker_plist():
@@ -310,6 +331,16 @@ def install(notes=None):
         if applications_candidate.exists() or applications_candidate.is_symlink(): raise RuntimeError('Application staging path already exists')
         run('/usr/bin/ditto',candidate,applications_candidate)
         validate_bundle(applications_candidate)
+        driver_candidate=None
+        if DRIVER_STAGED is not None:
+            driver_candidate=backup/'candidate-driver.app'
+            run('/usr/bin/ditto',DRIVER_STAGED,driver_candidate)
+            run('/usr/sbin/chown','-R','root:wheel',driver_candidate)
+            run('/bin/chmod','-RN',driver_candidate)
+            run('/bin/chmod','-R','go-w',driver_candidate)
+            protected(driver_candidate); validate_driver(driver_candidate)
+            if DRIVER_APPLICATION.is_symlink() or (DRIVER_APPLICATION.exists() and not DRIVER_APPLICATION.is_dir()):
+                raise RuntimeError('Unexpected /Applications/ApexDriver.app; remove it or inspect it first')
         require_helper_stopped()
         if digest(agent)!=agent_hash or app_running(): raise RuntimeError('Service settings or active app changed during staging')
         def swap(active,replacement,saved):
@@ -320,10 +351,18 @@ def install(notes=None):
         swap(TRUSTED,candidate,backup/'previous-trusted.app')
         swap(ROOT/'apex-provenance',broker_candidate,backup/'previous-broker')
         swap(APPLICATION,applications_candidate,backup/'previous-applications.app')
+        if driver_candidate is not None:
+            # First install may have no previous ApexDriver.app; remember its absence
+            # so a rollback removes what this install added.
+            if DRIVER_APPLICATION.exists() or DRIVER_APPLICATION.is_symlink():
+                swap(DRIVER_APPLICATION,driver_candidate,backup/'previous-driver.app')
+            else:
+                os.rename(driver_candidate,DRIVER_APPLICATION); steps.append((DRIVER_APPLICATION,None))
         update_config(ROOT/'config.json',M['ui'],M['daemon'],M.get('cli')); config_changed=True
         for name,want in records.items():
             if authority_digest(name)!=want: raise RuntimeError('Authority changed during installation')
         validate_bundle(TRUSTED); validate_bundle(APPLICATION)
+        if driver_candidate is not None: validate_driver(DRIVER_APPLICATION)
         previous_socket=broker_socket_identity()
         repair_broker_plist()
         run('/bin/launchctl','bootstrap','system',BROKER_PLIST); broker_started=True
@@ -353,6 +392,10 @@ def install(notes=None):
             raise
         for active,saved in reversed(steps):
             try:
+                if saved is None:
+                    # This install added it; there was no original to restore.
+                    if active.exists() or active.is_symlink(): os.rename(active,backup/('failed-'+active.name))
+                    continue
                 if active.exists() or active.is_symlink(): os.rename(active,backup/('failed-'+saved.name))
                 os.rename(saved,active)
             except BaseException as error: recovery.append(str(error))

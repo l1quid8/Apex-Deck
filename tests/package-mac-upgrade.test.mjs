@@ -519,6 +519,24 @@ test('optional CLI hash survives manifest rendering and rejects malformed admiss
  assert.match(upgradeScripts(withCli).worker,/dddddddddddddddddddddddddddddddddddddddd/);
  for(const cli of ['',null,'bad','a'.repeat(39),'a'.repeat(40)+'\n'])assert.throws(()=>validateManifest({...manifest,cli}));
 });
+test('optional ApexDriver Preview hash survives manifest rendering and rejects malformed admission',()=>{
+ const withDriver={...manifest,driver:'e'.repeat(40)};
+ assert.deepEqual(validateManifest(withDriver),withDriver);
+ assert.match(upgradeScripts(withDriver).worker,/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/);
+ for(const driver of ['',null,'bad','e'.repeat(39),'e'.repeat(40)+'\n'])assert.throws(()=>validateManifest({...manifest,driver}));
+ // An ordinary package never carries a driver pin.
+ assert.equal('driver' in validateManifest(manifest), false);
+});
+test('ApexDriver Preview staging paths exist only when the manifest carries a driver hash', POSIX_ONLY, () => {
+ python(String.raw`
+assert u.DRIVER_STAGED is None and u.DRIVER_APPLICATION == pathlib.Path('/Applications/ApexDriver.app')
+assert str(u.STAGED).endswith('Apex Deck.app')
+`);
+ python(String.raw`
+assert u.DRIVER_STAGED is not None and str(u.DRIVER_STAGED).endswith('ApexDriver.app')
+assert str(u.DRIVER_STAGED).startswith(str(u.UPGRADES))
+`, { input: { ...manifest, driver: 'e'.repeat(40) } });
+});
 test('CLI pin migrates explicitly and absence removes stale admission', MAC_ONLY,()=>python(String.raw`
 with tempfile.TemporaryDirectory() as directory:
  config=pathlib.Path(directory)/'config.json'

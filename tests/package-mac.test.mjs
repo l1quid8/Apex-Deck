@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { channel, loadChannel } from '../desktop/channel.mjs';
-import { pickIdentity, signingMessage, releaseBuildCommands, cliSigningArgs, builderArgs, builtDmgs, nightlyBuildNumber, nightlyDmgArtifactName, nightlyBuilderConfig } from '../scripts/package-mac.mjs';
+import { pickIdentity, signingMessage, releaseBuildCommands, previewReleaseBuildCommands, cliSigningArgs, builderArgs, builtDmgs, nightlyBuildNumber, nightlyDmgArtifactName, nightlyBuilderConfig } from '../scripts/package-mac.mjs';
 const a = 'A'.repeat(40), b = 'B'.repeat(40);
 const line = (hash, type = 'Developer ID Application') => `  1) ${hash} "${type}: Made Up Person (FAKETEAM)"`;
 test('one Developer ID selects its hash without exposing the name', () => {
@@ -33,6 +33,18 @@ test('packaging rebuilds the daemon and broker as plain release builds', () => {
     'cargo build --release -p apex-cli',
   ]);
   assert.ok(lines.every(line => !line.includes('test-support') && !line.includes('--tests')));
+});
+
+test('ApexDriver Preview packaging adds the preview feature to the daemon and broker only', () => {
+  const lines = previewReleaseBuildCommands().map(([c, a]) => [c, ...a].join(' '));
+  assert.deepEqual(lines, [
+    'cargo build --release -p apex-daemon --features remote,apexdriver-preview',
+    'cargo build --release -p apex-provenance --features apexdriver-preview',
+    'cargo build --release -p apex-cli',
+  ]);
+  assert.ok(lines.every(line => !line.includes('test-support') && !line.includes('--tests') && !line.includes('dev-computer-use')));
+  // The default package must never carry the preview endpoint or peer check.
+  assert.ok(releaseBuildCommands().every(([, args]) => !args.join(' ').includes('apexdriver-preview')));
 });
 
 test('CLI signing uses its separate hardened identity', () => {
