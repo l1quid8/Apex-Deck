@@ -94,6 +94,7 @@ final class Server {
     driver.setAway(AwayMode.shared.enabled)
     activity.onEscape = { [weak self] in self?.driver.escape(at: ProcessInfo.processInfo.systemUptime) }
     activity.onTapLoss = { [weak self] in self?.driver.stop() }
+    activity.onHuman = { [weak self] event in self?.driver.human(event) }
     #endif
     activity.start()
     DispatchQueue.global().async { self.listen() }
@@ -170,7 +171,7 @@ final class Server {
     // Only the daemon sends frames as large as a screenshot.
     Wire.lines(fd: client, limit: authenticated ? Wire.screenshotResponseLineLimit : Wire.requestLineLimit) { data in
       #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
-      if let reservation { self.driver.stop(reservation); return }
+      if let reservation { self.driver.receive(reservation, data); return }
       #endif
       guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let method = object["method"] as? String else { return }
       let params = object["params"] as? [String: Any] ?? [:]
