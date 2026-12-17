@@ -109,7 +109,9 @@ final class RuntimeSession: @unchecked Sendable {
                         try self.process(command)
                         continuation.resume()
                     } catch {
-                        self.finish(lost: self.state != nil)
+                        // The caller owns command errors. A generic loss callback
+                        // racing that error would hide the specific recovery cue.
+                        self.finish(lost: self.state != nil && error as? Failure == .disconnected)
                         continuation.resume(throwing: error)
                     }
                 }
@@ -169,8 +171,8 @@ final class RuntimeSession: @unchecked Sendable {
             return service
         }
         let data = try socket.reply(timeout: session == nil ? .seconds(10) : .seconds(2))
-        let reply = try JSONDecoder().decode(Reply.self, from: data)
-        guard reply.version == 1 else { throw Failure.invalidReply }
+        guard let reply = try? JSONDecoder().decode(Reply.self, from: data),
+              reply.version == 1 else { throw Failure.invalidReply }
         if reply.state == .ended { throw Failure.disconnected }
         if reply.state == .busy { throw Failure.busy }
         if reply.state == .unavailable { throw Failure.unavailable }

@@ -35,6 +35,19 @@ struct ShortcutTests {
         #expect(controlSpace.label == "⌃Space")
     }
 
+    @Test func replacingAShortcutRetiresOnlyTheSuccessfulPredecessor() {
+        var ids = ShortcutIDs()
+        let original = ids.allocate()
+        ids.current = original
+        let failed = ids.allocate()
+        #expect(ids.current == original)
+        let replacement = ids.allocate()
+        ids.current = replacement
+        #expect(ids.current != original && ids.current != failed)
+        ids.current = nil
+        #expect(ids.allocate() != replacement)
+    }
+
     @Test func unknownModifiersAreRejected() {
         #expect(!IslandShortcut(keyCode: UInt32(kVK_Space), modifiers: 0x4000).isUsable)
         #expect(!IslandShortcut(keyCode: 200, modifiers: UInt32(optionKey)).isUsable)

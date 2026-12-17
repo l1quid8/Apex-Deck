@@ -232,6 +232,19 @@ struct RuntimeSessionTests {
         try await f.step(.text("A little warmer"), "text", "ready", seq: 3)
     }
 
+    @Test(arguments: ["busy", "unavailable", "unexpected"])
+    func commandErrorRevokesWithoutMaskingReason(reply: String) async throws {
+        let f = try Fixture()
+        try await f.step(.reserve, "reserve", "reserved")
+        let reason: Failure = reply == "busy" ? .busy : reply == "unavailable" ? .unavailable : .invalidReply
+        await #expect(throws: reason) {
+            try await f.step(.consent, "consent", reply, seq: 1)
+        }
+        #expect(try f.helper.request()["method"] as? String == "driver/stop")
+        #expect(await !f.waitForLoss(timeout: .now()))
+        await #expect(throws: Failure.cancelled) { try await f.client.perform(.consent) }
+    }
+
     @Test func endedReplyRevokesOnce() async throws {
         let f = try Fixture()
         try await f.step(.reserve, "reserve", "reserved")
@@ -363,6 +376,17 @@ struct IslandControllerTests {
         #expect(!ui.isLive)
         #expect(ui.shelf?.kind == .warn)
         #expect(throws: Failure.disconnected) { try daemon.server.reply(timeout: .milliseconds(100)) }
+    }
+
+    @Test func refusedConsentKeepsTheRecoveryMessage() async throws {
+        let (ui, daemon, helper) = try await reserve()
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "consent")
+        try daemon.answer("busy")
+        try await waitUntil { ui.model.phase == .ended }
+        #expect(try helper.request()["method"] as? String == "driver/stop")
+        #expect(ui.shelf?.words.contains("busy") == true)
     }
 
     @Test func stopInterruptsPendingConsent() async throws {

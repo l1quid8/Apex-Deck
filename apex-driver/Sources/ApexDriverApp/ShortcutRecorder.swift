@@ -94,6 +94,18 @@ struct IslandShortcut: Equatable, Sendable {
     }
 }
 
+/// A failed replacement keeps the old binding alive. Queued events for
+/// retired registrations must never invoke the new shortcut.
+struct ShortcutIDs {
+    private var last: UInt32 = 0
+    var current: UInt32?
+
+    mutating func allocate() -> UInt32 {
+        last &+= 1
+        return last
+    }
+}
+
 /// Keeps exactly one global hot key registered, and says so when it fails.
 @MainActor
 final class ShortcutRegistrar {
@@ -102,6 +114,7 @@ final class ShortcutRegistrar {
     private(set) var current: IslandShortcut?
     private var hotKey: EventHotKeyRef?
     private var handler: EventHandlerRef?
+    private var ids = ShortcutIDs()
     private let action: () -> Void
 
     init(action: @escaping () -> Void) {
@@ -114,7 +127,7 @@ final class ShortcutRegistrar {
         if current == shortcut { return .registered }
         guard shortcut.isUsable else { return .invalid }
         var reference: EventHotKeyRef?
-        let identifier = EventHotKeyID(signature: OSType(0x4150_4452), id: 1) // "APDR"
+        let identifier = EventHotKeyID(signature: OSType(0x4150_4452), id: ids.allocate()) // "APDR"
         let status = RegisterEventHotKey(shortcut.keyCode, shortcut.modifiers, identifier,
                                          GetApplicationEventTarget(), 0, &reference)
         guard status == noErr, let reference else { return .taken }
@@ -128,16 +141,21 @@ final class ShortcutRegistrar {
                       GetEventParameter(event, EventParamName(kEventParamDirectObject),
                                         EventParamType(typeEventHotKeyID), nil,
                                         MemoryLayout<EventHotKeyID>.size, nil, &key) == noErr,
-                      key.signature == 0x4150_4452, key.id == 1 else { return OSStatus(eventNotHandledErr) }
+                      key.signature == 0x4150_4452 else { return OSStatus(eventNotHandledErr) }
                 let registrar = Unmanaged<ShortcutRegistrar>.fromOpaque(user).takeUnretainedValue()
-                MainActor.assumeIsolated { registrar.action() }
-                return noErr
+                let id = key.id
+                return MainActor.assumeIsolated {
+                    guard registrar.ids.current == id else { return OSStatus(eventNotHandledErr) }
+                    registrar.action()
+                    return noErr
+                }
             }, 1, &spec, box, &handler)
             guard installed == noErr else {
                 UnregisterEventHotKey(reference)
                 return .invalid
             }
         }
+        ids.current = identifier.id
         if let hotKey { UnregisterEventHotKey(hotKey) }
         hotKey = reference
         current = shortcut
@@ -145,6 +163,7 @@ final class ShortcutRegistrar {
     }
 
     func unregister() {
+        ids.current = nil
         if let hotKey { UnregisterEventHotKey(hotKey) }
         if let handler { RemoveEventHandler(handler) }
         handler = nil

@@ -86,6 +86,7 @@ final class IslandController {
         case .busy: message = "Desktop busy. Try again when it’s free."
         case .untrusted: message = "Couldn’t verify Apex Deck. Reinstall it."
         case .unavailable: message = IslandModel.recovery
+        case .invalidReply: message = "Unexpected reply. Check for an Apex Deck update."
         default: message = "Preview disconnected. Open it again to retry."
         }
         release()

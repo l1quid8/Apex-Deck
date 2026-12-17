@@ -17,6 +17,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var lastShortcut: ContinuousClock.Instant?
     private var selectedScreen: NSScreen?
     private var textRequested = false
+    private var previousApp: NSRunningApplication?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         controller.observe { [weak self] in self?.refresh() }
@@ -26,8 +27,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let workspace = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
                      NSWorkspace.sessionDidResignActiveNotification] {
-            workspace.addObserver(self, selector: #selector(stop), name: name, object: nil)
+            workspace.addObserver(self, selector: #selector(sessionUnavailable(_:)), name: name, object: nil)
         }
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(sessionUnavailable(_:)), name: Notification.Name("com.apple.screenIsLocked"),
+            object: nil, suspensionBehavior: .deliverImmediately)
         if UserDefaults.standard.bool(forKey: "shortcutEnabled") {
             enableShortcut()
             if registrar.current == nil { return }
@@ -47,9 +51,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
-        stop()
+        sessionUnavailable(notification)
         registrar.unregister()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+        DistributedNotificationCenter.default().removeObserver(self)
+    }
+
+    @objc private func sessionUnavailable(_ notification: Notification) {
+        previousApp = nil
+        stop()
+        recorder?.close()
+        recorder = nil
     }
 
     private func shortcutPressed() {
@@ -85,7 +97,21 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func stop() {
         lastShortcut = nil
+        textRequested = false
         controller.stop()
+    }
+
+    private func rememberFocus() {
+        let front = NSWorkspace.shared.frontmostApplication
+        previousApp = front == .current ? nil : front
+    }
+
+    private func restoreFocus() {
+        defer { previousApp = nil }
+        // Respect a manual switch to another app while a window was open.
+        guard NSApp.isActive, let previousApp, !previousApp.isTerminated else { return }
+        NSApp.yieldActivation(to: previousApp)
+        previousApp.activate(options: [])
     }
 
     private func currentLayout() -> IslandLayout? {
@@ -101,16 +127,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func refresh() {
-        if controller.model.phase != .consent {
-            consent?.close()
-            consent = nil
+        if controller.model.phase != .consent, let consent {
+            self.consent = nil
+            consent.close()
+            restoreFocus()
         }
         if !controller.model.acceptsTextRequest { textRequested = false }
         if controller.model.phase == .ended { lastShortcut = nil }
         syncEscape()
-        if !controller.canBecomeKey, panel?.isKeyWindow == true {
-            panel?.makeFirstResponder(nil)
-            panel?.resignKey()
+        if !controller.canBecomeKey, let panel, panel.canTakeKey {
+            panel.canTakeKey = false
+            panel.makeFirstResponder(nil)
+            // Relinquish WindowServer's key grab before submitting the text.
+            panel.orderOut(nil)
+            restoreFocus()
         }
         guard controller.model.isVisible else {
             panel?.orderOut(nil)
@@ -125,7 +155,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let view = IslandView(controller: controller, layout: layout, shelfOpen: open)
         let panel = self.panel ?? IslandPanel()
         self.panel = panel
-        panel.setFrame(frame, display: false)
+        panel.setFrame(frame, display: true)
         if let hosting {
             hosting.rootView = view
         } else {
@@ -138,9 +168,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             hosting = host
         }
         hosting?.hitAreas = layout.hitAreas(shelfOpen: open)
+        let enteringText = controller.canBecomeKey && !panel.canTakeKey
+        if enteringText { rememberFocus() }
         panel.canTakeKey = controller.canBecomeKey
         if !panel.isVisible { panel.orderFrontRegardless() }
-        if controller.canBecomeKey { panel.makeKeyAndOrderFront(nil) }
+        if enteringText { panel.makeKeyAndOrderFront(nil) }
         openRequestedText()
     }
 
@@ -232,6 +264,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func recordShortcut() {
         if let recorder { recorder.makeKeyAndOrderFront(nil); return }
+        guard !controller.model.isVisible || controller.model.phase == .ended else { return }
+        rememberFocus()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 370, height: 100),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -242,6 +276,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             guard let self else { return }
             self.recorder?.close()
             self.recorder = nil
+            self.restoreFocus()
             guard let next else { return }
             if self.registrar.register(next) == .registered {
                 self.shortcut = next
@@ -265,6 +300,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func askConsent() {
         guard consent == nil else { return }
+        rememberFocus()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 175),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false

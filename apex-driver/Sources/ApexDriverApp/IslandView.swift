@@ -62,6 +62,7 @@ struct IslandView: View {
                     Button(action: controller.showDetails) {
                         Text(controller.paused ? "Paused" : controller.target)
                             .font(.system(size: 12, weight: .medium))
+                            .minimumScaleFactor(0.9)
                             .lineLimit(1)
                     }
                     .accessibilityLabel("Preview details")
@@ -142,7 +143,7 @@ struct Waveform: View {
                     .frame(width: 2.5, height: muted ? 3 : height)
             }
         }
-        .frame(width: 34, height: 18)
+        .frame(width: cloud ? 26 : 34, height: 18)
     }
 }
 
