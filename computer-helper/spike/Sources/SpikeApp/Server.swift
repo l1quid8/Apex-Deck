@@ -517,6 +517,9 @@ final class Server {
     let latch = self.latch
     let hands = latch.handsMark()
     let tookOver = { latch.handsMoved(since: hands) }
+    // Created when the action starts, so waits after it wake on the app's own change reports.
+    var watch: AXChangeWatch?
+    defer { watch?.stop() }
     let (before, after, strayFront) = try ActionCheck.run(targetPID: app.processIdentifier, background: !foreground, validate: { try ActionTrace.span(trace, .validate) {
       try validate()
       mode = try input.mode(for: target, foreground: foreground)
@@ -531,8 +534,8 @@ final class Server {
       return (app?.processIdentifier, app?.localizedName ?? "")
     }, prepare: { try ActionTrace.span(trace, .prepare) { try prepare(mode) } },
       observe: { ActionTrace.span(trace, .observe, n: observations.next()) { observe(target, id: id) } },
-      act: { try ActionTrace.span(trace, .act) { try body(mode) } },
-      wait: { seconds in ActionTrace.span(trace, .wait, n: waits.next(), ms: Int((seconds * 1000).rounded())) { Thread.sleep(forTimeInterval: seconds) } },
+      act: { try ActionTrace.span(trace, .act) { watch = AXChangeWatch(pid: app.processIdentifier); try body(mode) } },
+      wait: { seconds in ActionTrace.span(trace, .wait, n: waits.next(), ms: Int((seconds * 1000).rounded())) { if let watch { watch.wait(seconds) } else { Thread.sleep(forTimeInterval: seconds) } } },
       now: { ProcessInfo.processInfo.systemUptime },
       recover: { original in
         guard mode == .background else { return }
