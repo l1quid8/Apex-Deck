@@ -1422,7 +1422,7 @@ html[data-platform="windows"] .titlebar {
   align-items: center;
 }
 .work-steps-window > .work-steps-item-enter {
-  animation: work-steps-row-in 320ms cubic-bezier(0.22, 0.61, 0.36, 1) both;
+  animation: work-steps-row-in 320ms cubic-bezier(0.22, 0.61, 0.36, 1) backwards;
 }
 .work-steps-activity > .work-steps-window.work-steps-window-inspecting {
   height: auto;

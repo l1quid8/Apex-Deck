@@ -83,9 +83,24 @@ test('desktop live activity window keeps fixed height across steps, pins newest 
       import { app, BrowserWindow } from 'electron';
 
       app.whenReady().then(async () => {
-        const win = new BrowserWindow({ width: 700, height: 800, show: false, webPreferences: { contextIsolation: true } });
+        const win = new BrowserWindow({
+          width: 700,
+          height: 800,
+          show: false,
+          webPreferences: { contextIsolation: true, offscreen: true, backgroundThrottling: false },
+        });
         const run = (fn, ...args) => win.webContents.executeJavaScript('(' + fn.toString() + ')(' + args.map((a) => JSON.stringify(a)).join(',') + ')');
         const tick = () => new Promise((r) => setTimeout(r, 40));
+        const waitForAnimations = async () => {
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            const done = await run(() => [...document.querySelectorAll('.work-steps-window .work-steps-item')]
+              .every((el) => el.getAnimations().every((anim) => anim.playState === 'finished')));
+            if (done) return;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          throw new Error('Timed out waiting for live activity window animations to settle');
+        };
 
         try {
           await win.loadURL('http://127.0.0.1:${port}/__live_window');
@@ -138,8 +153,8 @@ test('desktop live activity window keeps fixed height across steps, pins newest 
             }
           }
 
-          // After the 340ms glide/enter animation finishes, visual coordinates settle cleanly at slot positions.
-          await new Promise((r) => setTimeout(r, 400));
+          // Wait for the glide/enter animations to settle, then verify exact slot visual coordinates.
+          await waitForAnimations();
           const settled = await measure();
           assert.deepEqual(settled.items.map((item) => item.visualTop), [0, 22, 44, 66], 'rows settle cleanly into the 4 slots');
 

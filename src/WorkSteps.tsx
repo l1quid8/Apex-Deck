@@ -46,6 +46,7 @@ export function WorkSteps({ turn, live, liveWindow = false, initiallyOpen, maxSh
   const windowListRef = useRef<HTMLUListElement | null>(null);
   const prevRowTopsRef = useRef<Map<string, number>>(new Map());
   const seenRowKeysRef = useRef<Set<string>>(new Set());
+  const glideAnimationsRef = useRef<Animation[]>([]);
   const toggle = (key: string) => setOpen((o) => ({ ...o, [key]: !o[key] }));
   const nodes = stepTree(turn.steps);
   const nodeByKey = new Map(nodes.map((node) => [node.step.key, node]));
@@ -76,58 +77,53 @@ export function WorkSteps({ turn, live, liveWindow = false, initiallyOpen, maxSh
   }
 
   useLayoutEffect(() => {
+    for (const animation of glideAnimationsRef.current) animation.cancel();
+    glideAnimationsRef.current = [];
     const list = windowListRef.current;
-    if (!useLiveWindow || !list || typeof list.children === "undefined" || typeof list.getBoundingClientRect !== "function") {
+    if (!useLiveWindow || !list || typeof list.children === "undefined") {
       prevRowTopsRef.current.clear();
       return;
     }
     const children = Array.from(list.children) as HTMLElement[];
-    for (const el of children) {
-      if (el.style.transform || el.style.transition) {
-        el.style.transition = "";
-        el.style.transform = "";
-      }
-    }
-    const listTop = list.getBoundingClientRect().top;
     const nextTops = new Map<string, number>();
     for (const el of children) {
       const key = el.dataset?.stepKey;
       if (!key) continue;
-      nextTops.set(key, el.getBoundingClientRect().top - listTop);
+      // Use layout offsetTop rather than getBoundingClientRect so CSS enter/glide transforms never skew dy.
+      const top = el.offsetParent === list ? el.offsetTop : el.offsetTop - list.offsetTop;
+      nextTops.set(key, top);
       seenRowKeysRef.current.add(key);
+    }
+    if (windowInspecting) {
+      prevRowTopsRef.current.clear();
+      return;
     }
     const reduceMotion = typeof window !== "undefined" && typeof window.matchMedia === "function"
       && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const pageHidden = typeof document !== "undefined" && document.hidden === true;
     const prevTops = prevRowTopsRef.current;
-    let frame: number | null = null;
-    if (!reduceMotion && !windowInspecting && prevTops.size > 0) {
-      const moved: HTMLElement[] = [];
+    if (!reduceMotion && !pageHidden && prevTops.size > 0) {
+      const started: Animation[] = [];
       for (const el of children) {
         const key = el.dataset?.stepKey;
-        if (!key) continue;
+        if (!key || typeof el.animate !== "function") continue;
         const before = prevTops.get(key);
         const after = nextTops.get(key);
         if (before === undefined || after === undefined) continue;
         const dy = before - after;
         if (Math.abs(dy) > 0.5) {
-          el.style.transition = "none";
-          el.style.transform = `translateY(${dy}px)`;
-          moved.push(el);
+          started.push(el.animate(
+            [{ transform: `translateY(${dy}px)` }, { transform: "translateY(0)" }],
+            { duration: 340, easing: "cubic-bezier(0.22, 0.61, 0.36, 1)" },
+          ));
         }
       }
-      if (moved.length > 0 && typeof requestAnimationFrame === "function") {
-        void list.offsetHeight;
-        frame = requestAnimationFrame(() => {
-          for (const el of moved) {
-            el.style.transition = "transform 340ms cubic-bezier(0.22, 0.61, 0.36, 1)";
-            el.style.transform = "";
-          }
-        });
-      }
+      glideAnimationsRef.current = started;
     }
     prevRowTopsRef.current = nextTops;
     return () => {
-      if (frame !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame);
+      for (const animation of glideAnimationsRef.current) animation.cancel();
+      glideAnimationsRef.current = [];
     };
   }, [useLiveWindow, windowSignature, windowInspecting]);
 
