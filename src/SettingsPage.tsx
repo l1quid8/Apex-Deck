@@ -12,6 +12,7 @@ import type { Backend, KeyState } from "./backend";
 import { forgetModels, rememberedModels } from "./modelMemory";
 import { isWindows, showInFileManagerLabel } from "./paths";
 import { LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
+import { CREDENTIAL_LOADING, canOfferAddKey, credentialNote, statusesFromLookup, type CredentialStatus } from "./credentialStatus.ts";
 import { withFinanceTimeout } from "./moreDataStore.ts";
 import { providerEnabled } from "./providers";
 import { CALL_VOICES, DEFAULT_META_MODEL, DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_VOICE, META_MODELS, REALTIME_MODELS, REALTIME_VOICES, defaultVoiceOf, readVoiceSettings, realtimeVoiceLabel } from "./voice/settings";
@@ -665,6 +666,8 @@ function VersionRow({ updates, onRestart, compact }: { updates: UpdateStatus; on
 
 const IMAGE_KEYS = [{ name: "OPENAI_API_KEY", image: "chatgpt" }, { name: "XAI_API_KEY", image: "grok" }, { name: "VENICE_API_KEY", image: "venice" }];
 const KEY_STATE_LABEL: Record<KeyState, string> = { saved: "Saved", environment: "From environment", missing: "Missing" };
+/** Where a saved key lives on this machine, so the copy is not Mac-only. */
+const KEY_STORE_NAME = isWindows ? "Credential Manager" : "Keychain";
 
 function usageNote(agents: number, image?: string) {
   const parts = [];
@@ -673,7 +676,7 @@ function usageNote(agents: number, image?: string) {
   return parts.length>0 ? `${parts.join(". ")}.` : "Not used by a saved agent yet.";
 }
 
-function KeyRow({ name, note, state, backend, onChanged }: { name: string; note: string; state?: KeyState; backend: Backend; onChanged: ()=>void }) {
+function KeyRow({ name, note, status, backend, onChanged, onRetry }: { name: string; note: string; status: CredentialStatus; backend: Backend; onChanged: ()=>void; onRetry: ()=>void }) {
   const [editing,setEditing]=useState(false);
   const [draft,setDraft]=useState("");
   const [busy,setBusy]=useState(false);
@@ -688,10 +691,12 @@ function KeyRow({ name, note, state, backend, onChanged }: { name: string; note:
     setBusy(true); setError("");
     try{ await backend.apiKeyRemove(name); onChanged(); } catch(e){ fail(e); } finally{ setBusy(false); }
   };
+  const state = status.phase === "ready" ? status.state : undefined;
   return <>
-    <Row label={name} note={error || note}>
-      {!backend.demo && state && <span className={state==="missing" ? "key-state missing" : "key-state found"}><span className="dot" aria-hidden="true"/>{KEY_STATE_LABEL[state]}</span>}
-      {!editing && <button className="ghost" disabled={busy} aria-label={`${state==="saved" || state==="environment" ? "Replace" : "Add"} ${name} key`} onClick={()=>{ setError(""); setEditing(true); }}>{state==="saved" || state==="environment" ? "Replace" : "Add key"}</button>}
+    <Row label={name} note={error || credentialNote(status, () => note)}>
+      {!backend.demo && status.phase === "ready" && <span className={status.state==="missing" ? "key-state missing" : "key-state found"}><span className="dot" aria-hidden="true"/>{KEY_STATE_LABEL[status.state]}</span>}
+      {!editing && canOfferAddKey(status) && <button className="ghost" disabled={busy} aria-label={`${state==="saved" || state==="environment" ? "Replace" : "Add"} ${name} key`} onClick={()=>{ setError(""); setEditing(true); }}>{state==="saved" || state==="environment" ? "Replace" : "Add key"}</button>}
+      {!editing && status.phase === "error" && <button className="ghost" disabled={busy} onClick={onRetry}>Retry</button>}
       {state==="saved" && !editing && <button className="ghost" disabled={busy} aria-label={`Remove ${name} key`} onClick={remove}>Remove</button>}
     </Row>
     {editing && <Row label="New key" note="Enter saves. Deck never shows it again.">
@@ -721,10 +726,11 @@ function ProvidersSection({ settings, onChange, agents, profiles, backend, highl
     return map;
   },[profiles]);
   const names=useMemo(()=>[...uses.keys()].sort((a,b)=>a.localeCompare(b)),[uses]);
-  const [states,setStates]=useState<Record<string,KeyState>>({});
+  const [statuses,setStatuses]=useState<Record<string,CredentialStatus>>({});
   const refresh=useCallback(()=>{
-    if(names.length===0){ setStates({}); return; }
-    backend.apiKeyStatus(names).then(list=>setStates(Object.fromEntries(names.map((n,i)=>[n,list[i]]))), ()=>setStates({}));
+    if(names.length===0){ setStatuses({}); return; }
+    setStatuses(Object.fromEntries(names.map(n=>[n,CREDENTIAL_LOADING])));
+    void statusesFromLookup(names, ()=>backend.apiKeyStatus(names)).then(setStatuses);
   },[backend,names]);
   useEffect(()=>{ refresh(); },[refresh]);
   return <>
@@ -744,9 +750,9 @@ function ProvidersSection({ settings, onChange, agents, profiles, backend, highl
       <p className="settings-note">All {rows.length} provider/tool categories are listed above. Hidden items stay usable in existing chats.</p>
       <p className="settings-note"><a href="#provider-list" onClick={(e)=>{ e.preventDefault(); document.getElementById('provider-list')?.scrollIntoView({ block: 'start' }); }}>Jump to the provider list</a></p>
     </Advanced>
-    <div className="settings-subhead"><h3>Provider credentials</h3><p>Keys your agents and /image use. Saved in this Mac's Keychain, or a private file on Linux servers. Deck never shows a saved key again.</p></div>
+    <div className="settings-subhead"><h3>Provider credentials</h3><p>Keys your agents and /image use. Saved in your {KEY_STORE_NAME}, or a private file on Linux servers. Deck never shows a saved key again.</p></div>
     <div className={`settings-card ${highlightId==='api-key' ? 'search-highlight' : ''}`} id="api-key">
-      {names.map(name=><KeyRow key={name} name={name} note={usageNote(uses.get(name)?.agents ?? 0, uses.get(name)?.image)} state={states[name]} backend={backend} onChanged={refresh} />)}
+      {names.map(name=><KeyRow key={name} name={name} note={usageNote(uses.get(name)?.agents ?? 0, uses.get(name)?.image)} status={statuses[name] ?? CREDENTIAL_LOADING} backend={backend} onChanged={refresh} onRetry={refresh} />)}
       {names.length===0 && <Row label="No API keys referenced yet" note="Add an OpenAI-compatible provider or use a saved agent that references an API key env var." />}
     </div>
     {!backend.demo && typeof backend.financeSnapshot === "function" && <PlaidSettingsCard backend={backend} highlight={highlightId==='plaid-keys'} />}
