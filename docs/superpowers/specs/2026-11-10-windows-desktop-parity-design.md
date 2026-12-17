@@ -28,8 +28,8 @@ separate milestones. Do not describe the shared-UI catch-up as full parity.
   main. Preserve its protected transaction and signature checks.
 - Windows calls are hidden by platform gates. GPT-Live already has a
   helper-independent path, but Local and Meta use the speech helper. Desktop
-  local speech currently supports Apple Silicon; the daemon also has a Linux
-  CPU implementation. There is no Windows speech manifest/runtime.
+  local speech supports Apple Silicon and now Windows x64 (CPU); the daemon
+  still gates phone relay to Apple Silicon and Linux.
 - Native computer use is a signed Swift Mac app with a Mac-only engine adapter
   and Unix transport. A copied `.app` is not a Windows implementation.
 - Talk-only/all-agent workflows and some gateway CLI providers require an OS

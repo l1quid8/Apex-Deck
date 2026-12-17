@@ -9,7 +9,7 @@ import { runnerCommand, runnerAction } from './runner/client.ts';
 import { defaultLimits, type RunnerKind, type RunnerConfig } from './runner/types.ts';
 import { RunnerSetup } from './runner/RunnerSetup.tsx';
 import { ThreadComposerBox, ComposerModeControls } from './ThreadComposer';
-import { isWindows, pathBase } from "./paths";
+import { pathBase } from "./paths";
 import { LOCAL_HOST_NAME } from "./hostFacts.ts";
 import { RunnerDrawer } from './runner/RunnerDrawer.tsx';
 import './runner/runner.css';
@@ -3640,7 +3640,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
               <span className="hint">{accessNote}</span>
             </div>
           )}
-          {!isWindows && <label className="voice-field">
+          <label className="voice-field">
             Voice
             <span className="voice-pick">
               <select name="voice" value={draft.voice ?? ""} onChange={(e) => set("voice", e.target.value)}>
@@ -3652,7 +3652,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
               <VoiceSampleButton voice={draft.voice || defaultVoiceOf(voiceConfig)} />
             </span>
             <span className="hint">How it sounds on calls. Default follows Settings. Picking a voice during a call changes only that chat.</span>
-          </label>}
+          </label>
           <PersonaDraft
             key={`persona:${editing ?? "new"}`}
             writers={personaWriters(

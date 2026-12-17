@@ -10,6 +10,86 @@ const digest = async (file) => {
   for await (const b of createReadStream(file)) hash.update(b);
   return hash.digest("hex");
 };
+// Local speech runs on Apple Silicon Macs (MLX) and Windows x64 (CPU only). Every
+// other platform stays off; the daemon makes the same two choices on its side.
+const targets = new Map([
+  ["darwin:arm64", { manifest: "runtime-manifest.json", engine: "mlx" }],
+  ["win32:x64", { manifest: "runtime-manifest-win32-x64.json", engine: "cpu" }],
+]);
+export const UNSUPPORTED =
+  "Local voice requires Apple Silicon macOS or Windows x64";
+/** The runtime this build can install, or null when the platform is not one. */
+export function voiceTarget(platform = process.platform, arch = process.arch) {
+  return targets.get(`${platform}:${arch}`) ?? null;
+}
+/** The private interpreter: python/python.exe on Windows, python/bin/python3 elsewhere. */
+export function interpreterPath(root, platform = process.platform) {
+  return platform === "win32"
+    ? path.win32.join(root, "python", "python.exe")
+    : path.posix.join(root, "python", "bin", "python3");
+}
+/** Windows has no /usr/bin; its tar.exe lives in System32. */
+export function extractorPath(platform = process.platform, env = process.env) {
+  if (platform !== "win32") return "/usr/bin/tar";
+  const systemRoot = env.SystemRoot ?? env.SYSTEMROOT ?? env.WINDIR;
+  return systemRoot
+    ? path.win32.join(systemRoot, "System32", "tar.exe")
+    : "C:\\Windows\\System32\\tar.exe";
+}
+/** The check the installed engines must pass before a runtime counts as ready. */
+export function importCheck(platform = process.platform) {
+  return platform === "win32"
+    ? 'import ctranslate2, faster_whisper, kokoro_onnx, onnxruntime, websockets; from transformers import WhisperFeatureExtractor; import importlib.util; assert importlib.util.find_spec("silero_vad"); print("ok")'
+    : 'import mlx.core, mlx_whisper, mlx_audio, silero_vad, websockets; print("ok")';
+}
+// Windows has no HOME and no /usr/bin, and the helper must never reach a system
+// Python. Pass only what Windows needs, with the private Python first on PATH.
+const windowsPassThrough = [
+  "SYSTEMROOT",
+  "SystemRoot",
+  "WINDIR",
+  "USERPROFILE",
+  "TEMP",
+  "TMP",
+  "LOCALAPPDATA",
+  "APPDATA",
+  "PATHEXT",
+  "ComSpec",
+  "PROCESSOR_ARCHITECTURE",
+  "NUMBER_OF_PROCESSORS",
+];
+export function launchEnvironment({
+  root,
+  platform = process.platform,
+  env = process.env,
+}) {
+  const common = {
+    HF_HUB_OFFLINE: "1",
+    TRANSFORMERS_OFFLINE: "1",
+    HF_HOME: (platform === "win32" ? path.win32 : path.posix).join(root, "cache"),
+    PYTHONNOUSERSITE: "1",
+    TOKENIZERS_PARALLELISM: "false",
+  };
+  if (platform !== "win32")
+    return { HOME: env.HOME, PATH: "/usr/bin:/bin", ...common };
+  const kept = {};
+  for (const name of windowsPassThrough)
+    if (env[name] !== undefined) kept[name] = env[name];
+  const home = env.USERPROFILE ?? env.HOME;
+  const systemRoot = env.SystemRoot ?? env.SYSTEMROOT ?? env.WINDIR ?? "C:\\Windows";
+  return {
+    ...kept,
+    ...(home ? { HOME: home, USERPROFILE: home } : {}),
+    PATH: [
+      path.win32.join(root, "python"),
+      path.win32.join(root, "python", "Scripts"),
+      path.win32.join(systemRoot, "System32"),
+      systemRoot,
+    ].join(path.win32.delimiter),
+    ...common,
+    PYTHONUTF8: "1",
+  };
+}
 export async function downloadVerified(
   item,
   destination,
@@ -81,8 +161,17 @@ export async function acquireInstallLock(lock) {
       alive = Date.now() - stat.mtimeMs < 300000;
     }
     if (alive) throw Error("Voice setup is already running.");
+    // Windows can lose the rename race with a dying owner; retry a few times.
     const stale = lock + ".stale-" + crypto.randomUUID();
-    await fs.rename(lock, stale);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await fs.rename(lock, stale);
+        break;
+      } catch (e) {
+        if (attempt >= 4 || !["EPERM", "EBUSY", "EACCES"].includes(e.code)) throw e;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
     await fs.rm(stale, { recursive: true, force: true });
     await fs.mkdir(lock);
   }
@@ -96,22 +185,62 @@ export async function acquireInstallLock(lock) {
       await fs.rm(lock, { recursive: true, force: true });
   };
 }
-function execute(program, args, options = {}) {
+// Windows only ends the direct child on kill; the tree needs taskkill. Wait a
+// bounded time so a helper never outlives the app, and never hang the caller.
+export async function killTree(
+  child,
+  { platform = process.platform, timeoutMs = 5000, spawn: spawner = spawn } = {},
+) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  if (platform === "win32" && Number.isInteger(child.pid)) {
+    const killer = spawner("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+      stdio: "ignore",
+      windowsHide: true,
+      detached: true,
+    });
+    killer.once("error", () => child.kill());
+  } else child.kill();
+  let timer;
+  await Promise.race([
+    exited,
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+      timer.unref?.();
+    }),
+  ]);
+  clearTimeout(timer);
+}
+function execute(program, args, { signal, spawn: spawner = spawn, ...options } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(program, args, {
+    const child = spawner(program, args, {
       ...options,
       stdio: ["ignore", "pipe", "pipe"],
     });
     let detail = "";
+    let settled = false;
+    const done = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      fn(value);
+    };
+    // Cancel must not leave a pip or tar child behind.
+    const onAbort = () =>
+      void killTree(child, { platform: options.platform, spawn: spawner }).then(
+        () => done(reject, Error("Voice setup canceled")),
+      );
     child.stderr.on("data", (b) => {
       detail = (detail + b.toString()).slice(-2000);
     });
-    child.once("error", reject);
+    child.once("error", (e) => done(reject, e));
     child.once("exit", (code) =>
       code === 0
-        ? resolve()
-        : reject(Error(`Voice setup command failed (${code}): ${detail}`)),
+        ? done(resolve)
+        : done(reject, Error(`Voice setup command failed (${code}): ${detail}`)),
     );
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 export class VoiceRuntimeManager {
@@ -124,8 +253,9 @@ export class VoiceRuntimeManager {
     progress = () => {},
     log = () => {},
     idleMs = 600000,
+    spawn: spawner = spawn,
   }) {
-    Object.assign(this, { root, source, origins, platform, arch, progress, log, idleMs });
+    Object.assign(this, { root, source, origins, platform, arch, progress, log, idleMs, spawn: spawner });
     this.owner = null;
     this.child = null;
     this.installing = null;
@@ -133,16 +263,18 @@ export class VoiceRuntimeManager {
     this.idle = null;
     this.starting = null;
   }
+  get windows() {
+    return this.platform === "win32";
+  }
+  get target() {
+    return voiceTarget(this.platform, this.arch);
+  }
   async manifest() {
-    return JSON.parse(
-      await fs.readFile(
-        path.join(this.source, "runtime-manifest.json"),
-        "utf8",
-      ),
-    );
+    const name = this.target?.manifest ?? "runtime-manifest.json";
+    return JSON.parse(await fs.readFile(path.join(this.source, name), "utf8"));
   }
   async status() {
-    const supported = this.platform === "darwin" && this.arch === "arm64";
+    const supported = !!this.target;
     const manifest = await this.manifest().catch(() => null);
     const version = manifest?.version ?? "1";
     const installed = !!(await fs
@@ -150,6 +282,7 @@ export class VoiceRuntimeManager {
       .catch(() => null));
     return {
       supported,
+      ...(supported ? {} : { reason: UNSUPPORTED }),
       installed,
       installing: !!this.installing,
       downloadBytes: manifest?.downloadBytes ?? 0,
@@ -158,8 +291,7 @@ export class VoiceRuntimeManager {
   }
   async install() {
     if (this.installing) return this.installing;
-    if (!(await this.status()).supported)
-      throw Error("Local voice requires Apple Silicon macOS");
+    if (!this.target) throw Error(UNSUPPORTED);
     this.abort = new AbortController();
     this.installing = this.performInstall(this.abort.signal);
     try {
@@ -188,6 +320,15 @@ export class VoiceRuntimeManager {
         total: manifest.downloadBytes,
       });
     };
+    const windows = this.windows;
+    const run = (program, args, extra = {}) =>
+      execute(program, args, {
+        signal,
+        spawn: this.spawn,
+        windowsHide: windows,
+        platform: this.platform,
+        ...extra,
+      });
     try {
       const previous = manifest.previousVersion
         ? path.join(this.root, manifest.previousVersion)
@@ -213,8 +354,13 @@ export class VoiceRuntimeManager {
       });
       if (signal.aborted) throw Error("Voice setup canceled");
       report(0, "Installing private Python runtime");
-      await execute("/usr/bin/tar", ["-xzf", archive, "-C", stage], { signal });
-      const python = path.join(stage, "python", "bin", "python3");
+      // System32 tar.exe ships with Windows 10+ and takes the same -xzf flags as
+      // GNU tar. PATH tar is the fallback if the folder ever moves.
+      let extractor = extractorPath(this.platform);
+      if (windows && !(await fs.stat(extractor).catch(() => null)))
+        extractor = "tar";
+      await run(extractor, ["-xzf", archive, "-C", stage]);
+      const python = interpreterPath(stage, this.platform);
       const wheels = path.join(stage, "wheels");
       await fs.mkdir(wheels, { recursive: true });
       for (const item of manifest.wheels) {
@@ -228,12 +374,13 @@ export class VoiceRuntimeManager {
         });
       }
       report(0, "Installing speech engines");
-      const environment = {
-        ...process.env,
-        PIP_NO_INDEX: "1",
-        PYTHONNOUSERSITE: "1",
-      };
-      await execute(
+      // Windows: the private interpreter keeps its own env so a system Python
+      // or user site-packages can never leak into the runtime. macOS keeps the
+      // environment it has always had.
+      const environment = windows
+        ? launchEnvironment({ root: stage, platform: this.platform, env: process.env })
+        : { ...process.env, PIP_NO_INDEX: "1", PYTHONNOUSERSITE: "1" };
+      await run(
         python,
         [
           "-I",
@@ -242,9 +389,10 @@ export class VoiceRuntimeManager {
           "install",
           "--no-index",
           "--no-deps",
+          "--no-warn-script-location",
           ...manifest.wheels.map((w) => path.join(wheels, w.filename)),
         ],
-        { signal, env: environment },
+        { env: environment },
       );
       for (const item of manifest.models) {
         if (!item.path.startsWith("models/") || item.path.includes(".."))
@@ -256,15 +404,9 @@ export class VoiceRuntimeManager {
         });
       }
       report(0, "Verifying local speech imports");
-      await execute(
-        python,
-        [
-          "-I",
-          "-c",
-          'import mlx.core, mlx_whisper, mlx_audio, silero_vad, websockets; print("ok")',
-        ],
-        { signal, env: environment },
-      );
+      await run(python, ["-I", "-c", importCheck(this.platform)], {
+        env: environment,
+      });
       await fs.writeFile(
         path.join(stage, "complete.json"),
         JSON.stringify({
@@ -289,8 +431,7 @@ export class VoiceRuntimeManager {
     }
   }
   async start(owner) {
-    if (!(await this.status()).supported)
-      throw Error("Local voice requires Apple Silicon macOS");
+    if (!this.target) throw Error(UNSUPPORTED);
     if (this.owner !== null && this.owner !== owner)
       throw Error("A voice call is already open in another window");
     this.owner = owner;
@@ -328,6 +469,8 @@ export class VoiceRuntimeManager {
     this.idle.unref?.();
   }
   async launch() {
+    const target = this.target;
+    if (!target) throw Error(UNSUPPORTED);
     if (!(await this.status()).installed)
       throw Error("Set up local voice first");
     const manifest = await this.manifest();
@@ -336,8 +479,8 @@ export class VoiceRuntimeManager {
     // The entry module is our signed app resource; the private runtime is writable data.
     const bootstrap =
       'import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module("voice_sidecar.server",run_name="__main__")';
-    const child = spawn(
-      path.join(root, "python/bin/python3"),
+    const child = this.spawn(
+      interpreterPath(root, this.platform),
       [
         "-I",
         "-c",
@@ -347,34 +490,40 @@ export class VoiceRuntimeManager {
         root,
         "--token-fd",
         "0",
+        "--engine",
+        target.engine,
         ...this.origins.flatMap((x) => ["--origin", x]),
       ],
       {
         stdio: ["pipe", "pipe", "pipe"],
-        env: {
-          HOME: process.env.HOME,
-          PATH: "/usr/bin:/bin",
-          HF_HUB_OFFLINE: "1",
-          TRANSFORMERS_OFFLINE: "1",
-          HF_HOME: path.join(root, "cache"),
-          PYTHONNOUSERSITE: "1",
-          TOKENIZERS_PARALLELISM: "false",
-        },
+        windowsHide: this.windows,
+        env: launchEnvironment({
+          root,
+          platform: this.platform,
+          env: process.env,
+        }),
       },
     );
     this.child = child;
     child.stdin.end(token + "\n");
     return new Promise((resolve, reject) => {
       let buffer = "";
-      const timer = setTimeout(() => {
-        child.kill();
-        reject(Error("Local voice warmup timed out"));
-      }, 90000);
+      let settled = false;
+      const stop = async (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        await killTree(child, { platform: this.platform, spawn: this.spawn });
+        reject(error);
+      };
+      const timer = setTimeout(
+        () => void stop(Error("Local voice warmup timed out")),
+        90000,
+      );
       child.stdout.on("data", (chunk) => {
         buffer += chunk.toString();
         if (buffer.length > 65536) {
-          child.kill();
-          reject(Error("Invalid helper handshake"));
+          void stop(Error("Invalid helper handshake"));
           return;
         }
         const lines = buffer.split("\n");
@@ -411,6 +560,7 @@ export class VoiceRuntimeManager {
         }
       });
       child.once("error", (e) => {
+        settled = true;
         clearTimeout(timer);
         reject(e);
       });
@@ -432,9 +582,10 @@ export class VoiceRuntimeManager {
   async shutdown() {
     clearTimeout(this.idle);
     this.abort?.abort();
-    this.child?.kill();
+    const child = this.child;
     this.connection = null;
     this.child = null;
     this.owner = null;
+    await killTree(child, { platform: this.platform, spawn: this.spawn });
   }
 }

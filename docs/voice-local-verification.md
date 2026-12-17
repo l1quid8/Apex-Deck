@@ -2,6 +2,19 @@
 
 Implementation branch: `feat/voice-calls`; packaged validation fixes: `fix/voice-packaged-validation`. Unmerged, unpublished development work. Signed isolated test apps were built for validation; no release DMG or installed-app replacement was performed.
 
+## Windows x64
+
+Local voice also installs and runs on Windows 11 x64 with the same models on the
+CPU (no CUDA, no torch, no system Python). `desktop/voiceRuntime.mjs` picks
+`runtime-manifest-win32-x64.json`, launches the private `python/python.exe` with
+`--engine cpu`, unpacks with the Windows `tar.exe` in System32, verifies the CPU
+engines instead of the MLX ones, and ends the helper process tree with
+`taskkill /T` so nothing outlives the app. The Mac MLX path is unchanged.
+Nothing here is proven on real hardware yet: manifest selection, interpreter
+path, extractor, import check, launch arguments, environment, and helper
+shutdown are covered by unit tests only, and the Windows acceptance pass on a
+real PC is still owed.
+
 ## Implemented
 
 - Composer microphone immediately beside Send; one agent starts directly, multiple agents show a recipient picker.

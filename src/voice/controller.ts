@@ -594,7 +594,7 @@ export function createVoiceController<R = VoiceRuntime>(
         throw Error("Use the call’s preview button while a call is active.");
       const status = await deps.runtime.status();
       if (!status.supported)
-        throw Error(status.reason ?? "Local calls require Apple Silicon macOS");
+        throw Error(status.reason ?? "Local voice requires Apple Silicon macOS or Windows x64");
       if (!status.installed)
         throw Error("Set up calls first. Start a call once to download the voices.");
       if (stopped) return finished;
@@ -675,7 +675,7 @@ export function createVoiceController<R = VoiceRuntime>(
       const status = await deps.runtime.status();
       if (myEpoch !== epoch) return;
       if (!status.supported)
-        throw Error(status.reason ?? "Local calls require Apple Silicon macOS");
+        throw Error(status.reason ?? "Local voice requires Apple Silicon macOS or Windows x64");
       if (!status.installed) {
         set({ status: "setup" });
         return;

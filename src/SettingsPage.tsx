@@ -154,8 +154,8 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
       ids.delete('phones' as any);
     }
     if (!gatewayOwner(backend)) ids.delete('gateway');
-    // Voice calls need the macOS voice helper; Windows has none yet.
-    if (isWindows) ids.delete('calls');
+    // Local voice runs on Apple Silicon Macs and Windows x64; other hosts still
+    // keep the Calls section for the hosted engines.
     return ids;
   }, [backend]);
 
@@ -932,7 +932,7 @@ function CallsSection({ settings, onChange, backend, highlightId }: { settings: 
     try{ await backend.apiKeyRemove(keyName); refreshKeys(); } catch(e){ setErr(e instanceof Error ? e.message : String(e)); } finally{ setBusy(false); }
   };
   return <div className="settings-card">
-    <Row id="engine" label="Call engine" note={"Local uses Whisper+Kokoro on this Mac. GPT-Live uses OpenAI Realtime. Meta Voice uses Meta transcription + Kokoro TTS."} highlight={highlightId==='engine'}>
+    <Row id="engine" label="Call engine" note={"Local uses Whisper+Kokoro on this machine. GPT-Live uses OpenAI Realtime. Meta Voice uses Meta transcription + Kokoro TTS."} highlight={highlightId==='engine'}>
       <span className="voice-seg" role="group" aria-label="Call engine">
         <button type="button" aria-pressed={voice.engine==="local"} onClick={()=>setEngine("local")}>Local</button>
         <button type="button" aria-pressed={voice.engine==="realtime"} disabled={!canRealtime} title={!canRealtime ? "Add an OpenAI key first" : undefined} onClick={()=>setEngine("realtime")}>GPT-Live</button>

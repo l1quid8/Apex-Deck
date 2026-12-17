@@ -44,8 +44,8 @@ and one status (Needs you, Failed, Working, Paused, Offline) shows the same
 everywhere. See [docs/apexagent-delegation.md](docs/apexagent-delegation.md).
 
 **Voice calls.** The microphone beside Send starts a call with a bot in the
-thread, with a voice per bot and mute. Speech runs locally on the Mac after an
-optional download.
+thread, with a voice per bot and mute. Speech runs locally on this machine
+after an optional download, on Apple Silicon Macs and Windows x64 PCs.
 
 **iPhone app.** Pair a phone by scanning a QR code in Settings → Remote
 access and approving it on the Mac. The phone then reaches your machines on

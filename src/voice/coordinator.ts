@@ -278,5 +278,5 @@ if (typeof window !== "undefined") {
     void localController.stopSample();
     void voiceController.end("window closed");
   });
-  window.apexDeck?.voice?.onSuspend(() => void voiceController.end("Mac went to sleep"));
+  window.apexDeck?.voice?.onSuspend(() => void voiceController.end("This computer went to sleep"));
 }

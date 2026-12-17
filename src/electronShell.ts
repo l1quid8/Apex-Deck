@@ -23,7 +23,7 @@ import { clientCapabilitiesForGeneratedRuntime, type ClientCapabilities } from '
 export interface DeckBridge {
   clipboard?: { writeText(text: string): Promise<void> };
   voice?: {
-    status(): Promise<{supported:boolean;installed:boolean;installing:boolean;downloadBytes:number;requiredDiskBytes:number}>;
+    status(): Promise<{supported:boolean;installed:boolean;installing:boolean;downloadBytes:number;requiredDiskBytes:number;reason?:string}>;
     install(): Promise<unknown>; cancelInstall():Promise<void>;
     start():Promise<import('./voice/types').VoiceRuntime>;warm?():Promise<boolean>;stop():Promise<void>;
     onProgress(cb:(progress:{stage:string;downloaded:number;total:number})=>void):()=>void;
