@@ -12,9 +12,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-// SWARM-STUB(r1): the integrator replaces this line with
-// `use apex_core::computer_live::{decode_proposal, Observation, Proposal, ProposalError, Receipt};`
-pub use self::computer_live_stub::{decode_proposal, Observation, Proposal, ProposalError, Receipt};
+pub use apex_core::computer_live::{decode_proposal, Observation, Proposal, ProposalError, Receipt};
 
 /// Bumped whenever the system text or tool schema changes (part of the qualification key).
 pub const ADAPTER_VERSION: u32 = 1;
@@ -395,60 +393,6 @@ pub async fn decide(config: &DecisionConfig, request: DecisionRequest, cancel: w
         Route::Responses => Box::new(ResponsesCodec),
     };
     decide_with(codec.as_ref(), &ReqwestTransport, config, request, cancel, key).await
-}
-
-// SWARM-STUB(r1): minimal stand-ins so this lane compiles alone. Delete this
-// module and the `pub use self::computer_live_stub::…` line at the top once
-// `apex_core::computer_live` lands.
-mod computer_live_stub {
-    use serde::{Deserialize, Serialize};
-    use serde_json::Value;
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum ProposalError {
-        MalformedJson,
-        DuplicateKey,
-        UnknownVerb,
-        UnknownKey,
-        MissingKey,
-        BadValue,
-        TooLarge,
-        MultipleProposals,
-        Incomplete,
-        Cancelled,
-        Stale,
-    }
-
-    #[derive(Clone, Debug, PartialEq)]
-    pub struct Proposal(pub Value);
-
-    #[derive(Clone, Debug, Serialize, Deserialize)]
-    pub struct Receipt {
-        pub action_id: String,
-        pub view: u64,
-        pub status: String,
-        pub effects: u8,
-        pub detail: String,
-        pub next_view: Option<u64>,
-    }
-
-    #[derive(Clone, Debug, Serialize, Deserialize)]
-    pub struct Observation(pub Value);
-
-    const VERBS: [&str; 9] = ["inspect", "point", "click", "scroll", "replace_field", "wait", "ask", "finish", "stop"];
-
-    /// Stub: size, JSON shape and verb only. The real decoder is strict per verb.
-    pub fn decode_proposal(bytes: &[u8]) -> Result<Proposal, ProposalError> {
-        if bytes.len() > 4096 {
-            return Err(ProposalError::TooLarge);
-        }
-        let v: Value = serde_json::from_slice(bytes).map_err(|_| ProposalError::MalformedJson)?;
-        let verb = v.get("verb").and_then(Value::as_str).ok_or(ProposalError::MissingKey)?;
-        if !VERBS.contains(&verb) {
-            return Err(ProposalError::UnknownVerb);
-        }
-        Ok(Proposal(v))
-    }
 }
 
 #[cfg(test)]
