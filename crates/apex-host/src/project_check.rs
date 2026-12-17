@@ -526,8 +526,12 @@ mod tests {
         #[cfg(not(unix))]
         fn count_fds() -> usize { 0 }
 
-        // Warm up runs
-        let _ = run_check_with_timeout(&temp.data(), temp.path(), "echo warm", Duration::from_secs(1)).await;
+        // Warm up runs. A `Pass` check is not racing a shorter timeout than CI
+        // load can allow: on the ubuntu-arm runner a jailed `echo pass` has
+        // taken over 1 second while ~1,800 other tests were running, so give
+        // the pass checks here a generous 15-second budget. Passing runs return
+        // as soon as `echo` finishes; the `TimedOut` checks stay at 50 ms.
+        let _ = run_check_with_timeout(&temp.data(), temp.path(), "echo warm", Duration::from_secs(15)).await;
         let _ = run_check_with_timeout(&temp.data(), temp.path(), "sleep 5", Duration::from_millis(50)).await;
 
         // /dev/fd counts the whole test process, and ~1,500 other tests open
@@ -539,7 +543,7 @@ mod tests {
         for _ in 0..3 {
             let before = count_fds();
             for _ in 0..25 {
-                let res = run_check_with_timeout(&temp.data(), temp.path(), "echo pass", Duration::from_secs(1)).await;
+                let res = run_check_with_timeout(&temp.data(), temp.path(), "echo pass", Duration::from_secs(15)).await;
                 assert_eq!(res, CheckResult::Pass);
 
                 let res = run_check_with_timeout(&temp.data(), temp.path(), "sleep 5", Duration::from_millis(50)).await;
