@@ -224,6 +224,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let panel = self.panel ?? IslandPanel()
         self.panel = panel
         panel.setFrame(frame, display: true)
+        // The helper must not read the Island's own pixels as a takeover.
+        controller.updateIslandRects([IslandRects.global(
+            frame: frame, primaryScreenHeight: NSScreen.screens.first?.frame.height ?? frame.maxY)])
         if let hosting {
             hosting.rootView = view
         } else {
@@ -321,6 +324,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
         }
         menu.addItem(.separator())
+        addDriverItems(to: menu)
+        menu.addItem(.separator())
         if controller.setting == nil {
             // Bind the action to its displayed title. An asynchronous reply
             // while this menu is open must never invert the user's choice.
@@ -335,6 +340,90 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                      action: #selector(emergencyOff), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit ApexDriver", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    }
+
+    // MARK: Model decisions, supervised clicks, voice, profile
+
+    private func addDriverItems(to menu: NSMenu) {
+        controller.loadProfiles()
+        let decide = menu.addItem(withTitle: "Allow model decisions", action: #selector(toggleDecide), keyEquivalent: "")
+        decide.target = self
+        decide.state = controller.capabilities["decide"] == true ? .on : .off
+        let supervised = menu.addItem(withTitle: "Allow supervised clicks…", action: #selector(toggleSupervised), keyEquivalent: "")
+        supervised.target = self
+        supervised.state = controller.capabilities["supervised"] == true ? .on : .off
+
+        let voice = NSMenuItem(title: "Voice", action: nil, keyEquivalent: "")
+        let voiceMenu = NSMenu(title: "Voice")
+        for (title, mode, action) in [("Off", VoiceMode.off, #selector(voiceOff)),
+                                      ("On this Mac", .local, #selector(voiceLocal)),
+                                      ("Cloud…", .cloud, #selector(voiceCloud))] {
+            let item = voiceMenu.addItem(withTitle: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.state = controller.voiceMode == mode ? .on : .off
+        }
+        voice.submenu = voiceMenu
+        voice.title = "Voice: " + (["off": "Off", "local": "On this Mac", "cloud": "Cloud"][controller.voiceMode.rawValue] ?? "Off")
+        menu.addItem(voice)
+
+        let model = NSMenuItem(title: "Model", action: nil, keyEquivalent: "")
+        if controller.profiles.isEmpty {
+            model.title = "No qualified model yet"
+            model.isEnabled = false
+        } else {
+            let list = NSMenu(title: "Model")
+            for profile in controller.profiles {
+                let item = list.addItem(withTitle: profile.name, action: #selector(chooseModel(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = profile.id
+                item.state = controller.selectedProfile == profile.id ? .on : .off
+            }
+            model.title = "Model: " + (controller.profiles.first { $0.id == controller.selectedProfile }?.name ?? "Choose…")
+            model.submenu = list
+        }
+        menu.addItem(model)
+    }
+
+    /// Native confirmation first; nothing is sent unless the person agrees.
+    private func confirm(_ title: String, _ detail: String, button: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        alert.alertStyle = .warning
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    @objc private func toggleDecide() {
+        controller.setCapability("decide", on: controller.capabilities["decide"] != true)
+    }
+
+    @objc private func toggleSupervised() {
+        if controller.capabilities["supervised"] == true {
+            controller.setCapability("supervised", on: false)
+        } else if confirm("Allow supervised clicks?",
+                          "ApexDriver may click, scroll and fill one field at a time in the app you are using. " +
+                          "Each action waits for you to press ⌘↵. Esc declines.", button: "Allow") {
+            controller.setCapability("supervised", on: true)
+        }
+    }
+
+    @objc private func voiceOff() { controller.chooseVoice(.off) }
+    @objc private func voiceLocal() {
+        controller.chooseVoice(.local)
+        controller.setCapability("voice_local", on: true)
+    }
+    @objc private func voiceCloud() {
+        guard confirm("Use cloud voice?",
+                      "Your speech leaves this Mac and goes to the voice provider you pick to be turned into text. " +
+                      "Nothing is recorded by ApexDriver.", button: "Use Cloud Voice") else { return }
+        controller.chooseVoice(.cloud)
+        controller.setCapability("voice_cloud", on: true)
+    }
+    @objc private func chooseModel(_ sender: NSMenuItem) {
+        controller.chooseProfile(sender.representedObject as? String)
     }
 
     private func restoreShortcut() {

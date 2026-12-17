@@ -27,7 +27,15 @@ final class RuntimeSession: @unchecked Sendable {
     typealias Failure = InstalledRuntime.Failure
     enum Command: Sendable {
         case reserve, consent, pause, resume, mute, unmute, text(String)
+        // C3 additions. Valid only once the session is ready (island_rects: from reserved).
+        case goal(String, source: GoalSource, utterance: UInt64?, epoch: UInt64?)
+        case onset(epoch: UInt64, utterance: UInt64)
+        case continueDriving
+        case dial(ref: String, view: UInt64, op: DialOp, value: Double?)
+        case islandRects([[Int]])
     }
+    enum GoalSource: String, Sendable { case typed, speech }
+    enum DialOp: String, Sendable { case begin, set, end, revert }
     enum Setting: String, Sendable, CaseIterable {
         case enable, disable, emergency
     }
@@ -46,12 +54,34 @@ final class RuntimeSession: @unchecked Sendable {
         let op: String
         let session: String?
         let seq: UInt64?
-        let text: String?
+        var text: String?
+        var source: String?
+        var utterance: UInt64?
+        var epoch: UInt64?
+        var ref: String?
+        var view: UInt64?
+        // DEVIATION: C3 names this `op` too, which collides with the verb key.
+        var dial_op: String?
+        var value: Double?
+        var rects: [[Int]]?
+        var profile: String?
+        var voice: String?
     }
+
+    /// Consent options (C3 `consent.profile` / `consent.voice`). Set before `.consent`.
+    struct ConsentOptions: Sendable, Equatable {
+        var profile: String?
+        var voice: VoiceMode = .off
+    }
+    private var consentOptions = ConsentOptions()
+    func setConsentOptions(_ options: ConsentOptions) { gate.withLock { consentOptions = options } }
 
     private let queue = DispatchQueue(label: "dev.apexdeck.driver.preview", qos: .userInitiated)
     private let connections: InstalledRuntime.Connections
     private let onLoss: @Sendable () -> Void
+    private let onEvent: @Sendable (RuntimeEvent) -> Void
+    /// Events we could not decode or did not know. Counted, never fatal.
+    let ignoredEvents = EventTally()
     private var seq: UInt64 = 0
     private var session: String?
     private var state: State?
@@ -62,9 +92,36 @@ final class RuntimeSession: @unchecked Sendable {
     private var service: RuntimeSocket?
     private var fence: (socket: RuntimeSocket, frame: Data)?
 
-    init(connections: InstalledRuntime.Connections = .installed, onLoss: @escaping @Sendable () -> Void) {
+    init(connections: InstalledRuntime.Connections = .installed,
+         onEvent: @escaping @Sendable (RuntimeEvent) -> Void = { _ in },
+         onLoss: @escaping @Sendable () -> Void) {
         self.connections = connections
+        self.onEvent = onEvent
         self.onLoss = onLoss
+    }
+
+    /// Deliver one stream line if it is an event. False ⇒ it was a reply.
+    private func route(_ line: Data) -> Bool {
+        switch RuntimeEvent.classify(line) {
+        case .event(let event): onEvent(event); return true
+        case .ignoredEvent: ignoredEvents.ignore(); return true
+        case .reply: return false
+        }
+    }
+
+    /// Consume buffered events. A non-event line while no command is in flight,
+    /// or EOF, is revocation or a protocol error.
+    private func drainService(_ socket: RuntimeSocket) throws {
+        for line in try socket.drainLines() where !route(line) { throw Failure.invalidReply }
+    }
+
+    /// Next reply line, delivering any events that arrive before it.
+    private func streamReply(_ socket: RuntimeSocket, timeout: Duration) throws -> Data {
+        let deadline = ContinuousClock.now + timeout
+        while true {
+            let line = try socket.nextLine(timeout: ContinuousClock.now.duration(to: deadline))
+            if !route(line) { return line }
+        }
     }
 
     deinit { stop() }
@@ -91,11 +148,17 @@ final class RuntimeSession: @unchecked Sendable {
     }
 
     // Called under gate so Stop cannot miss a newly installed source.
-    private func watch(_ channel: RuntimeSocket, on monitorQueue: DispatchQueue) {
+    private func watch(_ channel: RuntimeSocket, on monitorQueue: DispatchQueue, events: Bool = false) {
         let monitor = DispatchSource.makeReadSource(fileDescriptor: channel.fd, queue: monitorQueue)
         monitor.setEventHandler { [weak self, channel] in
-            // Idle input can only mean revocation, EOF, or a protocol error.
-            if channel.hasPendingInput() { self?.finish(lost: true) }
+            guard let self else { return }
+            if events {
+                // Runs on the session queue, so it never races a reply read.
+                do { try self.drainService(channel) } catch { self.finish(lost: true) }
+            } else if channel.hasPendingInput() {
+                // Idle input can only mean revocation, EOF, or a protocol error.
+                self.finish(lost: true)
+            }
         }
         monitor.setCancelHandler { [channel] in withExtendedLifetime(channel) {} }
         monitors.append(monitor)
@@ -116,7 +179,10 @@ final class RuntimeSession: @unchecked Sendable {
                     } catch {
                         // The caller owns command errors. A generic loss callback
                         // racing that error would hide the specific recovery cue.
-                        self.finish(lost: self.state != nil && error as? Failure == .disconnected)
+                        // Input refused before anything was sent leaves the session intact.
+                        if error as? Failure != .invalidInput {
+                            self.finish(lost: self.state != nil && error as? Failure == .disconnected)
+                        }
                         continuation.resume(throwing: error)
                     }
                 }
@@ -163,6 +229,7 @@ final class RuntimeSession: @unchecked Sendable {
         let op: String
         let expected: State
         var text: String?
+        var extra: ((inout Request) -> Void)?
         switch (state, command) {
         case (nil, .reserve):
             op = "reserve"
@@ -172,7 +239,13 @@ final class RuntimeSession: @unchecked Sendable {
                 guard !stopped else { throw Failure.cancelled }
                 service = socket
             }
-        case (.reserved, .consent): op = "consent"; expected = .ready
+        case (.reserved, .consent):
+            op = "consent"; expected = .ready
+            let options = gate.withLock { consentOptions }
+            extra = {
+                $0.voice = options.voice.rawValue
+                if let id = options.profile, !id.isEmpty, id.utf8.count <= 128 { $0.profile = id }
+            }
         case (.ready, .pause): op = "pause"; expected = .paused
         case (.paused, .resume): op = "resume"; expected = .ready
         case (.ready, .mute), (.paused, .mute): op = "mute"; expected = state ?? .ended
@@ -181,17 +254,44 @@ final class RuntimeSession: @unchecked Sendable {
             op = "text"
             expected = .ready
             text = value
+        case (.ready, .goal(let value, let source, let utterance, let epoch)):
+            guard (1...1024).contains(value.count),
+                  !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  (source == .speech) == (utterance != nil && epoch != nil),
+                  source == .speech || (utterance == nil && epoch == nil) else { throw Failure.invalidInput }
+            op = "goal"; expected = .ready
+            extra = { $0.text = value; $0.source = source.rawValue; $0.utterance = utterance; $0.epoch = epoch }
+        case (.ready, .onset(let epoch, let utterance)):
+            op = "onset"; expected = .ready
+            extra = { $0.epoch = epoch; $0.utterance = utterance }
+        case (.ready, .continueDriving): op = "continue"; expected = .ready
+        case (.ready, .dial(let ref, let view, let dialOp, let value)):
+            guard ref.wholeMatch(of: /e[1-9][0-9]{0,3}/) != nil, view >= 1,
+                  (dialOp == .set) == (value != nil), value?.isFinite ?? true else { throw Failure.invalidInput }
+            op = "dial"; expected = .ready
+            extra = { $0.ref = ref; $0.view = view; $0.dial_op = dialOp.rawValue; $0.value = value }
+        case (.reserved, .islandRects(let rects)), (.ready, .islandRects(let rects)), (.paused, .islandRects(let rects)):
+            guard rects.count <= 4, rects.allSatisfy({ $0.count == 4 && $0[2] >= 0 && $0[3] >= 0 }) else {
+                throw Failure.invalidInput
+            }
+            op = "island_rects"; expected = state ?? .ended
+            extra = { $0.rects = rects }
         default: throw Failure.cancelled
         }
         if session != nil { seq += 1 }
-        let frame = try JSONEncoder().encode(Request(op: op, session: session, seq: session == nil ? nil : seq, text: text)) + [10]
+        var request = Request(op: op, session: session, seq: session == nil ? nil : seq, text: text)
+        extra?(&request)
+        let frame = try JSONEncoder().encode(request) + [10]
+        // Events may already be queued behind an idle period. Consume them first.
+        if session != nil, let service = gate.withLock({ service }) { try drainService(service) }
         let socket = try gate.withLock {
             guard !stopped, let service else { throw Failure.cancelled }
-            guard !service.hasPendingInput(), fence?.socket.hasPendingInput() != true else { throw Failure.disconnected }
+            guard !service.isClosedByPeer(), fence?.socket.hasPendingInput() != true else { throw Failure.disconnected }
             try service.sendLine(frame)
             return service
         }
-        let data = try socket.reply(timeout: session == nil ? .seconds(10) : .seconds(2))
+        let data = session == nil ? try socket.reply(timeout: .seconds(10))
+                                  : try streamReply(socket, timeout: .seconds(2))
         guard let reply = try? JSONDecoder().decode(Reply.self, from: data),
               reply.version == 1 else { throw Failure.invalidReply }
         if reply.state == .ended { throw Failure.disconnected }
@@ -216,16 +316,63 @@ final class RuntimeSession: @unchecked Sendable {
         } else if let id = reply.session, id != session {
             throw Failure.invalidReply
         }
+        // Events that raced the reply are consumed here, not mistaken for loss.
+        if expected != .reserved { try drainService(socket) }
         try gate.withLock {
-            guard !stopped, let fence, !socket.hasPendingInput(), !fence.socket.hasPendingInput()
+            guard !stopped, let fence, !socket.isClosedByPeer(), !fence.socket.hasPendingInput()
             else { throw Failure.disconnected }
             if expected == .reserved {
                 // Only the daemon sends replies. Serialize its monitor with reply reads.
                 // The Stop channel must revoke even when a daemon read is stalled.
-                watch(socket, on: queue)
+                watch(socket, on: queue, events: true)
                 watch(fence.socket, on: .global(qos: .userInitiated))
             }
             state = expected
+        }
+    }
+
+    // MARK: Settings-opening ops (own authenticated connection, no seq)
+
+    struct Profile: Equatable, Sendable { let id: String; let name: String; let level: String }
+
+    /// `capability` op. `decide|supervised|voice_local|voice_cloud`. Throws saveFailed.
+    static func setCapability(_ name: String, on: Bool, connections: InstalledRuntime.Connections) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            let client = RuntimeSession(connections: connections, onLoss: {})
+            let socket = try client.connectService()
+            let request: [String: Any] = ["version": 1, "op": "capability", "name": name, "on": on]
+            try socket.sendLine(JSONSerialization.data(withJSONObject: request) + [10])
+            let data = try socket.reply(timeout: .seconds(5))
+            guard let reply = try? JSONDecoder().decode(Reply.self, from: data),
+                  reply.version == 1, reply.session == nil else { throw Failure.invalidReply }
+            if reply.state == .saveFailed { throw Failure.saveFailed }
+            guard reply.state == (on ? .enabled : .disabled) else { throw Failure.invalidReply }
+        }.value
+    }
+
+    /// `profiles` op: qualified model profiles for the menu. Reply, then EOF.
+    static func profiles(connections: InstalledRuntime.Connections) async throws -> [Profile] {
+        try await Task.detached(priority: .userInitiated) {
+            let client = RuntimeSession(connections: connections, onLoss: {})
+            let socket = try client.connectService()
+            try socket.sendLine(JSONSerialization.data(withJSONObject: ["version": 1, "op": "profiles"]) + [10])
+            let data = try socket.nextLine(timeout: .seconds(5))
+            return try parseProfiles(data)
+        }.value
+    }
+
+    static func parseProfiles(_ data: Data) throws -> [Profile] {
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              object["version"] as? Int == 1, object["state"] as? String == "profiles",
+              Set(object.keys) == ["version", "state", "profiles"],
+              let list = object["profiles"] as? [[String: Any]], list.count <= 32 else { throw Failure.invalidReply }
+        return try list.map { item in
+            guard Set(item.keys) == ["id", "name", "level"],
+                  let id = item["id"] as? String, !id.isEmpty, id.utf8.count <= 128,
+                  let name = item["name"] as? String, !name.isEmpty, name.count <= 80,
+                  let level = item["level"] as? String, ["preview", "supervised"].contains(level)
+            else { throw Failure.invalidReply }
+            return Profile(id: id, name: name, level: level)
         }
     }
 }
