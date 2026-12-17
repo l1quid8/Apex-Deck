@@ -166,16 +166,32 @@ async fn unknown_peer_cannot_reserve_or_receive_a_token() {
 }
 
 #[tokio::test]
-async fn unterminated_or_oversized_reserve_is_rejected() {
-    for n in [0, 8200] {
+async fn reserve_requires_newline_within_frame_limit() {
+    for (size, terminated, accepted) in
+        [(32, false, false), (8192, true, true), (8193, true, false)]
+    {
         let (a, mut b) = UnixStream::pair().unwrap();
         let mut frame = br#"{"version":1,"op":"reserve"}"#.to_vec();
-        frame.extend(vec![b' '; n]);
-        if n > 0 {
+        frame.resize(size - usize::from(terminated), b' ');
+        if terminated {
             frame.push(b'\n');
         }
-        b.write_all(&frame).await.unwrap();
-        b.shutdown().await.unwrap();
-        assert!(read::<Reserve>(&mut BufReader::new(a)).await.is_none());
+        // Darwin's socket buffer can be only 8192 bytes. Start the reader
+        // alongside the writer and keep it alive until both sides finish.
+        let mut reader = BufReader::new(a);
+        let send = async {
+            b.write_all(&frame).await.unwrap();
+            b.shutdown().await.unwrap();
+        };
+        let ((), request) = timeout(Duration::from_secs(2), async {
+            tokio::join!(send, read::<Reserve>(&mut reader))
+        })
+        .await
+        .expect("reserve framing stalled");
+        assert_eq!(
+            request.is_some(),
+            accepted,
+            "size={size}, newline={terminated}"
+        );
     }
 }
