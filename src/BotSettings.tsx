@@ -3,7 +3,7 @@ import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode 
 import { createPortal } from 'react-dom';
 import type { Backend } from './backend';
 import type { Access, ApiModel, MediaSettings, ModelChoice, ParticipantConfig, Speed } from './types';
-import { accessOptions as accessOptionsFor, applyNowFirst } from './accessChange';
+import { accessOptions as accessOptionsFor } from './accessChange';
 import { SPEED_OPTIONS, supportsSpeed, speedHint } from './speed';
 import { AGENT_EFFORTS, API_EFFORTS, apiModelGroups, contextSize, defaultEffortFor, effortLabel, effortsFor, findModel, modelGroups } from './models';
 import { AccessIcon, CycleButton, ReasoningBars, SpeedGauge } from './QuickControls';
@@ -31,9 +31,6 @@ interface Props {
   meters?: ReactNode;
   talkOnly?: boolean;
   accessPending?: boolean;
-  /** A change made while this bot works, offered Apply now. */
-  accessChange?: { from: Access; to: Access };
-  onApplyAccess?: () => void;
   /** The provider's usage resets, shown under Access. */
   resets?: ReactNode;
   /** Assistant-owned snapshots never create or fetch a room. */
@@ -47,10 +44,9 @@ interface Props {
   /** Owning-host text choices for a scoped assistant; no generic fallback models. */
   offeredModels?: ModelChoice[];
 }
-export function BotSettings({ config, roomId, anchor = null, inline = false, backend, save, close, avatar, meters, accessPending = false, accessChange, onApplyAccess, talkOnly = false, resets, loadCurrent, provider, disabledReason, textOnly = false, allowManualModel = true, allowDefaultModel = true, offeredModels }: Props) {
+export function BotSettings({ config, roomId, anchor = null, inline = false, backend, save, close, avatar, meters, accessPending = false, talkOnly = false, resets, loadCurrent, provider, disabledReason, textOnly = false, allowManualModel = true, allowDefaultModel = true, offeredModels }: Props) {
   const tool = config.backend.kind === 'agent' ? config.backend.tool : null;
   const [reported, setReported] = useState<ModelChoice[]>([]);
-  const [laterChosen, setLaterChosen] = useState(false);
   const api = config.backend.kind === 'open_ai_compatible' ? config.backend : null;
   const apiUrl = api?.base_url ?? null;
   const apiKeyEnv = api?.api_key_env ?? null;
@@ -350,15 +346,7 @@ export function BotSettings({ config, roomId, anchor = null, inline = false, bac
         {resets}
       </div>
       {!talkOnly && (tool || api) && <>
-        {accessPending && accessChange && !laterChosen
-          ? <div className="bot-access-choice" role="group" aria-label="When to apply this access">
-              <p className="muted bot-access-note">Applies after this reply. Apply now stops this agent and restarts it from the chat, so it loses track of its current steps and a running command is cut off.</p>
-              <div>
-                <button type="button" className={applyNowFirst(accessChange.from, accessChange.to) ? "primary" : ""} onClick={onApplyAccess}>Apply now</button>
-                <button type="button" className={applyNowFirst(accessChange.from, accessChange.to) ? "" : "primary"} onClick={() => setLaterChosen(true)}>After this reply</button>
-              </div>
-            </div>
-          : accessPending && <p className="muted bot-access-note" role="status">Applies after this reply.</p>}
+        {accessPending && <p className="muted bot-access-note" role="status">Applies after this reply.</p>}
       </>}
       {apiPrice && <p className="muted">{apiPrice}</p>}
       {mediaBlock}

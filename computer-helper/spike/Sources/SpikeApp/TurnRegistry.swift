@@ -25,10 +25,12 @@ final class TurnRegistry {
     var grants = [String: AppIdentity]()
     var stopped = false
   }
-  /// Remembered for one Work thread only. The scope comes from the daemon and
-  /// changes on every revoke, so a missed message still cannot keep a grant.
-  private struct ThreadGrant { let identity: AppIdentity; let control: Bool }
-  private struct ThreadGrants { let scope: String; var apps = [String: ThreadGrant]() }
+  /// Remembered for one agent in one Work thread only. The scope comes from the
+  /// daemon and changes on every revoke for this agent or thread, so a missed
+  /// message still cannot keep a grant.
+  private struct GrantOwner: Hashable { let thread: String; let participant: String }
+  private struct AgentGrant { let identity: AppIdentity; let control: Bool }
+  private struct AgentGrants { let scope: String; var apps = [String: AgentGrant]() }
   private let sessionAvailable: () -> Bool
   init(sessionAvailable: @escaping () -> Bool = { true }) {
     self.sessionAvailable = sessionAvailable
@@ -38,7 +40,7 @@ final class TurnRegistry {
   private var takeoverHold = false
   private var retired = Set<String>()
   private var latches = [String: [WeakLatch]]()
-  private var threadGrants = [String: ThreadGrants]()
+  private var agentGrants = [GrantOwner: AgentGrants]()
   static func fields(_ args: [String: Any]) throws -> (String, String, String) {
     guard let thread = args["threadId"] as? String, let participant = args["participantId"] as? String,
       let token = args["turnToken"] as? String, !thread.isEmpty, !participant.isEmpty,
@@ -70,7 +72,8 @@ final class TurnRegistry {
     for old in obsolete { turns.removeValue(forKey: old); retired.insert(old); latches.removeValue(forKey: old)?.forEach { $0.value?.stop() } }
     turns[token] = Turn(thread: thread, participant: participant,
       participantName: Self.label(args["participantName"], fallback: participant), threadName: Self.label(args["threadName"], fallback: thread), token: token, access: access, assistantFullAccess: assistantFullAccess, promptFree: promptFree, control: control, grantScope: grantScope)
-    if threadGrants[thread]?.scope != grantScope { threadGrants[thread] = ThreadGrants(scope: grantScope) }
+    let owner = GrantOwner(thread: thread, participant: participant)
+    if agentGrants[owner]?.scope != grantScope { agentGrants[owner] = AgentGrants(scope: grantScope) }
     return token
   }
   func bind(_ args: [String: Any], latch: Latch? = nil) throws -> String {
@@ -114,8 +117,9 @@ final class TurnRegistry {
     lock.lock(); defer { lock.unlock() }
     guard var turn = turns[token], !turn.stopped else { throw Refusal("turn_unregistered_or_ended") }
     turn.grants[identity.bundle] = identity; turns[token] = turn
-    if forThread, threadGrants[turn.thread]?.scope == turn.grantScope {
-      threadGrants[turn.thread]?.apps[identity.bundle] = ThreadGrant(identity: identity, control: turn.access != "read")
+    let owner = GrantOwner(thread: turn.thread, participant: turn.participant)
+    if forThread, agentGrants[owner]?.scope == turn.grantScope {
+      agentGrants[owner]?.apps[identity.bundle] = AgentGrant(identity: identity, control: turn.access != "read")
     }
   }
   /// Native consent is requested only when this turn has no saved authority.
@@ -139,15 +143,16 @@ final class TurnRegistry {
     guard let turn = turns[token], !turn.stopped else { throw Refusal("app_grant_required") }
     if let identity = turn.grants[bundle] { return identity }
     // A read-only approval never carries over to a turn that can control the app.
-    guard let shared = threadGrants[turn.thread], shared.scope == turn.grantScope,
-      let grant = shared.apps[bundle], grant.control || turn.access == "read" else { throw Self.grantRequired(bundle) }
+    let owner = GrantOwner(thread: turn.thread, participant: turn.participant)
+    guard let saved = agentGrants[owner], saved.scope == turn.grantScope,
+      let grant = saved.apps[bundle], grant.control || turn.access == "read" else { throw Self.grantRequired(bundle) }
     return grant.identity
   }
-  /// App access lasts one reply unless the person allowed the whole thread, so an agent
-  /// that carries on in its next reply must ask again. Say so, rather than a bare code.
+  /// App access lasts one reply unless the person allowed this agent in this thread,
+  /// so an agent that carries on in its next reply must ask again. Say so, rather than a bare code.
   static func grantRequired(_ bundle: String) -> Refusal {
     let app = Policy.target(bundle, fullAccess: true) ? " with app \"\(bundle)\"" : ""
-    return Refusal("app_grant_required; call request_app\(app) first. App access lasts one reply unless the person allowed the whole thread, so ask again in each new reply")
+    return Refusal("app_grant_required; call request_app\(app) first. App access lasts one reply unless the person allowed this agent in this thread, so ask again in each new reply")
   }
   /// Prompt-free turns may send foreground shortcuts. Protected targets still apply.
   func isPromptFree(_ token: String?) -> Bool {
@@ -181,7 +186,7 @@ final class TurnRegistry {
   /// next registration starts a new turn.
   func stopAll() -> [[String: Any]] {
     lock.lock(); defer { lock.unlock() }
-    threadGrants.removeAll()
+    agentGrants.removeAll()
     return turns.keys.compactMap { token in
       guard var turn = turns[token], !turn.stopped else { return nil }
       turn.stopped = true; turn.grants.removeAll(); turns[token] = turn

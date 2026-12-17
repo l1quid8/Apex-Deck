@@ -1227,6 +1227,274 @@ impl Participant for SettingsReply {
     }
 }
 
+type Log = Arc<Mutex<Vec<String>>>;
+struct AccessWorker {
+    config: ParticipantConfig,
+    log: Log,
+    release: Mutex<Option<oneshot::Receiver<()>>>,
+    refuse_stop: bool,
+}
+#[async_trait]
+impl Participant for AccessWorker {
+    fn config(&self) -> &ParticipantConfig { &self.config }
+    async fn respond(&self, _: TurnRequest, _: DeltaSink<'_>) -> Result<Reply, ParticipantError> {
+        let level = format!("{:?}", self.config.access);
+        self.log.lock().unwrap().push(format!("reply at {level}"));
+        let release = self.release.lock().unwrap().take();
+        if let Some(release) = release { let _ = release.await; }
+        self.log.lock().unwrap().push(format!("finished at {level}"));
+        Ok(Reply::text(format!("replied at {level}")))
+    }
+    async fn cancel_active_turn(&self) -> Result<bool, String> {
+        self.log.lock().unwrap().push(format!("stopped {:?} worker", self.config.access));
+        if self.refuse_stop { Err("process refused to exit".into()) } else { Ok(true) }
+    }
+}
+
+/// Lower Access while a reply runs and a second prompt is already queued:
+/// the reply finishes at Full, the Full worker is stopped, and only then does
+/// the queued prompt run, at Read.
+fn lower_access_with_a_queued_prompt(refuse_stop: bool) -> (Vec<String>, Vec<RoomEvent>, Vec<String>, bool) {
+    block_on(async {
+        let log: Log = Arc::default();
+        let (release, rx) = oneshot::channel();
+        let mut config = ScriptedParticipant::new("null", &[]).config().clone();
+        config.access = apex_core::Access::Full;
+        let full = Arc::new(AccessWorker { config: config.clone(), log: log.clone(), release: Mutex::new(Some(rx)), refuse_stop });
+        let runtime = ConcurrentRoom::new(Room::new(vec![full.clone()], RoomOptions::default()));
+        let events = Mutex::new(Vec::new());
+        let sink = |event| events.lock().unwrap().push(event);
+        let id = ParticipantId::new("null");
+        let first = runtime.begin_post("@null first", None, &sink).await.unwrap();
+        let control = async {
+            let queued = runtime.begin_post("@null second", None, &sink).await.unwrap();
+            let mut queued_run = Box::pin(runtime.run(queued, &sink));
+            assert!(futures::poll!(&mut queued_run).is_pending(), "the second prompt waits behind the active reply");
+            // What the host does for an Access change during a reply.
+            let mut lowered = config.clone();
+            lowered.access = apex_core::Access::Read;
+            assert!(runtime.retire_after_turn(&id, full.clone()), "a reserved turn defers the retirement");
+            assert!(runtime.room().lock().await.replace_turn_settings(Arc::new(AccessWorker { config: lowered, log: log.clone(), release: Mutex::new(None), refuse_stop: false })));
+            assert!(!log.lock().unwrap().iter().any(|line| line.starts_with("stopped")), "nothing is stopped mid-reply");
+            release.send(()).unwrap();
+            queued_run.await;
+        };
+        futures::join!(runtime.run(first, &sink), control);
+        let transcript = runtime.room().lock().await.transcript().iter().map(|m| m.text.clone()).collect();
+        let pending = runtime.retirement_pending(&id);
+        let log = log.lock().unwrap().clone();
+        (log, events.into_inner().unwrap(), transcript, pending)
+    })
+}
+
+#[test]
+fn lowered_access_stops_the_old_worker_between_the_reply_and_the_queued_prompt() {
+    let (log, _, transcript, pending) = lower_access_with_a_queued_prompt(false);
+    assert_eq!(log, ["reply at Full", "finished at Full", "stopped Full worker", "reply at Read", "finished at Read"]);
+    assert!(transcript.contains(&"replied at Full".to_string()), "the active reply is kept");
+    assert!(transcript.contains(&"replied at Read".to_string()), "the queued prompt runs at the new level");
+    assert!(!pending);
+}
+
+#[test]
+fn a_queued_prompt_does_not_run_when_the_old_worker_will_not_stop() {
+    let (log, events, transcript, pending) = lower_access_with_a_queued_prompt(true);
+    assert_eq!(log, ["reply at Full", "finished at Full", "stopped Full worker"]);
+    assert!(!transcript.iter().any(|text| text.contains("at Read")));
+    assert!(events.iter().any(|event| matches!(event, RoomEvent::Failed { error, .. } if error.contains("process refused to exit"))));
+    assert!(pending, "the next turn tries again before it runs");
+}
+
+fn access_worker(config: &ParticipantConfig, access: apex_core::Access, log: &Log, release: Option<oneshot::Receiver<()>>) -> Arc<AccessWorker> {
+    let mut config = config.clone();
+    config.access = access;
+    Arc::new(AccessWorker { config, log: log.clone(), release: Mutex::new(release), refuse_stop: false })
+}
+
+/// A prompt waiting for the shared-folder write gate was prepared at Full.
+/// Access is lowered to Read before it gets the gate: it must run at Read,
+/// after the Full worker is stopped.
+#[test]
+fn a_prompt_waiting_for_the_write_gate_runs_at_the_lowered_access() {
+    block_on(async {
+        let log: Log = Arc::default();
+        let config = ScriptedParticipant::new("null", &[]).config().clone();
+        let full = access_worker(&config, apex_core::Access::Full, &log, None);
+        let gate = apex_core::CheckoutWriteGate::new();
+        let held = gate.acquire("another task", Arc::default()).await.unwrap();
+        let runtime = ConcurrentRoom::new(Room::new(vec![full.clone()], RoomOptions::default()))
+            .with_write_gate(gate.clone(), None);
+        let sink = |_| {};
+        let id = ParticipantId::new("null");
+        let batch = runtime.begin_post("@null go", None, &sink).await.unwrap();
+        let mut run = Box::pin(runtime.run(batch, &sink));
+        assert!(futures::poll!(&mut run).is_pending(), "the prompt waits for the write gate");
+        assert!(log.lock().unwrap().is_empty());
+        assert!(runtime.retire_after_turn(&id, full.clone()), "the waiting prompt holds the turn");
+        assert!(runtime.room().lock().await.replace_turn_settings(access_worker(&config, apex_core::Access::Read, &log, None)));
+        drop(held);
+        run.await;
+        assert_eq!(*log.lock().unwrap(), ["stopped Full worker", "reply at Read", "finished at Read"]);
+        assert!(!runtime.retirement_pending(&id));
+    });
+}
+
+/// The background cleanup for one Access change owns a turn boundary. A
+/// prompt queued after it cannot start first, and a second change made before
+/// that prompt starts is applied to it, never stopping a reply mid-turn.
+#[test]
+fn background_cleanup_never_stops_a_later_reply() {
+    block_on(async {
+        let log: Log = Arc::default();
+        let (release_first, first_rx) = oneshot::channel();
+        let (release_edits, edits_rx) = oneshot::channel();
+        let config = ScriptedParticipant::new("null", &[]).config().clone();
+        let full = access_worker(&config, apex_core::Access::Full, &log, Some(first_rx));
+        let runtime = ConcurrentRoom::new(Room::new(vec![full.clone()], RoomOptions::default()));
+        let sink = |_| {};
+        let id = ParticipantId::new("null");
+
+        let first = runtime.begin_post("@null first", None, &sink).await.unwrap();
+        let mut first_run = Box::pin(runtime.run(first, &sink));
+        assert!(futures::poll!(&mut first_run).is_pending());
+        // First change, mid-reply: Full -> Edits, with its background cleanup.
+        let edits = access_worker(&config, apex_core::Access::Edits, &log, Some(edits_rx));
+        assert!(runtime.retire_after_turn(&id, full.clone()));
+        assert!(runtime.room().lock().await.replace_turn_settings(edits.clone()));
+        let mut cleanup = Box::pin(runtime.retire_when_idle(&id));
+        assert!(futures::poll!(&mut cleanup).is_pending());
+
+        let second = runtime.begin_post("@null second", None, &sink).await.unwrap();
+        let mut second_run = Box::pin(runtime.run(second, &sink));
+        assert!(futures::poll!(&mut second_run).is_pending());
+        release_first.send(()).unwrap();
+        first_run.await;
+        assert!(futures::poll!(&mut second_run).is_pending());
+        assert!(!log.lock().unwrap().iter().any(|line| line == "reply at Edits"), "the queued prompt waits for the cleanup");
+
+        // Second change before that prompt starts: Edits -> Read.
+        assert!(runtime.retire_after_turn(&id, edits.clone()));
+        assert!(runtime.room().lock().await.replace_turn_settings(access_worker(&config, apex_core::Access::Read, &log, None)));
+        cleanup.await.unwrap();
+        let _ = release_edits.send(());
+        second_run.await;
+        assert_eq!(*log.lock().unwrap(), [
+            "reply at Full", "finished at Full", "stopped Full worker", "stopped Edits worker", "reply at Read", "finished at Read",
+        ]);
+        assert!(!runtime.retirement_pending(&id));
+    });
+}
+
+/// The queued turn has drained retirements and is waiting for the room lock
+/// when the host, holding that lock, queues the Full worker and swaps in Read.
+/// The turn must stop the Full worker before it starts at Read.
+#[test]
+fn an_access_change_made_under_the_room_lock_at_turn_start_is_retired_first() {
+    block_on(async {
+        let log: Log = Arc::default();
+        let (release_first, first_rx) = oneshot::channel();
+        let config = ScriptedParticipant::new("null", &[]).config().clone();
+        let full = access_worker(&config, apex_core::Access::Full, &log, Some(first_rx));
+        let runtime = ConcurrentRoom::new(Room::new(vec![full.clone()], RoomOptions::default()));
+        let sink = |_| {};
+        let id = ParticipantId::new("null");
+        let first = runtime.begin_post("@null first", None, &sink).await.unwrap();
+        let mut first_run = Box::pin(runtime.run(first, &sink));
+        assert!(futures::poll!(&mut first_run).is_pending());
+        let second = runtime.begin_post("@null second", None, &sink).await.unwrap();
+        let mut second_run = Box::pin(runtime.run(second, &sink));
+        assert!(futures::poll!(&mut second_run).is_pending());
+        release_first.send(()).unwrap();
+        first_run.await;
+
+        let room = runtime.room();
+        let mut held = room.lock().await;
+        assert!(futures::poll!(&mut second_run).is_pending(), "the next turn waits for the room lock");
+        assert!(runtime.retire_after_turn(&id, full.clone()));
+        assert!(held.replace_turn_settings(access_worker(&config, apex_core::Access::Read, &log, None)));
+        drop(held);
+        second_run.await;
+        assert_eq!(*log.lock().unwrap(), ["reply at Full", "finished at Full", "stopped Full worker", "reply at Read", "finished at Read"]);
+        assert!(!runtime.retirement_pending(&id));
+    });
+}
+
+/// An old worker whose stop waits for the test, holding the reader at the
+/// start of its turn so its access can be changed there.
+struct SlowStop {
+    config: ParticipantConfig,
+    log: Log,
+    release: Mutex<Option<oneshot::Receiver<()>>>,
+}
+#[async_trait]
+impl Participant for SlowStop {
+    fn config(&self) -> &ParticipantConfig { &self.config }
+    async fn respond(&self, _: TurnRequest, _: DeltaSink<'_>) -> Result<Reply, ParticipantError> {
+        unreachable!("a retired worker never replies")
+    }
+    async fn cancel_active_turn(&self) -> Result<bool, String> {
+        let release = self.release.lock().unwrap().take();
+        if let Some(release) = release { let _ = release.await; }
+        self.log.lock().unwrap().push("stopped slow worker".into());
+        Ok(true)
+    }
+}
+
+/// A Read reader in a batch whose writer is waiting for the write gate is
+/// raised to Full at the start of its turn, then lowered back to Read while it
+/// waits to write. It must not deadlock against its own batch's writer, and
+/// it must run at Read with both old workers stopped first.
+#[test]
+fn a_reader_raised_then_lowered_while_its_batch_waits_to_write_runs_at_read() {
+    block_on(async {
+        let (writer_log, reader_log): (Log, Log) = (Arc::default(), Arc::default());
+        let writer_config = ScriptedParticipant::new("writer", &[]).config().clone();
+        let reader_config = ScriptedParticipant::new("reader", &[]).config().clone();
+        let writer = access_worker(&writer_config, apex_core::Access::Full, &writer_log, None);
+        let reader = access_worker(&reader_config, apex_core::Access::Read, &reader_log, None);
+        let gate = apex_core::CheckoutWriteGate::new();
+        let held = gate.acquire("another task", Arc::default()).await.unwrap();
+        let room = Room::new(vec![writer, reader.clone()], RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0) });
+        let runtime = ConcurrentRoom::new(room).with_write_gate(gate.clone(), None);
+        let sink = |_| {};
+        let id = ParticipantId::new("reader");
+        let batch = runtime.begin_post("hello", None, &sink).await.unwrap();
+        let (release_slow, slow_rx) = oneshot::channel();
+        let slow = Arc::new(SlowStop { config: reader_config.clone(), log: reader_log.clone(), release: Mutex::new(Some(slow_rx)) });
+        assert!(runtime.retire_after_turn(&id, slow));
+        let mut run = Box::pin(runtime.run(batch, &sink));
+        assert!(futures::poll!(&mut run).is_pending(), "the writer waits for the gate; the reader is stopping an old worker");
+        assert!(reader_log.lock().unwrap().is_empty());
+
+        // Raised to Full at the start of the reader's turn.
+        assert!(runtime.retire_after_turn(&id, reader.clone()));
+        let full = access_worker(&reader_config, apex_core::Access::Full, &reader_log, None);
+        assert!(runtime.room().lock().await.replace_turn_settings(full.clone()));
+        release_slow.send(()).unwrap();
+        assert!(futures::poll!(&mut run).is_pending(), "the raised reader now waits to write");
+        assert_eq!(*reader_log.lock().unwrap(), ["stopped slow worker", "stopped Read worker"]);
+
+        // Lowered back to Read during that wait.
+        assert!(runtime.retire_after_turn(&id, full));
+        assert!(runtime.room().lock().await.replace_turn_settings(access_worker(&reader_config, apex_core::Access::Read, &reader_log, None)));
+        drop(held);
+        run.await;
+        assert_eq!(*writer_log.lock().unwrap(), ["reply at Full", "finished at Full"]);
+        assert_eq!(*reader_log.lock().unwrap(), [
+            "stopped slow worker", "stopped Read worker", "stopped Full worker", "reply at Read", "finished at Read",
+        ]);
+        assert!(!runtime.retirement_pending(&id));
+    });
+}
+
+#[test]
+fn an_idle_agent_is_retired_by_its_caller() {
+    let runtime = ConcurrentRoom::new(Room::new(vec![Arc::new(ScriptedParticipant::new("null", &[]))], RoomOptions::default()));
+    let old: Arc<dyn Participant> = Arc::new(ScriptedParticipant::new("null", &[]));
+    assert!(!runtime.retire_after_turn(&ParticipantId::new("null"), old));
+    assert!(!runtime.retirement_pending(&ParticipantId::new("null")));
+}
+
 #[test]
 fn active_settings_cannot_change_persona_or_provider() {
     block_on(async {
@@ -1535,6 +1803,100 @@ fn lifecycle_receives_read_scope_for_planning_turns_without_a_workspace() {
         let batch=runtime.begin_post("@null plan",None,&|_|{}).await.unwrap();runtime.run(batch,&|_|{}).await;
         assert_eq!(*probe.starts.lock().unwrap(),vec![apex_core::Access::Read]);
         assert_eq!(probe.finishes.load(Ordering::SeqCst),1);
+    });
+}
+
+#[test]
+fn deferred_retirement_revokes_and_clears_between_turns_and_not_again_when_already_drained() {
+    struct OrderedLifecycle {
+        log: Log,
+    }
+    struct Lease(Log);
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push("lease dropped".into());
+        }
+    }
+    impl apex_core::TurnLifecycleHook for OrderedLifecycle {
+        fn revoke(&self, id: Option<&ParticipantId>) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("revoke {}", id.map_or("all", ParticipantId::as_str)));
+        }
+        fn on_retired(&self, id: &ParticipantId) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("on_retired {}", id.as_str()));
+        }
+        fn start<'a>(
+            &'a self,
+            id: &'a ParticipantId,
+            _: &'a mut TurnRequest,
+            access: apex_core::Access,
+        ) -> futures::future::BoxFuture<'a, Option<Box<dyn Send>>> {
+            let log = self.log.clone();
+            let who = id.as_str().to_owned();
+            Box::pin(async move {
+                log.lock().unwrap().push(format!("start {who} at {access:?}"));
+                Some(Box::new(Lease(log)) as Box<dyn Send>)
+            })
+        }
+    }
+
+    block_on(async {
+        let log: Log = Arc::default();
+        let (release_first, first_rx) = oneshot::channel();
+        let config = ScriptedParticipant::new("null", &[]).config().clone();
+        let full = access_worker(&config, apex_core::Access::Full, &log, Some(first_rx));
+        let runtime = ConcurrentRoom::new(Room::new(vec![full.clone()], RoomOptions::default()))
+            .with_turn_lifecycle(Arc::new(OrderedLifecycle { log: log.clone() }));
+        let sink = |_| {};
+        let id = ParticipantId::new("null");
+
+        let first = runtime.begin_post("@null first", None, &sink).await.unwrap();
+        let mut first_run = Box::pin(runtime.run(first, &sink));
+        assert!(futures::poll!(&mut first_run).is_pending());
+
+        let second = runtime.begin_post("@null second", None, &sink).await.unwrap();
+        let mut second_run = Box::pin(runtime.run(second, &sink));
+        assert!(futures::poll!(&mut second_run).is_pending());
+
+        // Lower Access mid-reply: Turn 1 keeps running with its lease; retirement waits.
+        assert!(runtime.retire_after_turn(&id, full.clone()));
+        assert!(runtime
+            .room()
+            .lock()
+            .await
+            .replace_turn_settings(access_worker(&config, apex_core::Access::Read, &log, None)));
+        assert!(
+            !log.lock().unwrap().iter().any(|entry| entry.starts_with("revoke")),
+            "changing Access mid-reply must not revoke Turn 1's active lease"
+        );
+
+        release_first.send(()).unwrap();
+        first_run.await;
+        second_run.await;
+
+        // Background cleanup after Turn 2 already drained retirement must be a no-op.
+        assert_eq!(runtime.retire_when_idle(&id).await.unwrap(), false);
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "start null at Full",
+                "reply at Full",
+                "finished at Full",
+                "lease dropped",
+                "revoke null",
+                "stopped Full worker",
+                "on_retired null",
+                "start null at Read",
+                "reply at Read",
+                "finished at Read",
+                "lease dropped",
+            ]
+        );
     });
 }
 

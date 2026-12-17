@@ -33,6 +33,12 @@ struct Slot {
     tail: Mutex<Ready>,
     stop: Arc<AtomicBool>,
     generation: AtomicU64,
+    /// Workers replaced by an access change while a turn was reserved. Each
+    /// must be stopped before this participant's next turn may start.
+    retiring: Mutex<Vec<Arc<dyn Participant>>>,
+    /// One retirement at a time, so a turn never starts while another task is
+    /// still stopping the old worker.
+    retire_lock: AsyncMutex<()>,
 }
 impl Default for Slot {
     fn default() -> Self {
@@ -40,6 +46,8 @@ impl Default for Slot {
             tail: Mutex::new(futures::future::ready(()).boxed().shared()),
             stop: Arc::default(),
             generation: AtomicU64::default(),
+            retiring: Mutex::default(),
+            retire_lock: AsyncMutex::new(()),
         }
     }
 }
@@ -103,6 +111,8 @@ pub struct TurnBatch {
     tickets: Vec<Ticket>,
     /// Isolated children keep the checkout reserved through their own fold/cleanup.
     checkout: Arc<Mutex<Option<crate::WriteLease>>>,
+    /// Serializes this batch's write-gate acquisitions; see `acquire_write`.
+    write_admission: Arc<AsyncMutex<()>>,
     human_dispatch: bool,
     assignment: Option<DelegatedAssignment>,
     assigned_workers: AssignedWorkers,
@@ -209,6 +219,7 @@ pub trait TurnStartHook: Send + Sync {
 /// The returned lease is dropped on every completion, error or cancellation.
 pub trait TurnLifecycleHook: Send + Sync {
     fn revoke(&self, _id: Option<&ParticipantId>) {}
+    fn on_retired(&self, _id: &ParticipantId) {}
     fn start<'a>(&'a self, id: &'a ParticipantId, request: &'a mut TurnRequest, access: Access) -> BoxFuture<'a, Option<Box<dyn Send>>>;
 }
 /// Where an agent's turn runs instead of the shared folder: its copy, or its
@@ -361,6 +372,57 @@ impl ConcurrentRoom {
     pub async fn wait_for_participant_slot(&self, id: &ParticipantId) {
         let tail = self.slot(id).tail.lock().unwrap().clone();
         tail.await;
+    }
+    /// Queue `old` to stop once this participant's reserved turns let go of
+    /// it. Returns false when no turn is reserved; the caller retires it now.
+    /// The running turn keeps `old`; the next turn waits for it to stop.
+    pub fn retire_after_turn(&self, id: &ParticipantId, old: Arc<dyn Participant>) -> bool {
+        let slot = self.slot(id);
+        let mut retiring = slot.retiring.lock().unwrap();
+        let reserved = slot.tail.lock().unwrap().clone().now_or_never().is_none();
+        if !reserved && retiring.is_empty() { return false; }
+        if !retiring.iter().any(|queued| Arc::ptr_eq(queued, &old)) { retiring.push(old); }
+        true
+    }
+    pub fn retirement_pending(&self, id: &ParticipantId) -> bool {
+        !self.slot(id).retiring.lock().unwrap().is_empty()
+    }
+    /// Stop every queued old worker at a turn boundary. The cleanup takes its
+    /// own place in this participant's queue, so no turn is running or can
+    /// start while it stops workers. A turn queued ahead of it retires them
+    /// itself before it starts.
+    pub async fn retire_when_idle(&self, id: &ParticipantId) -> Result<bool, String> {
+        let slot = self.slot(id);
+        let boundary = {
+            let _slots = self.slots.lock().unwrap();
+            let generation = slot.generation.load(Ordering::SeqCst);
+            Self::reserve(id.clone(), slot.clone(), generation)
+        };
+        boundary.previous.clone().await;
+        let result = self.retire_pending(id, &slot).await;
+        drop(boundary);
+        result
+    }
+    async fn retire_pending(&self, id: &ParticipantId, slot: &Slot) -> Result<bool, String> {
+        let _serial = slot.retire_lock.lock().await;
+        let mut retired = false;
+        loop {
+            let Some(old) = slot.retiring.lock().unwrap().first().cloned() else { break; };
+            if let Some(hook) = &self.turn_lifecycle {
+                hook.revoke(Some(id));
+            }
+            if let Err(why) = old.cancel_active_turn().await {
+                return Err(format!("Could not stop the old process tree for {}: {why}", old.config().display_name));
+            }
+            slot.retiring.lock().unwrap().retain(|queued| !Arc::ptr_eq(queued, &old));
+            retired = true;
+        }
+        if retired {
+            if let Some(hook) = &self.turn_lifecycle {
+                hook.on_retired(id);
+            }
+        }
+        Ok(retired)
     }
     fn reserve(id: ParticipantId, slot: Arc<Slot>, generation: u64) -> Ticket {
         let (release, done) = oneshot::channel();
@@ -798,6 +860,7 @@ impl ConcurrentRoom {
             client_message_id: None,
             tickets,
             checkout: Arc::default(),
+            write_admission: Arc::new(AsyncMutex::new(())),
             human_dispatch: false,
             assignment: None,
             assigned_workers: AssignedWorkers::default(),
@@ -1036,15 +1099,15 @@ impl ConcurrentRoom {
         finished
     }
     async fn admit_writer(&self, ticket: &Ticket, batch: &TurnBatch, prepared: Option<Prepared>) -> Option<Prepared> {
-        let Some(gate) = &self.write_gate else { return prepared; };
+        if self.write_gate.is_none() { return prepared; }
         ticket.previous.clone().await;
         {
             let _slots = self.slots.lock().unwrap();
             if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) || ticket.origin.as_ref().is_some_and(|(_, stop, _)| stop.load(Ordering::SeqCst)) { return prepared; }
             ticket.slot.stop.store(false, Ordering::SeqCst);
         }
-        // Admission and execution must use the same participant/access snapshot.
-        // Later settings replacements belong to a subsequent turn.
+        // Admission uses this snapshot. `run_one` rechecks it after the gate
+        // wait: an access change made meanwhile applies to this turn.
         let prepared = match prepared {
             Some(prepared) => Some(prepared),
             None => {
@@ -1053,11 +1116,23 @@ impl ConcurrentRoom {
                     .map(|(p, r, shown)| (p, r, shown, room.approvals_handle()))
             }
         };
-        let should_admit = prepared.as_ref().is_some_and(|(participant, request, _, _)| {
-            request.access != Some(Access::Read)
-                || (request.plan && batch.access_override != Some(Access::Read) && participant.config().access != Access::Read)
-        });
-        if ticket.review_profile.is_some() || batch.checkout.lock().unwrap().is_some() || !should_admit { return prepared; }
+        if let Some((participant, request, _, _)) = &prepared {
+            self.acquire_write(ticket, batch, participant, request).await;
+        }
+        prepared
+    }
+    /// Hold the shared-folder write gate for a turn that may write. No-op when
+    /// the room has no gate, the batch already holds it, or the turn is Read.
+    /// Turns of one batch acquire one at a time: the first stores the batch's
+    /// lease and the rest find it, so two branches never queue for the same
+    /// gate under the same owner. Returns true when it had to wait.
+    async fn acquire_write(&self, ticket: &Ticket, batch: &TurnBatch, participant: &Arc<dyn Participant>, request: &TurnRequest) -> bool {
+        let Some(gate) = &self.write_gate else { return false; };
+        let should_admit = request.access != Some(Access::Read)
+            || (request.plan && batch.access_override != Some(Access::Read) && participant.config().access != Access::Read);
+        if ticket.review_profile.is_some() || batch.checkout.lock().unwrap().is_some() || !should_admit { return false; }
+        let _admission = batch.write_admission.lock().await;
+        if batch.checkout.lock().unwrap().is_some() { return true; }
         let stop = ticket.origin.as_ref().map(|(_, stop, _)| stop.clone()).unwrap_or_else(|| ticket.slot.stop.clone());
         // Cancellation while queued removes the waiter; never reduce access to Read.
         let acquired = if batch.retained_owner {
@@ -1070,7 +1145,7 @@ impl ConcurrentRoom {
             Err(crate::WriteWaitError::Cancelled) => {},
             Err(crate::WriteWaitError::Occupied(_)) => unreachable!("acquisition queues behind its owner"),
         }
-        prepared
+        true
     }
     async fn run_one(
         &self,
@@ -1116,39 +1191,80 @@ impl ConcurrentRoom {
             ticket.previous.clone().await;
             None
         };
-        let cancelled = {
-            // Start and stop share this short critical section; a start cannot
-            // accidentally clear cancellation arriving between its checks.
-            let _slots = self.slots.lock().unwrap();
-            if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) || (ticket.origin.is_some() && request_stop.load(Ordering::SeqCst)) {
-                true
-            } else {
-                ticket.slot.stop.store(false, Ordering::SeqCst);
-                false
-            }
-        };
-        if cancelled {
-            // Notify outside the slot lock, while this ticket still owns FIFO.
-            sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
-            return (Vec::new(), Vec::new());
-        }
-        let (participant, mut request, shown, desk) = if let Some(prepared) = prepared {
-            prepared
-        } else {
-            let room = self.room.lock().await;
-            let Some((participant, request, shown)) = batch.request_for(&room, &ticket.id) else {
-                // Even a canceled/removed turn owns a recipient reservation.
-                // Release it before dropping the ticket, so clients can safely
-                // dispatch the next turn without relying on unversioned Idle.
+        // Admit the turn as the participant now in the roster. Every await in
+        // this loop is a window for an access change, so after any wait the
+        // loop retires old workers and rechecks the snapshot again.
+        let mut prepared = prepared;
+        let mut refreshed = false;
+        let (participant, mut request, shown, desk) = loop {
+            // An access change during the previous reply left its old worker
+            // for this point: stop it before anything runs at the new level.
+            // If it will not stop, this turn does not run.
+            if let Err(error) = self.retire_pending(&ticket.id, &ticket.slot).await {
+                sink(RoomEvent::Failed { id: ticket.id.clone(), error });
                 sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
                 return (Vec::new(), Vec::new());
+            }
+            let cancelled = {
+                // Start and stop share this short critical section; a start cannot
+                // accidentally clear cancellation arriving between its checks.
+                let _slots = self.slots.lock().unwrap();
+                if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) || (ticket.origin.is_some() && request_stop.load(Ordering::SeqCst)) {
+                    true
+                } else {
+                    ticket.slot.stop.store(false, Ordering::SeqCst);
+                    false
+                }
             };
-            (
-                participant,
-                request,
-                shown,
-                room.approvals_handle(),
-            )
+            if cancelled {
+                // Notify outside the slot lock, while this ticket still owns FIFO.
+                sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
+                return (Vec::new(), Vec::new());
+            }
+            // A snapshot taken before this turn reached the front of its
+            // queue, or before a write-gate wait, can predate an access change.
+            // The host queues an old worker and swaps in its replacement under
+            // the room lock, so check both under it: a worker queued since the
+            // drain above must be stopped before this snapshot is accepted.
+            let room = self.room.lock().await;
+            if !ticket.slot.retiring.lock().unwrap().is_empty() {
+                drop(room);
+                continue;
+            }
+            let current = match prepared.take() {
+                Some(snapshot) if ticket.review_profile.is_some() => Some(snapshot),
+                Some(snapshot) => {
+                    let current = room.participant(&ticket.id);
+                    if current.is_some_and(|current| Arc::ptr_eq(&current, &snapshot.0)) {
+                        Some(snapshot)
+                    } else {
+                        refreshed = true;
+                        None
+                    }
+                }
+                None => None,
+            };
+            let current = match current {
+                Some(current) => current,
+                None => {
+                    let Some((participant, request, shown)) = batch.request_for(&room, &ticket.id) else {
+                        // Even a canceled/removed turn owns a recipient reservation.
+                        // Release it before dropping the ticket, so clients can safely
+                        // dispatch the next turn without relying on unversioned Idle.
+                        sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
+                        return (Vec::new(), Vec::new());
+                    };
+                    (participant, request, shown, room.approvals_handle())
+                }
+            };
+            drop(room);
+            // A level raised after the snapshot may need the write gate the
+            // snapshot did not. Waiting for it is another window: check again.
+            if refreshed && self.acquire_write(&ticket, batch, &current.0, &current.1).await {
+                prepared = Some(current);
+                continue;
+            }
+            break current;
         };
         if access_override == Some(Access::Read)
             && !participant.config().backend.enforces_print_read()
@@ -1445,8 +1561,11 @@ impl ConcurrentRoom {
                     && !interacted.load(Ordering::Relaxed)
             }) {
                 let mut room = self.room.lock().await;
+                // After an access change, the old worker must not take
+                // another step: the continuation would run at the old level.
                 let current = !room.plan_handle().load(Ordering::SeqCst)
                     && !request_stop.load(Ordering::SeqCst)
+                    && !self.retirement_pending(&ticket.id)
                     && !room.transcript().iter().rev().take_while(|m| m.seq > *source_seq).any(|m| m.speaker == Speaker::Human)
                     && desk.waiting() == 0 && desk.questions_waiting() == 0;
                 if current {

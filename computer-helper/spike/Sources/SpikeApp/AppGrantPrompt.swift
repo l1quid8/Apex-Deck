@@ -32,7 +32,7 @@ final class AppGrantPrompt: NSObject, NSWindowDelegate {
     title.font = .boldSystemFont(ofSize: 16); title.frame = NSRect(x: 24, y: 280, width: 552, height: 40)
     let details = NSTextField(wrappingLabelWithString: text)
     details.frame = NSRect(x: 24, y: 68, width: 552, height: 210)
-    let thread = NSButton(title: "Allow for This Work Thread", target: self, action: #selector(approveThread))
+    let thread = NSButton(title: "Allow Agent in This Thread", target: self, action: #selector(approveThread))
     thread.bezelStyle = .rounded; thread.frame = NSRect(x: 352, y: 20, width: 224, height: 32)
     let once = NSButton(title: "Allow Once", target: self, action: #selector(approveOnce))
     once.bezelStyle = .rounded; once.frame = NSRect(x: 232, y: 20, width: 112, height: 32)

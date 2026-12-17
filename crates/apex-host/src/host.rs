@@ -210,7 +210,7 @@ pub struct Host {
     pub(crate) search: crate::search::Search,
     snapshots: Arc<checkpoints::Snapshots>,
     quit: QuitGate,
-    tool_inventory: crate::tool_inventory::ToolInventoryStore,
+    pub(crate) tool_inventory: crate::tool_inventory::ToolInventoryStore,
     ptys: PtyManager,
     pub(crate) rooms: Mutex<HashMap<String, RoomHandle>>,
     /// Turn chains running now, counted until they have saved.
@@ -3231,26 +3231,31 @@ impl Host {
         }
         self.ensure_task_read_access(&id, &next)?;
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
-        if next.access != current.access { self.computer.revoke(Some(&id),Some(name.as_str())); }
         let replacement = apex_adapters::participant_for_room(room.kind(), next.clone(), &context);
-        let access_moved = next.access != current.access && handle.runtime.busy();
-        if next.access != current.access {
-            // Step 1: Refuse new tool calls for that bot, and end its turn.
-            handle.approvals.reject_for(&name);
-            handle.runtime.stop(Some(&name));
-
-            // Step 2: Stop the whole process: group kill, then wait until it's reaped.
-            // If step 2 fails, the level stays as it was and the change reports the failure.
+        let access_changed = next.access != current.access;
+        // An access change never interrupts a reply. While this agent has a
+        // turn reserved, its running reply keeps the old level and its old
+        // worker is stopped before its next turn can start; that turn reads
+        // the new level saved below.
+        let mut after_reply = false;
+        if access_changed {
+            // A cached live worker must not be reused at the new level.
+            handle.context.retire_sessions(Some(&name));
             if let Some(existing) = room.participant(&name) {
-                if let Err(why) = existing.cancel_active_turn().await {
-                    return Err(format!("Could not stop process tree for {}: {why}", existing.config().display_name));
+                after_reply = handle.runtime.retire_after_turn(&name, existing.clone());
+                if !after_reply {
+                    // Idle: drop its grants and stop the whole process tree now.
+                    // If that fails, the level stays as it was and the change reports it.
+                    self.computer.revoke(Some(&id), Some(name.as_str()));
+                    handle.approvals.reject_for(&name);
+                    if let Err(why) = existing.cancel_active_turn().await {
+                        return Err(format!("Could not stop process tree for {}: {why}", existing.config().display_name));
+                    }
+                    self.tool_inventory.clear_room_agent(&id, name.as_str());
                 }
             }
-
-            // Step 3: Drop that bot's MCP links and clear their cached tool lists.
-            self.tool_inventory.clear_room_agent(&id, name.as_str());
         }
-        // Step 4: Save the new level.
+        // Save the new level.
         // Cancellation above yields; a device revoked or reset while it waits
         // cannot use the earlier authorization to commit a new saved level.
         check()?;
@@ -3262,14 +3267,41 @@ impl Host {
         // Routine turn-setting tweaks (name, model, reasoning, speed) take
         // effect on the next turn without stopping or pausing an active runner.
         // Permission, backend, or structural edits still invalidate the runner.
-        if !current.is_turn_setting_update(&next) {
+        // An access change pauses the runner without stopping its attempt,
+        // whichever agent is replying: the edited agent's own reply finishes
+        // at its old level, another agent's reply is not touched, and nothing
+        // new dispatches.
+        let access_edit = {
+            let mut permitted = current.clone();
+            permitted.access = next.access;
+            next.access != current.access && permitted.is_turn_setting_update(&next)
+        };
+        if after_reply || access_edit {
+            self.invalidate_room_runner_keeping_turn(&id)?;
+        } else if !current.is_turn_setting_update(&next) {
             self.invalidate_room_runner(&id)?;
         }
         self.tool_inventory.clear_room_agent(&id, name.as_str());
         // Save and broadcast under the same room lock as the merge so concurrent
         // devices cannot emit older settings after newer ones.
         self.commit_client_snapshot(&id, &handle, &room.snapshot())?;
-        if access_moved { self.room_event(&id, RoomEvent::AccessChanged { id: name.clone(), access: next.access }); }
+        if after_reply {
+            self.room_event(&id, RoomEvent::AccessChanged { id: name.clone(), access: next.access });
+            // Stop the old worker as soon as the reply ends, even when no
+            // further turn is queued. A turn that starts first does it itself.
+            let host = Arc::clone(self);
+            let runtime = handle.runtime.clone();
+            let (room_id, agent) = (id.clone(), name.clone());
+            self.runtime.spawn(async move {
+                // `retire_pending` clears the old tool inventory through
+                // `TurnLifecycleHook::on_retired` while it still owns the
+                // agent's slot, so a queued reply's tools are never wiped
+                // after the slot opens.
+                if let Err(error) = runtime.retire_when_idle(&agent).await {
+                    host.room_event(&room_id, RoomEvent::Failed { id: agent, error });
+                }
+            });
+        }
         self.room_event(&id, RoomEvent::ParticipantChanged { participant: next.clone() });
         self.read_plans(&id, std::slice::from_ref(&next), &context);
         Ok(next)
@@ -5979,6 +6011,7 @@ mod tests {
         started: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
         finished: Arc<AtomicBool>,
+        retired: Arc<AtomicUsize>,
     }
 
     #[async_trait::async_trait]
@@ -5989,6 +6022,11 @@ mod tests {
             self.release.notified().await;
             self.finished.store(true, Ordering::SeqCst);
             Ok(apex_core::Reply::text(self.reply.clone()))
+        }
+        async fn cancel_active_turn(&self) -> Result<bool, String> {
+            assert!(self.finished.load(Ordering::SeqCst), "the old worker must not be stopped mid-reply");
+            self.retired.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
         }
     }
 
@@ -6011,6 +6049,7 @@ mod tests {
             started: started.clone(),
             release: release.clone(),
             finished: finished.clone(),
+            retired: Arc::default(),
         });
         handle.runtime = ConcurrentRoom::new(Room::new(vec![bot], RoomOptions::default()));
         handle.room = handle.runtime.room();
@@ -6075,7 +6114,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runner_mid_turn_access_change_still_invalidates_active_runner() {
+    async fn runner_mid_turn_access_change_finishes_the_attempt_then_pauses_the_runner() {
         use apex_core::Participant;
         use crate::runner::{model::*, service::*};
         let (mut handle, _, path) = checkpoint_fixture("runner-mid-turn-access");
@@ -6086,19 +6125,21 @@ mod tests {
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let finished = Arc::new(AtomicBool::new(false));
+        let retired = Arc::new(AtomicUsize::new(0));
         let bot = Arc::new(HeldRunnerBot {
             config: config.clone(),
             reply: working_reply.into(),
             started: started.clone(),
             release: release.clone(),
             finished: finished.clone(),
+            retired: retired.clone(),
         });
         handle.runtime = ConcurrentRoom::new(Room::new(vec![bot], RoomOptions::default()));
         handle.room = handle.runtime.room();
         handle.approvals = handle.room.lock().await.approvals_handle();
         handle.checkpoint.lock().unwrap().snapshot = handle.room.lock().await.snapshot();
         let host = Host::new(HostPaths { data: path.join("data"), downloads: None }, tokio::runtime::Handle::current());
-        host.rooms.lock().unwrap().insert("chat".into(), handle);
+        host.rooms.lock().unwrap().insert("chat".into(), handle.clone());
         host.room_runner_start(RunnerStartInput {
             id: "chat".into(),
             request_id: "start".into(),
@@ -6125,14 +6166,375 @@ mod tests {
         updated.access = apex_core::Access::Read;
         host.room_update_participant("chat".into(), updated).await.unwrap();
 
+        // Saved straight away for the next turn; the running reply is untouched.
+        assert_eq!(handle.room.lock().await.configs()[0].access, apex_core::Access::Read);
+        assert_eq!(handle.checkpoint.lock().unwrap().snapshot.participants[0].access, apex_core::Access::Read);
         let after = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
         assert_eq!(after.phase, RunnerPhase::Paused);
         assert_eq!(after.reason, RunnerReason::Configuration);
         assert!(after.in_flight.is_none());
         assert!(after.generation > during.generation);
         assert!(!finished.load(Ordering::SeqCst));
+        assert_eq!(retired.load(Ordering::SeqCst), 0, "the old worker keeps running until its reply ends");
+
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while retired.load(Ordering::SeqCst) == 0 { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+        }).await.expect("the old worker must be stopped once its reply ends");
+        assert!(finished.load(Ordering::SeqCst), "the reply finishes instead of being stopped");
+        assert!(handle.room.lock().await.transcript().iter().any(|m| m.text.contains("Step 1 done.")), "the finished reply is kept");
+        assert_eq!(retired.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let later = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
+        assert_eq!(later.phase, RunnerPhase::Paused, "no new attempt dispatches at the changed level");
+        assert_eq!(later.reason, RunnerReason::Configuration);
         host.shutdown();
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// A Goal attempt is replying through one agent while the user changes a
+    /// different, idle agent's Access. The reply finishes, the idle agent's
+    /// old worker stops at once, and the runner pauses before its next attempt.
+    #[tokio::test]
+    async fn an_idle_agents_access_change_does_not_stop_another_agents_runner_reply() {
+        use apex_core::Participant;
+        use crate::runner::{model::*, service::*};
+        let (mut handle, _, path) = checkpoint_fixture("runner-idle-access");
+        let working_reply = "Step 1 done.\n```apex-runner\n{\"version\":1,\"disposition\":\"working\",\"done\":\"Step 1\",\"next\":\"Step 2\",\"blocker\":null,\"criteria\":[{\"id\":\"result\",\"status\":\"pending\",\"evidence\":[]}]}\n```";
+        let mut worker = apex_core::testing::ScriptedParticipant::new("null", &[]).config().clone();
+        worker.access = apex_core::Access::Ask;
+        let mut idle = apex_core::testing::ScriptedParticipant::new("flash", &[]).config().clone();
+        idle.access = apex_core::Access::Full;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_retired = Arc::new(AtomicUsize::new(0));
+        let idle_retired = Arc::new(AtomicUsize::new(0));
+        let replying = Arc::new(HeldRunnerBot {
+            config: worker.clone(),
+            reply: working_reply.into(),
+            started: started.clone(),
+            release: release.clone(),
+            finished: finished.clone(),
+            retired: worker_retired.clone(),
+        });
+        let waiting = Arc::new(HeldRunnerBot {
+            config: idle.clone(),
+            reply: String::new(),
+            started: Arc::default(),
+            release: Arc::default(),
+            // Not replying, so stopping it is allowed at any time.
+            finished: Arc::new(AtomicBool::new(true)),
+            retired: idle_retired.clone(),
+        });
+        handle.runtime = ConcurrentRoom::new(Room::new(vec![replying, waiting], RoomOptions::default()));
+        handle.room = handle.runtime.room();
+        handle.approvals = handle.room.lock().await.approvals_handle();
+        handle.checkpoint.lock().unwrap().snapshot = handle.room.lock().await.snapshot();
+        let host = Host::new(HostPaths { data: path.join("data"), downloads: None }, tokio::runtime::Handle::current());
+        host.computer.set_enabled(true).unwrap();
+        host.rooms.lock().unwrap().insert("chat".into(), handle.clone());
+        let null_admission = host.computer.admission("chat", "null");
+        let flash_admission = host.computer.admission("chat", "flash");
+        let null_scope = host.computer.grant_scope(&null_admission);
+        let flash_scope = host.computer.grant_scope(&flash_admission);
+        host.room_runner_start(RunnerStartInput {
+            id: "chat".into(),
+            request_id: "start".into(),
+            expected_room_revision: None,
+            runner: RunnerStartPayload {
+                schema_version: 1,
+                kind: RunnerKind::Goal,
+                objective: Some("Keep replying through a nearby access change".into()),
+                prompt: None,
+                interval_seconds: None,
+                workers: vec!["null".into()],
+                checker: None,
+                limits: RunnerLimits::default_limits(),
+                checks: vec![],
+            },
+        }).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), started.notified())
+            .await
+            .expect("runner must start the worker turn");
+
+        let mut lowered = idle.clone();
+        lowered.access = apex_core::Access::Read;
+        host.room_update_participant("chat".into(), lowered).await.unwrap();
+
+        assert_eq!(idle_retired.load(Ordering::SeqCst), 1, "the idle agent's old worker stops at once");
+        assert!(host.computer.ready(&null_admission), "lowering idle flash must not revoke null's computer/browser authority");
+        assert_eq!(host.computer.grant_scope(&host.computer.admission("chat", "null")), null_scope, "null keeps its remembered computer approvals");
+        assert!(!host.computer.ready(&flash_admission), "lowering idle flash revokes flash's computer authority");
+        assert_ne!(host.computer.grant_scope(&host.computer.admission("chat", "flash")), flash_scope, "flash gets a fresh grant scope");
+        assert!(!finished.load(Ordering::SeqCst), "the other agent is still replying");
+        let after = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
+        assert_eq!(after.phase, RunnerPhase::Paused);
+        assert_eq!(after.reason, RunnerReason::Configuration);
+
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !handle.room.lock().await.transcript().iter().any(|m| m.text.contains("Step 1 done.")) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("the runner's reply must finish instead of being stopped");
+        assert!(finished.load(Ordering::SeqCst));
+        assert_eq!(worker_retired.load(Ordering::SeqCst), 0, "the replying agent's settings did not change");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let later = host.runner_service.lock().unwrap().state("chat").unwrap().unwrap();
+        assert_eq!(later.phase, RunnerPhase::Paused, "no new attempt dispatches after the change");
+        host.shutdown();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// Changing a busy agent's Access leaves its current reply's Computer Use
+    /// authority alive, then revokes only that agent's Computer Use grant scope
+    /// once the reply finishes so the next turn cannot reuse old approvals.
+    #[tokio::test]
+    async fn busy_agents_access_change_revokes_its_computer_grants_only_after_reply_without_affecting_others() {
+        use apex_core::Participant;
+        let (mut handle, _, path) = checkpoint_fixture("busy-access-computer-revoke");
+        let mut null_cfg = apex_core::testing::ScriptedParticipant::new("null", &[]).config().clone();
+        null_cfg.access = apex_core::Access::Full;
+        let mut flash_cfg = apex_core::testing::ScriptedParticipant::new("flash", &[]).config().clone();
+        flash_cfg.access = apex_core::Access::Full;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(AtomicBool::new(false));
+        let retired = Arc::new(AtomicUsize::new(0));
+        let replying = Arc::new(HeldRunnerBot {
+            config: null_cfg.clone(),
+            reply: "Turn 1 complete.".into(),
+            started: started.clone(),
+            release: release.clone(),
+            finished: finished.clone(),
+            retired: retired.clone(),
+        });
+        let bystander = Arc::new(HeldRunnerBot {
+            config: flash_cfg.clone(),
+            reply: String::new(),
+            started: Arc::default(),
+            release: Arc::default(),
+            finished: Arc::new(AtomicBool::new(true)),
+            retired: Arc::default(),
+        });
+        let host = Host::new(HostPaths { data: path.join("data"), downloads: None }, tokio::runtime::Handle::current());
+        host.computer.set_enabled(true).unwrap();
+        let hook = Arc::new(crate::computer::TurnHook {
+            host: Arc::downgrade(&host),
+            computer: Arc::clone(&host.computer),
+            thread: "chat".into(),
+            work_room: true,
+            ended: None,
+        });
+        handle.runtime = ConcurrentRoom::new(Room::new(vec![replying, bystander], RoomOptions::default()))
+            .with_turn_lifecycle(hook);
+        handle.room = handle.runtime.room();
+        handle.approvals = handle.room.lock().await.approvals_handle();
+        handle.checkpoint.lock().unwrap().snapshot = handle.room.lock().await.snapshot();
+        host.rooms.lock().unwrap().insert("chat".into(), handle.clone());
+
+        let null_adm = host.computer.admission("chat", "null");
+        let flash_adm = host.computer.admission("chat", "flash");
+        let null_scope = host.computer.grant_scope(&null_adm);
+        let flash_scope = host.computer.grant_scope(&flash_adm);
+
+        let batch = handle.runtime.begin_post("@null work", None, &|_| {}).await.unwrap();
+        host.run_batch_in_background("chat".into(), handle.clone(), batch);
+        tokio::time::timeout(std::time::Duration::from_secs(3), started.notified())
+            .await
+            .expect("null must start replying");
+
+        let mut lowered = null_cfg.clone();
+        lowered.access = apex_core::Access::Read;
+        host.room_update_participant("chat".into(), lowered).await.unwrap();
+
+        assert!(host.computer.ready(&null_adm), "in-flight reply keeps its computer authority until it finishes");
+        assert!(host.computer.ready(&flash_adm), "other agent is untouched");
+        assert_eq!(retired.load(Ordering::SeqCst), 0);
+
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while retired.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("old worker must retire after the reply finishes");
+
+        assert!(finished.load(Ordering::SeqCst));
+        assert!(!host.computer.ready(&null_adm), "after reply ends, null's old computer authority is revoked");
+        assert_ne!(host.computer.grant_scope(&host.computer.admission("chat", "null")), null_scope, "null's next turn gets a fresh grant scope");
+        assert!(host.computer.ready(&flash_adm), "flash's computer authority remains valid");
+        assert_eq!(host.computer.grant_scope(&host.computer.admission("chat", "flash")), flash_scope, "flash keeps its remembered computer approvals");
+        host.shutdown();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// Background retirement clears the finished reply's stale tool list inside
+    /// `TurnLifecycleHook::on_retired` while it still owns the agent's slot, so
+    /// tools published by the next reply survive whether background retirement
+    /// runs before or after that next reply.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn next_reply_published_tools_survive_background_retirement() {
+        use apex_core::Participant;
+        struct ToolBot {
+            config: ParticipantConfig,
+            reply: String,
+            tools: Vec<apex_core::server_request::ToolServer>,
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            done: Arc<tokio::sync::Notify>,
+            cancel_entered: Option<Arc<tokio::sync::Notify>>,
+            cancel_release: Option<Arc<tokio::sync::Notify>>,
+            retired: Arc<AtomicUsize>,
+            on_start: Option<Arc<dyn Fn() + Send + Sync>>,
+            on_cancel: Option<Arc<dyn Fn() + Send + Sync>>,
+        }
+        #[async_trait::async_trait]
+        impl apex_core::Participant for ToolBot {
+            fn config(&self) -> &ParticipantConfig { &self.config }
+            async fn respond(&self, _: apex_core::TurnRequest, _: apex_core::DeltaSink<'_>) -> Result<apex_core::Reply, apex_core::ParticipantError> {
+                unreachable!("room calls respond_with_progress")
+            }
+            async fn respond_with_progress(
+                &self,
+                _: apex_core::TurnRequest,
+                on_progress: apex_core::ProgressSink<'_>,
+            ) -> Result<apex_core::Reply, apex_core::ParticipantError> {
+                if let Some(check) = &self.on_start { check(); }
+                self.started.notify_one();
+                self.release.notified().await;
+                on_progress(apex_core::Progress::ToolServers(&self.tools));
+                self.done.notify_one();
+                Ok(apex_core::Reply::text(self.reply.clone()))
+            }
+            async fn cancel_active_turn(&self) -> Result<bool, String> {
+                if let Some(check) = &self.on_cancel { check(); }
+                if let Some(entered) = &self.cancel_entered { entered.notify_one(); }
+                if let Some(release) = &self.cancel_release { release.notified().await; }
+                self.retired.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            }
+        }
+
+        for queued_before_update in [false, true] {
+            let label = if queued_before_update { "tools-survive-queued-first" } else { "tools-survive-bg-first" };
+            let (mut handle, _, path) = checkpoint_fixture(label);
+            let mut full_cfg = apex_core::testing::ScriptedParticipant::new("null", &[]).config().clone();
+            full_cfg.access = apex_core::Access::Full;
+            let mut read_cfg = full_cfg.clone();
+            read_cfg.access = apex_core::Access::Read;
+
+            let host = Host::new(HostPaths { data: path.join("data"), downloads: None }, tokio::runtime::Handle::current());
+            let turn1_started = Arc::new(tokio::sync::Notify::new());
+            let turn1_release = Arc::new(tokio::sync::Notify::new());
+            let turn1_cancel_entered = (!queued_before_update).then(|| Arc::new(tokio::sync::Notify::new()));
+            let turn1_cancel_release = (!queued_before_update).then(|| Arc::new(tokio::sync::Notify::new()));
+            let turn1_retired = Arc::new(AtomicUsize::new(0));
+            let turn1_saw_old_tools = Arc::new(AtomicBool::new(false));
+            let turn1_host = Arc::clone(&host);
+            let turn1_flag = Arc::clone(&turn1_saw_old_tools);
+            let turn1_bot = Arc::new(ToolBot {
+                config: full_cfg.clone(),
+                reply: "Turn 1 done.".into(),
+                tools: vec![apex_core::server_request::ToolServer::from("old-tool".to_string())],
+                started: turn1_started.clone(),
+                release: turn1_release.clone(),
+                done: Arc::default(),
+                cancel_entered: turn1_cancel_entered.clone(),
+                cancel_release: turn1_cancel_release.clone(),
+                retired: turn1_retired.clone(),
+                on_start: None,
+                on_cancel: Some(Arc::new(move || {
+                    let had_old = turn1_host
+                        .tool_inventory
+                        .lookup_live_for_room("chat", "null")
+                        .is_some_and(|list| list.iter().any(|s| s.token == "old-tool"));
+                    turn1_flag.store(had_old, Ordering::SeqCst);
+                })),
+            });
+
+            let hook = Arc::new(crate::computer::TurnHook {
+                host: Arc::downgrade(&host),
+                computer: Arc::clone(&host.computer),
+                thread: "chat".into(),
+                work_room: true,
+                ended: None,
+            });
+            handle.runtime = ConcurrentRoom::new(Room::new(vec![turn1_bot], RoomOptions::default()))
+                .with_turn_lifecycle(hook);
+            handle.room = handle.runtime.room();
+            handle.approvals = handle.room.lock().await.approvals_handle();
+            handle.checkpoint.lock().unwrap().snapshot = handle.room.lock().await.snapshot();
+            host.rooms.lock().unwrap().insert("chat".into(), handle.clone());
+
+            host.room_post_to("chat".into(), "@null first".into(), vec![ParticipantId::new("null")]).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), turn1_started.notified())
+                .await
+                .expect("turn 1 must start");
+
+            let turn2_done = Arc::new(tokio::sync::Notify::new());
+            let turn2_saw_cleared = Arc::new(AtomicBool::new(false));
+            let turn2_host = Arc::clone(&host);
+            let turn2_flag = Arc::clone(&turn2_saw_cleared);
+            let turn2_bot = Arc::new(ToolBot {
+                config: read_cfg.clone(),
+                reply: "Turn 2 done.".into(),
+                tools: vec![apex_core::server_request::ToolServer::from("new-tool".to_string())],
+                started: Arc::default(),
+                release: Arc::new(tokio::sync::Notify::new()),
+                done: turn2_done.clone(),
+                cancel_entered: None,
+                cancel_release: None,
+                retired: Arc::default(),
+                on_start: Some(Arc::new(move || {
+                    let cleared = turn2_host.tool_inventory.lookup_live_for_room("chat", "null").is_none();
+                    turn2_flag.store(cleared, Ordering::SeqCst);
+                })),
+                on_cancel: None,
+            });
+            turn2_bot.release.notify_one();
+
+            if queued_before_update {
+                host.room_post_to("chat".into(), "@null second".into(), vec![ParticipantId::new("null")]).await.unwrap();
+                host.room_update_participant("chat".into(), read_cfg.clone()).await.unwrap();
+                assert!(handle.room.lock().await.replace_turn_settings(turn2_bot));
+                turn1_release.notify_one();
+            } else {
+                host.room_update_participant("chat".into(), read_cfg.clone()).await.unwrap();
+                assert!(handle.room.lock().await.replace_turn_settings(turn2_bot));
+                turn1_release.notify_one();
+                // Deterministically wait for the spawned `retire_when_idle` task to hold
+                // the agent's slot in `cancel_active_turn`, then queue turn 2 directly
+                // behind it so turn 2 runs as soon as background retirement releases the slot.
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    turn1_cancel_entered.as_ref().unwrap().notified(),
+                )
+                .await
+                .expect("background retirement must enter cancel_active_turn");
+                host.room_post_to("chat".into(), "@null second".into(), vec![ParticipantId::new("null")]).await.unwrap();
+                turn1_cancel_release.as_ref().unwrap().notify_one();
+            }
+
+            tokio::time::timeout(std::time::Duration::from_secs(3), turn2_done.notified())
+                .await
+                .expect("turn 2 must finish");
+            // Wait for any trailing background retirement task to settle.
+            handle.runtime.wait_for_participant_slot(&ParticipantId::new("null")).await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+            assert_eq!(turn1_retired.load(Ordering::SeqCst), 1, "{label}: old worker retired once");
+            assert!(turn1_saw_old_tools.load(Ordering::SeqCst), "{label}: turn 1 re-published old-tool before retirement");
+            assert!(turn2_saw_cleared.load(Ordering::SeqCst), "{label}: old reply's re-published tools were cleared before turn 2 started");
+            let live = host
+                .tool_inventory
+                .lookup_live_for_room("chat", "null")
+                .expect("turn 2's published tools must survive background retirement");
+            assert!(live.iter().any(|s| s.token == "new-tool"), "{label}: expected new-tool in {live:?}");
+            assert!(!live.iter().any(|s| s.token == "old-tool"), "{label}: stale old-tool remained in {live:?}");
+            host.shutdown();
+            std::fs::remove_dir_all(path).unwrap();
+        }
     }
 
     #[tokio::test]

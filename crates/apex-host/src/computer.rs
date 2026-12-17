@@ -47,7 +47,9 @@ pub(crate) const ASK_NOT_SAVED: &str = "Ask for each app is on now but couldn't 
 /// Everything a starting turn's authority depends on, behind one lock.
 #[derive(Default)]
 struct Policy {
+    global_generation: u64,
     generations: HashMap<String, u64>,
+    participant_generations: HashMap<(String, String), u64>,
     /// This Mac's App permissions choice: Full-access agents skip app prompts.
     skip_prompts: bool,
     saved_skip_prompts: bool,
@@ -81,15 +83,17 @@ fn initial_policy_revision() -> u64 {
     { 0 }
 }
 
-/// One snapshot of the policy a turn starts under. Its generation is
-/// rechecked at commit, which also covers the skip flag: switching to Ask
-/// bumps every generation in the same critical section.
+/// One snapshot of the policy a turn starts under. Its thread and participant
+/// generations are rechecked at commit, which also covers the skip flag:
+/// switching to Ask bumps every thread generation in the same critical section.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Admission {
     pub generation: u64,
+    pub participant_generation: u64,
     pub skip_prompts: bool,
     revision: u64,
     thread: String,
+    participant: String,
 }
 
 fn instance_id() -> String {
@@ -133,6 +137,7 @@ struct BrowserLink {
     computer: Weak<Computer>,
     thread: String,
     generation: u64,
+    participant_generation: u64,
     token: String,
     participant: String,
     label: String,
@@ -145,8 +150,12 @@ impl BrowserLink {
     fn live(&self, cancelled: &AtomicBool) -> bool {
         !cancelled.load(Ordering::SeqCst)
             && self.computer.upgrade().is_some_and(|computer| {
-                computer.ready(&self.thread, self.generation)
-                    && computer.active.lock().unwrap().contains_key(&self.token)
+                computer.ready_participant(
+                    &self.thread,
+                    &self.participant,
+                    self.generation,
+                    self.participant_generation,
+                ) && computer.active.lock().unwrap().contains_key(&self.token)
             })
     }
     fn cancel(&self, call: &str) {
@@ -215,7 +224,9 @@ impl Computer {
             instance: instance_id(),
             writer: Mutex::default(),
             policy: Mutex::new(Policy {
+                global_generation: 0,
                 generations: HashMap::new(),
+                participant_generations: HashMap::new(),
                 skip_prompts,
                 saved_skip_prompts: skip_prompts,
                 revision: initial_policy_revision(),
@@ -234,8 +245,11 @@ impl Computer {
     fn cursor_prefs(&self) -> crate::cursor_overlay::CursorOverlayPrefs {
         crate::cursor_overlay::load(&self.data_root)
     }
+    #[cfg(test)]
     pub(crate) fn generation(&self, thread: &str) -> u64 {
-        self.admission(thread).generation
+        let mut policy = self.policy.lock().unwrap();
+        let global = policy.global_generation;
+        *policy.generations.entry(thread.into()).or_insert(global)
     }
     /// For status and tests. A starting turn uses `admission` instead.
     pub(crate) fn skip_prompts(&self) -> bool {
@@ -245,13 +259,21 @@ impl Computer {
         let policy = self.policy.lock().unwrap();
         (policy.skip_prompts, policy.revision, policy.warning())
     }
-    pub(crate) fn admission(&self, thread: &str) -> Admission {
+    pub(crate) fn admission(&self, thread: &str, participant: &str) -> Admission {
         let mut policy = self.policy.lock().unwrap();
+        let global = policy.global_generation;
+        let generation = *policy.generations.entry(thread.into()).or_insert(global);
+        let participant_generation = *policy
+            .participant_generations
+            .entry((thread.into(), participant.into()))
+            .or_default();
         Admission {
-            generation: *policy.generations.entry(thread.into()).or_default(),
+            generation,
+            participant_generation,
             skip_prompts: policy.skip_prompts,
             revision: policy.revision,
             thread: thread.into(),
+            participant: participant.into(),
         }
     }
     /// The single gate a starting turn passes: nothing it was admitted under
@@ -260,7 +282,18 @@ impl Computer {
     #[cfg(any(unix, windows))]
     fn commit(&self, admission: &Admission, turn: Active) -> Result<(), TurnStartFailure> {
         let policy = self.policy.lock().unwrap();
-        if policy.generations.get(&admission.thread).copied().unwrap_or(0) != admission.generation
+        let current_thread = policy
+            .generations
+            .get(&admission.thread)
+            .copied()
+            .unwrap_or(policy.global_generation);
+        let current_participant = policy
+            .participant_generations
+            .get(&(admission.thread.clone(), admission.participant.clone()))
+            .copied()
+            .unwrap_or(0);
+        if current_thread != admission.generation
+            || current_participant != admission.participant_generation
             || !self.enabled.load(Ordering::SeqCst)
         {
             return Err(TurnStartFailure::AuthorityChanged);
@@ -268,18 +301,39 @@ impl Computer {
         self.active.lock().unwrap().insert(turn.token.clone(), turn);
         Ok(())
     }
-    fn grant_scope(&self, generation: u64) -> String {
-        format!("{}:{generation}", self.instance)
+    pub(crate) fn grant_scope(&self, admission: &Admission) -> String {
+        format!(
+            "{}:{}:{}",
+            self.instance, admission.generation, admission.participant_generation
+        )
     }
     pub fn revoke(&self, thread: Option<&str>, participant: Option<&str>) {
         self.revoke_locked(&mut self.policy.lock().unwrap(), thread, participant);
     }
     fn revoke_locked(&self, policy: &mut Policy, thread: Option<&str>, participant: Option<&str>) {
-        if let Some(thread) = thread {
-            *policy.generations.entry(thread.into()).or_default() += 1;
-        } else {
-            for generation in policy.generations.values_mut() {
-                *generation += 1;
+        match (thread, participant) {
+            (Some(thread), Some(participant)) => {
+                *policy
+                    .participant_generations
+                    .entry((thread.into(), participant.into()))
+                    .or_default() += 1;
+            }
+            (Some(thread), None) => {
+                let global = policy.global_generation;
+                *policy.generations.entry(thread.into()).or_insert(global) += 1;
+            }
+            (None, Some(participant)) => {
+                for ((_, p), generation) in policy.participant_generations.iter_mut() {
+                    if p == participant {
+                        *generation += 1;
+                    }
+                }
+            }
+            (None, None) => {
+                policy.global_generation += 1;
+                for generation in policy.generations.values_mut() {
+                    *generation += 1;
+                }
             }
         }
         #[cfg(any(unix, windows))]
@@ -288,8 +342,37 @@ impl Computer {
                 && participant.is_none_or(|p| p == active.participant))
         });
     }
-    fn ready(&self, thread: &str, generation: u64) -> bool {
-        self.enabled.load(Ordering::SeqCst) && self.generation(thread) == generation
+    fn ready_participant(
+        &self,
+        thread: &str,
+        participant: &str,
+        generation: u64,
+        participant_generation: u64,
+    ) -> bool {
+        if !self.enabled.load(Ordering::SeqCst) {
+            return false;
+        }
+        let policy = self.policy.lock().unwrap();
+        policy
+            .generations
+            .get(thread)
+            .copied()
+            .unwrap_or(policy.global_generation)
+            == generation
+            && policy
+                .participant_generations
+                .get(&(thread.into(), participant.into()))
+                .copied()
+                .unwrap_or(0)
+                == participant_generation
+    }
+    pub(crate) fn ready(&self, admission: &Admission) -> bool {
+        self.ready_participant(
+            &admission.thread,
+            &admission.participant,
+            admission.generation,
+            admission.participant_generation,
+        )
     }
     /// Callers hold `writer`. The other setting's value is the live one, so
     /// the file never carries a value memory does not (or is about to) hold.
@@ -600,6 +683,11 @@ impl TurnLifecycleHook for TurnHook {
         self.computer
             .revoke(Some(&self.thread), id.map(ParticipantId::as_str));
     }
+    fn on_retired(&self, id: &ParticipantId) {
+        if let Some(host) = self.host.upgrade() {
+            host.tool_inventory.clear_room_agent(&self.thread, id.as_str());
+        }
+    }
     fn start<'a>(
         &'a self,
         id: &'a ParticipantId,
@@ -628,8 +716,7 @@ impl TurnHook {
             {
                 let maintenance = self.host.upgrade().ok_or(TurnStartFailure::AuthorityChanged)?
                     .maintenance.enter().map_err(|_| TurnStartFailure::AuthorityChanged)?;
-                let admission = self.computer.admission(&self.thread);
-                let generation = admission.generation;
+                let admission = self.computer.admission(&self.thread, id.as_str());
                 let path = verified_bundle().await.map_err(|_| TurnStartFailure::Verification)?;
                 let mut stream = match connect().await {
                     Ok(s) => s,
@@ -647,7 +734,7 @@ impl TurnHook {
                         }
                     }
                 };
-                if !self.computer.ready(&self.thread, generation) {
+                if !self.computer.ready(&admission) {
                     return Err(TurnStartFailure::AuthorityChanged);
                 }
                 let token = turn_token()?;
@@ -659,8 +746,8 @@ impl TurnHook {
                 // The consent prompt names the agent and thread as the person sees them
                 // now; the ids stay the binding because a rename keeps them.
                 let names = self.host.upgrade().map(|host| (host.computer_participant_label(&self.thread, id), host.computer_thread_label(&self.thread))).unwrap_or_default();
-                register_turn(&mut stream, registration(&admission, id, names, &token, access, self.ended.is_some(), assistant_full, &self.computer.grant_scope(generation))).await?;
-                if !self.computer.ready(&self.thread, generation) { return Err(TurnStartFailure::AuthorityChanged); }
+                register_turn(&mut stream, registration(&admission, id, names, &token, access, self.ended.is_some(), assistant_full, &self.computer.grant_scope(&admission))).await?;
+                if !self.computer.ready(&admission) { return Err(TurnStartFailure::AuthorityChanged); }
                 let shutdown = duplicate_control(stream.get_ref()).map_err(|_| TurnStartFailure::Session)?;
                 let writer = tokio::net::UnixStream::from_std(duplicate_control(stream.get_ref()).map_err(|_| TurnStartFailure::Session)?).map_err(|_| TurnStartFailure::Session)?;
                 self.computer.commit(&admission, Active {
@@ -687,7 +774,8 @@ impl TurnHook {
                     _maintenance: maintenance,
                     computer: Arc::downgrade(&self.computer),
                     thread: thread.clone(),
-                    generation,
+                    generation: admission.generation,
+                    participant_generation: admission.participant_generation,
                     token: token.clone(),
                     participant: id.as_str().into(),
                     label: self.host.upgrade().and_then(|host| host.computer_participant_label(&self.thread, id)).unwrap_or_else(|| id.as_str().into()),
@@ -1133,7 +1221,20 @@ mod tests {
         computer.active.lock().unwrap().insert("token".into(), Active { thread: "t".into(), participant: "p".into(), token: "token".into(), socket, ended: None });
         let (writer, reader) = tokio::net::UnixStream::pair().unwrap();
         let maintenance = Arc::new(crate::maintenance::MaintenanceGate::default());
-        let link = BrowserLink { _maintenance: maintenance.enter().unwrap(), computer: Arc::downgrade(&computer), thread: "t".into(), generation: computer.generation("t"), token: "token".into(), participant: "p".into(), label: "Bot".into(), control: true, writer: tokio::sync::Mutex::new(writer), calls: Mutex::default() };
+        let admission = computer.admission("t", "p");
+        let link = BrowserLink {
+            _maintenance: maintenance.enter().unwrap(),
+            computer: Arc::downgrade(&computer),
+            thread: "t".into(),
+            generation: admission.generation,
+            participant_generation: admission.participant_generation,
+            token: "token".into(),
+            participant: "p".into(),
+            label: "Bot".into(),
+            control: true,
+            writer: tokio::sync::Mutex::new(writer),
+            calls: Mutex::default(),
+        };
         let link = Arc::new(link);
         link.start("call-1".into(), "Runtime.evaluate".into(), json!({}));
         let mut line = String::new();
@@ -1182,6 +1283,118 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), ended.notified()).await.expect("Stop reaches the reply");
         std::fs::remove_dir_all(data).unwrap();
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn participant_revoke_keeps_other_agent_browser_link_and_admission_alive() {
+        let (data, computer) = fresh("participant-revoke-scope");
+        computer.set_enabled(true).unwrap();
+        let null_adm = computer.admission("t", "null");
+        let flash_adm = computer.admission("t", "flash");
+        let null_scope = computer.grant_scope(&null_adm);
+        let flash_scope = computer.grant_scope(&flash_adm);
+        let (null_sock, _null_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (flash_sock, _flash_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        computer
+            .commit(
+                &null_adm,
+                Active {
+                    thread: "t".into(),
+                    participant: "null".into(),
+                    token: "null-token".into(),
+                    socket: null_sock,
+                    ended: None,
+                },
+            )
+            .unwrap();
+        computer
+            .commit(
+                &flash_adm,
+                Active {
+                    thread: "t".into(),
+                    participant: "flash".into(),
+                    token: "flash-token".into(),
+                    socket: flash_sock,
+                    ended: None,
+                },
+            )
+            .unwrap();
+        let (writer, _reader) = tokio::net::UnixStream::pair().unwrap();
+        let maintenance = Arc::new(crate::maintenance::MaintenanceGate::default());
+        let null_link = BrowserLink {
+            _maintenance: maintenance.enter().unwrap(),
+            computer: Arc::downgrade(&computer),
+            thread: "t".into(),
+            generation: null_adm.generation,
+            participant_generation: null_adm.participant_generation,
+            token: "null-token".into(),
+            participant: "null".into(),
+            label: "Null".into(),
+            control: true,
+            writer: tokio::sync::Mutex::new(writer),
+            calls: Mutex::default(),
+        };
+        let running = AtomicBool::new(false);
+        assert!(null_link.live(&running));
+
+        // Revoking flash (e.g. idle access change or stop flash) must NOT cut off null.
+        computer.revoke(Some("t"), Some("flash"));
+        assert!(
+            null_link.live(&running),
+            "revoking flash must leave null's browser link alive"
+        );
+        assert!(computer.ready(&null_adm));
+        assert!(!computer.ready(&flash_adm));
+        assert_eq!(
+            computer.grant_scope(&computer.admission("t", "null")),
+            null_scope,
+            "null keeps its remembered grant scope"
+        );
+        assert_ne!(
+            computer.grant_scope(&computer.admission("t", "flash")),
+            flash_scope,
+            "flash gets a new grant scope so old approvals cannot carry over"
+        );
+        let (late_flash_sock, _late_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(
+            computer.commit(
+                &flash_adm,
+                Active {
+                    thread: "t".into(),
+                    participant: "flash".into(),
+                    token: "flash-late".into(),
+                    socket: late_flash_sock,
+                    ended: None,
+                },
+            ),
+            Err(TurnStartFailure::AuthorityChanged)
+        );
+        let (next_null_sock, _next_null_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(
+            computer.commit(
+                &null_adm,
+                Active {
+                    thread: "t".into(),
+                    participant: "null".into(),
+                    token: "null-next".into(),
+                    socket: next_null_sock,
+                    ended: None,
+                },
+            ),
+            Ok(()),
+            "null's concurrent admission still commits after flash is revoked"
+        );
+
+        // Thread-wide revoke still ends null and clears every agent's grant scope in this thread.
+        computer.revoke(Some("t"), None);
+        assert!(!null_link.live(&running));
+        assert!(!computer.ready(&null_adm));
+        assert_ne!(
+            computer.grant_scope(&computer.admission("t", "null")),
+            null_scope
+        );
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
     #[test]
     fn revoke_and_disable_invalidate_pending_and_active_turns() {
         let data =
@@ -1190,17 +1403,16 @@ mod tests {
         let computer = Computer::new(&data);
         assert!(!computer.enabled.load(Ordering::SeqCst));
         computer.set_enabled(true).unwrap();
-        let generation = computer.generation("thread");
-        assert!(computer.ready("thread", generation));
-        let scope = computer.grant_scope(generation);
+        let admission = computer.admission("thread", "p");
+        assert!(computer.ready(&admission));
+        let scope = computer.grant_scope(&admission);
         computer.revoke(Some("thread"), None);
-        assert!(!computer.ready("thread", generation));
-        assert_ne!(scope, computer.grant_scope(computer.generation("thread")));
-        let next = computer.generation("thread");
-        assert!(computer.ready("thread", next));
-        assert!(computer.ready("thread", computer.generation("thread")));
+        assert!(!computer.ready(&admission));
+        let next = computer.admission("thread", "p");
+        assert_ne!(scope, computer.grant_scope(&next));
+        assert!(computer.ready(&next));
         computer.set_enabled(false).unwrap();
-        assert!(!computer.ready("thread", computer.generation("thread")));
+        assert!(!computer.ready(&computer.admission("thread", "p")));
         std::fs::remove_dir_all(data).unwrap();
     }
     fn fresh(name: &str) -> (PathBuf, Arc<Computer>) {
@@ -1254,15 +1466,15 @@ mod tests {
         let (data, computer) = fresh("skip-off-revokes");
         computer.set_enabled(true).unwrap();
         computer.set_skip_prompts(true).unwrap();
-        let (a, b) = (computer.generation("a"), computer.generation("b"));
-        let scopes = (computer.grant_scope(a), computer.grant_scope(b));
+        let (a, b) = (computer.admission("a", "p"), computer.admission("b", "p"));
+        let scopes = (computer.grant_scope(&a), computer.grant_scope(&b));
         computer.set_skip_prompts(true).unwrap();
-        assert_eq!((computer.generation("a"), computer.generation("b")), (a, b), "choosing Skip ends nothing");
+        assert_eq!((computer.generation("a"), computer.generation("b")), (a.generation, b.generation), "choosing Skip ends nothing");
         computer.set_skip_prompts(false).unwrap();
-        assert!(computer.generation("a") > a && computer.generation("b") > b);
-        // The helper keys "allow for this thread" grants by this scope.
-        assert_ne!(scopes.0, computer.grant_scope(computer.generation("a")));
-        assert_ne!(scopes.1, computer.grant_scope(computer.generation("b")));
+        assert!(computer.generation("a") > a.generation && computer.generation("b") > b.generation);
+        // The helper keys remembered approvals by this scope.
+        assert_ne!(scopes.0, computer.grant_scope(&computer.admission("a", "p")));
+        assert_ne!(scopes.1, computer.grant_scope(&computer.admission("b", "p")));
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -1343,7 +1555,7 @@ mod tests {
         let before = computer.generation("t");
         block_saves(&data);
         assert!(computer.set_skip_prompts(false).is_err());
-        let admission = computer.admission("t");
+        let admission = computer.admission("t", "p");
         assert!(!admission.skip_prompts, "Ask is live even though it was not saved");
         assert!(admission.generation > before);
         std::fs::remove_dir_all(data).unwrap();
@@ -1421,7 +1633,7 @@ mod tests {
     #[test]
     fn registration_carries_the_display_flag_apart_from_the_stamp() {
         let id = ParticipantId::new("p");
-        let skip = Admission { revision: 5, generation: 3, skip_prompts: true, thread: "t".into() };
+        let skip = Admission { revision: 5, generation: 3, participant_generation: 0, skip_prompts: true, thread: "t".into(), participant: "p".into() };
         let names = || (Some("Astra".to_owned()), Some("Trip plan".to_owned()));
         let full = registration(&skip, &id, names(), "token", Access::Full, false, false, "scope");
         assert_eq!((full["participantName"].clone(), full["threadName"].clone()), (json!("Astra"), json!("Trip plan")), "the consent prompt keeps the names people see");
@@ -1437,7 +1649,7 @@ mod tests {
         let assistant = registration(&skip, &id, names(), "token", Access::Full, true, true, "scope");
         assert_eq!(assistant["promptFree"], false, "assistant replies keep their own stamp");
         assert_eq!(assistant["assistantFullAccess"], true);
-        let ask = Admission { revision: 5, generation: 3, skip_prompts: false, thread: "t".into() };
+        let ask = Admission { revision: 5, generation: 3, participant_generation: 0, skip_prompts: false, thread: "t".into(), participant: "p".into() };
         let asking = registration(&ask, &id, names(), "token", Access::Full, false, false, "scope");
         assert_eq!((asking["skipAppPrompts"].clone(), asking["promptFree"].clone()), (json!(false), json!(false)));
     }
@@ -1473,13 +1685,13 @@ mod tests {
         let (data, computer) = fresh("ask-during-admission");
         computer.set_enabled(true).unwrap();
         computer.set_skip_prompts(true).unwrap();
-        let admission = computer.admission("t");
+        let admission = computer.admission("t", "p");
         assert!(admission.skip_prompts);
         computer.set_skip_prompts(false).unwrap();
         let (turn, _peer) = active("t", "token");
         assert_eq!(computer.commit(&admission, turn), Err(TurnStartFailure::AuthorityChanged));
         assert!(computer.active.lock().unwrap().is_empty(), "the skip turn never became active");
-        let next = computer.admission("t");
+        let next = computer.admission("t", "p");
         assert!(!next.skip_prompts);
         let (turn, _peer) = active("t", "token");
         assert_eq!(computer.commit(&next, turn), Ok(()), "the next turn starts, asking for each app");
@@ -1492,13 +1704,13 @@ mod tests {
         let (data, computer) = fresh("ask-after-commit");
         computer.set_enabled(true).unwrap();
         computer.set_skip_prompts(true).unwrap();
-        let admission = computer.admission("t");
+        let admission = computer.admission("t", "p");
         let (turn, _peer) = active("t", "token");
         computer.commit(&admission, turn).unwrap();
-        assert!(computer.ready("t", admission.generation));
+        assert!(computer.ready(&admission));
         computer.set_skip_prompts(false).unwrap();
         assert!(computer.active.lock().unwrap().is_empty());
-        assert!(!computer.ready("t", admission.generation));
+        assert!(!computer.ready(&admission));
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -1507,14 +1719,14 @@ mod tests {
     fn skip_switched_on_mid_turn_leaves_the_running_turn_asking() {
         let (data, computer) = fresh("skip-mid-turn");
         computer.set_enabled(true).unwrap();
-        let admission = computer.admission("t");
+        let admission = computer.admission("t", "p");
         let (turn, _peer) = active("t", "token");
         computer.commit(&admission, turn).unwrap();
         computer.set_skip_prompts(true).unwrap();
         assert!(admission.revision < computer.policy_status().1, "the pending registration predates the Skip push");
         assert!(!admission.skip_prompts, "its stamp was set at registration");
-        assert!(computer.ready("t", admission.generation), "and it keeps running");
-        assert!(computer.admission("t").skip_prompts, "the next turn skips");
+        assert!(computer.ready(&admission), "and it keeps running");
+        assert!(computer.admission("t", "p").skip_prompts, "the next turn skips");
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -1522,7 +1734,7 @@ mod tests {
     fn disabled_computer_use_refuses_the_commit() {
         let (data, computer) = fresh("commit-disabled");
         computer.set_enabled(true).unwrap();
-        let admission = computer.admission("t");
+        let admission = computer.admission("t", "p");
         computer.set_enabled(false).unwrap();
         computer.set_enabled(true).unwrap();
         #[cfg(unix)]

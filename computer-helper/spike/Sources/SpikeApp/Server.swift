@@ -335,7 +335,7 @@ final class Server {
       if tool == "request_app" {
         guard args.count == 1 else { throw Refusal("unexpected_arguments") }
         if (try? turns.identity(BrowserBroker.resource, token: token)) != BrowserBroker.identity {
-          try ask(BrowserBroker.identity, name: BrowserBroker.name, detail: "This is Deck's own background browser, not your Chrome or Brave. It has no window, so bots use it without your pointer, keyboard or focus. Each bot works in its own tab, shown in Deck's Browser tab. It can open any site signed in there, and act on it.\n\nAllow Once ends with this bot's turn. Allow for This Work Thread covers every supported bot in this thread until you press Stop or access is revoked. Other threads still ask and can't reach this thread's tabs. Take over keeps every bot out of that tab until you hand it back.", token: token, state: state, request: request)
+          try ask(BrowserBroker.identity, name: BrowserBroker.name, detail: "This is Deck's own background browser, not your Chrome or Brave. It has no window, so bots use it without your pointer, keyboard or focus. Each bot works in its own tab, shown in Deck's Browser tab. It can open any site signed in there, and act on it.\n\nAllow Once ends with this bot's turn. Allow Agent in This Thread covers this bot's follow-up turns in this thread until you press Stop or its access is revoked. Other bots and other threads still ask, and other threads can't reach this thread's tabs. Take over keeps every bot out of that tab until you hand it back.", token: token, state: state, request: request)
         }
       }
       _ = try turns.identity(BrowserBroker.resource, token: token)
@@ -735,7 +735,7 @@ final class Server {
     if let app = open.first { try identity.validate(app) }
     if (try? turns.identity(bundle, token: token)) != identity {
       try ask(identity, name: Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleName") as? String ?? bundle,
-        detail: "\(bundle)\n\(identity.path)\n\nAllow Once ends with this bot's turn. Allow for This Work Thread lets every supported bot in this thread use this app, with no more prompts, until you press Stop or access is revoked. Other threads still ask. A bot works in this app in the background: your pointer, keyboard and front app stay yours. Only if a bot asks for foreground does this app come to the front and use your real pointer and keyboard; touching them then stops the action. macOS keeps password fields from typed input.",
+        detail: "\(bundle)\n\(identity.path)\n\nAllow Once ends with this bot's turn. Allow Agent in This Thread lets this bot keep using this app in this thread, with no more prompts, until you press Stop or its access is revoked. Other bots and other threads still ask. A bot works in this app in the background: your pointer, keyboard and front app stay yours. Only if a bot asks for foreground does this app come to the front and use your real pointer and keyboard; touching them then stops the action. macOS keeps password fields from typed input.",
         token: token, state: activeState, request: id)
     }
     let control = try turns.canControl(token)
