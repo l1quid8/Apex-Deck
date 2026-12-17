@@ -50,9 +50,9 @@ final class RuntimeSession: @unchecked Sendable {
     private var seq: UInt64 = 0
     private var session: String?
     private var state: State?
-    private var monitors: [DispatchSourceRead] = []
 
     private let gate = NSLock()
+    private var monitors: [DispatchSourceRead] = []
     private var stopped = false
     private var service: RuntimeSocket?
     private var fence: (socket: RuntimeSocket, frame: Data)?
@@ -62,10 +62,7 @@ final class RuntimeSession: @unchecked Sendable {
         self.onLoss = onLoss
     }
 
-    deinit {
-        stop()
-        for monitor in monitors { monitor.cancel() }
-    }
+    deinit { stop() }
 
     func stop() { finish(lost: false) }
 
@@ -73,6 +70,10 @@ final class RuntimeSession: @unchecked Sendable {
         let first = gate.withLock {
             guard !stopped else { return false }
             stopped = true
+            // Do not enqueue cancellation behind a blocked daemon reply. A
+            // level-triggered helper EOF would otherwise keep firing.
+            for monitor in monitors { monitor.cancel() }
+            monitors.removeAll()
             // Pre-encoded and nonblocking. Closing the service channel also
             // revokes ownership, even if this best-effort write fails.
             if let fence { try? fence.socket.sendLine(fence.frame) }
@@ -81,15 +82,10 @@ final class RuntimeSession: @unchecked Sendable {
             service = nil
             return true
         }
-        guard first else { return }
-        queue.async { [weak self] in
-            guard let self else { return }
-            for monitor in self.monitors { monitor.cancel() }
-            self.monitors.removeAll()
-        }
-        if lost { onLoss() }
+        if first && lost { onLoss() }
     }
 
+    // Called under gate so Stop cannot miss a newly installed source.
     private func watch(_ channel: RuntimeSocket, on monitorQueue: DispatchQueue) {
         let monitor = DispatchSource.makeReadSource(fileDescriptor: channel.fd, queue: monitorQueue)
         monitor.setEventHandler { [weak self, channel] in
@@ -102,6 +98,10 @@ final class RuntimeSession: @unchecked Sendable {
     }
 
     func perform(_ command: Command) async throws {
+        if case .text(let value) = command {
+            guard value.utf8.count <= 1024, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { throw Failure.invalidInput }
+        }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 queue.async {
@@ -155,8 +155,6 @@ final class RuntimeSession: @unchecked Sendable {
         case (.ready, .mute), (.paused, .mute): op = "mute"; expected = state ?? .ended
         case (.ready, .unmute), (.paused, .unmute): op = "unmute"; expected = state ?? .ended
         case (.ready, .text(let value)):
-            guard value.utf8.count <= 1024, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            else { throw Failure.invalidReply }
             op = "text"
             expected = .ready
             text = value
@@ -173,6 +171,7 @@ final class RuntimeSession: @unchecked Sendable {
         let data = try socket.reply(timeout: session == nil ? .seconds(10) : .seconds(2))
         let reply = try JSONDecoder().decode(Reply.self, from: data)
         guard reply.version == 1 else { throw Failure.invalidReply }
+        if reply.state == .ended { throw Failure.disconnected }
         if reply.state == .busy { throw Failure.busy }
         if reply.state == .unavailable { throw Failure.unavailable }
         guard reply.state == expected else { throw Failure.invalidReply }
@@ -188,12 +187,12 @@ final class RuntimeSession: @unchecked Sendable {
             try gate.withLock {
                 guard !stopped else { throw Failure.cancelled }
                 fence = (helper, stopFrame)
+                // Only the daemon sends replies. Serialize its monitor with reply reads.
+                // The Stop channel must revoke even when a daemon read is stalled.
+                watch(socket, on: queue)
+                watch(helper, on: .global(qos: .userInitiated))
             }
             session = id
-            // Only the daemon sends replies. Serialize its monitor with reply reads.
-            // The Stop channel must revoke even when a daemon read is stalled.
-            watch(socket, on: queue)
-            watch(helper, on: .global(qos: .userInitiated))
         } else if let id = reply.session, id != session {
             throw Failure.invalidReply
         }

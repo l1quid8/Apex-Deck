@@ -38,7 +38,8 @@ final class RuntimeSocket: Sendable {
         }
         if status != 0 {
             guard errno == EINPROGRESS else { throw Failure.unavailable }
-            try channel.wait(for: POLLOUT, until: .now + .milliseconds(250))
+            do { try channel.wait(for: POLLOUT, until: .now + .milliseconds(250)) }
+            catch { throw Failure.unavailable }
             var error: Int32 = 0
             var length = socklen_t(MemoryLayout<Int32>.size)
             guard getsockopt(channel.fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0, error == 0
@@ -50,10 +51,16 @@ final class RuntimeSocket: Sendable {
 
     private func wait(for event: Int32, until deadline: ContinuousClock.Instant) throws {
         var descriptor = pollfd(fd: fd, events: Int16(event), revents: 0)
-        let remaining = ContinuousClock.now.duration(to: deadline).components
-        let ms = remaining.seconds * 1000 + remaining.attoseconds / 1_000_000_000_000_000
-        guard ms > 0, poll(&descriptor, 1, Int32(clamping: ms)) == 1,
-              descriptor.revents & Int16(event) != 0 else { throw Failure.disconnected }
+        while true {
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { throw Failure.disconnected }
+            let (seconds, attoseconds) = remaining.components
+            let ms = seconds * 1000 + (attoseconds + 999_999_999_999_999) / 1_000_000_000_000_000
+            let result = poll(&descriptor, 1, Int32(clamping: ms))
+            if result < 0 && errno == EINTR { continue }
+            guard result == 1, descriptor.revents & Int16(event) != 0 else { throw Failure.disconnected }
+            return
+        }
     }
 
     /// Single bounded write. Partial frames are a fatal transport error.
@@ -72,6 +79,7 @@ final class RuntimeSocket: Sendable {
             let n = bytes.withUnsafeMutableBytes { buffer in
                 recv(fd, buffer.baseAddress!.advanced(by: count), buffer.count - count, 0)
             }
+            if n < 0 && errno == EINTR { continue }
             guard n > 0 else { throw Failure.disconnected }
             let end = count + n
             if let newline = bytes[count..<end].firstIndex(of: 10) {
@@ -85,6 +93,12 @@ final class RuntimeSocket: Sendable {
 
     func hasPendingInput() -> Bool {
         var item = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-        return poll(&item, 1, 0) != 0
+        // This probe can run under the Stop gate. Bound retries even in a
+        // signal storm and treat persistent errors as a reason to revoke.
+        for _ in 0..<3 {
+            let result = poll(&item, 1, 0)
+            if result >= 0 || errno != EINTR { return result != 0 }
+        }
+        return true
     }
 }

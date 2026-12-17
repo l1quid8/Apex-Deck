@@ -44,9 +44,9 @@ private struct Fixture: Sendable {
         ), onLoss: { lost.signal() })
     }
 
-    func waitForLoss() async -> Bool {
+    func waitForLoss(timeout: DispatchTime = .now() + 1) async -> Bool {
         await withCheckedContinuation { continuation in
-            DispatchQueue.global().async { continuation.resume(returning: loss.wait(timeout: .now() + 1) == .success) }
+            DispatchQueue.global().async { continuation.resume(returning: loss.wait(timeout: timeout) == .success) }
         }
     }
 
@@ -216,9 +216,59 @@ struct RuntimeSessionTests {
         try await f.step(.reserve, "reserve", "reserved")
         try await f.step(.consent, "consent", "ready", seq: 1)
         try await f.step(.text(String(repeating: "é", count: 512)), "text", "ready", seq: 2)
-        await #expect(throws: Failure.invalidReply) {
-            try await f.client.perform(.text(String(repeating: "é", count: 513)))
+        for value in ["", "   \t\n", String(repeating: "é", count: 513)] {
+            await #expect(throws: Failure.invalidInput) { try await f.client.perform(.text(value)) }
+            #expect(!f.daemon.server.hasPendingInput())
+            #expect(!f.helper.server.hasPendingInput())
+            #expect(await f.waitForLoss(timeout: .now()) == false)
         }
+        try await f.step(.text("A little warmer"), "text", "ready", seq: 3)
+    }
+
+    @Test func endedReplyRevokesOnce() async throws {
+        let f = try Fixture()
+        try await f.step(.reserve, "reserve", "reserved")
+        await #expect(throws: Failure.disconnected) {
+            try await f.step(.consent, "consent", "ended", seq: 1)
+        }
+        #expect(await f.waitForLoss())
+        f.client.stop()
+        #expect(await f.waitForLoss(timeout: .now()) == false)
+        await #expect(throws: Failure.cancelled) { try await f.client.perform(.consent) }
+    }
+
+    @Test func activationDistinguishesMissingFromUnsafeInstall() throws {
+        let fm = FileManager.default
+        let path = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        #expect(throws: Failure.unavailable) { try InstalledRuntime.checkLocation(path.path, activating: true) }
+        #expect(throws: Failure.untrusted) { try InstalledRuntime.checkLocation(path.path) }
+        try fm.createSymbolicLink(atPath: path.path, withDestinationPath: "/bin/launchctl")
+        defer { try? fm.removeItem(at: path) }
+        #expect(throws: Failure.untrusted) { try InstalledRuntime.checkLocation(path.path, activating: true) }
+    }
+
+    @Test func activationChecksExitAndSpawnFailures() throws {
+        func job(_ path: String) -> Process {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: path)
+            return process
+        }
+        try InstalledRuntime.runActivation(job("/usr/bin/true"))
+        #expect(throws: Failure.unavailable) { try InstalledRuntime.runActivation(job("/usr/bin/false")) }
+        #expect(throws: Failure.unavailable) { try InstalledRuntime.runActivation(job("/missing-activation-job")) }
+    }
+
+    @Test func failedActivationDoesNotRetryService() async throws {
+        let attempts = OSAllocatedUnfairLock(initialState: 0)
+        let client = RuntimeSession(connections: .init(
+            service: {
+                attempts.withLock { $0 += 1 }
+                throw Failure.unavailable
+            }, activate: { throw Failure.unavailable },
+            helper: { Issue.record("unexpected helper connection"); throw Failure.unavailable }
+        ), onLoss: { Issue.record("no reservation to lose") })
+        await #expect(throws: Failure.unavailable) { try await client.perform(.reserve) }
+        #expect(attempts.withLock { $0 } == 1)
     }
 
     @Test func noLaunchForUntrustedPeer() async throws {

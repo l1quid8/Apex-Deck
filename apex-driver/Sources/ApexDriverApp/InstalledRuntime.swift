@@ -5,7 +5,7 @@ import Security
 /// Only the installed stable channel participates in the preview. No command-line,
 /// renderer, environment or launch URL can supply a binary, socket or service name.
 enum InstalledRuntime {
-    enum Failure: Error { case unavailable, untrusted, disconnected, invalidReply, busy, cancelled }
+    enum Failure: Error { case unavailable, untrusted, disconnected, invalidInput, invalidReply, busy, cancelled }
 
     enum Peer: String, Sendable {
         case service = "apex-daemon"
@@ -53,20 +53,37 @@ enum InstalledRuntime {
     /// Ask launchd to start the existing per-user job. No install, reload, -k,
     /// daemon executable fallback, or Electron launch.
     static func activate() throws {
-        try checkLocation(Peer.service.executable)
+        try checkLocation(Peer.service.executable, activating: true)
         let job = Process()
         job.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         job.arguments = ["kickstart", "gui/\(geteuid())/dev.apexdeck.daemon"]
         job.standardOutput = FileHandle.nullDevice
         job.standardError = FileHandle.nullDevice
-        try job.run()
+        try runActivation(job)
     }
 
-    private static func checkLocation(_ executable: String) throws {
+    static func runActivation(_ job: Process) throws {
+        let finished = DispatchSemaphore(value: 0)
+        job.terminationHandler = { _ in finished.signal() }
+        do { try job.run() }
+        catch { throw Failure.unavailable }
+        guard finished.wait(timeout: .now() + 2) == .success else {
+            // Bound the launchctl client only. Never kill or reload the daemon.
+            if job.isRunning { job.terminate() }
+            throw Failure.unavailable
+        }
+        guard job.terminationReason == .exit, job.terminationStatus == 0 else { throw Failure.unavailable }
+    }
+
+    static func checkLocation(_ executable: String, activating: Bool = false) throws {
         var path = executable
         while !path.isEmpty {
             var st = stat()
-            guard lstat(path, &st) == 0, st.st_uid == 0, st.st_mode & 0o022 == 0,
+            guard lstat(path, &st) == 0 else {
+                if activating && (errno == ENOENT || errno == ENOTDIR) { throw Failure.unavailable }
+                throw Failure.untrusted
+            }
+            guard st.st_uid == 0, st.st_mode & 0o022 == 0,
                   st.st_mode & S_IFMT == (path == executable ? S_IFREG : S_IFDIR)
             else { throw Failure.untrusted }
             if path == "/" { break }
