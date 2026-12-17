@@ -1,25 +1,5 @@
 import Foundation
 
-// SWARM-STUB(a1): verbatim copies of the C4 types (spec §3.5). Lane a1 owns
-// VoiceTypes.swift; the integrator deletes this block when that file lands.
-struct AudioFrame: Sendable { let epoch: UInt64; let seq: UInt64; let hostTime: UInt64; let samples: [Float] }
-enum VoiceEvent: Sendable, Equatable {
-    case onset(epoch: UInt64, utterance: UInt64)
-    case partial(text: String, epoch: UInt64, utterance: UInt64)
-    case final(text: String, epoch: UInt64, utterance: UInt64)
-    case end(epoch: UInt64, utterance: UInt64)
-    case hardStop(epoch: UInt64)
-    case routeLost(reason: String)
-}
-protocol VoiceRoute: AnyObject, Sendable {
-    var isCloud: Bool { get }
-    func start(onEvent: @escaping @Sendable (VoiceEvent) -> Void) throws
-    func accept(_ frame: AudioFrame)
-    func resetUtterance(epoch: UInt64)
-    func stop()
-}
-// END SWARM-STUB(a1)
-
 /// Energy + zero-crossing voice activity detector over 32 ms frames. Pure: no
 /// clock, no audio APIs. Utterance IDs restart at 1 whenever the gate's epoch
 /// changes, and an utterance cut off by an epoch change is dropped silently
