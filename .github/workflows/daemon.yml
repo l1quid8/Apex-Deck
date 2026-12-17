@@ -146,6 +146,15 @@ jobs:
             echo "CARGO_HOME=$RUNNER_TOOL_CACHE/cargo"
           } >> "$GITHUB_ENV"
           echo "$RUNNER_TOOL_CACHE/cargo/bin" >> "$GITHUB_PATH"
+      # A self-hosted Mac runs the job from a background launchd session, which has
+      # no terminal to ask for the Keychain password, so every `security` read fails
+      # with "User interaction is not allowed" and the Muse sign-in test panics.
+      # Unlock the login Keychain the way a terminal login would.
+      - name: Unlock the login Keychain on a self-hosted Mac
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        run: |
+          security unlock-keychain -p "" "$HOME/Library/Keychains/login.keychain-db" \
+            || echo "::warning::Could not unlock the login Keychain; the Muse sign-in test may fail."
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Linux gateway and talk-only integration tests require the real sandbox.
