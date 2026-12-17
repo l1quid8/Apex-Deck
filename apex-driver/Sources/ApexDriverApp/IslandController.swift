@@ -9,6 +9,10 @@ import Observation
 final class IslandController {
     private(set) var model = IslandModel()
     private(set) var busy = false
+    private(set) var previewDisabled = false
+    private(set) var retryDisable = false
+    private(set) var setting: RuntimeSession.Setting?
+    @ObservationIgnored private var settingsWork: Task<Void, Never>?
     private let connections: InstalledRuntime.Connections
     @ObservationIgnored private var runtime: RuntimeSession?
     @ObservationIgnored private var attempt = UUID()
@@ -34,7 +38,7 @@ final class IslandController {
     func observe(_ handler: @escaping () -> Void) { changed = handler }
 
     func reveal() {
-        guard runtime == nil else { return }
+        guard runtime == nil, setting == nil else { return }
         let id = UUID()
         attempt = id
         runtime = RuntimeSession(connections: connections) { [weak self] in
@@ -60,8 +64,50 @@ final class IslandController {
     }
     func showShortcutNote(_ words: String) {
         guard runtime == nil else { return }
-        model.showShortcutNote(words)
+        model.showNotice(words)
         refresh()
+    }
+
+    func changeSetting(_ action: RuntimeSession.Setting) {
+        guard setting == nil || (action == .emergency && setting != .emergency) else { return }
+        guard action != .enable || runtime == nil else { return }
+        setting = action
+        stop() // Send direct Stop before any daemon or storage work.
+        let id = attempt
+        let previous = settingsWork
+        settingsWork = Task {
+            // Order emergency shutdown after any already-sent enable.
+            await previous?.value
+            let message: String
+            var kind = ShelfKind.status
+            do {
+                try await RuntimeSession.change(action, connections: connections)
+                retryDisable = false
+                previewDisabled = action != .enable
+                switch action {
+                case .enable: message = "Preview is on. Open it when ready."
+                case .disable: message = "Preview is off."
+                case .emergency: message = "Preview and computer use are off."
+                }
+            } catch InstalledRuntime.Failure.saveFailed {
+                kind = .warn
+                if action != .enable {
+                    previewDisabled = true
+                    retryDisable = true
+                }
+                message = action == .enable ? "Couldn’t save. Check Apex Deck." : "Off for now. Retry before restarting."
+            } catch {
+                kind = .warn
+                retryDisable = true
+                message = action == .emergency ? "Cutoff unconfirmed. Check Deck." : "Change unconfirmed. Check Deck."
+            }
+            guard setting == action else { return }
+            setting = nil
+            settingsWork = nil
+            guard attempt == id else { return }
+            model.showNotice(message, kind: kind)
+            refresh()
+        }
     }
 
     func stop() {
@@ -83,6 +129,9 @@ final class IslandController {
     private func fail(_ error: Error) {
         let message: String
         switch error as? InstalledRuntime.Failure {
+        case .disabled:
+            previewDisabled = true
+            message = "Turn on Preview in the menu bar."
         case .busy: message = "Desktop busy. Try again when it’s free."
         case .untrusted: message = "Couldn’t verify Apex Deck. Reinstall it."
         case .unavailable: message = IslandModel.recovery
@@ -147,13 +196,16 @@ final class IslandController {
                 self.work = nil
                 switch effect {
                 case .reserve:
+                    self.previewDisabled = false
                     _ = self.model.reserved()
                     self.refresh()
                     if self.attempt == id { self.onNeedsConsent?() }
                 case .consent:
                     self.model.consentAccepted()
                     self.refresh()
-                default: self.refresh()
+                default:
+                    self.model.acknowledged(effect)
+                    self.refresh()
                 }
             } catch {
                 guard let self, self.attempt == id else { return }

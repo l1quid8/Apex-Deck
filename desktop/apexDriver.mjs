@@ -10,6 +10,8 @@ const requirement = [
   'certificate leaf[subject.OU] = "75N5HW62JH"',
   'certificate leaf[field.1.2.840.113635.100.6.1.13] exists',
   'info[CFBundleExecutable] = "ApexDriverApp"', 'info[ApexDriverPreview] = "1"',
+  ...['get-task-allow', 'cs.disable-library-validation', 'cs.allow-dyld-environment-variables',
+    'cs.allow-unsigned-executable-memory'].map(name => `!entitlement["com.apple.security.${name}"]`),
 ].join(' and ');
 const run = promisify(execFile);
 const options = { timeout: 5000, maxBuffer: 64 * 1024 };
@@ -20,7 +22,10 @@ export async function installedPreview(resolve = realpath, execute = run) {
   try {
     if (await resolve(executable) !== executable) return false;
     await execute('/usr/bin/codesign', ['--verify', '--strict', '--all-architectures', '-R=' + requirement, bundle], options);
-    return await resolve(executable) === executable;
+    const { stderr } = await execute('/usr/bin/codesign', ['--display', '--verbose=3', bundle], options);
+    const flags = /^CodeDirectory .*? flags=0x([0-9a-f]+)\(/im.exec(stderr);
+    return !!flags && (Number.parseInt(flags[1], 16) & 0x10004) === 0x10000 &&
+      await resolve(executable) === executable;
   } catch {
     return false;
   }

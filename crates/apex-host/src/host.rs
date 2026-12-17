@@ -238,7 +238,7 @@ pub struct Host {
     pub(crate) phone: Arc<crate::phone::Phone>,
     pub(crate) computer: Arc<crate::computer::Computer>,
     #[cfg(all(target_os = "macos", feature = "apexdriver-preview", not(feature = "dev-computer-use")))]
-    driver: crate::apex_driver::LiveSessionCoordinator,
+    driver: Arc<crate::apex_driver::LiveSessionCoordinator>,
     pub(crate) fold_queue: Arc<crate::bot_copies::FoldQueue>,
     runner_workers: Mutex<std::collections::HashSet<String>>,
     /// Copies started for a message that isn't admitted yet; the sweep leaves them.
@@ -307,7 +307,10 @@ fn sign_in_key(tool: AgentTool) -> &'static str {
 impl Host {
     #[cfg(all(target_os = "macos", feature = "apexdriver-preview", not(feature = "dev-computer-use")))]
     pub async fn serve_driver_preview(&self, stream: tokio::net::UnixStream) {
-        self.driver.serve(stream).await;
+        // The standalone coordinator can request revocation only. It never
+        // receives a thread, a grant or a way to enable computer use.
+        let computer = self.computer.clone();
+        self.driver.serve(stream, move || computer.set_enabled(false).is_ok()).await;
     }
 
     /// Open the host's data in `paths.data`. Old snapshots are compacted on a
@@ -420,10 +423,10 @@ impl Host {
             thread_titles: crate::thread_titles::ThreadTitles::new(),
             ship_relay: Default::default(),
             search: Default::default(),
+            #[cfg(all(target_os = "macos", feature = "apexdriver-preview", not(feature = "dev-computer-use")))]
+            driver: crate::apex_driver::LiveSessionCoordinator::new(&paths.data),
             paths,
             computer,
-            #[cfg(all(target_os = "macos", feature = "apexdriver-preview", not(feature = "dev-computer-use")))]
-            driver: Default::default(),
             _ownership: ownership,
             runtime,
             events: Bus::default(),

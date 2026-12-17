@@ -737,6 +737,7 @@ fn document_key(uid: u32, data_dir: &str, name: &str) -> Result<String, String> 
             name,
             "personal-assistants.json"
                 | "computer-enabled.json"
+                | "driver-preview-enabled.json"
                 | "assistant-tasks-v1.json"
                 | "assistant-conversations-v1.json"
                 | "room-authority-v1.json"

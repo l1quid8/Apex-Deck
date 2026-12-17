@@ -47,7 +47,7 @@ struct IslandView: View {
 
     private var wings: some View {
         HStack(spacing: 0) {
-            if controller.isLive {
+            if controller.model.showsWings {
                 HStack(spacing: 0) {
                     Button(action: controller.toggleMute) {
                         Waveform(muted: controller.muted, cloud: controller.model.cloudAudio)
@@ -67,12 +67,12 @@ struct IslandView: View {
                     }
                     .accessibilityLabel("Preview details")
                 }
-                .frame(width: IslandLayout.wingWidth - 8, alignment: .leading)
+                .frame(width: layout.isPill ? nil : IslandLayout.wingWidth - 8, alignment: .leading)
             } else {
                 Text("ApexDriver").font(.system(size: 12, weight: .medium)).padding(.leading, 6)
             }
             Spacer(minLength: 0)
-            if controller.isLive {
+            if controller.model.showsWings {
                 Button(action: controller.openText) {
                     Image(systemName: "keyboard").font(.system(size: 12))
                 }

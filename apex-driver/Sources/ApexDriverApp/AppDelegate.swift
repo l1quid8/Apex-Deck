@@ -92,6 +92,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         controller.reveal()
     }
 
+    @objc private func enablePreview() { controller.changeSetting(.enable) }
+    @objc private func disablePreview() { controller.changeSetting(.disable) }
+
+    @objc private func emergencyOff() { controller.changeSetting(.emergency) }
+
     @objc private func togglePause() { controller.togglePause() }
     @objc private func toggleMute() { controller.toggleMute() }
 
@@ -234,6 +239,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                          action: #selector(toggleShortcut), keyEquivalent: "").target = self
             menu.addItem(withTitle: "Change Shortcut…", action: #selector(recordShortcut), keyEquivalent: "").target = self
         }
+        menu.addItem(.separator())
+        if controller.setting == nil {
+            // Bind the action to its displayed title. An asynchronous reply
+            // while this menu is open must never invert the user's choice.
+            if controller.previewDisabled {
+                menu.addItem(withTitle: "Turn On Preview", action: #selector(enablePreview), keyEquivalent: "").target = self
+            }
+            if !controller.previewDisabled || controller.retryDisable {
+                menu.addItem(withTitle: "Turn Off Preview", action: #selector(disablePreview), keyEquivalent: "").target = self
+            }
+        }
+        menu.addItem(withTitle: "Turn Off ApexDriver and Unified Computer Use",
+                     action: #selector(emergencyOff), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit ApexDriver", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }

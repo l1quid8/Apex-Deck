@@ -188,10 +188,12 @@ final class Server {
         guard authenticated, method == "driver/reserve", Self.sessionAvailable() else {
           shutdown(client, SHUT_RDWR); return
         }
-        let held = self.driver.reserve(session, channel: client)
-        if held { reservation = session }
-        Wire.send(["jsonrpc": "2.0", "id": 1, "result": ["version": 1, "reserved": held] as [String: Any]], fd: client)
-        if !held { shutdown(client, SHUT_RDWR) }
+        if self.driver.reserve(session, channel: client, lease: self.lease) {
+          reservation = session
+        } else {
+          Wire.send(["jsonrpc": "2.0", "id": 1, "result": ["version": 1, "reserved": false] as [String: Any]], fd: client)
+          shutdown(client, SHUT_RDWR)
+        }
         return
       }
       #endif

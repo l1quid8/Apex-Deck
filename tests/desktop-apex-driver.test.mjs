@@ -78,7 +78,15 @@ test('missing, redirected, and incorrectly signed apps fail closed', async () =>
   assert.equal(await f.reveal(f.event), false);
   assert.deepEqual(f.calls, []);
   let command;
-  assert.equal(await installedPreview(async path => path, async (...args) => { command = args; }), true);
+  const check = flags => installedPreview(async path => path, async (...args) => {
+    if (args[1][0] === '--verify') { command = args; return; }
+    return { stderr: `CodeDirectory v=20500 size=2751 flags=${flags} hashes=79+3` };
+  });
+  assert.equal(await check('0x10000(runtime)'), true);
+  assert.equal(await check('0x10004(runtime,debug)'), false);
+  assert.equal(await check('0x0(none)'), false);
+  assert.equal(await check('unknown'), false);
+  assert.match(command[1].join(' '), /!entitlement.*get-task-allow.*disable-library-validation.*dyld.*unsigned-executable/);
   assert.equal(command[0], '/usr/bin/codesign');
   assert.equal(command[1].at(-1), '/Applications/ApexDriver.app');
   assert.match(command[1].join(' '), /--strict .*dev\.apexdeck\.driver.*75N5HW62JH.*ApexDriverPreview/);

@@ -24,9 +24,9 @@ struct ShelfCopyTests {
         all.append(reserved)
         var ready = live()
         all.append(ready)
-        _ = ready.toggleMute()
+        ready.acknowledged(.mute)
         all.append(ready)
-        _ = ready.togglePause()
+        ready.acknowledged(.pause)
         all.append(ready)
         var typing = live()
         _ = typing.openText()
@@ -50,7 +50,7 @@ struct ShelfCopyTests {
         _ = lost.lost(IslandModel.recovery)
         all.append(lost)
         var notice = IslandModel()
-        notice.showShortcutNote("⌥Space is already in use")
+        notice.showNotice("⌥Space is already in use")
         all.append(notice)
         return all
     }

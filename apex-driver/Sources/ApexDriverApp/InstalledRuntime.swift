@@ -5,7 +5,7 @@ import Security
 /// Only the installed stable channel participates in the preview. No command-line,
 /// renderer, environment or launch URL can supply a binary, socket or service name.
 enum InstalledRuntime {
-    enum Failure: Error { case unavailable, untrusted, disconnected, invalidInput, invalidReply, busy, cancelled }
+    enum Failure: Error { case unavailable, untrusted, disconnected, invalidInput, invalidReply, busy, cancelled, disabled, saveFailed }
 
     enum Peer: String, Sendable {
         case service = "apex-daemon"

@@ -71,13 +71,18 @@ struct IslandModelTests {
     @Test func muteAndPauseOnlyWhenLive() {
         var model = live()
         #expect(model.toggleMute() == [.mute])
+        model.acknowledged(.mute)
         #expect(model.muted)
         #expect(model.toggleMute() == [.unmute])
+        model.acknowledged(.unmute)
         #expect(!model.muted)
         #expect(model.togglePause() == [.pause])
+        model.acknowledged(.pause)
         #expect(model.phase == .paused)
         #expect(model.toggleMute() == [.mute])
+        model.acknowledged(.mute)
         #expect(model.togglePause() == [.resume])
+        model.acknowledged(.resume)
         #expect(model.phase == .ready)
     }
 
@@ -106,6 +111,8 @@ struct IslandModelTests {
         #expect(model.submitDraft().isEmpty)
         model.updateDraft("  a little higher  ")
         #expect(model.submitDraft() == [.text("a little higher")])
+        #expect(!model.canBecomeKey && !model.draft.isEmpty)
+        model.acknowledged(.text("a little higher"))
         #expect(model.draft.isEmpty)
         #expect(model.phase == .ready)
         #expect(!model.canBecomeKey)
@@ -124,7 +131,7 @@ struct IslandModelTests {
         _ = model.openText()
         #expect(!model.acceptsTextRequest)
         _ = model.dismissText()
-        _ = model.togglePause()
+        model.acknowledged(.pause)
         #expect(!model.acceptsTextRequest)
         _ = model.stop()
         #expect(!model.acceptsTextRequest)
@@ -175,6 +182,7 @@ struct IslandModelTests {
         var model = live()
         _ = model.review(.confirm("Click Export CSV in Safari"))
         #expect(model.toggleMute() == [.mute])
+        model.acknowledged(.mute)
         #expect(model.phase == .reviewing)
         #expect(model.shelf?.cue == ShelfMessage.confirmCue)
     }
@@ -201,7 +209,7 @@ struct IslandModelTests {
         #expect(IslandModel().doubleEscapeStops == false)
         #expect(live().doubleEscapeStops)
         var paused = live()
-        _ = paused.togglePause()
+        paused.acknowledged(.pause)
         #expect(paused.doubleEscapeStops)
     }
 
@@ -214,7 +222,7 @@ struct IslandModelTests {
 
     @Test func shortcutNoticeShowsEvenWhenNothingIsLive() {
         var model = IslandModel()
-        model.showShortcutNote("⌥Space is already in use")
+        model.showNotice("⌥Space is already in use")
         #expect(model.isVisible)
         #expect(model.shelf?.kind == .warn)
     }

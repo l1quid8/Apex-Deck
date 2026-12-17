@@ -4,23 +4,34 @@ use crate::helper_channel;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio::time::{sleep, timeout};
 
 type Channel = BufReader<UnixStream>;
 const TOTAL: Duration = Duration::from_secs(120);
 
-#[derive(Default)]
 pub(crate) struct LiveSessionCoordinator {
     slot: Mutex<()>,
+    enabled: watch::Sender<bool>,
+    settings: PathBuf,
+    writer: std::sync::Mutex<()>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Setting {
+    Enable,
+    Disable,
+    Emergency,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Reserve {
+struct Opening {
     version: u8,
     op: String,
 }
@@ -167,21 +178,114 @@ async fn reserve_helper(helper: &mut Channel, session: &str) -> Option<bool> {
 }
 
 impl LiveSessionCoordinator {
-    pub(crate) async fn serve(&self, stream: UnixStream) {
-        let _ = self.start(stream).await;
+    pub(crate) fn new(data: &Path) -> Arc<Self> {
+        let settings = data.join("driver-preview-enabled.json");
+        let enabled = crate::authority_file::read(&settings)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|doc| doc == json!({"enabled":true}));
+        Arc::new(Self {
+            settings,
+            enabled: watch::channel(enabled).0,
+            slot: Mutex::new(()),
+            writer: std::sync::Mutex::new(()),
+        })
     }
 
-    async fn start(&self, stream: UnixStream) -> Option<()> {
+    // Called on a blocking worker. A dropped settings client cannot cancel
+    // revocation or either save. Enabling requires a successful protected write.
+    fn change(&self, setting: Setting, cut_off_ucu: impl FnOnce() -> bool) -> &'static str {
+        let _writer = self.writer.lock().unwrap();
+        let enable = setting == Setting::Enable;
+        if !enable {
+            self.enabled.send_replace(false);
+            // Wait for the cancelled attempt to drop both peer channels.
+            // New reservations are already barred, even during a slow save.
+            drop(self.slot.blocking_lock());
+        }
+        // UCU revokes all turns before its own first write. Always attempt
+        // both writes, even when the first protected ledger failed.
+        let ucu_saved = setting != Setting::Emergency || cut_off_ucu();
+        let saved = crate::authority_file::write(
+            &self.settings,
+            json!({"enabled":enable}).to_string().as_bytes(),
+        )
+        .is_ok();
+        if !saved || !ucu_saved {
+            return "save_failed";
+        }
+        if enable {
+            self.enabled.send_if_modified(|value| {
+                if *value {
+                    return false;
+                }
+                *value = true;
+                true
+            });
+            "enabled"
+        } else {
+            "disabled"
+        }
+    }
+
+    pub(crate) async fn serve(
+        self: &Arc<Self>,
+        stream: UnixStream,
+        cut_off_ucu: impl FnOnce() -> bool + Send + 'static,
+    ) {
+        let _ = self.start(stream, cut_off_ucu).await;
+    }
+
+    async fn start(
+        self: &Arc<Self>,
+        stream: UnixStream,
+        cut_off_ucu: impl FnOnce() -> bool + Send + 'static,
+    ) -> Option<()> {
         let mut app = authenticate(BufReader::new(stream), false).await?;
-        let request: Reserve = timeout(Duration::from_secs(2), read(&mut app))
+        let request: Opening = timeout(Duration::from_secs(2), read(&mut app))
             .await
             .ok()??;
-        if request.version != 1 || request.op != "reserve" || !app.buffer().is_empty() {
+        if request.version != 1 || !app.buffer().is_empty() {
             return None;
+        }
+        let setting = match request.op.as_str() {
+            "enable" => Some(Setting::Enable),
+            "disable" => Some(Setting::Disable),
+            "emergency" => Some(Setting::Emergency),
+            "reserve" => None,
+            _ => return None,
+        };
+        if let Some(setting) = setting {
+            let this = self.clone();
+            let state = tokio::task::spawn_blocking(move || this.change(setting, cut_off_ucu))
+                .await
+                .ok()?;
+            return reply(&mut app, state, None).await;
+        }
+        self.reserve(app, |channel| self.session(channel)).await
+    }
+
+    async fn reserve<F>(&self, mut app: Channel, begin: impl FnOnce(Channel) -> F) -> Option<()>
+    where
+        F: std::future::Future<Output = Option<()>>,
+    {
+        let mut policy = self.enabled.subscribe();
+        if !*policy.borrow() {
+            return reply(&mut app, "disabled", None).await;
         }
         let Ok(_slot) = self.slot.try_lock() else {
             return reply(&mut app, "busy", None).await;
         };
+        // A rapid off/on still invalidates the old subscription. Cover
+        // startup, consent, pending reads and blocked replies with one fence.
+        tokio::select! {
+            biased;
+            _ = policy.changed() => None,
+            result = begin(app) => result,
+        }
+    }
+
+    async fn session(&self, mut app: Channel) -> Option<()> {
         let preview = Preview::new()?;
         let startup = async {
             let mut helper = connect_helper().await?;

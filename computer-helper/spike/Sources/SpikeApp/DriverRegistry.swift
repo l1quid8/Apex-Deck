@@ -33,13 +33,20 @@ final class DriverRegistry {
     return id
   }
 
-  func reserve(_ session: String, channel: Int32, lifetime: TimeInterval = 120) -> Bool {
+  func reserve(_ session: String, channel: Int32, lease: ActionLease, lifetime: TimeInterval = 120) -> Bool {
     gate.lock(); defer { gate.unlock() }
-    guard !away, operations == 0, owner == nil else { return false }
+    guard !away, operations == 0, owner == nil, !lease.isHeld() else { return false }
     // Darwin can block a Unix socket send despite MSG_DONTWAIT alone.
     // Set O_NONBLOCK before publishing the descriptor to any Stop source.
     let flags = fcntl(channel, F_GETFL)
     guard flags >= 0, fcntl(channel, F_SETFL, flags | O_NONBLOCK) == 0 else { return false }
+    // Serialize the complete success frame with Stop. One nonblocking send
+    // only, never Wire.send's poll loop while holding the admission gate.
+    let reply = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":1,\"reserved\":true}}\n"
+    guard reply.withCString({ Darwin.send(channel, $0, reply.utf8.count, MSG_DONTWAIT) }) == reply.utf8.count else {
+      shutdown(channel, SHUT_RDWR)
+      return false
+    }
     owner = (session, channel)
     lastEscape = nil
     DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + lifetime) { [weak self] in

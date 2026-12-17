@@ -359,6 +359,67 @@ struct IslandControllerTests {
         return (ui, daemon, helper)
     }
 
+    @Test func disabledPreviewCannotReserveOrOpenConsent() async throws {
+        let daemon = try Pair()
+        let ui = IslandController(connections: .init(service: { daemon.client },
+            activate: { Issue.record("unexpected activation") },
+            helper: { Issue.record("unexpected helper"); throw Failure.unavailable }))
+        ui.onNeedsConsent = { Issue.record("unexpected consent") }
+        ui.reveal()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "reserve")
+        try daemon.server.sendLine(Data(#"{"version":1,"state":"disabled"}"#.utf8) + [10])
+        try await waitUntil { ui.previewDisabled }
+        #expect(!ui.isLive && ui.shelf?.words.contains("Turn on Preview") == true)
+    }
+
+    @Test(arguments: RuntimeSession.Setting.allCases)
+    func nativeSettingHasNoSessionOrAuthorityPayload(_ action: RuntimeSession.Setting) async throws {
+        let daemon = try Pair()
+        let ui = IslandController(connections: .init(service: { daemon.client },
+            activate: { Issue.record("unexpected activation") },
+            helper: { Issue.record("unexpected helper"); throw Failure.unavailable }))
+        ui.changeSetting(action)
+        ui.reveal()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        let request = try daemon.request()
+        #expect(request.count == 2)
+        #expect(request["op"] as? String == action.rawValue)
+        #expect(request["version"] as? Int == 1)
+        let state = action == .enable ? "enabled" : "disabled"
+        try daemon.server.sendLine(JSONSerialization.data(withJSONObject: ["version": 1, "state": state] as [String: Any]) + [10])
+        try await waitUntil { ui.setting == nil }
+        #expect(ui.previewDisabled == (action != .enable))
+        #expect(ui.shelf?.kind == .status && !ui.isLive)
+    }
+
+    @Test func emergencyStopsLocallyBeforeWaitingForSettingsAndWarnsIfNotSaved() async throws {
+        let daemon = try Pair(), helper = try Pair(), settings = try Pair()
+        let next = OSAllocatedUnfairLock(initialState: false)
+        let ui = IslandController(connections: .init(service: {
+            next.withLock { $0 ? settings.client : daemon.client }
+        }, activate: { Issue.record("unexpected activation") }, helper: { helper.client }))
+        ui.reveal()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        try daemon.answer("reserved")
+        try await waitUntil { ui.model.phase == .consent }
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        next.withLock { $0 = true }
+        ui.changeSetting(.emergency)
+        #expect(helper.server.hasPendingInput())
+        #expect(try helper.request()["method"] as? String == "driver/stop")
+        #expect(!ui.model.isVisible)
+        try await waitUntil { settings.server.hasPendingInput() }
+        #expect(try settings.request()["op"] as? String == "emergency")
+        try settings.server.sendLine(Data(#"{"version":1,"state":"save_failed"}"#.utf8) + [10])
+        try await waitUntil { ui.setting == nil }
+        #expect(ui.previewDisabled && ui.retryDisable && ui.shelf?.kind == .warn)
+        #expect(ui.shelf?.words.contains("restarting") == true)
+    }
+
     @Test func declineReleasesBeforeReturning() async throws {
         let (ui, daemon, helper) = try await reserve()
         ui.consentDeclined()
@@ -409,7 +470,16 @@ struct IslandControllerTests {
             let request = try daemon.request()
             #expect(request["op"] as? String == op)
             #expect(request["seq"] as? Int == seq)
-            if op == "text" { #expect(request["text"] as? String == "A little warmer") }
+            #expect(ui.busy)
+            switch op {
+            case "text":
+                #expect(request["text"] as? String == "A little warmer")
+                #expect(!ui.canBecomeKey && ui.draft == "A little warmer")
+            case "mute": #expect(!ui.muted)
+            case "pause": #expect(!ui.paused)
+            case "resume": #expect(ui.paused)
+            default: break
+            }
             try daemon.answer(state)
             try await waitUntil { !ui.busy }
         }
@@ -433,7 +503,7 @@ struct IslandControllerTests {
         ui.submitDraft()
         #expect(!ui.canBecomeKey && ui.shelf == nil)
         try await accept("text", "ready", seq: 5)
-        #expect(ui.muted)
+        #expect(ui.muted && ui.draft.isEmpty)
         ui.escapePressed(at: start + .seconds(1))
         #expect(ui.isLive)
         ui.escapePressed(at: start + .milliseconds(1250))

@@ -138,38 +138,36 @@ struct IslandModel: Sendable {
 
     mutating func setAudio(cloud: Bool) { cloudAudio = cloud }
 
-    /// Mute and unmute work while ready, paused or typing. They never stop a
-    /// pending confirm cue.
-    mutating func toggleMute() -> [IslandEffect] {
+    func toggleMute() -> [IslandEffect] {
+        isLive ? [muted ? .unmute : .mute] : []
+    }
+
+    func togglePause() -> [IslandEffect] {
         switch phase {
-        case .ready, .paused, .typing, .reviewing:
-            muted.toggle()
-            switch phase {
-            case .typing: shelf = draftMessage()
-            // A pending cue keeps the row; only the waveform changes.
-            case .reviewing: break
-            default: shelf = ShelfMessage(.status, muted ? "Preview muted" : "Preview only. The microphone is off.")
-            }
-            return [muted ? .mute : .unmute]
-        case .idle, .reserving, .consent, .consenting, .ended:
-            return []
+        case .ready: return [.pause]
+        case .paused: return [.resume]
+        default: return []
         }
     }
 
-    /// Pause from ready. Resume from paused.
-    mutating func togglePause() -> [IslandEffect] {
-        switch phase {
-        case .ready:
-            phase = .paused
-            shelf = ShelfMessage(.status, "Paused")
-            return [.pause]
-        case .paused:
-            phase = .ready
-            shelf = ShelfMessage(.status, muted ? "Preview muted" : "Preview only. The microphone is off.")
-            return [.resume]
-        case .idle, .reserving, .consent, .consenting, .typing, .reviewing, .ended:
-            return []
+    /// Commit only the acknowledged effect. A mute reply must never restore
+    /// an earlier draft, a dismissed text field or a superseded review cue.
+    mutating func acknowledged(_ effect: IslandEffect) {
+        guard isLive else { return }
+        switch effect {
+        case .mute, .unmute:
+            muted = effect == .mute
+            if phase == .typing { shelf = draftMessage(); return }
+            if phase == .reviewing { return }
+        case .pause: phase = .paused
+        case .resume: phase = .ready
+        case .text:
+            draft = ""
+            return
+        case .reserve, .consent, .stop: return
         }
+        shelf = ShelfMessage(.status, phase == .paused ? "Paused" :
+            (muted ? "Preview muted" : "Preview only. The microphone is off."))
     }
 
     /// Open text entry. Suspends dispatch and takes key focus.
@@ -196,9 +194,7 @@ struct IslandModel: Sendable {
     mutating func submitDraft() -> [IslandEffect] {
         guard canSubmitDraft else { return [] }
         let words = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        draft = ""
-        phase = .ready
-        shelf = nil
+        _ = dismissText()
         return [.text(words)]
     }
 
@@ -256,11 +252,11 @@ struct IslandModel: Sendable {
         shelf = ShelfMessage(.status, spans)
     }
 
-    /// A shortcut problem is worth showing even when nothing is live.
-    mutating func showShortcutNote(_ words: String) {
+    /// A settings result is visible even outside a session.
+    mutating func showNotice(_ words: String, kind: ShelfKind = .warn) {
         if phase == .idle { phase = .ended }
         guard phase != .typing, phase != .reviewing else { return }
-        shelf = ShelfMessage(.warn, words)
+        shelf = ShelfMessage(kind, words)
     }
 
     mutating func showSteer(_ words: String) {

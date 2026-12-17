@@ -51,7 +51,7 @@ fn no_extra_authority_or_ambient_context() {
     ] {
         let mut value = json!({"version":1, "op":"reserve"});
         value[field] = json!("unexpected");
-        assert!(serde_json::from_value::<Reserve>(value).is_err());
+        assert!(serde_json::from_value::<Opening>(value).is_err());
     }
     assert!(serde_json::from_value::<Command>(
         json!({"version":1,"op":"consent","session":"fake","seq":1,"text":null})
@@ -184,7 +184,7 @@ async fn reserve_requires_newline_within_frame_limit() {
             b.shutdown().await.unwrap();
         };
         let ((), request) = timeout(Duration::from_secs(2), async {
-            tokio::join!(send, read::<Reserve>(&mut reader))
+            tokio::join!(send, read::<Opening>(&mut reader))
         })
         .await
         .expect("reserve framing stalled");
@@ -194,4 +194,116 @@ async fn reserve_requires_newline_within_frame_limit() {
             "size={size}, newline={terminated}"
         );
     }
+}
+
+#[test]
+fn independent_switches_and_emergency_revoke_before_failed_writes() {
+    use crate::authority_file::{fixture_path, tests::track_writes};
+    use crate::computer::Computer;
+    for failed in ["computer-enabled.json", "driver-preview-enabled.json"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let driver = LiveSessionCoordinator::new(root);
+        let ucu = Computer::new(root);
+        let untouched = || panic!("product setting crossed into UCU");
+        assert!(!*driver.enabled.borrow());
+        assert_eq!(driver.change(Setting::Enable, untouched), "enabled");
+        assert!(*LiveSessionCoordinator::new(root).enabled.borrow());
+        assert!(!ucu.enabled());
+        ucu.set_enabled(true).unwrap();
+        let generation = ucu.generation("fixture");
+        assert_eq!(driver.change(Setting::Disable, untouched), "disabled");
+        assert!(!*driver.enabled.borrow());
+        assert!(ucu.enabled());
+        assert_eq!(ucu.generation("fixture"), generation);
+        assert_eq!(driver.change(Setting::Enable, untouched), "enabled");
+        let subscription = driver.enabled.subscribe();
+        ucu.set_enabled(false).unwrap();
+        assert!(*driver.enabled.borrow());
+        assert!(!subscription.has_changed().unwrap());
+        assert!(ucu.generation("fixture") > generation);
+        ucu.set_enabled(true).unwrap();
+        let generation = ucu.generation("fixture");
+
+        let target = fixture_path(&root.join(failed));
+        std::fs::remove_file(&target).unwrap();
+        std::fs::create_dir(target).unwrap();
+        let (reply, writes) = track_writes(|| {
+            driver.change(Setting::Emergency, || {
+                assert!(!*driver.enabled.borrow());
+                assert!(subscription.has_changed().unwrap());
+                ucu.set_enabled(false).is_ok()
+            })
+        });
+        assert_eq!(reply, "save_failed");
+        assert_eq!(
+            writes,
+            [root.join("computer-enabled.json"), driver.settings.clone()]
+        );
+        assert!(!ucu.enabled());
+        assert!(ucu.generation("fixture") > generation);
+        assert!(!*driver.enabled.borrow());
+        if failed == "driver-preview-enabled.json" {
+            assert_eq!(driver.change(Setting::Enable, untouched), "save_failed");
+            assert!(!*driver.enabled.borrow());
+        }
+    }
+}
+
+#[tokio::test]
+async fn disabled_never_starts_helper_and_cutoff_drops_stalled_session_before_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let driver = LiveSessionCoordinator::new(tmp.path());
+    let (server, app) = UnixStream::pair().unwrap();
+    driver
+        .reserve(BufReader::new(server), |_| async {
+            panic!("started while disabled")
+        })
+        .await
+        .unwrap();
+    let reply = read::<serde_json::Value>(&mut BufReader::new(app))
+        .await
+        .unwrap();
+    assert_eq!(reply, json!({"version":1,"state":"disabled"}));
+
+    driver.enabled.send_replace(true);
+    let (server, app) = UnixStream::pair().unwrap();
+    let (control, helper) = UnixStream::pair().unwrap();
+    let peer = driver.clone();
+    let task = tokio::spawn(async move {
+        peer.reserve(BufReader::new(server), |app| {
+            run(app, BufReader::new(control), Preview::new().unwrap())
+        })
+        .await
+    });
+    let mut app = BufReader::new(app);
+    assert_eq!(
+        read::<serde_json::Value>(&mut app).await.unwrap()["state"],
+        "reserved"
+    );
+    app.get_mut().write_all(b"{").await.unwrap();
+    let result = tokio::task::spawn_blocking(move || {
+        driver.change(Setting::Emergency, || {
+            use std::io::Read;
+            let mut byte = [0];
+            assert_eq!(helper.into_std().unwrap().read(&mut byte).unwrap(), 0);
+            assert_eq!(
+                app.into_inner()
+                    .into_std()
+                    .unwrap()
+                    .read(&mut byte)
+                    .unwrap(),
+                0
+            );
+            true
+        })
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(2), result)
+            .await
+            .unwrap()
+            .unwrap(),
+        "disabled"
+    );
+    assert!(task.await.unwrap().is_none());
 }

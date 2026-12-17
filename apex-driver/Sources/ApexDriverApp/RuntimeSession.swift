@@ -28,7 +28,12 @@ final class RuntimeSession: @unchecked Sendable {
     enum Command: Sendable {
         case reserve, consent, pause, resume, mute, unmute, text(String)
     }
+    enum Setting: String, Sendable, CaseIterable {
+        case enable, disable, emergency
+    }
+
     private enum State: String, Decodable {
+        case enabled, disabled, saveFailed = "save_failed"
         case reserved, ready, paused, busy, unavailable, ended
     }
     private struct Reply: Decodable {
@@ -137,6 +142,22 @@ final class RuntimeSession: @unchecked Sendable {
         }
     }
 
+    // Settings use a separate authenticated connection, even when a command
+    // is awaiting a reply. Never send a session, text or caller-supplied path.
+    static func change(_ setting: Setting, connections: InstalledRuntime.Connections) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            let client = RuntimeSession(connections: connections, onLoss: {})
+            let socket = try client.connectService()
+            let request = Request(op: setting.rawValue, session: nil, seq: nil, text: nil)
+            try socket.sendLine(JSONEncoder().encode(request) + [10])
+            let data = try socket.reply(timeout: .seconds(5))
+            guard let reply = try? JSONDecoder().decode(Reply.self, from: data),
+                  reply.version == 1, reply.session == nil else { throw Failure.invalidReply }
+            if reply.state == .saveFailed { throw Failure.saveFailed }
+            guard reply.state == (setting == .enable ? .enabled : .disabled) else { throw Failure.invalidReply }
+        }.value
+    }
+
     private func process(_ command: Command) throws {
         guard !gate.withLock({ stopped }) else { throw Failure.cancelled }
         let op: String
@@ -174,6 +195,7 @@ final class RuntimeSession: @unchecked Sendable {
         guard let reply = try? JSONDecoder().decode(Reply.self, from: data),
               reply.version == 1 else { throw Failure.invalidReply }
         if reply.state == .ended { throw Failure.disconnected }
+        if reply.state == .disabled && expected == .reserved { throw Failure.disabled }
         if reply.state == .busy { throw Failure.busy }
         if reply.state == .unavailable { throw Failure.unavailable }
         guard reply.state == expected else { throw Failure.invalidReply }

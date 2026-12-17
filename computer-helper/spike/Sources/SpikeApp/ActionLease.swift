@@ -8,6 +8,10 @@ final class ActionLease {
   private var owner: String?
   private var expires: Double = 0
   var currentOwner: String? { lock.lock(); defer { lock.unlock() }; return owner }
+  func isHeld(now: Double = ProcessInfo.processInfo.systemUptime) -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    return owner != nil && now < expires
+  }
   @discardableResult
   func claim(_ token: String, now: Double = ProcessInfo.processInfo.systemUptime) throws -> Bool {
     lock.lock(); defer { lock.unlock() }
