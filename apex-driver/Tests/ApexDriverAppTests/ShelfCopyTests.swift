@@ -36,6 +36,16 @@ struct ShelfCopyTests {
         var review = live()
         _ = review.review(.confirm("Click Export CSV in Safari"))
         all.append(review)
+        var steer = live()
+        steer.showSteer("Actually, put it on the right")
+        all.append(steer)
+        var warned = live()
+        warned.showWarning("Target window moved · holding next step")
+        all.append(warned)
+        var details = live()
+        details.setTarget("Safari")
+        details.showDetails([.text("Safari · Speech stays on this Mac · Listening")])
+        all.append(details)
         var lost = live()
         _ = lost.lost(IslandModel.recovery)
         all.append(lost)
@@ -83,7 +93,10 @@ struct ShelfCopyTests {
         "Paused",
         "Type a correction",
         "Speech stays on this Mac",
-        "Approved once"
+        "Approved once",
+        "Preview only. The microphone is off.",
+        "Ready to preview. Waiting for consent.",
+        "Looking for the Mac runtime…"
     ])
     func plainSentencesPass(_ words: String) {
         #expect(!ShelfMessage(.status, words).hasCodeyText)

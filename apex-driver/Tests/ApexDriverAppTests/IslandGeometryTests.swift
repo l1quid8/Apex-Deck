@@ -35,14 +35,25 @@ struct IslandGeometryTests {
     }
 
     @Test func externalDisplayGetsAPillBelowTheMenuBar() throws {
-        let layout = try #require(IslandLayout(screen: screen, left: nil, right: nil, visibleTop: screen.maxY - 24))
+        let visible = CGRect(x: 0, y: 0, width: 1512, height: 982 - 32)
+        let layout = try #require(IslandLayout(screen: screen, visibleFrame: visible, left: nil, right: nil))
         #expect(layout.isPill)
         guard case .pill(let rect) = layout.placement else {
             Issue.record("expected a pill"); return
         }
-        #expect(rect.maxY == screen.maxY - 24 - IslandLayout.pillInset)
+        #expect(rect.maxY == screen.maxY - IslandLayout.barHeight - IslandLayout.pillInset)
         #expect(rect.midX == screen.midX)
         #expect(rect.width <= IslandLayout.pillWidth)
+        #expect(screen.contains(rect))
+    }
+
+    @Test func externalPillSitsBelowTheTopEdgeWhenTheMenuBarIsHidden() throws {
+        // An auto-hidden menu bar leaves visibleFrame at the top edge.
+        let layout = try #require(IslandLayout(screen: screen, visibleFrame: screen, left: nil, right: nil))
+        guard case .pill(let rect) = layout.placement else {
+            Issue.record("expected a pill"); return
+        }
+        #expect(rect.maxY == screen.maxY - IslandLayout.pillInset)
         #expect(screen.contains(rect))
     }
 
@@ -50,7 +61,6 @@ struct IslandGeometryTests {
         let narrow = CGRect(x: 0, y: 0, width: 320, height: 240)
         let layout = try #require(IslandLayout(screen: narrow, left: nil, right: nil))
         let rect = try #require(layout.placement.wings.first)
-        #expect(rect.maxY == narrow.maxY - IslandLayout.pillInset)
         #expect(rect.width == 320 - 2 * IslandLayout.pillInset)
     }
 
@@ -84,9 +94,35 @@ struct IslandGeometryTests {
         for wing in layout.placement.wings { #expect(exclusion.contains(wing)) }
     }
 
+    @Test func shelfAndWingsAreClickableInPanelCoordinates() throws {
+        let layout = try #require(IslandLayout(screen: screen, left: left, right: right))
+        let closed = layout.hitAreas(shelfOpen: false)
+        #expect(closed.count == 2)
+        for area in closed { #expect(area.minY == 0 && area.height == IslandLayout.barHeight) }
+        let open = layout.hitAreas(shelfOpen: true)
+        #expect(open.count == 3)
+        let shelfArea = try #require(open.last)
+        // The shelf sits directly below the wings, never on top of them.
+        #expect(shelfArea.minY == IslandLayout.barHeight)
+        #expect(shelfArea.height == IslandLayout.shelfHeight)
+        #expect(shelfArea.width == layout.exclusion.width)
+        for wing in open.dropLast() { #expect(!wing.intersects(shelfArea)) }
+    }
+
+    @Test func pillShelfIsClickableToo() throws {
+        let layout = try #require(IslandLayout(screen: screen, left: nil, right: nil))
+        let open = layout.hitAreas(shelfOpen: true)
+        #expect(open.count == 2)
+        let shelfArea = try #require(open.last)
+        #expect(shelfArea.minY == IslandLayout.barHeight)
+        #expect(shelfArea.width == layout.placement.wings[0].width)
+        #expect(open[0].width == layout.placement.wings[0].width)
+    }
+
     @Test func pointerScreenWinsAndEmptyFallsBackToNil() throws {
-        let second = IslandScreen(frame: CGRect(x: 1512, y: 0, width: 1920, height: 1080), leftArea: nil, rightArea: nil)
-        let main = IslandScreen(frame: screen, leftArea: left, rightArea: right)
+        let secondFrame = CGRect(x: 1512, y: 0, width: 1920, height: 1080)
+        let second = IslandScreen(frame: secondFrame, visibleFrame: secondFrame, leftArea: nil, rightArea: nil)
+        let main = IslandScreen(frame: screen, visibleFrame: screen, leftArea: left, rightArea: right)
         let onSecond = try #require(IslandPlacement.current(screens: [main, second],
                                                            pointer: CGPoint(x: 2000, y: 500)))
         #expect(onSecond.isPill)

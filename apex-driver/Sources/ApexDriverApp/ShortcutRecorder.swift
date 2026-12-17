@@ -13,8 +13,16 @@ struct IslandShortcut: Equatable, Sendable {
     /// Only Option, Command, Control and Shift count.
     static let allowed: UInt32 = UInt32(cmdKey | optionKey | controlKey | shiftKey)
 
+    /// Pure modifier keys and Caps Lock are not keys of their own.
+    static let modifierKeys: Set<UInt32> = [
+        UInt32(kVK_Command), UInt32(kVK_Shift), UInt32(kVK_CapsLock),
+        UInt32(kVK_Option), UInt32(kVK_Control),
+        UInt32(kVK_RightCommand), UInt32(kVK_RightShift),
+        UInt32(kVK_RightOption), UInt32(kVK_RightControl), UInt32(kVK_Function)
+    ]
+
     var isUsable: Bool {
-        keyCode <= UInt32(kVK_ANSI_KeypadClear) && keyCode != UInt32(kVK_Escape)
+        keyCode < 128 && !Self.modifierKeys.contains(keyCode) && keyCode != UInt32(kVK_Escape)
             && modifiers & ~Self.allowed == 0 && modifiers & UInt32(cmdKey | optionKey | controlKey) != 0
             && !(keyCode == UInt32(kVK_Return) && modifiers == UInt32(cmdKey))
     }
@@ -47,6 +55,22 @@ struct IslandShortcut: Equatable, Sendable {
         case kVK_Tab: return "Tab"
         case kVK_Escape: return "Esc"
         case kVK_Delete: return "Delete"
+        case kVK_LeftArrow: return "←"
+        case kVK_RightArrow: return "→"
+        case kVK_UpArrow: return "↑"
+        case kVK_DownArrow: return "↓"
+        case kVK_F1: return "F1"
+        case kVK_F2: return "F2"
+        case kVK_F3: return "F3"
+        case kVK_F4: return "F4"
+        case kVK_F5: return "F5"
+        case kVK_F6: return "F6"
+        case kVK_F7: return "F7"
+        case kVK_F8: return "F8"
+        case kVK_F9: return "F9"
+        case kVK_F10: return "F10"
+        case kVK_F11: return "F11"
+        case kVK_F12: return "F12"
         default:
             let source = TISCopyCurrentKeyboardLayoutInputSource().takeRetainedValue()
             guard let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {

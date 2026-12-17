@@ -28,6 +28,13 @@ final class IslandPanel: NSPanel {
 
 /// Avoid an extra menu bar inset inside a status-level panel.
 final class IslandHostingView: NSHostingView<IslandView> {
+    var hitAreas: [CGRect] = []
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        guard hitAreas.contains(where: { $0.contains(local) }) else { return nil }
+        return super.hitTest(point)
+    }
+
     override var safeAreaInsets: NSEdgeInsets { NSEdgeInsetsZero }
     override func accessibilityRole() -> NSAccessibility.Role? { .toolbar }
 }

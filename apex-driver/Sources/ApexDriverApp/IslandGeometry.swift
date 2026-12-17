@@ -8,6 +8,7 @@ struct IslandLayout: Equatable, Sendable {
     static let shelfHeight: CGFloat = 38
     static let pillWidth: CGFloat = 316
     static let pillInset: CGFloat = 8
+
     enum Placement: Equatable, Sendable {
         /// Two wings flanking the camera housing.
         case notch(left: CGRect, right: CGRect)
@@ -28,7 +29,7 @@ struct IslandLayout: Equatable, Sendable {
     /// `left` and `right` are the real menu-bar areas either side of the camera
     /// (`auxiliaryTopLeftArea` / `auxiliaryTopRightArea`). The gap between them
     /// is the camera housing. Nil means a display without a notch.
-    init?(screen: CGRect, left: CGRect?, right: CGRect?, visibleTop: CGFloat? = nil) {
+    init?(screen: CGRect, visibleFrame: CGRect? = nil, left: CGRect?, right: CGRect?) {
         guard screen.width >= 320, screen.height >= 200 else { return nil }
         self.screen = screen
         // A gap too wide to leave room for both wings falls back to the pill
@@ -44,15 +45,22 @@ struct IslandLayout: Equatable, Sendable {
                 return
             }
         }
-        placement = .pill(Self.pill(screen: screen, visibleTop: visibleTop ?? screen.maxY))
+        placement = .pill(Self.pill(screen: screen, visibleFrame: visibleFrame))
     }
 
-    /// Sits below the menu bar when there is one, otherwise below the top edge.
-    private static func pill(screen: CGRect, visibleTop: CGFloat) -> CGRect {
+    /// Sits about 8 pt below the menu bar when one is showing, otherwise about
+    /// 8 pt below the top edge (hud-by-feel.md).
+    private static func pill(screen: CGRect, visibleFrame: CGRect?) -> CGRect {
         let width = min(pillWidth, screen.width - 2 * pillInset)
-        let top = min(screen.maxY, visibleTop) - pillInset
-        return CGRect(x: screen.midX - width / 2, y: top - IslandLayout.barHeight,
-                      width: width, height: IslandLayout.barHeight)
+        let menuBarBottom: CGFloat
+        if let visibleFrame, visibleFrame.maxY < screen.maxY {
+            menuBarBottom = visibleFrame.maxY
+        } else {
+            menuBarBottom = screen.maxY
+        }
+        let top = menuBarBottom - pillInset
+        return CGRect(x: screen.midX - width / 2, y: top - barHeight,
+                      width: width, height: barHeight)
     }
 
     /// A pill is drawn detached, so it gets its own border and corner radius.
@@ -76,6 +84,22 @@ struct IslandLayout: Equatable, Sendable {
         return CGRect(x: first.minX, y: shelf.minY,
                       width: last.maxX - first.minX, height: first.maxY - shelf.minY)
     }
+
+    /// Clickable regions in the panel's own flipped coordinates (origin at the
+    /// top-left): each wing, plus the shelf directly below them when open.
+    /// The panel frame is `exclusion` with the shelf open, the wings' union
+    /// otherwise, so every area starts at the panel's left edge.
+    func hitAreas(shelfOpen: Bool) -> [CGRect] {
+        guard let first = placement.wings.first else { return [] }
+        var areas = placement.wings.map {
+            CGRect(x: $0.minX - first.minX, y: 0, width: $0.width, height: $0.height)
+        }
+        if shelfOpen {
+            areas.append(CGRect(x: 0, y: IslandLayout.barHeight,
+                                width: shelf.width, height: shelf.height))
+        }
+        return areas
+    }
 }
 
 /// Fail closed: with no usable screen we draw nothing rather than guess.
@@ -84,14 +108,17 @@ enum IslandPlacement {
     static func current(screens: [IslandScreen], pointer: CGPoint) -> IslandLayout? {
         let chosen = screens.first { $0.frame.contains(pointer) }
         guard let screen = chosen ?? screens.first else { return nil }
-        return IslandLayout(screen: screen.frame, left: screen.leftArea, right: screen.rightArea, visibleTop: screen.visibleTop)
+        return IslandLayout(screen: screen.frame, visibleFrame: screen.visibleFrame,
+                            left: screen.leftArea, right: screen.rightArea)
     }
 }
 
 /// The parts of a screen we read, so layout can be tested without hardware.
 struct IslandScreen: Equatable, Sendable {
     let frame: CGRect
+    /// The area left after the menu bar and Dock. Its top edge is the bottom
+    /// of the menu bar when one is showing.
+    let visibleFrame: CGRect
     let leftArea: CGRect?
     let rightArea: CGRect?
-    var visibleTop: CGFloat? = nil
 }

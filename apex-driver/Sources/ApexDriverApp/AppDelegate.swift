@@ -80,6 +80,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         controller.reveal()
     }
 
+    @objc private func togglePause() { controller.togglePause() }
+    @objc private func toggleMute() { controller.toggleMute() }
+
     @objc private func stop() {
         lastShortcut = nil
         controller.stop()
@@ -92,9 +95,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         guard let screen = selectedScreen else { return nil }
         let notch = screen.safeAreaInsets.top > 0
-        return IslandLayout(screen: screen.frame, left: notch ? screen.auxiliaryTopLeftArea : nil,
-                            right: notch ? screen.auxiliaryTopRightArea : nil,
-                            visibleTop: screen.visibleFrame.maxY)
+        return IslandLayout(screen: screen.frame, visibleFrame: screen.visibleFrame,
+                            left: notch ? screen.auxiliaryTopLeftArea : nil,
+                            right: notch ? screen.auxiliaryTopRightArea : nil)
     }
 
     private func refresh() {
@@ -133,6 +136,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             panel.contentView = container
             hosting = host
         }
+        hosting?.hitAreas = layout.hitAreas(shelfOpen: open)
         panel.canTakeKey = controller.canBecomeKey
         if !panel.isVisible { panel.orderFrontRegardless() }
         if controller.canBecomeKey { panel.makeKeyAndOrderFront(nil) }
@@ -179,6 +183,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     public func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         menu.addItem(withTitle: "Open ApexDriver", action: #selector(invoke), keyEquivalent: "").target = self
+        if controller.isLive && !controller.busy {
+            if !controller.canBecomeKey {
+                menu.addItem(withTitle: controller.paused ? "Resume" : "Pause",
+                             action: #selector(togglePause), keyEquivalent: "").target = self
+            }
+            menu.addItem(withTitle: controller.muted ? "Unmute Preview" : "Mute Preview",
+                         action: #selector(toggleMute), keyEquivalent: "").target = self
+        }
         if controller.model.isVisible {
             menu.addItem(withTitle: "Stop Preview", action: #selector(stop), keyEquivalent: "").target = self
         }
