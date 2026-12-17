@@ -16,12 +16,16 @@ public struct ActionView: Equatable {
   public var selection: [Int]?
   /// Greyscale thumbnail of the target window, or nil if it could not be captured.
   public var pixels: [UInt8]?
+  /// Set by `ActionCheck.run` on the final post-action view: whether a pixel-only change held in two
+  /// consecutive samples outside the ambient mask. nil on views `run` never judged.
+  public var pixelsConfirmed: Bool?
   public init(frontPID: Int32? = nil, frontName: String = "", windowID: UInt32? = nil, windowTitle: String = "",
     windowCount: Int = 0, focusedElement: Int? = nil, focusedRole: String = "", focusedValue: Int? = nil,
-    selection: [Int]? = nil, pixels: [UInt8]? = nil) {
+    selection: [Int]? = nil, pixels: [UInt8]? = nil, pixelsConfirmed: Bool? = nil) {
     self.frontPID = frontPID; self.frontName = frontName; self.windowID = windowID; self.windowTitle = windowTitle
     self.windowCount = windowCount; self.focusedElement = focusedElement; self.focusedRole = focusedRole
     self.focusedValue = focusedValue; self.selection = selection; self.pixels = pixels
+    self.pixelsConfirmed = pixelsConfirmed
   }
 }
 
@@ -79,10 +83,17 @@ public enum ActionCheck {
     try focus()
     let original = front?()
     var before: ActionView
+    var ambient = [Bool]()
     do {
       try prepare()
       before = observe()
       if let original { before.frontPID = original.pid; before.frontName = original.name }
+      // Two quiet observations: whatever already moves on its own (caret, spinner, clock) is masked
+      // out of the later diff. Skipped when there is no thumbnail to mask.
+      if before.pixels != nil {
+        wait(0.12)
+        if let a = before.pixels, let b = observe().pixels { ambient = ChangeEvidence.ambientMask(a, b) }
+      }
       try act()
     } catch {
       // A field click can raise the target and the typing then fail: put the front right,
@@ -95,12 +106,26 @@ public enum ActionCheck {
     var after = observe()
     func stray(_ view: ActionView) -> Bool { isStray(view, targetPID: targetPID, background: background, before: before) }
     var strayFront = stray(after) ? after : nil
-    // Pages and menus can take a moment to react; only "nothing changed" is worth waiting out.
-    while changed(before, after) == false, now() < until {
+    // Pages and menus can take a moment to react. Accessibility evidence is believed at once; a
+    // pixel-only change must hold in two samples at least 150 ms apart, so the first sample alone
+    // can never say "changed". Only "nothing changed yet" is worth waiting out.
+    var persistence = ChangeEvidence.Persistence()
+    var sampledAt = now()
+    func sample() -> Bool? {  // nil: undecided, keep waiting
+      if axChanged(before, after) { return true }
+      guard let a = before.pixels, let b = after.pixels else { return false }  // can't tell: stop waiting
+      persistence.add(hit: ChangeEvidence.pixelsDiffer(a, b, mask: ambient), at: sampledAt)
+      return persistence.confirmed ? true : nil
+    }
+    var verdict = sample()
+    while verdict == nil, now() < until {
       wait(0.2)
       after = observe()
+      sampledAt = now()
       if strayFront == nil, stray(after) { strayFront = after }
+      verdict = sample()
     }
+    if before.pixels != nil, after.pixels != nil { after.pixelsConfirmed = persistence.confirmed }
     return (before, after, strayFront)
   }
   /// The app that should be in front after the action: the target for foreground delivery, the
@@ -158,20 +183,21 @@ public enum ActionCheck {
   }
   public static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
   /// A blinking caret or antialiasing jitter is not a change; a scrolled page or new text is.
-  public static func pixelsDiffer(_ a: [UInt8], _ b: [UInt8]) -> Bool {
-    guard a.count == b.count, !a.isEmpty else { return true }
-    let moved = zip(a, b).reduce(0) { $0 + (abs(Int($1.0) - Int($1.1)) > 12 ? 1 : 0) }
-    return moved * 1000 > a.count * 3  // more than 0.3% of the thumbnail
+  public static func pixelsDiffer(_ a: [UInt8], _ b: [UInt8]) -> Bool { ChangeEvidence.pixelsDiffer(a, b) }
+  /// Window, focus, value or selection changed: evidence that needs no screenshot.
+  public static func axChanged(_ before: ActionView, _ after: ActionView) -> Bool {
+    before.windowID != after.windowID || before.windowTitle != after.windowTitle
+      || before.windowCount != after.windowCount || before.focusedElement != after.focusedElement
+      || before.focusedRole != after.focusedRole || before.focusedValue != after.focusedValue
+      || before.selection != after.selection
   }
   /// true: something changed. false: nothing did. nil: the accessibility view matched and
   /// there was no thumbnail to compare, so this can't tell.
   public static func changed(_ before: ActionView, _ after: ActionView) -> Bool? {
-    if before.windowID != after.windowID || before.windowTitle != after.windowTitle
-      || before.windowCount != after.windowCount || before.focusedElement != after.focusedElement
-      || before.focusedRole != after.focusedRole || before.focusedValue != after.focusedValue
-      || before.selection != after.selection { return true }
+    if axChanged(before, after) { return true }
     guard let a = before.pixels, let b = after.pixels else { return nil }
-    return pixelsDiffer(a, b)
+    // A view `run` judged carries its two-sample verdict; a bare pair falls back to one comparison.
+    return after.pixelsConfirmed ?? pixelsDiffer(a, b)
   }
   /// Lines to add to an action's reply. Empty when the action visibly worked in the target.
   /// `strayFront` is a sample that saw another app in front even if `after` no longer does.
