@@ -45,6 +45,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var focus = FocusMemory<NSRunningApplication>()
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        controller.voiceEngine = LiveVoiceEngine()
         controller.observe { [weak self] in self?.refresh() }
         controller.onNeedsConsent = { [weak self] in self?.askConsent() }
         restoreShortcut()

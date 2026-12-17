@@ -113,7 +113,7 @@ final class IslandController {
         case .shelf(let message): model.hostShelf(message)
         case .confirm(let id, let message): model.confirmRequested(actionID: id, message: message)
         case .confirmCleared(let id, let outcome): model.confirmCleared(actionID: id, outcome: outcome)
-        case .takeover(let reason): model.tookOver(reason)
+        case .takeover(let reason): model.tookOver(reason); voice.tookOver()
         case .ended(let reason):
             release()
             model.hostEnded(reason)
@@ -176,10 +176,21 @@ final class IslandController {
     func consentDeclined() { apply(model.consentDeclined()) }
     func toggleMute() { if !busy { apply(model.toggleMute()) } }
     func togglePause() { if !busy { apply(model.togglePause()) } }
-    func openText() { if !busy { apply(model.openText()) } }
+    func openText() {
+        guard !busy else { return }
+        apply(model.openText())
+        if model.canBecomeKey { voice.textBegan() }
+    }
     func updateDraft(_ value: String) { model.updateDraft(value) }
-    func submitDraft() { if !busy { apply(model.submitDraft()) } }
-    func dismissText() { apply(model.dismissText()) }
+    func submitDraft() {
+        guard !busy else { return }
+        voice.textEnded()
+        apply(model.submitDraft())
+    }
+    func dismissText() {
+        voice.textEnded()
+        apply(model.dismissText())
+    }
     func showDetails() {
         model.showDetails([.text("Local preview · No model or microphone")])
         refresh()
@@ -337,6 +348,8 @@ final class IslandController {
                     }
                     self.refresh()
                 default:
+                    if case .mute = effect { self.voice.setMuted(true) }
+                    if case .unmute = effect { self.voice.setMuted(false) }
                     self.model.acknowledged(effect)
                     self.refresh()
                 }

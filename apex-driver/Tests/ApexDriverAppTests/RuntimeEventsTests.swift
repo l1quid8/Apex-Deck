@@ -298,8 +298,8 @@ private final class FakeEngine: VoiceEngine {
     var started: [VoiceMode] = []
     var stops = 0
     var fail = false
-    var output: (@MainActor (SteeringOutputStub) -> Void)?
-    func start(_ mode: VoiceMode, output: @escaping @MainActor (SteeringOutputStub) -> Void) throws {
+    var output: (@MainActor (SteeringOutput) -> Void)?
+    func start(_ mode: VoiceMode, output: @escaping @MainActor (SteeringOutput) -> Void) throws {
         if fail { throw InstalledRuntime.Failure.unavailable }
         started.append(mode); self.output = output
     }

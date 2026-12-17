@@ -1,21 +1,24 @@
 import Foundation
 
-// SWARM-STUB(a3): mirror of SteeringController's output type. The integrator
-// deletes this and maps the real `SteeringOutput` the same way.
-enum SteeringOutputStub: Equatable, Sendable {
-    case sendOnset(epoch: UInt64, utterance: UInt64)
-    case sendGoal(text: String, source: RuntimeSession.GoalSource, utterance: UInt64?, epoch: UInt64?)
-    case sendStop
-    case shelf(ShelfMessage)
+/// The live voice pipeline (mic → gate → route → steering). Injected so the
+/// coordinator is testable; `LiveVoiceEngine` is the real one.
+@MainActor protocol VoiceEngine: AnyObject {
+    /// Start the mic and the route for `mode`. Throws when the chosen route is
+    /// unavailable; never falls back to another route (cloud never becomes local
+    /// or the reverse).
+    func start(_ mode: VoiceMode, output: @escaping @MainActor (SteeringOutput) -> Void) throws
+    func stop()
+    func setMuted(_ muted: Bool)
+    func textBegan()
+    func textEnded()
+    func tookOver()
 }
 
-// SWARM-STUB(a1/a2/a4): the real MicSession + route composition. The
-// coordinator only needs start/stop, so it is injected.
-@MainActor protocol VoiceEngine: AnyObject {
-    /// Start the mic and the route for `mode`. Throws when permission or the
-    /// on-device recognizer is missing; never falls back to a cloud route.
-    func start(_ mode: VoiceMode, output: @escaping @MainActor (SteeringOutputStub) -> Void) throws
-    func stop()
+extension VoiceEngine {
+    func setMuted(_ muted: Bool) {}
+    func textBegan() {}
+    func textEnded() {}
+    func tookOver() {}
 }
 
 /// Wires voice into the session. Mic only when consent voice ≠ off; every
@@ -63,14 +66,21 @@ final class VoiceCoordinator {
         mode = .off
     }
 
-    func apply(_ output: SteeringOutputStub) {
+    func setMuted(_ muted: Bool) { if running { engine?.setMuted(muted) } }
+    func textBegan() { if running { engine?.textBegan() } }
+    func textEnded() { if running { engine?.textEnded() } }
+    func tookOver() { if running { engine?.tookOver() } }
+
+    func apply(_ output: SteeringOutput) {
         guard running else { return }
         switch output {
         case .sendOnset(let epoch, let utterance): send(.onset(epoch: epoch, utterance: utterance))
         case .sendGoal(let text, let source, let utterance, let epoch):
-            send(.goal(text, source: source, utterance: utterance, epoch: epoch))
+            send(.goal(text, source: RuntimeSession.GoalSource(rawValue: source.rawValue) ?? .typed,
+                       utterance: utterance, epoch: epoch))
         case .sendStop: stopSession()
         case .shelf(let message): steer(message)
+        case .phase: break // the host drives the Island phase (C3 `phase`), never the mic side
         }
     }
 }
