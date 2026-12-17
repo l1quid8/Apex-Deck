@@ -52,6 +52,17 @@ export function releaseBuildCommands() {
   ];
 }
 
+// ApexDriver Preview installer builds: the same release builds plus the
+// opt-in `apexdriver-preview` feature on the daemon (driver.sock endpoint) and
+// the broker (the signed-ApexDriver peer check). Never shipped as the default.
+export function previewReleaseBuildCommands() {
+  return [
+    ['cargo', ['build', '--release', '-p', 'apex-daemon', '--features', 'remote,apexdriver-preview']],
+    ['cargo', ['build', '--release', '-p', 'apex-provenance', '--features', 'apexdriver-preview']],
+    ['cargo', ['build', '--release', '-p', 'apex-cli']],
+  ];
+}
+
 export function cliSigningArgs(identity, target = activeChannel) {
   return ['--force', '--sign', identity, '--identifier', target.CLI_ID, '--options', 'runtime', ...(identity === '-' ? [] : ['--timestamp']), resolve('target/release/apex')];
 }

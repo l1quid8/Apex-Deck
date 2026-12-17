@@ -1218,14 +1218,25 @@ cat >/dev/null"#;
     #[cfg(unix)]
     #[tokio::test]
     async fn only_a_definitely_unsent_user_message_is_safe_to_retry() {
-        let mut process = fake_process("exit 1");
-        process.child.wait().await.unwrap();
-        let error = match process.run_retained(
-            "first", None, &|_| {}, &apex_core::NoApprover, None, false, &[], false,
-        ).await {
-            Err(error) => error,
-            Ok(_) => panic!("dead process accepted a user frame"),
-        };
+        // A sibling test's fork can briefly hold its own copy of this pipe's
+        // read end on macOS, so the first write lands in the buffer instead
+        // of failing. A fresh process retries until the dead-pipe path is hit.
+        let mut error = None;
+        for _ in 0..32 {
+            let mut process = fake_process("exit 1");
+            process.child.wait().await.unwrap();
+            match process.run_retained(
+                "first", None, &|_| {}, &apex_core::NoApprover, None, false, &[], false,
+            ).await {
+                Err(failed) => { error = Some(failed); break; }
+                Ok((finished, next)) => {
+                    // Nobody could read the frame: the turn still reports a failure.
+                    assert!(!finished.success);
+                    assert!(next.is_none());
+                }
+            }
+        }
+        let error = error.expect("a dead process refused a user frame");
         assert!(definitely_unsent(&error));
 
         let process = fake_process("read -r prompt; exit 1");
