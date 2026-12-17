@@ -2,9 +2,34 @@ import AppKit
 import Carbon.HIToolbox
 import SwiftUI
 
+/// Tracks which external app had focus before ApexDriver presented a window so
+/// dismissal hands focus back without overwriting it on repeat invocations.
+struct FocusMemory<App: Equatable> {
+    private(set) var previous: App?
+
+    mutating func remember(frontmost: App?, current: App, preservingExisting: Bool) {
+        if let frontmost, frontmost != current {
+            previous = frontmost
+        } else if !preservingExisting {
+            previous = nil
+        }
+    }
+
+    mutating func clear() {
+        previous = nil
+    }
+
+    mutating func takeForRestore(isActive: Bool, isTerminated: (App) -> Bool) -> App? {
+        defer { previous = nil }
+        guard isActive, let previous, !isTerminated(previous) else { return nil }
+        return previous
+    }
+}
+
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let controller = IslandController()
+    private let loginItem = LoginItemManager()
     private lazy var registrar = ShortcutRegistrar { [weak self] in self?.shortcutPressed() }
     private var panel: IslandPanel?
     private var hosting: IslandHostingView?
@@ -17,7 +42,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var lastShortcut: ContinuousClock.Instant?
     private var selectedScreen: NSScreen?
     private var textRequested = false
-    private var previousApp: NSRunningApplication?
+    private var focus = FocusMemory<NSRunningApplication>()
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         controller.observe { [weak self] in self?.refresh() }
@@ -32,11 +57,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(sessionUnavailable(_:)), name: Notification.Name("com.apple.screenIsLocked"),
             object: nil, suspensionBehavior: .deliverImmediately)
+        let backgroundLaunch = LoginItemManager.isBackgroundLaunch(
+            appleEvent: NSAppleEventManager.shared().currentAppleEvent,
+            arguments: ProcessInfo.processInfo.arguments
+        )
         if UserDefaults.standard.bool(forKey: "shortcutEnabled") {
             enableShortcut()
             if registrar.current == nil { return }
         }
-        invoke()
+        if !backgroundLaunch {
+            invoke()
+        }
     }
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -58,7 +89,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     @objc private func sessionUnavailable(_ notification: Notification) {
-        previousApp = nil
+        focus.clear()
         stop()
         recorder?.close()
         recorder = nil
@@ -82,8 +113,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     @objc private func invoke() {
-        guard recorder == nil else { recorder?.makeKeyAndOrderFront(nil); return }
-        if let consent { consent.makeKeyAndOrderFront(nil); return }
+        if let recorder {
+            rememberFocus(preservingExisting: true)
+            presentWindow(recorder, firstResponder: recorder.contentView)
+            return
+        }
+        if let consent {
+            rememberFocus(preservingExisting: true)
+            presentWindow(consent)
+            return
+        }
         if controller.model.isVisible && controller.model.phase != .ended {
             panel?.orderFrontRegardless()
             return
@@ -106,17 +145,41 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         controller.stop()
     }
 
-    private func rememberFocus() {
-        let front = NSWorkspace.shared.frontmostApplication
-        previousApp = front == .current ? nil : front
+    private func rememberFocus(preservingExisting: Bool = false) {
+        focus.remember(frontmost: NSWorkspace.shared.frontmostApplication,
+                       current: .current,
+                       preservingExisting: preservingExisting)
     }
 
     private func restoreFocus() {
-        defer { previousApp = nil }
         // Respect a manual switch to another app while a window was open.
-        guard NSApp.isActive, let previousApp, !previousApp.isTerminated else { return }
+        guard let previousApp = focus.takeForRestore(isActive: NSApp.isActive, isTerminated: { $0.isTerminated }) else {
+            return
+        }
         NSApp.yieldActivation(to: previousApp)
         previousApp.activate(options: [])
+    }
+
+    private func position(_ window: NSWindow) {
+        if let frame = (selectedScreen ?? NSScreen.main)?.visibleFrame {
+            let size = window.frame.size
+            let origin = NSPoint(
+                x: frame.midX - size.width / 2,
+                y: frame.midY - size.height / 2 + frame.height * 0.08
+            )
+            window.setFrameOrigin(origin)
+        } else {
+            window.center()
+        }
+    }
+
+    private func presentWindow(_ window: NSWindow, firstResponder: NSView? = nil) {
+        // Cooperative NSApp.activate() is ignored when invoked from a global
+        // shortcut while another app owns activation on macOS 14+.
+        NSApp.activate(ignoringOtherApps: true)
+        window.orderFrontRegardless()
+        window.makeKeyAndOrderFront(nil)
+        if let firstResponder { window.makeFirstResponder(firstResponder) }
     }
 
     private func currentLayout() -> IslandLayout? {
@@ -238,6 +301,24 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             menu.addItem(withTitle: (enabled ? "Disable " : "Enable ") + shortcut.label + " while running",
                          action: #selector(toggleShortcut), keyEquivalent: "").target = self
             menu.addItem(withTitle: "Change Shortcut…", action: #selector(recordShortcut), keyEquivalent: "").target = self
+            switch loginItem.status {
+            case .enabled:
+                let login = menu.addItem(withTitle: "Open at Login", action: #selector(toggleLoginItem), keyEquivalent: "")
+                login.target = self
+                login.state = .on
+            case .disabled:
+                let login = menu.addItem(withTitle: "Open at Login", action: #selector(toggleLoginItem), keyEquivalent: "")
+                login.target = self
+                login.state = .off
+            case .requiresApproval:
+                menu.addItem(withTitle: "Approve Open at Login in System Settings…",
+                             action: #selector(openLoginItemSettings), keyEquivalent: "").target = self
+                menu.addItem(withTitle: "Disable Open at Login",
+                             action: #selector(toggleLoginItem), keyEquivalent: "").target = self
+            case .unavailable:
+                let login = menu.addItem(withTitle: "Open at Login (Install App)", action: nil, keyEquivalent: "")
+                login.isEnabled = false
+            }
         }
         menu.addItem(.separator())
         if controller.setting == nil {
@@ -289,13 +370,48 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         return false
     }
 
+    @objc private func toggleLoginItem() {
+        guard recorder == nil, !controller.model.isVisible || controller.model.phase == .ended else { return }
+        switch loginItem.toggle() {
+        case .enabled:
+            if registrar.current == nil {
+                if registerShortcut(shortcut) {
+                    UserDefaults.standard.set(true, forKey: "shortcutEnabled")
+                    controller.showShortcutNote("Open at Login and \(shortcut.label) are on.", kind: .status)
+                }
+            } else {
+                controller.showShortcutNote("ApexDriver will open at login.", kind: .status)
+            }
+        case .disabled:
+            controller.showShortcutNote("ApexDriver won’t open at login.", kind: .status)
+        case .requiresApproval:
+            if registrar.current == nil { enableShortcut() }
+            controller.showShortcutNote("Approve ApexDriver in Login Items settings.", kind: .warn)
+        case .failedToEnable:
+            controller.showShortcutNote("Couldn’t turn on Open at Login. Reinstall ApexDriver.", kind: .warn)
+        case .failedToDisable:
+            controller.showShortcutNote("Couldn’t turn off Open at Login.", kind: .warn)
+        case .unavailable:
+            controller.showShortcutNote("Install ApexDriver in Applications to open at login.", kind: .warn)
+        }
+    }
+
+    @objc private func openLoginItemSettings() {
+        loginItem.openSettings()
+    }
+
     @objc private func recordShortcut() {
-        if let recorder { recorder.makeKeyAndOrderFront(nil); return }
+        if let recorder {
+            rememberFocus(preservingExisting: true)
+            presentWindow(recorder, firstResponder: recorder.contentView)
+            return
+        }
         guard !controller.model.isVisible || controller.model.phase == .ended else { return }
         rememberFocus()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 370, height: 100),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        window.collectionBehavior.insert(.moveToActiveSpace)
         recorder = window
         window.title = "ApexDriver Shortcut"
         let field = ShortcutField(frame: window.contentView!.bounds)
@@ -309,7 +425,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 self.shortcut = next
                 UserDefaults.standard.set(["key": Int(next.keyCode), "modifiers": Int(next.modifiers)], forKey: "shortcut")
                 UserDefaults.standard.set(true, forKey: "shortcutEnabled")
-                self.controller.showShortcutNote("Shortcut set to \(next.label)")
+                self.controller.showShortcutNote("Shortcut set to \(next.label)", kind: .status)
             }
         }
         let label = NSTextField(wrappingLabelWithString:
@@ -317,10 +433,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         label.frame = field.bounds.insetBy(dx: 20, dy: 18)
         field.addSubview(label)
         window.contentView = field
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate()
-        window.makeFirstResponder(field)
+        position(window)
+        presentWindow(window, firstResponder: field)
     }
 
     private func askConsent() {
@@ -329,6 +443,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 175),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        window.collectionBehavior.insert(.moveToActiveSpace)
         consent = window
         window.title = "Start an ApexDriver preview?"
         let body = NSTextField(wrappingLabelWithString:
@@ -343,9 +458,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         buttons.frame = NSRect(x: 160, y: 16, width: 220, height: 34)
         window.contentView?.addSubview(body)
         window.contentView?.addSubview(buttons)
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        position(window)
+        presentWindow(window)
     }
 
     @objc private func consentGiven() { controller.consentGiven() }

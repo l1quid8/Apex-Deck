@@ -62,9 +62,9 @@ final class IslandController {
         model.showDetails([.text("Local preview · No model or microphone")])
         refresh()
     }
-    func showShortcutNote(_ words: String) {
+    func showShortcutNote(_ words: String, kind: ShelfKind = .warn) {
         guard runtime == nil else { return }
-        model.showNotice(words)
+        model.showNotice(words, kind: kind)
         refresh()
     }
 

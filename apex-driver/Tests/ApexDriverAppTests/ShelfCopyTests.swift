@@ -96,7 +96,14 @@ struct ShelfCopyTests {
         "Approved once",
         "Preview only. The microphone is off.",
         "Ready to preview. Waiting for consent.",
-        "Looking for the Mac runtime…"
+        "Looking for the Mac runtime…",
+        "Open at Login and ⌥Space are on.",
+        "ApexDriver will open at login.",
+        "ApexDriver won’t open at login.",
+        "Approve ApexDriver in Login Items settings.",
+        "Couldn’t turn on Open at Login. Reinstall ApexDriver.",
+        "Couldn’t turn off Open at Login.",
+        "Install ApexDriver in Applications to open at login."
     ])
     func plainSentencesPass(_ words: String) {
         #expect(!ShelfMessage(.status, words).hasCodeyText)
