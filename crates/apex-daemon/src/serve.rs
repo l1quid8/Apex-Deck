@@ -119,6 +119,8 @@ async fn serve(paths: HostPaths, socket: PathBuf, options: ServeOptions, _lock: 
         #[cfg(unix)] let _=std::fs::remove_file(&control_path);
         Some(ipc::listen(&control_path).map_err(|e|format!("Cannot listen on backend control: {e}"))?)
     } else {None};
+    #[cfg(all(target_os = "macos", feature = "apexdriver-preview", not(feature = "dev-computer-use")))]
+    let driver = crate::driver_preview::listen(&paths.data, daemon.host.clone());
     // Written last: once it exists, the daemon is ready.
     let info = json!({
         "pid": std::process::id(), "port": port, "bind": options.bind.to_string(), "socket": socket.to_string_lossy(),
@@ -172,6 +174,8 @@ async fn serve(paths: HostPaths, socket: PathBuf, options: ServeOptions, _lock: 
         }
     }
     tracing::info!("stopping");
+    #[cfg(all(target_os = "macos", feature = "apexdriver-preview", not(feature = "dev-computer-use")))]
+    drop(driver);
     crate::gateway_admin::stop(&daemon).await;
     drop((listener, local, control));
     #[cfg(unix)]

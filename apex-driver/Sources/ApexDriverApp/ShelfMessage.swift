@@ -1,0 +1,75 @@
+import Foundation
+
+/// What the shelf is for. Exactly one reason at a time.
+enum ShelfKind: String, CaseIterable, Sendable {
+    case status, steer, warn, confirm, text
+}
+
+/// A span of the shelf sentence. PR 1 draws `adjustable` like any other text;
+/// the slot exists so Phase 4 can make those words draggable.
+enum ShelfSpan: Equatable, Sendable {
+    case text(String)
+    case adjustable(id: String, text: String)
+
+    var words: String {
+        switch self {
+        case .text(let value), .adjustable(_, let value): return value
+        }
+    }
+}
+
+/// One shelf message, kept structured rather than pre-rendered.
+struct ShelfMessage: Equatable, Sendable {
+    static let confirmCue = "⌘↵ · Esc"
+    static let maxWords = 160
+    static let maxSpans = 12
+
+    let kind: ShelfKind
+    let spans: [ShelfSpan]
+    let cue: String?
+
+    init(_ kind: ShelfKind, _ spans: [ShelfSpan], cue: String? = nil) {
+        self.kind = kind
+        self.spans = spans
+        self.cue = cue
+    }
+
+    init(_ kind: ShelfKind, _ words: String, cue: String? = nil) {
+        self.init(kind, [.text(words)], cue: cue)
+    }
+
+    /// `⌘↵ approves once, Esc declines`. Only a confirm message carries a cue.
+    static func confirm(_ words: String) -> ShelfMessage {
+        ShelfMessage(.confirm, words, cue: confirmCue)
+    }
+
+    var words: String { spans.map(\.words).joined() }
+
+    /// Used as the accessible label, so it reads as one sentence.
+    var spoken: String { cue.map { "\(words). \($0)" } ?? words }
+
+    /// A message is drawn only when it is worth a row.
+    var isValid: Bool {
+        let words = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty, words.count <= Self.maxWords, spans.count <= Self.maxSpans else { return false }
+        if kind == .confirm { return cue == Self.confirmCue }
+        return cue == nil
+    }
+
+    /// Plain sentences only: no pixel values, coordinates or raw identifiers.
+    var hasCodeyText: Bool {
+        let text = words
+        if text.contains(/\d\s?(?:px|pt)\b/) { return true }
+        if text.contains(/\d+\s?[×x]\s?\d+/) { return true }
+        if text.contains(/\b\d{1,3}\s*,\s*\d{1,3}\b/) { return true }
+        // `X 128`, `Y 74`, `x=0`.
+        if text.contains(/\b[XY]\s?\d/) || text.contains(/\b[xy]\s*=/) { return true }
+        if text.contains(/#[0-9A-Fa-f]{3,8}\b/) { return true }
+        if text.contains(/\b\d+(?:\.\d+)?\s?(?:%|deg\b)/) { return true }
+        // A bare decimal is a readout too; whole numbers usually are not.
+        if text.contains(/\b\d+\.\d+\b/) { return true }
+        // A 64-character session id, or any 8+ run of hex with no spaces.
+        if text.contains(/\b[0-9a-f]{8,}\b/) { return true }
+        return false
+    }
+}

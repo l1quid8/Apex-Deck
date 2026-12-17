@@ -13,6 +13,9 @@ case "$channel" in
     helper_name="Unified Computer Use"
     scratch_path=".build"
     swift_flags=()
+    if [[ "${APEXDRIVER_PREVIEW:-0}" == 1 ]]; then
+      swift_flags=(-Xswiftc -DAPEXDRIVER_PREVIEW)
+    fi
     ;;
   nightly)
     helper_id="dev.apexdeck.unified-computer-use.nightly"

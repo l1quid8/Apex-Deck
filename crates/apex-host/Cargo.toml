@@ -40,6 +40,8 @@ apex-host = { path = ".", features = ["test-support"] }
 async-trait.workspace = true
 
 [features]
+# Local, signed macOS Preview only. Off by default.
+apexdriver-preview = ["apex-provenance/apexdriver-preview"]
 # Explicit in-process fixtures only; no environment or CLI switch enables this.
 test-support = []
 # Local Dev-HMR only; never enabled in release or packaged builds.

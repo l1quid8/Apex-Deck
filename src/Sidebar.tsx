@@ -2,7 +2,7 @@ import { AssistantTeamRow } from "./AssistantTeamRow";
 import { assistantStatus, type AssistantStatus } from "./assistantStatus";
 import { assistantIdentityKey, type AssistantRef } from "./assistantIdentity";
 import type { PersonalAssistantSummary } from "./usePersonalAssistants";
-import { useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { Backend, HostEntry } from "./backend";
 import type { AppSection, Pane, PaneStatus, ThreadStatus, Workspace } from "./types";
 import { label as flagLabel, workspaceFlag, type Signal } from "./attention";
@@ -70,6 +70,7 @@ export interface ProjectSidebarProps {
   /** Appearance changes waiting for Apply, shown on Settings while it's closed. */
   appearanceDraftCount?: number;
   onOpenSettings(): void;
+  onLauncherError?(message: string): void;
   onRestore(pane: Pane): void;
   /** The Search Deck field, pinned above the lists. */
   search?: ReactNode;
@@ -111,6 +112,37 @@ function ProjectReviewBadge({ backend, workspace, onOpen }: { backend: Backend |
   if (!count) return null;
   const label = `${count} pull request${count === 1 ? "" : "s"} need${count === 1 ? "s" : ""} your attention in ${workspace.name}`;
   return <button type="button" className="project-review-count" title={label} aria-label={label} onClick={onOpen}>{count} {count === 1 ? "needs" : "need"} you</button>;
+}
+
+function ApexDriverLauncher({ onError }: { onError?: (message: string) => void }) {
+  const [available, setAvailable] = useState(false);
+  const [opening, setOpening] = useState(false);
+  useEffect(() => {
+    let active = true;
+    void window.apexDeck?.apexDriver?.available().then(ok => {
+      if (active) setAvailable(ok);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, []);
+
+  if (!available) return null;
+  async function reveal() {
+    setOpening(true);
+    try {
+      if (!await window.apexDeck?.apexDriver?.reveal()) throw new Error();
+    } catch {
+      onError?.("Couldn’t open ApexDriver. Check that the signed Preview is installed in Applications.");
+    } finally {
+      setOpening(false);
+    }
+  }
+  return <button type="button" className="icon apex-driver-launcher" aria-label="Open ApexDriver"
+    title="Open ApexDriver" onClick={reveal} disabled={opening}>
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M5 4.5 17 10l-5.2 1.6L9.6 17Z M12 11.8l4.6 4.6 M19 3v3.4M17.3 4.7h3.4" />
+    </svg>
+  </button>;
 }
 
 export function ProjectSidebar(props: ProjectSidebarProps) {
@@ -385,6 +417,7 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
       {props.trash}
       </div>
       <div className="rail-controls" aria-label="Preferences">
+        <ApexDriverLauncher onError={props.onLauncherError} />
         <span className="rail-version" title={`Apex Deck ${__APP_VERSION__}`}>Apex Deck <span>{__APP_VERSION__}</span></span>
         <button className={props.appearanceOpen ? "icon active" : "icon"} onClick={props.onOpenAppearance} aria-label="Appearance" title="Appearance" aria-pressed={props.appearanceOpen}>
           <DeckIcon name="moon" />

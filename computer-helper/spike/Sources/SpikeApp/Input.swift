@@ -3,6 +3,10 @@ import ApplicationServices
 import SpikeCore
 
 final class ActivityTap {
+  #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+  var onEscape: (() -> Void)?
+  var onTapLoss: (() -> Void)?
+  #endif
   let latch: Latch
   private let listenersLock = NSLock()
   private var listeners = [UUID: Latch]()
@@ -102,6 +106,9 @@ final class ActivityTap {
         guard let context = context else { return Unmanaged.passUnretained(event) }
         let owner = Unmanaged<ActivityTap>.fromOpaque(context).takeUnretainedValue()
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+          #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+          owner.onTapLoss?()
+          #endif
           owner.latch.count("tapDisabled")
           owner.all { $0.event(broken: true) }
           owner.recoverTap()
@@ -109,6 +116,13 @@ final class ActivityTap {
           let own = event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(ProcessInfo.processInfo.processIdentifier)
           let keyboard = type == .keyDown || type == .keyUp || type == .flagsChanged
           owner.latch.count((own ? "ownTagged" : "other") + (keyboard ? "Keyboard" : "Mouse"))
+          #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+          if !own, type == .keyDown, event.getIntegerValueField(.keyboardEventKeycode) == 53,
+            event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+            event.flags.intersection([.maskControl, .maskCommand, .maskShift, .maskAlternate]).isEmpty {
+            owner.onEscape?()
+          }
+          #endif
           if !own { owner.outside(type, event) }
         }
         return Unmanaged.passUnretained(event)

@@ -737,6 +737,7 @@ fn document_key(uid: u32, data_dir: &str, name: &str) -> Result<String, String> 
             name,
             "personal-assistants.json"
                 | "computer-enabled.json"
+                | "driver-preview-enabled.json"
                 | "assistant-tasks-v1.json"
                 | "assistant-conversations-v1.json"
                 | "room-authority-v1.json"
@@ -2129,4 +2130,14 @@ mod write_cost_bench {
             }
         }
     }
+}
+
+/// Only for Preview Unix streams. No broker permission or receipt is produced.
+#[cfg(all(target_os = "macos", feature = "apexdriver-preview"))]
+pub fn preview_peer(stream: &impl std::os::fd::AsRawFd, helper: bool) -> bool {
+    extern "C" {
+        fn apex_driver_preview_peer(fd: i32, helper: i32) -> i32;
+    }
+    // SAFETY: the borrowed socket remains open throughout audit token validation.
+    unsafe { apex_driver_preview_peer(stream.as_raw_fd(), i32::from(helper)) == 1 }
 }

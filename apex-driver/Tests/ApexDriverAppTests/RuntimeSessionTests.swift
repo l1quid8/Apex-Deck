@@ -1,0 +1,532 @@
+import Darwin
+import Foundation
+import os
+import Testing
+@testable import ApexDriverApp
+
+private let nonce = String(repeating: "a", count: 64)
+private typealias Failure = InstalledRuntime.Failure
+
+private struct Pair: Sendable {
+    let client: RuntimeSocket
+    let server: RuntimeSocket
+
+    init() throws {
+        var ends = [Int32](repeating: -1, count: 2)
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &ends) == 0 else { throw Failure.unavailable }
+        client = try RuntimeSocket(taking: ends[0])
+        server = try RuntimeSocket(taking: ends[1])
+    }
+
+    func answer(_ state: String, session: String = nonce, version: Int = 1) throws {
+        let reply = try JSONSerialization.data(withJSONObject: ["version": version, "state": state, "session": session] as [String: Any])
+        try server.sendLine(reply + [10])
+    }
+
+    func request() throws -> [String: Any] {
+        let data = try server.reply(timeout: .seconds(2))
+        return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+}
+
+private struct Fixture: Sendable {
+    let daemon: Pair
+    let helper: Pair
+    let client: RuntimeSession
+    let loss = DispatchSemaphore(value: 0)
+
+    init() throws {
+        let daemon = try Pair(), helper = try Pair(), lost = loss
+        self.daemon = daemon
+        self.helper = helper
+        client = RuntimeSession(connections: .init(
+            service: { daemon.client }, activate: { Issue.record("unexpected launch") }, helper: { helper.client }
+        ), onLoss: { lost.signal() })
+    }
+
+    func waitForLoss(timeout: DispatchTime = .now() + 1) async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { continuation.resume(returning: loss.wait(timeout: timeout) == .success) }
+        }
+    }
+
+    func step(_ command: RuntimeSession.Command, _ op: String, _ state: String, seq: Int? = nil,
+              session: String = nonce, version: Int = 1) async throws {
+        let peer = Task.detached {
+            let message = try daemon.request()
+            #expect(message["version"] as? Int == 1)
+            #expect(message["op"] as? String == op)
+            #expect(message["seq"] as? Int == seq)
+            #expect(message["session"] as? String == (seq == nil ? nil : nonce))
+            if case .text(let value) = command { #expect(message["text"] as? String == value) }
+            else { #expect(message["text"] == nil) }
+            try daemon.answer(state, session: session, version: version)
+        }
+        try await client.perform(command)
+        try await peer.value
+    }
+}
+
+struct RuntimeSessionTests {
+    @Test func helperAlreadyClosedAtReserveDoesNotPublishAnIdleLoss() async throws {
+        let f = try Fixture()
+        f.helper.server.interrupt()
+        await #expect(throws: Failure.disconnected) { try await f.step(.reserve, "reserve", "reserved") }
+        #expect(await !f.waitForLoss(timeout: .now() + 0.05))
+    }
+
+    @Test func stopDuringInitialLookupSkipsActivation() async throws {
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let release = DispatchSemaphore(value: 0)
+        let client = RuntimeSession(connections: .init(
+            service: {
+                signal.yield(())
+                guard release.wait(timeout: .now() + 2) == .success else { throw Failure.disconnected }
+                throw Failure.unavailable
+            },
+            activate: { Issue.record("activated after Stop") },
+            helper: { Issue.record("connected after Stop"); throw Failure.unavailable }
+        ), onLoss: { Issue.record("reported a deliberate Stop as runtime loss") })
+        let attempt = Task { try await client.perform(.reserve) }
+        var iterator = started.makeAsyncIterator()
+        _ = await iterator.next()
+        client.stop()
+        release.signal()
+        await #expect(throws: Failure.cancelled) { try await attempt.value }
+    }
+
+    @Test func coldStartRetriesOnlyBeforeReservation() async throws {
+        let started = OSAllocatedUnfairLock(initialState: false)
+        let daemon = try Pair(), helper = try Pair()
+        let client = RuntimeSession(connections: .init(
+            service: {
+                guard started.withLock({ $0 }) else { throw Failure.unavailable }
+                return daemon.client
+            }, activate: {
+                started.withLock { value in
+                    #expect(!value)
+                    value = true
+                }
+            }, helper: { helper.client }
+        ), onLoss: {})
+        let responder = Task.detached {
+            let request = try daemon.request()
+            #expect(Set(request.keys) == ["op", "version"])
+            try daemon.answer("reserved")
+        }
+        try await client.perform(.reserve)
+        try await responder.value
+        daemon.server.interrupt()
+        await #expect(throws: (any Error).self) { try await client.perform(.consent) }
+        await #expect(throws: Failure.cancelled) { try await client.perform(.reserve) }
+    }
+
+    @Test func refusesConsentWithoutVerifiedStopChannel() async throws {
+        let daemon = try Pair()
+        let client = RuntimeSession(connections: .init(
+            service: { daemon.client }, activate: { Issue.record("unexpected launch") },
+            helper: { throw Failure.untrusted }
+        ), onLoss: {})
+        let responder = Task.detached {
+            _ = try daemon.request()
+            try daemon.answer("reserved")
+        }
+        await #expect(throws: Failure.untrusted) { try await client.perform(.reserve) }
+        try await responder.value
+        await #expect(throws: Failure.cancelled) { try await client.perform(.consent) }
+        #expect(throws: Failure.disconnected) { try daemon.server.reply(timeout: .milliseconds(100)) }
+    }
+
+    @Test func rejectsOversizedAndTrailingFrames() throws {
+        for line in [Data(repeating: 65, count: 4096) + [10], Data("{}\n{}\n".utf8)] {
+            let pair = try Pair()
+            try pair.server.sendLine(line)
+            #expect(throws: Failure.invalidReply) { try pair.client.reply(timeout: .seconds(1)) }
+        }
+    }
+
+    @Test func oneOwnerWithOrderedCommands() async throws {
+        let f = try Fixture()
+        try await f.step(.reserve, "reserve", "reserved")
+        try await f.step(.consent, "consent", "ready", seq: 1)
+        try await f.step(.pause, "pause", "paused", seq: 2)
+        try await f.step(.resume, "resume", "ready", seq: 3)
+        try await f.step(.mute, "mute", "ready", seq: 4)
+        try await f.step(.text("A little warmer"), "text", "ready", seq: 5)
+        try await f.step(.unmute, "unmute", "ready", seq: 6)
+        f.client.stop()
+        f.client.stop()
+        let stop = try f.helper.request()
+        #expect(stop["method"] as? String == "driver/stop")
+        #expect((stop["params"] as? [String: Any])?["session"] as? String == nonce)
+        #expect(!f.helper.server.hasPendingInput())
+        await #expect(throws: Failure.cancelled) { try await f.client.perform(.reserve) }
+    }
+
+    @Test func stopBypassesBlockedDaemon() async throws {
+        let f = try Fixture()
+        try await f.step(.reserve, "reserve", "reserved")
+        let pending = Task { try await f.client.perform(.consent) }
+        let read = Task.detached { try f.daemon.request()["op"] as? String }
+        let op = try await read.value
+        #expect(op == "consent")
+        f.client.stop()
+        let stop = try f.helper.server.reply(timeout: .milliseconds(250))
+        #expect(String(decoding: stop, as: UTF8.self).contains("driver"))
+        await #expect(throws: (any Error).self) { try await pending.value }
+    }
+
+    @Test func helperLossInterruptsBlockedDaemonReply() async throws {
+        let f = try Fixture()
+        try await f.step(.reserve, "reserve", "reserved")
+        try await f.step(.consent, "consent", "ready", seq: 1)
+        let pending = Task { try await f.client.perform(.pause) }
+        let op = try await Task.detached { try f.daemon.request()["op"] as? String }.value
+        #expect(op == "pause")
+        f.helper.server.interrupt()
+        // The loss callback must beat the two-second daemon reply timeout.
+        #expect(await f.waitForLoss())
+        #expect(f.daemon.server.hasPendingInput())
+        await #expect(throws: (any Error).self) { try await pending.value }
+        await #expect(throws: Failure.cancelled) { try await f.client.perform(.resume) }
+    }
+
+    @Test(arguments: [true, false]) func idleDisconnectRevokes(daemon: Bool) async throws {
+        let f = try Fixture()
+        try await f.step(.reserve, "reserve", "reserved")
+        (daemon ? f.daemon : f.helper).server.interrupt()
+        #expect(await f.waitForLoss())
+        await #expect(throws: Failure.cancelled) { try await f.client.perform(.consent) }
+    }
+
+    @Test func noTextBeforeConsentOrAfterExpiry() async throws {
+        let f = try Fixture()
+        try await f.step(.reserve, "reserve", "reserved")
+        await #expect(throws: Failure.cancelled) { try await f.client.perform(.text("test")) }
+        let g = try Fixture()
+        try await g.step(.reserve, "reserve", "reserved")
+        await #expect(throws: Failure.invalidReply) {
+            try await g.step(.consent, "consent", "ready", seq: 1, session: String(repeating: "c", count: 64))
+        }
+        await #expect(throws: Failure.cancelled) { try await g.client.perform(.text("test")) }
+    }
+
+    @Test func rejectedReservations() async throws {
+        let a = try Fixture(), b = try Fixture(), c = try Fixture()
+        await #expect(throws: Failure.busy) { try await a.step(.reserve, "reserve", "busy") }
+        await #expect(throws: Failure.invalidReply) { try await b.step(.reserve, "reserve", "reserved", session: "thread") }
+        await #expect(throws: Failure.invalidReply) { try await c.step(.reserve, "reserve", "reserved", version: 2) }
+    }
+
+    @Test func sizeLimitIsInBytes() async throws {
+        let f = try Fixture()
+        try await f.step(.reserve, "reserve", "reserved")
+        try await f.step(.consent, "consent", "ready", seq: 1)
+        try await f.step(.text(String(repeating: "é", count: 512)), "text", "ready", seq: 2)
+        for value in ["", "   \t\n", String(repeating: "é", count: 513)] {
+            await #expect(throws: Failure.invalidInput) { try await f.client.perform(.text(value)) }
+            #expect(!f.daemon.server.hasPendingInput())
+            #expect(!f.helper.server.hasPendingInput())
+            #expect(await f.waitForLoss(timeout: .now()) == false)
+        }
+        try await f.step(.text("A little warmer"), "text", "ready", seq: 3)
+    }
+
+    @Test(arguments: ["busy", "unavailable", "unexpected"])
+    func commandErrorRevokesWithoutMaskingReason(reply: String) async throws {
+        let f = try Fixture()
+        try await f.step(.reserve, "reserve", "reserved")
+        let reason: Failure = reply == "busy" ? .busy : reply == "unavailable" ? .unavailable : .invalidReply
+        await #expect(throws: reason) {
+            try await f.step(.consent, "consent", reply, seq: 1)
+        }
+        #expect(try f.helper.request()["method"] as? String == "driver/stop")
+        #expect(await !f.waitForLoss(timeout: .now()))
+        await #expect(throws: Failure.cancelled) { try await f.client.perform(.consent) }
+    }
+
+    @Test func endedReplyRevokesOnce() async throws {
+        let f = try Fixture()
+        try await f.step(.reserve, "reserve", "reserved")
+        await #expect(throws: Failure.disconnected) {
+            try await f.step(.consent, "consent", "ended", seq: 1)
+        }
+        #expect(await f.waitForLoss())
+        f.client.stop()
+        #expect(await f.waitForLoss(timeout: .now()) == false)
+        await #expect(throws: Failure.cancelled) { try await f.client.perform(.consent) }
+    }
+
+    @Test func activationDistinguishesMissingFromUnsafeInstall() throws {
+        let fm = FileManager.default
+        let path = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        #expect(throws: Failure.unavailable) { try InstalledRuntime.checkLocation(path.path, activating: true) }
+        #expect(throws: Failure.untrusted) { try InstalledRuntime.checkLocation(path.path) }
+        try fm.createSymbolicLink(atPath: path.path, withDestinationPath: "/bin/launchctl")
+        defer { try? fm.removeItem(at: path) }
+        #expect(throws: Failure.untrusted) { try InstalledRuntime.checkLocation(path.path, activating: true) }
+    }
+
+    @Test func activationChecksExitAndSpawnFailures() throws {
+        func job(_ path: String) -> Process {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: path)
+            return process
+        }
+        try InstalledRuntime.runActivation(job("/usr/bin/true"))
+        #expect(throws: Failure.unavailable) { try InstalledRuntime.runActivation(job("/usr/bin/false")) }
+        #expect(throws: Failure.unavailable) { try InstalledRuntime.runActivation(job("/missing-activation-job")) }
+    }
+
+    @Test func failedActivationDoesNotRetryService() async throws {
+        let attempts = OSAllocatedUnfairLock(initialState: 0)
+        let client = RuntimeSession(connections: .init(
+            service: {
+                attempts.withLock { $0 += 1 }
+                throw Failure.unavailable
+            }, activate: { throw Failure.unavailable },
+            helper: { Issue.record("unexpected helper connection"); throw Failure.unavailable }
+        ), onLoss: { Issue.record("no reservation to lose") })
+        await #expect(throws: Failure.unavailable) { try await client.perform(.reserve) }
+        #expect(attempts.withLock { $0 } == 1)
+    }
+
+    @Test func noLaunchForUntrustedPeer() async throws {
+        let client = RuntimeSession(connections: .init(
+            service: { throw Failure.untrusted }, activate: { Issue.record("restarted") },
+            helper: { Issue.record("connected"); throw Failure.unavailable }
+        ), onLoss: {})
+        await #expect(throws: Failure.untrusted) { try await client.perform(.reserve) }
+    }
+
+    @Test func wrongSignedPeer() throws {
+        let pair = try Pair()
+        for peer in [InstalledRuntime.Peer.service, .helper] {
+            #expect(throws: Failure.untrusted) { try InstalledRuntime.verify(pair.client.fd, as: peer) }
+        }
+    }
+
+    @Test func selectsOnlyExistingStoresWithoutFollowingMarkerLinks() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let desktop = home.appendingPathComponent("Library/Application Support/dev.apexdeck.app")
+        try fm.createDirectory(at: desktop, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: home) }
+        let marker = desktop.appendingPathComponent("shared-store-v1.json")
+        #expect(try InstalledRuntime.serviceSocket(home: home) == desktop.appendingPathComponent("driver.sock"))
+        #expect(!fm.fileExists(atPath: marker.path))
+        let fixture = Data(#"{"version":1,"store":"legacy-cli"}"#.utf8)
+        try fixture.write(to: marker)
+        #expect(throws: Failure.unavailable) { try InstalledRuntime.serviceSocket(home: home) }
+        try fm.createDirectory(at: home.appendingPathComponent(".apex"), withIntermediateDirectories: true)
+        #expect(try InstalledRuntime.serviceSocket(home: home) == home.appendingPathComponent(".apex/driver.sock"))
+        let source = home.appendingPathComponent("other")
+        try fm.moveItem(at: marker, to: source)
+        try fm.createSymbolicLink(at: marker, withDestinationURL: source)
+        #expect(throws: Failure.unavailable) { try InstalledRuntime.serviceSocket(home: home) }
+    }
+}
+
+/// Exercise the shell through the wire protocol, including asynchronous loss
+/// while no button is pressed. Nothing here connects to the installed runtime.
+@MainActor
+struct IslandControllerTests {
+    private func waitUntil(_ ready: () -> Bool) async throws {
+        let end = ContinuousClock.now + .seconds(2)
+        while !ready() {
+            guard ContinuousClock.now < end else { throw Failure.disconnected }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
+    private func reserve() async throws -> (IslandController, Pair, Pair) {
+        let daemon = try Pair(), helper = try Pair()
+        let ui = IslandController(connections: .init(service: { daemon.client }, activate: {
+            Issue.record("unexpected launch")
+        }, helper: { helper.client }))
+        var prompts = 0
+        ui.onNeedsConsent = { prompts += 1 }
+        ui.reveal()
+        ui.reveal()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "reserve")
+        #expect(prompts == 0)
+        try daemon.answer("reserved")
+        try await waitUntil { ui.model.phase == .consent }
+        #expect(prompts == 1)
+        #expect(!ui.isLive)
+        #expect(!daemon.server.hasPendingInput())
+        return (ui, daemon, helper)
+    }
+
+    @Test func disabledPreviewCannotReserveOrOpenConsent() async throws {
+        let daemon = try Pair()
+        let ui = IslandController(connections: .init(service: { daemon.client },
+            activate: { Issue.record("unexpected activation") },
+            helper: { Issue.record("unexpected helper"); throw Failure.unavailable }))
+        ui.onNeedsConsent = { Issue.record("unexpected consent") }
+        ui.reveal()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "reserve")
+        try daemon.server.sendLine(Data(#"{"version":1,"state":"disabled"}"#.utf8) + [10])
+        try await waitUntil { ui.previewDisabled }
+        #expect(!ui.isLive && ui.shelf?.words.contains("Turn on Preview") == true)
+    }
+
+    @Test(arguments: RuntimeSession.Setting.allCases)
+    func nativeSettingHasNoSessionOrAuthorityPayload(_ action: RuntimeSession.Setting) async throws {
+        let daemon = try Pair()
+        let ui = IslandController(connections: .init(service: { daemon.client },
+            activate: { Issue.record("unexpected activation") },
+            helper: { Issue.record("unexpected helper"); throw Failure.unavailable }))
+        ui.changeSetting(action)
+        ui.reveal()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        let request = try daemon.request()
+        #expect(request.count == 2)
+        #expect(request["op"] as? String == action.rawValue)
+        #expect(request["version"] as? Int == 1)
+        let state = action == .enable ? "enabled" : "disabled"
+        try daemon.server.sendLine(JSONSerialization.data(withJSONObject: ["version": 1, "state": state] as [String: Any]) + [10])
+        try await waitUntil { ui.setting == nil }
+        #expect(ui.previewDisabled == (action != .enable))
+        #expect(ui.shelf?.kind == .status && !ui.isLive)
+    }
+
+    @Test func emergencyStopsLocallyBeforeWaitingForSettingsAndWarnsIfNotSaved() async throws {
+        let daemon = try Pair(), helper = try Pair(), settings = try Pair()
+        let next = OSAllocatedUnfairLock(initialState: false)
+        let ui = IslandController(connections: .init(service: {
+            next.withLock { $0 ? settings.client : daemon.client }
+        }, activate: { Issue.record("unexpected activation") }, helper: { helper.client }))
+        ui.reveal()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        try daemon.answer("reserved")
+        try await waitUntil { ui.model.phase == .consent }
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        next.withLock { $0 = true }
+        ui.changeSetting(.emergency)
+        #expect(helper.server.hasPendingInput())
+        #expect(try helper.request()["method"] as? String == "driver/stop")
+        #expect(!ui.model.isVisible)
+        try await waitUntil { settings.server.hasPendingInput() }
+        #expect(try settings.request()["op"] as? String == "emergency")
+        try settings.server.sendLine(Data(#"{"version":1,"state":"save_failed"}"#.utf8) + [10])
+        try await waitUntil { ui.setting == nil }
+        #expect(ui.previewDisabled && ui.retryDisable && ui.shelf?.kind == .warn)
+        #expect(ui.shelf?.words.contains("restarting") == true)
+    }
+
+    @Test func declineReleasesBeforeReturning() async throws {
+        let (ui, daemon, helper) = try await reserve()
+        ui.consentDeclined()
+        #expect(!ui.model.isVisible)
+        #expect(helper.server.hasPendingInput())
+        #expect(try helper.request()["method"] as? String == "driver/stop")
+        #expect(daemon.server.hasPendingInput())
+    }
+
+    @Test func lossDuringConsentCannotBeAcceptedLater() async throws {
+        let (ui, daemon, helper) = try await reserve()
+        helper.server.interrupt()
+        try await waitUntil { ui.model.phase == .ended }
+        ui.consentGiven()
+        #expect(!ui.isLive)
+        #expect(ui.shelf?.kind == .warn)
+        #expect(throws: Failure.disconnected) { try daemon.server.reply(timeout: .milliseconds(100)) }
+    }
+
+    @Test func refusedConsentKeepsTheRecoveryMessage() async throws {
+        let (ui, daemon, helper) = try await reserve()
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "consent")
+        try daemon.answer("busy")
+        try await waitUntil { ui.model.phase == .ended }
+        #expect(try helper.request()["method"] as? String == "driver/stop")
+        #expect(ui.shelf?.words.contains("busy") == true)
+    }
+
+    @Test func stopInterruptsPendingConsent() async throws {
+        let (ui, daemon, helper) = try await reserve()
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "consent")
+        #expect(!ui.isLive)
+        ui.stop()
+        #expect(helper.server.hasPendingInput())
+        #expect(try helper.request()["method"] as? String == "driver/stop")
+        await Task.yield()
+        #expect(!ui.model.isVisible)
+    }
+
+    @Test func typingMutePauseAndDoubleEscape() async throws {
+        let (ui, daemon, helper) = try await reserve()
+        func accept(_ op: String, _ state: String, seq: Int) async throws {
+            try await waitUntil { daemon.server.hasPendingInput() }
+            let request = try daemon.request()
+            #expect(request["op"] as? String == op)
+            #expect(request["seq"] as? Int == seq)
+            #expect(ui.busy)
+            switch op {
+            case "text":
+                #expect(request["text"] as? String == "A little warmer")
+                #expect(!ui.canBecomeKey && ui.draft == "A little warmer")
+            case "mute": #expect(!ui.muted)
+            case "pause": #expect(!ui.paused)
+            case "resume": #expect(ui.paused)
+            default: break
+            }
+            try daemon.answer(state)
+            try await waitUntil { !ui.busy }
+        }
+        ui.consentGiven()
+        try await accept("consent", "ready", seq: 1)
+        ui.toggleMute()
+        try await accept("mute", "ready", seq: 2)
+        ui.togglePause()
+        ui.togglePause()
+        try await accept("pause", "paused", seq: 3)
+        ui.openText()
+        #expect(ui.paused && !ui.canBecomeKey)
+        ui.togglePause()
+        try await accept("resume", "ready", seq: 4)
+        ui.openText()
+        ui.updateDraft("A little warmer")
+        let start = ContinuousClock.now
+        #expect(ui.escapePressed(at: start))
+        #expect(!ui.canBecomeKey && ui.draft == "A little warmer")
+        ui.openText()
+        ui.submitDraft()
+        #expect(!ui.canBecomeKey && ui.shelf == nil)
+        try await accept("text", "ready", seq: 5)
+        #expect(ui.muted && ui.draft.isEmpty)
+        ui.escapePressed(at: start + .seconds(1))
+        #expect(ui.isLive)
+        ui.escapePressed(at: start + .milliseconds(1250))
+        #expect(!ui.model.isVisible)
+        #expect(try helper.request()["method"] as? String == "driver/stop")
+    }
+
+    @Test func busyAllowsExplicitRetry() async throws {
+        let first = try Pair(), second = try Pair()
+        let retry = OSAllocatedUnfairLock(initialState: false)
+        let ui = IslandController(connections: .init(service: {
+            retry.withLock { $0 ? second.client : first.client }
+        }, activate: { Issue.record("unexpected launch") }, helper: { throw Failure.untrusted }))
+        ui.reveal()
+        try await waitUntil { first.server.hasPendingInput() }
+        _ = try first.request()
+        try first.answer("busy")
+        try await waitUntil { ui.model.phase == .ended }
+        #expect(ui.shelf?.words.contains("busy") == true)
+        retry.withLock { $0 = true }
+        ui.reveal()
+        try await waitUntil { second.server.hasPendingInput() }
+        #expect(try second.request()["op"] as? String == "reserve")
+        ui.stop()
+    }
+}
