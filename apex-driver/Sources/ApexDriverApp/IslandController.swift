@@ -22,8 +22,59 @@ final class IslandController {
     @ObservationIgnored private var changed: (() -> Void)?
     @ObservationIgnored var onNeedsConsent: (() -> Void)?
 
-    init(connections: InstalledRuntime.Connections = .installed) {
+    /// Last capability the host acknowledged this launch. The host has no read
+    /// op, so this is a mirror, never the authority.
+    private(set) var capabilities: [String: Bool] = [:]
+    private(set) var profiles: [RuntimeSession.Profile] = []
+    private(set) var voiceMode: VoiceMode
+    private(set) var selectedProfile: String?
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private(set) lazy var voice = VoiceCoordinator(
+        engine: voiceEngine,
+        send: { [weak self] in self?.auxiliary($0) },
+        steer: { [weak self] in self?.model.showSteer($0.words); self?.refresh() },
+        stopSession: { [weak self] in self?.stop() })
+    @ObservationIgnored var voiceEngine: VoiceEngine?
+
+    init(connections: InstalledRuntime.Connections = .installed, defaults: UserDefaults = .standard) {
         self.connections = connections
+        self.defaults = defaults
+        voiceMode = VoiceMode(rawValue: defaults.string(forKey: "driverVoice") ?? "") ?? .off
+        selectedProfile = defaults.string(forKey: "driverProfile")
+    }
+
+    func chooseVoice(_ mode: VoiceMode) {
+        voiceMode = mode
+        defaults.set(mode.rawValue, forKey: "driverVoice")
+    }
+
+    func chooseProfile(_ id: String?) {
+        selectedProfile = id
+        defaults.set(id, forKey: "driverProfile")
+    }
+
+    /// Settings-opening `capability` op. The caller has already shown any
+    /// native confirmation (supervised, cloud voice).
+    func setCapability(_ name: String, on: Bool) {
+        Task {
+            do {
+                try await RuntimeSession.setCapability(name, on: on, connections: connections)
+                capabilities[name] = on
+                if name == "decide", !on { capabilities["supervised"] = false }
+            } catch InstalledRuntime.Failure.saveFailed {
+                model.showNotice("Couldn’t save. Check Apex Deck.")
+            } catch {
+                model.showNotice("Change unconfirmed. Check Deck.")
+            }
+            refresh()
+        }
+    }
+
+    func loadProfiles() {
+        Task {
+            profiles = (try? await RuntimeSession.profiles(connections: connections)) ?? []
+            refresh()
+        }
     }
 
     var canBecomeKey: Bool { model.canBecomeKey }
@@ -41,23 +92,105 @@ final class IslandController {
         guard runtime == nil, setting == nil else { return }
         let id = UUID()
         attempt = id
-        runtime = RuntimeSession(connections: connections) { [weak self] in
+        runtime = RuntimeSession(connections: connections, onEvent: { [weak self] event in
+            Task { @MainActor in
+                guard let self, self.attempt == id else { return }
+                self.handle(event)
+            }
+        }, onLoss: { [weak self] in
             Task { @MainActor in
                 guard let self, self.attempt == id else { return }
                 self.fail(InstalledRuntime.Failure.disconnected)
             }
-        }
+        })
         apply(model.reveal())
+    }
+
+    /// A host event (C3). Order is preserved by the main actor hop.
+    func handle(_ event: RuntimeEvent) {
+        switch event {
+        case .phase(let phase): model.driverPhase(phase)
+        case .shelf(let message): model.hostShelf(message)
+        case .confirm(let id, let message): model.confirmRequested(actionID: id, message: message)
+        case .confirmCleared(let id, let outcome): model.confirmCleared(actionID: id, outcome: outcome)
+        case .takeover(let reason): model.tookOver(reason); voice.tookOver()
+        case .ended(let reason):
+            release()
+            model.hostEnded(reason)
+        }
+        refresh()
+    }
+
+    func continueDriving() { if !busy { apply(model.continueDriving()) } }
+
+    /// Dials are fire-and-forget on their own ordered chain: a drag must never
+    /// wait on, or be refused by, the one-command `busy` gate.
+    func dial(_ output: DialGesture.Output, for state: DialState) {
+        guard model.canAdjust || output == .revert || output == .end else { return }
+        let op: RuntimeSession.DialOp
+        var value: Double?
+        switch output {
+        case .begin: op = .begin
+        case .set(let v): op = .set; value = v
+        case .end: op = .end
+        case .revert: op = .revert
+        }
+        auxiliary(.dial(ref: state.ref, view: state.view, op: op, value: value))
+    }
+
+    /// Accessibility increment/decrement: one complete begin/set/end.
+    func nudge(_ state: DialState, to value: Double) {
+        guard model.canAdjust else { return }
+        dial(.begin, for: state)
+        dial(.set(value), for: state)
+        dial(.end, for: state)
+    }
+
+    /// Tell the host where the Island is so its own pixels are not "takeover".
+    func updateIslandRects(_ rects: [[Int]]) {
+        guard rects != lastRects else { return }
+        lastRects = rects
+        guard runtime != nil, model.isLive else { return }
+        auxiliary(.islandRects(rects))
+    }
+
+    @ObservationIgnored private var lastRects: [[Int]] = []
+    @ObservationIgnored private var auxiliaryChain: Task<Void, Never>?
+
+    private func auxiliary(_ command: RuntimeSession.Command) {
+        guard let runtime else { return }
+        let id = attempt
+        let previous = auxiliaryChain
+        auxiliaryChain = Task { [weak self] in
+            await previous?.value
+            do { try await runtime.perform(command) }
+            catch {
+                guard let self, self.attempt == id else { return }
+                if case InstalledRuntime.Failure.invalidInput = error { return }
+                self.fail(error)
+            }
+        }
     }
 
     func consentGiven() { apply(model.consentGiven()) }
     func consentDeclined() { apply(model.consentDeclined()) }
     func toggleMute() { if !busy { apply(model.toggleMute()) } }
     func togglePause() { if !busy { apply(model.togglePause()) } }
-    func openText() { if !busy { apply(model.openText()) } }
+    func openText() {
+        guard !busy else { return }
+        apply(model.openText())
+        if model.canBecomeKey { voice.textBegan() }
+    }
     func updateDraft(_ value: String) { model.updateDraft(value) }
-    func submitDraft() { if !busy { apply(model.submitDraft()) } }
-    func dismissText() { apply(model.dismissText()) }
+    func submitDraft() {
+        guard !busy else { return }
+        voice.textEnded()
+        apply(model.submitDraft())
+    }
+    func dismissText() {
+        voice.textEnded()
+        apply(model.dismissText())
+    }
     func showDetails() {
         model.showDetails([.text("Local preview · No model or microphone")])
         refresh()
@@ -120,6 +253,10 @@ final class IslandController {
         attempt = UUID()
         runtime?.stop()
         runtime = nil
+        voice.end()
+        auxiliaryChain?.cancel()
+        auxiliaryChain = nil
+        lastRects = []
         work?.cancel()
         work = nil
         lastEscape = nil
@@ -176,12 +313,15 @@ final class IslandController {
         switch effect {
         case .stop: stop(); return
         case .reserve: command = .reserve
-        case .consent: command = .consent
+        case .consent:
+            runtime?.setConsentOptions(.init(profile: selectedProfile, voice: voiceMode))
+            command = .consent
         case .pause: command = .pause
         case .resume: command = .resume
         case .mute: command = .mute
         case .unmute: command = .unmute
         case .text(let text): command = .text(text)
+        case .continueDriving: command = .continueDriving
         }
         guard let runtime, !busy else { stop(); return }
         busy = true
@@ -202,8 +342,14 @@ final class IslandController {
                     if self.attempt == id { self.onNeedsConsent?() }
                 case .consent:
                     self.model.consentAccepted()
+                    self.model.setAudio(cloud: self.voiceMode == .cloud)
+                    if self.voiceMode != .off, !self.voice.begin(self.voiceMode) {
+                        self.model.showNotice("Voice isn’t available. Typing still works.")
+                    }
                     self.refresh()
                 default:
+                    if case .mute = effect { self.voice.setMuted(true) }
+                    if case .unmute = effect { self.voice.setMuted(false) }
                     self.model.acknowledged(effect)
                     self.refresh()
                 }
