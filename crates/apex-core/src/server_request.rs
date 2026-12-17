@@ -78,7 +78,7 @@ pub fn prompt_section(text: &str) -> String {
  if names.iter().any(|name| unified_computer_use_server().matches(name)) {
   section.push_str("Unified Computer Use means Deck's bundled native desktop tools under apex-computer. Use those tools for the requested desktop task. ");
   if cfg!(windows) {
-   section.push_str("On Windows, use list_apps, then request_app with the returned app id. Each app requires approval even with Full access. Respect refusals. Input uses the user's foreground window, pointer and keyboard. ");
+   section.push_str("On Windows, use list_apps, then request_app with the returned app id. Apps need the user's approval unless a Full-access turn has Skip prompts on. Respect refusals. Input uses the user's foreground window, pointer and keyboard. ");
   } else {
    section.push_str("For websites, request dev.apexdeck.assistant-browser and use navigate: it is Deck's own background browser, which leaves the user's windows, pointer and focus alone. ");
   }
@@ -102,7 +102,7 @@ mod computer_request_tests {
         assert_eq!(prompt.contains("assistant-browser"), !cfg!(windows));
         if cfg!(windows) {
             assert!(prompt.contains("list_apps") && prompt.contains("request_app"));
-            assert!(prompt.contains("approval even with Full access"));
+            assert!(prompt.contains("unless a Full-access turn has Skip prompts on"));
             assert!(prompt.contains("foreground window"));
         }
         assert!(!prompt_section("> !unified-computer-use").contains("apex-computer"));

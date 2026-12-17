@@ -17,12 +17,16 @@ struct Turn {
 
 impl Turn {
     fn register(params: &Value, token: &str) -> io::Result<Self> {
-        if params["turnToken"] != token
-            || params["enabled"] != true
-            || params["promptFree"] != false
-            || params["skipAppPrompts"] != false
-            || params["assistantFullAccess"] != false
-        {
+        if params["turnToken"] != token || params["enabled"] != true {
+            return Err(relay::denied());
+        }
+        let flag = |key: &str| params[key].as_bool().ok_or_else(relay::denied);
+        let prompt_free = flag("promptFree")?;
+        // The host owns both settings and only promptFree decides anything
+        // here; skipAppPrompts rides along so the tray can mirror it.
+        let _ = flag("skipAppPrompts")?;
+        // Windows has no separate assistant grant, so this one stays false.
+        if flag("assistantFullAccess")? {
             return Err(relay::denied());
         }
         let read_only = match params["effectiveAccess"].as_str() {
@@ -50,8 +54,12 @@ impl Turn {
         };
         let requester = label("participantName", &participant);
         let room = label("threadName", &thread);
-        let tooltip = format!("Apex Deck Computer Use ? {:.24} ? {:.24}", requester, room);
-        let grants = native::Grants::new(read_only, requester, room);
+        let mut tooltip = format!("Apex Deck Computer Use ? {:.24} ? {:.24}", requester, room);
+        // Say so on the icon when this turn will not ask for each app.
+        if prompt_free {
+            tooltip.push_str(" ? app prompts skipped");
+        }
+        let grants = native::Grants::new(read_only, prompt_free, requester, room);
         Ok(Self {
             tooltip,
             thread,
@@ -127,12 +135,30 @@ mod tests {
         let original = json!({"turnToken":"test","threadId":"t","participantId":"p","enabled":true,"effectiveAccess":"read","promptFree":false,"skipAppPrompts":false,"assistantFullAccess":false});
         assert!(Turn::register(&original, "test").unwrap().read_only);
         assert!(Turn::register(&original, "different").is_err());
-        for key in ["promptFree", "skipAppPrompts", "assistantFullAccess"] {
+        // Skip prompts and the Mac assistant flag may be true; nothing else may.
+        for (key, ok) in [
+            ("promptFree", true),
+            ("skipAppPrompts", true),
+            ("assistantFullAccess", false),
+        ] {
             let mut params = original.clone();
             params["effectiveAccess"] = json!("full");
             params[key] = json!(true);
-            assert!(Turn::register(&params, "test").is_err());
+            assert_eq!(Turn::register(&params, "test").is_ok(), ok, "{key}");
         }
+        // The helper carries the host's per-turn stamp into the grants verbatim.
+        let mut skip = original.clone();
+        skip["effectiveAccess"] = json!("full");
+        skip["promptFree"] = json!(true);
+        let turn = Turn::register(&skip, "test").unwrap();
+        assert!(
+            turn.grants.prompt_free(),
+            "Skip turns take apps without a prompt"
+        );
+        assert!(!turn.read_only);
+        let mut missing = original.clone();
+        missing["promptFree"] = Value::Null;
+        assert!(Turn::register(&missing, "test").is_err());
         for key in ["participantId", "threadId", "effectiveAccess", "enabled"] {
             let mut params = original.clone();
             params[key] = Value::Null;

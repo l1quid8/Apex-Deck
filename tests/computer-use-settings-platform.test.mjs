@@ -7,9 +7,9 @@ import electron from 'electron';
 import { createServer } from 'vite';
 import { runElectronScenario } from './helpers/electron-test.mjs';
 
-// The host reports platform: windows or macos. Windows has only per-app approval:
-// no Skip prompts, no Mac permission rows, no cursor indicator and no away mode.
-// Older hosts send no platform and keep today's Mac settings.
+// The host reports platform: windows or macos. Skip prompts works on both, so the
+// choice shows either way; only the Mac permission rows, cursor indicator and away
+// mode stay Mac-only. Older hosts send no platform and keep today's Mac settings.
 test('Unified Computer Use settings follow the host platform on desktop and phone', { timeout: 180000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'computer-use-platform-'));
   const html = `<html><body><div id="root"></div><script type="module">
@@ -23,14 +23,19 @@ test('Unified Computer Use settings follow the host platform on desktop and phon
     function Sheet({title,children}){return React.createElement('div',{role:'dialog','aria-label':title},children);}
     window.mount=(screen,platform)=>{
       window.calls=[];
-      const status=statusFor(platform);
-      const backend={demo:false,async call(cmd,args){if(cmd!=='computer_status')window.calls.push([cmd,args]);return status;}};
+      // The fake host keeps the setting it is told, so the screen really re-renders.
+      let status=statusFor(platform);
+      const backend={demo:false,async call(cmd,args){
+        if(cmd!=='computer_status')window.calls.push([cmd,args]);
+        if(cmd==='computer_set_app_prompts')status={...status,skipAppPrompts:args.skip};
+        return status;}};
       const host={machine:{id:'local',name:'Desk',kind:'mac'},connection:{get:()=>({status:{kind:'connected'}}),subscribe:()=>()=>{}},backend};
-      const common={machineName:'Desk',host,online:true,status,onStatus(){},onRefresh:async()=>status};
-      const el=screen==='desktop'?React.createElement(ComputerUseSettings,{backend})
-        :screen==='phone'?React.createElement(PhoneComputerUseScreen,{...common,onOpenAppPermissions(){}})
-        :React.createElement(PhoneAppPermissionsScreen,{...common,Sheet});
-      root.render(React.createElement(React.Fragment,{key:Math.random()},el));
+      const draw=()=>{const common={machineName:'Desk',host,online:true,status,onStatus(next){status=next;draw();},onRefresh:async()=>status};
+        const el=screen==='desktop'?React.createElement(ComputerUseSettings,{backend})
+          :screen==='phone'?React.createElement(PhoneComputerUseScreen,{...common,onOpenAppPermissions(){}})
+          :React.createElement(PhoneAppPermissionsScreen,{...common,Sheet});
+        root.render(React.createElement(React.Fragment,{key:Math.random()},el));};
+      draw();
     };
     window.ready=true;
   </script></body></html>`;
@@ -49,15 +54,15 @@ test('Unified Computer Use settings follow the host platform on desktop and phon
       try{await win.loadURL(${JSON.stringify(url)});
         await wait(()=>window.ready,'page load');
 
-        // Desktop, Windows host: per-app approval only, no Mac-only rows.
+        // Desktop, Windows host: the same Ask/Skip choice, without the Mac-only rows.
         await run(()=>window.mount('desktop','windows'));
-        await wait(()=>document.body.innerText.includes('Windows apps'),'desktop Windows copy');
+        await wait(()=>document.querySelector('[role=group][aria-label="App permissions"] button:not(:disabled)'),'desktop Windows status loaded');
         let v=await view();
-        assert.deepEqual(v.choices,[],'no Ask/Skip choice on Windows');
-        assert.match(v.text,/Let supported agents request access to Windows apps\\. Each app needs your permission/);
-        assert.match(v.text,/App permissions/);assert.match(v.text,/each Windows app/);
+        assert.deepEqual(v.choices,[ASK,SKIP],'Ask and Skip both show on Windows');
+        assert.deepEqual(v.pressed,[SKIP]);
+        assert.match(v.text,/Let supported agents use Windows apps\\. Full-access agents skip app prompts/);
+        assert.match(v.text,/App permissions/);assert.match(v.text,/controlling a Windows app/);
         assert.doesNotMatch(v.text,/Mac|macOS/,'no Mac wording on Windows');
-        assert.doesNotMatch(v.text,/Skip prompts|skip app prompts/,'a stale skip flag is ignored on Windows');
         assert.doesNotMatch(v.text,/Accessibility|Input Monitoring|Screen Recording/,'no macOS privacy rows');
         assert.doesNotMatch(v.text,/Cursor indicator|Cursor style|Custom PNG cursor/,'no cursor indicator');
         assert.doesNotMatch(v.text,/Keep working while/,'no away mode');
@@ -80,7 +85,7 @@ test('Unified Computer Use settings follow the host platform on desktop and phon
         await run(()=>window.mount('phone','windows'));
         await wait(()=>document.body.innerText.includes('Windows apps'),'phone Windows copy');
         v=await view();
-        assert.doesNotMatch(v.text,/Mac|Skip prompts|skip app prompts/);assert.match(v.text,/Ask for each app/);
+        assert.doesNotMatch(v.text,/Mac/);assert.match(v.text,/Windows apps\\. Full-access agents skip app prompts/);
         for(const platform of ['macos',null]){
           await run((p)=>window.mount('phone',p??undefined),platform);
           await wait(()=>document.body.innerText.includes('Mac apps'),'phone Mac copy '+platform);
@@ -89,11 +94,21 @@ test('Unified Computer Use settings follow the host platform on desktop and phon
 
         // Phone App permissions screen.
         await run(()=>window.mount('policy','windows'));
-        await wait(()=>document.body.innerText.includes('each Windows app'),'phone Windows policy');
+        await wait(()=>document.body.innerText.includes('using Windows apps'),'phone Windows policy');
         v=await view();
-        assert.deepEqual(v.choices,[ASK],'only Ask for each app on Windows');assert.deepEqual(v.pressed,[ASK]);
-        assert.doesNotMatch(v.text,/Mac|Skip prompts/);
-        assert.equal(await run(()=>document.querySelector('[role=dialog]')),null);
+        assert.deepEqual(v.choices,[ASK,SKIP],'Skip is offered on Windows too');assert.deepEqual(v.pressed,[SKIP]);
+        assert.doesNotMatch(v.text,/Mac/);
+        // Ask takes effect at once; Skip opens the same confirmation sheet on Windows.
+        await run(()=>{[...document.querySelectorAll('[role=group][aria-label="App permissions"] button')][0].click();});
+        await wait(()=>window.calls.length>0,'Ask sent no change');
+        assert.deepEqual(await run(()=>window.calls),[["computer_set_app_prompts",{skip:false}]]);
+        assert.equal(await run(()=>!!document.querySelector('[role=dialog]')),false,'Ask needs no sheet');
+        await run(()=>{[...document.querySelectorAll('[role=group][aria-label="App permissions"] button')][1].click();});
+        await wait(()=>!!document.querySelector('[role=dialog]'),'Windows confirmation sheet');
+        const sheet=await run(()=>document.querySelector('[role=dialog]').innerText);
+        assert.match(sheet,/Windows apps without asking first/);
+        assert.match(sheet,/Sign-in windows and password fields still apply/);
+        assert.doesNotMatch(sheet,/System Settings|Keychain/,'no Mac-only protected apps on Windows');
         for(const platform of ['macos',null]){
           await run((p)=>window.mount('policy',p??undefined),platform);
           await wait(()=>document.body.innerText.includes('Mac apps'),'phone Mac policy '+platform);

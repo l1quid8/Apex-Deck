@@ -50,7 +50,7 @@ struct Policy {
     global_generation: u64,
     generations: HashMap<String, u64>,
     participant_generations: HashMap<(String, String), u64>,
-    /// This Mac's App permissions choice: Full-access agents skip app prompts.
+    /// This host's App permissions choice: Full-access agents skip app prompts.
     skip_prompts: bool,
     saved_skip_prompts: bool,
     revision: u64,
@@ -627,7 +627,7 @@ impl TurnStartFailure {
 }
 
 /// What the helper is told about a starting turn. `promptFree` is the stamp
-/// that skips its app prompt; `skipAppPrompts` is this Mac's setting, sent
+/// that skips its app prompt; `skipAppPrompts` is this host's setting, sent
 /// with every turn only so the menu bar icon is right. The helper never
 /// reads the second to decide anything.
 fn registration(admission: &Admission, id: &ParticipantId, (participant_name, thread_name): (Option<String>, Option<String>), token: &str, access: Access, assistant_reply: bool, assistant_full: bool, grant_scope: &str) -> Value {
@@ -1071,10 +1071,9 @@ impl Host {
         self.computer.set_enabled(enabled)?;
         Ok(self.computer_status().await)
     }
-    /// This Mac's App permissions choice. Ask ends every computer-use turn
+    /// This host's App permissions choice. Ask ends every computer-use turn
     /// and takes effect even when its save fails; the error then says so.
     pub async fn computer_set_app_prompts(&self, skip: bool) -> Result<Value, String> {
-        if cfg!(windows) && skip { return Err("Windows requires approval for each app.".into()); }
         let saved = self.computer.set_skip_prompts(skip);
         // The icon follows the live setting, which Ask changes even when its save fails.
         #[cfg(unix)]
@@ -1572,15 +1571,12 @@ mod tests {
         let error = computer.set_skip_prompts(false).unwrap_err();
         let status = host.computer_status().await;
         assert_eq!(status["skipAppPrompts"], false);
+        // Every host reports the setting and its save warning, Windows too.
+        assert_eq!(status["appPromptsWarning"], ASK_NOT_SAVED);
         if cfg!(windows) {
-            // A stale saved Skip setting cannot bypass Windows consent.
             assert_eq!(status["platform"], "windows");
-            assert!(status["appPromptsWarning"].is_null());
             assert_eq!(status["cursorOverlay"]["enabled"], false);
             assert_eq!(status["awayMode"]["enabled"], false);
-            assert!(host.computer_set_app_prompts(true).await.is_err());
-        } else {
-            assert_eq!(status["appPromptsWarning"], ASK_NOT_SAVED);
         }
         assert!(error.starts_with(ASK_NOT_SAVED), "{error}");
         assert!(ASK_NOT_SAVED.contains("may switch back to Skip prompts after a restart"));
@@ -1588,6 +1584,11 @@ mod tests {
         // Any later settings write repairs the file from the live values.
         computer.set_enabled(true).unwrap();
         assert!(host.computer_status().await["appPromptsWarning"].is_null());
+        // Skip is a normal setting on every platform now, not a rejected one.
+        let skipped = host.computer_set_app_prompts(true).await.unwrap();
+        assert_eq!(skipped["skipAppPrompts"], true, "Skip is accepted on Windows too");
+        assert!(skipped["appPromptsWarning"].is_null());
+        host.computer_set_app_prompts(false).await.unwrap();
         host.shutdown();
         assert!(!Computer::new(&data).skip_prompts());
         std::fs::remove_dir_all(data).unwrap();
@@ -1643,7 +1644,7 @@ mod tests {
         assert_eq!(full["threadId"], "t");
         assert_eq!(full["grantScope"], "scope");
         let edits = registration(&skip, &id, names(), "token", Access::Edits, false, false, "scope");
-        assert_eq!(edits["skipAppPrompts"], true, "the icon shows this Mac's setting whoever is working");
+        assert_eq!(edits["skipAppPrompts"], true, "the icon shows this host's setting whoever is working");
         assert_eq!(edits["promptFree"], false, "but an Edit agent still asks for each app");
         assert_eq!(edits["effectiveAccess"], "edits");
         let assistant = registration(&skip, &id, names(), "token", Access::Full, true, true, "scope");
