@@ -277,7 +277,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           }
         },
         wait: { seconds in if let watch { watch.wait(seconds) } else { Thread.sleep(forTimeInterval: seconds) } },
-        now: { ProcessInfo.processInfo.systemUptime })
+        now: { ProcessInfo.processInfo.systemUptime },
+        // Stream-backed reference and after-samples when the bound stream is delivering; otherwise
+        // (nil) the one-shot behaviour is unchanged.
+        envelope: captureStarted ? { self.capture?.envelopeSnapshot() } : nil,
+        streamAfter: captureStarted ? { time in self.capture?.latestFrame(after: time) } : nil)
       return ActionCheck.changed(before, after)
     } catch let e as LiveNotDelivered {
       throw e

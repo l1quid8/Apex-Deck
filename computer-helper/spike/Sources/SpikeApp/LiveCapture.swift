@@ -19,6 +19,8 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   private var scale: CGFloat = 1
   private var stopped = false
   private let ciContext = CIContext(options: [.cacheIntermediates: false])
+  /// Recent small greyscale frames on the one-shot thumbnail grid (bounded: `Envelope.maxFrames`).
+  private var envelope = ChangeEvidence.Envelope()
 
   init(windowID: CGWindowID) { self.windowID = windowID }
 
@@ -78,11 +80,20 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         as? [[SCStreamFrameInfo: Any]])?.first,
       let raw = attachments[.status] as? Int, let status = SCFrameStatus(rawValue: raw) else { return }
     let now = ProcessInfo.processInfo.systemUptime
+    // The downscale for the change envelope runs before the lock is taken: the lock only ever
+    // guards short bookkeeping, never image work. Nothing here retains the full frame.
+    var small: [UInt8]?
+    if status == .complete, let pixels = CMSampleBufferGetImageBuffer(buffer) {
+      lock.lock(); let skip = stopped; lock.unlock()
+      if skip { return }
+      small = thumbnail(of: pixels)
+    }
     lock.lock(); defer { lock.unlock() }
     guard !stopped else { return }
     switch status {
     case .complete:
       guard let pixels = CMSampleBufferGetImageBuffer(buffer) else { return }
+      if let small { envelope.add(small, at: now) }
       let dirty = attachments[.dirtyRects] as? [Any]
       revs.noteFrame(at: now, changed: dirty == nil || !(dirty?.isEmpty ?? true))
       latest = pixels  // supersedes (and releases) the previous buffer
@@ -97,6 +108,40 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   func stream(_ stream: SCStream, didStopWithError error: Error) {
     lock.lock(); defer { lock.unlock() }
     latest = nil  // a dead stream must not leave a picture that looks current
+    envelope = ChangeEvidence.Envelope()
+  }
+
+  /// One stream frame on `ThumbnailGrid` (96 wide, aspect-derived height) and the shared grey
+  /// conversion, so it is comparable with `WindowScreenshot.thumbnail`. Scales on the GPU path of
+  /// Core Image first so only a tiny image is ever read back.
+  private func thumbnail(of buffer: CVPixelBuffer) -> [UInt8]? {
+    let full = CIImage(cvPixelBuffer: buffer)
+    guard full.extent.width >= 1, full.extent.height >= 1 else { return nil }
+    let size = ThumbnailGrid.size(windowWidth: full.extent.width, windowHeight: full.extent.height)
+    let origin = full.transformed(by: CGAffineTransform(translationX: -full.extent.minX, y: -full.extent.minY))
+    let scaleY = CGFloat(size.height) / origin.extent.height
+    let scaleX = CGFloat(size.width) / origin.extent.width
+    let scaled = origin.applyingFilter("CILanczosScaleTransform",
+      parameters: [kCIInputScaleKey: scaleY, kCIInputAspectRatioKey: scaleX / scaleY])
+    guard let image = ciContext.createCGImage(scaled, from: CGRect(x: 0, y: 0, width: size.width, height: size.height))
+    else { return nil }
+    return ThumbnailGrid.greyscale(image, width: size.width, height: size.height)
+  }
+
+  /// A copy of the recent small frames, or nil when the stream is not delivering (never started,
+  /// failed, hidden, stopped) or has produced nothing yet. O(1): the arrays are shared, not copied.
+  func envelopeSnapshot() -> ChangeEvidence.Envelope? {
+    lock.lock(); defer { lock.unlock() }
+    let snap = revs.snapshot(at: ProcessInfo.processInfo.systemUptime)
+    guard !stopped, snap.state == .live || snap.state == .idle, !envelope.isEmpty else { return nil }
+    return envelope
+  }
+
+  /// The newest small frame captured after `time` (same clock as `systemUptime`), if any.
+  func latestFrame(after time: Double) -> ChangeEvidence.Frame? {
+    lock.lock(); defer { lock.unlock() }
+    guard !stopped, let frame = envelope.frames.last, frame.time > time else { return nil }
+    return frame
   }
 
   /// An independent copy; nil when there is no usable frame (never started, failed, hidden).
@@ -118,6 +163,7 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     stopped = true
     let s = stream
     stream = nil; latest = nil
+    envelope = ChangeEvidence.Envelope()
     lock.unlock()
     s?.stopCapture { _ in }
   }

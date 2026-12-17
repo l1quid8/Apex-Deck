@@ -65,7 +65,7 @@ final class WindowScreenshot {
     guard let selected = ActionCheck.thumbnailWindow(available.windows, windowID: windowID, pid: pid,
       id: { $0.windowID }, owner: { $0.owningApplication?.processID }),
       selected.frame.width >= 8, selected.frame.height >= 8 else { return nil }
-    let width = 96, height = max(8, min(192, Int((96 * selected.frame.height / selected.frame.width).rounded())))
+    let (width, height) = ThumbnailGrid.size(windowWidth: selected.frame.width, windowHeight: selected.frame.height)
     let filter = SCContentFilter(desktopIndependentWindow: selected)
     let configuration = SCStreamConfiguration()
     configuration.width = width; configuration.height = height
@@ -77,14 +77,7 @@ final class WindowScreenshot {
         if let image = image, error == nil { done(.success(image)) } else { done(.failure(Refusal("unavailable"))) }
       }
     }) else { return nil }
-    var pixels = [UInt8](repeating: 0, count: width * height)
-    let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
-      guard let context = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
-        bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
-      context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-      return true
-    }
-    return drawn ? pixels : nil
+    return ThumbnailGrid.greyscale(image, width: width, height: height)
   }
 
   /// One window lookup and one capture. No accessibility reads happen here.
