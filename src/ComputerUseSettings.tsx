@@ -246,9 +246,9 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
     } finally { setBusy(false); }
   };
 
-  // Windows hosts ask for each app only: no Skip prompts, Mac privacy rows, cursor indicator or away mode.
+  // Windows hosts still hide the Mac privacy rows, cursor indicator and away mode.
   const windows = status?.platform === 'windows';
-  const skip = !windows && status?.skipAppPrompts === true;
+  const skip = status?.skipAppPrompts === true;
   const promptsLocked = busy || backend.demo || !status?.available || !status.enabled;
   // The host's own reason covers both "no helper on this host" and "the helper isn't answering".
   const unavailable = backend.demo ? 'Available in the macOS desktop app.' : !status ? 'Checking this host…' : status.reason || (status.available ? '' : 'The bundled helper is unavailable on this host.');
@@ -271,36 +271,32 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
   return <>
     <div className="settings-card">
       <div className="settings-row">
-        <div className="settings-label"><strong>Enable Unified Computer Use</strong><small>{windows
-          ? 'Let supported agents request access to Windows apps. Each app needs your permission before an agent can read or control it.'
-          : skip
-          ? 'Let supported agents use Mac apps. Full-access agents skip app prompts. Other agents ask before each app.'
-          : 'Let supported agents request access to Mac apps. Each app needs your permission before an agent can read or control it.'}</small>
+        <div className="settings-label"><strong>Enable Unified Computer Use</strong><small>{skip
+          ? `Let supported agents use ${windows ? 'Windows' : 'Mac'} apps. Full-access agents skip app prompts. Other agents ask before each app.`
+          : `Let supported agents request access to ${windows ? 'Windows' : 'Mac'} apps. Each app needs your permission before an agent can read or control it.`}</small>
           {unavailable && <small role="status">{unavailable}</small>}</div>
         <input type="checkbox" aria-label="Enable Unified Computer Use" checked={status?.enabled ?? false} disabled={busy || backend.demo || !status?.available} onChange={e => { void act('computer_set_enabled', { enabled: e.target.checked }); }} />
       </div>
-      {windows ? <div className="settings-row" id="ucu-app-prompts">
-        <div className="settings-label"><strong>App permissions</strong><small>Agents ask before opening or controlling each Windows app, whatever their access level.</small></div>
-      </div> : <div className="settings-row stacked" id="ucu-app-prompts">
+      <div className="settings-row stacked" id="ucu-app-prompts">
         <div className="settings-row-top">
           <div className="settings-label"><strong>App permissions</strong><small>{!status?.enabled && status?.available
             ? 'Turn on Unified Computer Use to change this.'
-            : 'When agents ask before opening or controlling a Mac app. Agents below Full access always ask.'}</small></div>
+            : `When agents ask before opening or controlling a ${windows ? 'Windows' : 'Mac'} app. Agents below Full access always ask.`}</small></div>
           <div className="inline-options" role="group" aria-label="App permissions">
             <button type="button" aria-pressed={!skip} disabled={promptsLocked} onClick={() => { if (skip) void setAppPrompts(false); else setConfirmSkip(false); }}>Ask for each app</button>
             <button type="button" aria-pressed={skip} disabled={promptsLocked} onClick={() => { if (!skip) setConfirmSkip(true); }}>Skip prompts for Full-access agents</button>
           </div>
         </div>
         {confirmSkip && !skip && !promptsLocked && <div className="settings-confirm" role="group" aria-label="Confirm skipping app prompts">
-          <strong>Skip app prompts for all Full-access agents on this Mac?</strong>
-          <p>Any agent with Full access can open and control Mac apps without asking first, including typing, shortcuts and clicks. Protected apps (System Settings, Keychain, Passwords, sign-in windows) and password fields still apply. Stopping an agent&rsquo;s output stops its computer use. App content goes to that agent&rsquo;s model provider.</p>
+          <strong>Skip app prompts for all Full-access agents on this {windows ? 'PC' : 'Mac'}?</strong>
+          <p>Any agent with Full access can open and control {windows ? 'Windows' : 'Mac'} apps without asking first, including typing, shortcuts and clicks. {windows ? 'Sign-in windows and password fields still apply.' : 'Protected apps (System Settings, Keychain, Passwords, sign-in windows) and password fields still apply.'} Stopping an agent&rsquo;s output stops its computer use. App content goes to that agent&rsquo;s model provider.</p>
           <div className="settings-confirm-actions">
             <button type="button" onClick={() => setConfirmSkip(false)}>Cancel</button>
             <button type="button" className="danger" onClick={() => { void setAppPrompts(true); }}>Skip prompts</button>
           </div>
         </div>}
         {(status?.appPromptsWarning || promptsError) && <p role="alert" className="danger-text">{status?.appPromptsWarning || promptsError}</p>}
-      </div>}
+      </div>
       {!windows && <div className="settings-row" id="ucu-status" tabIndex={-1}>
         <div className="settings-label"><strong>Mac permissions</strong><small>Accessibility: {permission(status?.accessibilityTrusted)}<br />Input Monitoring: {permission(status?.listenEventAccess)}<br />Screen Recording: {permission(status?.screenCaptureAccess)}</small></div>
         <button disabled={busy || backend.demo || !status?.available} onClick={() => { void act('computer_setup'); }}>Open Unified Computer Use</button>

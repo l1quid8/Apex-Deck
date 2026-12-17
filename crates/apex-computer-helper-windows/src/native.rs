@@ -42,6 +42,7 @@ struct Observation {
 #[derive(Default)]
 pub struct Grants {
     read_only: bool,
+    prompt_free: bool,
     requester: String,
     thread: String,
     approved: HashMap<u32, App>,
@@ -49,9 +50,13 @@ pub struct Grants {
     last: Option<Observation>,
 }
 impl Grants {
-    pub fn new(read_only: bool, requester: String, thread: String) -> Self {
+    pub fn prompt_free(&self) -> bool {
+        self.prompt_free
+    }
+    pub fn new(read_only: bool, prompt_free: bool, requester: String, thread: String) -> Self {
         Self {
             read_only,
+            prompt_free,
             requester,
             thread,
             ..Default::default()
@@ -190,7 +195,8 @@ fn attach(args: &Value, g: &mut Grants) -> Res<()> {
         .ok_or("app_not_running")? as HWND;
     let a = app(p).ok_or("app_unavailable")?;
     let newly_granted = g.approved.get(&p) != Some(&a);
-    if newly_granted && !prompt(&a, g) {
+    // A Full-access turn with Skip prompts on takes the app without asking.
+    if newly_granted && !g.prompt_free && !prompt(&a, g) {
         return Err("app_denied".into());
     }
     check(&a, h)?;

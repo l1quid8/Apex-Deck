@@ -70,9 +70,11 @@ async fn probe() -> Result<Value, TurnStartFailure> {
 
 impl Host {
     pub async fn computer_status(&self) -> Value {
+        let (skip, _, warning) = self.computer.policy_status();
         let mut status = json!({
             "platform":"windows", "enabled":self.computer.enabled(), "available":false,
-            "inputAvailable":false, "screenCaptureAccess":false, "skipAppPrompts":false,
+            "inputAvailable":false, "screenCaptureAccess":false, "skipAppPrompts":skip,
+            "appPromptsWarning":warning,
             "cursorOverlayLabelsEnabled":false, "cursorOverlay":{"enabled":false},
             "awayMode":{"enabled":false}
         });
@@ -111,10 +113,7 @@ impl TurnHook {
             .maintenance
             .enter()
             .map_err(|_| TurnStartFailure::AuthorityChanged)?;
-        let mut admission = self.computer.admission(&self.thread, id.as_str());
-        // Windows always prompts, even for a saved Full assistant or a
-        // setting imported from a Mac.
-        admission.skip_prompts = false;
+        let admission = self.computer.admission(&self.thread, id.as_str());
         let token = turn_token()?;
         let (mut child, mut stream, relay) = launch(&token).await?;
         if !self.computer.ready(&admission) {
