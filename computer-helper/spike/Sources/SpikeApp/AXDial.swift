@@ -1,0 +1,107 @@
+#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+import ApplicationServices
+import Foundation
+import SpikeCore
+
+/// The AX operations a dial needs, so the state machine is testable without a real app.
+protocol DialElement {
+  var role: String { get }
+  var frame: DialFrame? { get }
+  func isSame(_ other: DialElement) -> Bool
+  func readNumber() -> Double?            // current value as a finite number
+  func bound(_ key: String) -> Double?    // kAXMinValueAttribute / kAXMaxValueAttribute
+  func valueSettable() -> Bool
+  func write(_ v: Double) -> Bool         // AXValue write only; never input events
+}
+
+struct AXDialElement: DialElement {
+  let ax: AXUIElement
+  var role: String { string(ax, kAXRoleAttribute) ?? "" }
+  var frame: DialFrame? { rect(ax).map { DialFrame($0.origin.x, $0.origin.y, $0.size.width, $0.size.height) } }
+  func isSame(_ other: DialElement) -> Bool { (other as? AXDialElement).map { CFEqual(ax, $0.ax) } ?? false }
+  func readNumber() -> Double? {
+    guard let v = attr(ax, kAXValueAttribute) else { return nil }
+    if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite { return n.doubleValue }
+    if let s = v as? String { return DialPolicy.parse(s) }
+    return nil
+  }
+  func bound(_ key: String) -> Double? {
+    guard let n = attr(ax, key) as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite else { return nil }
+    return n.doubleValue
+  }
+  func valueSettable() -> Bool {
+    var settable: DarwinBoolean = false
+    return AXUIElementIsAttributeSettable(ax, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
+  }
+  func write(_ v: Double) -> Bool {
+    AXUIElementSetAttributeValue(ax, kAXValueAttribute as CFString, NSNumber(value: v)) == .success
+  }
+}
+
+/// One open dial. `driver/dial` handlers (lane h6) create it with `begin`, then call set/end/revert.
+/// The caller refuses dials during takeover/cue/act/stop and calls `abort()` on onset/takeover/stop;
+/// abort never writes.
+final class AXDial {
+  struct Reading: Equatable { let value: Double; let min: Double; let max: Double }
+  private let element: DialElement
+  private var policy: DialPolicy
+  private var open = true
+  private let clock: () -> TimeInterval
+
+  /// Returns the dial plus its starting reading, or throws a refusal code.
+  static func begin(_ element: DialElement, clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime })
+    throws -> (AXDial, Reading) {
+    guard DialKind.forRole(element.role) != nil else { throw DialRefusal.notAllowed }
+    guard element.valueSettable() else { throw DialRefusal.notAllowed }
+    guard let original = element.readNumber() else { throw DialRefusal.badValue }
+    let policy = try DialPolicy(role: element.role, frame: element.frame, original: original,
+      min: element.bound(kAXMinValueAttribute), max: element.bound(kAXMaxValueAttribute))
+    let dial = AXDial(element, policy, clock)
+    return (dial, Reading(value: original, min: policy.min, max: policy.max))
+  }
+
+  private init(_ e: DialElement, _ p: DialPolicy, _ c: @escaping () -> TimeInterval) { element = e; policy = p; clock = c }
+
+  private func check(_ current: DialElement) throws {
+    guard open else { throw DialRefusal.notOpen }
+    guard element.isSame(current), !policy.isStale(role: current.role, frame: current.frame) else {
+      open = false
+      throw DialRefusal.elementStale
+    }
+  }
+
+  private func reading(_ fallback: Double) -> Reading {
+    Reading(value: element.readNumber() ?? fallback, min: policy.min, max: policy.max)
+  }
+
+  /// `live` is the element re-resolved by the caller from the same ref; it must still be the same one.
+  func set(_ value: Double, live: DialElement) throws -> Reading {
+    try check(live)
+    switch try policy.set(value, now: clock()) {
+    case .write(let v):
+      guard element.write(v) else { open = false; throw DialRefusal.notAllowed }
+      return reading(v)             // read back immediately; caller reports what the app holds
+    case .deferred(let v):
+      return Reading(value: v, min: policy.min, max: policy.max)
+    }
+  }
+
+  func end(live: DialElement) throws -> Reading {
+    try check(live)
+    open = false
+    if let v = policy.end(now: clock()), !element.write(v) { throw DialRefusal.notAllowed }
+    return reading(policy.current)
+  }
+
+  func revert(live: DialElement) throws -> Reading {
+    try check(live)
+    open = false
+    if let v = policy.revert(), !element.write(v) { throw DialRefusal.notAllowed }
+    return reading(policy.original)
+  }
+
+  /// Onset, takeover, stop: end with no further write.
+  func abort() { open = false }
+  var isOpen: Bool { open }
+}
+#endif
