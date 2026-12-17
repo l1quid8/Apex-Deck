@@ -237,6 +237,8 @@ pub struct Host {
     /// The one shared simulator that the person and the bots take turns driving.
     pub(crate) phone: Arc<crate::phone::Phone>,
     pub(crate) computer: Arc<crate::computer::Computer>,
+    #[cfg(all(target_os = "macos", feature = "apexdriver-preview", not(feature = "dev-computer-use")))]
+    driver: crate::apex_driver::LiveSessionCoordinator,
     pub(crate) fold_queue: Arc<crate::bot_copies::FoldQueue>,
     runner_workers: Mutex<std::collections::HashSet<String>>,
     /// Copies started for a message that isn't admitted yet; the sweep leaves them.
@@ -303,6 +305,11 @@ fn sign_in_key(tool: AgentTool) -> &'static str {
 }
 
 impl Host {
+    #[cfg(all(target_os = "macos", feature = "apexdriver-preview", not(feature = "dev-computer-use")))]
+    pub async fn serve_driver_preview(&self, stream: tokio::net::UnixStream) {
+        self.driver.serve(stream).await;
+    }
+
     /// Open the host's data in `paths.data`. Old snapshots are compacted on a
     /// background thread, and agents may read the attachments folder.
     pub(crate) fn runtime(&self) -> &tokio::runtime::Handle { &self.runtime }
@@ -415,6 +422,8 @@ impl Host {
             search: Default::default(),
             paths,
             computer,
+            #[cfg(all(target_os = "macos", feature = "apexdriver-preview", not(feature = "dev-computer-use")))]
+            driver: Default::default(),
             _ownership: ownership,
             runtime,
             events: Bus::default(),

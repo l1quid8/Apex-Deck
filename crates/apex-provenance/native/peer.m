@@ -7,7 +7,7 @@
 
 // The kernel's audit token includes the PID version. Do not replace this with
 // getpeereid + a PID lookup: that introduces a PID-reuse/exec race.
-int apex_provenance_peer(int fd, const char *requirement, uint32_t *uid) {
+static int check_peer(int fd, const char *requirement, uint32_t *uid, NSString *previewExecutable) {
     @autoreleasepool {
         audit_token_t token;
         socklen_t size = sizeof(token);
@@ -27,6 +27,10 @@ int apex_provenance_peer(int fd, const char *requirement, uint32_t *uid) {
                 NSDictionary *info = CFBridgingRelease(raw);
                 uint32_t flags = [info[(__bridge NSString *)kSecCodeInfoFlags] unsignedIntValue];
                 NSDictionary *ent = info[(__bridge NSString *)kSecCodeInfoEntitlementsDict];
+                if (previewExecutable) {
+                    NSURL *exe = info[(__bridge NSString *)kSecCodeInfoMainExecutable];
+                    if (![exe.path isEqualToString:previewExecutable]) result = errSecCSUnsigned;
+                }
                 if (!(flags & 0x10000) || (flags & 0x4)) result = errSecCSUnsigned; // runtime / get-task-allow
                 for (NSString *name in @[@"com.apple.security.get-task-allow", @"com.apple.security.cs.disable-library-validation", @"com.apple.security.cs.allow-dyld-environment-variables", @"com.apple.security.cs.allow-unsigned-executable-memory"]) {
                     if ([ent[name] boolValue]) result = errSecCSUnsigned;
@@ -42,7 +46,7 @@ int apex_provenance_peer(int fd, const char *requirement, uint32_t *uid) {
         // A pinned executable must not load its sealed resources from a tree
         // that the worker can replace after validation. Production installation
         // copies the UI below the root-owned broker directory, not ~/Downloads.
-        if (result == errSecSuccess) {
+        if (result == errSecSuccess && !previewExecutable) {
             CFURLRef url = NULL;
             result = SecCodeCopyPath(code, kSecCSDefaultFlags, &url);
             if (result == errSecSuccess) {
@@ -61,3 +65,22 @@ int apex_provenance_peer(int fd, const char *requirement, uint32_t *uid) {
         return result == errSecSuccess;
     }
 }
+
+// The broker always requires a root-protected path. Only the separate,
+// control-free Preview endpoint accepts the signed app in /Applications.
+int apex_provenance_peer(int fd, const char *requirement, uint32_t *uid) {
+    return check_peer(fd, requirement, uid, nil);
+}
+
+#if APEXDRIVER_PREVIEW
+int apex_driver_preview_peer(int fd, int helper) {
+    struct stat console;
+    uint32_t uid = UINT32_MAX;
+    if (stat("/dev/console", &console) || console.st_uid != geteuid() || !geteuid()) return 0;
+    const char *rule = helper
+        ? "anchor apple generic and identifier \"dev.apexdeck.unified-computer-use\" and certificate leaf[subject.OU] = \"75N5HW62JH\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+        : "anchor apple generic and identifier \"dev.apexdeck.driver\" and certificate leaf[subject.OU] = \"75N5HW62JH\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[ApexDriverPreview] = \"1\"";
+    return check_peer(fd, rule, &uid, helper ? nil : @"/Applications/ApexDriver.app/Contents/MacOS/ApexDriverApp")
+        && uid == geteuid();
+}
+#endif

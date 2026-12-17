@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+# Local, signed macOS Preview only. Off by default.
+apexdriver-preview = []
 linux-evaluation-verifier = []
 
 [dependencies]

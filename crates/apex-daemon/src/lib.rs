@@ -36,6 +36,8 @@ pub mod remote;
 pub mod remote_control;
 pub mod remote_config;
 pub mod remote_settings;
+#[cfg(all(target_os = "macos", feature = "apexdriver-preview", not(feature = "dev-computer-use")))]
+mod driver_preview;
 pub mod serve;
 pub mod signals;
 pub mod stdio;

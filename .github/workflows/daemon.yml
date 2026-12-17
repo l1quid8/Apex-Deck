@@ -182,6 +182,8 @@ jobs:
         run: |
           swift test --package-path apex-driver -Xswiftc -DAPEXDRIVER_PREVIEW
           swift test --package-path computer-helper/spike -Xswiftc -DAPEXDRIVER_PREVIEW --filter 'DriverRegistryTests|TurnRegistryTests'
+          cargo test --locked -p apex-host --lib --features apexdriver-preview apex_driver::
+          cargo check --locked -p apex-daemon --bin apex-daemon --features apexdriver-preview
       - if: matrix.suite == 'daemon'
         run: cargo test --locked -p apex-daemon --features remote
       - name: Test provenance platform boundary

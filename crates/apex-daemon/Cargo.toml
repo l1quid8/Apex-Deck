@@ -67,6 +67,8 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading", "Win32_System_Memory", "Win32_System_Pipes"] }
 
 [features]
+# Local, signed macOS Preview only. Off by default.
+apexdriver-preview = ["apex-host/apexdriver-preview"]
 # Every shipped daemon has remote access, so a plain `cargo build -p apex-daemon`
 # gives the same artifact as the packaging scripts, and agents building with
 # and without `--features remote` no longer fill target/ with two of everything.

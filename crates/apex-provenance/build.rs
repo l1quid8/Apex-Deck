@@ -55,6 +55,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         cc::Build::new()
             .file("native/peer.m")
+            .define("APEXDRIVER_PREVIEW", if std::env::var_os("CARGO_FEATURE_APEXDRIVER_PREVIEW").is_some() { "1" } else { "0" })
             .flag("-fobjc-arc")
             .compile("provenance_peer");
         println!("cargo:rustc-link-lib=framework=Foundation");
