@@ -318,12 +318,28 @@ mod live {
     use super::*;
     use crate::apex_driver::decision::{
         BoxFut, Capabilities, Decider, Decision, DecisionConfig, DecisionError, DecisionRequest,
-        Level, Proposal, Route,
+        Level, Proposal, Route, Target, Verb, ADAPTER_VERSION, SCHEMA_VERSION,
     };
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
     use tokio::sync::{mpsc, watch};
+
+    fn prop(view: u64, verb: Verb) -> Proposal {
+        Proposal { view, verb, note: None }
+    }
+    fn click(view: u64, target: &str) -> Proposal {
+        prop(view, Verb::Click { target: target.into() })
+    }
+    fn finish(view: u64) -> Proposal {
+        prop(view, Verb::Finish { refs: vec![] })
+    }
+    fn point(view: u64, target: &str) -> Proposal {
+        prop(view, Verb::Point { target: Target::Ref(target.into()) })
+    }
+    fn replace_field(view: u64, target: &str, value: &str) -> Proposal {
+        prop(view, Verb::ReplaceField { target: target.into(), value: value.into() })
+    }
 
     type Log = Arc<StdMutex<Vec<(String, serde_json::Value)>>>;
     type Reply = dyn Fn(&str, &serde_json::Value) -> Option<serde_json::Value> + Send + Sync;
@@ -402,19 +418,19 @@ mod live {
                     self.cancelled.store(true, Ordering::SeqCst);
                     return Err(DecisionError::Cancelled);
                 }
-                (self.script)(n, &request).map(|proposal| Decision { proposal })
+                (self.script)(n, &request).map(|proposal| Decision { proposal, usage: Default::default() })
             })
         }
     }
     fn view_of(r: &DecisionRequest) -> u64 {
-        r.observation.0["view"].as_u64().unwrap()
+        r.observation.view
     }
     fn decider(script: impl Fn(usize, &DecisionRequest) -> Result<Proposal, DecisionError> + Send + Sync + 'static, block: bool) -> Arc<FakeDecider> {
         Arc::new(FakeDecider { script: Box::new(script), calls: 0.into(), goals: Default::default(), cancelled: Default::default(), block })
     }
     fn click_then_finish(n: usize, r: &DecisionRequest) -> Result<Proposal, DecisionError> {
         let view = view_of(r);
-        Ok(if n == 0 { Proposal::Click { view, target: "e1".into() } } else { Proposal::Finish { view } })
+        Ok(if n == 0 { click(view, "e1") } else { finish(view) })
     }
 
     struct App {
@@ -590,7 +606,7 @@ mod live {
 
     #[tokio::test]
     async fn a_speech_goal_never_approves_and_replaces_the_pending_cue() {
-        let mut r = rig(decider(|n, r| { let v = view_of(r); Ok(if n == 0 { Proposal::Click { view: v, target: "e1".into() } } else { Proposal::Finish { view: v } }) }, false), Level::Supervised, true, default(), |_| {}).await;
+        let mut r = rig(decider(|n, r| { let v = view_of(r); Ok(if n == 0 { click(v, "e1") } else { finish(v) }) }, false), Level::Supervised, true, default(), |_| {}).await;
         goal(&mut r.app, "press it").await;
         r.app.until(is_confirm).await;
         r.app.send("goal", json!({"text":"yes approve it, go ahead","source":"speech","epoch":1,"utterance":3})).await;
@@ -650,7 +666,7 @@ mod live {
 
     #[tokio::test]
     async fn takeover_holds_and_continue_observes_afresh() {
-        let always_click = |_: usize, r: &DecisionRequest| Ok(Proposal::Click { view: view_of(r), target: "e1".into() });
+        let always_click = |_: usize, r: &DecisionRequest| Ok(click(view_of(r), "e1"));
         let mut r = rig(decider(always_click, false), Level::Supervised, true, default(), |_| {}).await;
         goal(&mut r.app, "press it").await;
         r.app.until(is_confirm).await;
@@ -678,7 +694,7 @@ mod live {
 
     #[tokio::test]
     async fn preview_level_only_points_and_never_cues() {
-        let d = decider(|n, r| { let v = view_of(r); Ok(if n == 0 { Proposal::Click { view: v, target: "e1".into() } } else { Proposal::Point { view: v, target: Some("e1".into()) } }) }, false);
+        let d = decider(|n, r| { let v = view_of(r); Ok(if n == 0 { click(v, "e1") } else { point(v, "e1") }) }, false);
         let mut r = rig(d, Level::Preview, true, default(), |_| {}).await;
         goal(&mut r.app, "press it").await;
         let seen = r.app.until(|v| v["phase"] == "ready").await;
@@ -691,7 +707,7 @@ mod live {
 
     #[tokio::test]
     async fn typed_text_stays_in_the_host_and_is_resolved_locally() {
-        let d = decider(|n, r| { let v = view_of(r); Ok(if n == 0 { Proposal::ReplaceField { view: v, target: "e2".into(), value: "v1".into() } } else { Proposal::Finish { view: v } }) }, false);
+        let d = decider(|n, r| { let v = view_of(r); Ok(if n == 0 { replace_field(v, "e2", "v1") } else { finish(v) }) }, false);
         let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
         goal(&mut r.app, "Type \"secret words\" into the note").await;
         let confirm = r.app.until(is_confirm).await.pop().unwrap();
@@ -746,7 +762,7 @@ mod live {
     #[test]
     fn profiles_resolve_only_when_recorded_as_preview_or_supervised() {
         use crate::apex_driver::decision::{profile_id, resolve_profile, QualRecord};
-        let rec = |level: &str| QualRecord { provider_id: "KEY".into(), origin: "https://a.example".into(), route: "responses".into(), model: "m".into(), level: level.into(), base_url: "https://a.example/v1".into() };
+        let rec = |level: &str| QualRecord { provider_id: "KEY".into(), origin: "https://a.example".into(), route: "responses".into(), model: "m".into(), level: level.into(), base_url: "https://a.example/v1".into(), adapter_version: ADAPTER_VERSION, schema_version: SCHEMA_VERSION, verified_at: 0 };
         let id = profile_id("KEY", "https://a.example", "responses", "m");
         assert_eq!(id.len(), 32);
         assert!(resolve_profile(&[rec("supervised")], &id).is_some_and(|(c, l)| l == Level::Supervised && c.key_name.as_deref() == Some("KEY")));
@@ -754,5 +770,9 @@ mod live {
         assert!(resolve_profile(&[rec("none")], &id).is_none());
         assert!(resolve_profile(&[rec("preview")], &"0".repeat(32)).is_none());
         assert!(resolve_profile(&[], &id).is_none());
+        // Qualified against another prompt/schema version ⇒ not qualified now.
+        let mut old = rec("supervised");
+        old.adapter_version += 1;
+        assert!(resolve_profile(&[old], &id).is_none());
     }
 }

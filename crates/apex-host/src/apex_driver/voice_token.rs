@@ -1,7 +1,6 @@
 //! Mints short-lived client credentials so the app can stream audio straight to a
 //! voice provider without ever holding the long-lived key (spec §3.6, C3 `voice_token`).
 //! The two HTTP calls sit behind `TokenTransport`; tests use a fake.
-#![allow(dead_code)]
 use serde_json::{json, Value};
 
 pub(crate) struct Minted { pub token: String, pub expires_at: u64, pub model: String }

@@ -19,231 +19,48 @@ use tokio::time::{timeout, timeout_at, Instant};
 pub(super) const ALLOW_IMAGE: bool = false;
 const MAX_STEPS: usize = 12;
 
-// ───────────────────────── SWARM-STUB(r1): apex_core::computer_live ─────────
-// Minimal local shapes so the lane compiles alone. The integrator replaces
-// this module with `apex_core::computer_live::{Proposal, Receipt, Observation,
-// profile_id}` (see the report's Requests).
-#[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)] // SWARM-STUB: constructed/read by r1/r2's real code
-pub(super) enum Proposal {
-    Inspect { view: u64 },
-    Point { view: u64, target: Option<String> },
-    Click { view: u64, target: String },
-    Scroll { view: u64, target: String, down: bool, steps: u8 },
-    ReplaceField { view: u64, target: String, value: String },
-    Wait { view: u64, seconds: u8 },
-    Ask { view: u64, reason: String },
-    Finish { view: u64 },
-    Stop { view: u64, reason: String },
+// The shared types, the adapter and the capability store are the real ones.
+pub(super) use apex_adapters::live_decision::{
+    decide as adapter_decide, Decision, DecisionConfig, DecisionError, DecisionRequest, Route, ADAPTER_VERSION,
+    SCHEMA_VERSION,
+};
+pub(super) use apex_adapters::live_qualify::{load_records, QualRecord};
+pub(super) use apex_core::computer_live::{
+    profile_id, AskReason, Direction, Observation, Proposal, Receipt, ReceiptStatus, StopReason, Target, Verb,
+    Withheld,
+};
+pub(crate) use super::capabilities::Capabilities;
+use super::voice_token::{self, Minted};
+
+/// The §3.2 projection as the helper sent it, parsed strictly. The helper
+/// stamps the view we asked for; any other view (or shape) is refused.
+pub(super) fn parse_observation(v: Value, view: u64) -> Option<Observation> {
+    serde_json::from_value::<Observation>(v).ok().filter(|o| o.view == view)
 }
 
-impl Proposal {
-    pub(super) fn view(&self) -> u64 {
-        match self {
-            Self::Inspect { view } | Self::Point { view, .. } | Self::Click { view, .. }
-            | Self::Scroll { view, .. } | Self::ReplaceField { view, .. } | Self::Wait { view, .. }
-            | Self::Ask { view, .. } | Self::Finish { view } | Self::Stop { view, .. } => *view,
-        }
-    }
-    /// §3.1 wire form of the write verbs (the only ones sent to `driver/act`).
-    fn act_json(&self) -> Option<Value> {
-        Some(match self {
-            Self::Click { view, target } => json!({"verb":"click","view":view,"ref":target}),
-            Self::Scroll { view, target, down, steps } => json!({"verb":"scroll","view":view,
-                "ref":target,"direction":if *down {"down"} else {"up"},"steps":steps}),
-            Self::ReplaceField { view, target, value } => json!({"verb":"replace_field",
-                "view":view,"ref":target,"value":value}),
-            _ => return None,
-        })
-    }
+fn find_element<'a>(o: &'a Observation, target: &str) -> Option<&'a apex_core::computer_live::Element> {
+    o.elements.iter().find(|e| e.element_ref == target)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum ReceiptStatus {
-    Verified,
-    NoVisibleChange,
-    NotChecked,
-    Uncertain,
-    Refused,
-    Stale,
+pub(super) fn has_ref(o: &Observation, target: &str) -> bool {
+    find_element(o, target).is_some()
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct Receipt {
-    pub action_id: String,
-    pub view: u64,
-    pub status: ReceiptStatus,
-    pub effects: u8,
-    pub detail: String,
+pub(super) fn label(o: &Observation, target: &str) -> Option<String> {
+    plain_label(&find_element(o, target)?.label)
 }
 
-impl Receipt {
-    pub(super) fn from_value(v: &Value) -> Option<Self> {
-        let status = match v["status"].as_str()? {
-            "verified" => ReceiptStatus::Verified,
-            "no_visible_change" => ReceiptStatus::NoVisibleChange,
-            "not_checked" => ReceiptStatus::NotChecked,
-            "uncertain" => ReceiptStatus::Uncertain,
-            "refused" => ReceiptStatus::Refused,
-            "stale" => ReceiptStatus::Stale,
-            _ => return None,
-        };
-        let effects = u8::try_from(v["effects"].as_u64()?).ok().filter(|e| *e <= 1)?;
-        Some(Self {
-            action_id: v["action_id"].as_str()?.into(),
-            view: v["view"].as_u64()?,
-            status,
-            effects,
-            detail: v["detail"].as_str()?.chars().take(48).collect(),
-        })
-    }
+/// §3.1 wire form of the write verbs (the only ones sent to `driver/act`).
+fn act_json(p: &Proposal) -> Option<Value> {
+    let view = p.view;
+    Some(match &p.verb {
+        Verb::Click { target } => json!({"verb":"click","view":view,"ref":target}),
+        Verb::Scroll { target, direction, steps } => json!({"verb":"scroll","view":view,"ref":target,
+            "direction":match direction { Direction::Up => "up", Direction::Down => "down" },"steps":steps}),
+        Verb::ReplaceField { target, value } => json!({"verb":"replace_field","view":view,"ref":target,"value":value}),
+        _ => return None,
+    })
 }
-
-/// The §3.2 projection as the helper sent it. Only what the host needs.
-#[derive(Clone, Debug)]
-pub(super) struct Observation(pub Value);
-
-impl Observation {
-    pub(super) fn from_value(v: Value, view: u64) -> Option<Self> {
-        (v["view"].as_u64()? == view && v["elements"].is_array()).then_some(Self(v))
-    }
-    pub(super) fn withheld(&self) -> Option<&str> {
-        self.0["withheld"].as_str()
-    }
-    fn element(&self, target: &str) -> Option<&Value> {
-        self.0["elements"].as_array()?.iter().find(|e| e["ref"] == target)
-    }
-    pub(super) fn has_ref(&self, target: &str) -> bool {
-        self.element(target).is_some()
-    }
-    pub(super) fn label(&self, target: &str) -> Option<String> {
-        plain_label(self.element(target)?["label"].as_str()?)
-    }
-}
-
-/// Lowercase hex SHA-256 of the four fields joined by `\n`, first 32 chars.
-pub(super) fn profile_id(provider_id: &str, origin: &str, route: &str, model: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest([provider_id, origin, route, model].join("\n"));
-    digest.iter().map(|b| format!("{b:02x}")).collect::<String>()[..32].to_string()
-}
-
-// ───────────────────────── SWARM-STUB(r2): live_decision / live_qualify ─────
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Route {
-    ChatCompletions,
-    Responses,
-}
-#[derive(Clone, Debug)]
-#[allow(dead_code)] // SWARM-STUB: constructed/read by r1/r2's real code
-pub(super) struct DecisionConfig {
-    pub base_url: String,
-    pub route: Route,
-    pub model: String,
-    pub key_name: Option<String>,
-}
-#[allow(dead_code)] // SWARM-STUB: constructed/read by r1/r2's real code
-pub(super) struct DecisionRequest {
-    pub goal: String,
-    pub intent_revision: u64,
-    pub last_receipt: Option<Receipt>,
-    pub observation: Observation,
-    pub allow_image: bool,
-}
-pub(super) struct Decision {
-    pub proposal: Proposal,
-}
-#[derive(Debug)]
-#[allow(dead_code)] // SWARM-STUB: constructed/read by r1/r2's real code
-pub(super) enum DecisionError {
-    Proposal,
-    NoKey,
-    Timeout,
-    Http(u16),
-    Transport,
-    Cancelled,
-}
-#[derive(Clone, Debug, serde::Deserialize)]
-pub(super) struct QualRecord {
-    pub provider_id: String,
-    pub origin: String,
-    pub route: String,
-    pub model: String,
-    pub level: String,
-    pub base_url: String,
-}
-/// Missing or malformed ⇒ empty. Accepts a bare array or `{"records":[…]}`.
-pub(super) fn load_records(path: &std::path::Path) -> Vec<QualRecord> {
-    let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
-    let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else { return Vec::new() };
-    let list = if doc.is_array() { doc } else { doc["records"].clone() };
-    serde_json::from_value(list).unwrap_or_default()
-}
-/// The production decider until r2's adapter is merged: never touches the network.
-async fn adapter_decide(
-    _config: &DecisionConfig,
-    _request: DecisionRequest,
-    _cancel: watch::Receiver<bool>,
-) -> Result<Decision, DecisionError> {
-    Err(DecisionError::Transport)
-}
-
-// ───────────────────────── SWARM-STUB(r4): capabilities ─────────────────────
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub(crate) struct Capabilities {
-    pub decide: bool,
-    pub supervised: bool,
-    pub voice_local: bool,
-    pub voice_cloud: bool,
-}
-pub(crate) fn caps_current(data: &std::path::Path) -> Capabilities {
-    let doc = crate::authority_file::read(&data.join("driver-capabilities.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    let flag = |k: &str| doc.as_ref().is_some_and(|d| d[k] == true);
-    let decide = flag("decide");
-    Capabilities {
-        decide,
-        supervised: decide && flag("supervised"),
-        voice_local: flag("voice_local"),
-        voice_cloud: flag("voice_cloud"),
-    }
-}
-pub(crate) fn caps_clear_all(data: &std::path::Path) -> bool {
-    crate::authority_file::write(
-        &data.join("driver-capabilities.json"),
-        json!({"decide":false,"supervised":false,"voice_local":false,"voice_cloud":false})
-            .to_string()
-            .as_bytes(),
-    )
-    .is_ok()
-}
-pub(crate) fn caps_set(data: &std::path::Path, name: &str, on: bool) -> bool {
-    if !matches!(name, "decide" | "supervised" | "voice_local" | "voice_cloud") {
-        return false;
-    }
-    let path = data.join("driver-capabilities.json");
-    let mut doc = crate::authority_file::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    doc[name] = json!(on);
-    for key in ["decide", "supervised", "voice_local", "voice_cloud"] {
-        let flag = doc[key] == true;
-        doc[key] = json!(flag);
-    }
-    crate::authority_file::write(&path, doc.to_string().as_bytes()).is_ok()
-}
-pub(super) struct Minted {
-    pub token: String,
-    pub expires_at: u64,
-    pub model: String,
-}
-async fn mint(_route: &str) -> Result<Minted, &'static str> {
-    Err("unavailable")
-}
-// ──────────────────────────────────────────────────────────────────────────
 
 pub(super) type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -304,12 +121,12 @@ impl Deps {
         let profile_dir = data;
         Self {
             decider: Arc::new(AdapterDecider),
-            caps: Arc::new(move || caps_current(&caps_dir)),
+            caps: Arc::new(move || super::capabilities::current(&caps_dir)),
             profile: Arc::new(move |id| {
                 let id = id?;
                 resolve_profile(&load_records(&profile_dir.join("driver-qualifications.json")), id)
             }),
-            mint: Arc::new(|route| Box::pin(async move { mint(&route).await })),
+            mint: Arc::new(|route| Box::pin(async move { voice_token::mint(&route).await })),
         }
     }
 }
@@ -320,6 +137,11 @@ pub(super) fn resolve_profile(records: &[QualRecord], id: &str) -> Option<(Decis
     let record = records
         .iter()
         .find(|r| profile_id(&r.provider_id, &r.origin, &r.route, &r.model) == id)?;
+    // A record qualified against another adapter/schema version says nothing
+    // about this prompt and tool schema.
+    if record.adapter_version != ADAPTER_VERSION || record.schema_version != SCHEMA_VERSION {
+        return None;
+    }
     let level = match record.level.as_str() {
         "preview" => Level::Preview,
         "supervised" => Level::Supervised,
@@ -346,6 +168,7 @@ pub(super) fn list_profiles(path: &std::path::Path) -> Vec<Value> {
     load_records(path)
         .iter()
         .filter(|r| matches!(r.level.as_str(), "preview" | "supervised"))
+        .filter(|r| r.adapter_version == ADAPTER_VERSION && r.schema_version == SCHEMA_VERSION)
         .map(|r| json!({"id":profile_id(&r.provider_id,&r.origin,&r.route,&r.model),
                         "name":r.model,"level":r.level}))
         .collect()
@@ -398,20 +221,20 @@ impl Run {
 fn error_sentence(error: &DecisionError) -> Option<&'static str> {
     Some(match error {
         DecisionError::Cancelled => return None,
-        DecisionError::Proposal => "I couldn't make sense of that answer — please try again",
+        DecisionError::Proposal(_) => "I couldn't make sense of that answer — please try again",
         DecisionError::NoKey => "No key is saved for this model yet",
         DecisionError::Timeout => "The model took too long to answer",
         DecisionError::Http(_) | DecisionError::Transport => "I couldn't reach the model",
     })
 }
 
-fn withheld_sentence(reason: &str) -> &'static str {
+fn withheld_sentence(reason: Withheld) -> &'static str {
     match reason {
-        "modal_inserted" => "Something popped up over that window, so I stopped",
-        "capture_unavailable" => "I can't see that window right now",
-        "target_gone" => "That window went away",
-        "occluded" => "Something is covering that window",
-        _ => "The window changed while I was looking",
+        Withheld::ModalInserted => "Something popped up over that window, so I stopped",
+        Withheld::CaptureUnavailable => "I can't see that window right now",
+        Withheld::TargetGone => "That window went away",
+        Withheld::Occluded => "Something is covering that window",
+        Withheld::Incoherent => "The window changed while I was looking",
     }
 }
 
@@ -466,10 +289,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         };
         let observed = run.rpc.observe(view, ALLOW_IMAGE).await;
         run.alive(gen)?;
-        let Some(observation) = observed.ok().and_then(|v| Observation::from_value(v, view)) else {
+        let Some(observation) = observed.ok().and_then(|v| parse_observation(v, view)) else {
             return run.end(gen, "warn", "I lost sight of the window");
         };
-        if let Some(reason) = observation.withheld() {
+        if let Some(reason) = observation.withheld {
             return run.end(gen, "warn", withheld_sentence(reason));
         }
 
@@ -498,54 +321,54 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 }
             }
         };
-        if proposal.view() != view {
+        if proposal.view != view {
             return run.end(gen, "warn", "The screen changed before I could act");
         }
 
-        let (sentence, ask, value) = match &proposal {
-            Proposal::Inspect { .. } => continue,
-            Proposal::Wait { seconds, .. } => {
+        let (sentence, ask, value) = match &proposal.verb {
+            Verb::Inspect { .. } => continue,
+            Verb::Wait { seconds, .. } => {
                 tokio::time::sleep(Duration::from_secs(u64::from(*seconds).clamp(1, 10))).await;
                 run.alive(gen)?;
                 continue;
             }
-            Proposal::Point { target, .. } => {
-                let text = match target.as_deref().and_then(|t| observation.label(t)) {
+            Verb::Point { target } => {
+                let text = match (match target { Target::Ref(t) => Some(t.as_str()), _ => None }).and_then(|t| label(&observation, t)) {
                     Some(label) => format!("Pointing at “{label}”"),
                     None => "Pointing at it on your screen".to_string(),
                 };
                 return run.end(gen, "status", &text);
             }
-            Proposal::Ask { reason, .. } => {
-                let text = match reason.as_str() {
-                    "ambiguous_target" => "I found more than one match — which one do you mean?",
-                    "target_missing" => "I can't see what you're after — can you point me to it?",
-                    "needs_value" => "What should I type?",
-                    _ => "I need a little more from you",
+            Verb::Ask { reason, .. } => {
+                let text = match reason {
+                    AskReason::AmbiguousTarget => "I found more than one match — which one do you mean?",
+                    AskReason::TargetMissing => "I can't see what you're after — can you point me to it?",
+                    AskReason::NeedsValue => "What should I type?",
+                    AskReason::Other => "I need a little more from you",
                 };
                 return run.end(gen, "steer", text);
             }
-            Proposal::Finish { .. } => return run.end(gen, "status", "All done"),
-            Proposal::Stop { reason, .. } => {
-                let text = match reason.as_str() {
-                    "goal_impossible" => "I don't think that can be done here",
-                    "unsafe" => "I stopped because that didn't look safe",
-                    "user_requested" => "Stopped",
-                    _ => "I stopped here",
+            Verb::Finish { .. } => return run.end(gen, "status", "All done"),
+            Verb::Stop { reason } => {
+                let text = match reason {
+                    StopReason::GoalImpossible => "I don't think that can be done here",
+                    StopReason::Unsafe => "I stopped because that didn't look safe",
+                    StopReason::UserRequested => "Stopped",
+                    StopReason::Other => "I stopped here",
                 };
                 return run.end(gen, "status", text);
             }
-            Proposal::Click { target, .. } => {
-                let who = observation.label(target);
+            Verb::Click { target } => {
+                let who = label(&observation, target);
                 let ask = who.as_ref().map_or("Click that?".into(), |l| format!("Click “{l}”?"));
                 let doing = who.map_or("Clicking that".into(), |l| format!("Clicking “{l}”"));
                 (doing, ask, None)
             }
-            Proposal::Scroll { down, .. } => {
-                let way = if *down { "down" } else { "up" };
+            Verb::Scroll { direction, .. } => {
+                let way = if *direction == Direction::Down { "down" } else { "up" };
                 (format!("Scrolling the list {way}"), format!("Scroll {way}?"), None)
             }
-            Proposal::ReplaceField { value, .. } => {
+            Verb::ReplaceField { value, .. } => {
                 let literal = handles.get(value).filter(|v| {
                     !v.contains(['\n', '\r']) && v.encode_utf16().count() <= 512
                 });
@@ -557,15 +380,15 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         };
 
         // Write verbs only. Preview level (or supervised switched off) never acts.
-        let target = match &proposal {
-            Proposal::Click { target, .. } | Proposal::Scroll { target, .. } | Proposal::ReplaceField { target, .. } => target,
+        let target = match &proposal.verb {
+            Verb::Click { target } | Verb::Scroll { target, .. } | Verb::ReplaceField { target, .. } => target,
             _ => return None,
         };
         let supervised = (run.deps.caps)().supervised && level == Level::Supervised;
         if !supervised {
             return run.end(gen, "warn", "I can show you where, but clicking needs supervised mode");
         }
-        if !observation.has_ref(target) {
+        if !has_ref(&observation, target) {
             return run.end(gen, "warn", "I couldn't find that on screen");
         }
         if !run.core.lock().unwrap().budget_left() {
@@ -670,9 +493,11 @@ async fn confirm_and_act(
     }
     let binding = json!({"owner":{"kind":"driver_session","session":session},
         "planning_generation":gen,"intent_revision":rev,"view":view,"action_id":action_id});
-    let result = run.rpc.act(binding, proposal.act_json()?, value).await;
+    let result = run.rpc.act(binding, act_json(proposal)?, value).await;
     let receipt = match &result {
-        Ok(v) => Receipt::from_value(v).filter(|r| r.action_id == action_id && r.view == view),
+        Ok(v) => serde_json::from_value::<Receipt>(v.clone())
+            .ok()
+            .filter(|r| r.action_id == action_id && r.view == view && r.effects <= 1),
         _ => None,
     };
     {

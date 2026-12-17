@@ -124,7 +124,7 @@ impl LiveSessionCoordinator {
         .is_ok();
         // Turning the driver off or pulling the emergency cord also withdraws
         // every capability (model decisions, supervised acts, voice).
-        let caps_saved = enable || decision::caps_clear_all(&self.data);
+        let caps_saved = enable || capabilities::clear_all(&self.data);
         if !saved || !ucu_saved || !caps_saved {
             return "save_failed";
         }
@@ -144,7 +144,7 @@ impl LiveSessionCoordinator {
 
     fn set_capability(&self, name: &str, on: bool) -> &'static str {
         let _writer = self.writer.lock().unwrap();
-        if decision::caps_set(&self.data, name, on) {
+        if capabilities::set(&self.data, name, on) {
             if on { "enabled" } else { "disabled" }
         } else {
             "save_failed"
@@ -326,14 +326,43 @@ impl Ctx {
     }
 }
 
+/// Closes both sockets synchronously when `run` ends *or is cancelled*
+/// (revocation drops the future). Aborting the socket-owning tasks only
+/// schedules their drop, so a blocking caller could still see an open peer;
+/// `shutdown(Both)` on a dup'd fd reaches the peer immediately.
+struct Closer {
+    rpc: Arc<DriverRpc>,
+    reader: tokio::task::AbortHandle,
+    sockets: [std::os::unix::net::UnixStream; 2],
+}
+
+impl Closer {
+    fn new(app: std::os::fd::OwnedFd, helper: std::os::fd::OwnedFd, rpc: Arc<DriverRpc>, reader: tokio::task::AbortHandle) -> Self {
+        Self { rpc, reader, sockets: [app.into(), helper.into()] }
+    }
+}
+
+impl Drop for Closer {
+    fn drop(&mut self) {
+        self.rpc.shutdown();
+        self.reader.abort();
+        for socket in &self.sockets {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
     // Any malformed helper line, EOF or error ends the reservation. Dropping
     // either side never reconnects or retries a command.
     if !helper.buffer().is_empty() || !app.buffer().is_empty() {
         return None;
     }
-    let (read_half, mut write_half) = app.into_inner().into_split();
-    let (rpc, mut notes) = DriverRpc::start(helper.into_inner(), &state.session);
+    use std::os::fd::AsFd;
+    let (app, helper) = (app.into_inner(), helper.into_inner());
+    let (app_fd, helper_fd) = (app.as_fd().try_clone_to_owned().ok()?, helper.as_fd().try_clone_to_owned().ok()?);
+    let (read_half, mut write_half) = app.into_split();
+    let (rpc, mut notes) = DriverRpc::start(helper, &state.session);
     let rpc = Arc::new(rpc);
     let (out, mut lines) = mpsc::unbounded_channel::<Value>();
     let (commands_tx, mut commands) = mpsc::unbounded_channel::<Option<Command>>();
@@ -348,6 +377,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
             }
         }
     });
+    let _closer = Closer::new(app_fd, helper_fd, rpc.clone(), reader.abort_handle());
     let (target_tx, target_rx) = watch::channel(None::<bool>);
     let target_tx = Arc::new(target_tx);
     let deps = state.deps.clone();

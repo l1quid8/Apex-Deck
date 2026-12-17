@@ -1,6 +1,5 @@
 //! Protected runtime capabilities for the live driver (spec §3.6). Missing,
 //! malformed or unknown ⇒ everything off. `supervised` never holds without `decide`.
-#![allow(dead_code)]
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
