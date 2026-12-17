@@ -1,5 +1,6 @@
 import type { Signal } from "./attention";
 import type { PaneStatus, ParticipantBackend, RoomEvent, ThreadStatus } from "./types";
+import { currentActivityLabel, type TurnSteps } from "./workSteps.ts";
 
 /** "Opus", "Opus and Codex", "Opus, Codex and Gemini". */
 export function joinNames(names: string[]): string {
@@ -89,9 +90,9 @@ export function heardFrom(event: RoomEvent): string | null {
 }
 
 /** What a bot is doing now: its latest step while it uses a tool, else Thinking or Writing. A step saying it waits for approval is over once that is answered. */
-export function doingNow(turn: { phase: "thinking" | "tool" | "writing"; steps: readonly string[] }): string {
-  const step = turn.steps[turn.steps.length - 1];
-  if (turn.phase === "tool" && step && !step.startsWith("Waiting for approval: ")) return step;
+export function doingNow(turn: { phase: "thinking" | "tool" | "writing"; steps: readonly string[]; work?: TurnSteps }): string {
+  const active = currentActivityLabel(turn.work, turn.steps, turn.phase);
+  if (active) return active;
   return turn.phase === "tool" ? "Working" : turn.phase === "writing" ? "Writing" : "Thinking";
 }
 

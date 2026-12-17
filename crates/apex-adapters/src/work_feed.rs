@@ -11,7 +11,7 @@ use apex_core::work_steps::{
 };
 use serde_json::Value;
 
-use crate::step_labels::{codex_label, folder_note, split_cd, unwrap_shell};
+use crate::step_labels::{codex_label, folder_note, plain_command_summary, split_cd, unwrap_shell};
 
 /// Longest step label, in characters, counting the closing "…".
 const MAX_LABEL: usize = 120;
@@ -144,8 +144,8 @@ pub(crate) fn antigravity_todos(params: &Value) -> Option<Vec<TodoItem>> {
     }).collect()
 }
 
-pub(crate) fn antigravity_tool(key: &str, label: &str) -> WorkStep {
-    running(key, None, StepKind::Tool, label, "")
+pub(crate) fn antigravity_tool(key: &str, kind: StepKind, label: &str, detail: &str) -> WorkStep {
+    running(key, None, kind, label, detail)
 }
 
 /// The list tool returns a status by child conversation ID, after the header.
@@ -194,11 +194,16 @@ pub(crate) fn claude_step(
         "Bash" => {
             let command = field("command").unwrap_or("");
             let (dir, rest) = split_cd(command);
-            let label = match first_line(rest) {
-                "" => "Bash",
-                line => line,
+            let described = field("description")
+                .or_else(|| field("explanation"))
+                .map(first_line)
+                .filter(|s| !s.is_empty());
+            let label = match described {
+                Some(desc) => desc.to_string(),
+                None if first_line(rest).is_empty() => "Running a command".to_string(),
+                None => plain_command_summary(rest),
             };
-            let mut step = running(id, parent, StepKind::Command, label, command);
+            let mut step = running(id, parent, StepKind::Command, &label, command);
             step.folder = dir.and_then(|d| folder_note(d, cwd));
             step
         }
@@ -616,11 +621,16 @@ pub(crate) fn muse_step(item: &Value, cwd: Option<&str>) -> Option<WorkStep> {
         "bash" | "shell" => {
             let command = arg("command").unwrap_or("");
             let (dir, rest) = split_cd(command);
-            let label = match first_line(rest) {
-                "" => "Bash",
-                line => line,
+            let described = arg("description")
+                .or_else(|| arg("summary"))
+                .map(first_line)
+                .filter(|s| !s.is_empty());
+            let label = match described {
+                Some(desc) => desc.to_string(),
+                None if first_line(rest).is_empty() => "Running a command".to_string(),
+                None => plain_command_summary(rest),
             };
-            let mut step = running(key, None, StepKind::Command, label, command);
+            let mut step = running(key, None, StepKind::Command, &label, command);
             step.folder = dir.and_then(|d| folder_note(d, cwd));
             Some(step)
         }

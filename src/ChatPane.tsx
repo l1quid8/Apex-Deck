@@ -119,7 +119,7 @@ import { DiffPanel } from "./DiffPanel";
 import { ChangedFilesStrip } from "./ChangedFilesStrip";
 import { GitChangesMenu, type GitMenuRequest } from "./GitChangesMenu";
 import { MAX_STEPS_SHOWN, SavedSteps, WorkSteps, InterruptedSteps } from "./WorkSteps.tsx";
-import { applyStepEvent, createStepsIndexLoader, dropStepsFrom, emptyTurnSteps, restoreTurnSteps, readReplySteps, savedEntry, type TurnSteps } from "./workSteps.ts";
+import { applyStepEvent, createStepsIndexLoader, currentActivityLabel, dropStepsFrom, emptyTurnSteps, restoreTurnSteps, readReplySteps, savedEntry, type TurnSteps } from "./workSteps.ts";
 import { applyProgressEvent, restoreProgress, type TurnProgress as TurnProgressMap } from "./turnProgress.ts";
 import { turnFilesFor } from "./turnChanges";
 import { nextReviewNumber, reviewDraft, reviewFileNames, reviewPatch, reviewPatches, reviewerRows } from "./review";
@@ -143,7 +143,7 @@ import { mediaKind, priceLabel } from "./media";
 import { mediaSendsFor, missingPicture, priceSend, sourceKey } from "./mediaPrice";
 import { ModelMetricPills } from "./ModelMetricPills";
 import { METRICS_CAPABILITY, metricsRequest } from "./modelMetrics.ts";
-import { botGroups, reasoningLevels } from "./phoneRules";
+import { botGroups, reasoningLevels, toolLine } from "./phoneRules";
 import { AttachedMedia } from "./AttachedImages";
 import type { MediaRead } from "./media/useMediaUrl";
 import { LinkedMedia } from "./media/LinkedMedia";
@@ -1316,7 +1316,8 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
             const turn = w[event.id];
             if (!turn) return w;
             const work = applyStepEvent(turn.work, event);
-            return work === turn.work ? w : { ...w, [event.id]: { ...turn, work } };
+            const phase = event.type === "work_step" && event.step.status === "running" ? "tool" : turn.phase;
+            return work === turn.work && phase === turn.phase ? w : { ...w, [event.id]: { ...turn, work, phase } };
           });
           break;
         case "approval_requested":
@@ -4361,6 +4362,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           const config = configOf(id);
           const quiet = turn && !asks[id]?.length && config && isCommandLine(config.backend) ? quietLine(heard.current.get(id) ?? turn.startedAt, now) : null;
           const curating = isCurating(steps);
+          const liveActivity = turn ? currentActivityLabel(turn.work, steps, turn.phase) : null;
           return (
             <div key={`d${id}`} className="bot-row">
               <Avatar seed={appearance(id).seed} color={color(id)} working={!asks[id]?.length} levels={levelsFor(id)} refills={refillsFor(id)} />
@@ -4404,7 +4406,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                     <i />
                     <i />
                   </span>
-                  <span>{asks[id]?.length ? "Waiting for you" : quiet ?? (curating ? CURATE_WORKING : planOn ? "Planning" : phaseLabel(turn?.phase))}</span>
+                  <span className="working-status">{asks[id]?.length ? "Waiting for you" : quiet ?? (curating ? CURATE_WORKING : liveActivity ? toolLine(liveActivity) : planOn ? "Planning" : phaseLabel(turn?.phase))}</span>
                   {turn && !quiet && <span className="working-time">{elapsed(now - turn.startedAt)}</span>}
                   {turn && <button type="button" className="bubble-stop" aria-label={`Stop ${agentName(id)}`} title={chargeWarning([id]) ? `Stop ${agentName(id)}. ${chargeWarning([id])}` : `Stop ${agentName(id)}`} onClick={() => stopBots(id)}><StopSquare /> Stop</button>}
                 </div>

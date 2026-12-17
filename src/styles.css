@@ -1355,8 +1355,9 @@ html[data-platform="windows"] .titlebar {
 .work-steps-timeline { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .work-steps-timeline-text { font-family: var(--deck-font-reading, system-ui, sans-serif); min-width: 0; overflow-wrap: anywhere; }
 .work-steps-activity { min-width: 0; }
-.work-steps-activity > summary { cursor: pointer; color: var(--muted); font-size: 12px; }
-.work-steps-activity[open] > summary { color: var(--text); }
+.work-steps-activity > summary { cursor: pointer; color: var(--muted); font-family: var(--deck-font-reading, system-ui, sans-serif); font-size: 12px; }
+.work-steps-activity-live > summary, .work-steps-activity[open] > summary { color: var(--text); }
+.work-steps-activity > summary .work-steps-spinner { margin-left: 8px; vertical-align: middle; }
 .work-steps-activity > summary:focus-visible, .work-steps-interrupted > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .work-steps-interrupted { color: var(--muted); margin: 10px 0; font-size: 13px; overflow-wrap: anywhere; }
 .work-steps-interrupted > summary { cursor: pointer; padding: 8px 0; }
@@ -1385,7 +1386,13 @@ html[data-platform="windows"] .titlebar {
   padding-top: 0;
   margin-top: 0;
 }
+.working-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .working-time {
+  flex: none;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }

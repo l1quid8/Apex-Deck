@@ -1010,7 +1010,7 @@ async fn codex_app_server_streams_the_reply_in_pieces_and_declines_when_nobody_c
     assert_eq!(text, "Two files here.");
     assert_eq!(reply.text, "Two files here. effort=high refused=yes");
     assert_eq!((reply.input_tokens, reply.output_tokens), (Some(50), Some(6)));
-    assert_eq!(activity, ["Checking MCP tool approval policies", "Running: ls -la", "Waiting for approval: Run a command"]);
+    assert_eq!(activity, ["Checking MCP tool approval policies", "Listing files", "Waiting for approval: Run a command"]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -2656,7 +2656,7 @@ async fn stop_ends_a_command_an_api_bot_is_running() {
         worker
             .respond_with_approvals(request("run it"), &move |update| {
                 if let apex_core::Progress::Activity(text) = update {
-                    if text.starts_with("Running") {
+                    if text == "Waiting" {
                         seen.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                 }

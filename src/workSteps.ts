@@ -77,6 +77,33 @@ export function stepsCountLabel(count: number): string {
   return `${count} ${count === 1 ? "step" : "steps"}`;
 }
 
+/** The plain-English label of what a live turn is actively doing right now, if any. */
+export function currentActivityLabel(
+  turn: TurnSteps | undefined,
+  steps: readonly string[],
+  phase: "thinking" | "tool" | "writing" | undefined,
+): string | null {
+  if (phase === "writing") return null;
+  if (turn && turn.steps.length > 0) {
+    const nodes = stepTree(turn.steps);
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const node = nodes[i];
+      if (node.step.status !== "running") continue;
+      if (node.step.kind === "helper") {
+        const runningChild = [...node.children].reverse().find((child) => child.step.status === "running");
+        if (runningChild?.step.label) return `${node.step.label}: ${runningChild.step.label}`;
+      }
+      if (node.step.label) return node.step.label;
+    }
+    if (turn.structured) return null;
+  }
+  if (phase === "tool") {
+    const latest = steps[steps.length - 1]?.trim();
+    if (latest && latest !== "Thinking" && !latest.startsWith("Waiting for approval: ")) return latest;
+  }
+  return null;
+}
+
 /**
  * An older daemon rejects `room_steps` as an unknown command. Same test as
  * answerStore uses for answers_load: callers catch the rejection and check this.

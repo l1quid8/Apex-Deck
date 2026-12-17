@@ -894,7 +894,10 @@ impl EventReader {
             "Read" => path().map(|p| format!("Reading {p}")),
             "Edit" | "MultiEdit" | "NotebookEdit" => path().map(|p| format!("Editing {p}")),
             "Write" => path().map(|p| format!("Writing {p}")),
-            "Bash" => field("command").map(|c| format!("Running: {}", one_line(c))),
+            "Bash" => field("description")
+                .or_else(|| field("explanation"))
+                .map(one_line)
+                .or_else(|| field("command").map(crate::step_labels::plain_command_summary)),
             "Grep" => field("pattern").map(|p| format!("Searching for {p}")),
             "list_dir" if grok => field("target_directory").map(|p| format!("Listing {}", self.short_path(p))),
             "Glob" => field("pattern").map(|p| format!("Looking for files matching {p}")),
@@ -1023,7 +1026,7 @@ impl EventReader {
             }
             ("item.started", Some("command_execution")) => {
                 if let Some(command) = item["command"].as_str() {
-                    self.doing(format!("Running: {}", one_line(command)), steps);
+                    self.doing(crate::step_labels::plain_command_summary(command), steps);
                 }
             }
             // Reported when the edit starts, when it lands, or both; the
@@ -1130,7 +1133,8 @@ impl EventReader {
             Some("item/started") => match kind {
                 Some("commandExecution") => {
                     if let Some(command) = item["command"].as_str() {
-                        self.doing(format!("Running: {}", one_line(command)), steps);
+                        let (_, label) = crate::step_labels::codex_label(command, &item["commandActions"], &one_line);
+                        self.doing(label, steps);
                     }
                 }
                 Some("fileChange") => {
@@ -1505,10 +1509,11 @@ impl EventReader {
         }
         let Some(key) = antigravity_step_key(step) else { return };
         let label = self.antigravity_activity(name, params);
+        let (kind, detail) = self.antigravity_step_meta(name, params);
         match state {
             Some("ACTIVE") => {
                 self.doing(label.clone(), steps);
-                self.work_step(work_feed::antigravity_tool(&key, &label), steps);
+                self.work_step(work_feed::antigravity_tool(&key, kind, &label, &detail), steps);
                 let changes = self.antigravity_changes(name, params);
                 if !changes.is_empty() {
                     self.edits.insert(key, changes);
@@ -1525,7 +1530,7 @@ impl EventReader {
                         }
                     }
                 }
-                let work = self.work.get(&key).cloned().unwrap_or_else(|| work_feed::antigravity_tool(&key, &label));
+                let work = self.work.get(&key).cloned().unwrap_or_else(|| work_feed::antigravity_tool(&key, kind, &label, &detail));
                 let duration_ms = step["duration_seconds"].as_f64()
                     .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
                     .map(|seconds| (seconds * 1000.0).round() as u64);
@@ -1585,7 +1590,10 @@ impl EventReader {
             "view_file" | "read_file" => path().map(|p| format!("Reading {p}")),
             "replace_file_content" | "multi_replace_file_content" | "sed_file" | "edit_file" => path().map(|p| format!("Editing {p}")),
             "write_to_file" | "write_file" => path().map(|p| format!("Writing {p}")),
-            "run_command" => field("CommandLine").map(|c| format!("Running: {}", one_line(c))),
+            "run_command" => field("toolSummary")
+                .or_else(|| field("description"))
+                .map(one_line)
+                .or_else(|| field("CommandLine").map(crate::step_labels::plain_command_summary)),
             "grep_search" => field("query").map(|q| format!("Searching for {q}")),
             "find_by_name" => field("pattern").map(|p| format!("Looking for files matching {p}")),
             "search_web" => field("query").map(|q| format!("Searching the web for {q}")),
@@ -1594,6 +1602,21 @@ impl EventReader {
             _ => None,
         };
         line.unwrap_or_else(|| format!("Using {tool}"))
+    }
+
+    fn antigravity_step_meta(&self, tool: &str, params: &Value) -> (StepKind, String) {
+        let field = |key: &str| params[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let path = field("AbsolutePath").or_else(|| field("TargetFile")).or_else(|| field("Path")).or_else(|| field("path")).unwrap_or("");
+        match tool {
+            "view_file" | "read_file" => (StepKind::Read, path.to_string()),
+            "replace_file_content" | "multi_replace_file_content" | "sed_file" | "edit_file" | "write_to_file" | "write_file" => (StepKind::Edit, path.to_string()),
+            "run_command" => (StepKind::Command, field("CommandLine").unwrap_or("").to_string()),
+            "grep_search" => (StepKind::Search, field("query").unwrap_or("").to_string()),
+            "find_by_name" => (StepKind::Search, field("pattern").unwrap_or("").to_string()),
+            "search_web" => (StepKind::Web, field("query").unwrap_or("").to_string()),
+            "read_url_content" => (StepKind::Web, field("Url").unwrap_or("").to_string()),
+            _ => (StepKind::Tool, String::new()),
+        }
     }
 
     fn antigravity_changes(&self, tool: &str, params: &Value) -> Vec<FileChange> {
@@ -1960,7 +1983,7 @@ mod tests {
 "#;
         let (steps, outcome) = read(OutputFormat::ClaudeStream, &[stream]);
         assert_eq!(text(&steps), "Let me look.\n\nTwo files.");
-        assert_eq!(activity(&steps), ["Running: ls -la"]);
+        assert_eq!(activity(&steps), ["Listing files"]);
         // The reply kept in the conversation is the answer, not the lead-in.
         assert_eq!(outcome.text, "Two files.");
     }
@@ -2013,7 +2036,7 @@ mod tests {
         assert_eq!(text(&steps), "I'll check the tests.\n\nAll tests pass.");
         assert_eq!(
             activity(&steps),
-            ["Running: bash -lc 'cargo test'", "Editing src/lib.rs"]
+            ["Running Rust tests", "Editing src/lib.rs"]
         );
         assert_eq!(changes(&steps), [("src/lib.rs", 0, 0)]);
         assert_eq!(
@@ -2077,7 +2100,7 @@ mod tests {
         assert_eq!(text(&steps), "I'll check the tests.\n\nAll pass.");
         assert_eq!(
             activity(&steps),
-            ["Thinking", "Running: cargo test", "Editing src/lib.rs"]
+            ["Thinking", "Running Rust tests", "Editing src/lib.rs"]
         );
         assert_eq!(changes(&steps), [("src/lib.rs", 0, 0)]);
         assert_eq!(
@@ -2793,7 +2816,7 @@ mod tests {
     fn claude_fixture_steps_have_output_and_clean_labels() {
         let all = work(&claude_steps(CLAUDE_FIXTURE, "/tmp/probe1"));
         let ls = step(&all, "toolu_01EwDEgK7zs3Eu6JrA2YNM3M");
-        assert_eq!((ls.kind, ls.label.as_str(), ls.folder.as_deref()), (StepKind::Command, "ls", None));
+        assert_eq!((ls.kind, ls.label.as_str(), ls.folder.as_deref()), (StepKind::Command, "List files in /tmp/probe1", None));
         assert_eq!(ls.detail, "cd /tmp/probe1 && ls");
         assert_eq!(ls.output.as_deref(), Some("a.txt\nh.txt"));
         let read = step(&all, "toolu_01BkEqwZ6MTA15AwLNLeksdR");
@@ -3014,7 +3037,7 @@ mod tests {
         let list = step(&all, "exec-05389622-bbaf-429b-bf1c-32cc7162e089");
         assert_eq!((list.kind, list.label.as_str()), (StepKind::List, "List sub"));
         let both = step(&all, "exec-89ef202e-1e20-4e75-95f0-896d906aba4b");
-        assert_eq!(both.label, "cat /tmp/probe3/a.txt /tmp/probe3/b.txt");
+        assert_eq!(both.label, "Reading files");
         assert_eq!(both.detail, "cat /tmp/probe3/a.txt /tmp/probe3/b.txt");
         // Somewhere else, the folder is noted.
         let mut reader = codex_reader("/work/project");
@@ -3039,8 +3062,9 @@ mod tests {
         let git = step(&all, git);
         assert_eq!(
             (git.kind, git.label.as_str(), git.status, git.exit_code, git.duration_ms),
-            (StepKind::Command, "git status", StepStatus::Done, Some(0), Some(0))
+            (StepKind::Command, "Checking git status", StepStatus::Done, Some(0), Some(0))
         );
+        assert_eq!(git.detail, "git status");
         assert!(git.output.as_deref().unwrap().starts_with("On branch main"));
         // Reasoning is not a step.
         assert!(all.iter().all(|s| s.kind != StepKind::Thinking));
@@ -3068,7 +3092,7 @@ mod tests {
         );
         assert_eq!(all.iter().filter(|s| s.parent.is_some()).count(), 1);
         assert!(!text(&steps).contains("Exact content"));
-        assert!(!activity(&steps).contains(&"Running: /bin/zsh -lc 'cat /tmp/probe3/b.txt'"));
+        assert!(!activity(&steps).contains(&"Read b.txt"));
         assert_eq!(reader.outcome().text, "done");
     }
 
@@ -3172,12 +3196,12 @@ mod tests {
             ("Read a.txt", StepKind::Read, done, None, None, Some("alpha one\nbeta two")),
             ("Edit a.txt", StepKind::Edit, done, None, None, Some("has been updated.")),
             ("Edit c.txt", StepKind::Edit, done, None, None, Some("has been created.")),
-            ("ls -la", StepKind::Command, done, Some("sub"), Some(0), Some("b.txt")),
-            ("ls /nonexistent-dir-xyz", StepKind::Command, failed, None, Some(2), Some("No such file or directory")),
+            ("List files in the sub directory", StepKind::Command, done, Some("sub"), Some(0), Some("b.txt")),
+            ("List a directory that does not exist", StepKind::Command, failed, None, Some(2), Some("No such file or directory")),
             ("Read missing.txt", StepKind::Read, failed, None, None, Some("does not exist")),
             ("Search the web for rust serde_json Value", StepKind::Web, done, None, None, Some("https://docs.rs/serde_json/")),
             ("Fetch https://example.com", StepKind::Web, done, None, None, Some("Example Domain")),
-            ("rm c.txt", StepKind::Command, done, None, Some(0), None),
+            ("Delete the c.txt file", StepKind::Command, done, None, Some(0), None),
         ];
         assert_eq!(all.len(), expected.len());
         for (label, kind, status, folder, exit_code, output) in expected {
@@ -3193,7 +3217,7 @@ mod tests {
         }
         assert_eq!(changes(&steps), [("a.txt", 1, 1), ("c.txt", 1, 0)]);
         assert!(steps.iter().any(|s| matches!(s, Step::Activity(line) if line == "Reading a.txt")));
-        assert!(steps.iter().any(|s| matches!(s, Step::Activity(line) if line == "Running: cd sub && ls -la")));
+        assert!(steps.iter().any(|s| matches!(s, Step::Activity(line) if line == "List files in the sub directory")));
         assert_eq!(reader.outcome().text, "done");
 
         let (claude_steps, _) = read(OutputFormat::ClaudeStream, &[fixture]);
@@ -3208,8 +3232,8 @@ mod tests {
         for (label, status, exit_code, output) in [
             ("Grep zzzqqqnomatch", StepStatus::Done, Some(1), Some("No matches found")),
             ("Edit a.txt", StepStatus::Failed, None, Some("The string to replace was not found in the file")),
-            ("grep zzzqqqnomatch a.txt", StepStatus::Failed, Some(1), None),
-            ("sleep 2 && echo bgdone", StepStatus::Done, None, Some("Background task cfcdc486-42ff-46cb-bb8c-b6ded10f7029 started")),
+            ("Search a.txt for an absent string", StepStatus::Failed, Some(1), None),
+            ("Sleep two seconds then print bgdone", StepStatus::Done, None, Some("Background task cfcdc486-42ff-46cb-bb8c-b6ded10f7029 started")),
             ("get_command_or_subagent_output", StepStatus::Done, Some(0), Some("bgdone")),
         ] {
             let row = rows.iter().find(|row| row.label == label)
@@ -3322,19 +3346,21 @@ mod tests {
         let fixture = include_str!("../tests/fixtures/work_steps/grok_live_two_fg.jsonl");
         let (steps, outcome) = read(OutputFormat::GrokStream, &[fixture]);
         let all = work(&steps);
-        for (helper_label, command) in [
-            ("Count lines in a.txt", "wc -l /tmp/probe-grok/a.txt"),
-            ("List files in sub", "ls sub"),
+        for (helper_label, command, label) in [
+            ("Count lines in a.txt", "wc -l /tmp/probe-grok/a.txt", "Count lines in a.txt"),
+            ("List files in sub", "ls sub", "List files in the sub directory"),
         ] {
-            let helper = all.iter().find(|w| w.label == helper_label).unwrap();
-            let child = all.iter().find(|w| w.label == command).unwrap();
+            let helper = all.iter().find(|w| w.kind == StepKind::Helper && w.label == helper_label).unwrap();
+            let child = all.iter().find(|w| w.detail == command).unwrap();
+            assert_eq!(child.label, label);
             assert_eq!((helper.kind, helper.status), (StepKind::Helper, StepStatus::Done));
             assert_eq!(child.parent.as_ref(), Some(&helper.key));
             assert!(steps.iter().any(|s| matches!(s, Step::Work(w) if w.key == child.key && w.parent.is_none())));
             assert_eq!(child.status, StepStatus::Done);
             assert!(child.output.is_some());
         }
-        let parent_command = all.iter().find(|w| w.label == "cat a.txt").unwrap();
+        let parent_command = all.iter().find(|w| w.detail == "cat a.txt").unwrap();
+        assert_eq!(parent_command.label, "Print contents of a.txt");
         assert_eq!(parent_command.parent, None);
         assert_eq!(outcome.text, "done");
     }
@@ -3543,10 +3569,11 @@ mod tests {
 
     #[test]
     fn long_labels_are_capped_at_120_characters() {
-        let command = "é".repeat(500);
+        let description = "é".repeat(500);
+        let command = "echo hi";
         let stream = format!(
             "{}\n",
-            serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Bash","input":{"command":command}}]}})
+            serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Bash","input":{"command":command,"description":description}}]}})
         );
         let all = work(&claude_steps(&stream, "/w"));
         assert_eq!(all[0].label.chars().count(), 120);
@@ -3555,16 +3582,16 @@ mod tests {
     }
 
     #[test]
-    fn activity_lines_unchanged() {
+    fn activity_lines_describe_commands_in_plain_english() {
         let steps = claude_steps(CLAUDE_FIXTURE, "/tmp/probe1");
         assert_eq!(
             activity(&steps),
             [
-                "Running: cd /tmp/probe1 && ls",
+                "List files in /tmp/probe1",
                 "Reading a.txt",
                 "Using ToolSearch",
-                "Running: grep -rn \"needle\" /tmp/probe1",
-                "Running: cat /tmp/probe1/nonexistent_file",
+                "Search for \"needle\" recursively in /tmp/probe1",
+                "Attempt to read a nonexistent file (expected to fail)",
                 "Using ToolSearch",
                 "Using TaskCreate",
                 "Using TaskUpdate",
@@ -3582,11 +3609,11 @@ mod tests {
         assert_eq!(
             activity(&reader.push(CODEX_FIXTURE)),
             [
-                "Running: /bin/zsh -lc 'cat /tmp/probe3/a.txt /tmp/probe3/b.txt'",
-                "Running: /bin/zsh -lc 'rg \"needle\" /tmp/probe3'",
-                "Running: /bin/zsh -lc 'ls /tmp/probe3/sub'",
-                "Running: /bin/zsh -lc 'git status'",
-                "Running: /bin/zsh -lc 'cat /tmp/probe3/missing.txt'",
+                "Reading files",
+                "Search needle in probe3",
+                "List sub",
+                "Checking git status",
+                "Read missing.txt",
             ]
         );
     }
