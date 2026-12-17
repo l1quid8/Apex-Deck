@@ -6,6 +6,8 @@ final class ActivityTap {
   #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
   var onEscape: (() -> Void)?
   var onTapLoss: (() -> Void)?
+  /// Every non-own event, reduced for Live's takeover rule. Must stay cheap: no AX, no IO.
+  var onHuman: ((LiveHumanEvent) -> Void)?
   #endif
   let latch: Latch
   private let listenersLock = NSLock()
@@ -122,6 +124,7 @@ final class ActivityTap {
             event.flags.intersection([.maskControl, .maskCommand, .maskShift, .maskAlternate]).isEmpty {
             owner.onEscape?()
           }
+          if !own, let hook = owner.onHuman, let human = LiveHumanEvent.from(type, event) { hook(human) }
           #endif
           if !own { owner.outside(type, event) }
         }
@@ -591,4 +594,20 @@ final class Input {
     defer { latch.endAction(id) }
     try press(code: code, flags: CGEventFlags(rawValue: flags), pid: target.app.processIdentifier, mode: mode)
   }
+
+  #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+  /// Live replace_field only (foreground). Posts one Unicode key event pair with the real keyboard;
+  /// callers keep `units` ≤ 16 UTF-16 units. Additive: no existing signature or behaviour changed.
+  func postForegroundText(_ units: [UInt16]) throws {
+    guard !units.isEmpty, units.count <= 16,
+      let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+      let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
+    else { throw Refusal("event_creation_failed") }
+    down.flags = []; up.flags = []
+    down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+    up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+    try postGlobal(down)
+    try postGlobal(up)
+  }
+  #endif
 }
