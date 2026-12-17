@@ -27,6 +27,14 @@ struct IslandShortcut: Equatable, Sendable {
             && !(keyCode == UInt32(kVK_Return) && modifiers == UInt32(cmdKey))
     }
 
+    func conflicts(with symbolicKeys: [[String: Any]]) -> Bool {
+        symbolicKeys.contains { entry in
+            entry[kHISymbolicHotKeyEnabled as String] as? Bool == true &&
+            entry[kHISymbolicHotKeyCode as String] as? UInt32 == keyCode &&
+            entry[kHISymbolicHotKeyModifiers as String] as? UInt32 == modifiers
+        }
+    }
+
     var label: String {
         var text = ""
         if modifiers & UInt32(controlKey) != 0 { text += "⌃" }
@@ -121,16 +129,22 @@ final class ShortcutRegistrar {
         self.action = action
     }
 
-    /// Another app, or macOS itself, holding the shortcut shows up here as `.taken`.
-    /// We never try to change the other app's setting.
+    /// Check macOS preferences separately. Carbon can accept a shared registration
+    /// even when an exclusive owner will receive every press. Other apps' shared
+    /// registrations and event taps are not reliably discoverable.
     func register(_ shortcut: IslandShortcut) -> Result {
         if current == shortcut { return .registered }
         guard shortcut.isUsable else { return .invalid }
+        var keys: Unmanaged<CFArray>?
+        guard CopySymbolicHotKeys(&keys) == noErr,
+              let entries = keys?.takeRetainedValue() as? [[String: Any]] else { return .invalid }
+        guard !shortcut.conflicts(with: entries) else { return .taken }
         var reference: EventHotKeyRef?
         let identifier = EventHotKeyID(signature: OSType(0x4150_4452), id: ids.allocate()) // "APDR"
         let status = RegisterEventHotKey(shortcut.keyCode, shortcut.modifiers, identifier,
-                                         GetApplicationEventTarget(), 0, &reference)
-        guard status == noErr, let reference else { return .taken }
+                                         GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &reference)
+        if status == eventHotKeyExistsErr { return .taken }
+        guard status == noErr, let reference else { return .invalid }
         if handler == nil {
             var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
                                      eventKind: UInt32(kEventHotKeyPressed))

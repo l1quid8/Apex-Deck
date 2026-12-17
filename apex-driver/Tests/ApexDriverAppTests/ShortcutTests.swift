@@ -1,3 +1,4 @@
+import AppKit
 import Carbon.HIToolbox
 import Testing
 @testable import ApexDriverApp
@@ -51,5 +52,68 @@ struct ShortcutTests {
     @Test func unknownModifiersAreRejected() {
         #expect(!IslandShortcut(keyCode: UInt32(kVK_Space), modifiers: 0x4000).isUsable)
         #expect(!IslandShortcut(keyCode: 200, modifiers: UInt32(optionKey)).isUsable)
+    }
+
+    @Test func onlyEnabledMatchingSystemShortcutsConflict() {
+        let shortcut = IslandShortcut.standard
+        var entry: [String: Any] = [
+            kHISymbolicHotKeyCode as String: NSNumber(value: shortcut.keyCode),
+            kHISymbolicHotKeyModifiers as String: NSNumber(value: shortcut.modifiers),
+            kHISymbolicHotKeyEnabled as String: true
+        ]
+        #expect(shortcut.conflicts(with: [entry]))
+        entry[kHISymbolicHotKeyEnabled as String] = false
+        #expect(!shortcut.conflicts(with: [entry]))
+        entry[kHISymbolicHotKeyEnabled as String] = true
+        entry[kHISymbolicHotKeyModifiers as String] = UInt32(cmdKey)
+        #expect(!shortcut.conflicts(with: [entry]))
+        entry[kHISymbolicHotKeyModifiers as String] = shortcut.modifiers
+        entry[kHISymbolicHotKeyCode as String] = UInt32(kVK_Tab)
+        #expect(!shortcut.conflicts(with: [entry]))
+    }
+
+    /// Opt in on a logged-in Mac. Never claim global shortcuts in unattended CI.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["APEX_TEST_GLOBAL_SHORTCUTS"] == "1"))
+    @MainActor func competingProcessCannotDisplaceExistingShortcut() throws {
+        _ = NSApplication.shared
+        let holder = Process()
+        holder.executableURL = URL(fileURLWithPath: "/usr/bin/swift")
+        holder.arguments = ["-e", """
+            import AppKit
+            import Carbon.HIToolbox
+            _ = NSApplication.shared
+            var key: EventHotKeyRef?
+            let status = RegisterEventHotKey(UInt32(kVK_F11), UInt32(controlKey | shiftKey | optionKey | cmdKey),
+                EventHotKeyID(signature: 0x54535431, id: 42), GetApplicationEventTarget(),
+                UInt32(kEventHotKeyExclusive), &key)
+            guard status == noErr, let key else { exit(1) }
+            print("ready")
+            fflush(stdout)
+            var input = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+            _ = poll(&input, 1, 5000)
+            UnregisterEventHotKey(key)
+            """]
+        let release = Pipe(), ready = Pipe()
+        holder.standardInput = release
+        holder.standardOutput = ready
+        try holder.run()
+        defer { if holder.isRunning { holder.terminate() } }
+        var output = pollfd(fd: ready.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        try #require(poll(&output, 1, 15000) == 1)
+        try #require(ready.fileHandleForReading.availableData == Data("ready\n".utf8))
+
+        let registrar = ShortcutRegistrar {}
+        defer { registrar.unregister() }
+        let modifiers = UInt32(controlKey | shiftKey | optionKey | cmdKey)
+        let original = IslandShortcut(keyCode: UInt32(kVK_F12), modifiers: modifiers)
+        let occupied = IslandShortcut(keyCode: UInt32(kVK_F11), modifiers: modifiers)
+        try #require(registrar.register(original) == .registered)
+        #expect(registrar.register(occupied) == .taken)
+        #expect(registrar.current == original)
+        try release.fileHandleForWriting.close()
+        holder.waitUntilExit()
+        try #require(holder.terminationStatus == 0)
+        #expect(registrar.register(occupied) == .registered)
+        #expect(registrar.current == occupied)
     }
 }

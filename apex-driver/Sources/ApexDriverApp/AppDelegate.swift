@@ -273,11 +273,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func enableShortcut() {
-        if registrar.register(shortcut) == .registered {
+        if registerShortcut(shortcut) {
             UserDefaults.standard.set(true, forKey: "shortcutEnabled")
-        } else {
-            controller.showShortcutNote("Shortcut in use. Choose another in the menu.")
         }
+    }
+
+    private func registerShortcut(_ candidate: IslandShortcut) -> Bool {
+        switch registrar.register(candidate) {
+        case .registered: return true
+        case .taken:
+            controller.showShortcutNote("Shortcut in use. Choose another in the menu.")
+        case .invalid:
+            controller.showShortcutNote("Couldn’t register the shortcut. Try again.")
+        }
+        return false
     }
 
     @objc private func recordShortcut() {
@@ -296,13 +305,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             self.recorder = nil
             self.restoreFocus()
             guard let next else { return }
-            if self.registrar.register(next) == .registered {
+            if self.registerShortcut(next) {
                 self.shortcut = next
                 UserDefaults.standard.set(["key": Int(next.keyCode), "modifiers": Int(next.modifiers)], forKey: "shortcut")
                 UserDefaults.standard.set(true, forKey: "shortcutEnabled")
                 self.controller.showShortcutNote("Shortcut set to \(next.label)")
-            } else {
-                self.controller.showShortcutNote("That shortcut is in use. Try another.")
             }
         }
         let label = NSTextField(wrappingLabelWithString:
