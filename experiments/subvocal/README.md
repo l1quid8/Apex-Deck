@@ -20,13 +20,14 @@ Click **Enable camera** and allow video access. On first use the browser downloa
 ## Scope and limits
 
 - The server serves an allowlist of static assets. MediaPipe and ONNX Runtime Web run in the browser. Only the preview is mirrored. No audio is requested. No media or text is sent to a service or saved by the app.
+- Where supported, the lab reads video frames directly from the camera track with a three-frame buffer. Other browsers use preview callbacks. Both paths sample by source timestamp so a delayed callback does not stretch the mouth movement. The displayed rate counts tracked frames per second of wall time.
 - BlazeFace finds eyes, nose and mouth. The app smooths the alignment, collects 88×88 grayscale mouth crops, samples at 25 Hz and runs greedy CTC decoding in a worker. A low capture rate, missing face or large head turn can spoil a phrase.
 - When capture keeps up, the worker can re-decode a prefix for a provisional draft. Only a final result appends text. This is phrase-based inference. There is no automatic speech boundary detection, guaranteed real-time output, personalization or confidence filter. Stillness and unrelated movements may produce false words.
 - To measure quality, prepare ten unseen sentences, mouth each once and compare the raw output before editing. Track substitutions, deletions and insertions divided by reference words, plus missed phrases and time after Finish. Check a few silent still-face trials separately. A muted recording of voiced speech does not measure silent articulation accuracy.
 
 ## Reproduce the smoke test
 
-With the server running, supply a short, locally available silent face clip. The script substitutes a canvas stream for the webcam in a separate headless Chrome instance. It checks for a nonempty result, camera release, clearing and same-origin GET requests. Compare the printed words with the reference separately. A passing smoke test can contain wrong words.
+With the server running, supply a short, locally available silent face clip. The script substitutes a canvas stream for the webcam in a separate headless Chrome instance. It checks for a nonempty result, frame and camera release, clearing and same-origin GET requests. Set `EXPECTED_TEXT` to the reference transcript to require an exact match (uppercased). Without it the smoke test can pass with wrong words. Use `PREVIEW_FALLBACK=1` to exercise the preview callback path.
 
 ```sh
 node smoke.js /absolute/path/to/silent.mp4

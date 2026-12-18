@@ -20,6 +20,7 @@ function stop(reason) {
     clearTimeout(s.phrase?.timer)
     clearTimeout(s.timeout)
     if (s.callback !== undefined) video.cancelVideoFrameCallback(s.callback)
+    s.reader?.cancel().catch(() => {})
     s.stream?.getTracks().forEach(track => track.stop())
     s.worker?.terminate()
     s.detector?.close()
@@ -91,7 +92,7 @@ function finish(s) {
   const fps = seconds > 0 ? Math.round(p.frames.length/seconds) : 0
   p.stats = seconds.toFixed(1) + ' s · ' + fps + ' tracked fps' + (fps < 20 ? ' (low)' : '')
   $('timing').textContent = p.stats
-  if (p.finished - p.frames.at(-1)?.time > 350 || p.frames.length < 12 || seconds < .6 || fps < 8 || p.lost) {
+  if (p.frames.length < 12 || p.finished - p.frames.at(-1).received > 350 || seconds < .6 || fps < 8 || p.lost) {
     return resetPhrase(s, 'Too little clear video. Keep one face in view and try a 2–5 second phrase.')
   }
   status('Decoding…', 'is-busy')
@@ -110,19 +111,55 @@ record.onclick = () => {
   status('Reading lips…', 'is-busy')
 }
 
-function frame(s, time) {
-  if (s !== active) return
-  s.callback = video.requestVideoFrameCallback(now => frame(s, now))
-  if (time - s.last < 18) return
+// Capture independently of display refresh. Only the media clock determines
+// which crops reach the model. UI timers use performance.now() throughout.
+async function capture(s) {
+  try {
+    const track = s.stream.getVideoTracks()[0]
+    s.reader = new MediaStreamTrackProcessor({ track, maxBufferSize: 3 }).readable.getReader()
+  } catch {
+    const preview = (now, metadata) => {
+      if (active !== s) return
+      s.callback = video.requestVideoFrameCallback(preview)
+      frame(s, video, metadata.mediaTime * 1000, now)
+    }
+    s.callback = video.requestVideoFrameCallback(preview)
+    return
+  }
+  try {
+    while (active === s) {
+      const { done, value } = await s.reader.read()
+      if (done) break
+      try {
+        if (active === s) frame(s, value, value.timestamp / 1000, performance.now())
+      } finally {
+        value.close()
+      }
+    }
+  } catch {
+    // A stopped session can reject an outstanding read.
+  } finally {
+    if (active === s) stop('Camera stream interrupted. Restart the camera.')
+    s.reader.releaseLock()
+  }
+}
+
+function frame(s, source, time, received) {
+  // Camera timestamps can restart when a device changes format.
+  if (time < s.last) {
+    s.detections = s.transform = null
+    if (s.phrase && !s.phrase.finished) s.phrase.lost = true
+  } else if (time - s.last < 18) return
   s.last = time
   try {
     // Track at ~12 Hz. Keep sampling mouth crops on every delivered video frame.
     if (!s.detections || time - s.detectedAt >= 80) {
-      s.detections = s.detector.detect(video).detections
+      s.detections = s.detector.detect(source).detections
       s.detectedAt = time
     }
     const detections = s.detections
-    const w = video.videoWidth, h = video.videoHeight
+    const w = source.displayWidth ?? video.videoWidth
+    const h = source.displayHeight ?? video.videoHeight
     const points = detections.length === 1 && detections[0].keypoints.slice(0,4).map(k => [k.x*w,k.y*h])
     const valid = points && points.every(([x,y]) => x>0 && x<w && y>0 && y<h)
       && points[1][0] - points[0][0] >= 36
@@ -148,17 +185,19 @@ function frame(s, time) {
       }
       return
     }
-    if (p.finished || time < p.started) return
-    const elapsed = time - p.started
+    if (p.finished || received < p.started) return
+    const elapsed = received - p.started
     $('timing').textContent = (Math.max(0, elapsed)/1000).toFixed(1) + ' / 6.0 s'
-    if (detections.length > 1 || time - (p.frames.at(-1)?.time ?? p.started) > 350) p.lost = true
+    const last = p.frames.at(-1)
+    const stalled = received - (last?.received ?? p.started) > 350 || (last && time - last.time > 350)
+    if (detections.length > 1 || stalled) p.lost = true
     if (!s.transform || p.lost) {
       status('Tracking lost', 'is-error')
       if (p.lost) finish(s)
       return
     }
     if ($('status').textContent !== 'Reading lips…') status('Reading lips…', 'is-busy')
-    p.frames.push({ time, pixels: crop(ctx, video, s.transform) })
+    p.frames.push({ time, received, pixels: crop(ctx, source, s.transform) })
     if (p.frames.length >= elapsed * .018 && elapsed >= p.nextDraft && elapsed < 4600 && !s.busy) {
       p.nextDraft = elapsed + 1300
       recognize(s, false)
@@ -199,7 +238,7 @@ async function enable() {
     })
     if (active !== s) return detector.close()
     s.detector = detector
-    s.callback = video.requestVideoFrameCallback(now => frame(s, now))
+    void capture(s)
   } catch (error) {
     if (active !== s) return
     stop(error.name === 'NotAllowedError' ? 'Allow camera access in site settings, then try again.'

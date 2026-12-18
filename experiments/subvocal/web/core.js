@@ -28,7 +28,7 @@ export function crop(ctx, video, transform) {
   ctx.resetTransform()
   ctx.clearRect(0, 0, 88, 88)
   ctx.setTransform(...transform.matrix)
-  ctx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight)
+  ctx.drawImage(video, 0, 0)
   const pixels = ctx.getImageData(0, 0, 88, 88).data
   const gray = new Uint8Array(88*88)
   for (let i = 0; i < gray.length; i++) {

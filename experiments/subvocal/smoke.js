@@ -1,4 +1,4 @@
-// Use a local, audio-free face video as a deterministic camera. Never open a device.
+// Use a local, audio-free face video as a simulated camera. Never open a device.
 import { chromium } from 'playwright-core'
 import assert from 'node:assert/strict'
 const [file, url = 'http://127.0.0.1:8811'] = process.argv.slice(2)
@@ -11,7 +11,28 @@ try {
   const requests = []
   page.on('request', req => requests.push([req.method(), req.url()]))
   await page.route('**/fixture.mp4', route => route.fulfill({ path: file, contentType: 'video/mp4' }))
-  await page.addInitScript(() => {
+  await page.addInitScript(fallback => {
+    if (fallback) {
+      delete window.MediaStreamTrackProcessor
+    } else {
+      // Inspect frames returned to the app, including the last read during Stop.
+      window.testFrames = []
+      const Processor = window.MediaStreamTrackProcessor
+      window.MediaStreamTrackProcessor = class extends Processor {
+        constructor(options) {
+          super(options)
+          window.testStream = this.readable
+          const reader = this.readable.getReader()
+          const read = reader.read.bind(reader)
+          reader.read = async () => {
+            const result = await read()
+            if (!result.done) window.testFrames.push(result.value)
+            return result
+          }
+          return { readable: { getReader: () => reader } }
+        }
+      }
+    }
     navigator.mediaDevices.getUserMedia = async options => {
       if (options.audio !== false) throw Error('Unexpected audio')
       const clip = document.createElement('video')
@@ -33,7 +54,7 @@ try {
       clip.onended = () => button.click()
       return stream
     }
-  })
+  }, !!process.env.PREVIEW_FALLBACK)
   await page.goto(url)
   // A shifted crop must never contain pixels from the previous frame.
   const edges = await page.evaluate(async () => {
@@ -64,11 +85,17 @@ try {
   console.log(await read('timing'), await read('detail'), 'Decoded:', text)
   if (await page.isEnabled('#stop')) await click('stop')
   assert.equal(await page.evaluate(() => window.testTrack.readyState), 'ended')
+  if (!process.env.PREVIEW_FALLBACK) {
+    assert(await page.evaluate(() => window.testFrames.length > 0 &&
+      window.testFrames.every(frame => frame.codedWidth === 0)))
+    assert.equal(await page.evaluate(() => window.testStream.locked), false)
+  }
   await click('clear')
   assert.equal(await page.inputValue('#transcript'), '')
   assert(requests.every(([method, address]) => method === 'GET' && new URL(address).origin === new URL(url).origin))
   console.log('All requests same-origin GET. Camera released. Transcript cleared.')
   assert(text.length > 0)
+  if (process.env.EXPECTED_TEXT) assert.equal(text, process.env.EXPECTED_TEXT.toUpperCase())
 } finally {
   await browser.close()
 }
