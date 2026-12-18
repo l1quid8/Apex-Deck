@@ -527,6 +527,8 @@ mod live {
         decider: Arc<FakeDecider>,
         /// Live switch for `supervised`, read by the capability closure.
         supervised: Arc<std::sync::atomic::AtomicBool>,
+        /// Live switch for `decide`, read by the capability closure.
+        decide: Arc<std::sync::atomic::AtomicBool>,
         consent_reply: serde_json::Value,
     }
     impl Rig {
@@ -545,8 +547,14 @@ mod live {
         rig_voice(decider, level, supervised, reply, prep, "off", false).await
     }
     async fn rig_voice(decider: Arc<FakeDecider>, level: Level, supervised: bool, reply: Arc<Reply>, prep: impl FnOnce(&Preview), voice: &str, voice_local: bool) -> Rig {
+        rig_caps(decider, level, supervised, true, reply, prep, voice, voice_local).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn rig_caps(decider: Arc<FakeDecider>, level: Level, supervised: bool, decide: bool, reply: Arc<Reply>, prep: impl FnOnce(&Preview), voice: &str, voice_local: bool) -> Rig {
         let supervised_flag = Arc::new(std::sync::atomic::AtomicBool::new(supervised));
         let flag = supervised_flag.clone();
+        let decide_flag = Arc::new(std::sync::atomic::AtomicBool::new(decide));
+        let decide_read = decide_flag.clone();
         let (server, app) = UnixStream::pair().unwrap();
         let (control, peer) = UnixStream::pair().unwrap();
         let (log, raw, inject) = helper(peer, reply);
@@ -554,7 +562,7 @@ mod live {
         let d = decider.clone();
         preview.deps = Deps {
             decider: d,
-            caps: Arc::new(move || Capabilities { decide: true, supervised: flag.load(Ordering::SeqCst), voice_cloud: true, voice_local, ..Default::default() }),
+            caps: Arc::new(move || Capabilities { decide: decide_read.load(Ordering::SeqCst), supervised: flag.load(Ordering::SeqCst), voice_cloud: true, voice_local, ..Default::default() }),
             profile: Arc::new(move |_| Some((DecisionConfig { base_url: "http://x".into(), route: Route::ChatCompletions, model: "m".into(), key_name: None }, level))),
             mint: Arc::new(|route| Box::pin(async move {
                 if route == "openai" || route == "gemini" {
@@ -574,7 +582,7 @@ mod live {
         app.send("consent", json!({"profile":"p","voice":voice})).await;
         let ready = app.next().await;
         assert_eq!((ready["state"].clone(), ready["seq"].clone()), (json!("ready"), json!(1)));
-        Rig { app, log, raw, inject, task, core, decider, supervised: supervised_flag, consent_reply: ready }
+        Rig { app, log, raw, inject, task, core, decider, supervised: supervised_flag, decide: decide_flag, consent_reply: ready }
     }
     fn default() -> Arc<Reply> {
         Arc::new(default_reply)
@@ -585,6 +593,21 @@ mod live {
     async fn goal(app: &mut App, text: &str) {
         app.send("goal", json!({"text":text,"source":"typed"})).await;
         assert_eq!(app.next().await["state"], "ready");
+    }
+
+    /// With model decisions switched off, no target is ever bound. The goal must say so at once,
+    /// not wait ten seconds for a window and then blame the missing app.
+    #[tokio::test]
+    async fn decisions_off_says_so_immediately_instead_of_blaming_the_window() {
+        let mut r = rig_caps(decider(click_then_finish, false), Level::Supervised, true, false, default(), |_| {}, "off", false).await;
+        goal(&mut r.app, "press the blue adapter").await;
+        let said = tokio::time::timeout(Duration::from_secs(3), r.app.until(|v| v["message"]["spans"][0]["text"].is_string()))
+            .await
+            .expect("decisions-off must answer well before the 10 s target wait");
+        assert_eq!(said.last().unwrap()["message"]["spans"][0]["text"], "Model decisions are switched off");
+        assert_eq!(r.count("driver/target"), 0);
+        assert_eq!(r.count("driver/observe"), 0);
+        assert_eq!(r.decider.calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

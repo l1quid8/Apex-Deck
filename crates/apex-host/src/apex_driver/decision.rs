@@ -298,6 +298,11 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         run.alive(gen)?;
         run.emit(phase_event("thinking"));
 
+        // Checked before the target wait: with decisions off no window is ever
+        // bound, so waiting would only end in a misleading "no app" message.
+        if !(run.deps.caps)().decide {
+            return run.end(gen, "warn", "Model decisions are switched off");
+        }
         let mut target = run.target.clone();
         let bound = timeout(Duration::from_secs(10), target.wait_for(|t| t.is_some()))
             .await
