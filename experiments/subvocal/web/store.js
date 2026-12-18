@@ -1,8 +1,6 @@
 // Keep the large pixel and lip-shape buffers separate from the catalog.
 // Browsing the catalog never pulls the entire video library into memory.
 // A single transaction covers each edit.
-import { reorderLegacyShape } from './landmarks.js'
-import { shapeFeatures, SHAPE_LENGTH } from './model.js'
 let db
 const request = req => new Promise((resolve, reject) => {
   req.onsuccess = () => resolve(req.result)
@@ -18,10 +16,11 @@ export async function openStudio() {
 }
 
 // Takes recorded before lip-shape buffers moved out of the catalog kept their
-// shapes inline on the catalog row. Move each buffer to its own key, reorder
-// its inner lip points to the corrected landmark order, recompute the derived
-// contour features and strip the inline copy from the catalog in one
-// transaction, so the next write cannot delete the only copy.
+// shapes inline on the catalog row. Move each buffer to its own key and strip
+// the inline copy from the catalog in one transaction, so the next write
+// cannot delete the only copy. Buffer contents and derived features are left
+// untouched: the landmark layout is frozen for compatibility with existing
+// stored takes and trained models.
 async function migrateInlineShapes(catalog) {
   const legacy = catalog.samples.filter(row => row.shapes)
   if (!legacy.length) return catalog
@@ -29,13 +28,7 @@ async function migrateInlineShapes(catalog) {
   const samples = catalog.samples.map(row => {
     if (!row.shapes) return row
     const { shapes, ...rest } = row
-    const reordered = reorderLegacyShape(shapes)
-    buffers.set(row.id, reordered)
-    try {
-      rest.shapeVector = shapeFeatures(reordered, reordered.length / SHAPE_LENGTH)
-    } catch {
-      delete rest.shapeVector
-    }
+    buffers.set(row.id, shapes)
     return rest
   })
   return new Promise((resolve, reject) => {

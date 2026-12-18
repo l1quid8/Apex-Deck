@@ -1,6 +1,6 @@
 import { FaceLandmarker, FilesetResolver } from './vision_bundle.mjs'
 import { alignment, crop } from './core.js'
-import { mouthShape, smoothShape, upperLoop, lowerLoop, innerUpper, innerLower, innerLoop, cornerLoop } from './landmarks.js'
+import { mouthShape, smoothShape, upperLoop, lowerLoop, innerUpper, innerLower, innerOutline, cornerLoop } from './landmarks.js'
 import { SHAPE_LENGTH } from './model.js'
 
 const $ = id => document.getElementById(id)
@@ -200,7 +200,7 @@ function frame(s, source, time, received) {
       const ring = (outer, inner) => [...outer, ...inner.slice().reverse()]
       $('contour-path').setAttribute('d', line(ring(upperLoop, innerUpper), true))
       $('contour-path-lower').setAttribute('d', line(ring(lowerLoop, innerLower), true))
-      $('contour-path-inner').setAttribute('d', line(innerLoop.slice(0, -1), true))
+      $('contour-path-inner').setAttribute('d', line(innerOutline.slice(0, -1), true))
       $('corner-path').setAttribute('d', line(cornerLoop, false))
       const xs = [], ys = []
       for (const i of [...upperLoop, ...lowerLoop]) {
