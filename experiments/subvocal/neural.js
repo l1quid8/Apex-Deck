@@ -6,6 +6,7 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
 const SERVICE_PATH = fileURLToPath(new URL('./neural/service.py', import.meta.url))
+const STDERR_TAIL_CHARS = 4096
 const MAX_SAMPLE_BYTES = 18 * 1024 * 1024 // up to 150 frames * (88*88 + 92*4) base64 + JSON
 
 function findPython(env) {
@@ -28,7 +29,7 @@ async function readJson(stream, limit) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'))
 }
 
-export function neuralBackend(env) {
+export function neuralBackend(env, { bootTimeoutMs = 20_000 } = {}) {
   const python = findPython(env)
   if (!python) {
     return {
@@ -46,6 +47,7 @@ export function neuralBackend(env) {
   let readyPromise = null
   let reqSeq = 0
   let lastStatus = { available: false }
+  let stderrTail = ''
   const inflight = new Map()
 
   function failAll(reason) {
@@ -56,6 +58,28 @@ export function neuralBackend(env) {
     inflight.clear()
   }
 
+  // The worker answers one request at a time. If the request it is working on
+  // stalls past its deadline, everything queued behind it would stall too, so
+  // stop that worker and let the next call start a fresh one.
+  function restartWorker(reason) {
+    const proc = child
+    child = null
+    readyPromise = null
+    failAll(reason)
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      proc.kill('SIGTERM')
+      const force = setTimeout(() => {
+        if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL')
+      }, 3_000)
+      force.unref?.()
+    }
+  }
+
+  function lastStderrLine() {
+    const line = stderrTail.trim().split('\n').pop() || ''
+    return line.slice(-300)
+  }
+
   function ensureWorker() {
     if (readyPromise) return readyPromise
     readyPromise = new Promise((resolve, reject) => {
@@ -64,17 +88,28 @@ export function neuralBackend(env) {
         stdio: ['pipe', 'pipe', 'pipe']
       })
       child = proc
+      stderrTail = ''
+      // Always drain stderr. An unread pipe fills (about 64 KB) and then blocks
+      // the worker on its next warning. Keep only a short tail for error messages.
+      proc.stderr.setEncoding('utf8')
+      proc.stderr.on('data', chunk => {
+        if (child !== proc) return
+        stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_CHARS)
+      })
+      proc.stdin.on('error', () => {})
       const rl = createInterface({ input: proc.stdout })
       let settled = false
       const bootTimer = setTimeout(() => {
         if (!settled) {
           settled = true
-          proc.kill()
+          if (child === proc) { child = null; readyPromise = null }
+          proc.kill('SIGKILL')
           reject(Error('Neural trainer timed out during startup'))
         }
-      }, 20_000)
+      }, bootTimeoutMs)
 
       rl.on('line', line => {
+        if (child !== proc) return
         let msg
         try { msg = JSON.parse(line) } catch { return }
         if (msg.ready) {
@@ -95,22 +130,26 @@ export function neuralBackend(env) {
       })
 
       proc.on('exit', () => {
-        if (child === proc) {
-          child = null
-          readyPromise = null
-        }
         clearTimeout(bootTimer)
         if (!settled) {
           settled = true
-          reject(Error('Neural trainer exited during startup'))
+          const detail = lastStderrLine()
+          reject(Error('Neural trainer exited during startup' + (detail ? ': ' + detail : '')))
         }
-        failAll('Neural trainer restarted')
+        // Only the current worker owns the in-flight requests. A worker we
+        // already replaced must not fail the new worker's requests.
+        if (child === proc) {
+          child = null
+          readyPromise = null
+          failAll('Neural trainer stopped unexpectedly')
+        }
       })
 
       proc.on('error', err => {
         if (!settled) {
           settled = true
           clearTimeout(bootTimer)
+          if (child === proc) { child = null; readyPromise = null }
           reject(err)
         }
       })
@@ -123,15 +162,21 @@ export function neuralBackend(env) {
 
   async function call(op, payload = {}, timeoutMs = 120_000) {
     await ensureWorker()
-    if (!child?.stdin?.writable) throw Error('Neural worker unavailable')
+    const proc = child
+    if (!proc?.stdin?.writable) throw Error('Neural worker unavailable')
     const reqId = ++reqSeq
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
+        // The worker handles requests in order, so the oldest outstanding
+        // request is the one it is stuck on. A request still waiting in the
+        // queue just gives up; it does not kill the work ahead of it.
+        const stuck = inflight.keys().next().value === reqId && child === proc
         inflight.delete(reqId)
         reject(Error('Neural operation timed out'))
+        if (stuck) restartWorker('Neural trainer restarted after a timed-out ' + op)
       }, timeoutMs)
       inflight.set(reqId, { resolve, reject, timer })
-      child.stdin.write(JSON.stringify({ reqId, op, payload }) + '\n')
+      proc.stdin.write(JSON.stringify({ reqId, op, payload }) + '\n')
     })
   }
 
@@ -194,6 +239,9 @@ export function neuralBackend(env) {
   return {
     available: true,
     status: async () => {
+      // While the worker is busy (for example training), answer from the last
+      // known status instead of queueing behind it.
+      if (inflight.size) return { ...lastStatus, busy: true }
       try {
         lastStatus = await call('status', {}, 10_000)
         return lastStatus
@@ -203,11 +251,6 @@ export function neuralBackend(env) {
     },
     handle,
     call,
-    close: () => {
-      failAll('Server shutting down')
-      child?.kill()
-      child = null
-      readyPromise = null
-    }
+    close: () => restartWorker('Server shutting down')
   }
 }
