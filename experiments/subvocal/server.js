@@ -5,12 +5,10 @@ import { extname } from 'node:path'
 const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript',
   '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' }
 const routes = new Map()
-for (const name of ['index.html', 'app.js', 'style.css', 'worker.js', 'core.js']) {
+for (const name of ['index.html', 'app.js', 'style.css', 'worker.js', 'core.js', 'model.js', 'camera.js', 'store.js']) {
   routes.set(name === 'index.html' ? '/' : '/' + name, 'web/' + name)
 }
-for (const name of ['lipread_ctc.int8.onnx', 'tokens.json', 'face.tflite',
-  'ort.wasm.min.mjs', 'ort-wasm-simd-threaded.mjs', 'ort-wasm-simd-threaded.wasm',
-  'vision_bundle.mjs', 'vision_wasm_internal.js', 'vision_wasm_internal.wasm']) {
+for (const name of ['face.tflite', 'vision_bundle.mjs', 'vision_wasm_internal.js', 'vision_wasm_internal.wasm']) {
   routes.set('/' + name, 'dist/' + name)
 }
 for (const path of routes.values()) statSync(new URL(path, import.meta.url))
@@ -23,7 +21,7 @@ createServer((req, res) => {
     'Cross-Origin-Opener-Policy': 'same-origin',
     'Cross-Origin-Embedder-Policy': 'require-corp',
     'Permissions-Policy': 'camera=(self), microphone=()',
-    'Content-Security-Policy': "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
+    'Content-Security-Policy': "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
     'X-Content-Type-Options': 'nosniff'
   })
   if (req.method === 'HEAD') return res.end()

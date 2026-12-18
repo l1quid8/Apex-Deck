@@ -49,16 +49,3 @@ export function sample(frames) {
   }
   return result
 }
-
-export function decode(scores, tokens) {
-  let text = '', previous = -1
-  for (let start = 0; start < scores.length; start += tokens.length) {
-    let best = 0
-    for (let i = 1; i < tokens.length; i++) {
-      if (scores[start+i] > scores[start+best]) best = i
-    }
-    if (best !== previous && best > 1 && best < tokens.length - 1) text += tokens[best]
-    previous = best
-  }
-  return text.replaceAll('▁', ' ').trim()
-}

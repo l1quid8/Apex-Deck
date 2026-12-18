@@ -1,264 +1,354 @@
-import { FaceDetector, FilesetResolver } from './vision_bundle.mjs'
-import { alignment, crop, sample } from './core.js'
+import { camera, setupCamera, stop } from './camera.js'
+import { evaluate, features, minimum, normalize, predict, revise, vocabulary } from './model.js'
+import { openStudio, read, write } from './store.js'
 
 const $ = id => document.getElementById(id)
-const video = $('video'), guide = $('guide'), record = $('record'), transcript = $('transcript')
-const canvas = document.createElement('canvas')
-canvas.width = canvas.height = 88
-const ctx = canvas.getContext('2d', { willReadFrequently: true })
-let active, nextId = 0
-
-function status(message, state = '') {
-  $('status').textContent = message
-  $('status').parentNode.className = 'status-pill ' + state
-}
-
-function stop(reason) {
-  const s = active
-  active = null
-  if (s) {
-    clearTimeout(s.phrase?.timer)
-    clearTimeout(s.timeout)
-    if (s.callback !== undefined) video.cancelVideoFrameCallback(s.callback)
-    s.reader?.cancel().catch(() => {})
-    s.stream?.getTracks().forEach(track => track.stop())
-    s.worker?.terminate()
-    s.detector?.close()
-    s.phrase = null
+const say = message => { $('notice').textContent = message }
+const tabs = [...document.querySelectorAll('nav button')]
+const starters = ['move the window', 'stop right there']
+const phrases = new Set(starters)
+let state, pending, busy = false, tab = 'train', phrase = starters[0], test = false
+let playback, stale = false
+const channel = new BroadcastChannel('subvocal-studio')
+channel.onmessage = () => {
+  stale = true
+  if (state) {
+    stop()
+    discard()
+    $('editor').close()
+    $('workspace').hidden = true
   }
-  video.srcObject = null
-  canvas.width = 88
-  guide.hidden = $('draft').hidden = true
-  $('draft').textContent = ''
-  record.querySelector('span').textContent = 'Start phrase'
-  record.disabled = $('stop').disabled = true
-  $('enable').disabled = false
-  $('detail').textContent = reason || 'Camera stopped. Enable it again to start a new phrase.'
-  status(reason ? 'Session stopped' : 'Camera off', reason ? 'is-error' : '')
+  say('The library changed in another tab. Reload to use the latest version.')
 }
 
-function recognize(s, final) {
-  const p = s.phrase
-  if (s.busy) return // A pending final takes precedence when the worker returns.
-  const pixels = sample(p.frames)
-  s.busy = true
-  s.timeout = setTimeout(() => stop('Recognition timed out. Try a shorter phrase.'), 60000)
-  s.worker.postMessage({ id: p.id, pixels, final }, [pixels.buffer])
+function element(tag, text, className) {
+  const node = document.createElement(tag)
+  node.textContent = text
+  if (className) node.className = className
+  return node
 }
 
-function result(s, data) {
-  if (active !== s) return
-  if (data.error) return stop(data.error)
-  if (data.ready) {
-    s.ready = true
-    return
+// The viewfinder illustration is a stack of interpolated lip contours.
+for (let i = 0; i <= 12; i++) {
+  const curve = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+  const y = i/12
+  curve.setAttribute('d', `M55 93 C118 ${93-42*y} 128 ${86-58*y} 170 ${83-28*y} C212 ${86-58*y} 222 ${93-42*y} 285 93 C225 ${103+66*y} 115 ${103+66*y} 55 93Z`)
+  curve.setAttribute('opacity', String(.4+y*.6))
+  $('contours').append(curve)
+}
+
+const latest = () => state.models.at(-1)
+const count = (label, split) => state.samples.filter(row => row.label === label && row.test === split).length
+const counts = label => count(label,false) + ' training · ' + count(label,true) + ' test'
+const name = label => label[0].toUpperCase() + label.slice(1)
+const metadata = row => (row.test ? 'Test' : 'Training') + ' · ' + (row.frames/25).toFixed(1) + ' s · ' + row.fps + ' fps'
+function guide(label) {
+  phrase = label
+  test = count(label,false) >= minimum && count(label,true) === 0
+}
+
+function controls() {
+  const {ready, recording} = camera()
+  const locked = !!pending || busy || recording
+  $('record').disabled = !recording && (!ready || locked || (tab === 'dictate' && !latest()))
+  $('record').classList.toggle('recording', recording)
+  $('record').textContent = recording ? 'Finish' : tab === 'train' ? 'Record take' : 'Start phrase'
+  for (const button of document.querySelectorAll('#lesson button, .switch button')) button.disabled = locked
+  $('fit').disabled = locked || vocabulary(state.samples).length < 2
+  $('new').disabled = locked
+  $('save').disabled = $('discard').disabled = $('clear').disabled = busy || recording
+  for (const button of tabs) button.disabled = busy
+}
+
+function render() {
+  for (const button of tabs) {
+    const active = button.dataset.tab === tab
+    if (active) button.setAttribute('aria-current', 'page')
+    else button.removeAttribute('aria-current')
+    $(button.dataset.tab).hidden = !active
   }
-  clearTimeout(s.timeout)
-  s.busy = false
-  const p = s.phrase
-  if (!p || data.id !== p.id) return
-  if (!data.final) {
-    if (p.finished) return recognize(s, true)
-    $('draft').hidden = !data.text
-    if (data.text) {
-      $('draft').textContent = 'Draft · ' + data.text
+  $('capture').hidden = !['train','dictate'].includes(tab)
+  $('lesson').hidden = tab !== 'train'
+  $('title').textContent = tab === 'train' ? 'Teach a phrase' : 'Recognize a phrase'
+  $('version').textContent = latest() ? 'Personal model v' + latest().version : 'No model trained'
+  $('review').hidden = !pending
+  if (tab === 'train') {
+    const ready = vocabulary(state.samples)
+    const n = count(phrase,test)
+    $('phrase').textContent = name(phrase)
+    $('step').textContent = test ? 'Test take ' + (n+1) : 'Take ' + (n+1) + (n < minimum ? ' of ' + minimum : '')
+    $('training').setAttribute('aria-pressed', String(!test))
+    $('testing').setAttribute('aria-pressed', String(test))
+    $('instruction').textContent = test
+      ? 'Mouth it again without sound. This recording is reserved for testing and will never train the model.'
+      : n >= minimum ? 'Training takes complete. Add more examples or select Test to measure recognition.'
+      : 'Silently mouth the phrase above. Record three training takes, then a fresh test take.'
+    if (pending) $('instruction').textContent = 'Replay the crop to check that the whole phrase is visible.'
+    $('counts').textContent = 'Saved here · ' + counts(phrase)
+    $('progress').textContent = ready.length < 2
+      ? 'Start with two phrases. Each needs three training takes. Add a separate test take for each to measure accuracy.'
+      : ready.length + ' phrases ready. Training uses only phrases with at least three training takes.'
+    $('queue').replaceChildren(...[...phrases].map(label => {
+      const button = element('button',name(label))
+      button.setAttribute('aria-pressed',String(label === phrase))
+      button.append(element('small',counts(label)))
+      button.onclick = () => { guide(label); render(); window.scrollTo(0,0) }
+      return button
+    }))
+  } else if (tab === 'dictate') {
+    $('known').textContent = latest() ? 'Recognizes only these phrases · ' + latest().labels.join(' · ') +
+      '. Other movements can still produce a wrong match.' : 'Train a model with at least two phrases first.'
+  } else if (tab === 'dataset') library()
+  else benchmarks()
+  controls()
+}
+
+function play(id, pixels) {
+  clearInterval(playback)
+  const ctx = $(id).getContext('2d')
+  const frame = ctx.createImageData(88,88)
+  let i = 0
+  function draw() {
+    for (let j = 0; j < frame.data.length; j += 4) {
+      frame.data[j] = frame.data[j+1] = frame.data[j+2] = pixels[i++]
+      frame.data[j+3] = 255
     }
-    return
+    ctx.putImageData(frame,0,0)
+    if (i >= pixels.length) clearInterval(playback)
   }
-  if (data.text) {
-    transcript.value += (transcript.value && !transcript.value.endsWith('\n') ? '\n' : '') + data.text
-    transcript.scrollTop = transcript.scrollHeight
+  playback = setInterval(draw,40)
+  draw()
+}
+
+function discard() {
+  pending = null
+  clearInterval(playback)
+  $('label').value = ''
+  $('result').textContent = $('stats').textContent = ''
+  $('preview').width = 88
+  $('review').hidden = true
+  controls()
+}
+
+function review({ pixels, fps, finished }) {
+  let vector
+  try { vector = features(pixels) }
+  catch (error) { $('detail').textContent = error.message; return }
+  const dictating = tab === 'dictate'
+  const guess = dictating ? predict(latest(),vector) : phrase
+  pending = { pixels, fps, vector, test: !dictating && test, frames: pixels.length/(88*88) }
+  $('label').value = guess
+  $('result').textContent = dictating ? (guess ? 'Check the match' : 'Uncertain · no text added') : 'Review your take'
+  $('stats').textContent = metadata(pending)
+  if (dictating) {
+    $('timing').textContent = Math.round(performance.now()-finished) + ' ms after Finish'
+    if (guess) {
+      const field = $('transcript')
+      field.value += (field.value ? '\n' : '') + name(guess)
+      field.scrollTop = field.scrollHeight
+    }
   }
-  const latency = Math.round(performance.now() - p.finished)
-  $('timing').textContent = p.stats + ' · ' + latency + ' ms after finish'
-  resetPhrase(s, data.text ? 'Check the words against what you mouthed. Start another phrase when ready.'
-    : 'No words decoded. Try a longer phrase with clear mouth movement.')
+  $('save').textContent = pending.test ? 'Save test take' : 'Save training take'
+  $('detail').textContent = 'Check the crop and label. Discard to try again without saving.'
+  play('preview', pixels)
+  render()
+  $('review').scrollIntoView({block:'nearest'})
 }
 
-function resetPhrase(s, message) {
-  s.phrase = null
-  $('detail').textContent = message
-  $('draft').hidden = true
-  $('draft').textContent = ''
-  record.querySelector('span').textContent = 'Start phrase'
-}
-
-function finish(s) {
-  const p = s.phrase
-  clearTimeout(p.timer)
-  p.finished = performance.now()
-  record.disabled = true
-  const seconds = (p.finished - p.started)/1000
-  const fps = seconds > 0 ? Math.round(p.frames.length/seconds) : 0
-  p.stats = seconds.toFixed(1) + ' s · ' + fps + ' tracked fps' + (fps < 20 ? ' (low)' : '')
-  $('timing').textContent = p.stats
-  if (p.frames.length < 12 || p.finished - p.frames.at(-1).received > 350 || seconds < .6 || fps < 8 || p.lost) {
-    return resetPhrase(s, 'Too little clear video. Keep one face in view and try a 2–5 second phrase.')
-  }
-  status('Decoding…', 'is-busy')
-  $('detail').textContent = 'Processing the phrase on this device. Stop camera cancels the result.'
-  record.querySelector('span').textContent = 'Decoding…'
-  recognize(s, true)
-}
-
-record.onclick = () => {
-  const s = active
-  if (s.phrase) return finish(s)
-  s.phrase = { id: ++nextId, started: performance.now(), frames: [], nextDraft: 1200,
-    timer: setTimeout(() => finish(s), 6000) }
-  record.querySelector('span').textContent = 'Finish'
-  $('detail').textContent = 'Mouth your phrase, then press Finish. Capture ends after six seconds.'
-  status('Reading lips…', 'is-busy')
-}
-
-// Capture independently of display refresh. Only the media clock determines
-// which crops reach the model. UI timers use performance.now() throughout.
-async function capture(s) {
+async function action(fn) {
+  if (busy || stale) return
+  busy = true
+  controls()
   try {
-    const track = s.stream.getVideoTracks()[0]
-    s.reader = new MediaStreamTrackProcessor({ track, maxBufferSize: 3 }).readable.getReader()
-  } catch {
-    const preview = (now, metadata) => {
-      if (active !== s) return
-      s.callback = video.requestVideoFrameCallback(preview)
-      frame(s, video, metadata.mediaTime * 1000, now)
-    }
-    s.callback = video.requestVideoFrameCallback(preview)
-    return
-  }
-  try {
-    while (active === s) {
-      const { done, value } = await s.reader.read()
-      if (done) break
-      try {
-        if (active === s) frame(s, value, value.timestamp / 1000, performance.now())
-      } finally {
-        value.close()
-      }
-    }
-  } catch {
-    // A stopped session can reject an outstanding read.
-  } finally {
-    if (active === s) stop('Camera stream interrupted. Restart the camera.')
-    s.reader.releaseLock()
-  }
-}
-
-function frame(s, source, time, received) {
-  // Camera timestamps can restart when a device changes format.
-  if (time < s.last) {
-    s.detections = s.transform = null
-    if (s.phrase && !s.phrase.finished) s.phrase.lost = true
-  } else if (time - s.last < 18) return
-  s.last = time
-  try {
-    // Track at ~12 Hz. Keep sampling mouth crops on every delivered video frame.
-    if (!s.detections || time - s.detectedAt >= 80) {
-      s.detections = s.detector.detect(source).detections
-      s.detectedAt = time
-    }
-    const detections = s.detections
-    const w = source.displayWidth ?? video.videoWidth
-    const h = source.displayHeight ?? video.videoHeight
-    const points = detections.length === 1 && detections[0].keypoints.slice(0,4).map(k => [k.x*w,k.y*h])
-    const valid = points && points.every(([x,y]) => x>0 && x<w && y>0 && y<h)
-      && points[1][0] - points[0][0] >= 36
-    s.transform = valid ? alignment(points, s.transform) : null
-    guide.hidden = !s.transform
-    if (s.transform) {
-      const scale = Math.max(video.clientWidth/w, video.clientHeight/h)
-      guide.style.left = video.clientWidth/2 - (points[3][0]-w/2)*scale + 'px'
-      guide.style.top = video.clientHeight/2 + (points[3][1]-h/2)*scale + 'px'
-      guide.style.width = 1.55*(points[1][0]-points[0][0])*scale + 'px'
-    }
-    if (!s.ready) return
-    const p = s.phrase
-    if (!p) {
-      record.disabled = !s.transform || s.busy
-      const message = s.busy ? 'Discarding phrase…' : s.transform ? 'Ready'
-        : detections.length > 1 ? 'One face only' : 'Move closer · Face camera'
-      if ($('status').textContent !== message) status(message, s.busy ? 'is-busy' : s.transform ? 'is-live' : '')
-      if (!s.prompted) {
-        $('detail').textContent = 'Press Start phrase, mouth a sentence and press Finish within six seconds.'
-        s.prompted = true
-        clearTimeout(s.timeout)
-      }
-      return
-    }
-    if (p.finished || received < p.started) return
-    const elapsed = received - p.started
-    $('timing').textContent = (Math.max(0, elapsed)/1000).toFixed(1) + ' / 6.0 s'
-    const last = p.frames.at(-1)
-    const stalled = received - (last?.received ?? p.started) > 350 || (last && time - last.time > 350)
-    if (detections.length > 1 || stalled) p.lost = true
-    if (!s.transform || p.lost) {
-      status('Tracking lost', 'is-error')
-      if (p.lost) finish(s)
-      return
-    }
-    if ($('status').textContent !== 'Reading lips…') status('Reading lips…', 'is-busy')
-    p.frames.push({ time, received, pixels: crop(ctx, source, s.transform) })
-    if (p.frames.length >= elapsed * .018 && elapsed >= p.nextDraft && elapsed < 4600 && !s.busy) {
-      p.nextDraft = elapsed + 1300
-      recognize(s, false)
-    }
-  } catch {
-    stop('Face tracking failed. Restart the camera in a supported desktop browser.')
-  }
-}
-
-async function enable() {
-  const s = active = { last: -Infinity }
-  $('enable').disabled = true
-  $('stop').disabled = false
-  status('Requesting camera…', 'is-busy')
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: false, video: { width: { ideal: 640 }, height: { ideal: 480 },
-        facingMode: 'user', frameRate: { ideal: 25 } }
-    })
-    if (active !== s) return stream.getTracks().forEach(track => track.stop())
-    s.stream = stream
-    video.srcObject = stream
-    stream.getVideoTracks()[0].onended = () => {
-      if (active === s) stop('Camera disconnected. Reconnect it and try again.')
-    }
-    s.timeout = setTimeout(() => stop('Model or camera timed out. Check your connection and retry.'), 240000)
-    await video.play()
-    if (active !== s) return
-    status('Loading model…', 'is-busy')
-    $('detail').textContent = 'Preparing the English model in this browser. First download is about 230 MB.'
-    s.worker = new Worker('./worker.js', { type: 'module' })
-    s.worker.onmessage = e => result(s, e.data)
-    s.worker.onerror = () => { if (active === s) stop('Could not start recognition. Try desktop Chrome.') }
-    const vision = await FilesetResolver.forVisionTasks(location.origin)
-    if (active !== s) return
-    const detector = await FaceDetector.createFromOptions(vision, {
-      baseOptions: { modelAssetPath: '/face.tflite' }, minDetectionConfidence: .5
-    })
-    if (active !== s) return detector.close()
-    s.detector = detector
-    void capture(s)
+    await fn()
   } catch (error) {
-    if (active !== s) return
-    stop(error.name === 'NotAllowedError' ? 'Allow camera access in site settings, then try again.'
-      : s.stream ? 'Unable to start face tracking. Try desktop Chrome.' : 'Check your camera connection and access settings.')
+    if ($('editor').open) $('editor').close()
+    say(error.name === 'QuotaExceededError' ? 'Storage full. Free browser space and retry. Your take has not been saved.' : error.message)
+  } finally {
+    busy = false
+    if (!stale) render()
   }
 }
 
-$('clear').onclick = () => {
-  transcript.value = ''
-  const s = active
-  if (!s?.phrase) return
-  // Drop the phrase identity so even a final already running cannot restore text.
-  clearTimeout(s.phrase.timer)
-  record.disabled = true
-  $('timing').textContent = 'Phrase discarded'
-  resetPhrase(s, 'Transcript cleared. Start a new phrase when ready.')
+async function commit(next, id, pixels) {
+  state = await write(next,id,pixels)
+  channel.postMessage(state.revision)
 }
-$('stop').onclick = () => stop()
-$('enable').onclick = enable
-addEventListener('pagehide', () => stop())
-document.addEventListener('visibilitychange', () => { if (document.hidden && active) stop() })
-if (navigator.mediaDevices?.getUserMedia && video.requestVideoFrameCallback) $('enable').disabled = false
-else $('detail').textContent = 'Open this page over HTTPS in a current desktop browser with camera support.'
+
+$('save').onclick = () => action(async () => {
+  const label = normalize($('label').value)
+  if (!label) throw Error('Enter the phrase you mouthed before saving.')
+  const {pixels, ...take} = pending
+  const row = {...take, id: crypto.randomUUID(), label, created: Date.now()}
+  await commit({...state, samples: [...state.samples, row]},row.id,pixels)
+  phrases.add(label)
+  discard()
+  if (tab === 'train') {
+    const done = count(label,false) >= minimum && count(label,true) > 0
+    guide(done ? [...phrases].find(p => count(p,false) < minimum || !count(p,true)) ?? label : label)
+  }
+  $('detail').textContent = 'Saved locally. Record another take when ready.'
+  window.scrollTo(0,0)
+  say(row.test ? 'Saved for testing only.' : latest() ? 'Training take saved. Train again to include it.' : 'Training take saved.')
+})
+$('discard').onclick = () => { discard(); $('detail').textContent = 'Take discarded. Ready for another.' }
+$('play').onclick = () => play('preview',pending.pixels)
+$('clear').onclick = () => { $('transcript').value = ''; discard() }
+$('training').onclick = () => { test = false; render() }
+$('testing').onclick = () => { test = true; render() }
+$('custom').onsubmit = event => {
+  event.preventDefault()
+  const label = normalize($('new').value)
+  if (!label || busy || pending || camera().recording) return
+  phrases.add(label)
+  guide(label)
+  $('new').value = ''
+  render()
+  window.scrollTo(0,0)
+}
+
+function fit() {
+  return new Promise((resolve,reject) => {
+    const worker = new Worker('/worker.js',{type:'module'})
+    worker.onmessage = ({data}) => {
+      worker.terminate()
+      if (data.error) reject(Error(data.error))
+      else resolve(data.model)
+    }
+    worker.onerror = () => { worker.terminate(); reject(Error('Training failed. Your saved takes are unchanged.')) }
+    worker.postMessage(state.samples.filter(row => !row.test))
+  })
+}
+
+$('fit').onclick = () => action(async () => {
+  say('Training in this browser…')
+  const model = await fit()
+  model.version = state.version + 1
+  await commit({...state, models:[...state.models,model],version:model.version})
+  const {correct,trials} = evaluate(model,state.samples)
+  window.scrollTo(0,0)
+  say('Model v' + model.version + ' trained on ' + model.ids.length + ' takes. ' +
+    (trials.length ? correct + '/' + trials.length + ' test takes matched. ' : 'No test takes yet. ') + 'Try Dictate or open Benchmarks.')
+})
+
+function library() {
+  const rows = state.samples
+  $('total').textContent = rows.length + ' saved takes · ' + (rows.reduce((n,row) => n+row.frames*88*88,0)/1e6).toFixed(1) + ' MB of mouth crops'
+  $('export').disabled = !rows.length
+  $('library').replaceChildren(...rows.slice().reverse().map(row => {
+    const item = element('div','','item')
+    const title = element('strong',name(row.label))
+    title.append(element('small',metadata(row) + ' · ' + new Date(row.created).toLocaleString()))
+    const button = element('button','Review')
+    button.onclick = () => action(() => edit(row))
+    item.append(title,button)
+    return item
+  }))
+}
+
+async function edit(row) {
+  const pixels = await read(row.id)
+  if (!pixels || stale) throw Error('Reload to see the latest library.')
+  const affected = state.models.filter(model => model.ids.includes(row.id)).length
+  $('impact').textContent = affected ? 'Editing or deleting this take also removes ' + affected + ' model version(s) trained on it.' : 'The take stays in its original training or test group.'
+  $('meta').textContent = metadata(row)
+  $('revision').value = row.label
+  $('editor').showModal()
+  $('replay').onclick = () => play('saved',pixels)
+  play('saved',pixels)
+  const change = label => action(async () => {
+    await commit(revise(state,row.id,label),label ? undefined : row.id)
+    if (label) phrases.add(label)
+    if (!starters.includes(row.label) && !state.samples.some(s => s.label === row.label)) phrases.delete(row.label)
+    guide(phrases.has(phrase) ? phrase : starters[0])
+    $('editor').close()
+    $('scores').replaceChildren()
+    say(label ? 'Label updated.' : 'Take deleted.')
+  })
+  $('update').onclick = () => {
+    const label = normalize($('revision').value)
+    if (!label) return $('revision').focus()
+    if (label === row.label) return $('editor').close()
+    if (!affected || confirm('Update the label and remove the affected models?')) change(label)
+  }
+  $('remove').onclick = () => {
+    if (confirm('Delete this take and any models trained on it? This cannot be undone.')) change()
+  }
+}
+$('close').onclick = () => $('editor').close()
+$('editor').onclose = () => {
+  clearInterval(playback)
+  $('saved').width = 88
+  $('revision').value = ''
+  $('replay').onclick = $('remove').onclick = $('update').onclick = null
+}
+
+// Stream one JSON line per example into a local Blob. No external services.
+$('export').onclick = () => action(async () => {
+  if (!confirm('Download a private, unencrypted file with your mouth crops and labels?')) return
+  const parts = []
+  for (const {vector, ...row} of state.samples) {
+    const pixels = await read(row.id)
+    if (!pixels || stale) throw Error('Library changed during export. Reload and try again.')
+    let binary = ''
+    for (let i = 0; i < pixels.length; i += 8192) binary += String.fromCharCode(...pixels.subarray(i,i+8192))
+    parts.push(new Blob([JSON.stringify({...row, gray88x88_25fps: btoa(binary)})+'\n']))
+  }
+  const link = document.createElement('a')
+  link.download = 'subvocal-takes-' + Date.now() + '.jsonl'
+  link.href = URL.createObjectURL(new Blob(parts,{type:'application/x-ndjson'}))
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(link.href),60000)
+})
+
+function benchmarks() {
+  $('scores').replaceChildren()
+  if (!latest()) $('scores').textContent = 'Train a personal model to start comparing versions.'
+  for (const model of state.models.slice().reverse()) {
+    const {trials,correct} = evaluate(model,state.samples)
+    const panel = element('details','')
+    panel.open = model === latest()
+    const score = trials.length ? correct + '/' + trials.length + ' matched (' + Math.round(100*correct/trials.length) + '%)' : 'No test takes'
+    panel.append(element('summary','Model v' + model.version + ' · ' + score))
+    panel.append(element('p',model.ids.length + ' training takes · ' + model.labels.join(' · ')))
+    const missing = model.labels.filter(label => !trials.some(t => t.expected === label))
+    if (missing.length) panel.append(element('p','Untested · ' + missing.join(' · ')))
+    for (const trial of trials) {
+      const line = element('div','','item')
+      line.append(element('span',trial.expected),element('strong',trial.actual === trial.expected ? 'Matched' : trial.actual ? 'Predicted “' + trial.actual + '”' : 'Uncertain'))
+      panel.append(line)
+    }
+    $('scores').append(panel)
+  }
+}
+
+for (const button of tabs) button.onclick = () => {
+  if (tab === button.dataset.tab) return
+  if ((pending || camera().recording) && !confirm('Discard the unsaved take and switch tabs?')) return
+  if (camera().recording || ['dataset','benchmarks'].includes(button.dataset.tab)) stop()
+  discard()
+  tab = button.dataset.tab
+  say('')
+  render()
+}
+
+try {
+  state = await openStudio()
+  for (const row of state.samples) phrases.add(row.label)
+  guide([...phrases].find(label => count(label,false) < minimum || !count(label,true)) ?? starters[0])
+  setupCamera(review,controls)
+  function leave() {
+    stop()
+    discard()
+    $('editor').close()
+  }
+  addEventListener('pagehide',leave)
+  document.addEventListener('visibilitychange',() => { if (document.hidden) leave() })
+  if (!stale) {
+    render()
+    say('')
+    $('workspace').hidden = false
+  }
+} catch (error) {
+  say('Cannot open the local library. Enable site storage and reload. ' + error.message)
+}

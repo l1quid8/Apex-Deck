@@ -1,8 +1,8 @@
 // Use a local, audio-free face video as a simulated camera. Never open a device.
 import { chromium } from 'playwright-core'
 import assert from 'node:assert/strict'
-const [file, url = 'http://127.0.0.1:8811'] = process.argv.slice(2)
-assert(file, 'Supply an absolute path to a short silent MP4')
+const [file, other, url = 'http://127.0.0.1:8811'] = process.argv.slice(2)
+assert(file && other, 'Supply paths to two distinct silent face MP4s')
 const browser = await chromium.launch({ channel: 'chrome', headless: true })
 try {
   const page = await browser.newPage()
@@ -11,6 +11,7 @@ try {
   const requests = []
   page.on('request', req => requests.push([req.method(), req.url()]))
   await page.route('**/fixture.mp4', route => route.fulfill({ path: file, contentType: 'video/mp4' }))
+  await page.route('**/other.mp4', route => route.fulfill({ path: other, contentType: 'video/mp4' }))
   await page.addInitScript(fallback => {
     if (fallback) {
       delete window.MediaStreamTrackProcessor
@@ -36,7 +37,7 @@ try {
     navigator.mediaDevices.getUserMedia = async options => {
       if (options.audio !== false) throw Error('Unexpected audio')
       const clip = document.createElement('video')
-      clip.src = '/fixture.mp4'
+      clip.src = window.second ? '/other.mp4' : '/fixture.mp4'
       clip.muted = true
       await new Promise((resolve, reject) => { clip.onloadeddata = resolve; clip.onerror = reject })
       const canvas = document.createElement('canvas')
@@ -46,12 +47,14 @@ try {
       const stream = canvas.captureStream(25)
       window.testTrack = stream.getVideoTracks()[0]
       const id = setInterval(() => {
-        if (window.testTrack.readyState === 'ended') return clearInterval(id)
+        if (stream.getVideoTracks()[0].readyState === 'ended') return clearInterval(id)
         ctx.drawImage(clip, 0, 0)
       }, 40)
       const button = document.getElementById('record')
-      button.addEventListener('click', () => clip.play(), { once: true })
-      clip.onended = () => button.click()
+      button.addEventListener('click', () => {
+        if (stream.getVideoTracks()[0].readyState === 'live' && button.textContent === 'Finish') clip.play()
+      })
+      clip.onended = () => { if (button.textContent === 'Finish') button.click() }
       return stream
     }
   }, !!process.env.PREVIEW_FALLBACK)
@@ -73,29 +76,101 @@ try {
   assert.deepEqual(edges, [255, 0])
   const click = id => page.locator('#' + id).click({timeout: 10000})
   const read = id => page.locator('#' + id).textContent()
-  await click('enable')
-  await page.waitForFunction(() => !document.querySelector('#record').disabled || !document.querySelector('#enable').disabled, null, {timeout: 150000})
-    .catch(() => {})
-  console.log(await read('status'), await read('detail'))
-  assert.equal(await read('status'), 'Ready')
-  await click('record')
-  await page.waitForFunction(() => document.querySelector('#timing').textContent.includes('ms after finish')
-    || !document.querySelector('#enable').disabled || document.querySelector('#detail').textContent.startsWith('Too little'), null, {timeout: 125000})
-  const text = await page.inputValue('#transcript')
-  console.log(await read('timing'), await read('detail'), 'Decoded:', text)
-  if (await page.isEnabled('#stop')) await click('stop')
-  assert.equal(await page.evaluate(() => window.testTrack.readyState), 'ended')
-  if (!process.env.PREVIEW_FALLBACK) {
-    assert(await page.evaluate(() => window.testFrames.length > 0 &&
-      window.testFrames.every(frame => frame.codedWidth === 0)))
-    assert.equal(await page.evaluate(() => window.testStream.locked), false)
+  const wait = selector => page.waitForSelector(selector,{ timeout:12000 })
+  const start = async second => {
+    await page.evaluate(value => { window.second = value },second)
+    await click('enable')
+    await wait('#record:enabled')
   }
+  const take = async () => {
+    await click('record')
+    await wait('#review').catch(async error => {
+      console.error(await read('detail'), await read('timing'))
+      throw error
+    })
+    console.log(await read('phrase'), await read('stats'))
+  }
+  const release = async () => {
+    await click('stop')
+    assert.equal(await page.evaluate(() => window.testTrack.readyState),'ended')
+    if (!process.env.PREVIEW_FALLBACK) {
+      await page.waitForFunction(() => !window.testStream.locked)
+      assert(await page.evaluate(() => window.testFrames.length > 0 &&
+        window.testFrames.every(frame => frame.codedWidth === 0)))
+    }
+  }
+  const tab = name => page.click('[data-tab="' + name + '"]')
+  await page.evaluate(() => {
+    window.fixtureCamera = navigator.mediaDevices.getUserMedia
+    navigator.mediaDevices.getUserMedia = async () => { throw new DOMException('Denied','NotAllowedError') }
+  })
+  await click('enable')
+  await wait('#detail:text("Allow camera")')
+  await page.evaluate(() => {
+    navigator.mediaDevices.getUserMedia = () => new Promise(resolve => {
+      const stream = document.createElement('canvas').captureStream()
+      window.late = stream.getVideoTracks()[0]
+      window.grant = () => resolve(stream)
+    })
+  })
+  await click('enable')
+  await click('stop')
+  await page.evaluate(() => {
+    window.grant()
+    navigator.mediaDevices.getUserMedia = window.fixtureCamera
+  })
+  await page.waitForFunction(() => window.late.readyState === 'ended')
+  await start(false)
+  await take()
+  await click('discard')
+  assert.match(await read('counts'),/0 training/)
+  for (const second of [false,true]) {
+    if (second) await start(true)
+    for (let i = 0; i < 4; i++) {
+      await take()
+      assert.equal(await read('save'),i === 3 ? 'Save test take' : 'Save training take')
+      await click('save')
+      await wait('#record:enabled')
+    }
+    await release()
+  }
+  await click('fit')
+  await page.waitForFunction(() => document.querySelector('#version').textContent.includes('v1'))
+  await page.reload()
+  await tab('benchmarks')
+  console.log('Repeated fixtures, not a quality estimate:',await read('scores'))
+  assert.match(await read('scores'),/6 training takes/)
+  await tab('dictate')
+  await start(false)
+  await take()
+  console.log('Fixture A prediction:',await page.inputValue('#transcript'),await read('timing'))
+  assert.equal(await page.inputValue('#transcript'),'Move the window')
   await click('clear')
-  assert.equal(await page.inputValue('#transcript'), '')
-  assert(requests.every(([method, address]) => method === 'GET' && new URL(address).origin === new URL(url).origin))
-  console.log('All requests same-origin GET. Camera released. Transcript cleared.')
-  assert(text.length > 0)
-  if (process.env.EXPECTED_TEXT) assert.equal(text, process.env.EXPECTED_TEXT.toUpperCase())
+  assert.equal(await page.inputValue('#transcript'),'')
+  await release()
+  await tab('dataset')
+  assert.match(await read('total'),/^8 saved/)
+  page.on('dialog',d => d.accept())
+  const download = page.waitForEvent('download')
+  await click('export')
+  const exported = await download
+  assert.equal(await exported.failure(),null)
+  const {readFile} = await import('node:fs/promises')
+  const lines = (await readFile(await exported.path(),'utf8')).trim().split('\n').map(JSON.parse)
+  assert.equal(lines.length,8)
+  assert.equal(lines.filter(row => row.test).length,2)
+  assert(lines.every(row => Buffer.from(row.gray88x88_25fps,'base64').length === row.frames*88*88))
+  await page.locator('#library button').first().click()
+  await page.fill('#revision','new sentence')
+  await click('update')
+  await wait('#library strong:text("New sentence")')
+  await page.locator('#library button').nth(1).click()
+  await click('remove')
+  await wait('#total:text("7 saved")')
+  await tab('benchmarks')
+  assert.match(await read('scores'),/Train a personal model/)
+  assert(requests.every(([method,address]) => method === 'GET' && new URL(address).origin === new URL(url).origin))
+  console.log('Passed camera cleanup, local training, reload, transcript, export, edit, deletion, same-origin GET only.')
 } finally {
   await browser.close()
 }
