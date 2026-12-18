@@ -15,8 +15,8 @@ use tokio::sync::watch;
 pub use apex_core::computer_live::{decode_proposal, Observation, Proposal, ProposalError, Receipt};
 
 /// Bumped whenever the system text or tool schema changes (part of the qualification key).
-pub const ADAPTER_VERSION: u32 = 4;
-pub const SCHEMA_VERSION: u32 = 1;
+pub const ADAPTER_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 2;
 const MAX_OUTPUT_TOKENS: u32 = 600;
 const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
@@ -112,21 +112,45 @@ pub fn proposal_schema() -> Value {
         json!({"type":"object","properties":props,"required":req,"additionalProperties":false})
     };
     let refs = |max: u32| json!({"type":"array","items":eref,"maxItems":max});
-    json!({"anyOf":[
+    let branches = [
         verb("inspect", json!({"ref":eref,"crop":rect}), &[]),
         verb("point", json!({"ref":eref,"at":point}), &[]),
         verb("click", json!({"ref":eref}), &["ref"]),
-        verb("scroll", json!({"ref":eref,"direction":{"enum":["up","down"]},"steps":{"type":"integer","minimum":1,"maximum":5}}), &["ref","direction","steps"]),
+        verb("scroll", json!({"ref":eref,"direction":{"type":"string","enum":["up","down"]},"steps":{"type":"integer","minimum":1,"maximum":5}}), &["ref","direction","steps"]),
         verb("replace_field", json!({"ref":eref,"value":{"type":"string","pattern":"^v[1-9][0-9]{0,2}$"}}), &["ref","value"]),
-        verb("wait", json!({"predicate":{"enum":["window_changed","element_appears","element_enabled","value_changed"]},"ref":eref,"seconds":{"type":"integer","minimum":1,"maximum":10}}), &["predicate","seconds"]),
+        verb("wait", json!({"predicate":{"type":"string","enum":["window_changed","element_appears","element_enabled","value_changed"]},"ref":eref,"seconds":{"type":"integer","minimum":1,"maximum":10}}), &["predicate","seconds"]),
         verb("ask", json!({"reason":{"enum":["ambiguous_target","target_missing","needs_value","other"]},"candidates":refs(5)}), &["reason","candidates"]),
         verb("finish", json!({"refs":refs(10)}), &["refs"]),
         verb("stop", json!({"reason":{"enum":["goal_impossible","unsafe","user_requested","other"]}}), &["reason"]),
-    ]})
+    ];
+
+    // Expose a usable parameter list even to tool renderers that only read
+    // top-level properties. Keep the closed per-verb shapes as constraints.
+    // Only verb and reason have different definitions across branches.
+    let verbs: Vec<_> = branches.iter().map(|b| &b["properties"]["verb"]["const"]).collect();
+    let mut properties = json!({
+        "verb": {"type":"string","enum":verbs,"description":"Required action. Use ask for a missing or ambiguous target."},
+        "reason": {
+            "type":"string",
+            "enum":["ambiguous_target","target_missing","needs_value","goal_impossible","unsafe","user_requested","other"],
+            "description":"Required for ask or stop. For a missing target use target_missing with verb ask and candidates []."
+        }
+    });
+    for branch in &branches {
+        for (key, field) in branch["properties"].as_object().unwrap() {
+            if properties.get(key).is_none() {
+                properties[key] = field.clone();
+            }
+        }
+    }
+    json!({
+        "type":"object", "properties":properties, "required":["verb","view"],
+        "additionalProperties":false, "anyOf":branches
+    })
 }
 
 const TOOL_NAME: &str = "propose";
-const TOOL_DESC: &str = "Propose exactly one next step.";
+const TOOL_DESC: &str = "Propose exactly one next step. Always include verb and view. For ask, include all four fields: verb, view, reason and candidates.";
 
 pub struct ChatCompletionsCodec;
 pub struct ResponsesCodec;
@@ -435,7 +459,8 @@ mod tests {
         for needle in ["slider, stepper or number field", "propose `inspect` on that control", "by dragging", "never try to set a slider or number yourself"] {
             assert!(SYSTEM_TEXT.contains(needle), "{needle}");
         }
-        assert_eq!(ADAPTER_VERSION, 4);
+        assert_eq!(ADAPTER_VERSION, 5);
+        assert_eq!(SCHEMA_VERSION, 2);
     }
 
     /// A look-alike ("Project plan" for "Project notes") is not a match: the prompt must say so and
@@ -511,6 +536,41 @@ mod tests {
         assert_eq!(resp["max_output_tokens"], 600);
         assert_eq!(resp["tools"].as_array().unwrap().len(), 1);
         assert_eq!(resp["tools"][0]["type"], "function");
+    }
+
+    #[test]
+    fn both_routes_publish_required_fields_outside_any_of() {
+        let prompt = Prompt { system: SYSTEM_TEXT.into(), user_text: "x".into(), image: None };
+        let chat = ChatCompletionsCodec.build("m", &prompt);
+        let responses = ResponsesCodec.build("m", &prompt);
+        let schema = &chat["tools"][0]["function"]["parameters"];
+        assert_eq!(schema, &responses["tools"][0]["parameters"]);
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["required"], json!(["verb", "view"]));
+        assert_eq!(schema["additionalProperties"], false);
+        let props = &schema["properties"];
+        assert_eq!(props["verb"]["type"], "string");
+        assert_eq!(props["view"]["type"], "integer");
+        assert_eq!(props["candidates"]["type"], "array");
+        let verbs = props["verb"]["enum"].as_array().unwrap();
+        assert_eq!(verbs.len(), 9);
+        for branch in schema["anyOf"].as_array().unwrap() {
+            let fields = branch["properties"].as_object().unwrap();
+            assert!(verbs.contains(&fields["verb"]["const"]));
+            for (key, field) in fields {
+                match key.as_str() {
+                    "verb" => {}
+                    "reason" => {
+                        let reasons = props[key]["enum"].as_array().unwrap();
+                        assert!(field["enum"].as_array().unwrap().iter().all(|r| reasons.contains(r)));
+                    }
+                    _ => assert_eq!(&props[key], field, "inconsistent top-level property {key}"),
+                }
+            }
+            if fields["verb"]["const"] == "ask" {
+                assert_eq!(branch["required"], json!(["verb","view","reason","candidates"]));
+            }
+        }
     }
 
     #[test]

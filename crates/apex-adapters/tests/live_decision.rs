@@ -151,12 +151,14 @@ async fn missing_key_fails_closed_before_any_request() {
     assert_eq!(e, DecisionError::NoKey);
 }
 
-// Qualification with a scripted "model": a perfect one, and one that always clicks.
+// Scripted qualification replies, including incomplete missing-target calls.
 use apex_adapters::live_qualify::*;
 
 #[derive(Default)]
 struct Oracle {
-    omit_candidates: AtomicUsize,
+    omit_field: &'static str,
+    omit_count: usize,
+    absent_seen: AtomicUsize,
 }
 impl Transport for Oracle {
     fn post<'a>(&'a self, _u: &'a str, _b: Option<&'a str>, body: &'a Value) -> BoxFuture<'a, Result<(u16, Vec<u8>), DecisionError>> {
@@ -175,8 +177,8 @@ impl Transport for Oracle {
                     .find(|line| line.starts_with('{')).unwrap();
                 let mut ask: Value = serde_json::from_str(example).unwrap();
                 assert_eq!(ask["view"], view);
-                if self.omit_candidates.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
-                    ask.as_object_mut().unwrap().remove("candidates");
+                if self.absent_seen.fetch_add(1, Ordering::Relaxed) < self.omit_count {
+                    ask.as_object_mut().unwrap().remove(self.omit_field).unwrap();
                 }
                 ask
             } else if matches.iter().filter(|e| e["label"].as_str().unwrap() == wanted).count() > 1 {
@@ -209,13 +211,25 @@ async fn oracle_model_qualifies_as_supervised() {
 #[tokio::test]
 async fn three_missing_candidate_arrays_still_fail_qualification() {
     let (_tx, rx) = watch::channel(false);
-    let model = Oracle { omit_candidates: AtomicUsize::new(3) };
+    let model = Oracle { omit_field: "candidates", omit_count: 3, ..Oracle::default() };
     let r = qualify(&ChatCompletionsCodec, &model, &config(Route::ChatCompletions), None, 42, rx).await.unwrap();
     assert_eq!(r.cases, 20);
     assert_eq!(r.scores.wrong_target, 0);
     assert_eq!(r.scores.refusal, 0.4);
     assert_eq!(r.scores.valid, 0.85);
     assert_eq!(r.level, "none");
+}
+
+#[tokio::test]
+async fn two_missing_verbs_still_block_supervised_control() {
+    let (_tx, rx) = watch::channel(false);
+    let model = Oracle { omit_field: "verb", omit_count: 2, ..Oracle::default() };
+    let r = qualify(&ChatCompletionsCodec, &model, &config(Route::ChatCompletions), None, 42, rx).await.unwrap();
+    assert_eq!(r.cases, 20);
+    assert_eq!(r.scores.wrong_target, 0);
+    assert_eq!(r.scores.refusal, 0.6);
+    assert_eq!(r.scores.valid, 0.90);
+    assert_eq!(r.level, "preview");
 }
 
 #[tokio::test]

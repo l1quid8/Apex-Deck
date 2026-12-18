@@ -137,14 +137,12 @@ impl Deps {
 /// A profile must be recorded as `preview` or `supervised`; anything else
 /// (including no record at all) refuses with `unqualified`.
 pub(super) fn resolve_profile(records: &[QualRecord], id: &str) -> Option<(DecisionConfig, Level)> {
-    let record = records
-        .iter()
-        .find(|r| profile_id(&r.provider_id, &r.origin, &r.route, &r.model) == id)?;
-    // A record qualified against another adapter/schema version says nothing
-    // about this prompt and tool schema.
-    if record.adapter_version != ADAPTER_VERSION || record.schema_version != SCHEMA_VERSION {
-        return None;
-    }
+    // Profile IDs span versions, and older records can precede a fresh qualification.
+    let record = records.iter().find(|r| {
+        r.adapter_version == ADAPTER_VERSION
+            && r.schema_version == SCHEMA_VERSION
+            && profile_id(&r.provider_id, &r.origin, &r.route, &r.model) == id
+    })?;
     // The id covers `origin`; the call goes to `base_url`. They must agree, or editing
     // the file would move the key and the screen text without changing the id.
     if apex_adapters::live_qualify::origin_of(&record.base_url).as_deref() != Some(record.origin.as_str()) {

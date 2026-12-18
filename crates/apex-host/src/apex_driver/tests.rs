@@ -1338,6 +1338,15 @@ mod live {
         let mut old = rec("supervised");
         old.adapter_version += 1;
         assert!(resolve_profile(&[old], &id).is_none());
+        // Saving a new qualification leaves older versions first in the file.
+        let stale_adapter = QualRecord { adapter_version: ADAPTER_VERSION - 1, ..rec("preview") };
+        let stale_schema = QualRecord { schema_version: SCHEMA_VERSION - 1, ..rec("none") };
+        assert!(matches!(
+            resolve_profile(&[stale_adapter, stale_schema, rec("supervised")], &id),
+            Some((_, Level::Supervised))
+        ));
+        let stale_pass = QualRecord { adapter_version: ADAPTER_VERSION - 1, ..rec("supervised") };
+        assert!(resolve_profile(&[stale_pass, rec("none")], &id).is_none());
         // base_url must belong to the recorded origin that the id covers.
         let mut moved = rec("supervised");
         moved.base_url = "https://elsewhere.example/v1".into();
