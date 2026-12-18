@@ -1,6 +1,7 @@
 import AppKit
 
 let options = Options.parse(CommandLine.arguments)
+let practice = CommandLine.arguments.contains("--practice")
 let truth = Truth()
 
 final class ListDocument: NSView {
@@ -120,7 +121,7 @@ final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NS
   func build() -> NSWindow {
     let w = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 640, height: 720),
                      styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-    w.title = CommandLine.arguments.contains("--practice") ? "Driver Dev Practice" : "Live Fixture"
+    w.title = practice ? "Driver Dev Practice" : "Live Fixture"
     let v = w.contentView!
     func label(_ s: String, _ y: CGFloat) {
       let l = NSTextField(labelWithString: s); l.frame = NSRect(x: 16, y: y, width: 120, height: 20); v.addSubview(l)
@@ -196,7 +197,7 @@ final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NS
 }
 
 // A crashed practice helper must not leave a convincing but disconnected window.
-if CommandLine.arguments.contains("--practice") {
+if practice {
   let parent = getppid()
   guard parent > 1 else { exit(1) }
   _ = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
@@ -205,7 +206,9 @@ if CommandLine.arguments.contains("--practice") {
 }
 let app = NSApplication.shared
 let background = CommandLine.arguments.contains("--background")
-app.setActivationPolicy(background ? .accessory : .regular)
+// Adding a Dock tile can resize the Dock and trigger the Island's display
+// change stop during consent. Keep the practice window active without a tile.
+app.setActivationPolicy(background || practice ? .accessory : .regular)
 let controller = Controller()
 let window = controller.build()
 if background {
@@ -214,7 +217,7 @@ if background {
   window.makeKeyAndOrderFront(nil)
   app.activate(ignoringOtherApps: true)
 }
-if CommandLine.arguments.contains("--practice") {
+if practice {
   NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window,
     queue: .main) { _ in NSApp.terminate(nil) }
 }
