@@ -48,8 +48,24 @@ if (['darwin', 'win32'].includes(process.platform) && fs.existsSync(hmrBin) && u
   env.APEX_DAEMON_BIN = devTest.daemon;
 }
 ensureVerifiableSignature(electronApp(electron));
+let stopDriver;
+if (env.APEX_DRIVER_HMR === '1') {
+  const { allowCompanion, startDriverDev } = await import('../scripts/driver-dev.mjs');
+  if (!allowCompanion(env, repo)) throw new Error('Driver Dev needs the isolated macOS Dev-HMR profile.');
+  stopDriver = startDriverDev();
+}
 const app = spawn(electron, ['.'], { stdio: 'inherit', env });
+if (stopDriver) {
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    process.once(signal, () => {
+      void stopDriver();
+      app.kill(signal);
+    });
+  }
+  app.once('error', () => { void stopDriver(); });
+}
 app.on('exit', async (code) => {
+  await stopDriver?.();
   await server.close();
   process.exit(code ?? 0);
 });

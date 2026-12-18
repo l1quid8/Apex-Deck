@@ -12,6 +12,17 @@
 
 ## 1 / How to use this packet
 
+### Interactive Dev HMR on macOS
+
+Double-click `scripts/ApexDriver Dev.command` in the checkout you are editing or run `npm run driver:dev`. This launches the native companion alone and works alongside an open Deck. To run it with the isolated Dev-HMR desktop instead, set `APEX_DRIVER_HMR=1` in the Dev-HMR launch environment. The desktop integration requires the local debug daemon and the verified Dev-HMR data directory. Leave the installed Preview session stopped so there is only one active approval cue. Use one launcher at a time.
+
+1. On an unlocked Mac, choose **Start Practice**. Use sample text only. The debug helper needs Accessibility and Input Monitoring. Screen Recording enables live visual checks. If startup fails, check the launching terminal for the missing permission.
+2. Click the **Driver Dev Practice** title bar, then the keyboard on the **Dev** Island. Send `select Blue cable`. Expect a cue and no selection. Save a Swift source file during the cue. The old window should close immediately, and the rebuilt app should ask for consent again with nothing selected.
+3. Repeat the goal and physically press ⌘↵ once to select the row. Try `Type test into Note without submitting`, then Pause and Resume at the cue. Note must stay empty. Esc declines. Double Esc stops. Use **Driver Dev → Open ApexDriver** for a new window.
+4. Other offline examples include `select Blue adapter`, `select Red cable` (missing), `click Archive` (disabled), `scroll Items down`, `click Apply`, `adjust Warmth` and `adjust Size`. The local planner handles a small vocabulary. It never calls a provider, uses a microphone or reads installed qualifications.
+
+Native Swift and Rust saves restart practice with fresh processes and private socket pairs. Vite continues to handle renderer edits. A failed build leaves practice closed until the next save. Ctrl-C in the launcher terminal or quitting the accompanying Dev desktop stops the watcher. Reacquire the apps by bundle ID (`dev.apexdeck.driver.practice` and `test.apexdriver.practice`) after each restart. Practice input is directed to its own child process. Verify real foreground delivery, voice and provider behavior separately in the signed Preview.
+
 ### Local iteration on macOS
 
 Run `npm run driver:test -- --watch` from the task worktree. Keep it running while fixing a bug. Add a failing case with synthetic data, save the fix, and check the next result. A change during compilation queues a fresh run. Ctrl-C stops the watcher. Omit `--watch` for a single run with an exit code. Cargo uses cached dependencies offline.

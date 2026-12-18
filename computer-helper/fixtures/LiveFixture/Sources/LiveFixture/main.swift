@@ -114,7 +114,7 @@ final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NS
   func build() -> NSWindow {
     let w = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 640, height: 720),
                      styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-    w.title = "Live Fixture"
+    w.title = CommandLine.arguments.contains("--practice") ? "Driver Dev Practice" : "Live Fixture"
     let v = w.contentView!
     func label(_ s: String, _ y: CGFloat) {
       let l = NSTextField(labelWithString: s); l.frame = NSRect(x: 16, y: y, width: 120, height: 20); v.addSubview(l)
@@ -187,6 +187,14 @@ final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NS
   }
 }
 
+// A crashed practice helper must not leave a convincing but disconnected window.
+if CommandLine.arguments.contains("--practice") {
+  let parent = getppid()
+  guard parent > 1 else { exit(1) }
+  _ = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
+    if getppid() != parent { exit(0) }
+  }
+}
 let app = NSApplication.shared
 let background = CommandLine.arguments.contains("--background")
 app.setActivationPolicy(background ? .accessory : .regular)
@@ -197,6 +205,10 @@ if background {
 } else {
   window.makeKeyAndOrderFront(nil)
   app.activate(ignoringOtherApps: true)
+}
+if CommandLine.arguments.contains("--practice") {
+  NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window,
+    queue: .main) { _ in NSApp.terminate(nil) }
 }
 truth.emit("start")
 app.run()

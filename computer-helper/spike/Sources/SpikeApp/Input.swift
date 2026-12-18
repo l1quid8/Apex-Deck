@@ -191,7 +191,11 @@ final class Input {
   private func pause(_ seconds: Double) { Thread.sleep(forTimeInterval: seconds) }
   private func postGlobal(_ event: CGEvent?) throws {
     guard let event = event else { throw Refusal("event_creation_failed") }
+    #if APEX_DRIVER_PRACTICE
+    throw Refusal("not_allowed")
+    #else
     event.post(tap: .cghidEventTap)
+    #endif
   }
   private func postBackground(_ event: CGEvent?, pid: pid_t, attachAuth: Bool) throws {
     guard let event = event else { throw Refusal("event_creation_failed") }
@@ -599,6 +603,14 @@ final class Input {
   /// Live replace_field only (foreground). Posts one Unicode key event pair with the real keyboard;
   /// callers keep `units` ≤ 16 UTF-16 units. Additive: no existing signature or behaviour changed.
   func postForegroundText(_ units: [UInt16]) throws {
+    try postTextPair(units) { try postGlobal($0) }
+  }
+  #if APEX_DRIVER_PRACTICE
+  func postPracticeText(_ units: [UInt16], pid: pid_t) throws {
+    try postTextPair(units) { try postBackground($0, pid: pid, attachAuth: true) }
+  }
+  #endif
+  private func postTextPair(_ units: [UInt16], post: (CGEvent) throws -> Void) throws {
     guard !units.isEmpty, units.count <= 16,
       let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
       let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
@@ -606,8 +618,8 @@ final class Input {
     down.flags = []; up.flags = []
     down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
     up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-    try postGlobal(down)
-    try postGlobal(up)
+    try post(down)
+    try post(up)
   }
   #endif
 }

@@ -28,7 +28,11 @@ struct FocusMemory<App: Equatable> {
 
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    #if APEX_DRIVER_PRACTICE
+    private let controller = PracticeRuntime.controller()
+    #else
     private let controller = IslandController()
+    #endif
     private let loginItem = LoginItemManager()
     private lazy var registrar = ShortcutRegistrar { [weak self] in self?.shortcutPressed() }
     private var panel: IslandPanel?
@@ -45,12 +49,26 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var focus = FocusMemory<NSRunningApplication>()
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        #if APEX_DRIVER_PRACTICE
+        guard NSRunningApplication.runningApplications(withBundleIdentifier: "dev.apexdeck.driver.practice")
+            .allSatisfy({ $0.processIdentifier == getpid() || $0.isTerminated }) else {
+            NSLog("[Driver Dev] Another practice Island is open. Quit it before starting a new one.")
+            exit(1)
+        }
+        // An abruptly killed watcher cannot leave an input session running.
+        let parent = getppid()
+        guard parent > 1 else { exit(1) }
+        _ = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
+            if getppid() != parent { exit(0) }
+        }
+        #else
         var voiceParts = VoiceEngineParts()
         voiceParts.makeCloudRoute = { [weak controller] in
             guard let controller else { throw VoiceEngineError.cloudUnavailable }
             return try await controller.makeCloudRoute()
         }
         controller.voiceEngine = LiveVoiceEngine(parts: voiceParts)
+        #endif
         controller.observe { [weak self] in self?.refresh() }
         controller.onNeedsConsent = { [weak self] in self?.askConsent() }
         restoreShortcut()
@@ -68,10 +86,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             appleEvent: NSAppleEventManager.shared().currentAppleEvent,
             arguments: ProcessInfo.processInfo.arguments
         )
+        #if !APEX_DRIVER_PRACTICE
         if UserDefaults.standard.bool(forKey: "shortcutEnabled") {
             enableShortcut()
             if registrar.current == nil { return }
         }
+        #endif
         if !backgroundLaunch {
             invoke()
         }
@@ -292,6 +312,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func updateStatusIcon() {
+        #if APEX_DRIVER_PRACTICE
+        item?.length = NSStatusItem.variableLength
+        item?.button?.title = "Driver Dev"
+        item?.button?.toolTip = "ApexDriver Dev · Offline practice"
+        #else
         // The menu closes as soon as Run Test is pressed. Keep progress visible.
         let testing = controller.qualifyingTargetID != nil
         item?.length = testing ? NSStatusItem.variableLength : NSStatusItem.squareLength
@@ -306,6 +331,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             item?.button?.image = NSImage(systemSymbolName: "sparkle", accessibilityDescription: "ApexDriver")
             item?.button?.toolTip = "ApexDriver"
         }
+        #endif
     }
 
     public func menuNeedsUpdate(_ menu: NSMenu) {
@@ -372,6 +398,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if controller.model.isVisible {
             menu.addItem(withTitle: "Stop Preview", action: #selector(stop), keyEquivalent: "").target = self
         }
+        #if APEX_DRIVER_PRACTICE
+        menu.addItem(.separator())
+        addAppearanceItem(to: menu)
+        #else
         if controller.model.phase == .idle || controller.model.phase == .ended {
             menu.addItem(.separator())
             let enabled = registrar.current != nil
@@ -415,6 +445,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.addItem(withTitle: "Turn Off ApexDriver and Unified Computer Use",
                      action: #selector(emergencyOff), keyEquivalent: "").target = self
         menu.addItem(.separator())
+        #endif
         menu.addItem(withTitle: "Quit ApexDriver", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
 
@@ -680,10 +711,24 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         window.isReleasedWhenClosed = false
         window.collectionBehavior.insert(.moveToActiveSpace)
         consent = window
+        #if APEX_DRIVER_PRACTICE
+        window.title = "ApexDriver Dev · Offline practice"
+        let body = NSTextField(wrappingLabelWithString: """
+            This session controls only its own practice window. No microphone or paid model is used.
+
+            Try “select Blue cable”, then “Type test into Note”. Each action needs ⌘↵. Esc declines.
+
+            Saving code restarts practice and clears the window.
+            """)
+        #else
         window.title = "Start an ApexDriver preview?"
         let body = NSTextField(wrappingLabelWithString: controller.consentText())
+        #endif
         body.frame = NSRect(x: 20, y: 65, width: 360, height: 145)
         let start = NSButton(title: "Start Preview", target: self, action: #selector(consentGiven))
+        #if APEX_DRIVER_PRACTICE
+        start.title = "Start Practice"
+        #endif
         let decline = NSButton(title: "Not Now", target: self, action: #selector(consentDeclined))
         decline.keyEquivalent = "\u{1b}"
         let buttons = NSStackView(views: [decline, start])

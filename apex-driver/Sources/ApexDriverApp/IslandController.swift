@@ -279,7 +279,11 @@ final class IslandController {
     var muted: Bool { model.muted }
     var paused: Bool { model.phase == .paused }
     var audioLabel: String { model.audioLabel }
+    #if APEX_DRIVER_PRACTICE
+    var target: String { "Dev" }
+    #else
     var target: String { model.target ?? "Preview" }
+    #endif
     var isLive: Bool { model.isLive }
 
     func observe(_ handler: @escaping () -> Void) { changed = handler }
@@ -522,6 +526,9 @@ final class IslandController {
     }
 
     private func fail(_ error: Error) {
+        #if APEX_DRIVER_PRACTICE
+        NSLog("[Driver Dev] Session failed in %@ (%@)", String(describing: model.phase), String(describing: error))
+        #endif
         let message: String
         switch error as? InstalledRuntime.Failure {
         case .disabled:
