@@ -56,11 +56,9 @@ struct IslandModel: Sendable {
     var canSubmitDraft: Bool {
         phase == .typing && !draftTooLong && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+    var canOpenText: Bool { phase == .ready || phase == .listening || phase == .held }
     var acceptsTextRequest: Bool {
-        switch phase {
-        case .reserving, .consent, .consenting, .ready: return true
-        case .idle, .typing, .reviewing, .paused, .ended, .listening, .thinking, .acting, .held: return false
-        }
+        canOpenText || phase == .reserving || phase == .consent || phase == .consenting
     }
     private(set) var shelf: ShelfMessage?
     private(set) var pendingConfirm: ShelfMessage?
@@ -185,6 +183,9 @@ struct IslandModel: Sendable {
         switch effect {
         case .mute:
             muted = true
+            // Mute interrupts the host task. There is no final transcript or
+            // completion event to move the Island out of the cancelled phase.
+            if phase == .listening || phase == .thinking || phase == .acting { phase = .ready }
             if phase == .typing { shelf = draftMessage(); return }
             if phase == .reviewing { return }
             if phase == .ready || phase == .paused {
@@ -218,16 +219,12 @@ struct IslandModel: Sendable {
 
     /// Open text entry. Suspends dispatch and takes key focus.
     mutating func openText() -> [IslandEffect] {
-        switch phase {
-        case .ready, .held:
-            resumePhase = phase
-            phase = .typing
-            shelf = draftMessage()
-            return []
-        case .idle, .reserving, .consent, .consenting, .paused, .typing, .reviewing, .ended,
-             .listening, .thinking, .acting:
-            return []
-        }
+        guard canOpenText else { return [] }
+        // Text entry closes the utterance. Esc must not revive it or undo a takeover.
+        resumePhase = phase == .held ? .held : .ready
+        phase = .typing
+        shelf = draftMessage()
+        return []
     }
 
     mutating func updateDraft(_ value: String) {
@@ -296,7 +293,10 @@ struct IslandModel: Sendable {
     mutating func driverPhase(_ next: DriverPhase) {
         guard isLive, !pauseAcknowledged, phase != .typing, phase != .reviewing else { return }
         switch next {
-        case .listening: phase = .listening; shelf = ShelfMessage(.status, "Listening · Actions paused")
+        case .listening:
+            guard !muted else { return }
+            phase = .listening
+            shelf = ShelfMessage(.status, "Listening · Actions paused")
         case .thinking: phase = .thinking; shelf = ShelfMessage(.status, "Thinking…")
         case .acting: phase = .acting; shelf = ShelfMessage(.status, "Working on it…")
         case .held: phase = .held; shelf = Self.heldMessage
@@ -386,7 +386,7 @@ struct IslandModel: Sendable {
     }
 
     mutating func showSteer(_ words: String) {
-        guard phase == .ready || phase == .paused else { return }
+        guard !muted, phase == .ready || phase == .listening || phase == .paused else { return }
         shelf = ShelfMessage(.steer, words)
     }
 

@@ -128,6 +128,39 @@ struct IslandEventModelTests {
         #expect(m.shelf?.words == "Approved once")
     }
 
+    @Test func muteReleasesListeningAndIgnoresALateOnset() {
+        var m = live()
+        m.driverPhase(.listening)
+        #expect(m.toggleMute() == [.mute])
+        #expect(!m.muted && m.phase == .listening)
+        m.acknowledged(.mute)
+        m.driverPhase(.listening)
+        #expect(m.muted && m.phase == .ready && m.shelf?.words == "Preview muted")
+        #expect(m.acceptsTextRequest)
+        m.acknowledged(.unmute)
+        m.driverPhase(.listening)
+        #expect(m.phase == .listening)
+    }
+
+    @Test func typingCanReplaceSpeechAndEscapeDoesNotRestartIt() {
+        var m = live()
+        m.driverPhase(.listening)
+        m.showSteer("I didn't catch that · Say it again or type")
+        #expect(m.shelf?.words.contains("didn't catch") == true)
+        #expect(m.acceptsTextRequest)
+        _ = m.openText()
+        #expect(m.canBecomeKey)
+        m.updateDraft("type test")
+        m.driverPhase(.listening)
+        #expect(m.dismissText().isEmpty)
+        #expect(m.phase == .ready && m.draft == "type test")
+        m.tookOver(.pointer)
+        #expect(m.acceptsTextRequest)
+        _ = m.openText()
+        _ = m.dismissText()
+        #expect(m.phase == .held)
+    }
+
     @Test func pauseIsAvailableWhileTheIslandIsWorking() {
         for phase in [DriverPhase.thinking, .listening, .acting, .held] {
             var m = live()

@@ -626,6 +626,42 @@ struct IslandControllerTests {
         return defaults
     }
 
+    @Test func typingDuringListeningDropsASpeechGoalWaitingBehindOnset() async throws {
+        let engine = MuteEngine()
+        let (ui, daemon, _) = try await reserve(defaults: voiceDefaults("local"))
+        ui.voiceEngine = engine
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request(); try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+
+        engine.output?(.sendOnset(epoch: 1, utterance: 1))
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "onset")
+        ui.handle(.phase(.listening))
+        engine.output?(.sendGoal(text: "stale", source: .speech, utterance: 1, epoch: 1))
+        ui.openText()
+        #expect(ui.canBecomeKey)
+        ui.updateDraft("type test")
+        ui.dismissText()
+        #expect(ui.model.phase == .ready)
+        try daemon.answer("ready")
+
+        // A later command on the same queue must be next, even after Esc.
+        ui.updateIslandRects([[0, 0, 200, 32]])
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "island_rects")
+        try daemon.answer("ready")
+        ui.openText()
+        ui.submitDraft()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        let typed = try daemon.request()
+        #expect(typed["op"] as? String == "text" && typed["text"] as? String == "type test")
+        try daemon.answer("ready")
+        try await waitUntil { !ui.busy }
+        ui.stop()
+    }
+
     /// Mute closes the audio gate at once; the host hears about it afterwards.
     @Test func muteClosesTheAudioGateBeforeTheHostReplies() async throws {
         let engine = MuteEngine()
@@ -637,6 +673,7 @@ struct IslandControllerTests {
         try daemon.answer("ready")
         try await waitUntil { ui.isLive && !ui.busy }
         #expect(engine.started == [.local])
+        ui.handle(.phase(.listening))
         ui.toggleMute()
         // The host has not answered `mute` yet.
         #expect(engine.muted == [true])
@@ -645,6 +682,10 @@ struct IslandControllerTests {
         #expect(!ui.muted)
         try daemon.answer("ready")
         try await waitUntil { ui.muted }
+        ui.handle(.phase(.listening))
+        #expect(ui.model.canOpenText && ui.model.phase == .ready)
+        ui.openText()
+        #expect(ui.canBecomeKey && ui.muted)
     }
 
     /// Pressing Mute while another command is in flight is not dropped: the gate closes now and the

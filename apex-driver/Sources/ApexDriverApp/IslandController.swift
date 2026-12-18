@@ -304,16 +304,21 @@ final class IslandController {
 
     /// A host event (C3). Order is preserved by the main actor hop.
     func handle(_ event: RuntimeEvent) {
+        let wasTyping = model.canBecomeKey
         switch event {
         case .phase(let phase): model.driverPhase(phase)
         case .shelf(let message): model.hostShelf(message)
         case .confirm(let id, let message): model.confirmRequested(actionID: id, message: message)
         case .confirmCleared(let id, let outcome): model.confirmCleared(actionID: id, outcome: outcome)
-        case .takeover(let reason): model.tookOver(reason); voice.tookOver()
+        case .takeover(let reason):
+            speechGeneration &+= 1
+            model.tookOver(reason)
+            voice.tookOver()
         case .ended(let reason):
             release()
             model.hostEnded(reason)
         }
+        if wasTyping && !model.canBecomeKey { voice.textEnded() }
         refresh()
     }
 
@@ -354,6 +359,9 @@ final class IslandController {
 
     @ObservationIgnored private var lastRects: [[Int]] = []
     @ObservationIgnored private var auxiliaryChain: Task<Void, Never>?
+    // The audio gate drops future transcripts. Also invalidate speech still
+    // waiting behind another command, even if typing has since been dismissed.
+    @ObservationIgnored private var speechGeneration: UInt64 = 0
 
     private func auxiliary(_ command: RuntimeSession.Command) {
         guard let runtime else { return }
@@ -371,8 +379,15 @@ final class IslandController {
         }
         let id = attempt
         let previous = auxiliaryChain
+        let generation = speechGeneration
         auxiliaryChain = Task { [weak self] in
             await previous?.value
+            switch command {
+            case .onset, .goal:
+                guard let self, self.attempt == id, generation == self.speechGeneration,
+                      !self.model.muted, !self.model.canBecomeKey else { return }
+            default: break
+            }
             do { try await runtime.perform(command) }
             catch is RuntimeSession.DialRefused {
                 guard let self, self.attempt == id, case let .dial(ref, view, _, _) = command,
@@ -394,7 +409,10 @@ final class IslandController {
     /// told afterwards (and right after any command still in flight). Unmuting waits for the host.
     func toggleMute() {
         let muting = model.isLive && !model.muted
-        if muting { voice.setMuted(true) }
+        if muting {
+            speechGeneration &+= 1
+            voice.setMuted(true)
+        }
         if busy {
             if muting { deferredMute = true }
             return
@@ -402,11 +420,16 @@ final class IslandController {
         apply(model.toggleMute())
     }
     @ObservationIgnored private var deferredMute = false
-    func togglePause() { if !busy { apply(model.togglePause()) } }
-    func openText() {
+    func togglePause() {
         guard !busy else { return }
+        speechGeneration &+= 1
+        apply(model.togglePause())
+    }
+    func openText() {
+        guard !busy, model.canOpenText else { return }
+        speechGeneration &+= 1
+        voice.textBegan()
         apply(model.openText())
-        if model.canBecomeKey { voice.textBegan() }
     }
     func updateDraft(_ value: String) { model.updateDraft(value) }
     func submitDraft() {

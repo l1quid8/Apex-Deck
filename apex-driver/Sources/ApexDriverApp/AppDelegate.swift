@@ -114,7 +114,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func openRequestedText() {
-        guard textRequested, controller.model.phase == .ready, !controller.busy else { return }
+        guard textRequested, controller.model.canOpenText, !controller.busy else { return }
         textRequested = false
         controller.openText()
     }
