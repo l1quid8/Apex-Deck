@@ -1,5 +1,26 @@
 import CoreGraphics
 
+#if DEBUG
+/// A minimized window can resize the Dock while the practice prompt is open.
+/// Before consent there is no goal, approval or bound control to invalidate.
+struct PracticeDisplay: Equatable {
+    let id: UInt32
+    let frame: CGRect
+    let visible: CGRect
+    let scale: CGFloat
+
+    static func canKeepPrompt(_ phase: IslandPhase, from old: [Self], to new: [Self]) -> Bool {
+        guard phase == .reserving || phase == .consent,
+              old.count == new.count, old != new else { return false }
+        return zip(old, new).allSatisfy { a, b in
+            a.id != 0 && a.id == b.id && a.frame == b.frame && a.scale == b.scale &&
+            a.visible.minX == b.visible.minX && a.visible.maxX == b.visible.maxX &&
+            a.visible.maxY == b.visible.maxY && !b.visible.isEmpty
+        }
+    }
+}
+#endif
+
 /// Where the Island draws, in screen coordinates (origin bottom-left, as AppKit
 /// uses). Every value comes from the screen, never from the panel.
 struct IslandLayout: Equatable, Sendable {

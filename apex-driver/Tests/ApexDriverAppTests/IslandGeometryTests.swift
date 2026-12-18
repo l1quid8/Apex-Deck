@@ -4,6 +4,25 @@ import Testing
 
 /// Geometry is pure, so it can be checked without hardware.
 struct IslandGeometryTests {
+    #if DEBUG
+    @Test func dockResizeOnlyPreservesPracticeBeforeConsent() {
+        func display(_ bottom: CGFloat, id: UInt32 = 1, scale: CGFloat = 2, top: CGFloat = 849) -> PracticeDisplay {
+            PracticeDisplay(id: id, frame: CGRect(x: 0, y: 0, width: 1352, height: 878),
+                            visible: CGRect(x: 0, y: bottom, width: 1352, height: top - bottom), scale: scale)
+        }
+        let before = [display(83)]
+        let after = [display(78)]
+        #expect(PracticeDisplay.canKeepPrompt(.reserving, from: before, to: after))
+        #expect(PracticeDisplay.canKeepPrompt(.consent, from: after, to: before))
+        for phase in [IslandPhase.consenting, .ready, .reviewing, .acting, .paused, .typing] {
+            #expect(!PracticeDisplay.canKeepPrompt(phase, from: before, to: after))
+        }
+        for changed in [[], before, [display(78, id: 2)], [display(78, scale: 1)], [display(78, top: 840)]] {
+            #expect(!PracticeDisplay.canKeepPrompt(.consent, from: before, to: changed))
+        }
+    }
+    #endif
+
     private let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
     // Real readings from a 14-inch MacBook Pro: the areas either side of the camera.
     private let left = CGRect(x: 0, y: 950, width: 663.5, height: 32)
