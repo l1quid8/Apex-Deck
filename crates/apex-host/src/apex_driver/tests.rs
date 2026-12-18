@@ -823,11 +823,8 @@ mod live {
         assert_eq!(r.count("driver/dial"), 1);
     }
 
-    /// Review finding (Negron #1): a dial writes the target app's control, so `begin`/`set`
-    /// need `supervised`, read at the moment of the call. `end`/`revert` still reach the
-    /// helper so an open dial can close or restore the original value after the switch is pulled.
     #[tokio::test]
-    async fn dial_writes_need_supervised_but_end_and_revert_still_pass() {
+    async fn dial_release_cannot_commit_a_pending_value_after_revocation() {
         let reply: Arc<Reply> = Arc::new(|m, p| if m == "driver/dial" { Some(json!({"value":0.4,"min":0,"max":1})) } else { default_reply(m, p) });
         // Preview-only session: decide on, supervised off.
         let mut r = rig(decider(click_then_finish, false), Level::Preview, false, reply.clone(), |_| {}).await;
@@ -837,23 +834,36 @@ mod live {
             assert_eq!((v["state"].clone(), v["refused"].clone()), (json!("ready"), json!("not_allowed")), "{op}");
         }
         assert_eq!(r.count("driver/dial"), 0);
-        // Supervised session: the switch is pulled mid-drag.
+        // A preview profile cannot drive a dial even with the global switch on.
+        r.supervised.store(true, Ordering::SeqCst);
+        r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
+        assert_eq!(r.app.next().await["refused"], json!("not_allowed"));
+        assert_eq!(r.count("driver/dial"), 0);
+
+        // Numeric fields defer the actual write until release. Revoke after
+        // the last set, so there is no intervening command to catch it.
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
         r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
         assert_eq!(r.app.next().await["max"], json!(1));
-        r.supervised.store(false, Ordering::SeqCst);
         r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"set","value":0.5})).await;
-        assert_eq!(r.app.next().await["refused"], json!("not_allowed"));
-        for op in ["revert", "end"] {
-            r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":op})).await;
-            let v = r.app.next().await;
-            assert!(v.get("refused").is_none(), "{op}: {v}");
+        assert_eq!(r.app.next().await["max"], json!(1));
+        r.supervised.store(false, Ordering::SeqCst);
+        for op in ["end", "set", "revert"] {
+            let mut args = json!({"view":1,"ref":"e1","dial_op":op});
+            if op == "set" { args["value"] = json!(0.6); }
+            r.app.send("dial", args).await;
+            assert_eq!(r.app.next().await["refused"], json!("not_allowed"), "{op}");
         }
+        for _ in 0..50 {
+            if r.count("driver/fence") > 0 { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(r.log.lock().unwrap().iter().any(|(m,p)| m == "driver/fence" && p["open"] == false));
         let ops: Vec<String> = r.log.lock().unwrap().iter()
             .filter(|(m, _)| m == "driver/dial")
             .map(|(_, p)| p["op"].as_str().unwrap_or_default().to_string())
             .collect();
-        assert_eq!(ops, ["begin", "revert", "end"]);
+        assert_eq!(ops, ["begin", "set"]);
     }
 
     #[tokio::test]

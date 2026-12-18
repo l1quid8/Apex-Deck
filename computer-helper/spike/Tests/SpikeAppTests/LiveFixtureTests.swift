@@ -1,0 +1,163 @@
+#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+import AppKit
+import XCTest
+import SpikeCore
+@testable import SpikeApp
+
+/// Opt-in component test. Only the throwaway child receives AX writes. No key events,
+/// pointer input, live session, provider, microphone, or installed app is involved.
+final class LiveFixtureTests: XCTestCase {
+  private func eventually<T>(_ read: () -> T?) throws -> T {
+    let deadline = ProcessInfo.processInfo.systemUptime + 5
+    repeat {
+      if let result = read() { return result }
+      RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+    } while ProcessInfo.processInfo.systemUptime < deadline
+    throw Refusal("fixture_timeout")
+  }
+
+  func testLiveWindow() throws {
+    guard let path = ProcessInfo.processInfo.environment["APEX_DRIVER_TEST_FIXTURE"] else {
+      throw XCTSkip("LiveFixture/scripts/run.sh --check only")
+    }
+    let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+    let bundle = try XCTUnwrap(Bundle(url: url)?.bundleIdentifier)
+    let prefix = "test.apexdriver.livefixture."
+    guard bundle.hasPrefix(prefix), UUID(uuidString: String(bundle.dropFirst(prefix.count))) != nil,
+      AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else { throw Refusal("fixture_preflight_failed") }
+    let child = Process()
+    child.executableURL = url.appendingPathComponent("Contents/MacOS/LiveFixture")
+    child.arguments = ["--background", "--seed", "7"]
+    let log = url.deletingLastPathComponent().appendingPathComponent("events.jsonl")
+    try Data().write(to: log, options: .withoutOverwriting)
+    let output = try FileHandle(forWritingTo: log)
+    defer { try? output.close() }
+    child.standardOutput = output
+    try child.run()
+    defer { if child.isRunning { child.terminate() }; child.waitUntilExit() }
+    let id = child.processIdentifier
+    let root = AXUIElementCreateApplication(id)
+    let window: AXUIElement = try eventually {
+      let windows = BackgroundSupport.allWindows(root: root)
+      return windows.count == 1 && string(windows[0], kAXTitleAttribute) == "Live Fixture" ? windows[0] : nil
+    }
+    let app = try XCTUnwrap(NSRunningApplication(processIdentifier: id))
+    let number = try XCTUnwrap(windowNumber(window))
+    guard child.isRunning, app.bundleIdentifier == bundle,
+      app.executableURL?.resolvingSymlinksInPath() == child.executableURL,
+      pid(window) == id, LiveHelperBackend.windowRows().contains(where: { $0.pid == id && $0.windowID == number })
+    else { throw Refusal("wrong_fixture") }
+
+    let frame = try XCTUnwrap(rect(window))
+    let read = LiveProjector().read(window: window, windowID: number, frame: frame)
+    func control(_ role: String, _ label: String) throws -> AXUIElement {
+      let matches = read.nodes.filter { $0.role == role && $0.label == label }
+      guard matches.count == 1, let match = matches.first, pid(match.handle) == id, child.isRunning,
+        let bounds = match.frame, frame.contains(bounds) else { throw Refusal("missing_control_\(label)") }
+      return match.handle
+    }
+    let slider = AXDialElement(ax: try control("AXSlider", "Warmth"))
+    let size = AXDialElement(ax: try control("AXTextField", "Size"))
+    XCTAssertEqual(try AXDial.probe(slider), .init(value: 0.5, min: 0, max: 1))
+    XCTAssertEqual(try AXDial.probe(size), .init(value: 24, min: 8, max: 72))
+    XCTAssertEqual(attr(try control("AXButton", "Archive"), kAXEnabledAttribute) as? Bool, false)
+    XCTAssertEqual(attr(try control("AXTextField", "Note"), kAXEnabledAttribute) as? Bool, false)
+    let items = try control("AXScrollArea", "Items")
+    XCTAssertTrue(try XCTUnwrap(rect(items)).contains(try XCTUnwrap(rect(control("AXCell", "Item 1")))))
+
+    let (numeric, _) = try AXDial.begin(size)
+    _ = try numeric.set(37, live: size)
+    XCTAssertEqual(size.readNumber(), 24)
+    _ = try numeric.end(live: size)
+    XCTAssertEqual(size.readNumber(), 37)
+    let (dial, _) = try AXDial.begin(slider)
+    _ = try dial.set(0.75, live: slider)
+    XCTAssertEqual(slider.readNumber(), 0.75)
+    _ = try dial.revert(live: slider)
+    XCTAssertEqual(slider.readNumber(), 0.5)
+    func recorded() throws -> [[String: Any]] {
+      try Data(contentsOf: log).split(separator: 10).map {
+        try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0)) as? [String: Any])
+      }
+    }
+    let events = try recorded()
+    XCTAssertEqual(events.compactMap { $0["event"] as? String }, ["start", "size", "warmth", "warmth"])
+    XCTAssertEqual(events.compactMap { $0["seq"] as? Int }, [1, 2, 3, 4])
+    XCTAssertEqual(events.compactMap { $0["size"] as? Double }, [24, 37, 37, 37])
+    XCTAssertEqual(events.compactMap { $0["warmth"] as? Double }, [0.5, 0.5, 0.75, 0.5])
+    XCTAssertTrue(events.allSatisfy { $0["delayed_count"] as? Int == 0 && $0["selected_row"] is NSNull })
+    let times = events.compactMap { $0["uptime_ms"] as? Int }
+    XCTAssertEqual(times.count, events.count)
+    XCTAssertEqual(times, times.sorted())
+    for key in ["inner", "outer"] {
+      XCTAssertEqual(events.first?[key + "_y"] as? Double, 0)
+      XCTAssertGreaterThan(try XCTUnwrap(events.first?[key + "_max"] as? Double), 0)
+    }
+
+    try checkCapture(app, number, slider)
+    let after = try recorded()
+    XCTAssertEqual(after.dropFirst(events.count).compactMap { $0["warmth"] as? Double }, [1, 0])
+    // Scroll only the child viewport. Verify the container did not move with it.
+    let bar = try XCTUnwrap(element(items, kAXVerticalScrollBarAttribute))
+    guard pid(bar) == id, child.isRunning else { throw Refusal("wrong_fixture") }
+    for position in [0.5, 1.0] {
+      let expected = try XCTUnwrap(events.first?["inner_max"] as? Double) * position
+      let result = AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: position))
+      XCTAssertEqual(result, .success)
+      let last: [String: Any] = try eventually {
+        guard let row = try? recorded().last, let y = row["inner_y"] as? Double, abs(y - expected) < 1 else { return nil }
+        return row
+      }
+      XCTAssertEqual(last["event"] as? String, "inner_scroll")
+      XCTAssertEqual(last["outer_y"] as? Double, 0)
+    }
+  }
+
+  private func checkCapture(_ app: NSRunningApplication, _ number: CGWindowID, _ slider: AXDialElement) throws {
+    let capture = LiveCapture(windowID: number)
+    defer { capture.stop() }
+    let started = expectation(description: "one-window stream started")
+    capture.start { result in
+      if case .failure(let error) = result { XCTFail(error.code) }
+      started.fulfill()
+    }
+    wait(for: [started], timeout: 5)
+    let clock = { ProcessInfo.processInfo.systemUptime }
+    let ax = Accessibility()
+    func trial(_ effect: () throws -> Void) throws -> Bool {
+      // A frozen stream, a missing comparison, or a motionless window cannot pass.
+      let baseline: ChangeEvidence.Envelope = try eventually {
+        guard let frames = capture.envelopeSnapshot(), frames.movingShare() > 0.003,
+          frames.movingShare() < ChangeEvidence.Envelope.maxMovingShare else { return nil }
+        return frames
+      }
+      var fresh = false
+      let result = try ActionCheck.run(targetPID: app.processIdentifier, background: true,
+        validate: {}, focus: {}, prepare: {}, observe: { ax.view(app) }, act: effect,
+        wait: { Thread.sleep(forTimeInterval: $0) }, now: clock, envelope: { baseline },
+        streamAfter: { t in
+          let frame = capture.latestFrame(after: t)
+          if frame != nil { fresh = true }
+          return frame
+        })
+      XCTAssertTrue(fresh)
+      XCTAssertFalse(ActionCheck.axChanged(result.before, result.after))
+      return try XCTUnwrap(ActionCheck.changed(result.before, result.after))
+    }
+    for index in 1...20 {
+      Thread.sleep(forTimeInterval: Double(index * 37 % 250) / 1000)
+      XCTAssertFalse(try trial {}, "blink only, trial \(index)")
+    }
+    // Change the fixture's actual slider and colour swatch, outside the blink patch.
+    for value in [1.0, 0.0] {
+      Thread.sleep(forTimeInterval: ChangeEvidence.Envelope.window + 0.1)
+      XCTAssertTrue(try trial {
+        let (dial, _) = try AXDial.begin(slider)
+        _ = try dial.set(value, live: slider)
+        _ = try dial.end(live: slider)
+      })
+      XCTAssertEqual(slider.readNumber(), value)
+    }
+  }
+}
+#endif

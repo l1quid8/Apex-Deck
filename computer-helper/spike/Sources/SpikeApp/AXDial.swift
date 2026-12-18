@@ -30,11 +30,21 @@ struct AXDialElement: DialElement {
     return n.doubleValue
   }
   func valueSettable() -> Bool {
+    guard attr(ax, kAXEnabledAttribute) as? Bool != false, safe(ax) else { return false }
     var settable: DarwinBoolean = false
     return AXUIElementIsAttributeSettable(ax, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
   }
   func write(_ v: Double) -> Bool {
-    AXUIElementSetAttributeValue(ax, kAXValueAttribute as CFString, NSNumber(value: v)) == .success
+    // A numeric NSTextField publishes a string even when its bounds are numbers.
+    // Match the control's AXValue type on the first write. Never retry a write.
+    guard v.isFinite, let current = attr(ax, kAXValueAttribute) else { return false }
+    let value: CFTypeRef
+    if role == kAXTextFieldRole, let text = current as? String, DialPolicy.parse(text) != nil {
+      value = NSNumber(value: v).stringValue as CFString
+    } else if let number = current as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite {
+      value = NSNumber(value: v)
+    } else { return false }
+    return AXUIElementSetAttributeValue(ax, kAXValueAttribute as CFString, value) == .success
   }
 }
 
@@ -79,8 +89,12 @@ final class AXDial {
     }
   }
 
-  private func reading(_ fallback: Double) -> Reading {
-    Reading(value: element.readNumber() ?? fallback, min: policy.min, max: policy.max)
+  private func reading() throws -> Reading {
+    guard let value = element.readNumber(), value.isFinite, (policy.min...policy.max).contains(value) else {
+      open = false
+      throw DialRefusal.elementStale
+    }
+    return Reading(value: value, min: policy.min, max: policy.max)
   }
 
   /// `live` is the element re-resolved by the caller from the same ref; it must still be the same one.
@@ -89,7 +103,7 @@ final class AXDial {
     switch try policy.set(value, now: clock()) {
     case .write(let v):
       guard element.write(v) else { open = false; throw DialRefusal.notAllowed }
-      return reading(v)             // read back immediately; caller reports what the app holds
+      return try reading()
     case .deferred(let v):
       return Reading(value: v, min: policy.min, max: policy.max)
     }
@@ -98,15 +112,21 @@ final class AXDial {
   func end(live: DialElement) throws -> Reading {
     try check(live)
     open = false
+    if policy.kind == .numericText {
+      // No writes yet. Don't overwrite a concurrent edit or a now-protected field.
+      guard live.valueSettable(), live.readNumber() == policy.original,
+        live.bound(kAXMinValueAttribute) == policy.min, live.bound(kAXMaxValueAttribute) == policy.max
+      else { throw DialRefusal.elementStale }
+    }
     if let v = policy.end(now: clock()), !element.write(v) { throw DialRefusal.notAllowed }
-    return reading(policy.current)
+    return try reading()
   }
 
   func revert(live: DialElement) throws -> Reading {
     try check(live)
     open = false
     if let v = policy.revert(), !element.write(v) { throw DialRefusal.notAllowed }
-    return reading(policy.original)
+    return try reading()
   }
 
   /// Onset, takeover, stop: end with no further write.

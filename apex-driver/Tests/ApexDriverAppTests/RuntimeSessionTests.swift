@@ -494,6 +494,31 @@ struct IslandControllerTests {
         #expect(ui.shelf == word, "a draggable word must not auto-hide")
     }
 
+    @Test func refusedDialRetiresTheWordWithoutEndingTheSession() async throws {
+        let (ui, daemon, _) = try await reserve()
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+        let dial = DialState(ref: "e3", view: 1, value: 24, min: 8, max: 72)
+        ui.handle(.shelf(ShelfMessage(.status, [.adjustable(id: "1:e3", text: "Size")],
+                                      dials: ["1:e3": dial])))
+        ui.dial(.end, for: dial)
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["dial_op"] as? String == "end")
+        try daemon.answer("ready", extra: ["refused": "not_allowed"])
+        try await waitUntil { ui.shelf?.kind == .warn }
+        #expect(ui.shelf?.dials.isEmpty == true)
+        #expect(ui.isLive && ui.model.phase == .ready)
+        ui.togglePause()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "pause")
+        try daemon.answer("paused")
+        try await waitUntil { ui.paused }
+        ui.stop()
+    }
+
     @Test func typingMutePauseAndDoubleEscape() async throws {
         let (ui, daemon, helper) = try await reserve()
         func accept(_ op: String, _ state: String, seq: Int) async throws {

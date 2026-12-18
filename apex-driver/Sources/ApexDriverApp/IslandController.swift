@@ -374,6 +374,12 @@ final class IslandController {
         auxiliaryChain = Task { [weak self] in
             await previous?.value
             do { try await runtime.perform(command) }
+            catch is RuntimeSession.DialRefused {
+                guard let self, self.attempt == id, case let .dial(ref, view, _, _) = command,
+                      self.model.phase == .ready, self.shelf?.dials["\(view):\(ref)"] != nil else { return }
+                self.model.showNotice("I couldn’t verify that adjustment. Check the control and try again.")
+                self.refresh()
+            }
             catch {
                 guard let self, self.attempt == id else { return }
                 if case InstalledRuntime.Failure.invalidInput = error { return }

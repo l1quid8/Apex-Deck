@@ -3,10 +3,22 @@ import AppKit
 let options = Options.parse(CommandLine.arguments)
 let truth = Truth()
 
+final class ListDocument: NSView {
+  override var isFlipped: Bool { true }
+}
+
 /// Numeric field that publishes its bounds to accessibility (AXMinValue/AXMaxValue) like a real dial target.
 final class SizeField: NSTextField {
   override func accessibilityMinValue() -> Any? { NSNumber(value: 8) }
   override func accessibilityMaxValue() -> Any? { NSNumber(value: 72) }
+  var didSetValue: (() -> Void)?
+  override func setAccessibilityValue(_ value: Any?) {
+    // NSTextField takes a string. Commit it to the same model as a manual edit
+    // even when there is no field editor or subsequent end-editing notification.
+    guard let text = value as? String, let number = Double(text), number.isFinite else { return }
+    stringValue = text
+    didSetValue?()
+  }
 }
 
 final class Blinker: NSView {
@@ -58,12 +70,16 @@ final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NS
   }
   func commitSize() {
     let v = Double(size.stringValue.trimmingCharacters(in: .whitespaces)) ?? truth.size
-    let c = min(72, max(8, v))
-    size.stringValue = String(format: "%g", c)
+    let c = v.isFinite ? min(72, max(8, v)) : truth.size
+    size.stringValue = NSNumber(value: c).stringValue
     if c != truth.size { truth.size = c; truth.emit("size") }
   }
 
-  @objc func sliderMoved() { truth.warmth = slider.doubleValue; truth.emit("warmth") }
+  @objc func sliderMoved() {
+    guard slider.doubleValue != truth.warmth else { return }
+    truth.warmth = slider.doubleValue
+    truth.emit("warmth")
+  }
   @objc func delayedPressed() {
     DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(options.delayMs)) {
       truth.delayedCount += 1
@@ -77,6 +93,22 @@ final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NS
     s.documentView = doc
     s.borderType = .lineBorder
     return s
+  }
+
+  func track(_ scroll: NSScrollView, inner: Bool) {
+    let clip = scroll.contentView
+    func update(initial: Bool) {
+      let y = clip.bounds.minY
+      let limit = max(0, clip.documentRect.height - clip.bounds.height)
+      let previous = inner ? truth.innerY : truth.outerY
+      if inner { truth.innerY = y; truth.innerMax = limit }
+      else { truth.outerY = y; truth.outerMax = limit }
+      if !initial, previous != y { truth.emit(inner ? "inner_scroll" : "outer_scroll") }
+    }
+    update(initial: true)
+    clip.postsBoundsChangedNotifications = true
+    _ = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification,
+      object: clip, queue: .main) { _ in update(initial: false) }
   }
 
   func build() -> NSWindow {
@@ -96,12 +128,15 @@ final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NS
     let rs = scrolled(rowTable, NSRect(x: 16, y: 620, width: 300, height: 70)); v.addSubview(rs)
 
     // Outer scroll view holding a tall document with a nested 50-item scroll list near the top.
-    let doc = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 700))
+    let doc = ListDocument(frame: NSRect(x: 0, y: 0, width: 270, height: 700))
     let col2 = NSTableColumn(identifier: .init("l")); col2.width = 240
     listTable.addTableColumn(col2); listTable.headerView = nil
     listTable.dataSource = self; listTable.delegate = self
-    listTable.setAccessibilityLabel("Items")
-    let inner = scrolled(listTable, NSRect(x: 10, y: 480, width: 250, height: 200)); doc.addSubview(inner)
+    // The viewport fits inside the window. The 50-row document itself is too tall
+    // to be an eligible scroll target under LiveVerifier's containment check.
+    let inner = scrolled(listTable, NSRect(x: 10, y: 14, width: 250, height: 200))
+    inner.setAccessibilityLabel("Items")
+    doc.addSubview(inner)
     let outer = scrolled(doc, NSRect(x: 330, y: 440, width: 295, height: 250))
     outer.setAccessibilityLabel("Outer list"); v.addSubview(outer)
 
@@ -113,7 +148,7 @@ final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NS
     let dis = NSButton(title: "Archive", target: nil, action: nil)
     dis.frame = NSRect(x: 16, y: 510, width: 120, height: 30); dis.isEnabled = false; v.addSubview(dis)
     // ~3 % of the window area blinks at 2 Hz next to the disabled button (stability checks must tolerate it).
-    blinker.frame = NSRect(x: 150, y: 400, width: 120, height: 115); v.addSubview(blinker)
+    blinker.frame = NSRect(x: 330, y: 306, width: 120, height: 115); v.addSubview(blinker)
 
     label("Warmth", 470)
     slider.frame = NSRect(x: 16, y: 445, width: 260, height: 24)
@@ -123,15 +158,26 @@ final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NS
     label("Size", 400)
     size.frame = NSRect(x: 16, y: 376, width: 80, height: 24)
     size.stringValue = "24"; size.setAccessibilityLabel("Size"); size.delegate = self; v.addSubview(size)
+    size.didSetValue = { [weak self] in self?.commitSize() }
 
     let delayed = NSButton(title: "Apply", target: self, action: #selector(delayedPressed))
     delayed.frame = NSRect(x: 16, y: 330, width: 120, height: 30); v.addSubview(delayed)
 
-    status.frame = NSRect(x: 16, y: 16, width: 608, height: 290)
-    status.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+    let sample = NSView(frame: NSRect(x: 466, y: 306, width: 120, height: 115))
+    sample.wantsLayer = true
+    v.addSubview(sample)
+    status.frame = NSRect(x: 16, y: 16, width: 608, height: 260)
+    status.font = NSFont.systemFont(ofSize: 15, weight: .medium)
     status.setAccessibilityLabel("Status"); v.addSubview(status)
-    truth.onChange = { [weak self] s in self?.status.stringValue = s }
-    status.stringValue = truth.line(event: "start")
+    truth.onChange = { [weak self] in
+      let row = truth.selectedRow ?? "No selection"
+      self?.status.stringValue = "\(row)  ·  \(truth.note.count) characters  ·  Applied \(truth.delayedCount) times"
+      sample.layer?.backgroundColor = NSColor(calibratedRed: truth.warmth, green: 0.4,
+        blue: 1 - truth.warmth, alpha: 1).cgColor
+    }
+    v.layoutSubtreeIfNeeded()
+    track(inner, inner: true)
+    track(outer, inner: false)
 
     timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
       guard let b = self?.blinker else { return }
@@ -142,10 +188,15 @@ final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NS
 }
 
 let app = NSApplication.shared
-app.setActivationPolicy(.regular)
+let background = CommandLine.arguments.contains("--background")
+app.setActivationPolicy(background ? .accessory : .regular)
 let controller = Controller()
 let window = controller.build()
-window.makeKeyAndOrderFront(nil)
-app.activate(ignoringOtherApps: true)
+if background {
+  window.orderBack(nil)
+} else {
+  window.makeKeyAndOrderFront(nil)
+  app.activate(ignoringOtherApps: true)
+}
 truth.emit("start")
 app.run()

@@ -5,13 +5,13 @@ import SpikeCore
 
 final class AXDialTests: XCTestCase {
   final class Box { var value = 0.5; var writes: [Double] = []; var frame = DialFrame(0, 0, 100, 20); var settable = true
-    var lo: Double? = 0; var hi: Double? = 1; var role = "AXSlider" }
+    var lo: Double? = 0; var hi: Double? = 1; var role = "AXSlider"; var readable = true }
   struct Fake: DialElement {
     let id: Int; let box: Box
     var role: String { box.role }
     var frame: DialFrame? { box.frame }
     func isSame(_ o: DialElement) -> Bool { (o as? Fake)?.id == id }
-    func readNumber() -> Double? { box.value }
+    func readNumber() -> Double? { box.readable ? box.value : nil }
     func bound(_ k: String) -> Double? { k == kAXMinValueAttribute ? box.lo : box.hi }
     func valueSettable() -> Bool { box.settable }
     func write(_ v: Double) -> Bool { box.writes.append(v); box.value = v; return true }
@@ -61,6 +61,22 @@ final class AXDialTests: XCTestCase {
     XCTAssertTrue(b.writes.isEmpty)
     XCTAssertEqual(try d.end(live: Fake(id: 1, box: b)).value, 50)
     XCTAssertEqual(b.writes, [50])
+  }
+  func testMissingReadbackDoesNotEchoTheRequestedValue() throws {
+    let b = Box()
+    let (dial, _) = try begin(b)
+    b.readable = false
+    XCTAssertThrowsError(try dial.set(0.75, live: Fake(id: 1, box: b)))
+    XCTAssertFalse(dial.isOpen)
+    XCTAssertLessThanOrEqual(b.writes.count, 1)
+  }
+  func testEditedNumberIsNotOverwrittenOnRelease() throws {
+    let b = Box(); b.role = "AXTextField"
+    let (dial, _) = try begin(b)
+    _ = try dial.set(0.75, live: Fake(id: 1, box: b))
+    b.value = 0.25
+    XCTAssertThrowsError(try dial.end(live: Fake(id: 1, box: b)))
+    XCTAssertTrue(b.writes.isEmpty)
   }
 
   // MARK: probe (read-only; By Feel words)

@@ -9,11 +9,15 @@ final class Truth {
   var size = 24.0
   var delayedCount = 0
   var rowOrder: [String] = []
-  /// Called after each emit so the on-screen status label mirrors the JSON.
-  var onChange: ((String) -> Void)?
+  var innerY = 0.0, outerY = 0.0
+  var innerMax = 0.0, outerMax = 0.0
+  private(set) var sequence = 0
+  var onChange: (() -> Void)?
 
   func line(event: String) -> String {
     var o: [String: Any] = [
+      "seq": sequence, "uptime_ms": Int(ProcessInfo.processInfo.systemUptime * 1000),
+      "inner_y": innerY, "inner_max": innerMax, "outer_y": outerY, "outer_max": outerMax,
       "event": event, "note": note, "warmth": warmth, "size": size,
       "delayed_count": delayedCount, "row_order": rowOrder,
     ]
@@ -23,9 +27,10 @@ final class Truth {
   }
 
   func emit(_ event: String) {
+    sequence += 1
     let s = line(event: event)
     FileHandle.standardOutput.write(Data((s + "\n").utf8))
-    onChange?(s)
+    onChange?()
   }
 }
 
