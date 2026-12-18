@@ -28,7 +28,9 @@ struct TextRow: View {
                     .foregroundStyle(controller.finish.cloudWaveColor)
                     .fixedSize()
                     .accessibilityLabel("Instruction too long. Shorten it to send.")
-            } else if controller.model.canSubmitDraft {
+            } else {
+                // Keep the editor's accessibility frame stable as typing enables Send.
+                let canSend = controller.model.canSubmitDraft
                 Button(action: controller.submitDraft) {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 10, weight: .bold))
@@ -37,7 +39,9 @@ struct TextRow: View {
                         .background(.white, in: .circle)
                 }
                 .buttonStyle(.plain)
-                .disabled(controller.busy)
+                .disabled(!canSend || controller.busy)
+                .opacity(canSend ? 1 : 0)
+                .accessibilityHidden(!canSend)
                 .accessibilityLabel("Send correction")
             }
         }
