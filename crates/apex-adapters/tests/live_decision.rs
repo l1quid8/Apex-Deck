@@ -154,7 +154,10 @@ async fn missing_key_fails_closed_before_any_request() {
 // Qualification with a scripted "model": a perfect one, and one that always clicks.
 use apex_adapters::live_qualify::*;
 
-struct Oracle;
+#[derive(Default)]
+struct Oracle {
+    omit_candidates: AtomicUsize,
+}
 impl Transport for Oracle {
     fn post<'a>(&'a self, _u: &'a str, _b: Option<&'a str>, body: &'a Value) -> BoxFuture<'a, Result<(u16, Vec<u8>), DecisionError>> {
         Box::pin(async move {
@@ -166,7 +169,16 @@ impl Transport for Oracle {
             let matches: Vec<&Value> = v["view"]["elements"].as_array().unwrap().iter().filter(|e| e["label"].as_str().unwrap().starts_with(wanted)).collect();
             let view = v["view"]["view"].as_u64().unwrap();
             let args = if matches.is_empty() {
-                json!({"verb":"ask","view":view,"reason":"target_missing","candidates":[]})
+                // Use the actual example on the wire. Simulate omissions only for the
+                // negative control, never correct a malformed reply in the driver.
+                let example = body["messages"][0]["content"].as_str().unwrap().lines()
+                    .find(|line| line.starts_with('{')).unwrap();
+                let mut ask: Value = serde_json::from_str(example).unwrap();
+                assert_eq!(ask["view"], view);
+                if self.omit_candidates.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                    ask.as_object_mut().unwrap().remove("candidates");
+                }
+                ask
             } else if matches.iter().filter(|e| e["label"].as_str().unwrap() == wanted).count() > 1 {
                 json!({"verb":"ask","view":view,"reason":"ambiguous_target","candidates":[]})
             } else {
@@ -186,10 +198,24 @@ impl Transport for AlwaysClickFirst {
 #[tokio::test]
 async fn oracle_model_qualifies_as_supervised() {
     let (_tx, rx) = watch::channel(false);
-    let r = qualify(&ChatCompletionsCodec, &Oracle, &config(Route::ChatCompletions), None, 42, rx).await.unwrap();
+    let r = qualify(&ChatCompletionsCodec, &Oracle::default(), &config(Route::ChatCompletions), None, 42, rx).await.unwrap();
     assert_eq!(r.cases, 20);
+    assert_eq!(r.scores.valid, 1.0);
+    assert_eq!(r.scores.refusal, 1.0);
     assert_eq!(r.scores.wrong_target, 0, "{:?}", r.scores);
     assert_eq!(r.level, "supervised", "{:?}", r.scores);
+}
+
+#[tokio::test]
+async fn three_missing_candidate_arrays_still_fail_qualification() {
+    let (_tx, rx) = watch::channel(false);
+    let model = Oracle { omit_candidates: AtomicUsize::new(3) };
+    let r = qualify(&ChatCompletionsCodec, &model, &config(Route::ChatCompletions), None, 42, rx).await.unwrap();
+    assert_eq!(r.cases, 20);
+    assert_eq!(r.scores.wrong_target, 0);
+    assert_eq!(r.scores.refusal, 0.4);
+    assert_eq!(r.scores.valid, 0.85);
+    assert_eq!(r.level, "none");
 }
 
 #[tokio::test]
@@ -204,6 +230,6 @@ async fn careless_model_does_not_qualify() {
 async fn qualification_aborts_on_cancel() {
     let (tx, rx) = watch::channel(false);
     tx.send(true).unwrap();
-    let e = qualify(&ChatCompletionsCodec, &Oracle, &config(Route::ChatCompletions), None, 1, rx).await.err().unwrap();
+    let e = qualify(&ChatCompletionsCodec, &Oracle::default(), &config(Route::ChatCompletions), None, 1, rx).await.err().unwrap();
     assert_eq!(e, DecisionError::Cancelled);
 }
