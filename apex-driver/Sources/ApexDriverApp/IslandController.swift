@@ -441,6 +441,35 @@ final class IslandController {
     }
     func openText() {
         guard !busy, model.canOpenText else { return }
+        #if DEBUG
+        // An explicit tap on the Dev keyboard can bring back its practice
+        // window. Never reclaim focus on submission or replay a blocked draft.
+        pendingKeyboard?.cancel()
+        if let focusPractice, let front = practiceIsFront, !front() {
+            focusPractice()
+            // AppKit can finish activating the child after makeKeyAndOrderFront
+            // and take the keyboard back. Only open once activation has settled.
+            if !front() {
+                pendingKeyboard = Task { [weak self] in
+                    let deadline = ContinuousClock.now + .milliseconds(500)
+                    while !front(), ContinuousClock.now < deadline {
+                        do { try await Task.sleep(for: .milliseconds(15)) } catch { return }
+                    }
+                    guard !Task.isCancelled, let self, !busy, model.canOpenText else { return }
+                    if front() {
+                        beginTyping()
+                    } else {
+                        model.showNotice("Click the practice window, then the keyboard.")
+                        refresh()
+                    }
+                }
+                return
+            }
+        }
+        #endif
+        beginTyping()
+    }
+    private func beginTyping() {
         speechGeneration &+= 1
         voice.textBegan()
         apply(model.openText())
@@ -450,6 +479,8 @@ final class IslandController {
     // the key-up for the Return that sent the goal. Keep the editor until
     // release, rather than exempting any input from the helper's takeover rule.
     @ObservationIgnored var practiceIsFront: (() -> Bool)?
+    @ObservationIgnored var focusPractice: (() -> Void)?
+    @ObservationIgnored private var pendingKeyboard: Task<Void, Never>?
     @ObservationIgnored var practiceReturnDown: (() -> Bool)?
     @ObservationIgnored private var pendingSubmit: Task<Void, Never>?
     #endif
@@ -602,6 +633,9 @@ final class IslandController {
     /// by this Preview protocol. Only text entry consumes a local Escape.
     @discardableResult
     func escapePressed(at now: ContinuousClock.Instant = .now) -> Bool {
+        #if DEBUG
+        pendingKeyboard?.cancel()
+        #endif
         guard model.doubleEscapeStops else { return false }
         let typing = model.canBecomeKey
         if let lastEscape, now - lastEscape < .milliseconds(400) {
@@ -615,6 +649,9 @@ final class IslandController {
 
     private func refresh() {
         #if DEBUG
+        // A phase change (including takeover or Stop) supersedes activation.
+        pendingKeyboard?.cancel()
+        pendingKeyboard = nil
         if !model.canBecomeKey {
             pendingSubmit?.cancel()
             pendingSubmit = nil

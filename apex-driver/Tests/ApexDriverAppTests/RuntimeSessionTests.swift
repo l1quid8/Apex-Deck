@@ -562,6 +562,75 @@ struct IslandControllerTests {
     }
 
     #if DEBUG
+    @Test func practiceWaitsForActivationAndCancelsDelayedKeyboard() async throws {
+        let (ui, daemon, helper) = try await reserve()
+        defer { ui.stop(); _ = helper }
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        try daemon.answer("ready")
+        try await waitUntil { !ui.busy }
+
+        var front = false
+        ui.practiceIsFront = { front }
+        ui.focusPractice = {}
+        ui.openText()
+        #expect(!ui.canBecomeKey)
+        front = true
+        try await waitUntil { ui.canBecomeKey }
+        ui.updateDraft("select Blue cable")
+        ui.dismissText()
+        front = false
+        ui.openText()
+        _ = ui.escapePressed()
+        front = true
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(!ui.canBecomeKey && !daemon.server.hasPendingInput())
+        #expect(ui.draft == "select Blue cable")
+
+        front = false
+        ui.openText()
+        try await waitUntil { ui.shelf?.kind == .warn }
+        #expect(!ui.canBecomeKey && !daemon.server.hasPendingInput())
+        #expect(ui.draft == "select Blue cable")
+
+        ui.openText()
+        ui.stop()
+        front = true
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(!ui.canBecomeKey && !ui.isLive)
+    }
+
+    @Test func practiceKeyboardRestoresTheFixtureOnlyOnExplicitOpen() async throws {
+        let (ui, daemon, helper) = try await reserve()
+        defer { ui.stop(); _ = helper }
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        try daemon.answer("ready")
+        try await waitUntil { !ui.busy }
+
+        var front = false
+        var activations = 0
+        ui.practiceIsFront = { front }
+        ui.focusPractice = { activations += 1; front = true }
+        ui.openText()
+        #expect(activations == 1 && ui.canBecomeKey)
+        ui.updateDraft("select Blue cable")
+        front = false // switching away while typing must still block submission
+        ui.submitDraft()
+        #expect(activations == 1 && !ui.canBecomeKey && !daemon.server.hasPendingInput())
+        ui.openText()
+        #expect(activations == 2 && ui.draft == "select Blue cable")
+        ui.dismissText()
+        ui.openText()
+        #expect(activations == 2 && !daemon.server.hasPendingInput())
+        ui.stop()
+        front = false
+        ui.openText()
+        #expect(activations == 2 && !ui.canBecomeKey)
+    }
+
     @Test func practiceNeedsFocusAndReturnReleaseBeforeSendingOnce() async throws {
         let (ui, daemon, helper) = try await reserve()
         defer { ui.stop(); _ = helper }

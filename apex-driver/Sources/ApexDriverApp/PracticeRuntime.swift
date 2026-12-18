@@ -10,6 +10,23 @@ import Darwin
 final class PracticeRuntime: @unchecked Sendable {
     private let lock = NSLock()
     private var stop: RuntimeSocket?
+    private var helperProcess: Process?
+
+    // A prior run or another checkout can have the same bundle identifier.
+    // Only the live helper's own child is eligible for activation.
+    @MainActor private func isFixture(_ app: NSRunningApplication) -> Bool {
+        guard app.bundleIdentifier == "test.apexdriver.practice", !app.isTerminated,
+              let helper = lock.withLock({ helperProcess }), helper.isRunning else { return false }
+        let executable = Bundle.main.bundleURL.deletingLastPathComponent()
+            .appendingPathComponent("Practice.app/Contents/MacOS/LiveFixture")
+        guard app.executableURL?.resolvingSymlinksInPath().path == executable.resolvingSymlinksInPath().path else {
+            return false
+        }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        return proc_pidinfo(app.processIdentifier, PROC_PIDTBSDINFO, 0, &info, size) == size &&
+            info.pbi_ppid == helper.processIdentifier
+    }
 
     @MainActor static func controller() -> IslandController {
         let runtime = PracticeRuntime()
@@ -20,10 +37,16 @@ final class PracticeRuntime: @unchecked Sendable {
         ))
         // The helper still checks the child PID, executable, window and focus
         // before dispatch. Avoid offering an approval it cannot deliver.
-        let fixture = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("Practice.app")
         controller.practiceIsFront = {
             guard let app = NSWorkspace.shared.frontmostApplication else { return false }
-            return app.bundleIdentifier == "test.apexdriver.practice" && app.bundleURL?.path == fixture.path
+            return runtime.isFixture(app)
+        }
+        controller.focusPractice = {
+            let matches = NSRunningApplication.runningApplications(withBundleIdentifier: "test.apexdriver.practice")
+                .filter { runtime.isFixture($0) }
+            guard matches.count == 1, let app = matches.first else { return }
+            if NSApp.isActive { NSApp.yieldActivation(to: app) }
+            app.activate()
         }
         controller.practiceReturnDown = {
             CGEventSource.keyState(.combinedSessionState, key: 36) ||
@@ -61,7 +84,7 @@ final class PracticeRuntime: @unchecked Sendable {
             let (client, server) = try pair()
             let (host, helper) = try pair()
             let (direct, fence) = try pair()
-            func launch(_ executable: String, _ input: FileHandle, _ output: FileHandle) throws {
+            func launch(_ executable: String, _ input: FileHandle, _ output: FileHandle) throws -> Process {
                 let child = Process()
                 child.executableURL = root.appendingPathComponent(executable)
                 child.standardInput = input
@@ -72,11 +95,12 @@ final class PracticeRuntime: @unchecked Sendable {
                 try child.run()
                 try input.close()
                 try output.close()
+                return child
             }
             let socket = try RuntimeSocket(taking: dup(client.fileDescriptor))
             let cancel = try RuntimeSocket(taking: dup(direct.fileDescriptor))
-            try launch("apexdriver-practice", server, host)
-            try launch("SpikeApp", helper, fence)
+            _ = try launch("apexdriver-practice", server, host)
+            helperProcess = try launch("SpikeApp", helper, fence)
             stop = cancel
             return socket
         }
