@@ -94,10 +94,17 @@ struct AdjustableWordView: View {
     @State private var gesture: DialGesture?
     @State private var width: CGFloat = 1
     @State private var displayed: Double?
+    /// Where the last kept drag left the control, so a second drag starts there instead of
+    /// snapping back to the reading the word arrived with.
+    @State private var committed: Double?
     @State private var keys: Any?
     @State private var peeking = false
 
-    private var shown: Double { displayed ?? dial.value }
+    private var shown: Double { displayed ?? base.value }
+    private var base: DialState {
+        guard let committed else { return dial }
+        return DialState(ref: dial.ref, view: dial.view, value: committed, min: dial.min, max: dial.max)
+    }
 
     var body: some View {
         Text(text)
@@ -117,8 +124,11 @@ struct AdjustableWordView: View {
             .accessibilityLabel(text)
             .accessibilityAdjustableAction { direction in
                 let step = (dial.max - dial.min) / 10
-                let target = direction == .increment ? dial.value + step : dial.value - step
-                controller.nudge(dial, to: Swift.min(dial.max, Swift.max(dial.min, target)))
+                let target = direction == .increment ? base.value + step : base.value - step
+                let next = Swift.min(dial.max, Swift.max(dial.min, target))
+                guard controller.model.canAdjust else { return }
+                controller.nudge(dial, to: next)
+                committed = next
             }
     }
 
@@ -139,7 +149,7 @@ struct AdjustableWordView: View {
             .onChanged { value in
                 guard controller.model.canAdjust else { return }
                 if gesture == nil {
-                    var g = DialGesture(state: dial, wordWidth: Double(width))
+                    var g = DialGesture(state: base, wordWidth: Double(width))
                     send(g.start())
                     gesture = g
                     installKeys()
@@ -156,7 +166,9 @@ struct AdjustableWordView: View {
                 guard var g = gesture else { return }
                 let inside = CGRect(origin: .zero, size: panelSize).contains(value.location)
                 g.track(translation: Double(value.translation.width))
-                send(g.finish(insidePanel: inside))
+                let outputs = g.finish(insidePanel: inside)
+                send(outputs)
+                if outputs.last == .end { committed = g.current }
                 gesture = nil
                 displayed = nil
                 removeKeys()

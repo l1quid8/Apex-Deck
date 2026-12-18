@@ -490,6 +490,20 @@ mod live {
                 }
             }
         }
+        /// Read through the end of a goal: `phase: ready`, then the final shelf the host sends
+        /// after it (ready first, or the app's `ready` would clear that sentence on arrival).
+        async fn goal_over(&mut self) -> Vec<serde_json::Value> {
+            let mut all = self.until(|v| v["phase"] == "ready").await;
+            if let Some(v) = self.seen.pop_front() {
+                if v["event"] == "shelf" { all.push(v) } else { self.seen.push_front(v) }
+                return all;
+            }
+            if let Ok(Some(v)) = timeout(Duration::from_millis(300), read_from::<serde_json::Value, _>(&mut self.r)).await {
+                self.lines.push(v.clone());
+                if v["event"] == "shelf" { all.push(v) } else { self.seen.push_front(v) }
+            }
+            all
+        }
         async fn event(&mut self, name: &str) -> serde_json::Value {
             self.until(|v| v["event"] == name).await.pop().unwrap()
         }
@@ -604,15 +618,8 @@ mod live {
         assert_eq!(act["proposal"], json!({"verb":"click","view":act["binding"]["view"],"ref":"e1"}));
         drop(log);
         assert_eq!(r.core.lock().unwrap().effects, 1);
-        let ended = r.app.phase_ready().await;
-        assert!(ended);
-    }
-
-    impl App {
-        async fn phase_ready(&mut self) -> bool {
-            self.until(|v| v["phase"] == "ready").await;
-            true
-        }
+        // `ready` arrived just before "All done", so the app keeps the sentence.
+        assert_eq!(done.iter().rev().nth(1).map(|v| v["phase"].clone()), Some(json!("ready")), "{done:?}");
     }
 
     #[tokio::test]
@@ -667,7 +674,7 @@ mod live {
         goal(&mut r.app, "press it").await;
         let confirm = r.app.until(is_confirm).await.pop().unwrap();
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
-        r.app.until(|v| v["phase"] == "ready").await;
+        r.app.goal_over().await;
         sleep(Duration::from_millis(200)).await;
         assert_eq!(r.count("driver/act"), 1);
         assert_eq!(r.count("driver/observe"), 1, "no next observation after a foreign receipt");
@@ -680,7 +687,7 @@ mod live {
         goal(&mut r.app, "press it").await;
         let confirm = r.app.until(is_confirm).await.pop().unwrap();
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":false}}));
-        let seen = r.app.until(|v| v["phase"] == "ready").await;
+        let seen = r.app.goal_over().await;
         assert!(seen.iter().any(|v| v["event"] == "confirm_cleared" && v["outcome"] == "declined"));
         assert_eq!(r.count("driver/act"), 0);
     }
@@ -733,10 +740,11 @@ mod live {
                 let confirm = r.app.until(is_confirm).await.pop().unwrap();
                 r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":false}}));
             }
-            r.app.until(|v| v["phase"] == "ready").await;
+            r.app.goal_over().await;
             let (observes, calls) = (r.count("driver/observe"), r.decider.calls.load(Ordering::SeqCst));
             r.app.send("continue", json!({})).await;
             assert_eq!(r.app.next().await["state"], "ready");
+            // No goal left, so `continue` only reports `ready` (no sentence follows).
             r.app.until(|v| v["phase"] == "ready").await;
             let late = r.app.quiet().await;
             assert!(!late.iter().any(|v| v["event"] == "confirm" || v["phase"] == "thinking"), "declined={declined}: {late:?}");
@@ -760,11 +768,11 @@ mod live {
         let d = decider(|n, r| { let v = view_of(r); Ok(if n == 0 { click(v, "e1") } else { point(v, "e1") }) }, false);
         let mut r = rig(d, Level::Preview, true, default(), |_| {}).await;
         goal(&mut r.app, "press it").await;
-        let seen = r.app.until(|v| v["phase"] == "ready").await;
+        let seen = r.app.goal_over().await;
         assert!(seen.iter().any(|v| v["message"]["spans"][0]["text"].as_str().is_some_and(|t| t.contains("supervised"))));
         assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
         goal(&mut r.app, "show me").await;
-        let seen = r.app.until(|v| v["phase"] == "ready").await;
+        let seen = r.app.goal_over().await;
         assert!(seen.iter().any(|v| v["message"]["spans"][0]["text"] == "Pointing at “Blue adapter”"));
     }
 
@@ -777,7 +785,7 @@ mod live {
         assert_eq!(d.goals.lock().unwrap()[0], "Type v1 into the note");
         assert!(!confirm.to_string().contains("secret"));
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
-        let seen = r.app.until(|v| v["phase"] == "ready").await;
+        let seen = r.app.goal_over().await;
         assert!(!seen.iter().any(|v| v.to_string().contains("secret")));
         let log = r.log.lock().unwrap();
         let act = log.iter().find(|(m, _)| m == "driver/act").unwrap().1.clone();
@@ -903,7 +911,7 @@ mod live {
         r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"set","value":0.5})).await;
         r.app.next().await;
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
-        r.app.until(|v| v["phase"] == "ready").await;
+        r.app.goal_over().await;
         for op in ["pause", "resume", "mute", "unmute", "stop"] {
             r.app.send(op, json!({})).await;
             r.app.until(|v| v["state"].is_string()).await;
@@ -920,7 +928,7 @@ mod live {
         r.app.next().await;
         let confirm = r.app.until(is_confirm).await.pop().unwrap();
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":false}}));
-        r.app.until(|v| v["phase"] == "ready").await;
+        r.app.goal_over().await;
         collect(std::mem::replace(&mut r.app, App { r: BufReader::new(UnixStream::pair().unwrap().0), session: String::new(), seq: 0, seen: VecDeque::new(), lines: Vec::new() }));
         // 3. Preview level: point, then ask.
         for pick in 0..2 {
@@ -929,14 +937,14 @@ mod live {
             });
             let mut r = rig(decider(script, false), Level::Preview, false, default(), |_| {}).await;
             goal(&mut r.app, "show me the blue adapter").await;
-            r.app.until(|v| v["phase"] == "ready").await;
+            r.app.goal_over().await;
             collect(std::mem::replace(&mut r.app, App { r: BufReader::new(UnixStream::pair().unwrap().0), session: String::new(), seq: 0, seen: VecDeque::new(), lines: Vec::new() }));
         }
         // 4. By Feel: inspecting a slider hands the person a draggable word.
         let reply = slider_helper("Warmth", || Some(json!({"value":0.4,"min":0,"max":1})));
         let mut r = rig(decider(inspect_then_finish("e3"), false), Level::Supervised, true, reply, |_| {}).await;
         goal(&mut r.app, "make it a little warmer").await;
-        r.app.until(|v| v["phase"] == "ready").await;
+        r.app.goal_over().await;
         collect(std::mem::replace(&mut r.app, App { r: BufReader::new(UnixStream::pair().unwrap().0), session: String::new(), seq: 0, seen: VecDeque::new(), lines: Vec::new() }));
         all.sort();
         all.dedup();
@@ -967,11 +975,11 @@ mod live {
         r.helper_says(serde_json::from_str(&note).unwrap());
         let done = r.app.until(|v| v["message"]["spans"][0]["text"] == "All done").await;
         assert!(done.iter().any(|v| v["phase"] == "acting"));
-        r.app.until(|v| v["phase"] == "ready").await;
+        assert_eq!(done.iter().rev().nth(1).map(|v| v["phase"].clone()), Some(json!("ready")), "{done:?}");
         // By Feel: a second goal whose model asks to `inspect` makes the host send a read-only probe
         // (C2 `driver/dial` op `probe`) and answer the app with the adjustable word.
         goal(&mut r.app, "make it a little warmer").await;
-        let seen = r.app.until(|v| v["phase"] == "ready").await;
+        let seen = r.app.goal_over().await;
         let span = adjust_span(&seen).unwrap_or_else(|| panic!("no adjustable word: {seen:?}"));
         assert!(span["adjust"]["value"].is_number() && span["adjust"]["min"].as_f64() == Some(0.0) && span["adjust"]["max"].as_f64() == Some(1.0), "{span}");
         r.app.send("stop", json!({})).await;
@@ -1156,7 +1164,7 @@ mod live {
         let confirm = r.app.until(is_confirm).await.pop().unwrap();
         r.supervised.store(false, std::sync::atomic::Ordering::SeqCst);
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
-        r.app.until(|v| v["phase"] == "ready").await;
+        r.app.goal_over().await;
         sleep(Duration::from_millis(100)).await;
         assert_eq!(r.count("driver/act"), 0);
         assert!(!r.log.lock().unwrap().iter().any(|(m, p)| m == "driver/fence" && p["open"] == true));
@@ -1203,12 +1211,13 @@ mod live {
         let d = decider(inspect_then_finish("e3"), false);
         let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
         goal(&mut r.app, "make it a little warmer").await;
-        let seen = r.app.until(|v| v["phase"] == "ready").await;
+        let seen = r.app.goal_over().await;
         let shelf = seen.iter().find(|v| v["event"] == "shelf").expect("a shelf event");
         assert_eq!(shelf["message"], json!({"kind":"status","cue":null,"spans":[
             {"text":"Warmth","adjust":{"ref":"e3","view":1,"value":0.4,"min":0.0,"max":1.0}},
             {"text":" · drag to adjust"}]}));
-        assert!(seen.iter().position(|v| v["event"] == "shelf") < seen.iter().position(|v| v["phase"] == "ready"));
+        // Negron: `ready` must come before the word, or the app's `ready` clears it on arrival.
+        assert!(seen.iter().position(|v| v["phase"] == "ready") < seen.iter().position(|v| v["event"] == "shelf"));
         {
             let log = r.log.lock().unwrap();
             let probes: Vec<_> = log.iter().filter(|(m, _)| m == "driver/dial").collect();
@@ -1236,7 +1245,7 @@ mod live {
             let reply = slider_helper("Warmth", || Some(json!({"value":0.4,"min":0,"max":1})));
             let mut r = rig(decider(inspect_then_finish("e3"), false), level, supervised, reply, |_| {}).await;
             goal(&mut r.app, "a little warmer").await;
-            let seen = r.app.until(|v| v["phase"] == "ready").await;
+            let seen = r.app.goal_over().await;
             assert!(adjust_span(&seen).is_none(), "{level:?}");
             assert!(seen.iter().any(|v| v["message"]["spans"][0]["text"].as_str().is_some_and(|t| t.contains("needs supervised"))), "{level:?}: {seen:?}");
             assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
@@ -1250,7 +1259,7 @@ mod live {
             let reply = slider_helper(label, || Some(json!({"value":3,"min":0,"max":10})));
             let mut r = rig(decider(inspect_then_finish("e3"), false), Level::Supervised, true, reply, |_| {}).await;
             goal(&mut r.app, "a bit bigger").await;
-            let seen = r.app.until(|v| v["phase"] == "ready").await;
+            let seen = r.app.goal_over().await;
             let span = adjust_span(&seen).expect("an adjust span");
             assert_eq!(span["text"], "this setting", "label {label:?}");
             assert!(!seen.iter().any(|v| v.to_string().contains("Size")), "the raw label must not reach the app");

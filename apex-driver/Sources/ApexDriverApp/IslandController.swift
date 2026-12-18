@@ -383,6 +383,9 @@ final class IslandController {
         retract?.cancel()
         changed?()
         guard let shelf, model.phase == .ready || model.phase == .ended || model.phase == .paused else { return }
+        // A draggable word stays until Esc, a new goal, takeover, pause or Stop clears it.
+        // Auto-hiding it would also revert a drag in progress (the word's onDisappear cancels).
+        guard shelf.dials.isEmpty else { return }
         retract = Task { [weak self] in
             try? await Task.sleep(for: .seconds(shelf.kind == .warn ? 7 : 3))
             guard !Task.isCancelled, let self, self.model.shelf == shelf else { return }

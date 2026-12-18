@@ -236,8 +236,9 @@ impl Run {
             }
             core.goal = None;
         }
-        self.emit(shelf_event(kind, text));
+        // `ready` first: the app clears the shelf on `ready`, so the final sentence must land after it.
         self.emit(phase_event("ready"));
+        self.emit(shelf_event(kind, text));
         None
     }
 }
@@ -369,8 +370,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                         }
                         core.goal = None;
                     }
-                    run.emit(adjust_event(message));
+                    // `ready` first, or the app's `ready` would wipe the draggable word on arrival.
                     run.emit(phase_event("ready"));
+                    run.emit(adjust_event(message));
                     return None;
                 }
                 continue;

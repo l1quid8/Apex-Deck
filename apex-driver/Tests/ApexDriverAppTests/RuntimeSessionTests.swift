@@ -467,6 +467,33 @@ struct IslandControllerTests {
         #expect(!ui.model.isVisible)
     }
 
+    /// Negron (review 2): the host ends a goal with `phase: ready` and then its sentence. Replayed in that
+    /// order, the final sentence and a By Feel word must both survive, and the word must outlast the
+    /// 3 s auto-hide that plain status sentences get (hiding it mid-drag would revert the drag).
+    @Test func theHostsEndOfGoalOrderKeepsTheSentenceAndTheDraggableWord() async throws {
+        let (ui, daemon, _) = try await reserve()
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "consent")
+        try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+
+        ui.handle(.phase(.thinking))
+        ui.handle(.phase(.ready))
+        ui.handle(.shelf(ShelfMessage(.status, "All done")))
+        #expect(ui.model.phase == .ready && ui.shelf?.words == "All done")
+
+        let dial = DialState(ref: "e3", view: 1, value: 0.4, min: 0, max: 1)
+        let word = ShelfMessage(.status, [.adjustable(id: "1:e3", text: "Warmth"), .text(" · drag to adjust")],
+                                dials: ["1:e3": dial])
+        ui.handle(.phase(.thinking))
+        ui.handle(.phase(.ready))
+        ui.handle(.shelf(word))
+        #expect(ui.shelf == word)
+        try await Task.sleep(for: .milliseconds(3400))
+        #expect(ui.shelf == word, "a draggable word must not auto-hide")
+    }
+
     @Test func typingMutePauseAndDoubleEscape() async throws {
         let (ui, daemon, helper) = try await reserve()
         func accept(_ op: String, _ state: String, seq: Int) async throws {
