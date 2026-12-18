@@ -45,7 +45,7 @@ struct DriverAgent: Equatable, Sendable, Identifiable {
         case "preview":
             capability = "Preview"
         default:
-            capability = qualifiable ? "Untested" : nil
+            capability = qualifiable ? "Not qualified" : nil
         }
         if fullAccess {
             if let capability {
@@ -85,19 +85,22 @@ struct QualifyOutcome: Equatable, Sendable {
     let level: String?
     let cases: Int?
     let error: String?
+    let scores: QualificationScores?
 
     init(
         ok: Bool,
         profileID: String? = nil,
         level: String? = nil,
         cases: Int? = nil,
-        error: String? = nil
+        error: String? = nil,
+        scores: QualificationScores? = nil
     ) {
         self.ok = ok
         self.profileID = profileID
         self.level = level
         self.cases = cases
         self.error = error
+        self.scores = scores
     }
 }
 
@@ -419,20 +422,26 @@ private struct WireQualifyTarget: Decodable {
     }
 }
 
-private struct WireScores: Decodable {
+struct QualificationScores: Decodable, Equatable, Sendable {
+    let localization, refusal, ambiguity, valid: Double?
+    let wrongTarget: Int?
+
     init(from decoder: Decoder) throws {
         let c = try decoder.strictDriverContainer(allowed: DriverWireParser.scoreKeys)
-        for ratioKey in ["localization", "refusal", "ambiguity", "valid"] {
-            if let value = try c.decodeOptionalNullable(Double.self, forKey: DriverKey(name: ratioKey)) {
-                guard value.isFinite, (0.0...1.0).contains(value) else {
-                    throw InstalledRuntime.Failure.invalidReply
-                }
-            }
-        }
-        if let wrong = try c.decodeOptionalNullable(Int.self, forKey: DriverKey(name: "wrong_target")) {
-            guard (0...DriverWireParser.maxCases).contains(wrong) else {
+        func ratio(_ key: String) throws -> Double? {
+            guard let value = try c.decodeOptionalNullable(Double.self, forKey: DriverKey(name: key)) else { return nil }
+            guard value.isFinite, (0.0...1.0).contains(value) else {
                 throw InstalledRuntime.Failure.invalidReply
             }
+            return value
+        }
+        localization = try ratio("localization")
+        refusal = try ratio("refusal")
+        ambiguity = try ratio("ambiguity")
+        valid = try ratio("valid")
+        wrongTarget = try c.decodeOptionalNullable(Int.self, forKey: DriverKey(name: "wrong_target"))
+        if let wrongTarget, !(0...DriverWireParser.maxCases).contains(wrongTarget) {
+            throw InstalledRuntime.Failure.invalidReply
         }
     }
 }
@@ -467,8 +476,8 @@ private struct WireQualifyOutcome: Decodable {
                     throw InstalledRuntime.Failure.invalidReply
                 }
             }
-            _ = try c.decodeOptionalNullable(WireScores.self, forKey: DriverKey(name: "scores"))
-            outcome = QualifyOutcome(ok: true, profileID: profileID, level: level, cases: cases, error: nil)
+            let scores = try c.decodeOptionalNullable(QualificationScores.self, forKey: DriverKey(name: "scores"))
+            outcome = QualifyOutcome(ok: true, profileID: profileID, level: level, cases: cases, scores: scores)
         } else {
             for forbidden in ["profile_id", "level", "cases", "scores"] {
                 let key = DriverKey(name: forbidden)

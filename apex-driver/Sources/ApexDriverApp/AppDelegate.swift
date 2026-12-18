@@ -292,6 +292,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func updateStatusIcon() {
+        // The menu closes as soon as Run Test is pressed. Keep progress visible.
+        let testing = controller.qualifyingTargetID != nil
+        item?.length = testing ? NSStatusItem.variableLength : NSStatusItem.squareLength
+        item?.button?.imagePosition = testing ? .imageLeading : .imageOnly
+        item?.button?.title = testing ? " Testing…" : ""
         if let agent = controller.activeAgent {
             let icon = AgentAvatarRenderer.menuBarImage(seed: agent.seed, color: agent.color)
             icon.accessibilityDescription = "ApexDriver · \(agent.name)"
@@ -305,6 +310,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     public func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        if let result = controller.lastModelTest {
+            menu.addItem(result.menuItem())
+            menu.addItem(.separator())
+        }
         if !controller.agents.isEmpty {
             let headerTitle = (controller.isLive && !controller.paused) ? "Driver (Pause to switch)" : "Driver"
             let header = menu.addItem(withTitle: headerTitle, action: nil, keyEquivalent: "")
@@ -461,7 +470,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         } else {
             let targetsMenu = NSMenu(title: "Test a model…")
             for target in controller.qualifyTargets {
-                let status = target.qualified == "none" ? "Untested" : target.qualified
+                let status = target.qualified == "none" ? "Not qualified" : target.qualified
                 let entry = targetsMenu.addItem(withTitle: "\(target.name) (\(status))",
                                                 action: #selector(testModel(_:)),
                                                 keyEquivalent: "")

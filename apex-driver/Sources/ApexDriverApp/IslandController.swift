@@ -34,6 +34,7 @@ final class IslandController {
     private(set) var selectedAgentID: String?
     private(set) var finish: IslandFinish
     private(set) var qualifyingTargetID: String?
+    private(set) var lastModelTest: ModelTestResult?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private(set) lazy var voice = VoiceCoordinator(
         engine: voiceEngine,
@@ -113,7 +114,7 @@ final class IslandController {
     func qualifyTarget(_ targetID: String) {
         let trimmed = targetID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, qualifyingTargetID == nil else { return }
-        let priorAgentID = qualifyTargets.first(where: { $0.id == trimmed })?.agentID
+        let target = qualifyTargets.first(where: { $0.id == trimmed })
         let prefixAgentID = trimmed.hasPrefix("agent:") ? String(trimmed.dropFirst("agent:".count)) : nil
         qualifyingTargetID = trimmed
         refresh()
@@ -122,8 +123,9 @@ final class IslandController {
                 qualifyingTargetID = nil
                 refresh()
             }
+            let outcome: QualifyOutcome
             do {
-                let outcome = try await runQualify(trimmed)
+                outcome = try await runQualify(trimmed)
                 if let settings = try? await fetchDriverSettings() {
                     adopt(settings)
                 }
@@ -134,7 +136,7 @@ final class IslandController {
                                 chooseProfile(pid)
                             }
                             let candidateID = qualifyTargets.first(where: { $0.id == trimmed })?.agentID
-                                ?? priorAgentID
+                                ?? target?.agentID
                                 ?? prefixAgentID
                             if let candidateID,
                                let agent = agents.first(where: {
@@ -149,19 +151,15 @@ final class IslandController {
                             }
                         }
                     }
-                    switch outcome.level {
-                    case "supervised":
-                        model.showNotice("Model ready for supervised clicks.", kind: .status)
-                    case "preview":
-                        model.showNotice("Model ready for pointing only.", kind: .status)
-                    default:
-                        model.showNotice("Model didn’t pass the safety check.", kind: .status)
-                    }
-                } else {
-                    model.showNotice("Couldn’t test model. Check API key and Deck.", kind: .warn)
                 }
             } catch {
-                model.showNotice("Couldn’t test model. Check API key and Deck.", kind: .warn)
+                outcome = QualifyOutcome(ok: false)
+            }
+            let result = ModelTestResult(name: target?.name ?? "Model", outcome: outcome)
+            lastModelTest = result
+            // A background test must never replace an active cue, dial or draft.
+            if model.phase == .idle || model.phase == .ended {
+                model.showNotice(result.notice.words, kind: result.notice.kind)
             }
         }
     }
