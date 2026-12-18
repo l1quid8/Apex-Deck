@@ -80,7 +80,7 @@ struct IslandView: View {
                 Button(action: controller.openText) {
                     Image(systemName: "keyboard").font(.system(size: 12))
                 }
-                .disabled(controller.busy || controller.model.phase != .ready)
+                .disabled(controller.busy || !controller.model.canOpenText)
                 .accessibilityLabel("Type a correction")
                 Button(action: controller.togglePause) {
                     Image(systemName: controller.paused ? "play.fill" : "pause.fill")

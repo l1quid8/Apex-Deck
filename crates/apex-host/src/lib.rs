@@ -137,3 +137,6 @@ pub fn read_device_registry(data: &std::path::Path) -> std::io::Result<Vec<u8>> 
 pub fn write_device_registry(data: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     authority_file::write(&data.join("devices.json"), bytes)
 }
+
+#[cfg(all(target_os = "macos", debug_assertions, feature = "driver-practice", not(feature = "dev-computer-use")))]
+pub use apex_driver::practice::serve_practice;

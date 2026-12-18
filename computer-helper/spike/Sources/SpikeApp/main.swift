@@ -2,6 +2,9 @@ import AppKit
 import ApplicationServices
 import SpikeCore
 
+#if APEX_DRIVER_PRACTICE
+PracticeHelper.run()
+#else
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 final class Delegate: NSObject, NSApplicationDelegate {
@@ -86,3 +89,4 @@ final class Delegate: NSObject, NSApplicationDelegate {
   @objc func quit() { server.stopIsolatedRun(); app.terminate(nil) }
 }
 let delegate = Delegate(); app.delegate = delegate; app.run()
+#endif

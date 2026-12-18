@@ -494,6 +494,195 @@ struct IslandControllerTests {
         #expect(ui.shelf == word, "a draggable word must not auto-hide")
     }
 
+    @Test func refusedDialRetiresTheWordWithoutEndingTheSession() async throws {
+        let (ui, daemon, _) = try await reserve()
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+        let dial = DialState(ref: "e3", view: 1, value: 24, min: 8, max: 72)
+        ui.handle(.shelf(ShelfMessage(.status, [.adjustable(id: "1:e3", text: "Size")],
+                                      dials: ["1:e3": dial])))
+        ui.dial(.end, for: dial)
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["dial_op"] as? String == "end")
+        try daemon.answer("ready", extra: ["refused": "not_allowed"])
+        try await waitUntil { ui.shelf?.kind == .warn }
+        #expect(ui.shelf?.dials.isEmpty == true)
+        #expect(ui.isLive && ui.model.phase == .ready)
+        ui.togglePause()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "pause")
+        try daemon.answer("paused")
+        try await waitUntil { ui.paused }
+        ui.stop()
+    }
+
+    @Test func pauseDuringApprovalSendsPauseAndResumeDoesNotReplayTheAction() async throws {
+        let (ui, daemon, _) = try await reserve()
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+
+        ui.handle(.phase(.listening))
+        ui.openText()
+        let command = "Type test into Note without submitting"
+        ui.updateDraft(command)
+        ui.submitDraft()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        let request = try daemon.request()
+        #expect(request["op"] as? String == "text" && request["text"] as? String == command)
+        try daemon.answer("ready")
+        let id = String(repeating: "a", count: 32)
+        let cue = #"{"version":1,"event":"confirm","action_id":"\#(id)","message":{"kind":"confirm","spans":[{"text":"Type into “Note”?"}],"cue":"⌘↵ · Esc"}}"#
+        try daemon.server.sendLine(Data(cue.utf8) + [10])
+        try await waitUntil { !ui.busy && ui.model.pendingActionID == id }
+        #expect(ui.model.pendingConfirm?.words == "Type into “Note”?")
+        ui.togglePause()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "pause")
+        #expect(ui.model.pendingActionID == id && !ui.paused)
+        try daemon.answer("paused")
+        try await waitUntil { ui.paused && !ui.busy }
+        ui.handle(.confirmCleared(actionID: id, outcome: .invalidated))
+        ui.handle(.phase(.paused))
+        ui.handle(.phase(.listening))
+        #expect(ui.paused && ui.model.pendingActionID == nil)
+
+        ui.togglePause()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "resume")
+        try daemon.answer("ready")
+        try await waitUntil { ui.model.phase == .ready && !ui.busy }
+        #expect(ui.shelf == nil && !daemon.server.hasPendingInput())
+        ui.stop()
+    }
+
+    #if DEBUG
+    @Test func practiceWaitsForActivationAndCancelsDelayedKeyboard() async throws {
+        let (ui, daemon, helper) = try await reserve()
+        defer { ui.stop(); _ = helper }
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        try daemon.answer("ready")
+        try await waitUntil { !ui.busy }
+
+        var front = false
+        ui.practiceIsFront = { front }
+        ui.focusPractice = {}
+        ui.openText()
+        #expect(!ui.canBecomeKey)
+        front = true
+        try await waitUntil { ui.canBecomeKey }
+        ui.updateDraft("select Blue cable")
+        ui.dismissText()
+        front = false
+        ui.openText()
+        _ = ui.escapePressed()
+        front = true
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(!ui.canBecomeKey && !daemon.server.hasPendingInput())
+        #expect(ui.draft == "select Blue cable")
+
+        front = false
+        ui.openText()
+        try await waitUntil { ui.shelf?.kind == .warn }
+        #expect(!ui.canBecomeKey && !daemon.server.hasPendingInput())
+        #expect(ui.draft == "select Blue cable")
+
+        ui.openText()
+        ui.stop()
+        front = true
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(!ui.canBecomeKey && !ui.isLive)
+    }
+
+    @Test func practiceKeyboardRestoresTheFixtureOnlyOnExplicitOpen() async throws {
+        let (ui, daemon, helper) = try await reserve()
+        defer { ui.stop(); _ = helper }
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        try daemon.answer("ready")
+        try await waitUntil { !ui.busy }
+
+        var front = false
+        var activations = 0
+        ui.practiceIsFront = { front }
+        ui.focusPractice = { activations += 1; front = true }
+        ui.openText()
+        #expect(activations == 1 && ui.canBecomeKey)
+        ui.updateDraft("select Blue cable")
+        front = false // switching away while typing must still block submission
+        ui.submitDraft()
+        #expect(activations == 1 && !ui.canBecomeKey && !daemon.server.hasPendingInput())
+        ui.openText()
+        #expect(activations == 2 && ui.draft == "select Blue cable")
+        ui.dismissText()
+        ui.openText()
+        #expect(activations == 2 && !daemon.server.hasPendingInput())
+        ui.stop()
+        front = false
+        ui.openText()
+        #expect(activations == 2 && !ui.canBecomeKey)
+    }
+
+    @Test func practiceNeedsFocusAndReturnReleaseBeforeSendingOnce() async throws {
+        let (ui, daemon, helper) = try await reserve()
+        defer { ui.stop(); _ = helper }
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        try daemon.answer("ready")
+        try await waitUntil { !ui.busy }
+
+        ui.practiceIsFront = { false }
+        ui.openText()
+        ui.updateDraft("select Blue cable")
+        ui.submitDraft()
+        #expect(ui.draft == "select Blue cable" && !ui.canBecomeKey)
+        #expect(ui.shelf?.kind == .warn && !daemon.server.hasPendingInput())
+
+        ui.practiceIsFront = { true }
+        var held = true
+        ui.practiceReturnDown = { held }
+        ui.openText()
+        ui.submitDraft()
+        try await Task.sleep(for: .milliseconds(75))
+        #expect(ui.canBecomeKey && !daemon.server.hasPendingInput())
+        ui.dismissText()
+        ui.openText()
+        held = false
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(ui.canBecomeKey && !daemon.server.hasPendingInput())
+
+        held = true
+        ui.submitDraft()
+        ui.updateDraft("select Blue adapter")
+        held = false
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(ui.canBecomeKey && !daemon.server.hasPendingInput())
+
+        held = true
+        ui.submitDraft()
+        ui.submitDraft()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(!daemon.server.hasPendingInput())
+        held = false
+        try await waitUntil { daemon.server.hasPendingInput() }
+        let request = try daemon.request()
+        #expect(request["op"] as? String == "text")
+        #expect(request["text"] as? String == "select Blue adapter")
+        try daemon.answer("ready")
+        try await waitUntil { !ui.busy }
+        #expect(ui.draft.isEmpty && !daemon.server.hasPendingInput())
+    }
+    #endif
+
     @Test func typingMutePauseAndDoubleEscape() async throws {
         let (ui, daemon, helper) = try await reserve()
         func accept(_ op: String, _ state: String, seq: Int) async throws {
@@ -571,6 +760,42 @@ struct IslandControllerTests {
         return defaults
     }
 
+    @Test func typingDuringListeningDropsASpeechGoalWaitingBehindOnset() async throws {
+        let engine = MuteEngine()
+        let (ui, daemon, _) = try await reserve(defaults: voiceDefaults("local"))
+        ui.voiceEngine = engine
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request(); try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+
+        engine.output?(.sendOnset(epoch: 1, utterance: 1))
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "onset")
+        ui.handle(.phase(.listening))
+        engine.output?(.sendGoal(text: "stale", source: .speech, utterance: 1, epoch: 1))
+        ui.openText()
+        #expect(ui.canBecomeKey)
+        ui.updateDraft("type test")
+        ui.dismissText()
+        #expect(ui.model.phase == .ready)
+        try daemon.answer("ready")
+
+        // A later command on the same queue must be next, even after Esc.
+        ui.updateIslandRects([[0, 0, 200, 32]])
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "island_rects")
+        try daemon.answer("ready")
+        ui.openText()
+        ui.submitDraft()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        let typed = try daemon.request()
+        #expect(typed["op"] as? String == "text" && typed["text"] as? String == "type test")
+        try daemon.answer("ready")
+        try await waitUntil { !ui.busy }
+        ui.stop()
+    }
+
     /// Mute closes the audio gate at once; the host hears about it afterwards.
     @Test func muteClosesTheAudioGateBeforeTheHostReplies() async throws {
         let engine = MuteEngine()
@@ -582,6 +807,7 @@ struct IslandControllerTests {
         try daemon.answer("ready")
         try await waitUntil { ui.isLive && !ui.busy }
         #expect(engine.started == [.local])
+        ui.handle(.phase(.listening))
         ui.toggleMute()
         // The host has not answered `mute` yet.
         #expect(engine.muted == [true])
@@ -590,6 +816,10 @@ struct IslandControllerTests {
         #expect(!ui.muted)
         try daemon.answer("ready")
         try await waitUntil { ui.muted }
+        ui.handle(.phase(.listening))
+        #expect(ui.model.canOpenText && ui.model.phase == .ready)
+        ui.openText()
+        #expect(ui.canBecomeKey && ui.muted)
     }
 
     /// Pressing Mute while another command is in flight is not dropped: the gate closes now and the

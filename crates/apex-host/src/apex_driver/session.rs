@@ -42,10 +42,89 @@ pub(super) struct Cue {
     pub answer: Option<oneshot::Sender<bool>>,
 }
 
+#[derive(Clone)]
 pub(super) struct Goal {
-    /// Goal text with quoted literals already replaced by value handles.
+    /// Goal text with literals already replaced by value handles.
     pub text: String,
     pub handles: HashMap<String, String>,
+    /// A direct typing command permits only one replacement in this field.
+    pub field: Option<String>,
+}
+
+impl Goal {
+    pub(super) fn parse(text: &str) -> Option<Self> {
+        // Pasting the whole example in quotes must never authorize typing
+        // the instruction itself. Only unwrap a complete typing command.
+        let body = text.trim();
+        let outer = body.strip_suffix('.').unwrap_or(body).trim_end();
+        let wrapped = outer.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+            .or_else(|| outer.strip_prefix('“').and_then(|s| s.strip_suffix('”')));
+        // A trailing clause or missing closing quote is ambiguous. Don't
+        // fall through and turn a quoted instruction into a writable value.
+        if wrapped.is_none() && body.starts_with(['"', '“'])
+            && body.trim_start_matches(['"', '“']).split_whitespace().next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("type"))
+        {
+            return None;
+        }
+        let command = wrapped.unwrap_or(body).trim();
+        if let Some((verb, rest)) = command.split_once(char::is_whitespace) {
+            if verb.eq_ignore_ascii_case("type") {
+                if text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}']) {
+                    return None;
+                }
+                return Self::typing(rest.trim_start());
+            }
+        }
+        if wrapped.is_some() && !command.contains(['"', '“', '”']) {
+            return None;
+        }
+        let (clean, values) = super::protocol::extract_literals(text);
+        let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
+        Some(Self { text: clean, handles, field: None })
+    }
+
+    fn typing(rest: &str) -> Option<Self> {
+        // A bare value must be one word. Quoted text keeps its exact spacing.
+        let (value, tail) = if let Some(s) = rest.strip_prefix('"') {
+            s.split_once('"')?
+        } else if let Some(s) = rest.strip_prefix('“') {
+            s.split_once('”')?
+        } else {
+            let (word, tail) = rest.split_at(rest.find(char::is_whitespace)?);
+            if !word.chars().all(char::is_alphanumeric) { return None; }
+            (word, tail)
+        };
+        if value.is_empty() || value.encode_utf16().count() > 512 || !tail.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let mut words = tail.strip_suffix('.').unwrap_or(tail).split_whitespace();
+        if !words.next()?.eq_ignore_ascii_case("into") { return None; }
+        let mut names: Vec<_> = words.collect();
+        let suffix = match names.as_slice() {
+            [.., a, b] if a.eq_ignore_ascii_case("without") && b.eq_ignore_ascii_case("submitting") => {
+                names.truncate(names.len() - 2);
+                " without submitting"
+            }
+            _ => "",
+        };
+        let article = if names.first()?.eq_ignore_ascii_case("the") {
+            names.remove(0);
+            "the "
+        } else {
+            ""
+        };
+        if names.iter().any(|word| !word.chars().all(char::is_alphabetic)
+            || word.eq_ignore_ascii_case("and") || word.eq_ignore_ascii_case("then")) {
+            return None;
+        }
+        let field = super::protocol::plain_label(&names.join(" "))?;
+        Some(Self {
+            text: format!("Type v1 into {article}{field}{suffix}"),
+            handles: HashMap::from([("v1".into(), value.into())]),
+            field: Some(field),
+        })
+    }
 }
 
 /// State shared between the session loop and the decision task. Locked only
@@ -207,6 +286,40 @@ pub(super) fn random_hex(bytes: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_typing_commands_are_whole_commands_or_require_quotes() {
+        let goal = Goal::parse("TYPE  Café  INTO  Note WITHOUT SUBMITTING.").unwrap();
+        assert_eq!(goal.text, "Type v1 into Note without submitting");
+        assert_eq!(goal.handles["v1"], "Café");
+        assert_eq!(goal.field.as_deref(), Some("Note"));
+        for bad in [
+            "Type two words into Note", "Type this into", "Type this into Note and submit",
+            "Type this into “Note”", "Type this\ninto Note", "Type this\tinto Note",
+        ] {
+            assert!(Goal::parse(bad).is_none(), "{bad}");
+        }
+        let quoted = Goal::parse("Type “two words” into the note").unwrap();
+        assert_eq!(quoted.handles["v1"], "two words");
+        assert_eq!(quoted.text, "Type v1 into the note");
+        assert_eq!(quoted.field.as_deref(), Some("note"));
+        for sample in [
+            r#""type test into Note without submitting""#, "“type test into Note without submitting”",
+            r#""type test into Note without submitting"."#, "“type test into Note without submitting”.",
+        ] {
+            let pasted = Goal::parse(sample).unwrap();
+            assert_eq!(pasted.handles["v1"], "test");
+            assert_eq!(pasted.field.as_deref(), Some("Note"));
+        }
+        let multi = Goal::parse(r#"Type "two  words" into First Name without submitting"#).unwrap();
+        assert_eq!(multi.field.as_deref(), Some("First Name"));
+        assert_eq!(multi.handles["v1"], "two  words");
+        assert!(Goal::parse("“test”").is_none());
+        assert!(Goal::parse("“type test into Note” please").is_none());
+        assert!(Goal::parse("\"type test into Note").is_none());
+        assert!(Goal::parse("Type “unfinished into Note").is_none());
+        assert_eq!(Goal::parse("select Blue cable").unwrap().text, "select Blue cable");
+    }
 
     fn cmd(state: &Preview, op: &str) -> Command {
         Command {

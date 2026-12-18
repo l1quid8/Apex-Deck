@@ -49,3 +49,10 @@ dev-computer-use = []
 # Debug-only local Dev HMR backend for the dedicated unprivileged Dev-HMR store.
 # Never enabled in default, release, or packaged builds.
 dev-hmr = []
+driver-practice = ["dev-hmr", "apexdriver-preview"]
+
+# Separate native practice process. No daemon listener or installed transport.
+[[bin]]
+name = "apexdriver-practice"
+path = "src/driver_practice.rs"
+required-features = ["driver-practice"]

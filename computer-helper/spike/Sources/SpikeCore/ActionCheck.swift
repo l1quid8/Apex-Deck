@@ -232,10 +232,20 @@ public enum ActionCheck {
   public static func pixelsDiffer(_ a: [UInt8], _ b: [UInt8]) -> Bool { ChangeEvidence.pixelsDiffer(a, b) }
   /// Window, focus, value or selection changed: evidence that needs no screenshot.
   public static func axChanged(_ before: ActionView, _ after: ActionView) -> Bool {
-    before.windowID != after.windowID || before.windowTitle != after.windowTitle
-      || before.windowCount != after.windowCount || before.focusedElement != after.focusedElement
-      || before.focusedRole != after.focusedRole || before.focusedValue != after.focusedValue
-      || before.selection != after.selection
+    // Accessibility.view is deadline-limited. Losing a field (or getting it back)
+    // cannot establish an effect. Leave those cases to the visual check.
+    func differs<T: Equatable>(_ a: T?, _ b: T?) -> Bool {
+      guard let a, let b else { return false }
+      return a != b
+    }
+    // Failed title/role reads become empty strings and a failed window list becomes [].
+    return differs(before.windowID, after.windowID)
+      || (!before.windowTitle.isEmpty && !after.windowTitle.isEmpty && before.windowTitle != after.windowTitle)
+      || (before.windowCount > 0 && after.windowCount > 0 && before.windowCount != after.windowCount)
+      || differs(before.focusedElement, after.focusedElement)
+      || (!before.focusedRole.isEmpty && !after.focusedRole.isEmpty && before.focusedRole != after.focusedRole)
+      || differs(before.focusedValue, after.focusedValue)
+      || differs(before.selection, after.selection)
   }
   /// true: something changed. false: nothing did. nil: the accessibility view matched and
   /// there was no thumbnail to compare, so this can't tell.

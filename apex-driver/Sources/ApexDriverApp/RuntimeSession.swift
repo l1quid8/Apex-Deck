@@ -38,6 +38,7 @@ final class RuntimeSession: @unchecked Sendable {
     }
     enum GoalSource: String, Sendable { case typed, speech }
     enum DialOp: String, Sendable { case begin, set, end, revert }
+    struct DialRefused: Error {}
     enum Setting: String, Sendable, CaseIterable {
         case enable, disable, emergency
     }
@@ -187,6 +188,11 @@ final class RuntimeSession: @unchecked Sendable {
                 queue.async {
                     do {
                         try self.process(command)
+                        // Inspect the matching reply here, before another command can replace it.
+                        if case .dial = command, self.lastReply?.refused != nil {
+                            continuation.resume(throwing: DialRefused())
+                            return
+                        }
                         continuation.resume()
                     } catch {
                         // The caller owns command errors. A generic loss callback

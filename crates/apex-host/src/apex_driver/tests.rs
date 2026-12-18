@@ -648,13 +648,22 @@ mod live {
 
     #[tokio::test]
     async fn onset_closes_the_fence_first_and_a_late_confirmation_is_ignored() {
+        check_pending_interrupt("onset", json!({"epoch":1,"utterance":1}), "ready", "listening").await;
+    }
+
+    #[tokio::test]
+    async fn pause_closes_the_fence_first_and_a_late_confirmation_is_ignored() {
+        check_pending_interrupt("pause", json!({}), "paused", "paused").await;
+    }
+
+    async fn check_pending_interrupt(op: &str, params: serde_json::Value, state: &str, phase: &str) {
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
         goal(&mut r.app, "press it").await;
         let confirm = r.app.until(is_confirm).await.pop().unwrap();
         let before = r.methods().len();
-        r.app.send("onset", json!({"epoch":1,"utterance":1})).await;
-        let seen = r.app.until(|v| v["phase"] == "listening").await;
-        assert_eq!(seen[0]["state"], "ready");
+        r.app.send(op, params).await;
+        let seen = r.app.until(|v| v["phase"] == phase).await;
+        assert_eq!(seen[0]["state"], state);
         assert!(seen.iter().any(|v| v["event"] == "confirm_cleared" && v["outcome"] == "invalidated"));
         // The very next thing the helper heard was the closing fence, then cue off.
         sleep(Duration::from_millis(100)).await;
@@ -663,7 +672,7 @@ mod live {
         assert_eq!(log[before].1["open"], false);
         assert!(log.iter().skip(before).any(|(m, p)| m == "driver/cue" && p["pending"] == false));
         drop(log);
-        // A confirmation that arrives after the onset must not dispatch anything.
+        // A confirmation that arrives after the interruption must not dispatch anything.
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
         sleep(Duration::from_millis(200)).await;
         let methods = r.methods();
@@ -801,6 +810,92 @@ mod live {
     }
 
     #[tokio::test]
+    async fn note_without_quotes_is_private_and_requires_one_approval() {
+        let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+        let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
+        r.app.send("text", json!({"text":"Type test into Note without submitting"})).await;
+        assert_eq!(r.app.next().await["state"], "ready");
+        let reply = r.app.until(|v| is_confirm(v) || v["event"] == "shelf").await;
+        assert_eq!(d.goals.lock().unwrap()[0], "Type v1 into Note without submitting");
+        let confirm = reply.last().unwrap();
+        assert!(is_confirm(confirm), "{reply:?}");
+        assert_eq!(confirm["message"]["spans"][0]["text"], "Type into “Note”?");
+        assert!(!confirm.to_string().contains("test"));
+        assert_eq!(r.count("driver/act"), 0);
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        let seen = r.app.goal_over().await;
+        assert!(!seen.iter().any(|v| v.to_string().contains("test")));
+        assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "Typed without submitting");
+        assert_eq!((r.count("driver/act"), r.count("driver/observe")), (1, 1));
+        let log = r.log.lock().unwrap();
+        let act = &log.iter().find(|(m, _)| m == "driver/act").unwrap().1;
+        assert_eq!(act["value"], "test");
+        assert_eq!(act["proposal"], json!({"verb":"replace_field","view":1,"ref":"e2","value":"v1"}));
+    }
+
+    #[tokio::test]
+    async fn note_uncertain_delivery_cannot_be_replayed() {
+        let reply = Arc::new(|method: &str, p: &serde_json::Value| {
+            let mut response = default_reply(method, p)?;
+            if method == "driver/act" { response["status"] = json!("uncertain"); }
+            Some(response)
+        });
+        let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+        let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+        goal(&mut r.app, "Type “two words” into Note without submitting").await;
+        let confirm = r.app.event("confirm").await;
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        r.app.until(|v| v["phase"] == "held").await;
+        assert!(r.core.lock().unwrap().goal.is_none());
+        r.app.send("continue", json!({})).await;
+        r.app.until(|v| v["phase"] == "ready").await;
+        assert_eq!((r.count("driver/act"), r.count("driver/observe")), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn note_requires_an_unambiguous_enabled_field_and_literal_before_model_use() {
+        for mode in ["disabled", "duplicate", "missing", "unclear"] {
+            let reply = Arc::new(move |method: &str, p: &serde_json::Value| {
+                let mut response = default_reply(method, p)?;
+                if method == "driver/observe" {
+                    let fields = response["elements"].as_array_mut().unwrap();
+                    match mode {
+                        "disabled" => fields[1]["enabled"] = json!(false),
+                        "duplicate" => {
+                            let mut duplicate = fields[1].clone();
+                            duplicate["ref"] = json!("e3");
+                            fields.push(duplicate);
+                        }
+                        "missing" => fields[1]["label"] = json!("Other"),
+                        _ => {}
+                    }
+                }
+                Some(response)
+            });
+            let d = decider(click_then_finish, false);
+            let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+            let command = if mode == "unclear" { "Type two words into Note" } else { "Type Sample into Note" };
+            goal(&mut r.app, command).await;
+            let reply = r.app.until(|v| is_confirm(v) || v["event"] == "shelf").await;
+            assert_eq!(reply.last().unwrap()["message"]["kind"], "steer", "{mode}: {reply:?}");
+            assert_eq!(d.calls.load(Ordering::SeqCst), 0);
+            assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn note_refuses_unknown_handles_and_substitutes_before_a_cue() {
+        for proposal in [replace_field(1, "e2", "v2"), replace_field(1, "e1", "v1"), click(1, "e1")] {
+            let d = decider(move |_, _| Ok(proposal.clone()), false);
+            let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+            goal(&mut r.app, "type Sample into Note").await;
+            let reply = r.app.until(|v| is_confirm(v) || v["event"] == "shelf").await;
+            assert_eq!(reply.last().unwrap()["message"]["kind"], "steer", "{reply:?}");
+            assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
+        }
+    }
+
+    #[tokio::test]
     async fn typed_text_stays_in_the_host_and_is_resolved_locally() {
         let d = decider(|n, r| { let v = view_of(r); Ok(if n == 0 { replace_field(v, "e2", "v1") } else { finish(v) }) }, false);
         let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
@@ -846,11 +941,8 @@ mod live {
         assert_eq!(r.count("driver/dial"), 1);
     }
 
-    /// Review finding (Negron #1): a dial writes the target app's control, so `begin`/`set`
-    /// need `supervised`, read at the moment of the call. `end`/`revert` still reach the
-    /// helper so an open dial can close or restore the original value after the switch is pulled.
     #[tokio::test]
-    async fn dial_writes_need_supervised_but_end_and_revert_still_pass() {
+    async fn dial_release_cannot_commit_a_pending_value_after_revocation() {
         let reply: Arc<Reply> = Arc::new(|m, p| if m == "driver/dial" { Some(json!({"value":0.4,"min":0,"max":1})) } else { default_reply(m, p) });
         // Preview-only session: decide on, supervised off.
         let mut r = rig(decider(click_then_finish, false), Level::Preview, false, reply.clone(), |_| {}).await;
@@ -860,23 +952,36 @@ mod live {
             assert_eq!((v["state"].clone(), v["refused"].clone()), (json!("ready"), json!("not_allowed")), "{op}");
         }
         assert_eq!(r.count("driver/dial"), 0);
-        // Supervised session: the switch is pulled mid-drag.
+        // A preview profile cannot drive a dial even with the global switch on.
+        r.supervised.store(true, Ordering::SeqCst);
+        r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
+        assert_eq!(r.app.next().await["refused"], json!("not_allowed"));
+        assert_eq!(r.count("driver/dial"), 0);
+
+        // Numeric fields defer the actual write until release. Revoke after
+        // the last set, so there is no intervening command to catch it.
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
         r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
         assert_eq!(r.app.next().await["max"], json!(1));
-        r.supervised.store(false, Ordering::SeqCst);
         r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"set","value":0.5})).await;
-        assert_eq!(r.app.next().await["refused"], json!("not_allowed"));
-        for op in ["revert", "end"] {
-            r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":op})).await;
-            let v = r.app.next().await;
-            assert!(v.get("refused").is_none(), "{op}: {v}");
+        assert_eq!(r.app.next().await["max"], json!(1));
+        r.supervised.store(false, Ordering::SeqCst);
+        for op in ["end", "set", "revert"] {
+            let mut args = json!({"view":1,"ref":"e1","dial_op":op});
+            if op == "set" { args["value"] = json!(0.6); }
+            r.app.send("dial", args).await;
+            assert_eq!(r.app.next().await["refused"], json!("not_allowed"), "{op}");
         }
+        for _ in 0..50 {
+            if r.count("driver/fence") > 0 { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(r.log.lock().unwrap().iter().any(|(m,p)| m == "driver/fence" && p["open"] == false));
         let ops: Vec<String> = r.log.lock().unwrap().iter()
             .filter(|(m, _)| m == "driver/dial")
             .map(|(_, p)| p["op"].as_str().unwrap_or_default().to_string())
             .collect();
-        assert_eq!(ops, ["begin", "revert", "end"]);
+        assert_eq!(ops, ["begin", "set"]);
     }
 
     #[tokio::test]

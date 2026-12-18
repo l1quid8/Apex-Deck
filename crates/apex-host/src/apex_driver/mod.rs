@@ -577,15 +577,19 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                         drop(rpc.fence_rects(&rects));
                     }
                     Some(Effect::Dial { view, target, op, value }) => {
-                        // `begin`/`set` write the target app's control, so they need the
-                        // `supervised` capability read now (a switch turned off mid-session
-                        // stops writes). `end`/`revert` stay open so a dial already open can
-                        // still close or put the original value back.
-                        let writes = !matches!(op.as_str(), "end" | "revert");
-                        let blocked = {
+                        // End flushes a pending slider value or commits a numeric field.
+                        // Revert can write too. A revoked dial must close without either.
+                        let (busy, profile) = {
                             let core = ctx.core.lock().unwrap();
-                            core.cue.is_some() || core.acting
-                        } || (writes && !(deps.caps)().supervised);
+                            (core.cue.is_some() || core.acting, core.profile.clone())
+                        };
+                        let blocked = busy || !(deps.caps)().supervised
+                            || !matches!((deps.profile)(profile.as_deref()), Some((_, decision::Level::Supervised)));
+                        if blocked && !busy {
+                            // Closing the helper fence aborts the open dial without a write.
+                            // A stale dial request must never disturb a separate cue or act.
+                            ctx.fence_closed(false);
+                        }
                         // The reply keeps the session's own state (`ready`) so the app's
                         // reply decoder never meets an unknown state; `value/min/max`
                         // ride along on success, `refused` on a refusal. The helper call
@@ -652,3 +656,6 @@ mod voice_token;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(debug_assertions, feature = "driver-practice"))]
+pub(crate) mod practice;

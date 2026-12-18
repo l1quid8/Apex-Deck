@@ -56,7 +56,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private let latch = Latch()
   private weak var activity: ActivityTap?
   private var listener: UUID?
+  #if APEX_DRIVER_PRACTICE
+  private let projector = LiveProjector(practiceTables: true)
+  #else
   private let projector = LiveProjector()
+  #endif
   private var table = ViewTable<AXUIElement>()
   private var target: WindowTarget?
   private var capture: LiveCapture?
@@ -86,10 +90,16 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   func bindTarget() throws -> LiveTargetInfo {
     guard ax.trusted() else { throw Refusal("target_unavailable") }
+    #if APEX_DRIVER_PRACTICE
+    let row = try PracticeHelper.readyWindow()
+    guard let app = NSRunningApplication(processIdentifier: row.pid), PracticeHelper.matches(app)
+    else { throw Refusal("target_unavailable") }
+    #else
     guard let row = LiveTargetChoice.choose(rows: Self.windowRows(), ownPID: ProcessInfo.processInfo.processIdentifier,
       bundle: { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }),
       let app = NSRunningApplication(processIdentifier: row.pid), !app.isTerminated
     else { throw Refusal("target_unavailable") }
+    #endif
     let root = AXUIElementCreateApplication(row.pid)
     let window = ax.withDeadline(1) { BackgroundSupport.allWindows(root: root).first { windowNumber($0) == CGWindowID(row.windowID) } }
     guard let window, let frame = rect(window) else { throw Refusal("target_unavailable") }
@@ -124,6 +134,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any] {
     guard var t = target, let capture else { throw Refusal("target_unavailable") }
+    #if APEX_DRIVER_PRACTICE
+    try PracticeHelper.check(t)
+    #endif
     let wantImage = detail == "ax+image"
     let state = windowState(t.windowID)
     let live = !t.app.isTerminated && windowNumber(t.window) == t.windowID && rect(t.window) != nil
@@ -234,6 +247,14 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
     guard let t = target, let point = resolved, point.view == view, point.ref == act.ref else { throw LiveNotDelivered(code: "stale") }
     let entry = try table.resolve(ref: act.ref, view: view)
+    #if APEX_DRIVER_PRACTICE
+    try PracticeHelper.check(t)
+    guard t.app.isActive else { throw LiveNotDelivered(code: "target_changed") }
+    // Stamp pointer events for the fixture even if focus changes during dispatch.
+    let delivery = DeliveryMode.background
+    #else
+    let delivery = DeliveryMode.foreground
+    #endif
     let input = Input(ax: ax, latch: latch, fullAccess: false)
     var watch: AXChangeWatch?
     defer { watch?.stop(); CursorOverlayIntegration.hideAfterAction() }
@@ -265,14 +286,18 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           acting = true
           watch = AXChangeWatch(pid: t.app.processIdentifier)
           try guardOpen()
+          #if APEX_DRIVER_PRACTICE
+          try PracticeHelper.check(t)
+          guard t.app.isActive else { throw LiveNotDelivered(code: "target_changed") }
+          #endif
           switch act {
           case .click:
-            do { try input.click(at: point.point, button: "left", count: 1, target: t, id: id, mode: .foreground) }
+            do { try input.click(at: point.point, button: "left", count: 1, target: t, id: id, mode: delivery) }
             catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
               throw LiveNotDelivered(code: Self.shortCode(e))
             }
           case .scroll(_, let direction, let steps):
-            do { try input.scroll(at: point.point, direction: direction, amount: steps, target: t, id: id, mode: .foreground) }
+            do { try input.scroll(at: point.point, direction: direction, amount: steps, target: t, id: id, mode: delivery) }
             catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
               throw LiveNotDelivered(code: Self.shortCode(e))
             }
@@ -335,7 +360,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         else { throw Refusal("field_focus_changed") }
         try guardOpen()
         attempted = true
+        #if APEX_DRIVER_PRACTICE
+        try PracticeHelper.check(t)
+        try input.postPracticeText(units, pid: t.app.processIdentifier)
+        #else
         try input.postForegroundText(units)
+        #endif
       })
     } catch let e as Refusal {
       attempted = attempted || e.code.contains("delivery_uncertain")
@@ -350,7 +380,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   // MARK: dial (By Feel)
 
   func dial(view: UInt64, ref: String, op: String, value: Double?) throws -> (value: Double, min: Double, max: Double) {
+    #if APEX_DRIVER_PRACTICE
+    guard let target else { throw Refusal("not_allowed") }
+    try PracticeHelper.check(target)
+    #else
     guard target != nil else { throw Refusal("not_allowed") }
+    #endif
     let entry = try table.resolve(ref: ref, view: view)
     let r = try dials.run(view: view, ref: ref, op: op, value: value, live: AXDialElement(ax: entry.handle))
     return (r.value, r.min, r.max)

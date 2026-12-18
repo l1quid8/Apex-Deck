@@ -699,7 +699,9 @@ final class LiveSessionTests: XCTestCase {
     DispatchQueue.global().async { for id in 2...21 { fence(id) }; group.leave() }
     group.enter()
     DispatchQueue.global().async {
-      for _ in 0..<20 { local.notifyQueue.async { local.notifyForTest() } }
+      // notifyForTest already enqueues the write. An extra async hop lets
+      // the sync barrier run before some actual writes have been queued.
+      for _ in 0..<20 { local.notifyForTest() }
       local.notifyQueue.sync {}
       group.leave()
     }

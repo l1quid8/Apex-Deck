@@ -11,6 +11,11 @@ final class LiveProjector {
   static let maxDepth = 14, maxNodes = 4000, maxJPEGBytes = 1_500_000
   static let longEdge = 1280.0
 
+  // The two AppKit practice tables have no headers or non-row children.
+  // Other applications can expose extra controls, so retain the full tree there.
+  private let practiceTables: Bool
+  init(practiceTables: Bool = false) { self.practiceTables = practiceTables }
+
   struct Read {
     let nodes: [LiveNode<AXUIElement>]
     let ax: LiveAXRead<AXUIElement>
@@ -39,7 +44,8 @@ final class LiveProjector {
         nodes.append(LiveNode(role: role, subrole: string(e, kAXSubroleAttribute) ?? "", label: label,
                               value: value, enabled: enabled, frame: f, actions: actions(e), handle: e))
       }
-      for kid in (attr(e, kAXChildrenAttribute) as? [AXUIElement]) ?? [] { walk(kid, depth: depth + 1) }
+      let children = practiceTables && role == "AXTable" ? kAXVisibleRowsAttribute : kAXChildrenAttribute
+      for kid in (attr(e, children) as? [AXUIElement]) ?? [] { walk(kid, depth: depth + 1) }
     }
     walk(window, depth: 0)
 
