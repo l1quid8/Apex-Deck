@@ -283,6 +283,24 @@ struct RuntimeSessionEventTests {
         session.stop()
     }
 
+    /// The host may take up to 10 s to mint; a 2.5 s answer is a success, not a lost session.
+    @Test func aSlowVoiceTokenIsWaitedFor() async throws {
+        #expect(RuntimeSession.replyTimeout("voice_token") > .seconds(10))
+        #expect(RuntimeSession.replyTimeout("dial") > .seconds(3))
+        #expect(RuntimeSession.replyTimeout("mute") == .seconds(2))
+        let (session, daemon, _) = try await start(Inbox())
+        let peer = Task.detached {
+            let line = try daemon.nextLine(timeout: .seconds(2))
+            let request = try #require(try JSONSerialization.jsonObject(with: line) as? [String: Any])
+            try await Task.sleep(for: .milliseconds(2500))
+            try daemon.sendLine(Data(#"{"version":1,"state":"ready","session":"\#(sid)","seq":\#(request["seq"] as! Int),"token":"ek_slow","expires_at":1800000000,"model":"m"}"#.utf8) + [10])
+        }
+        let minted = try await session.voiceToken(.openai)
+        #expect(minted.token == "ek_slow")
+        try await peer.value
+        session.stop()
+    }
+
     @Test func invalidNewOpsAreRefusedBeforeAnythingIsSent() async throws {
         let (session, daemon, _) = try await start(Inbox())
         for bad in [RuntimeSession.Command.goal("", source: .typed, utterance: nil, epoch: nil),

@@ -236,6 +236,16 @@ final class RuntimeSession: @unchecked Sendable {
         }.value
     }
 
+    /// The host's own waits are longer than 2 s for these (10 s to mint a credential, 3 s for a dial).
+    /// Giving up earlier would end the whole session instead of reading the host's refusal.
+    static func replyTimeout(_ op: String) -> Duration {
+        switch op {
+        case "voice_token": return .seconds(12)
+        case "dial": return .seconds(4)
+        default: return .seconds(2)
+        }
+    }
+
     private func process(_ command: Command) throws {
         guard !gate.withLock({ stopped }) else { throw Failure.cancelled }
         let op: String
@@ -311,7 +321,7 @@ final class RuntimeSession: @unchecked Sendable {
             return service
         }
         let data = session == nil ? try socket.reply(timeout: .seconds(10))
-                                  : try streamReply(socket, timeout: .seconds(2))
+                                  : try streamReply(socket, timeout: Self.replyTimeout(op))
         guard let reply = try? JSONDecoder().decode(Reply.self, from: data),
               reply.version == 1 else { throw Failure.invalidReply }
         lastReply = reply

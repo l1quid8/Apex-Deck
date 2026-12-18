@@ -147,3 +147,55 @@ None. `git grep SWARM-STUB|TODO|FIXME|todo!|unimplemented!` over the driver code
 - **Model cases.** M01–M03 (qualification on a real model), M07–M09 (rate limits and budgets, a second codec, provider-native actions).
 - **Authority cases.** A02–A04, A06–A10 (PR 1/UCU surfaces; not changed by this work, but not re-run here).
 - **Release cases.** V19–V20 (§10C stays disabled).
+
+## Review fixes
+
+Two independent reviews (safety lens, contracts lens) read `9293a1dda`. Each finding was checked against the code before acting. Both reviews found 0 blockers. "S" = safety review, "C" = contracts review; S-M1 and C-M3 are the same defect, and the two `dial`/mint-timeout items are merged.
+
+| Finding | Verdict | Outcome |
+|---|---|---|
+| **C-M1** host 600 s deadline arm spins forever, never ends the session | Confirmed (biased `select!` re-picks an elapsed `Sleep`; review's scratch program agreed) | **Fixed**: the arm queues `ended{timeout}` and leaves the loop; the flush writes it. Test `the_session_deadline_ends_the_session_once` (session lifetime is now a `Preview` field so the test can shorten it). |
+| **S-M1 / C-M3** expired cue (or failed cue request) leaves the helper's ⌘↵/Esc tap armed | Confirmed (`ensure_cue_clear` only ran on the next goal) | **Fixed** on both sides. Host sends `driver/cue{pending:false}` on expiry and on a failed cue request. Helper has its own cue timeout (`cueWindow`, 32 s) that destroys the tap and clears any approval. Tests: `an_expired_cue_switches_the_helpers_key_tap_off` (Rust), `testHelperExpiresAStaleCueAndDestroysTheTap` (Swift). The failed-cue-request branch has no test (the fake helper cannot return an error to `driver/cue`); it uses the same `ensure_cue_clear`. |
+| **C-M2** helper writes to the channel from three threads with no output lock | Confirmed (`Wire.send` writes in chunks) | **Fixed**: `LiveSession.emit` serialises whole lines. Test `testOutputLinesNeverInterleave` (fails without the lock). |
+| **S-M2** consent sheet says mic/screen/control are off but Start turns them on | Confirmed | **Fixed**: sheet text is built from the session's real settings (10 minutes, voice route and provider, model name and that window text goes there, whether it can click). The Island details line uses a one-line summary. Tests `ConsentCopyTests`. Not done: a per-session confirm button for every non-off voice/model (the sheet is now accurate and each session still needs Start; the one-time menu alerts remain). |
+| **S-M3** `voice_local` never read; mint ignores the consented route | Confirmed | **Fixed**: consent with a voice route whose capability is off replies `refused:"voice_unavailable"` and runs with voice off; the app then does not start the mic. `voice_token` needs `core.voice == "cloud"`. Tests `consent_refuses_a_voice_route_whose_capability_is_off`, `a_voice_token_is_minted_only_for_a_cloud_consent`, `aRefusedVoiceRouteLeavesTheMicrophoneOff`. |
+| **S-M4** mute closes the audio gate only after the host replies; dropped while busy | Confirmed | **Fixed**: the gate closes at the press; if another command is in flight the mute command is sent right after it. Tests `muteClosesTheAudioGateBeforeTheHostReplies`, `muteDuringACommandInFlightIsDeferredNotDropped`. |
+| **S-M5** revalidation ignores a changed label/value | Confirmed (`LiveEntry` kept no text) | **Fixed**: `LiveEntry.signature` (label, value, enabled; secure fields contribute no value) is compared in `LiveVerifier.revalidate`; mismatch gives `stale`. Test `testRevalidateRefusesChangedContent`. The cue window itself is unchanged (30 s). |
+| **C-M4** By Feel words have no producer | Confirmed (no host code builds an `adjust` span) | **Deferred**. The earlier "what works end to end" line for Phase 4 was too strong: the drag UI, `dial` command and `AXDial` are built and tested, but nothing makes a word draggable end to end. Needs an owner decision (host emits the span after a `dial begin`/`inspect`). |
+| **C-M5** speaking while paused ends the session | Confirmed | **Fixed**: app accepts `onset` while paused (host already does). Test `speechOnsetWhilePausedKeepsTheSession`. |
+| **C-M6** capability menu cannot show the host's real state | Confirmed | **Fixed**: the `profiles` reply now carries the four flags (read-only); the app mirrors them whenever the menu loads. Tests `the_profiles_reply_carries_the_protected_flags`; the app parser accepts the key (fixtures unchanged). |
+| **S-m2 / C-N1** `dial` blocks the host loop 3 s; app 2 s reply timeout shorter than host waits | Confirmed | **Fixed**: dial runs off the loop; app waits 12 s for `voice_token`, 4 s for `dial`. Tests `a_pending_dial_does_not_block_the_onset_fence`, `aSlowVoiceTokenIsWaitedFor`. |
+| **S-m5** plaintext http to any host; `base_url` not tied to the recorded origin | Confirmed | **Fixed**: `http://` only to loopback; `resolve_profile` requires `origin_of(base_url) == origin`. Tests in `live_decision` and `profiles_resolve_only_when_recorded…`. Not done: moving the qualification file to `authority_file`. |
+| **C-N2** goal length counted in characters by the app, bytes by the host | Confirmed | **Fixed** for `goal` (host counts characters, as spec §3.4 says; `text` keeps its PR 1 byte limit). Test in `protocol.rs` (1024 two-byte characters pass, 1025 do not). |
+| **C-N3** Island rects marked sent before they were sent | Confirmed | **Fixed**: `lastRects` set only after the live guard. No dedicated test. |
+| **C-N4** `#label` passes the host filter, app drops the cue | Confirmed | **Fixed**: `plain_label` rejects `#`. Test cases added to `labels_stay_plain`. |
+| **C-N5** capability pulled while a cue is pending does not void it | Confirmed | **Fixed**: host re-reads capabilities after approval and closes the fence instead of acting. Test `a_capability_pulled_during_a_cue_voids_the_approval`. |
+| **S-m1** act aborted by onset/takeover loses its receipt (effects not counted) | Confirmed by reading | **Deferred**: needs the in-flight `act` future moved out of the abortable task; larger change than the time box allowed. Effects still need ⌘↵ each. |
+| **S-m3** `CloudVoiceRoute` send ordering and FIFO matching of late finals | Plausible, narrow window | **Deferred** (needs provider item ids; VERIFY-LIVE). |
+| **S-m4** `abortDial` takes `dialLock` inside `LiveSession.lock` | Confirmed by reading, bounded by 0.1 s AX timeouts | **Deferred**. |
+| **S-m6** Island exemption rects unbounded | Confirmed | **Deferred**: needs the real Island dimensions to pick a bound without breaking the shelf. |
+| **S-m7** mic tap callback shares a lock with `shutdown` | Unverified (AVAudioEngine behaviour) | **Deferred**, needs a real Mac. |
+| **S-m8** any speech final or typed goal after takeover restarts driving without `continue` | Confirmed | **Deferred** (effects still need ⌘↵; limited to model calls and a cue). |
+
+Rejected findings: none. Every finding was real as described; the deferred ones were left for size or because they need real hardware.
+
+### Gate rerun after the fixes
+
+All commands run at the final commit, `CARGO_TARGET_DIR=…/swarm-p24/.cargo/final`:
+
+| Command | Result |
+|---|---|
+| `swift build computer-helper/spike` with and without `-DAPEXDRIVER_PREVIEW` | both complete |
+| `swift test computer-helper/spike -DAPEXDRIVER_PREVIEW` | SpikeCoreTests 249, SpikeAppTests 195 (7 skipped), 0 failures. The first run had one failure in `ScreenshotTransportTests` (3 s timeout) while `cargo test` ran at the same time; that file is untouched by this branch and the rerun alone passed. |
+| `swift build apex-driver` with and without the define | both complete |
+| `swift test apex-driver -DAPEXDRIVER_PREVIEW` | Swift Testing 206 tests in 24 suites passed (XCTest 11 passed) |
+| `swift build computer-helper/fixtures/LiveFixture` | complete |
+| `cargo test --locked -p apex-core -p apex-adapters -p apex-host --no-fail-fast` | 3016 passed, 0 failed |
+| `cargo test --locked -p apex-host --lib --features apexdriver-preview apex_driver::` | 62 passed (was 55) |
+| `cargo test -p apex-adapters --lib -- live_decision:: live_qualify::` / `--test live_decision` | 15 passed / 13 passed |
+| `cargo check` apex-daemon (preview feature) and apex-host (no feature) | OK |
+| `cargo test --locked -p apex-daemon --features remote` (`TMPDIR=/tmp/p24t`) | 374 passed, 0 failed |
+| `npx tsc --noEmit` | exit 0 |
+| `node --test` package-mac, package-mac-upgrade, desktop-apex-driver, apex-driver-sidebar | exit 0 |
+
+New tests were checked to fail without their fix for: deadline, expired cue, voice gates, supervised-pulled, helper cue timeout, write lock. The app-side tests (mute, paused onset, refusal) were not mutation-checked because the app does not build with the old controller.
