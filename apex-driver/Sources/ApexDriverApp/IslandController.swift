@@ -517,7 +517,7 @@ final class IslandController {
         if practiceIsFront?() == false {
             voice.textEnded()
             _ = model.dismissText()
-            model.showNotice("Click the practice title bar, then resend.")
+            model.showNotice("Draft saved · Reopen the keyboard.")
             refresh()
             return
         }

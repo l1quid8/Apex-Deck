@@ -247,7 +247,7 @@ struct IslandModel: Sendable {
     mutating func dismissText() -> [IslandEffect] {
         guard phase == .typing else { return [] }
         phase = resumePhase
-        shelf = resumePhase == .held ? Self.heldMessage : nil
+        shelf = resumePhase == .held ? heldMessage : nil
         return []
     }
 
@@ -260,7 +260,9 @@ struct IslandModel: Sendable {
         return []
     }
 
-    static let heldMessage = ShelfMessage(.status, "You took over · Say or type to continue")
+    // The host also holds after uncertain delivery, without a takeover event.
+    private static let unverified = ShelfMessage(.warn, "Check the result before trying again.")
+    private var heldMessage = IslandModel.unverified
 
     /// A host `confirm` event. The cue can arrive while the Island shows any
     /// driving phase; an open text field is closed (draft kept) because the
@@ -299,7 +301,18 @@ struct IslandModel: Sendable {
             shelf = ShelfMessage(.status, "Listening · Actions paused")
         case .thinking: phase = .thinking; shelf = ShelfMessage(.status, "Thinking…")
         case .acting: phase = .acting; shelf = ShelfMessage(.status, "Working on it…")
-        case .held: phase = .held; shelf = Self.heldMessage
+        case .held:
+            // A takeover already set the reason. Otherwise the host sends
+            // its delivery warning first, then this phase.
+            if phase != .held {
+                if let shelf, shelf.kind == .warn {
+                    heldMessage = shelf
+                } else {
+                    heldMessage = Self.unverified
+                }
+            }
+            phase = .held
+            shelf = heldMessage
         case .ready: phase = .ready; shelf = nil
         case .paused: phase = .paused; shelf = ShelfMessage(.status, "Paused")
         }
@@ -318,7 +331,14 @@ struct IslandModel: Sendable {
         pendingConfirm = nil
         pendingActionID = nil
         phase = .held
-        shelf = Self.heldMessage
+        heldMessage = switch reason {
+        case .pointer: ShelfMessage(.status, "Pointer input · Type to continue")
+        case .keyboard: ShelfMessage(.status, "Keyboard input · Type to continue")
+        case .escape: ShelfMessage(.status, "Esc pressed · Type to continue")
+        case .tapLost: ShelfMessage(.warn, "Input monitoring lost · Restart session")
+        case .locked: ShelfMessage(.warn, "Mac locked · Restart session")
+        }
+        shelf = heldMessage
     }
 
     /// Say or type to continue. Only meaningful from `held`.

@@ -210,12 +210,43 @@ struct IslandEventModelTests {
         #expect(m.shelf?.words == "Declined")
     }
 
+    @Test func uncertainDeliveryKeepsTheWarningInsteadOfClaimingTakeover() {
+        var m = live()
+        m.tookOver(.pointer)
+        m.driverPhase(.acting)
+        let warning = ShelfMessage(.warn, "I'm not sure that worked — paused")
+        m.hostShelf(warning)
+        m.driverPhase(.held)
+        #expect(m.phase == .held && m.shelf == warning)
+        _ = m.openText()
+        #expect(m.dismissText().isEmpty && m.shelf == warning)
+        m.driverPhase(.ready)
+        m.driverPhase(.held)
+        #expect(m.shelf?.words == "Check the result before trying again.")
+    }
+
+    @Test func takeoverReasonSurvivesHeldAndCancellingText() {
+        for (reason, hint) in [(TakeoverReason.pointer, "Pointer"), (.keyboard, "Keyboard"),
+                               (.escape, "Esc"), (.tapLost, "monitoring"), (.locked, "locked")] {
+            var m = live()
+            m.confirmRequested(actionID: action, message: .confirm("Press it"))
+            m.tookOver(reason)
+            m.driverPhase(.held)
+            m.confirmCleared(actionID: action, outcome: .invalidated)
+            let notice = m.shelf
+            #expect(notice?.words.contains(hint) == true)
+            #expect(m.pendingActionID == nil && !m.capturesConfirmKeys)
+            _ = m.openText()
+            #expect(m.dismissText().isEmpty && m.shelf == notice)
+        }
+    }
+
     @Test func takeoverHoldsThenContinues() {
         var m = live()
         m.confirmRequested(actionID: action, message: .confirm("Press it"))
         m.tookOver(.pointer)
         #expect(m.phase == .held && m.pendingConfirm == nil && !m.capturesConfirmKeys)
-        #expect(m.shelf?.words == "You took over · Say or type to continue")
+        #expect(m.shelf?.words == "Pointer input · Type to continue")
         #expect(m.continueDriving() == [.continueDriving])
         #expect(!m.canAdjust)
         // Text can be opened from held and returns there.
