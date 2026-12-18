@@ -139,6 +139,20 @@ dialog h2 { margin-bottom:20px }
 #cue[data-state] { font-weight:600; color:var(--blue); font-size:18px; min-height:3em }
 #cue[data-state=ready] { color:#097363 }
 #cue[data-state=recording] { color:#ac203c }
+.agent-setup { display:grid; gap:10px; padding:12px 14px; border:1px solid var(--rule); border-radius:14px; background:#f8faff; margin-bottom:16px }
+.agent-row { display:flex; align-items:center; gap:10px; flex-wrap:wrap }
+.inline-label { font-size:13px; font-weight:600; color:var(--muted); margin:0; white-space:nowrap }
+#agent-select { flex:1; min-width:160px; font:inherit; font-size:14px; font-weight:550; color:var(--ink); background:white; border:1px solid var(--rule); border-radius:9px; padding:7px 10px }
+#agent-select:focus-visible { outline:3px solid #668cff; outline-offset:3px }
+.pill { font-size:12px; font-weight:600; padding:3px 9px; border-radius:99px; background:#dff7ec; color:#0a6847; white-space:nowrap }
+.pill.off { background:#eef1f6; color:var(--muted) }
+#sensitivity button { padding:5px 10px; font-size:13px }
+#agent-tip { font-size:14px; color:var(--blue); background:var(--wash); padding:8px 12px; border-radius:9px; margin:8px 0 12px }
+#motion-meter { height:6px; width:100%; border-radius:99px; background:#e5ecf7; overflow:hidden; margin:8px 0 10px }
+#motion-fill { height:100%; width:0%; background:linear-gradient(90deg,#324fc8,#097363); transition:width 60ms linear }
+#session-controls { margin-top:16px }
+#session-controls #cancel { margin-top:0 }
+.engine-pill { display:inline-block; font-size:12px; font-weight:600; padding:2px 8px; border-radius:99px; background:#e5ecff; color:var(--blue); margin-left:8px; vertical-align:middle }
 @media(max-width:720px) {
   #method { order:3; width:100% }
   #method button { flex:1 }

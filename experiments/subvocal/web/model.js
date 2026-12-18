@@ -48,7 +48,7 @@ function pool(values, frames, dimension, change, minimumMotion, floor = .035) {
 
 // Pool the central 60 x 36 region and normalize lighting per frame. Keep both
 // shape and movement relative to this take's mean. No corpus statistics.
-export function features(pixels) {
+export function features(pixels, options = {}) {
   const frames = pixels.length / (88 * 88)
   if (!Number.isInteger(frames) || frames < steps) throw Error('Record a longer take.')
   const normalized = new Float32Array(frames * cells)
@@ -75,7 +75,10 @@ export function features(pixels) {
       if (t) change[t] += Math.abs(normalized[index]-normalized[index-cells])/cells
     }
   }
-  const vector = pool(normalized, frames, cells, change, .0025)
+  const subtle = options?.sensitivity === 'subtle' || options?.sensitivity === 'medium'
+  const minMotion = options?.sensitivity === 'subtle' ? .00025 : options?.sensitivity === 'medium' ? .0008 : .0025
+  const floor = subtle ? .012 : .035
+  const vector = pool(normalized, frames, cells, change, minMotion, floor)
   if (!vector) throw Error('Too little movement. Try again with clear mouth movements.')
   return vector
 }
@@ -84,7 +87,7 @@ export function features(pixels) {
 // either `frames` consecutive Float32Arrays from landmarks.js (each
 // SHAPE_LENGTH values) or one flat Float32Array holding all frames in order.
 // Shape and motion are normalized per take and per point.
-export function shapeFeatures(shapes, frames) {
+export function shapeFeatures(shapes, frames, options = {}) {
   if (!shapes || frames < steps) throw Error('Record a longer take.')
   const flat = shapes instanceof Float32Array
   const length = flat ? frames * SHAPE_LENGTH : frames
@@ -104,7 +107,9 @@ export function shapeFeatures(shapes, frames) {
   }
   // Landmark changes per frame are much smaller than brightness changes, so
   // use a lower motion floor and acceptance threshold for contour features.
-  const vector = pool(values, frames, SHAPE_LENGTH, change, .00002, .0008)
+  const minMotion = options?.sensitivity === 'subtle' ? 2e-7 : options?.sensitivity === 'medium' ? 5e-6 : .00002
+  const floor = options?.sensitivity === 'subtle' ? .0001 : options?.sensitivity === 'medium' ? .0004 : .0008
+  const vector = pool(values, frames, SHAPE_LENGTH, change, minMotion, floor)
   if (!vector) throw Error('Too little lip movement. Try again with clear mouth movements.')
   return vector
 }

@@ -99,26 +99,36 @@ function sampleTake(frames) {
 
 // Stop observing between prompts, including while IndexedDB is saving.
 // A fresh gate ensures pre-roll never carries over to another label or split.
-export function watchPrompt(onCue, onComplete, onStop) {
+export function watchPrompt(onCue, onComplete, onStop, options = {}) {
   if (!active) void enable()
   const s = active
   if (!s || s.phrase) return onStop()
-  const gate = createGate()
+  const gate = createGate({ sensitivity: options.sensitivity || 'subtle' })
   clearTimeout(s.auto?.timeout)
-  const auto = s.auto = { onStop, push }
+  const auto = s.auto = { onStop, push, trigger }
   auto.timeout = setTimeout(() => {
     if (active === s && s.auto === auto) stop('Calibration timed out. Start again to resume.')
-  }, 30000)
-  function push(frame) {
-    const result = gate.push(frame)
+  }, 45000)
+  function finishResult(result) {
     if (result.phase !== 'complete') {
-      onCue(result.phase, result.reason)
+      onCue(result.phase, result.reason, result.level)
       return
     }
     clearTimeout(auto.timeout)
     auto.push = null
+    auto.trigger = null
     onComplete({ ...sampleTake(result.frames), fps: result.fps })
   }
+  function push(frame) {
+    finishResult(gate.push(frame))
+  }
+  function trigger() {
+    finishResult(gate.trigger())
+  }
+}
+
+export function triggerPrompt() {
+  active?.auto?.trigger?.()
 }
 
 record.onclick = () => {
