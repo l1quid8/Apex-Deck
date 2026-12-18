@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#080b11">
+  <meta name="description" content="Subvocal Phase 1 local lab: webcam-only silent dictation test interface.">
+  <title>Subvocal — Local visual speech lab</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="28" height="28" aria-hidden="true" focusable="false">
+            <path d="M4.5 16.5c4.6-5.4 18.4-5.4 23 0-4.6 6.2-18.4 6.2-23 0Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+            <path d="M9.5 16.5h13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </span>
+        <div class="brand-copy">
+          <div class="brand-row">
+            <h1>Subvocal</h1>
+            <span class="tag">Phase 1 · Local lab</span>
+          </div>
+          <p class="brand-sub">Mouth a short English phrase and watch the words appear.</p>
+        </div>
+      </div>
+
+      <div class="status-pill" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="status">Camera off</span>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="panel camera-panel" aria-labelledby="camera-title">
+        <div class="panel-head">
+          <div>
+            <h2 id="camera-title">Camera</h2>
+            <p class="panel-sub">Face the camera in good light. Keep your lips visible.</p>
+          </div>
+          <span class="chip">Video only</span>
+        </div>
+
+        <div class="stage">
+          <div class="stage-placeholder" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3Z"/>
+              <circle cx="12" cy="13" r="3"/>
+            </svg>
+            <span>Camera preview appears here</span>
+          </div>
+
+          <video id="video" playsinline muted autoplay aria-label="Mirrored camera preview"></video>
+
+          <div id="guide" class="guide" hidden aria-hidden="true"></div>
+        </div>
+
+        <div class="controls" role="group" aria-label="Camera and phrase controls">
+          <button id="enable" disabled class="btn btn-primary" type="button">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3Z"/>
+              <circle cx="12" cy="13" r="3"/>
+            </svg>
+            <span>Enable camera</span>
+          </button>
+
+          <button id="record" class="btn btn-record" type="button" disabled>
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true" focusable="false">
+              <circle cx="12" cy="12" r="7"/>
+              <circle cx="12" cy="12" r="3.5" fill="currentColor" stroke="none"/>
+            </svg>
+            <span>Start phrase</span>
+          </button>
+
+          <button id="stop" class="btn btn-ghost" type="button" disabled>
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true" focusable="false">
+              <rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" stroke="none"/>
+            </svg>
+            <span>Stop camera</span>
+          </button>
+        </div>
+      </section>
+
+      <section class="panel transcript-panel" aria-labelledby="transcript-title">
+        <div class="panel-head">
+          <div>
+            <h2 id="transcript-title">Transcript</h2>
+            <p class="panel-sub">Drafts can change. Each finished phrase adds a line.</p>
+          </div>
+          <span class="chip">Editable</span>
+        </div>
+
+        <output id="draft" hidden></output>
+        <div class="transcript-wrap">
+          <label class="sr-only" for="transcript">Dictated transcript</label>
+          <textarea autocomplete="off" autocorrect="off" id="transcript" spellcheck="false" placeholder="Your dictated words will appear here after a phrase…" aria-describedby="transcript-hint"></textarea>
+        </div>
+
+        <div class="transcript-foot">
+          <button id="clear" class="btn btn-clear" type="button">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M4 7h16"/>
+              <path d="M9 7V4.8h6V7"/>
+              <path d="M6.5 7l.9 12.2h9.2L17.5 7"/>
+            </svg>
+            <span>Clear</span>
+          </button>
+          <span id="transcript-hint" class="hint">Camera only · No microphone</span>
+        </div>
+
+        <div class="meta-list">
+          <div class="meta-card">
+            <span class="meta-label">Timing</span>
+            <span id="timing" class="meta-value mono">No capture yet</span>
+          </div>
+          <div class="meta-card">
+            <span class="meta-label">Guidance</span>
+            <span id="detail" role="status" class="meta-value">Enable the camera to load the English model (about 230 MB on first use).</span>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="foot">Auto-AVSR · Noncommercial research only · Video stays in this browser · No uploads or saved clips</footer>
+  </div>
+</body>
+</html>

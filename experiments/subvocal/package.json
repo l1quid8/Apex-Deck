@@ -1,0 +1,17 @@
+{
+  "name": "subvocal-lab",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "assets": "node assets.js",
+    "start": "node server.js",
+    "test": "node --test test.js"
+  },
+  "dependencies": {
+    "@mediapipe/tasks-vision": "0.10.35",
+    "onnxruntime-web": "1.30.0"
+  },
+  "devDependencies": {
+    "playwright-core": "1.59.1"
+  }
+}
