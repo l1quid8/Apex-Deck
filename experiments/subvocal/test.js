@@ -1,3 +1,4 @@
+import { createGate, nextPrompt } from './web/calibration.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { alignment } from './web/core.js'
@@ -315,4 +316,63 @@ test('changing a training example removes only dependent models, test edits resc
   assert.equal(updated.models.length,2)
   assert.equal(evaluate(model,updated.samples).correct,1)
   assert.equal(evaluate(model,revise(state,'y3').samples).trials.length,1)
+})
+
+test('guided progress resumes only missing training and test slots', () => {
+  const labels = ['move', 'stop']
+  const rows = {move:[8,0], stop:[1,2]}
+  const progress = () => nextPrompt(labels, (label, test) => rows[label][Number(test)])
+  assert.deepEqual(progress(), {done:5,total:8,next:{label:'move',test:true,number:1}})
+  rows.move[1]++
+  assert.deepEqual(progress().next, {label:'stop',test:false,number:2})
+  rows.stop[0] += 2
+  assert.deepEqual(progress(), {done:8,total:8,next:undefined})
+})
+
+function cameraFeed(step = 40) {
+  const gate = createGate()
+  let time = 0
+  function feed(ms, signal = () => 0) {
+    const events = []
+    for (let t = 0; t < ms; t += step) {
+      events.push(gate.push({time,received:time,measures:[signal(t),.12,.30]}))
+      time += step
+    }
+    return events
+  }
+  return {gate, feed, jump:ms => { time += ms }}
+}
+const talking = t => .055 + .05*Math.sin(t/68)
+
+test('guided capture waits through jitter, retains pre-roll and requires sustained rest', () => {
+  for (const step of [40,80,125]) {
+    const {feed} = cameraFeed(step)
+    const idle = feed(4000,t => .004*Math.cos(t))
+    assert.equal(idle.at(-1).phase,'ready')
+    assert(idle.every(e => !e.frames))
+    assert.equal(feed(960,talking).at(-1).phase,'recording')
+    assert.equal(feed(320).at(-1).phase,'recording')
+    const results = [...feed(800,talking), ...feed(1500)]
+    const saved = results.filter(e => e.frames)
+    assert.equal(saved.length,1)
+    assert(saved[0].frames[0].time < 4000)
+    assert(saved[0].frames.at(-1).time > 6600)
+    assert.equal(saved[0].fps,Math.round(1000/step))
+    assert(feed(3000).every(e => !e.frames))
+  }
+})
+
+test('guided capture rejects brief, interrupted and overlong motion without saving', () => {
+  for (const fault of ['brief','face','gap','restart','long']) {
+    const {feed, gate, jump} = cameraFeed()
+    feed(1200)
+    feed(fault === 'brief' ? 120 : 1000,talking)
+    if (fault === 'face') assert.equal(gate.push(null).phase,'settle')
+    if (fault === 'gap') jump(500)
+    if (fault === 'restart') jump(-1900)
+    if (fault === 'long') assert(feed(6000,talking).some(e => e.reason?.includes('too long')))
+    const recovery = feed(2400)
+    assert(recovery.every(e => !e.frames))
+    assert.equal(recovery.at(-1).phase,'ready')
+  }
 })

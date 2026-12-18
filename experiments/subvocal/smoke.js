@@ -60,6 +60,7 @@ try {
     }
   }, !!process.env.PREVIEW_FALLBACK)
   await page.goto(url)
+  await page.click('#manual')
   // A shifted crop must never contain pixels from the previous frame.
   const edges = await page.evaluate(async () => {
     const { crop } = await import('/core.js')
@@ -151,6 +152,7 @@ try {
     assert.match(await read('notice'), new RegExp(name))
   }
   await page.reload()
+  await page.click('#manual')
   await tab('benchmarks')
   console.log('Repeated fixtures, not a quality estimate:',await read('scores'))
   const scores = await read('scores')

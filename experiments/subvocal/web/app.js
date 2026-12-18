@@ -1,11 +1,12 @@
-import { camera, setupCamera, stop } from './camera.js'
+import { camera, setupCamera, stop, watchPrompt } from './camera.js'
 import { evaluate, features, shapeFeatures, minimum, modes, modeNames, normalize, predict, revise, takeVector, vocabulary, SHAPE_LENGTH } from './model.js'
+import { lessons, nextPrompt } from './calibration.js'
 import { openStudio, read, write } from './store.js'
 
 const $ = id => document.getElementById(id)
 const say = message => { $('notice').textContent = message }
 const tabs = [...document.querySelectorAll('nav button')]
-const starters = ['move the window', 'stop right there']
+const starters = lessons[0].slice(1)
 const phrases = new Set(starters)
 let state, pending, busy = false, tab = 'train', phrase = starters[0], test = false, mode = 'combined'
 let playback, stale = false
@@ -54,9 +55,120 @@ const usable = (row, which = mode) => which === 'shape' ? !!row.shapeVector
 const countsFor = (label, split, which = mode) =>
   state.samples.filter(row => row.label === label && row.test === split && usable(row, which)).length
 
+let guided = true, session
+const packs = $('lesson-select')
+for (const [title] of lessons) packs.add(new Option(title))
+function progress() {
+  return nextPrompt(lessons[packs.selectedIndex].slice(1), countsFor)
+}
+
+function showSession() {
+  const {done, total, next} = progress()
+  $('tally').textContent = done + ' of ' + total + ' saved'
+  $('meter').max = total
+  $('meter').value = done
+  $('purpose').textContent = !next ? 'All takes saved' : next.test ? 'Test take · held out of training'
+    : 'Training take ' + next.number + ' of ' + minimum
+  $('prompt').textContent = next ? name(next.label) : 'Session complete'
+  $('permission').hidden = !!session || !next
+  $('begin').hidden = !!session || !next
+  $('cancel').hidden = !session
+  $('try-model').hidden = !!next || !latest() || busy || !lessons[packs.selectedIndex].slice(1).every(label => latest().labels.includes(label))
+  if (session) return
+  delete $('cue').dataset.state
+  $('cue').textContent = next
+    ? 'Wait for “Mouth now”, then silently mouth the phrase once. Pause between takes. Training starts after the last take.'
+    : busy ? 'Training in this browser…' : 'Pick another set above or use Train model to retrain on your saved phrases.'
+}
+
+function cue(phase, reason) {
+  const node = $('cue')
+  if (node.dataset.state === phase && !reason) return
+  node.dataset.state = phase
+  const message = {
+    settle: (reason ? reason + ' ' : '') + 'Hold still until the cue.',
+    ready: 'Mouth now, then relax your lips.',
+    recording: 'Recording… Pause when finished.',
+    saving: 'Saving this take…'
+  }[phase]
+  if (node.textContent !== message) node.textContent = message
+}
+
+function endSession() {
+  session?.abort()
+  session = null
+  $('consent').checked = false
+  if (!stale) render()
+}
+
+function listen(reason) {
+  const current = session
+  const {next} = progress()
+  cue('settle', reason)
+  watchPrompt(cue, clip => {
+    if (session !== current || stale) return
+    let vector, shapeVector
+    try {
+      vector = features(clip.pixels)
+      shapeVector = shapeFeatures(clip.shapes, clip.frames)
+    } catch (error) {
+      listen(error.message)
+      return
+    }
+    cue('saving')
+    action(async () => {
+      try {
+        const row = { id: crypto.randomUUID(), created: Date.now(), label: next.label, test: next.test,
+          vector, shapeVector, frames: clip.frames, fps: clip.fps }
+        await commit({...state, samples:[...state.samples, row]}, {
+          id:row.id, pixels:clip.pixels, shapes:clip.shapes, signal:current.signal
+        })
+        phrases.add(row.label)
+        if (session !== current || stale) return
+        guide(row.label)
+        if (progress().next) {
+          render()
+          listen('Saved.')
+        } else {
+          stop('All takes saved. The camera is off.')
+          await trainModel()
+        }
+      } catch (error) {
+        if (error.name === 'AbortError' || stale) return
+        if (session === current) stop('Calibration stopped.')
+        throw error
+      }
+    })
+  }, endSession)
+}
+
+$('consent').onchange = controls
+packs.onchange = () => {
+  $('consent').checked = false
+  render()
+}
+$('begin').onclick = () => {
+  if (busy || session || stale || !guided || tab !== 'train' || !$('consent').checked || !progress().next) return
+  session = new AbortController()
+  say('')
+  render()
+  listen()
+}
+$('cancel').onclick = () => stop('Calibration stopped. Saved takes are available in Dataset.')
+$('try-model').onclick = () => tabs.find(button => button.dataset.tab === 'dictate').click()
+for (const id of ['guided','manual']) $(id).onclick = () => {
+  if (busy || session || pending || camera().recording) return
+  guided = id === 'guided'
+  $('consent').checked = false
+  if (guided) stop()
+  render()
+}
+
 function controls() {
   const {ready, recording} = camera()
-  const locked = !!pending || busy || recording
+  const locked = !!pending || busy || recording || !!session
+  packs.disabled = $('consent').disabled = $('try-model').disabled = locked
+  $('begin').disabled = locked || !$('consent').checked || $('enable').disabled
   $('record').disabled = !recording && (!ready || locked || (tab === 'dictate' && !latest()))
   $('record').classList.toggle('recording', recording)
   $('record').textContent = recording ? 'Finish' : tab === 'train' ? 'Record take' : 'Start phrase'
@@ -76,7 +188,16 @@ function render() {
   }
   $('capture').hidden = !['train','dictate'].includes(tab)
   $('lesson').hidden = tab !== 'train'
-  $('title').textContent = tab === 'train' ? 'Teach a phrase' : 'Recognize a phrase'
+  $('settings-title').textContent = guided ? 'Training settings' : 'Phrase list'
+  const automatic = tab === 'train' && guided
+  $('method').hidden = tab !== 'train'
+  $('guided').setAttribute('aria-pressed', String(guided))
+  $('manual').setAttribute('aria-pressed', String(!guided))
+  $('camera-controls').hidden = automatic
+  $('single').hidden = $('queue').hidden = $('custom').hidden = automatic
+  $('session').hidden = !automatic
+  if (automatic) showSession()
+  $('title').textContent = automatic ? 'Guided calibration' : tab === 'train' ? 'Teach a phrase' : 'Recognize a phrase'
   $('version').textContent = latest() ? 'Personal model v' + latest().version : 'No model trained'
   $('review').hidden = !pending
   if (tab === 'train') {
@@ -104,7 +225,9 @@ function render() {
     if (pending) $('instruction').textContent = 'Replay the crop to check that the whole phrase is visible.'
     $('counts').textContent = 'Saved here · ' + countsFor(phrase,false) + ' training · ' + countsFor(phrase,true) + ' test'
       + (missingLips > 0 ? ' · ' + missingLips + ' older image-only' : '')
-    $('progress').textContent = ready.length < 2
+    $('progress').textContent = guided
+      ? 'Each set has two phrases. For each phrase, three takes train the model and one tests it. Switch to Manual to record your own phrases.'
+      : ready.length < 2
       ? 'Start with two phrases. Each needs three training takes with the selected input. Add a separate test take for each to measure accuracy.'
       : ready.length + ' phrases ready. Training uses only phrases with at least three training takes.'
     $('queue').replaceChildren(...[...phrases].map(label => {
@@ -227,7 +350,8 @@ $('clear').onclick = () => { $('transcript').value = ''; discard() }
 $('training').onclick = () => { test = false; render() }
 $('testing').onclick = () => { test = true; render() }
 for (const button of document.querySelectorAll('#mode button')) button.onclick = () => {
-  if (busy || pending || camera().recording || !modes.includes(button.dataset.mode)) return
+  if (busy || session || pending || camera().recording || !modes.includes(button.dataset.mode)) return
+  $('consent').checked = false
   mode = button.dataset.mode
   guide(phrase)
   render()
@@ -235,7 +359,7 @@ for (const button of document.querySelectorAll('#mode button')) button.onclick =
 $('custom').onsubmit = event => {
   event.preventDefault()
   const label = normalize($('new').value)
-  if (!label || busy || pending || camera().recording) return
+  if (!label || busy || session || pending || camera().recording) return
   phrases.add(label)
   guide(label)
   $('new').value = ''
@@ -258,9 +382,11 @@ function fit() {
   })
 }
 
-$('fit').onclick = () => action(async () => {
+$('fit').onclick = () => action(trainModel)
+async function trainModel() {
   say('Training in this browser…')
   const model = await fit()
+  if (stale) return
   model.version = state.version + 1
   model.mode = model.mode || 'image'
   await commit({...state, models:[...state.models,model],version:model.version})
@@ -268,7 +394,7 @@ $('fit').onclick = () => action(async () => {
   window.scrollTo(0,0)
   say('Model v' + model.version + ' (' + (modeNames[model.mode] || modeNames.image) + ') trained on ' + model.ids.length + ' takes. ' +
     (trials.length ? correct + '/' + trials.length + ' test takes matched. ' : 'No test takes yet. ') + 'Try Dictate or open Benchmarks.')
-})
+}
 
 function library() {
   const rows = state.samples
@@ -381,7 +507,8 @@ function benchmarks() {
 for (const button of tabs) button.onclick = () => {
   if (tab === button.dataset.tab) return
   if ((pending || camera().recording) && !confirm('Discard the unsaved take and switch tabs?')) return
-  if (camera().recording || ['dataset','benchmarks'].includes(button.dataset.tab)) stop()
+  $('consent').checked = false
+  if (session || (guided && button.dataset.tab === 'train') || camera().recording || ['dataset','benchmarks'].includes(button.dataset.tab)) stop()
   discard()
   tab = button.dataset.tab
   say('')
@@ -400,8 +527,14 @@ try {
   if (modes.includes(savedMode)) mode = savedMode
   else mode = state.samples.length && !state.samples.some(row => row.shapeVector) ? 'image' : 'combined'
   guide([...phrases].find(label => countsFor(label,false) < minimum || !countsFor(label,true)) ?? starters[0])
+  for (let i = 0; i < lessons.length; i++) {
+    packs.selectedIndex = i
+    if (progress().next) break
+  }
+  $('consent').checked = false
   setupCamera(review,controls)
   function leave() {
+    $('consent').checked = false
     stop()
     discard()
     $('editor').close()

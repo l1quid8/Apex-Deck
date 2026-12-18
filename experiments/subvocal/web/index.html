@@ -28,7 +28,11 @@
   <div id="workspace" hidden>
     <section id="capture">
       <div class="heading">
-        <h1 id="title">Teach a phrase</h1>
+        <h1 id="title">Guided calibration</h1>
+        <div class="switch" id="method" role="group" aria-label="Recording method">
+          <button id="guided">Guided</button>
+          <button id="manual">Manual</button>
+        </div>
         <span id="version"></span>
       </div>
       <div class="desk">
@@ -50,7 +54,7 @@
             <div id="guide" hidden></div>
             <div class="readout"><span id="status" role="status">Camera off</span><span id="timing"></span></div>
           </div>
-          <div class="controls">
+          <div class="controls" id="camera-controls">
             <button id="enable" disabled>Enable camera</button>
             <button id="stop" hidden>Stop camera</button>
             <button id="record" class="primary" disabled>Record take</button>
@@ -59,6 +63,23 @@
         </div>
         <div class="prompt">
           <section id="train">
+            <div id="session">
+              <div class="row">
+                <select id="lesson-select" aria-label="Calibration prompts"></select>
+                <span id="tally"></span>
+              </div>
+              <progress id="meter" aria-label="Saved calibration takes" value="0" max="8"></progress>
+              <div aria-live="polite" aria-atomic="true">
+                <span id="purpose"></span>
+                <h2 id="prompt"></h2>
+                <p id="cue"></p>
+              </div>
+              <label id="permission"><input id="consent" type="checkbox" autocomplete="off">Save mouth clips, lip contours and labels in this browser automatically for this session.</label>
+              <button id="begin" class="primary" disabled>Start calibration</button>
+              <button id="cancel" hidden>Stop calibration</button>
+              <button id="try-model" class="primary" hidden>Try Dictate</button>
+            </div>
+            <div id="single" hidden>
             <div class="row">
               <span id="step"></span>
               <div class="switch" aria-label="Purpose of the next take">
@@ -69,6 +90,7 @@
             <h2 id="phrase"></h2>
             <p id="instruction"></p>
             <div id="counts"></div>
+            </div>
           </section>
           <section id="dictate" hidden>
             <div class="row"><label for="transcript">Transcript</label><button id="clear">Clear</button></div>
@@ -87,11 +109,11 @@
               <button id="save" class="primary">Save take</button>
             </div>
           </div>
-          <p class="fine">Only saved takes keep a cropped mouth clip and its label in this browser. No audio or uploads.</p>
+          <p class="fine">No audio or uploads. Review or delete saved takes in Dataset.</p>
         </div>
       </div>
       <section id="lesson">
-        <div class="row"><h2>Phrase list</h2><button id="fit" class="primary">Train model</button></div>
+        <div class="row"><h2 id="settings-title">Phrase list</h2><button id="fit" class="primary">Train model</button></div>
         <div class="row mode-row">
           <span id="mode-label">Input for training</span>
           <div id="mode" class="switch" role="group" aria-labelledby="mode-label">

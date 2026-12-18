@@ -56,15 +56,27 @@ export function read(key) {
 // for the take being added; `shapes` is its optional flat lip-shape buffer
 // (stored out-of-line so the catalog stays small). Passing `deleteId` removes
 // that take and both of its buffers.
-export function write(next, { id, pixels, shapes, deleteId } = {}) {
+export function write(next, { id, pixels, shapes, deleteId, signal } = {}) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction('library', 'readwrite')
     const store = tx.objectStore('library')
     const current = store.get('revision')
     const revision = next.revision + 1
     const updated = { ...next, revision }
-    tx.oncomplete = () => resolve(updated)
-    tx.onabort = () => reject(tx.error || Error('Library changed in another tab. Reload before editing.'))
+    // Revoking automatic capture cancels any still-pending transaction.
+    const abort = () => {
+      try { tx.abort() } catch { /* Already committed. */ }
+    }
+    tx.oncomplete = () => {
+      signal?.removeEventListener('abort', abort)
+      resolve(updated)
+    }
+    tx.onabort = () => {
+      signal?.removeEventListener('abort', abort)
+      reject(signal?.reason || tx.error || Error('Library changed in another tab. Reload before editing.'))
+    }
+    if (signal?.aborted) return abort()
+    signal?.addEventListener('abort', abort, {once:true})
     current.onsuccess = () => {
       if ((current.result ?? 0) !== next.revision) return tx.abort()
       if (deleteId) {

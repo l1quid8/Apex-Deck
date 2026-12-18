@@ -15,7 +15,18 @@ npm start
 
 The setup downloads and verifies the face landmark model and stages MediaPipe locally. The static server listens on loopback port 8811 (override with PORT). Use loopback on the same device or a private HTTPS proxy. Keep the same browser profile and exact origin, including port, for every session.
 
-## First session
+## Guided calibration
+
+1. In **Train**, choose a prompt set. Each has two phrases. A fresh library starts with “Move the window” and “Stop right there”. The counter uses existing takes compatible with the selected input. On reload Studio opens the first incomplete set. Use the menu to return to another set.
+2. Check the session permission for local automatic saving and select **Start calibration**. Allow the camera. Hold still until **Mouth now**, silently mouth the phrase once, then relax your lips. Wait for the next cue, even when the same phrase repeats. No recording controls are needed.
+3. Studio saves three training takes per phrase and one separate test take. After completing the set, the camera shuts off and the training worker fits all eligible phrases. Use **Try Dictate** to test the new version. Choose another set to expand the vocabulary.
+4. **Stop calibration**, switching tabs, hiding the page or losing the camera ends the session. Completed saves remain local. Resuming requires fresh consent. The camera also shuts off after 30 seconds without a completed take on a prompt.
+
+The detector compares the opening and width of the lips over a short window. It waits for 850 ms of rest, keeps up to 340 ms of pre-roll and ends after 700 ms of stillness. Interrupted tracking, inadequate movement, a second face or a take exceeding six seconds resets the prompt. The cues are experimental. The detector cannot verify the words you mouthed, and unrelated movements or a long pause can produce a mislabeled or incomplete take. Review saved examples in **Dataset**.
+
+## Manual recording and evaluation
+
+Select **Manual** to enter custom phrases, record extra takes or review each clip before saving.
 
 1. In **Train**, enable video, face the camera in even light and wait for Ready. Select a starter phrase or add your own. Choose phrases that look different when mouthed. Unsaved custom prompts are session-only.
 2. Click **Record take**, silently mouth the prompt once with a little rest on either side, then **Finish** within six seconds. Inspect the cropped playback and label before saving. Discard a poor crop.
@@ -27,7 +38,7 @@ The setup downloads and verifies the face landmark model and stages MediaPipe lo
 ## Privacy and storage
 
 - The server allows only specific GET and HEAD requests. All processing runs locally. Only the camera preview is mirrored. The app never requests audio, saves full video, uploads data or asks an external service for predictions.
-- Stop cancels active capture. Hiding the page also releases the camera and discards unsaved takes. Save explicitly stores the label, mouth pixels and lip-contour shapes in IndexedDB, with the large pixel and shape buffers kept out of the catalog record. Model weights and the IDs used to train each version stay there too. Anyone with your browser profile can see this data.
+- Stop cancels active capture. Hiding the page also releases the camera and discards unsaved takes. Manual Save or a guided session with automatic saving enabled stores the label, mouth pixels and lip-contour shapes in IndexedDB, with the large pixel and shape buffers kept out of the catalog record. Model weights and the IDs used to train each version stay there too. Anyone with your browser profile can see this data.
 - Browser storage can be evicted or cleared. Use **Export takes** for a private, unencrypted copy. Each JSONL line contains one example: label, test flag, tracked fps, frame count, timestamp and fields for retraining. `gray88x88_25fps` is base64, contiguous 8-bit grayscale, row-major. Takes recorded with lip tracking also include `lip_shapes_float32_25fps`: base64, little-endian float32, 92 values per 25 Hz frame, stored as 46 (x, y) pairs in head-normalized units (upper outer loop 11 points, lower outer loop 11, mouth corners 2, inner lip line 22). Derived feature vectors are omitted. The file is intended for external training. Studio does not import backups. Deleting site data does not delete downloaded files.
 
 ## Model and limits
@@ -44,6 +55,9 @@ Supply two different local, silent face clips of about 2–4 seconds. A fresh he
 
 ```sh
 node smoke.js /absolute/path/a.mp4 /absolute/path/b.mp4
+node guided-smoke.js /absolute/path/a.mp4 /absolute/path/b.mp4
 ```
+
+The guided test plays the clips when cued and checks consent, cancellation, progress after reload, automatic advancement, test exclusion by sample ID, worker training and camera release. Use clips with clearly visible lip movements and stable faces.
 
 The tracker uses [MediaPipe Face Landmarker](https://developers.google.com/edge/api/mediapipe/js/tasks-vision.facelandmarker). The four alignment reference points are means from [Auto-AVSR](https://github.com/mpc001/auto_avsr)'s MediaPipe 20words mean face (Imperial College London, Apache-2.0).

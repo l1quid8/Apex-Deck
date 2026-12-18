@@ -1,6 +1,7 @@
 import { FaceLandmarker, FilesetResolver } from './vision_bundle.mjs'
 import { alignment, crop } from './core.js'
 import { mouthShape, smoothShape, upperLoop, lowerLoop, innerUpper, innerLower, innerOutline, cornerLoop } from './landmarks.js'
+import { createGate } from './calibration.js'
 import { SHAPE_LENGTH } from './model.js'
 
 const $ = id => document.getElementById(id)
@@ -31,6 +32,7 @@ export function stop(reason) {
   if (s) {
     clearTimeout(s.phrase?.timer)
     clearTimeout(s.timeout)
+    clearTimeout(s.auto?.timeout)
     if (s.callback !== undefined) video.cancelVideoFrameCallback(s.callback)
     s.reader?.cancel().catch(() => {})
     s.stream?.getTracks().forEach(track => track.stop())
@@ -46,6 +48,7 @@ export function stop(reason) {
   $('idle').hidden = $('enable').hidden = false
   $('detail').textContent = reason || 'Face the camera in even light. Your microphone stays off.'
   status('Camera off')
+  s?.auto?.onStop()
   onChange()
 }
 
@@ -94,8 +97,33 @@ function sampleTake(frames) {
   return { pixels, shapes, frames: count, lips: used }
 }
 
+// Stop observing between prompts, including while IndexedDB is saving.
+// A fresh gate ensures pre-roll never carries over to another label or split.
+export function watchPrompt(onCue, onComplete, onStop) {
+  if (!active) void enable()
+  const s = active
+  if (!s || s.phrase) return onStop()
+  const gate = createGate()
+  clearTimeout(s.auto?.timeout)
+  const auto = s.auto = { onStop, push }
+  auto.timeout = setTimeout(() => {
+    if (active === s && s.auto === auto) stop('Calibration timed out. Start again to resume.')
+  }, 30000)
+  function push(frame) {
+    const result = gate.push(frame)
+    if (result.phase !== 'complete') {
+      onCue(result.phase, result.reason)
+      return
+    }
+    clearTimeout(auto.timeout)
+    auto.push = null
+    onComplete({ ...sampleTake(result.frames), fps: result.fps })
+  }
+}
+
 record.onclick = () => {
   const s = active
+  if (!s || s.auto) return
   if (s.phrase) return finish(s)
   s.phrase = { started: performance.now(), frames: [], timer: setTimeout(() => finish(s), 6000) }
   $('detail').textContent = 'Mouth the phrase silently. Press Finish within six seconds.'
@@ -143,6 +171,7 @@ function frame(s, source, time, received) {
     s.detections = s.transform = s.shape = null
     s.detectedAt = -Infinity
     if (s.phrase) s.phrase.lost = true
+    s.auto?.push?.(null)
   } else if (time - s.last < 18) return
   s.last = time
   try {
@@ -227,6 +256,11 @@ function frame(s, source, time, received) {
         $('detail').textContent = 'Keep your head steady. Start and end with your mouth at rest.'
         s.prompted = true
         clearTimeout(s.timeout)
+      }
+      if (s.auto?.push && time === s.detectedAt) {
+        s.auto.push(s.transform && s.shape ? {
+          time, received, measures: measured.measures, shape: s.shape, pixels: crop(ctx, source, s.transform)
+        } : null)
       }
       return
     }
