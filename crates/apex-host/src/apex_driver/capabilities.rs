@@ -55,6 +55,10 @@ pub(crate) fn set(data: &Path, name: &str, on: bool) -> bool {
 }
 
 pub(crate) fn clear_all(data: &Path) -> bool {
+    // The protected store rejects writes to a ledger this process hasn't read
+    // (e.g. Emergency Cutoff right after a daemon restart). The read records the
+    // current revision even when the file is missing or malformed.
+    let _ = read(data);
     write(data, &Doc::default())
 }
 
@@ -128,6 +132,16 @@ mod tests {
         for n in ["decide", "supervised", "voice_local", "voice_cloud"] { assert!(set(dir.path(), n, true)); }
         assert_eq!(on(current(dir.path())), [true; 4]);
         assert!(clear_all(dir.path()));
+        assert_eq!(current(dir.path()), Capabilities::default());
+    }
+
+    #[test]
+    fn clear_all_reads_the_ledger_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["decide", "supervised"] { assert!(set(dir.path(), n, true)); }
+        let (cleared, reads) = crate::authority_file::tests::track_reads(|| clear_all(dir.path()));
+        assert!(cleared);
+        assert!(reads.contains(&path(dir.path())), "clear_all must read {:?} first: {reads:?}", path(dir.path()));
         assert_eq!(current(dir.path()), Capabilities::default());
     }
 }
