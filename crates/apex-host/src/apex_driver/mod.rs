@@ -352,6 +352,24 @@ impl Drop for Closer {
     }
 }
 
+/// Ask the helper to bind the target window (once), when model decisions are allowed.
+fn bind_target(
+    deps: &Deps,
+    rpc: &Arc<DriverRpc>,
+    tx: &Arc<watch::Sender<Option<bool>>>,
+    once: &Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    if !(deps.caps)().decide || once.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let (rpc, tx) = (rpc.clone(), tx.clone());
+    tokio::spawn(async move {
+        let bound = rpc.target().await.is_ok();
+        tx.send_replace(Some(bound));
+    });
+}
+
 async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
     // Any malformed helper line, EOF or error ends the reservation. Dropping
     // either side never reconnects or retries a command.
@@ -380,6 +398,9 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
     let _closer = Closer::new(app_fd, helper_fd, rpc.clone(), reader.abort_handle());
     let (target_tx, target_rx) = watch::channel(None::<bool>);
     let target_tx = Arc::new(target_tx);
+    // `driver/target` is the only place the helper chooses a window, and a second call ends the
+    // reservation, so it is asked for at most once per session.
+    let bound_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let deps = state.deps.clone();
     let mut ctx = Ctx {
         core: state.core.clone(),
@@ -439,16 +460,10 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                     ctx.say(state_line(name, Some(&session), Some(seq)));
                 }
                 match effect {
-                    Some(Effect::Consent) => {
-                        if (deps.caps)().decide {
-                            let (rpc, tx) = (rpc.clone(), target_tx.clone());
-                            tokio::spawn(async move {
-                                let bound = rpc.target().await.is_ok();
-                                tx.send_replace(Some(bound));
-                            });
-                        }
-                    }
+                    Some(Effect::Consent) => bind_target(&deps, &rpc, &target_tx, &bound_once),
                     Some(Effect::Goal { text }) => {
+                        // Decisions may have been allowed after consent: bind then (still exactly once).
+                        bind_target(&deps, &rpc, &target_tx, &bound_once);
                         ctx.fence_closed(true);
                         ctx.interrupt();
                         let (gen, cancel) = new_goal(&ctx.core, &text);
