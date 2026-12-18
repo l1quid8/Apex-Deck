@@ -570,6 +570,7 @@ mod live {
                 } else { Err("unavailable") }
             })),
             saved_agents: Arc::new(Vec::new),
+            activity: crate::apex_driver::activity::Activity::off(),
         };
         prep(&preview);
         let core = preview.core.clone();
