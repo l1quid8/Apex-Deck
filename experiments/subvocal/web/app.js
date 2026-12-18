@@ -787,7 +787,7 @@ async function edit(row) {
     $('editor').close()
     $('scores').replaceChildren()
     const done = label ? 'Label updated in your library.' : 'Take deleted from your library.'
-    say(delivered ? (label ? 'Label updated.' : 'Take deleted.') : done + ' ' + unsyncedEditsMessage(neuralEdits.size))
+    say(delivered || !neuralEdits.size ? (label ? 'Label updated.' : 'Take deleted.') : done + ' ' + unsyncedEditsMessage(neuralEdits.size))
   })
   $('update').onclick = () => {
     const label = normalize($('revision').value)

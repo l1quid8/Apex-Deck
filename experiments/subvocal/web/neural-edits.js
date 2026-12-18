@@ -32,12 +32,26 @@ export function neuralEditQueue(storage, send, { retryDelays = [400, 1200] } = {
     else storage.removeItem(KEY)
   }
 
+  // Sends for one take run one at a time, and every send (including each
+  // retry) reads the newest pending label for that take. A slow or retried
+  // older edit can therefore never land on the trainer after a newer one.
+  const chains = {}
+  function deliver(id) {
+    const run = (chains[id] || Promise.resolve()).catch(() => {}).then(() => attempt(id))
+    chains[id] = run
+    run.catch(() => {}).finally(() => { if (chains[id] === run) delete chains[id] })
+    return run
+  }
+
   async function attempt(id) {
-    const label = pending[id]
     for (let i = 0; ; i++) {
+      // An earlier send for this take may already have delivered the newest edit.
+      if (!Object.hasOwn(pending, id)) return null
+      const label = pending[id]
       try {
         const reply = await send(id, label)
-        // A newer edit to the same take may have arrived while this one was in flight.
+        // A newer edit may have arrived while this one was in flight; it is
+        // queued behind us and will be sent next.
         if (pending[id] === label) {
           delete pending[id]
           save()
@@ -60,7 +74,7 @@ export function neuralEditQueue(storage, send, { retryDelays = [400, 1200] } = {
       pending[id] = label ?? null
       save()
       try {
-        return { ok: true, reply: await attempt(id) }
+        return { ok: true, reply: await deliver(id) }
       } catch (error) {
         return { ok: false, error }
       }
@@ -70,7 +84,7 @@ export function neuralEditQueue(storage, send, { retryDelays = [400, 1200] } = {
     async flush() {
       let reply = null
       for (const id of Object.keys(pending)) {
-        try { reply = await attempt(id) } catch { /* stays queued */ }
+        try { reply = (await deliver(id)) ?? reply } catch { /* stays queued */ }
       }
       return { reply, remaining: Object.keys(pending).length }
     }

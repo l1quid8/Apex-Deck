@@ -74,3 +74,46 @@ test('corrupt or unsafe stored entries are ignored', () => {
   storage.setItem('subvocal:neural-pending', '{not json')
   assert.equal(neuralEditQueue(storage, async () => ({})).size, 0)
 })
+
+test('an older edit being retried never lands after a newer edit of the same take', async () => {
+  const storage = memoryStorage()
+  storage.setItem('subvocal:neural-pending', JSON.stringify({ 'take-1': 'old label' }))
+  const sent = []
+  let failNext = true
+  const queue = neuralEditQueue(storage, async (id, label) => {
+    if (failNext) { failNext = false; throw Error('busy') }
+    sent.push([id, label])
+    return { label }
+  }, { retryDelays: [30] })
+  // Page load: the stored edit fails once and waits to retry.
+  const flushing = queue.flush()
+  await new Promise(resolve => setTimeout(resolve, 5))
+  // You relabel the same take while that retry is waiting.
+  const pushed = await queue.push('take-1', 'new label')
+  const flushed = await flushing
+  assert.equal(pushed.ok, true)
+  assert.equal(flushed.remaining, 0)
+  assert.equal(sent.at(-1)[1], 'new label', 'the trainer must end with the newest label')
+  assert.ok(!sent.some(([, label]) => label === 'old label'), 'the stale label is never sent')
+  assert.equal(queue.size, 0)
+})
+
+test('an edit made while an older one is in flight is still delivered', async () => {
+  const storage = memoryStorage()
+  const sent = []
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const queue = neuralEditQueue(storage, async (id, label) => {
+    sent.push(label)
+    if (label === 'first') await gate
+    return {}
+  }, { retryDelays: [] })
+  const first = queue.push('take-4', 'first')
+  while (!sent.length) await new Promise(resolve => setTimeout(resolve, 1))
+  const second = queue.push('take-4', 'second')
+  release()
+  assert.equal((await first).ok, true)
+  assert.equal((await second).ok, true)
+  assert.deepEqual(sent, ['first', 'second'])
+  assert.equal(queue.size, 0)
+})
