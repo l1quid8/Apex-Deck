@@ -62,6 +62,11 @@ function progress() {
   return nextPrompt(lessons[packs.selectedIndex].slice(1), countsFor)
 }
 
+function trainedFor(labels) {
+  return latest() && (latest().mode ?? 'image') === mode &&
+    labels.every(label => latest().labels.includes(label))
+}
+
 function showSession() {
   const {done, total, next} = progress()
   $('tally').textContent = done + ' of ' + total + ' saved'
@@ -73,12 +78,15 @@ function showSession() {
   $('permission').hidden = !!session || !next
   $('begin').hidden = !!session || !next
   $('cancel').hidden = !session
-  $('try-model').hidden = !!next || !latest() || busy || !lessons[packs.selectedIndex].slice(1).every(label => latest().labels.includes(label))
+  const trained = trainedFor(lessons[packs.selectedIndex].slice(1))
+  $('try-model').hidden = !!next || busy || !trained
   if (session) return
   delete $('cue').dataset.state
   $('cue').textContent = next
     ? 'Wait for “Mouth now”, then silently mouth the phrase once. Pause between takes. Training starts after the last take.'
-    : busy ? 'Training in this browser…' : 'Pick another set above or use Train model to retrain on your saved phrases.'
+    : busy ? 'Training in this browser…'
+    : trained ? 'Try your phrases in Dictate or pick another set above.'
+    : 'Use Train model below to train on your saved phrases with ' + modeNames[mode] + '.'
 }
 
 function cue(phase, reason) {
@@ -527,10 +535,12 @@ try {
   if (modes.includes(savedMode)) mode = savedMode
   else mode = state.samples.length && !state.samples.some(row => row.shapeVector) ? 'image' : 'combined'
   guide([...phrases].find(label => countsFor(label,false) < minimum || !countsFor(label,true)) ?? starters[0])
-  for (let i = 0; i < lessons.length; i++) {
-    packs.selectedIndex = i
-    if (progress().next) break
-  }
+  // A reload may have interrupted the worker after the final save. Surface
+  // those completed phrases for training before moving to an incomplete set.
+  const unfinished = lessons.findIndex(([, ...labels]) =>
+    !nextPrompt(labels, countsFor).next && !trainedFor(labels))
+  const upcoming = lessons.findIndex(([, ...labels]) => nextPrompt(labels, countsFor).next)
+  packs.selectedIndex = unfinished >= 0 ? unfinished : Math.max(0, upcoming)
   $('consent').checked = false
   setupCamera(review,controls)
   function leave() {

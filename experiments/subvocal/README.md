@@ -17,7 +17,7 @@ The setup downloads and verifies the face landmark model and stages MediaPipe lo
 
 ## Guided calibration
 
-1. In **Train**, choose a prompt set. Each has two phrases. A fresh library starts with “Move the window” and “Stop right there”. The counter uses existing takes compatible with the selected input. On reload Studio opens the first incomplete set. Use the menu to return to another set.
+1. In **Train**, choose a prompt set. Each has two phrases. A fresh library starts with “Move the window” and “Stop right there”. The counter uses existing takes compatible with the selected input. On reload Studio opens the first incomplete set, unless a complete set still needs training. In that case select **Train model** to recover. Use the menu to return to another set.
 2. Check the session permission for local automatic saving and select **Start calibration**. Allow the camera. Hold still until **Mouth now**, silently mouth the phrase once, then relax your lips. Wait for the next cue, even when the same phrase repeats. No recording controls are needed.
 3. Studio saves three training takes per phrase and one separate test take. After completing the set, the camera shuts off and the training worker fits all eligible phrases. Use **Try Dictate** to test the new version. Choose another set to expand the vocabulary.
 4. **Stop calibration**, switching tabs, hiding the page or losing the camera ends the session. Completed saves remain local. Resuming requires fresh consent. The camera also shuts off after 30 seconds without a completed take on a prompt.

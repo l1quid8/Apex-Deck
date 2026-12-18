@@ -61,6 +61,18 @@ try {
   }, !!process.env.PREVIEW_FALLBACK)
   await page.goto(url)
   await page.waitForSelector('#session')
+  // Abort an outstanding write before IndexedDB handles its first request.
+  const aborted = await page.evaluate(async () => {
+    const {write,read} = await import('/store.js')
+    const controller = new AbortController()
+    const pending = write({revision:0, samples:[], models:[], version:0},
+      {signal:controller.signal, id:'aborted', pixels:new Uint8Array(1), shapes:new Float32Array(1)})
+    controller.abort()
+    const result = await pending.catch(e => e.name)
+    const keys = await Promise.all(['catalog','revision','aborted','aborted:shapes'].map(read))
+    return result === 'AbortError' && keys.every(value => value === undefined)
+  })
+  assert(aborted)
   await start()
   await page.waitForTimeout(900)
   assert.equal(await page.textContent('#tally'),'0 of 8 saved')
@@ -102,6 +114,10 @@ try {
   await off()
   await page.waitForSelector('#try-model',{timeout:6000})
   assert.match(await page.textContent('#notice'), /trained on 6 takes.*\/2 test takes/)
+  await page.click('[data-mode=shape]')
+  assert(await page.isHidden('#try-model'))
+  assert.match(await page.textContent('#cue'), /Train model.*Lip contours only/)
+  await page.click('[data-mode=combined]')
   await click('try-model')
   assert.match(await page.textContent('#known'), /move the window.*stop right there/)
   await page.reload()
@@ -112,6 +128,16 @@ try {
   assert.equal(models.length,1)
   assert.deepEqual(models[0].ids.slice().sort(),samples.filter(s => !s.test).map(s => s.id).sort())
   assert(samples.every(s => s.shapeVector && s.vector))
+  // Simulate a reload after saving all takes but before storing the model.
+  await page.evaluate(async () => {
+    const {read,write} = await import('/store.js')
+    await write({...await read('catalog'), models:[], version:0})
+  })
+  await page.reload()
+  await page.waitForSelector('#session')
+  assert.equal(await page.inputValue('#lesson-select'),'First phrases')
+  assert.match(await page.textContent('#cue'),/Train model/)
+  assert(await page.isHidden('#try-model'))
   assert.deepEqual(errors,[])
   console.log('Passed guided capture, opt-in, stop, resume, held-out split, automatic training and persistence.')
 } catch (error) {
