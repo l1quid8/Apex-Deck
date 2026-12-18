@@ -7,7 +7,7 @@ import electron from 'electron';
 import { createServer } from 'vite';
 import { runElectronScenario } from './helpers/electron-test.mjs';
 
-test('desktop live activity window keeps fixed height across steps, pins newest at bottom, and expands on click', { timeout: 120000 }, async () => {
+test('desktop live activity window grows to four rows, pins newest at bottom, and expands on click', { timeout: 120000 }, async () => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'apex-live-window-dom-'));
   const fixture = `<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><body><div id="root"></div>
     <script type="module">
@@ -123,6 +123,7 @@ test('desktop live activity window keeps fixed height across steps, pins newest 
               bubbleHeight: Math.round(bubble.height),
               belowTop: Math.round(below.top),
               windowHeight: Math.round(listRect.height),
+              footerGap: document.querySelector('.working-line').getBoundingClientRect().top - listRect.bottom,
               clipped: list.classList.contains('work-steps-window-clipped'),
               inspecting: list.classList.contains('work-steps-window-inspecting'),
               todoAboveWindow: todoRect.bottom <= listRect.top,
@@ -131,23 +132,28 @@ test('desktop live activity window keeps fixed height across steps, pins newest 
           });
 
           const first = await measure();
-          assert.equal(first.windowHeight, 88, '4 rows * 22px fixed height');
+          assert.equal(first.windowHeight, 22, 'one command occupies one row');
           assert.equal(first.todoAboveWindow, true, 'checklist stays above live activity window');
           assert.equal(first.clipped, false);
           assert.equal(first.items.length, 1);
-          assert.equal(first.items[0].layoutTop, 66, 'first single step is pinned to the bottom slot');
+          assert.equal(first.items[0].layoutTop, 0, 'no empty rows above the first step');
 
           for (const nextCount of [2, 3, 4, 5, 6]) {
             await run((n) => window.setStepCount(n), nextCount);
             await tick();
             const snap = await measure();
-            assert.equal(snap.bubbleHeight, first.bubbleHeight, 'bubble height must not shift at step ' + nextCount);
-            assert.equal(snap.belowTop, first.belowTop, 'content below must not shift at step ' + nextCount);
-            assert.equal(snap.windowHeight, 88, 'window stays 88px at step ' + nextCount);
+            const rows = Math.min(nextCount, 4);
+            const growth = (rows - 1) * 22;
+            assert.equal(snap.items.length, rows);
+            assert.equal(snap.windowHeight, rows * 22, 'window grows to four rows then holds at 88px');
+            assert.equal(snap.bubbleHeight, first.bubbleHeight + growth, 'bubble grows only for visible rows');
+            assert.equal(snap.belowTop, first.belowTop + growth, 'content below stays put after row four');
+            assert.equal(snap.footerGap, first.footerGap, 'footer follows the last row');
             assert.equal(snap.clipped, nextCount > 4, 'top fade clips only once more than 4 steps arrive');
             const last = snap.items[snap.items.length - 1];
             assert.equal(last.running, true, 'newest step sits at the bottom');
-            assert.equal(last.layoutTop, 66, 'newest step stays pinned at bottom slot');
+            assert.equal(last.key, 's' + nextCount);
+            assert.equal(last.layoutTop, snap.windowHeight - 22, 'newest step stays pinned at bottom slot');
             if (snap.items.length >= 2) {
               assert.ok(snap.items[snap.items.length - 2].layoutTop < last.layoutTop, 'older step sits above newest step');
             }
@@ -170,7 +176,14 @@ test('desktop live activity window keeps fixed height across steps, pins newest 
           const folded = await measure();
           assert.equal(folded.inspecting, false);
           assert.equal(folded.windowHeight, 88, 'window folds back to fixed 88px');
-          assert.equal(folded.bubbleHeight, first.bubbleHeight, 'bubble height returns to baseline');
+          assert.equal(folded.bubbleHeight, settled.bubbleHeight, 'bubble height returns to the four-row baseline');
+
+          await run(() => window.setStepCount(1));
+          await tick();
+          const single = await measure();
+          assert.equal(single.windowHeight, 22, 'a shorter activity list releases the extra rows');
+          assert.equal(single.bubbleHeight, first.bubbleHeight);
+          assert.equal(single.footerGap, first.footerGap);
 
           win.destroy();
           app.exit(0);
