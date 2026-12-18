@@ -128,6 +128,28 @@ try {
   assert.equal(models.length,1)
   assert.deepEqual(models[0].ids.slice().sort(),samples.filter(s => !s.test).map(s => s.id).sort())
   assert(samples.every(s => s.shapeVector && s.vector))
+  // A completed set must remain trainable when the coach recommends it.
+  await click('open-coach')
+  await page.click('[data-focus=adaptive]')
+  await click('coach-use')
+  assert.equal(await page.textContent('#tally'), '0 of 4 saved')
+  assert.equal(await page.isChecked('#consent'), false)
+  assert.match(await page.textContent('#purpose'), /Training take 4 of 4/)
+  await start()
+  for (let i = 0; i < 4; i++) {
+    await ready()
+    const prompt = await page.textContent('#prompt')
+    assert.equal((await page.textContent('#purpose')).startsWith('Test'), i % 2 === 1)
+    await page.evaluate(index => window.mouth(index), prompt === 'Move the window' ? 0 : 1)
+    await page.waitForFunction(n => document.querySelector('#meter').value === n, i+1, {timeout:8500})
+  }
+  await off()
+  await page.waitForSelector('#try-model', {timeout:6000})
+  const coached = await page.evaluate(async () => (await import('/store.js')).read('catalog'))
+  assert.equal(coached.samples.length,12)
+  assert.equal(coached.models.length,2)
+  assert.deepEqual(coached.models[1].ids.slice().sort(), coached.samples.filter(s => !s.test).map(s => s.id).sort())
+  console.log('Passed adaptive practice with separate fresh test takes and retraining.')
   // Simulate a reload after saving all takes but before storing the model.
   await page.evaluate(async () => {
     const {read,write} = await import('/store.js')

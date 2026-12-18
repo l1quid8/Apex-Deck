@@ -1,0 +1,23 @@
+#coach { width:min(610px,95%); max-height:90dvh; overscroll-behavior:contain; overflow-wrap:anywhere }
+#coach h2 { margin:0; font-size:26px }
+#coach p,#coach ul { font-size:14px; line-height:1.5; margin:10px 0 }
+#coach ul { padding-left:18px }
+#coach ul:empty,#coach p:empty { display:none }
+#coach-modes { margin:18px 0 10px }
+#coach-modes button { flex:1; min-width:0; padding-inline:5px }
+#coach textarea { font-size:14px; margin:0 }
+#coach select { width:100%; font:inherit; color:inherit; background:white; border:1px solid var(--rule); border-radius:10px; padding:10px }
+#coach-direct button,#coach details button { margin-top:8px }
+#coach details { margin-top:18px; padding-bottom:0 }
+#coach summary,#coach-origin { color:var(--blue) }
+#coach-error { color:#ac203c }
+.practice-set { background:var(--wash); border-radius:14px; padding:16px; margin-top:16px }
+#coach-phrases { padding-left:26px; font-size:19px; font-weight:550; margin:12px 0 }
+#coach-phrases li::marker { color:var(--muted); font-size:14px }
+#coach-next { padding:5px 10px; font-size:14px }
+#coach-use { width:100%; margin-top:8px }
+@media(max-width:480px) {
+  #coach { padding:16px }
+  #coach-modes button { font-size:13px }
+  #method button { white-space:nowrap; font-size:13px }
+}

@@ -1,5 +1,8 @@
 import { camera, setupCamera, stop, watchPrompt } from './camera.js'
 import { evaluate, features, shapeFeatures, minimum, modes, modeNames, normalize, predict, revise, takeVector, vocabulary, SHAPE_LENGTH } from './model.js'
+import { setupCoach } from './coach.js'
+import { qualityIssue } from './quality.js'
+import { practiceRound } from './practice.js'
 import { lessons, nextPrompt } from './calibration.js'
 import { openStudio, read, write } from './store.js'
 
@@ -13,6 +16,7 @@ let playback, stale = false
 const channel = new BroadcastChannel('subvocal-studio')
 channel.onmessage = () => {
   stale = true
+  $('coach').close()
   if (state) {
     stop()
     discard()
@@ -58,8 +62,29 @@ const countsFor = (label, split, which = mode) =>
 let guided = true, session
 const packs = $('lesson-select')
 for (const [title] of lessons) packs.add(new Option(title))
+let practice
+const coached = () => packs.selectedIndex === lessons.length
+const selectedLabels = () => coached() ? practice.labels : lessons[packs.selectedIndex].slice(1)
 function progress() {
-  return nextPrompt(lessons[packs.selectedIndex].slice(1), countsFor)
+  return coached() ? practice.progress(countsFor) : nextPrompt(selectedLabels(), countsFor)
+}
+
+const openCoach = setupCoach(labels => {
+  if (busy || stale || session || pending || tab !== 'train') return
+  practice = {...practiceRound(labels, countsFor), mode}
+  packs.options[lessons.length] = new Option('Coach practice')
+  packs.selectedIndex = lessons.length
+  guided = true
+  $('consent').checked = false
+  say('Practice set ready. Review the prompt and allow saving to begin.')
+  render()
+})
+$('open-coach').onclick = () => {
+  if (busy || stale || session || pending || camera().recording || tab !== 'train') return
+  stop()
+  $('consent').checked = false
+  controls()
+  openCoach(state, mode)
 }
 
 function trainedFor(labels) {
@@ -73,12 +98,12 @@ function showSession() {
   $('meter').max = total
   $('meter').value = done
   $('purpose').textContent = !next ? 'All takes saved' : next.test ? 'Test take · held out of training'
-    : 'Training take ' + next.number + ' of ' + minimum
+    : 'Training take ' + next.number + ' of ' + (next.target ?? minimum)
   $('prompt').textContent = next ? name(next.label) : 'Session complete'
   $('permission').hidden = !!session || !next
   $('begin').hidden = !!session || !next
   $('cancel').hidden = !session
-  const trained = trainedFor(lessons[packs.selectedIndex].slice(1))
+  const trained = trainedFor(selectedLabels())
   $('try-model').hidden = !!next || busy || !trained
   if (session) return
   delete $('cue').dataset.state
@@ -115,6 +140,8 @@ function listen(reason) {
   cue('settle', reason)
   watchPrompt(cue, clip => {
     if (session !== current || stale) return
+    const issue = qualityIssue(clip)
+    if (issue) return listen(issue)
     let vector, shapeVector
     try {
       vector = features(clip.pixels)
@@ -233,7 +260,9 @@ function render() {
     if (pending) $('instruction').textContent = 'Replay the crop to check that the whole phrase is visible.'
     $('counts').textContent = 'Saved here · ' + countsFor(phrase,false) + ' training · ' + countsFor(phrase,true) + ' test'
       + (missingLips > 0 ? ' · ' + missingLips + ' older image-only' : '')
-    $('progress').textContent = guided
+    $('progress').textContent = guided && coached()
+      ? 'Coach practice · ' + selectedLabels().join(' · ') + '. Saved test takes are always held out of training.'
+      : guided
       ? 'Each set has two phrases. For each phrase, three takes train the model and one tests it. Switch to Manual to record your own phrases.'
       : ready.length < 2
       ? 'Start with two phrases. Each needs three training takes with the selected input. Add a separate test take for each to measure accuracy.'
@@ -361,6 +390,9 @@ for (const button of document.querySelectorAll('#mode button')) button.onclick =
   if (busy || session || pending || camera().recording || !modes.includes(button.dataset.mode)) return
   $('consent').checked = false
   mode = button.dataset.mode
+  if (practice && practice.mode !== mode) {
+    practice = {...practiceRound(practice.labels, countsFor), mode}
+  }
   guide(phrase)
   render()
 }
@@ -549,7 +581,7 @@ try {
     discard()
     $('editor').close()
   }
-  addEventListener('pagehide',leave)
+  addEventListener('pagehide',() => { $('coach').close(); leave() })
   document.addEventListener('visibilitychange',() => { if (document.hidden) leave() })
   if (!stale) {
     render()

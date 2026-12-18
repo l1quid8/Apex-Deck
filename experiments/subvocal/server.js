@@ -1,3 +1,4 @@
+import { coachGateway } from './gateway.js'
 import { createServer } from 'node:http'
 import { createReadStream, statSync } from 'node:fs'
 import { extname } from 'node:path'
@@ -5,7 +6,9 @@ import { extname } from 'node:path'
 const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript',
   '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' }
 const routes = new Map()
-for (const name of ['index.html', 'app.js', 'style.css', 'worker.js', 'core.js', 'model.js', 'camera.js', 'calibration.js', 'store.js', 'landmarks.js']) {
+const coach = coachGateway(process.env)
+for (const name of ['index.html', 'app.js', 'style.css', 'worker.js', 'core.js', 'model.js', 'camera.js', 'calibration.js', 'store.js', 'landmarks.js',
+  'coach.js', 'coach-protocol.js', 'coach-report.js', 'curriculum.js', 'coach.css', 'quality.js', 'practice.js']) {
   routes.set(name === 'index.html' ? '/' : '/' + name, 'web/' + name)
 }
 for (const name of ['face_landmarker.task', 'vision_bundle.mjs', 'vision_wasm_internal.js', 'vision_wasm_internal.wasm']) {
@@ -13,6 +16,10 @@ for (const name of ['face_landmarker.task', 'vision_bundle.mjs', 'vision_wasm_in
 }
 for (const path of routes.values()) statSync(new URL(path, import.meta.url))
 createServer((req, res) => {
+  if (coach && (req.url === '/coach' || req.url === '/coach/models')) {
+    coach(req, res).catch(() => res.destroy())
+    return
+  }
   const file = routes.get(req.url)
   if (!file || !['GET', 'HEAD'].includes(req.method)) return res.writeHead(404).end()
   res.writeHead(200, {
