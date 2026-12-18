@@ -222,11 +222,15 @@ pub(crate) fn load_driver_agents(
             if !trimmed_model.is_empty() {
                 if let Some((_, origin)) = safe_base_url(base_url) {
                     let (_, route_str) = route_for_origin(&origin);
-                    let key_name = api_key_env.as_deref().unwrap_or("");
+                    let trimmed_key = api_key_env
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|k| !k.is_empty());
+                    let key_name = trimmed_key.unwrap_or("");
                     let pid = profile_id(key_name, &origin, route_str, &trimmed_model);
                     level = qual_level(quals, &pid);
                     pid_out = Some(pid);
-                    let key_ok = match api_key_env.as_deref().filter(|k| !k.trim().is_empty()) {
+                    let key_ok = match trimmed_key {
                         Some(k) => has_key(k),
                         None => true,
                     };
@@ -480,5 +484,45 @@ mod tests {
         assert_eq!(pre_route, "chat_completions");
         assert_eq!(pre_cfg.key_name.as_deref(), Some("GEMINI_API_KEY"));
         assert!(resolve_qual_target("preset:unknown", &saved, |_| true).is_none());
+    }
+
+    #[test]
+    fn trims_whitespace_in_api_key_env_consistently() {
+        let padded = api_agent(
+            "venice",
+            "Venice",
+            Access::Ask,
+            "https://api.venice.ai/api/v1",
+            "deepseek-v4",
+            Some("  VENICE_API_KEY \t"),
+        );
+        let expected_pid = profile_id(
+            "VENICE_API_KEY",
+            "https://api.venice.ai",
+            "chat_completions",
+            "deepseek-v4",
+        );
+        let qual = QualRecord {
+            provider_id: "VENICE_API_KEY".into(),
+            origin: "https://api.venice.ai".into(),
+            route: "chat_completions".into(),
+            model: "deepseek-v4".into(),
+            adapter_version: ADAPTER_VERSION,
+            schema_version: SCHEMA_VERSION,
+            level: "supervised".into(),
+            base_url: "https://api.venice.ai/api/v1".into(),
+            verified_at: 100,
+        };
+
+        let (agents, targets) = load_driver_agents(&[padded.clone()], &[qual], |k| k == "VENICE_API_KEY");
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].profile_id.as_deref(), Some(expected_pid.as_str()));
+        assert_eq!(agents[0].level, "supervised");
+        assert!(agents[0].qualifiable);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].qualified, "supervised");
+
+        let (cfg, _) = resolve_qual_target("agent:venice", &[padded], |k| k == "VENICE_API_KEY").unwrap();
+        assert_eq!(cfg.key_name.as_deref(), Some("VENICE_API_KEY"));
     }
 }

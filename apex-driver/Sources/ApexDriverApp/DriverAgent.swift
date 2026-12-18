@@ -34,6 +34,8 @@ struct DriverAgent: Equatable, Sendable, Identifiable {
     }
 
     var isQualified: Bool { level == "supervised" || level == "preview" }
+    /// True only when this agent has an API profile that passed qualification.
+    var canDrive: Bool { profileID != nil && isQualified }
 
     var badgeText: String {
         let capability: String?
@@ -185,14 +187,35 @@ enum DriverWireParser {
 }
 
 enum AgentSelectionPolicy {
-    static func activeAgent(in agents: [DriverAgent], selectedID: String?) -> DriverAgent? {
-        if let selectedID, let selected = agents.first(where: { $0.id == selectedID }) {
+    enum MenuEntryState: Equatable, Sendable {
+        case appBased
+        case missingKey
+        case needsTest
+        case drivable
+    }
+
+    static func menuState(for agent: DriverAgent) -> MenuEntryState {
+        guard agent.profileID != nil else { return .appBased }
+        if agent.isQualified { return .drivable }
+        return agent.qualifiable ? .needsTest : .missingKey
+    }
+
+    /// Returns the active drivable agent for the menu bar face. Never falls back
+    /// to an unqualified or app-based agent, and never shows a mismatched face
+    /// when a standalone model profile is selected.
+    static func activeAgent(
+        in agents: [DriverAgent],
+        selectedID: String?,
+        selectedProfile: String? = nil
+    ) -> DriverAgent? {
+        if let selectedID,
+           let selected = agents.first(where: { $0.id == selectedID && $0.canDrive }) {
             return selected
         }
-        if let qualified = agents.first(where: { $0.isQualified }) {
-            return qualified
+        if let selectedProfile, !selectedProfile.isEmpty {
+            return agents.first(where: { $0.profileID == selectedProfile && $0.canDrive })
         }
-        return agents.first
+        return agents.first(where: { $0.canDrive })
     }
 
     /// Switching is allowed only when idle, ended, or paused — never mid-driving.
@@ -205,9 +228,24 @@ enum AgentSelectionPolicy {
         }
     }
 
-    /// Full-access agents skip the blocking native consent sheet.
-    static func shouldSkipConsent(for agent: DriverAgent?) -> Bool {
-        agent?.fullAccess == true
+    /// Full-access agents skip the blocking native consent sheet only when the
+    /// user explicitly chose that agent, it is qualified to drive, and its
+    /// profile is the exact profile that will be sent on the wire.
+    static func shouldSkipConsent(
+        selectedAgentID: String?,
+        activeAgent: DriverAgent?,
+        selectedProfile: String?
+    ) -> Bool {
+        guard let selectedAgentID,
+              !selectedAgentID.isEmpty,
+              let agent = activeAgent,
+              agent.id == selectedAgentID,
+              agent.fullAccess,
+              agent.canDrive,
+              let profileID = agent.profileID,
+              profileID == selectedProfile
+        else { return false }
+        return true
     }
 }
 

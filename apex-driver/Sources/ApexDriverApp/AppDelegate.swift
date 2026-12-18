@@ -311,12 +311,43 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             header.isEnabled = false
             let activeID = controller.activeAgent?.id
             for agent in controller.agents {
-                let agentItem = menu.addItem(withTitle: "\(agent.name) — \(agent.model) · \(agent.badgeText)",
-                                             action: #selector(chooseAgent(_:)), keyEquivalent: "")
-                agentItem.target = self
+                let agentItem: NSMenuItem
+                switch AgentSelectionPolicy.menuState(for: agent) {
+                case .appBased:
+                    agentItem = menu.addItem(
+                        withTitle: "\(agent.name) — Can’t drive · app-based agent",
+                        action: nil,
+                        keyEquivalent: ""
+                    )
+                    agentItem.isEnabled = false
+                case .missingKey:
+                    agentItem = menu.addItem(
+                        withTitle: "\(agent.name) — \(agent.model) · Add API key in Deck",
+                        action: nil,
+                        keyEquivalent: ""
+                    )
+                    agentItem.isEnabled = false
+                case .needsTest:
+                    let busyTesting = controller.qualifyingTargetID != nil
+                    agentItem = menu.addItem(
+                        withTitle: "\(agent.name) — \(agent.model) · Test to drive…",
+                        action: busyTesting ? nil : #selector(chooseUntestedAgent(_:)),
+                        keyEquivalent: ""
+                    )
+                    agentItem.target = busyTesting ? nil : self
+                    agentItem.isEnabled = !busyTesting
+                    agentItem.representedObject = agent.id
+                case .drivable:
+                    agentItem = menu.addItem(
+                        withTitle: "\(agent.name) — \(agent.model) · \(agent.badgeText)",
+                        action: #selector(chooseAgent(_:)),
+                        keyEquivalent: ""
+                    )
+                    agentItem.target = self
+                    agentItem.state = (activeID == agent.id) ? .on : .off
+                    agentItem.representedObject = agent.id
+                }
                 agentItem.image = AgentAvatarRenderer.menuItemImage(seed: agent.seed, color: agent.color)
-                agentItem.state = (activeID == agent.id) ? .on : .off
-                agentItem.representedObject = agent.id
             }
             menu.addItem(.separator())
         }
@@ -504,18 +535,32 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         controller.chooseAgent(id)
     }
 
+    @objc private func chooseUntestedAgent(_ sender: NSMenuItem) {
+        guard controller.qualifyingTargetID == nil,
+              let agentID = sender.representedObject as? String else { return }
+        if let target = controller.qualifyTargets.first(where: { $0.agentID == agentID || $0.id == "agent:\(agentID)" }) {
+            promptQualify(target)
+        } else {
+            controller.chooseAgent(agentID)
+        }
+    }
+
     @objc private func chooseGlass() { controller.setFinish(.glass) }
     @objc private func chooseBlack() { controller.setFinish(.black) }
 
-    @objc private func testModel(_ sender: NSMenuItem) {
-        guard controller.qualifyingTargetID == nil,
-              let id = sender.representedObject as? String,
-              let target = controller.qualifyTargets.first(where: { $0.id == id }) else { return }
+    private func promptQualify(_ target: QualifyTarget) {
         guard confirm("Test \(target.name) for ApexDriver?",
                       "Runs 20 synthetic safety checks on your saved Deck API connection. " +
                       "This uses a few cents on your API account.",
                       button: "Run Test") else { return }
         controller.qualifyTarget(target.id)
+    }
+
+    @objc private func testModel(_ sender: NSMenuItem) {
+        guard controller.qualifyingTargetID == nil,
+              let id = sender.representedObject as? String,
+              let target = controller.qualifyTargets.first(where: { $0.id == id }) else { return }
+        promptQualify(target)
     }
 
     private func restoreShortcut() {

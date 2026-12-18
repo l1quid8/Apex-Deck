@@ -363,10 +363,20 @@ struct DriverWireParserTests {
 // MARK: - 3. AgentSelectionPolicy
 
 struct AgentSelectionPolicyTests {
-    private let untested = DriverAgent(
+    private let cliFull = DriverAgent(
+        id: "negron", name: "Negron", model: "Gemini 4 Neon",
+        seed: "n", color: "#a78bfa", fullAccess: true,
+        profileID: nil, level: "none", qualifiable: false
+    )
+    private let missingKeyApi = DriverAgent(
+        id: "nokey", name: "NoKey", model: "gpt-4o",
+        seed: "k", color: "#f59e0b", fullAccess: true,
+        profileID: "prof-nokey", level: "none", qualifiable: false
+    )
+    private let untestedApiFull = DriverAgent(
         id: "untested", name: "Untested", model: "gpt-4o-mini",
-        seed: "u", color: "#60a5fa", fullAccess: false,
-        profileID: nil, level: "none", qualifiable: true
+        seed: "u", color: "#60a5fa", fullAccess: true,
+        profileID: "prof-untested", level: "none", qualifiable: true
     )
     private let standardQualified = DriverAgent(
         id: "standard", name: "Standard", model: "gpt-4o",
@@ -379,11 +389,16 @@ struct AgentSelectionPolicyTests {
         profileID: "prof-full", level: "supervised", qualifiable: true
     )
 
-    @Test func skipConsentOnlyForFullAccessAgents() {
-        #expect(!AgentSelectionPolicy.shouldSkipConsent(for: nil))
-        #expect(!AgentSelectionPolicy.shouldSkipConsent(for: untested))
-        #expect(!AgentSelectionPolicy.shouldSkipConsent(for: standardQualified))
-        #expect(AgentSelectionPolicy.shouldSkipConsent(for: fullQualified))
+    @Test func skipConsentRequiresExplicitQualifiedFullAccessAgentMatchingProfile() {
+        #expect(!AgentSelectionPolicy.shouldSkipConsent(selectedAgentID: nil, activeAgent: nil, selectedProfile: nil))
+        #expect(!AgentSelectionPolicy.shouldSkipConsent(selectedAgentID: nil, activeAgent: fullQualified, selectedProfile: "prof-full"))
+        #expect(!AgentSelectionPolicy.shouldSkipConsent(selectedAgentID: "negron", activeAgent: cliFull, selectedProfile: "prof-std"))
+        #expect(!AgentSelectionPolicy.shouldSkipConsent(selectedAgentID: "negron", activeAgent: standardQualified, selectedProfile: "prof-std"))
+        #expect(!AgentSelectionPolicy.shouldSkipConsent(selectedAgentID: "untested", activeAgent: untestedApiFull, selectedProfile: "prof-untested"))
+        #expect(!AgentSelectionPolicy.shouldSkipConsent(selectedAgentID: "standard", activeAgent: standardQualified, selectedProfile: "prof-std"))
+        #expect(!AgentSelectionPolicy.shouldSkipConsent(selectedAgentID: "full", activeAgent: fullQualified, selectedProfile: "prof-std"))
+        #expect(!AgentSelectionPolicy.shouldSkipConsent(selectedAgentID: "full", activeAgent: fullQualified, selectedProfile: nil))
+        #expect(AgentSelectionPolicy.shouldSkipConsent(selectedAgentID: "full", activeAgent: fullQualified, selectedProfile: "prof-full"))
     }
 
     @Test func switchingRequiresIdleEndedOrPaused() {
@@ -395,14 +410,27 @@ struct AgentSelectionPolicyTests {
         }
     }
 
-    @Test func activeAgentPrefersSelectedThenFirstQualifiedThenFirst() {
+    @Test func activeAgentOnlyReturnsDrivableAgentsAndMatchesProfile() {
         #expect(AgentSelectionPolicy.activeAgent(in: [], selectedID: "full") == nil)
-        let list = [untested, standardQualified, fullQualified]
-        #expect(AgentSelectionPolicy.activeAgent(in: list, selectedID: "untested")?.id == "untested")
+        #expect(AgentSelectionPolicy.activeAgent(in: [cliFull, missingKeyApi, untestedApiFull], selectedID: nil) == nil)
+        #expect(AgentSelectionPolicy.activeAgent(in: [cliFull, untestedApiFull], selectedID: "negron") == nil)
+
+        let list = [cliFull, untestedApiFull, standardQualified, fullQualified]
+        #expect(AgentSelectionPolicy.activeAgent(in: list, selectedID: "negron")?.id == "standard")
+        #expect(AgentSelectionPolicy.activeAgent(in: list, selectedID: "untested")?.id == "standard")
         #expect(AgentSelectionPolicy.activeAgent(in: list, selectedID: "full")?.id == "full")
         #expect(AgentSelectionPolicy.activeAgent(in: list, selectedID: "missing")?.id == "standard")
         #expect(AgentSelectionPolicy.activeAgent(in: list, selectedID: nil)?.id == "standard")
-        #expect(AgentSelectionPolicy.activeAgent(in: [untested], selectedID: nil)?.id == "untested")
+        #expect(AgentSelectionPolicy.activeAgent(in: list, selectedID: nil, selectedProfile: "prof-full")?.id == "full")
+        #expect(AgentSelectionPolicy.activeAgent(in: list, selectedID: nil, selectedProfile: "prof-preset-only") == nil)
+    }
+
+    @Test func menuStateClassifiesEveryAgentKind() {
+        #expect(AgentSelectionPolicy.menuState(for: cliFull) == .appBased)
+        #expect(AgentSelectionPolicy.menuState(for: missingKeyApi) == .missingKey)
+        #expect(AgentSelectionPolicy.menuState(for: untestedApiFull) == .needsTest)
+        #expect(AgentSelectionPolicy.menuState(for: standardQualified) == .drivable)
+        #expect(AgentSelectionPolicy.menuState(for: fullQualified) == .drivable)
     }
 }
 
@@ -549,7 +577,13 @@ struct AgentPickerControllerTests {
             qualifyTargets: []
         )
         ui.readDriverSettings = { settings }
-        ui.onNeedsConsent = { Issue.record("full-access agent must skip native consent sheet") }
+        ui.onNeedsConsent = { Issue.record("explicitly selected full-access agent must skip native consent sheet") }
+
+        ui.loadProfiles()
+        try await waitUntil { ui.agents.count == 1 }
+        ui.chooseAgent("wiseup-full")
+        #expect(ui.selectedAgentID == "wiseup-full")
+        #expect(ui.selectedProfile == "profile-full")
 
         ui.reveal()
         try await waitUntil { daemon.server.hasPendingInput() }
@@ -567,6 +601,183 @@ struct AgentPickerControllerTests {
         #expect(ui.model.phase == .ready)
         #expect(ui.shelf == nil)
         #expect(ui.activeAgent?.id == "wiseup-full")
+        ui.stop()
+    }
+
+    @Test func noSelectionWithFullAccessFirstAgentStillShowsConsentSheet() async throws {
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let daemon = try SocketPair(), helper = try SocketPair()
+        let ui = IslandController(
+            connections: .init(
+                service: { daemon.client },
+                activate: { Issue.record("unexpected launch") },
+                helper: { helper.client }
+            ),
+            defaults: defaults
+        )
+        let fullAgent = DriverAgent(
+            id: "wiseup-full",
+            name: "Wiseup",
+            model: "gpt-4o",
+            seed: "wiseup",
+            color: "#2dd4bf",
+            fullAccess: true,
+            profileID: "profile-full",
+            level: "supervised",
+            qualifiable: true
+        )
+        let settings = RuntimeSession.DriverSettings(
+            profiles: [.init(id: "profile-full", name: "GPT-4o", level: "supervised")],
+            capabilities: .init(decide: true, supervised: true, voiceLocal: false, voiceCloud: false),
+            agents: [fullAgent],
+            qualifyTargets: []
+        )
+        let prompts = OSAllocatedUnfairLock(initialState: 0)
+        ui.readDriverSettings = { settings }
+        ui.onNeedsConsent = { prompts.withLock { $0 += 1 } }
+
+        // Fresh install: selectedAgentID is nil, even though the first agent is Full access.
+        #expect(ui.selectedAgentID == nil)
+        ui.reveal()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "reserve")
+        try daemon.answer("reserved")
+
+        try await waitUntil { ui.model.phase == .consent && prompts.withLock { $0 } == 1 }
+        #expect(!ui.isLive)
+        #expect(!daemon.server.hasPendingInput())
+        ui.stop()
+    }
+
+    @Test func fullAccessCliAgentOverQualifiedAskFirstProfileNeverSkipsConsent() async throws {
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let daemon = try SocketPair(), helper = try SocketPair()
+        let venice = DriverAgent(
+            id: "venice",
+            name: "Venice",
+            model: "deepseek-v4",
+            seed: "venice",
+            color: "#2dd4bf",
+            fullAccess: false,
+            profileID: "profile-venice",
+            level: "supervised",
+            qualifiable: true
+        )
+        let negronCli = DriverAgent(
+            id: "negron",
+            name: "Negron",
+            model: "Gemini 4 Neon",
+            seed: "negron",
+            color: "#a78bfa",
+            fullAccess: true,
+            profileID: nil,
+            level: "none",
+            qualifiable: false
+        )
+        let settings = RuntimeSession.DriverSettings(
+            profiles: [.init(id: "profile-venice", name: "DeepSeek V4", level: "supervised")],
+            capabilities: .init(decide: true, supervised: true, voiceLocal: false, voiceCloud: false),
+            agents: [negronCli, venice],
+            qualifyTargets: []
+        )
+
+        // Simulate stale defaults from an earlier build pointing at a Full CLI agent over an ask-first profile.
+        defaults.set("negron", forKey: "driverAgent")
+        defaults.set("profile-venice", forKey: "driverProfile")
+
+        let ui = IslandController(
+            connections: .init(
+                service: { daemon.client },
+                activate: { Issue.record("unexpected launch") },
+                helper: { helper.client }
+            ),
+            defaults: defaults
+        )
+        let prompts = OSAllocatedUnfairLock(initialState: 0)
+        ui.readDriverSettings = { settings }
+        ui.onNeedsConsent = { prompts.withLock { $0 += 1 } }
+
+        // Selecting a CLI-backed agent must be refused without altering the active driver.
+        ui.loadProfiles()
+        try await waitUntil { ui.agents.count == 2 }
+        #expect(ui.activeAgent?.id == "venice")
+        ui.chooseAgent("negron")
+        #expect(ui.activeAgent?.id == "venice")
+        #expect(ui.selectedProfile == "profile-venice")
+        #expect(ui.shelf?.words == "Negron can’t drive (app-based agent).")
+
+        // Even with stale driverAgent = "negron", reveal must present consent rather than auto-consenting.
+        ui.reveal()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "reserve")
+        try daemon.answer("reserved")
+
+        try await waitUntil { ui.model.phase == .consent && prompts.withLock { $0 } == 1 }
+        #expect(!ui.isLive)
+        #expect(!daemon.server.hasPendingInput())
+        #expect(ui.selectedProfile == "profile-venice")
+        ui.stop()
+    }
+
+    @Test func choosingStandaloneProfileClearsFullAccessAgentAndPreventsAutoConsent() async throws {
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let daemon = try SocketPair(), helper = try SocketPair()
+        let ui = IslandController(
+            connections: .init(
+                service: { daemon.client },
+                activate: { Issue.record("unexpected launch") },
+                helper: { helper.client }
+            ),
+            defaults: defaults
+        )
+        let fullAgent = DriverAgent(
+            id: "wiseup-full",
+            name: "Wiseup",
+            model: "gpt-4o",
+            seed: "wiseup",
+            color: "#2dd4bf",
+            fullAccess: true,
+            profileID: "profile-full",
+            level: "supervised",
+            qualifiable: true
+        )
+        let settings = RuntimeSession.DriverSettings(
+            profiles: [
+                .init(id: "profile-full", name: "GPT-4o", level: "supervised"),
+                .init(id: "profile-preset", name: "OpenAI preset", level: "preview")
+            ],
+            capabilities: .init(decide: true, supervised: true, voiceLocal: false, voiceCloud: false),
+            agents: [fullAgent],
+            qualifyTargets: []
+        )
+        let prompts = OSAllocatedUnfairLock(initialState: 0)
+        ui.readDriverSettings = { settings }
+        ui.onNeedsConsent = { prompts.withLock { $0 += 1 } }
+
+        ui.loadProfiles()
+        try await waitUntil { ui.agents.count == 1 }
+        ui.chooseAgent("wiseup-full")
+        #expect(ui.activeAgent?.id == "wiseup-full")
+
+        // Manually picking a different model clears the agent binding and hides its face (sparkle).
+        ui.chooseProfile("profile-preset")
+        #expect(ui.selectedAgentID == nil)
+        #expect(ui.activeAgent == nil)
+        #expect(ui.selectedProfile == "profile-preset")
+
+        ui.reveal()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "reserve")
+        try daemon.answer("reserved")
+
+        try await waitUntil { ui.model.phase == .consent && prompts.withLock { $0 } == 1 }
+        #expect(!daemon.server.hasPendingInput())
         ui.stop()
     }
 
@@ -722,8 +933,8 @@ struct AgentPickerControllerTests {
         try await waitUntil { secondDaemon.server.hasPendingInput() }
         #expect(try secondDaemon.request()["op"] as? String == "reserve")
         try secondDaemon.answer("reserved")
-        try await waitUntil { ui.model.phase == .consent }
-        #expect(consentPrompts.withLock { $0 } == 1)
+        try await waitUntil { ui.model.phase == .consent && consentPrompts.withLock { $0 } == 1 }
+        #expect(ui.shelf?.words == "Switched to Reviewer · goal ended")
         ui.stop()
     }
 

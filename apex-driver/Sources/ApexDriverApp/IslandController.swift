@@ -53,8 +53,14 @@ final class IslandController {
     }
 
     var activeAgent: DriverAgent? {
-        AgentSelectionPolicy.activeAgent(in: agents, selectedID: selectedAgentID)
+        AgentSelectionPolicy.activeAgent(
+            in: agents,
+            selectedID: selectedAgentID,
+            selectedProfile: selectedProfile
+        )
     }
+
+    @ObservationIgnored private var pendingSwitchNotice: String?
 
     init(connections: InstalledRuntime.Connections = .installed, defaults: UserDefaults = .standard) {
         self.connections = connections
@@ -80,14 +86,24 @@ final class IslandController {
             return
         }
         guard let agent = agents.first(where: { $0.id == id }) else { return }
+        guard let pid = agent.profileID else {
+            model.showNotice("\(agent.name) can’t drive (app-based agent).")
+            refresh()
+            return
+        }
+        guard agent.isQualified else {
+            model.showNotice("Test \(agent.name) in Test a model… first.", kind: .status)
+            refresh()
+            return
+        }
         let wasPaused = model.phase == .paused
         selectedAgentID = agent.id
         defaults.set(agent.id, forKey: "driverAgent")
-        if let pid = agent.profileID {
-            chooseProfile(pid)
-        }
+        selectedProfile = pid
+        defaults.set(pid, forKey: "driverProfile")
         if wasPaused {
             stop()
+            pendingSwitchNotice = "Switched to \(agent.name) · goal ended"
             reveal()
         } else {
             refresh()
@@ -120,11 +136,14 @@ final class IslandController {
                             let candidateID = qualifyTargets.first(where: { $0.id == trimmed })?.agentID
                                 ?? priorAgentID
                                 ?? prefixAgentID
-                            if let candidateID, let agent = agents.first(where: { $0.id == candidateID }) {
+                            if let candidateID,
+                               let agent = agents.first(where: {
+                                   $0.id == candidateID && $0.canDrive && $0.profileID == outcome.profileID
+                               }) {
                                 selectedAgentID = agent.id
                                 defaults.set(agent.id, forKey: "driverAgent")
                             } else if let pid = outcome.profileID,
-                                      let agent = agents.first(where: { $0.profileID == pid }) {
+                                      let agent = agents.first(where: { $0.profileID == pid && $0.canDrive }) {
                                 selectedAgentID = agent.id
                                 defaults.set(agent.id, forKey: "driverAgent")
                             }
@@ -172,6 +191,13 @@ final class IslandController {
     func chooseProfile(_ id: String?) {
         selectedProfile = id
         defaults.set(id, forKey: "driverProfile")
+        if let selectedAgentID,
+           let agent = agents.first(where: { $0.id == selectedAgentID }),
+           agent.profileID != id {
+            self.selectedAgentID = nil
+            defaults.removeObject(forKey: "driverAgent")
+        }
+        refresh()
     }
 
     /// Settings-opening `capability` op. The caller has already shown any
@@ -461,6 +487,7 @@ final class IslandController {
         auxiliaryChain = nil
         lastRects = []
         deferredMute = false
+        pendingSwitchNotice = nil
         work?.cancel()
         work = nil
         lastEscape = nil
@@ -555,8 +582,15 @@ final class IslandController {
                             throw InstalledRuntime.Failure.invalidReply
                         }
                         self.adopt(settings)
-                        if let agent = self.activeAgent, let pid = agent.profileID,
-                           agent.isQualified || !self.profiles.contains(where: { $0.id == self.selectedProfile }) {
+                        if let selectedID = self.selectedAgentID,
+                           let chosen = self.agents.first(where: { $0.id == selectedID && $0.canDrive }),
+                           let pid = chosen.profileID {
+                            if self.selectedProfile == nil || !self.profiles.contains(where: { $0.id == self.selectedProfile }) {
+                                self.selectedProfile = pid
+                            }
+                        } else if !self.profiles.contains(where: { $0.id == self.selectedProfile }),
+                                  let fallback = self.activeAgent,
+                                  let pid = fallback.profileID {
                             self.selectedProfile = pid
                         }
                     } catch {
@@ -565,13 +599,30 @@ final class IslandController {
                         return
                     }
                     guard self.attempt == id, self.model.phase == .consent else { return }
-                    if AgentSelectionPolicy.shouldSkipConsent(for: self.activeAgent) {
+                    let profileConfirmed = self.selectedProfile.map { pid in
+                        self.profiles.contains { $0.id == pid }
+                    } ?? false
+                    if profileConfirmed,
+                       AgentSelectionPolicy.shouldSkipConsent(
+                           selectedAgentID: self.selectedAgentID,
+                           activeAgent: self.activeAgent,
+                           selectedProfile: self.selectedProfile
+                       ) {
                         self.apply(self.model.autoConsentForFullAccess())
                     } else {
+                        if let notice = self.pendingSwitchNotice {
+                            self.pendingSwitchNotice = nil
+                            self.model.showNotice(notice, kind: .status)
+                            self.refresh()
+                        }
                         self.onNeedsConsent?()
                     }
                 case .consent:
                     self.model.consentAccepted()
+                    if let notice = self.pendingSwitchNotice {
+                        self.pendingSwitchNotice = nil
+                        self.model.showNotice(notice, kind: .status)
+                    }
                     // The host refuses a voice route whose protected switch is off; then voice stays off.
                     let route: VoiceMode = runtime.lastRefusal == nil ? self.voiceMode : .off
                     self.model.setAudio(cloud: route == .cloud)
