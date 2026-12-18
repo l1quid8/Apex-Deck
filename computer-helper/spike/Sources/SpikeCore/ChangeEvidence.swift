@@ -2,8 +2,8 @@ import Foundation
 
 /// Pure pixel evidence for "did the action change the window". The old check compared one
 /// before/after pair, so a blinking caret or spinner that happened to be in the other phase read
-/// as a change. Three guards fix that: pixels that already differed between two quiet
-/// observations are masked out, a pixel-only change must show in two consecutive post-action
+/// as a change. Three guards fix that: the quiet range accounts for ambient movement,
+/// a pixel-only change must show in two consecutive post-action
 /// samples, and a tiny region that also blinked beforehand is never enough.
 public enum ChangeEvidence {
   /// A pixel moves when its grey level differs by more than this (same threshold as the old check).
@@ -25,15 +25,27 @@ public enum ChangeEvidence {
   /// Whether `after` differs from `before` outside the mask, by more than 0.3 % of the unmasked
   /// pixels. Size mismatch or empty is a change (the window itself was resized or replaced).
   public static func pixelsDiffer(_ before: [UInt8], _ after: [UInt8], mask: [Bool] = []) -> Bool {
+    pixelsDiffer(before, after, mask: mask, high: nil)
+  }
+
+  /// With a quiet range, even a blinking pixel can reveal a real change outside its
+  /// range. Keep the mask for the small blink-edge exception only.
+  static func pixelsDiffer(_ reference: Envelope.Reference, _ after: [UInt8], mask: [Bool], ignoring title: CGRect?) -> Bool {
+    pixelsDiffer(reference.low, after, mask: mask, high: reference.high, title: title)
+  }
+
+  private static func pixelsDiffer(_ before: [UInt8], _ after: [UInt8], mask: [Bool], high: [UInt8]?, title: CGRect? = nil) -> Bool {
     guard before.count == after.count, !before.isEmpty else { return true }
     let useMask = mask.count == before.count
     var unmasked = 0, moved = 0
     var first = -1, last = -1
     var blinked = false
     for i in 0..<before.count {
-      if useMask, mask[i] { continue }
+      if high == nil, useMask, mask[i] { continue }
       unmasked += 1
-      if abs(Int(before[i]) - Int(after[i])) > moveThreshold {
+      let value = Int(after[i])
+      if value < Int(before[i]) - moveThreshold || value > Int(high?[i] ?? before[i]) + moveThreshold {
+        if let title, title.contains(CGPoint(x: i % ThumbnailGrid.width, y: i / ThumbnailGrid.width)) { continue }
         moved += 1
         if first < 0 { first = i }
         last = i

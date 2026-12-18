@@ -46,6 +46,129 @@ final class ActionCheckTests: XCTestCase {
     XCTAssertTrue(ActionCheck.pixelsDiffer(flat, [UInt8](repeating: 40, count: 96 * 61)))
   }
 
+  // The fixture toggles every 100 ms. Starting 90 ms into a phase makes the old
+  // quiet pair match and both later samples disagree after a 60 ms click.
+  private func blinking(_ t: Double, count: Int = 180) -> [UInt8] {
+    var pixels = flat
+    if Int((t + 0.09) / 0.1).isMultiple(of: 2) {
+      for i in 0..<count { pixels[i] = 180 }
+    }
+    return pixels
+  }
+
+  private func oneShot(_ pixels: (Double, Bool) -> [UInt8]?) throws -> Bool? {
+    var time = 0.0, acted = false
+    let r = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+      observe: { self.view(pixels(time, acted)) }, act: { acted = true; time += 0.06 },
+      wait: { time += $0 }, now: { time })
+    return ActionCheck.changed(r.before, r.after)
+  }
+
+  func testOneShotRejectsBlinkThatFooledQuietPair() throws {
+    let mask = ChangeEvidence.ambientMask(blinking(0), blinking(0.12))
+    var old = ChangeEvidence.Persistence()
+    for t in [0.43, 0.63] {
+      old.add(hit: ChangeEvidence.pixelsDiffer(blinking(0), blinking(t), mask: mask), at: t)
+    }
+    XCTAssertTrue(old.confirmed)
+    for phase in stride(from: 0.0, to: 0.2, by: 0.01) {
+      XCTAssertEqual(try oneShot { t, _ in blinking(t + phase) }, false, "phase \(phase)")
+    }
+  }
+
+  func testOneShotDetectsRealChangeUnderBlink() throws {
+    let result = try oneShot { t, acted in
+      var pixels = blinking(t)
+      if acted { for i in 0..<100 { pixels[i] = 240 } }
+      return pixels
+    }
+    XCTAssertEqual(result, true)
+  }
+
+  func testOneShotBusyWindowIsUnchecked() throws {
+    XCTAssertNil(try oneShot { t, _ in blinking(t, count: flat.count / 4) })
+  }
+
+  func testOneShotKeepsSmallBlinkEdgeException() throws {
+    let result = try oneShot { t, acted in
+      var pixels = blinking(t)
+      if acted { for i in 180..<204 { pixels[i] = 180 } }
+      return pixels
+    }
+    XCTAssertEqual(result, false)
+  }
+
+  func testOneShotPartialReferenceIsUnchecked() throws {
+    for missing in [nil, [UInt8](repeating: 0, count: 10)] {
+      let result = try oneShot { t, acted in
+        if acted { return [UInt8](repeating: 200, count: flat.count) }
+        return t > 0 ? missing : flat
+      }
+      XCTAssertNil(result)
+    }
+  }
+
+  func testOneShotCaptureTimeCountsTowardQuietWait() throws {
+    var t = 0.0, captures = [Double](), acted = false
+    _ = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+      observe: {
+        if !acted { captures.append(t) }
+        t += 0.06
+        return self.view(self.flat)
+      }, act: { acted = true }, wait: { t += $0 }, now: { t })
+    XCTAssertEqual(captures.map { Int(($0 * 1000).rounded()) }, [0, 60, 130, 215, 310])
+  }
+
+  func testQuietCaptureFailureDoesNotFallBackToAFullObservation() throws {
+    var time = 0.0, reads = 0, shots = 0
+    let result = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+      observe: { reads += 1; return self.view(self.flat) },
+      quietThumbnail: { shots += 1; return shots == 3 ? nil : self.flat },
+      act: {}, wait: { time += $0 }, now: { time })
+    XCTAssertEqual(reads, 2)
+    XCTAssertEqual(shots, 3)
+    XCTAssertNil(ActionCheck.changed(result.before, result.after))
+  }
+
+  func testOnlyMatchingBackgroundTitleLabelIsExcluded() throws {
+    let window = CGRect(x: 80, y: 100, width: 384, height: 240)
+    let label = CGRect(x: 100, y: 108, width: 160, height: 16)
+    func check(background: Bool = true, text: String = "Doc", frame: CGRect = label,
+      content: Bool = false) throws -> Bool? {
+      var time = 0.0, acted = false, shots = 0
+      let result = try ActionCheck.run(targetPID: 7, background: background, validate: {}, focus: {},
+        prepare: {}, observe: {
+          var pixels = self.flat
+          if acted {
+            for x in 5..<45 { pixels[3 * 96 + x] = 190 }
+            if content { for x in 45..<80 { pixels[3 * 96 + x] = 190 } }
+          }
+          var v = self.view(pixels)
+          v.titleLabel = ActionView.TitleLabel(text: acted ? text : "Doc", frame: acted ? frame : label, window: window)
+          return v
+        }, quietThumbnail: { shots += 1; return self.flat }, act: { acted = true },
+        wait: { time += $0 }, now: { time })
+      XCTAssertEqual(shots, 4)
+      return ActionCheck.changed(result.before, result.after)
+    }
+    XCTAssertEqual(try check(), false)
+    XCTAssertEqual(try check(content: true), true)
+    XCTAssertEqual(try check(background: false), true)
+    XCTAssertEqual(try check(text: "Other"), true)
+    XCTAssertEqual(try check(text: ""), true)
+    XCTAssertEqual(try check(frame: label.offsetBy(dx: 4, dy: 0)), true)
+    XCTAssertNil(ActionView.TitleLabel(text: "Doc", frame: .zero, window: window))
+  }
+
+  func testOneShotIgnoresWarmup() throws {
+    var first = true
+    let result = try oneShot { _, _ in
+      defer { first = false }
+      return first ? [UInt8](repeating: 0, count: flat.count) : flat
+    }
+    XCTAssertEqual(result, false)
+  }
+
   /// Runs the shared step order with fakes and records what happened, in order.
   func run(validate: @escaping () throws -> Void = {}, prepare: @escaping () -> Void = {},
     act: @escaping () -> Void = {}, state: Box) throws -> (ActionView, ActionView, ActionView?) {
@@ -57,14 +180,12 @@ final class ActionCheckTests: XCTestCase {
   }
   final class Box {
     var log = [String](); var front: Int32? = 9; var focused = 11; var value = 1
-    /// Front app for each observation after the baseline, in order (nil: macOS named none);
+    /// Front app for each observation after the action, in order (nil: macOS named none);
     /// `front` once these run out.
     var frontsAfter = [Int32?]()
     let flat = [UInt8](repeating: 40, count: 96 * 60)
     func current() -> ActionView {
-      let observed = log.filter { $0 == "observe" }.count
-      // Observation 1 is the baseline, 2 the ambient probe, so samples after the action start at 3.
-      if observed >= 3, observed - 3 < frontsAfter.count { front = frontsAfter[observed - 3] }
+      if log.contains("act"), !frontsAfter.isEmpty { front = frontsAfter.removeFirst() }
       return ActionView(frontPID: front, frontName: front == nil ? "" : front == 7 ? "TextEdit" : "Spotlight", windowID: 3, windowTitle: "Doc", windowCount: 1, focusedElement: focused,
         focusedRole: "AXTextField", focusedValue: value, pixels: flat)
     }
@@ -83,7 +204,7 @@ final class ActionCheckTests: XCTestCase {
     // A read-only field: clicking moves focus to it, typing changes nothing.
     let state = Box()
     let (before, after, _) = try run(prepare: { state.focused = 42 }, state: state)
-    XCTAssertEqual(Array(state.log.prefix(5)), ["focus", "prepare", "observe", "observe", "act"])  // second observe: ambient probe
+    XCTAssertEqual(Array(state.log.prefix(8)), ["focus", "prepare"] + Array(repeating: "observe", count: 5) + ["act"])
     let text = ActionCheck.note(action: "typing", target: "TextEdit", targetPID: 7, before: before, after: after)
     XCTAssertTrue(text.contains("no_visible_change"), "focus moved by the click must not hide ignored typing: \(text)")
   }
@@ -159,7 +280,7 @@ final class ActionCheckTests: XCTestCase {
     var clock = 0.0
     return try ActionCheck.run(targetPID: 7, background: true, validate: {}, focus: { state.log.append("focus") },
       prepare: {}, observe: { state.log.append("observe"); return state.current() },
-      act: { state.value = 2 }, wait: { clock += $0 }, now: { clock })
+      act: { state.log.append("act"); state.value = 2 }, wait: { clock += $0 }, now: { clock })
   }
   func testBackgroundLeavesPersonsAppInFrontWithNoNote() throws {
     let state = Box()  // front stays 9 throughout
@@ -181,7 +302,7 @@ final class ActionCheckTests: XCTestCase {
     state.value = 1
     var clock = 0.0
     let (before, after, stray) = try ActionCheck.run(targetPID: 7, background: true, validate: {}, focus: {}, prepare: {},
-      observe: { state.log.append("observe"); return state.current() }, act: {}, wait: { clock += $0 }, now: { clock })
+      observe: { state.log.append("observe"); return state.current() }, act: { state.log.append("act") }, wait: { clock += $0 }, now: { clock })
     let text = ActionCheck.note(action: "click", target: "TextEdit", targetPID: 7, before: before, after: after,
       strayFront: stray, background: true)
     XCTAssertTrue(text.contains("front_app_changed: TextEdit briefly came to the front during this click; Spotlight is in front again."), text)
@@ -352,7 +473,7 @@ final class ActionCheckTests: XCTestCase {
       front: { (state.front, "Spotlight") },
       prepare: { state.front = 7 },  // the field click raised TextEdit, and it stays in front
       observe: { state.log.append("observe"); return state.current() },
-      act: { state.value = 2 }, wait: { clock += $0 }, now: { clock })
+      act: { state.log.append("act"); state.value = 2 }, wait: { clock += $0 }, now: { clock })
     XCTAssertEqual(before.frontPID, 9, "the baseline's front app is the one before the field click")
     XCTAssertEqual(before.focusedValue, 1)
     XCTAssertEqual(ActionCheck.restoreTo(targetPID: 7, original: before.frontPID, liveFront: after.frontPID), 9)
@@ -443,10 +564,10 @@ final class ActionCheckTests: XCTestCase {
     XCTAssertEqual(observeN, (0..<observeN.count).map { Optional($0) }, "observe n", file: file, line: line)
     let waitStarts = starts.filter { $0.phase == .wait }
     XCTAssertEqual(waitStarts.map(\.n), (0..<waitStarts.count).map { Optional($0) }, "wait n", file: file, line: line)
-    // The ambient probe wait (120 ms) comes first when a thumbnail exists, then 250, then 200s.
+    // Quiet captures precede the fixed 250 ms wait and 200 ms polls.
     let loggedWaits = log.filter { $0.hasPrefix("wait ") }.compactMap { Double($0.dropFirst(5)) }.map { Int(($0 * 1000).rounded()) }
     XCTAssertEqual(waitStarts.map(\.ms), loggedWaits.map { Optional($0) }, "wait ms", file: file, line: line)
-    XCTAssertTrue(loggedWaits.first == 120 || loggedWaits.first == 250 || loggedWaits.isEmpty, "first wait", file: file, line: line)
+    XCTAssertTrue(loggedWaits.first == 70 || loggedWaits.first == 250 || loggedWaits.isEmpty, "first wait", file: file, line: line)
     XCTAssertTrue(starts.allSatisfy { $0.phase == .wait || $0.ms == nil }, "ms only on waits", file: file, line: line)
     // The fake action clock (`now`) is not wrapped; everything else maps one-to-one onto a span.
     let phases: [String: TracePhase] = ["validate": .validate, "focus": .focus, "prepare": .prepare, "observe": .observe,
@@ -469,32 +590,35 @@ final class ActionCheckTests: XCTestCase {
       focusedRole: "AXTextField", focusedValue: value, pixels: pixels)
   }
 
-  // Every run with a thumbnail now starts with the ambient pair: observe 0 (baseline), wait 0.12,
-  // observe 1 (probe), then act. Samples after the action start at observe 2.
-  let probe = ["observe 0", "wait 0.12", "observe 1", "act"]
+  // Warm-up then four quiet captures. Check the schedule independently of clock-read count.
+  let quietWaits = [0.07, 0.155 - 0.07, 0.25 - 0.155]
+  var probe: [String] {
+    var calls = ["validate", "focus", "prepare", "observe 0", "observe 1"]
+    for (i, delay) in quietWaits.enumerated() {
+      calls += ["wait \(delay)", "observe \(i + 2)"]
+    }
+    return calls + ["act"]
+  }
   func testTracedRunMatchesWhenChangeIsSeenFirst() {
-    let run = compareTraced(views: { spanView($0 == 0 ? 1 : 2) })
-    XCTAssertEqual(run.log, ["validate", "focus", "prepare"] + probe + ["now", "wait 0.25", "observe 2"])
-    XCTAssertEqual(run.waits, [0.12, 0.25])
+    let run = compareTraced(views: { spanView($0 < 5 ? 1 : 2) })
+    XCTAssertEqual(run.log.filter { $0 != "now" }, probe + ["wait 0.25", "observe 5"])
+    XCTAssertEqual(run.waits, quietWaits + [0.25])
     XCTAssertEqual(run.after?.focusedValue, 2)
     XCTAssertNil(run.stray); XCTAssertNil(run.error)
   }
   func testTracedRunMatchesWhenChangeAppearsOnThirdPoll() {
-    // observe 2 follows the fixed wait; polls are observes 3, 4 and 5.
-    let run = compareTraced(views: { spanView($0 >= 5 ? 2 : 1) })
-    XCTAssertEqual(run.log, ["validate", "focus", "prepare"] + probe + ["now", "wait 0.25", "observe 2",
-      "now", "wait 0.2", "observe 3", "now", "wait 0.2", "observe 4", "now", "wait 0.2", "observe 5"])
-    XCTAssertEqual(run.waits, [0.12, 0.25, 0.2, 0.2, 0.2])
+    let run = compareTraced(views: { spanView($0 >= 8 ? 2 : 1) })
+    XCTAssertEqual(run.log.filter { $0 != "now" }, probe + ["wait 0.25", "observe 5",
+      "wait 0.2", "observe 6", "wait 0.2", "observe 7", "wait 0.2", "observe 8"])
+    XCTAssertEqual(run.waits, quietWaits + [0.25, 0.2, 0.2, 0.2])
     XCTAssertEqual(run.after?.focusedValue, 2)
   }
   func testTracedRunMatchesWhenNothingEverChanges() {
-    // act at 0.12, so until = 1.12. Fake clock after each wait: 0.37, 0.57, 0.77, 0.97, 1.17; four
-    // polls run and the check at 1.17 ends it. Identical frames never confirm a pixel change.
+    // The fourth poll at 1.05 s after the click exhausts the one-second budget.
     let run = compareTraced(views: { _ in spanView(1) })
-    XCTAssertEqual(run.waits, [0.12, 0.25, 0.2, 0.2, 0.2, 0.2])
-    XCTAssertEqual(run.log, ["validate", "focus", "prepare"] + probe + ["now", "wait 0.25", "observe 2",
-      "now", "wait 0.2", "observe 3", "now", "wait 0.2", "observe 4", "now", "wait 0.2", "observe 5",
-      "now", "wait 0.2", "observe 6", "now"])
+    XCTAssertEqual(run.waits, quietWaits + [0.25, 0.2, 0.2, 0.2, 0.2])
+    XCTAssertEqual(run.log.filter { $0 != "now" }, probe + ["wait 0.25", "observe 5",
+      "wait 0.2", "observe 6", "wait 0.2", "observe 7", "wait 0.2", "observe 8", "wait 0.2", "observe 9"])
     XCTAssertEqual(run.before?.focusedValue, run.after?.focusedValue)
     XCTAssertEqual(run.after?.pixelsConfirmed, false)
     XCTAssertEqual(ActionCheck.changed(run.before!, run.after!), false)
@@ -518,9 +642,9 @@ final class ActionCheckTests: XCTestCase {
     XCTAssertEqual(prepared.log, ["validate", "focus", "prepare", "recover nil"])
     XCTAssertEqual(prepared.error, "prepare_failed_example")
     let acted = compareTraced(views: { _ in spanView(1) }, act: { throw Refusal("typing_failed_example") })
-    XCTAssertEqual(acted.log, ["validate", "focus", "prepare", "observe 0", "wait 0.12", "observe 1", "act", "recover nil"])
+    XCTAssertEqual(acted.log.filter { $0 != "now" }, probe + ["recover nil"])
     XCTAssertEqual(acted.error, "typing_failed_example")
-    XCTAssertEqual(prepared.waits + acted.waits, [0.12], "only the ambient probe wait")
+    XCTAssertEqual(prepared.waits + acted.waits, quietWaits, "only the quiet waits")
   }
   func testSpanWithoutTraceOnlyRunsBody() {
     var runs = 0, reads = 0
