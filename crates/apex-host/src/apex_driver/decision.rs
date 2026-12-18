@@ -356,6 +356,19 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 let Target::Ref(target) = target else { continue };
                 if !has_ref(&observation, target) { continue }
                 if let Some(message) = probe_adjustable(run, gen, view, &observation, target).await? {
+                    // A word is draggable only when the drag would be allowed: `dial` writes need
+                    // supervised (read now). Otherwise say so in plain words instead of a dead word.
+                    if !((run.deps.caps)().supervised && level == Level::Supervised) {
+                        return run.end(gen, "warn", "I found it, but adjusting it needs supervised mode");
+                    }
+                    // The goal is handed to the person's hand, so `continue` must not restart it.
+                    {
+                        let mut core = run.core.lock().unwrap();
+                        if core.planning_generation != gen {
+                            return None;
+                        }
+                        core.goal = None;
+                    }
                     run.emit(adjust_event(message));
                     run.emit(phase_event("ready"));
                     return None;

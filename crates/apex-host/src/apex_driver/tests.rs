@@ -1228,6 +1228,21 @@ mod live {
         assert_eq!(r.app.next().await["value"], 0.4);
     }
 
+    /// A preview-only session (or supervised switched off) can still read the control, but must not
+    /// show a word whose drag the host would refuse: it says so in plain words and ends the goal.
+    #[tokio::test]
+    async fn without_supervised_an_adjustable_control_is_named_not_draggable() {
+        for (level, supervised) in [(Level::Preview, false), (Level::Supervised, false)] {
+            let reply = slider_helper("Warmth", || Some(json!({"value":0.4,"min":0,"max":1})));
+            let mut r = rig(decider(inspect_then_finish("e3"), false), level, supervised, reply, |_| {}).await;
+            goal(&mut r.app, "a little warmer").await;
+            let seen = r.app.until(|v| v["phase"] == "ready").await;
+            assert!(adjust_span(&seen).is_none(), "{level:?}");
+            assert!(seen.iter().any(|v| v["message"]["spans"][0]["text"].as_str().is_some_and(|t| t.contains("needs supervised"))), "{level:?}: {seen:?}");
+            assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
+        }
+    }
+
     /// No plain label (digits, quotes, too long, empty) ⇒ "this setting"; never the raw label.
     #[tokio::test]
     async fn an_unplain_slider_label_reads_as_this_setting() {
