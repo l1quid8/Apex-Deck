@@ -223,7 +223,15 @@ pub(super) fn confirm_event(action_id: &str, text: &str) -> Value {
 /// plain: no digits, quotes or control characters (By Feel copy rule).
 pub(super) fn plain_label(label: &str) -> Option<String> {
     let label = label.trim();
+    // The app drops any message its own `hasCodeyText` flags (and then never
+    // shows the cue sentence), so keep out what that check keys on: hex runs
+    // of 8+ and `x=` style readouts, on top of digits and quotes.
+    let hex_run = label
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w.len() >= 8 && w.bytes().all(|b| b.is_ascii_hexdigit()));
     let plain = !label.is_empty()
+        && !hex_run
+        && !label.contains('=')
         && label.chars().count() <= 40
         && label
             .chars()

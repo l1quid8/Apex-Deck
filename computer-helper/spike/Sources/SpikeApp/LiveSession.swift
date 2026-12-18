@@ -289,7 +289,11 @@ final class LiveSession: @unchecked Sendable {
   // MARK: driver/fence
 
   private func fence(_ p: [String: Any]) -> Reply {
-    guard let open = p["open"] as? Bool, let gen = Self.uint(p["planning_generation"]) else { return .end }
+    // Rects-only form (additive to §3.3): `{session, island_rects}` replaces the takeover-exemption rects and
+    // touches nothing else, so the Island resizing between ⌘↵ and the act cannot void the approval.
+    let rectsOnly = p["open"] == nil && p["planning_generation"] == nil && p["island_rects"] != nil
+    guard rectsOnly || (p["open"] as? Bool != nil && Self.uint(p["planning_generation"]) != nil) else { return .end }
+    let open = p["open"] as? Bool ?? false, gen = Self.uint(p["planning_generation"]) ?? 0
     var rects: [CGRect]?
     if let raw = p["island_rects"] {
       guard let list = raw as? [[Double]], list.count <= 4,
@@ -300,6 +304,7 @@ final class LiveSession: @unchecked Sendable {
     if let raw = p["intent_revision"] { guard let n = Self.uint(raw) else { return .end }; intent = n }
     lock.lock(); defer { lock.unlock() }
     if let rects { islandRects = rects }
+    if rectsOnly { return .ok(["open": fenceOpen, "planning_generation": NSNumber(value: generation)]) }
     if let intent { fenceIntent = intent }
     if gen >= generation { generation = gen }
     if !open {

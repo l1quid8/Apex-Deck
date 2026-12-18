@@ -664,6 +664,14 @@ mod tests {
 
     const FIXTURE: &str = include_str!("../../../docs/apexdriver/fixtures/proposals.json");
 
+    /// The Swift helper's decoder test reads its own copy of the file; the two must never drift.
+    #[test]
+    fn swift_fixture_copy_is_byte_identical() {
+        const SWIFT: &str =
+            include_str!("../../../computer-helper/spike/Tests/SpikeCoreTests/Fixtures/proposals.json");
+        assert_eq!(FIXTURE.as_bytes(), SWIFT.as_bytes());
+    }
+
     #[test]
     fn fixture_cases() {
         let cases: Vec<serde_json::Value> = serde_json::from_str(FIXTURE).unwrap();

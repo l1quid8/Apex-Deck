@@ -168,21 +168,31 @@ impl DriverRpc {
     }
 
     /// Queue a fence update now and return its (ungated) reply handle.
+    /// `intent_revision` lets the helper check the binding's intent exactly
+    /// (§3.3 five-field re-check) instead of by high-water mark.
     pub(super) fn fence_start(
         &self,
         open: bool,
         planning_generation: u64,
+        intent_revision: u64,
         island_rects: Option<&[[i64; 4]]>,
     ) -> oneshot::Receiver<Reply> {
-        let mut params = json!({"open":open,"planning_generation":planning_generation});
+        let mut params = json!({"open":open,"planning_generation":planning_generation,
+                                "intent_revision":intent_revision});
         if let Some(rects) = island_rects {
             params["island_rects"] = json!(rects);
         }
         self.send("driver/fence", params, None)
     }
 
-    pub(super) async fn fence(&self, open: bool, planning_generation: u64) -> Reply {
-        Self::wait(self.fence_start(open, planning_generation, None)).await
+    /// Exemption rects only: leaves the fence, the generation and any approval
+    /// exactly as they are (the Island resizing must not void a ⌘↵).
+    pub(super) fn fence_rects(&self, island_rects: &[[i64; 4]]) -> oneshot::Receiver<Reply> {
+        self.send("driver/fence", json!({"island_rects":island_rects}), None)
+    }
+
+    pub(super) async fn fence(&self, open: bool, planning_generation: u64, intent_revision: u64) -> Reply {
+        Self::wait(self.fence_start(open, planning_generation, intent_revision, None)).await
     }
 
     pub(super) async fn stop(&self) -> Reply {
@@ -299,7 +309,7 @@ mod tests {
         // A second ordinary call must wait for the first reply…
         let b = tokio::spawn({ let r = rpc.clone(); async move { r.cue("a", true).await } });
         // …but a fence goes straight out while observe is still in flight.
-        let fence = tokio::spawn({ let r = rpc.clone(); async move { r.fence(false, 3).await } });
+        let fence = tokio::spawn({ let r = rpc.clone(); async move { r.fence(false, 3, 1).await } });
         let second = line(&mut helper).await;
         assert_eq!((second["id"].clone(), second["method"].clone()), (json!(3), json!("driver/fence")));
         send(&mut helper, json!({"jsonrpc":"2.0","id":3,"result":{"open":false,"planning_generation":3}})).await;
@@ -362,7 +372,7 @@ mod tests {
                 send(&mut helper, json!({"jsonrpc":"2.0","id":99,"result":{}})).await;
                 assert_eq!(notes.recv().await, None);
             }
-            assert_eq!(rpc.fence(false, 1).await, Err(RpcError::Closed));
+            assert_eq!(rpc.fence(false, 1, 1).await, Err(RpcError::Closed));
         }
     }
 

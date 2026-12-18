@@ -105,6 +105,30 @@ private final class Harness {
         if case .shelf(let m) = h.outputs[0] { #expect(m.kind == .warn && m.isValid && !m.hasCodeyText) } else { Issue.record("expected a shelf notice") }
     }
 
+    @Test func cloudRouteIsMadeAsynchronouslyFromTheFactoryAndStartsTheMic() async throws {
+        let h = Harness()
+        let cloud = FakeRoute()
+        h.parts.makeCloudRoute = { try await Task.sleep(for: .milliseconds(20)); return cloud }
+        let e2 = h.engine()
+        try h.start(e2, .cloud)
+        #expect(e2.isRunning)
+        await h.settle()
+        #expect(h.mic.starts == 1 && cloud.stopped == 0 && h.route.stopped == 0)
+        cloud.emit(.final(text: "go", epoch: 0, utterance: 1)); cloud.emit(.onset(epoch: 0, utterance: 1))
+        e2.stop()
+        #expect(cloud.stopped == 1 && !e2.isRunning)
+    }
+
+    @Test func aRefusedTokenFailsClosedAndNeverFallsBackToLocal() async throws {
+        let h = Harness()
+        h.parts.makeCloudRoute = { throw InstalledRuntime.Failure.unavailable }
+        let e = h.engine()
+        try h.start(e, .cloud)
+        await h.settle()
+        #expect(h.mic.starts == 0 && !e.isRunning)
+        if case .shelf(let m) = h.outputs.first { #expect(m.kind == .warn && m.isValid && !m.hasCodeyText) } else { Issue.record("expected a notice") }
+    }
+
     @Test func cloudWithoutAFactoryRefusesAndNeverUsesTheLocalRoute() async throws {
         let h = Harness(); let e = h.engine()
         #expect(throws: VoiceEngineError.cloudUnavailable) { try h.start(e, .cloud) }

@@ -27,6 +27,7 @@ final class IslandController {
     private(set) var capabilities: [String: Bool] = [:]
     private(set) var profiles: [RuntimeSession.Profile] = []
     private(set) var voiceMode: VoiceMode
+    private(set) var cloudProvider: CloudProvider
     private(set) var selectedProfile: String?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private(set) lazy var voice = VoiceCoordinator(
@@ -40,12 +41,30 @@ final class IslandController {
         self.connections = connections
         self.defaults = defaults
         voiceMode = VoiceMode(rawValue: defaults.string(forKey: "driverVoice") ?? "") ?? .off
+        cloudProvider = CloudProvider(rawValue: defaults.string(forKey: "driverVoiceProvider") ?? "") ?? .openai
         selectedProfile = defaults.string(forKey: "driverProfile")
     }
 
-    func chooseVoice(_ mode: VoiceMode) {
+    func chooseVoice(_ mode: VoiceMode, provider: CloudProvider? = nil) {
         voiceMode = mode
         defaults.set(mode.rawValue, forKey: "driverVoice")
+        if let provider {
+            cloudProvider = provider
+            defaults.set(provider.rawValue, forKey: "driverVoiceProvider")
+        }
+    }
+
+    /// The engine's cloud route: an ephemeral credential from the host (only while `voice_cloud` is on),
+    /// then the chosen provider's transcription codec over a real WebSocket. Audio is sent only between
+    /// local speech onset and end. Throws when there is no live session or the host refuses.
+    func makeCloudRoute() async throws -> VoiceRoute {
+        guard let runtime else { throw InstalledRuntime.Failure.unavailable }
+        let provider = cloudProvider
+        let minted = try await runtime.voiceToken(provider)
+        let codec: any CloudVoiceCodec = provider == .openai ? OpenAIRealtimeCodec() : GeminiLiveCodec()
+        return CloudVoiceRoute(codec: codec, token: minted.token, transport: URLSessionWebSocketTransport(),
+                               spotStop: { StopSpotter.containsStop($0) },
+                               localStopRoute: LocalSpeechRoute(stopOnly: true))
     }
 
     func chooseProfile(_ id: String?) {

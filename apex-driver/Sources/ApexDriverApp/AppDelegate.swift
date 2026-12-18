@@ -45,7 +45,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var focus = FocusMemory<NSRunningApplication>()
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
-        controller.voiceEngine = LiveVoiceEngine()
+        var voiceParts = VoiceEngineParts()
+        voiceParts.makeCloudRoute = { [weak controller] in
+            guard let controller else { throw VoiceEngineError.cloudUnavailable }
+            return try await controller.makeCloudRoute()
+        }
+        controller.voiceEngine = LiveVoiceEngine(parts: voiceParts)
         controller.observe { [weak self] in self?.refresh() }
         controller.onNeedsConsent = { [weak self] in self?.askConsent() }
         restoreShortcut()
@@ -356,15 +361,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
         let voice = NSMenuItem(title: "Voice", action: nil, keyEquivalent: "")
         let voiceMenu = NSMenu(title: "Voice")
-        for (title, mode, action) in [("Off", VoiceMode.off, #selector(voiceOff)),
-                                      ("On this Mac", .local, #selector(voiceLocal)),
-                                      ("Cloud…", .cloud, #selector(voiceCloud))] {
+        for (title, mode, provider, action) in [("Off", VoiceMode.off, CloudProvider?.none, #selector(voiceOff)),
+                                                ("On this Mac", .local, nil, #selector(voiceLocal)),
+                                                ("Cloud · OpenAI…", .cloud, .openai, #selector(voiceCloudOpenAI)),
+                                                ("Cloud · Gemini…", .cloud, .gemini, #selector(voiceCloudGemini))] {
             let item = voiceMenu.addItem(withTitle: title, action: action, keyEquivalent: "")
             item.target = self
-            item.state = controller.voiceMode == mode ? .on : .off
+            item.state = controller.voiceMode == mode && (provider == nil || provider == controller.cloudProvider) ? .on : .off
         }
         voice.submenu = voiceMenu
-        voice.title = "Voice: " + (["off": "Off", "local": "On this Mac", "cloud": "Cloud"][controller.voiceMode.rawValue] ?? "Off")
+        let cloudName = controller.cloudProvider == .openai ? "Cloud · OpenAI" : "Cloud · Gemini"
+        voice.title = "Voice: " + (["off": "Off", "local": "On this Mac", "cloud": cloudName][controller.voiceMode.rawValue] ?? "Off")
         menu.addItem(voice)
 
         let model = NSMenuItem(title: "Model", action: nil, keyEquivalent: "")
@@ -416,11 +423,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         controller.chooseVoice(.local)
         controller.setCapability("voice_local", on: true)
     }
-    @objc private func voiceCloud() {
+    @objc private func voiceCloudOpenAI() { chooseCloud(.openai, "OpenAI") }
+    @objc private func voiceCloudGemini() { chooseCloud(.gemini, "Google Gemini") }
+    private func chooseCloud(_ provider: CloudProvider, _ name: String) {
         guard confirm("Use cloud voice?",
-                      "Your speech leaves this Mac and goes to the voice provider you pick to be turned into text. " +
+                      "Your speech leaves this Mac and goes to \(name) to be turned into text. " +
                       "Nothing is recorded by ApexDriver.", button: "Use Cloud Voice") else { return }
-        controller.chooseVoice(.cloud)
+        controller.chooseVoice(.cloud, provider: provider)
         controller.setCapability("voice_cloud", on: true)
     }
     @objc private func chooseModel(_ sender: NSMenuItem) {

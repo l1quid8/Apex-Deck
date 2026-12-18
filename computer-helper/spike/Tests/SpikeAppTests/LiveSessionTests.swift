@@ -1,7 +1,7 @@
 #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
 import AppKit
 import XCTest
-import SpikeCore
+@testable import SpikeCore
 @testable import SpikeApp
 
 final class FakeBackend: LiveBackend, @unchecked Sendable {
@@ -15,7 +15,11 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
     if let bindError { throw bindError }
     return LiveTargetInfo(app: "Calculator", windowTitle: "Calculator")
   }
-  func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any] { ["view": view, "withheld": NSNull()] }
+  /// When set, `observe` returns the real §3.2 projection (built and encoded like `LiveHelperBackend` does).
+  var projection: ((UInt64) -> [String: Any])?
+  func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any] {
+    projection?(view) ?? ["view": view, "withheld": NSNull()]
+  }
   var exempt = [CGRect]()
   var aborts = 0, closes = 0
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws { self.exempt = exempt; if let revalidateError { throw revalidateError } }
@@ -274,6 +278,18 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertGreaterThanOrEqual(backend.aborts, 1)
     call("driver/fence", ["open": true, "planning_generation": 1])
     XCTAssertEqual(act(click)["detail"] as? String, "not_approved")
+  }
+
+  /// The Island resizing between ⌘↵ and the act (a rects-only update) must not void the approval or the fence.
+  func testRectsOnlyFenceUpdateKeepsTheApprovalAndTheFence() {
+    ready(); autoApprove = false
+    approve(action1)
+    let r = result(call("driver/fence", ["island_rects": [[0, 0, 10, 10]]]))
+    XCTAssertEqual(r["open"] as? Bool, true); XCTAssertEqual(r["planning_generation"] as? Int, 1)
+    XCTAssertTrue(live.isFenceOpen)
+    XCTAssertEqual(act(click)["status"] as? String, "verified")
+    XCTAssertNil(call("driver/fence", ["island_rects": [[0, 0, 1]]]))   // malformed rects still end the reservation
+    XCTAssertEqual(ended, 1)
   }
 
   func testTakeoverVoidsAnApprovalAndStopClosesTheBackend() {
@@ -557,6 +573,51 @@ final class LiveSessionTests: XCTestCase {
     let ending = Wire.firstLine(fd: sockets[1], limit: 512, timeout: 1)
     XCTAssertTrue(ending.map { String(decoding: $0, as: UTF8.self).contains("driver/ended") } == true)
     XCTAssertTrue(registry.admitOperation()); registry.finishOperation()
+  }
+
+  // MARK: C2 fixtures shared with the Rust host
+
+  private func repoFile(_ path: String) -> URL {
+    var root = URL(fileURLWithPath: #filePath)
+    for _ in 0..<5 { root.deleteLastPathComponent() }
+    return root.appendingPathComponent(path)
+  }
+  private func canonical(_ object: Any) throws -> String {
+    String(decoding: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]), as: UTF8.self)
+  }
+
+  /// Replays the exact request lines the Rust host sends (docs/apexdriver/fixtures/c2-host-requests.jsonl, asserted
+  /// against the host by `c2_host_requests_match_the_committed_fixture_the_helper_replays`) into a real
+  /// `LiveSession`, with ⌘↵ pressed when the cue goes up, and compares everything the helper sends back to
+  /// c2-helper-lines.jsonl, which the Rust host's `c2_helper_lines_drive_the_host_flow_to_the_end` parses with its own types.
+  func testHostRequestFixtureIsAcceptedAndRepliesMatchTheCommittedLines() throws {
+    let requests = try String(contentsOf: repoFile("docs/apexdriver/fixtures/c2-host-requests.jsonl"), encoding: .utf8)
+      .split(separator: "\n").map(String.init)
+    XCTAssertGreaterThanOrEqual(requests.count, 9)
+    let node = LiveNode<Int>(role: "AXButton", label: "Blue adapter", frame: CGRect(x: 10, y: 10, width: 40, height: 20),
+                             actions: ["AXPress"], handle: 1)
+    let geometry = try LiveGeometry(windowFrame: CGRect(x: 0, y: 0, width: 200, height: 100), scale: 1,
+                                    imageSize: IntSize(200, 100), generation: 1)
+    backend.projection = { view in
+      let (obs, _) = LiveObservationBuilder.build(view: view, scene: 4, app: "Calculator", windowTitle: "Calculator",
+                                                  geometry: geometry, nodes: [node], image: nil)
+      return (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(obs))) as? [String: Any] ?? [:]
+    }
+    autoApprove = false
+    for line in requests {
+      live.receive(Data(line.utf8)); drain()
+      let request = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+      if request["method"] as? String == "driver/cue", (request["params"] as? [String: Any])?["pending"] as? Bool == true {
+        capture.handler?(.approve); drain()   // the person's ⌘↵
+      }
+    }
+    XCTAssertEqual(backend.delivered, [.click(ref: "e1")])
+    XCTAssertEqual(ended, 1)   // the fixture ends with driver/stop
+    sink.lock(); let replies = sent; sink.unlock()
+    let produced = try replies.map { try canonical($0) }.joined(separator: "\n") + "\n"
+    let path = repoFile("docs/apexdriver/fixtures/c2-helper-lines.jsonl")
+    if ProcessInfo.processInfo.environment["APEX_WRITE_FIXTURES"] != nil { try produced.write(to: path, atomically: true, encoding: .utf8) }
+    XCTAssertEqual(try String(contentsOf: path, encoding: .utf8), produced, "regenerate with APEX_WRITE_FIXTURES=1")
   }
 
   func testDefaultBackendFailsClosed() {

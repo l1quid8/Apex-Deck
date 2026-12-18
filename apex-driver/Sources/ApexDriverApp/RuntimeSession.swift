@@ -33,6 +33,8 @@ final class RuntimeSession: @unchecked Sendable {
         case continueDriving
         case dial(ref: String, view: UInt64, op: DialOp, value: Double?)
         case islandRects([[Int]])
+        /// Ask the host for an ephemeral cloud-voice credential (C3 `voice_token`).
+        case voiceToken(CloudProvider)
     }
     enum GoalSource: String, Sendable { case typed, speech }
     enum DialOp: String, Sendable { case begin, set, end, revert }
@@ -40,14 +42,22 @@ final class RuntimeSession: @unchecked Sendable {
         case enable, disable, emergency
     }
 
-    private enum State: String, Decodable {
+    enum State: String, Decodable {
         case enabled, disabled, saveFailed = "save_failed"
         case reserved, ready, paused, busy, unavailable, ended
     }
-    private struct Reply: Decodable {
+    struct Reply: Decodable {
         let version: Int
         let state: State
         let session: String?
+        /// Echo of the numbered command this answers; absent on opening replies.
+        let seq: UInt64?
+        // `voice_token` success carries these; a refusal carries `refused`. Replies keep the
+        // session's own state (`ready`/`paused`) so this decoder never meets an unknown state.
+        let token: String?
+        let expires_at: UInt64?
+        let model: String?
+        let refused: String?
     }
     private struct Request: Encodable {
         let version = 1
@@ -66,6 +76,7 @@ final class RuntimeSession: @unchecked Sendable {
         var rects: [[Int]]?
         var profile: String?
         var voice: String?
+        var route: String?
     }
 
     /// Consent options (C3 `consent.profile` / `consent.voice`). Set before `.consent`.
@@ -83,6 +94,7 @@ final class RuntimeSession: @unchecked Sendable {
     /// Events we could not decode or did not know. Counted, never fatal.
     let ignoredEvents = EventTally()
     private var seq: UInt64 = 0
+    private var lastReply: Reply?
     private var session: String?
     private var state: State?
 
@@ -270,6 +282,9 @@ final class RuntimeSession: @unchecked Sendable {
                   (dialOp == .set) == (value != nil), value?.isFinite ?? true else { throw Failure.invalidInput }
             op = "dial"; expected = .ready
             extra = { $0.ref = ref; $0.view = view; $0.dial_op = dialOp.rawValue; $0.value = value }
+        case (.ready, .voiceToken(let provider)), (.paused, .voiceToken(let provider)):
+            op = "voice_token"; expected = state ?? .ended
+            extra = { $0.route = provider.rawValue }
         case (.reserved, .islandRects(let rects)), (.ready, .islandRects(let rects)), (.paused, .islandRects(let rects)):
             guard rects.count <= 4, rects.allSatisfy({ $0.count == 4 && $0[2] >= 0 && $0[3] >= 0 }) else {
                 throw Failure.invalidInput
@@ -294,10 +309,13 @@ final class RuntimeSession: @unchecked Sendable {
                                   : try streamReply(socket, timeout: .seconds(2))
         guard let reply = try? JSONDecoder().decode(Reply.self, from: data),
               reply.version == 1 else { throw Failure.invalidReply }
+        lastReply = reply
         if reply.state == .ended { throw Failure.disconnected }
         if reply.state == .disabled && expected == .reserved { throw Failure.disabled }
         if reply.state == .busy { throw Failure.busy }
         if reply.state == .unavailable { throw Failure.unavailable }
+        // The host echoes the seq of the command it answers (C3); an echo of any other seq is a protocol error.
+        if session != nil, let echoed = reply.seq, echoed != seq { throw Failure.invalidReply }
         guard reply.state == expected else { throw Failure.invalidReply }
         if expected == .reserved {
             guard let id = reply.session, id.utf8.count == 64,
@@ -329,6 +347,19 @@ final class RuntimeSession: @unchecked Sendable {
             }
             state = expected
         }
+    }
+
+    /// An ephemeral client credential for one cloud-voice connection. Never persisted or logged.
+    struct VoiceToken: Sendable, Equatable { let token: String; let expiresAt: UInt64; let model: String }
+
+    /// C3 `voice_token`: the host mints it only while `voice_cloud` is on. A refusal throws `.unavailable`.
+    func voiceToken(_ provider: CloudProvider) async throws -> VoiceToken {
+        try await perform(.voiceToken(provider))
+        let reply = queue.sync { lastReply }
+        guard let reply, reply.refused == nil, let token = reply.token, !token.isEmpty, token.utf8.count <= 4096,
+              let expires = reply.expires_at, let model = reply.model, !model.isEmpty, model.utf8.count <= 128
+        else { throw Failure.unavailable }
+        return VoiceToken(token: token, expiresAt: expires, model: model)
     }
 
     // MARK: Settings-opening ops (own authenticated connection, no seq)

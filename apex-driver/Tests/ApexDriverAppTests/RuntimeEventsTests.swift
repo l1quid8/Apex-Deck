@@ -263,6 +263,26 @@ struct RuntimeSessionEventTests {
         session.stop()
     }
 
+    @Test func voiceTokenIsRequestedByRouteAndARefusalThrows() async throws {
+        let (session, daemon, _) = try await start(Inbox())
+        let peer = Task.detached { () -> [String] in
+            var routes: [String] = []
+            for extra in [#","token":"ek_test","expires_at":1800000000,"model":"gpt-4o-transcribe""#, #","refused":"unavailable""#] {
+                let line = try daemon.nextLine(timeout: .seconds(2))
+                let request = try #require(try JSONSerialization.jsonObject(with: line) as? [String: Any])
+                #expect(request["op"] as? String == "voice_token")
+                routes.append(request["route"] as? String ?? "")
+                try daemon.sendLine(Data(#"{"version":1,"state":"ready","session":"\#(sid)","seq":\#(request["seq"] as! Int)\#(extra)}"#.utf8) + [10])
+            }
+            return routes
+        }
+        let minted = try await session.voiceToken(.openai)
+        #expect(minted == .init(token: "ek_test", expiresAt: 1_800_000_000, model: "gpt-4o-transcribe"))
+        await #expect(throws: InstalledRuntime.Failure.unavailable) { try await session.voiceToken(.gemini) }
+        #expect(try await peer.value == ["openai", "gemini"])
+        session.stop()
+    }
+
     @Test func invalidNewOpsAreRefusedBeforeAnythingIsSent() async throws {
         let (session, daemon, _) = try await start(Inbox())
         for bad in [RuntimeSession.Command.goal("", source: .typed, utterance: nil, epoch: nil),

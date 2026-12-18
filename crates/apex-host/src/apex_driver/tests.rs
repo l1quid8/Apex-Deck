@@ -342,6 +342,8 @@ mod live {
     }
 
     type Log = Arc<StdMutex<Vec<(String, serde_json::Value)>>>;
+    /// Every request line the host sent, whole (id, method, params), in wire order.
+    type Raw = Arc<StdMutex<Vec<serde_json::Value>>>;
     type Reply = dyn Fn(&str, &serde_json::Value) -> Option<serde_json::Value> + Send + Sync;
 
     fn observation(view: u64) -> serde_json::Value {
@@ -364,8 +366,10 @@ mod live {
     }
 
     /// Fake helper: logs every request, answers via `reply`, and can inject lines.
-    fn helper(peer: UnixStream, reply: Arc<Reply>) -> (Log, mpsc::UnboundedSender<serde_json::Value>) {
+    fn helper(peer: UnixStream, reply: Arc<Reply>) -> (Log, Raw, mpsc::UnboundedSender<serde_json::Value>) {
         let log: Log = Arc::default();
+        let raw: Raw = Arc::default();
+        let raw_seen = raw.clone();
         let (inject, mut injected) = mpsc::unbounded_channel::<serde_json::Value>();
         let (read_half, mut write_half) = peer.into_split();
         let (lines_tx, mut lines) = mpsc::unbounded_channel::<serde_json::Value>();
@@ -384,7 +388,11 @@ mod live {
                     Some(req) = lines.recv() => {
                         let method = req["method"].as_str().unwrap().to_string();
                         seen.lock().unwrap().push((method.clone(), req["params"].clone()));
-                        if let Some(result) = reply(&method, &req["params"]) {
+                        raw_seen.lock().unwrap().push(req.clone());
+                        // The closure also sees the request id (`__id`) so a script can answer by id.
+                        let mut params = req["params"].clone();
+                        params["__id"] = req["id"].clone();
+                        if let Some(result) = reply(&method, &params) {
                             let answer = json!({"jsonrpc":"2.0","id":req["id"],"result":result});
                             if write_half.write_all(format!("{answer}\n").as_bytes()).await.is_err() { break }
                         }
@@ -396,7 +404,7 @@ mod live {
                 }
             }
         });
-        (log, inject)
+        (log, raw, inject)
     }
 
     type Script = dyn Fn(usize, &DecisionRequest) -> Result<Proposal, DecisionError> + Send + Sync;
@@ -438,6 +446,8 @@ mod live {
         session: String,
         seq: u64,
         seen: VecDeque<serde_json::Value>,
+        /// Every line the host wrote to the app (for the C3 transcript fixture).
+        lines: Vec<serde_json::Value>,
     }
     impl App {
         async fn send(&mut self, op: &str, extra: serde_json::Value) -> u64 {
@@ -454,10 +464,12 @@ mod live {
             if let Some(v) = self.seen.pop_front() {
                 return v;
             }
-            timeout(Duration::from_secs(3), read_from::<serde_json::Value, _>(&mut self.r))
+            let v = timeout(Duration::from_secs(3), read_from::<serde_json::Value, _>(&mut self.r))
                 .await
                 .expect("app read timed out")
-                .expect("app channel closed")
+                .expect("app channel closed");
+            self.lines.push(v.clone());
+            v
         }
         /// Read until `pred`, returning everything read (the match last).
         async fn until(&mut self, pred: impl Fn(&serde_json::Value) -> bool) -> Vec<serde_json::Value> {
@@ -477,6 +489,7 @@ mod live {
         async fn quiet(&mut self) -> Vec<serde_json::Value> {
             let mut out = Vec::new();
             while let Ok(Some(v)) = timeout(Duration::from_millis(200), read_from::<serde_json::Value, _>(&mut self.r)).await {
+                self.lines.push(v.clone());
                 out.push(v);
             }
             out
@@ -486,6 +499,7 @@ mod live {
     struct Rig {
         app: App,
         log: Log,
+        raw: Raw,
         inject: mpsc::UnboundedSender<serde_json::Value>,
         task: tokio::task::JoinHandle<Option<()>>,
         core: session::Shared,
@@ -506,19 +520,23 @@ mod live {
     async fn rig(decider: Arc<FakeDecider>, level: Level, supervised: bool, reply: Arc<Reply>, prep: impl FnOnce(&Preview)) -> Rig {
         let (server, app) = UnixStream::pair().unwrap();
         let (control, peer) = UnixStream::pair().unwrap();
-        let (log, inject) = helper(peer, reply);
+        let (log, raw, inject) = helper(peer, reply);
         let mut preview = Preview::new().unwrap();
         let d = decider.clone();
         preview.deps = Deps {
             decider: d,
-            caps: Arc::new(move || Capabilities { decide: true, supervised, ..Default::default() }),
+            caps: Arc::new(move || Capabilities { decide: true, supervised, voice_cloud: true, ..Default::default() }),
             profile: Arc::new(move |_| Some((DecisionConfig { base_url: "http://x".into(), route: Route::ChatCompletions, model: "m".into(), key_name: None }, level))),
-            mint: Arc::new(|_| Box::pin(async { Err("unavailable") })),
+            mint: Arc::new(|route| Box::pin(async move {
+                if route == "openai" || route == "gemini" {
+                    Ok(crate::apex_driver::voice_token::Minted { token: "ek_test_token".into(), expires_at: 1_800_000_000, model: "gpt-4o-transcribe".into() })
+                } else { Err("unavailable") }
+            })),
         };
         prep(&preview);
         let core = preview.core.clone();
         let task = tokio::spawn(run(BufReader::new(server), BufReader::new(control), preview));
-        let mut app = App { r: BufReader::new(app), session: String::new(), seq: 1, seen: VecDeque::new() };
+        let mut app = App { r: BufReader::new(app), session: String::new(), seq: 1, seen: VecDeque::new(), lines: Vec::new() };
         let first = app.next().await;
         assert_eq!(first["state"], "reserved");
         assert!(first.get("seq").is_none());
@@ -526,7 +544,7 @@ mod live {
         app.send("consent", json!({"profile":"p","voice":"off"})).await;
         let ready = app.next().await;
         assert_eq!((ready["state"].clone(), ready["seq"].clone()), (json!("ready"), json!(1)));
-        Rig { app, log, inject, task, core, decider }
+        Rig { app, log, raw, inject, task, core, decider }
     }
     fn default() -> Arc<Reply> {
         Arc::new(default_reply)
@@ -564,6 +582,10 @@ mod live {
         assert_eq!(act["binding"]["owner"]["kind"], "driver_session");
         assert_eq!(act["binding"]["owner"]["session"], r.app.session);
         assert_eq!(act["binding"]["action_id"], action);
+        // The fence that opened for this act names the same generation and intent as the binding.
+        let fence = &log[open].1;
+        assert_eq!(fence["planning_generation"], act["binding"]["planning_generation"]);
+        assert_eq!(fence["intent_revision"], act["binding"]["intent_revision"]);
         assert_eq!(act["proposal"], json!({"verb":"click","view":act["binding"]["view"],"ref":"e1"}));
         drop(log);
         assert_eq!(r.core.lock().unwrap().effects, 1);
@@ -741,13 +763,224 @@ mod live {
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
         r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
         let v = r.app.next().await;
-        assert_eq!((v["state"].clone(), v["max"].clone()), (json!("dial"), json!(1)));
+        // The reply keeps the session's state so the app's reply decoder accepts it.
+        assert_eq!((v["state"].clone(), v["max"].clone(), v["seq"].clone()), (json!("ready"), json!(1), json!(2)));
         goal(&mut r.app, "press it").await;
         r.app.until(is_confirm).await;
         r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"set","value":0.5})).await;
         let v = r.app.next().await;
-        assert_eq!((v["state"].clone(), v["reason"].clone()), (json!("refused"), json!("not_allowed")));
+        assert_eq!((v["state"].clone(), v["refused"].clone()), (json!("ready"), json!("not_allowed")));
         assert_eq!(r.count("driver/dial"), 1);
+    }
+
+    #[tokio::test]
+    async fn island_rects_go_to_the_helper_as_a_rects_only_fence_update() {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
+        r.app.send("island_rects", json!({"rects":[[10,20,300,40]]})).await;
+        assert_eq!(r.app.next().await["state"], "ready");
+        for _ in 0..50 {
+            if r.count("driver/fence") > 0 { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let log = r.log.lock().unwrap();
+        let fence = log.iter().find(|(m, _)| m == "driver/fence").unwrap().1.clone();
+        // No open/generation: it must not close a fence or void an approval.
+        assert_eq!(fence["island_rects"], json!([[10,20,300,40]]));
+        assert!(fence.get("open").is_none() && fence.get("planning_generation").is_none());
+    }
+
+    /// Every line shape the host sends the app, across the main flows. The Swift app's
+    /// `C3TranscriptTests` decodes this same file, so a wire change on either side fails a test.
+    /// Regenerate with `APEX_WRITE_FIXTURES=1 cargo test -p apex-host --lib --features apexdriver-preview c3_transcript`.
+    #[tokio::test]
+    async fn c3_transcript_matches_the_committed_fixture_the_app_decodes() {
+        const FIXTURE: &str = include_str!("../../../../docs/apexdriver/fixtures/c3-host-lines.jsonl");
+        fn normalise(v: &mut serde_json::Value, session: &str) {
+            match v {
+                serde_json::Value::String(s) if s == session => *s = "a".repeat(64),
+                serde_json::Value::Object(map) => {
+                    for (k, x) in map.iter_mut() {
+                        if k == "action_id" { *x = json!("b".repeat(32)); } else { normalise(x, session); }
+                    }
+                }
+                serde_json::Value::Array(a) => a.iter_mut().for_each(|x| normalise(x, session)),
+                _ => {}
+            }
+        }
+        let mut all: Vec<String> = Vec::new();
+        let mut collect = |app: App| {
+            for mut v in app.lines {
+                normalise(&mut v, &app.session);
+                all.push(v.to_string());
+            }
+        };
+        // 1. Supervised click → approve → finish, with dial, rects, pause/resume, mute, stop.
+        let reply: Arc<Reply> = Arc::new(|m, p| if m == "driver/dial" { Some(json!({"value":0.4,"min":0,"max":1})) } else { default_reply(m, p) });
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
+        r.app.next().await;
+        r.app.send("island_rects", json!({"rects":[[10,20,300,40]]})).await;
+        r.app.next().await;
+        r.app.send("voice_token", json!({"route":"openai"})).await;
+        let minted = r.app.next().await;
+        assert_eq!((minted["state"].clone(), minted["token"].clone(), minted["model"].clone()), (json!("ready"), json!("ek_test_token"), json!("gpt-4o-transcribe")));
+        goal(&mut r.app, "press the blue adapter").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"set","value":0.5})).await;
+        r.app.next().await;
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        r.app.until(|v| v["phase"] == "ready").await;
+        for op in ["pause", "resume", "mute", "unmute", "stop"] {
+            r.app.send(op, json!({})).await;
+            r.app.until(|v| v["state"].is_string()).await;
+        }
+        collect(std::mem::replace(&mut r.app, App { r: BufReader::new(UnixStream::pair().unwrap().0), session: String::new(), seq: 0, seen: VecDeque::new(), lines: Vec::new() }));
+        // 2. Takeover → held, then declined with Esc.
+        let always_click = |_: usize, r: &DecisionRequest| Ok(click(view_of(r), "e1"));
+        let mut r = rig(decider(always_click, false), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "press it").await;
+        r.app.until(is_confirm).await;
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/takeover","params":{"session":r.app.session,"reason":"pointer"}}));
+        r.app.until(|v| v["phase"] == "held").await;
+        r.app.send("continue", json!({})).await;
+        r.app.next().await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":false}}));
+        r.app.until(|v| v["phase"] == "ready").await;
+        collect(std::mem::replace(&mut r.app, App { r: BufReader::new(UnixStream::pair().unwrap().0), session: String::new(), seq: 0, seen: VecDeque::new(), lines: Vec::new() }));
+        // 3. Preview level: point, then ask.
+        for pick in 0..2 {
+            let script = move |_: usize, r: &DecisionRequest| Ok(if pick == 0 { point(view_of(r), "e1") } else {
+                prop(view_of(r), Verb::Ask { reason: crate::apex_driver::decision::AskReason::AmbiguousTarget, candidates: vec![] })
+            });
+            let mut r = rig(decider(script, false), Level::Preview, false, default(), |_| {}).await;
+            goal(&mut r.app, "show me the blue adapter").await;
+            r.app.until(|v| v["phase"] == "ready").await;
+            collect(std::mem::replace(&mut r.app, App { r: BufReader::new(UnixStream::pair().unwrap().0), session: String::new(), seq: 0, seen: VecDeque::new(), lines: Vec::new() }));
+        }
+        all.sort();
+        all.dedup();
+        let produced = all.join("\n") + "\n";
+        if std::env::var_os("APEX_WRITE_FIXTURES").is_some() {
+            std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/apexdriver/fixtures/c3-host-lines.jsonl"), &produced).unwrap();
+        }
+        assert_eq!(FIXTURE, produced, "C3 transcript drifted: regenerate with APEX_WRITE_FIXTURES=1");
+    }
+
+    /// The one flow both C2 fixtures describe: target at consent, a dial, the Island rects, a goal, the
+    /// cue, the helper's approval, one act, the next observation, and Stop.
+    async fn c2_flow(reply: Arc<Reply>, confirmed: Option<serde_json::Value>) -> (Vec<serde_json::Value>, String) {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
+        r.app.next().await;
+        r.app.send("island_rects", json!({"rects":[[10,20,300,40]]})).await;
+        r.app.next().await;
+        goal(&mut r.app, "press the blue adapter").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        let note = confirmed.unwrap_or_else(|| json!({"jsonrpc":"2.0","method":"driver/confirmed",
+            "params":{"session":"a".repeat(64),"action_id":"b".repeat(32),"approved":true}}));
+        // The helper's own notification line, with the placeholder session and action filled in.
+        let note = note.to_string()
+            .replace(&"a".repeat(64), &r.app.session)
+            .replace(&"b".repeat(32), confirm["action_id"].as_str().unwrap());
+        r.helper_says(serde_json::from_str(&note).unwrap());
+        let done = r.app.until(|v| v["message"]["spans"][0]["text"] == "All done").await;
+        assert!(done.iter().any(|v| v["phase"] == "acting"));
+        r.app.send("stop", json!({})).await;
+        r.app.until(|v| v["state"] == "ended").await;
+        for _ in 0..100 {
+            if r.count("driver/stop") > 0 { break; }
+            sleep(Duration::from_millis(20)).await;
+        }
+        let action = confirm["action_id"].as_str().unwrap().to_string();
+        let session = r.app.session.clone();
+        let raw = r.raw.lock().unwrap().clone();
+        (raw.into_iter().map(|mut v| { normalise_c2(&mut v, &session, &action); v }).collect(), session)
+    }
+
+    fn normalise_c2(v: &mut serde_json::Value, session: &str, action: &str) {
+        match v {
+            serde_json::Value::String(s) if s == session => *s = "a".repeat(64),
+            serde_json::Value::String(s) if s == action => *s = "b".repeat(32),
+            serde_json::Value::Object(map) => map.values_mut().for_each(|x| normalise_c2(x, session, action)),
+            serde_json::Value::Array(a) => a.iter_mut().for_each(|x| normalise_c2(x, session, action)),
+            _ => {}
+        }
+    }
+
+    /// Host → helper (C2). The Swift `LiveSession` replays exactly these lines in
+    /// `LiveSessionTests.testHostRequestFixtureIsAcceptedAndRepliesMatchTheCommittedLines`.
+    /// Regenerate with `APEX_WRITE_FIXTURES=1`.
+    #[tokio::test]
+    async fn c2_host_requests_match_the_committed_fixture_the_helper_replays() {
+        const FIXTURE: &str = include_str!("../../../../docs/apexdriver/fixtures/c2-host-requests.jsonl");
+        let reply: Arc<Reply> = Arc::new(|m, p| if m == "driver/dial" { Some(json!({"value":0.4,"min":0,"max":1})) } else { default_reply(m, p) });
+        let (lines, _) = c2_flow(reply, None).await;
+        let produced: String = lines.iter().map(|v| format!("{v}\n")).collect();
+        if std::env::var_os("APEX_WRITE_FIXTURES").is_some() {
+            std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/apexdriver/fixtures/c2-host-requests.jsonl"), &produced).unwrap();
+        }
+        assert_eq!(FIXTURE, produced, "C2 requests drifted: regenerate with APEX_WRITE_FIXTURES=1");
+    }
+
+    /// Helper → host (C2): the Swift `LiveSession`'s real replies and notification (c2-helper-lines.jsonl,
+    /// produced by `testHostRequestFixtureIsAcceptedAndRepliesMatchTheCommittedLines`) drive the host's
+    /// whole supervised flow. Every reply must parse with the host's own types (strict observation, receipt,
+    /// notification) or the flow could not reach "All done".
+    #[tokio::test]
+    async fn c2_helper_lines_drive_the_host_flow_to_the_end() {
+        const HELPER: &str = include_str!("../../../../docs/apexdriver/fixtures/c2-helper-lines.jsonl");
+        let mut results = std::collections::HashMap::new();
+        let mut notification = None;
+        for line in HELPER.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            match v["id"].as_u64() {
+                Some(id) => { results.insert(id, v["result"].clone()); }
+                None => notification = Some(v),
+            }
+        }
+        assert!(results.len() >= 9 && notification.is_some());
+        let results = Arc::new(results);
+        let reply: Arc<Reply> = Arc::new(move |_method, p| {
+            let mut result = results.get(&p["__id"].as_u64()?)?.clone();
+            // The fixture's receipt names the placeholder action; answer for the real one.
+            if let Some(action) = p["binding"]["action_id"].as_str() {
+                result = serde_json::from_str(&result.to_string().replace(&"b".repeat(32), action)).unwrap();
+            }
+            Some(result)
+        });
+        let (sent, _) = c2_flow(reply, notification).await;
+        // The scripted ids must line up with the fixture, or replies would have gone to the wrong calls.
+        assert_eq!(sent.len(), 10);
+        assert_eq!(sent.last().unwrap()["method"], "driver/stop");
+    }
+
+    /// What the Swift app sends (`C3AppLinesTests` asserts the app's encoder produces exactly these
+    /// lines): the host's parser and state machine must accept every one, in order.
+    #[test]
+    fn app_lines_are_accepted_by_the_host_state_machine() {
+        const LINES: &str = include_str!("../../../../docs/apexdriver/fixtures/c3-app-lines.jsonl");
+        let mut preview = Preview::new().unwrap();
+        preview.session = "a".repeat(64);
+        let mut ops = Vec::new();
+        for line in LINES.lines() {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            if value.get("session").is_none() {
+                // An opening line: no session and no seq.
+                let opening: Opening = serde_json::from_str(line).expect("opening parses");
+                assert!(value.get("seq").is_none());
+                ops.push(opening.op);
+                continue;
+            }
+            let command: Command = serde_json::from_str(line).expect("command parses");
+            let op = command.op.clone();
+            assert!(preview.advance(command).is_some(), "host refused `{op}`: {line}");
+            ops.push(op);
+        }
+        assert_eq!(ops.first().map(String::as_str), Some("reserve"));
+        for op in ["goal", "onset", "continue", "dial", "island_rects", "pause", "mute", "text", "capability", "profiles"] {
+            assert!(ops.iter().any(|o| o == op), "fixture lacks `{op}`");
+        }
     }
 
     #[tokio::test]

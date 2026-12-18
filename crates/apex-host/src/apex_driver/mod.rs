@@ -269,11 +269,11 @@ impl Ctx {
     /// anything else), then the generation moves on, inference is cancelled
     /// and the pending proposal and its cue are dropped.
     fn fence_closed(&self, bump: bool) {
-        let (gen, rects) = {
+        let (gen, intent, rects) = {
             let core = self.core.lock().unwrap();
-            (core.planning_generation + u64::from(bump), core.rects.clone())
+            (core.planning_generation + u64::from(bump), core.intent_revision, core.rects.clone())
         };
-        drop(self.rpc.fence_start(false, gen, Some(&rects)));
+        drop(self.rpc.fence_start(false, gen, intent, Some(&rects)));
     }
 
     fn interrupt(&mut self) {
@@ -481,8 +481,12 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                     }
                     Some(Effect::Resume) => ctx.say(phase_event("ready")),
                     Some(Effect::Rects(rects)) => {
-                        ctx.core.lock().unwrap().rects = rects;
-                        ctx.fence_closed(false);
+                        let rects = {
+                            let mut core = ctx.core.lock().unwrap();
+                            core.rects = rects;
+                            core.rects.clone()
+                        };
+                        drop(rpc.fence_rects(&rects));
                     }
                     Some(Effect::Dial { view, target, op, value }) => {
                         let blocked = {
@@ -497,39 +501,36 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                                 .ok()
                                 .and_then(Result::ok)
                         };
-                        let mut object = match answer {
+                        // The reply keeps the session's own state (`ready`) so the app's
+                        // reply decoder never meets an unknown state; `value/min/max`
+                        // ride along on success, `refused` on a refusal.
+                        let mut object = state_line(name, Some(&session), Some(seq));
+                        match answer {
                             Some(v) if v["value"].is_number() && v["min"].is_number() && v["max"].is_number() => {
-                                let mut o = state_line("dial", Some(&session), Some(seq));
                                 for key in ["value", "min", "max"] {
-                                    o[key] = v[key].clone();
+                                    object[key] = v[key].clone();
                                 }
-                                o
                             }
-                            _ => {
-                                let mut o = state_line("refused", Some(&session), Some(seq));
-                                o["reason"] = json!("not_allowed");
-                                o
-                            }
-                        };
-                        object["version"] = json!(1);
+                            _ => object["refused"] = json!("not_allowed"),
+                        }
                         ctx.say(object);
                     }
                     Some(Effect::VoiceToken(route)) => {
-                        let object = match mint_token(&deps, &route).await {
-                            Some(m) => {
-                                let mut o = state_line("voice_token", Some(&session), Some(seq));
-                                o["token"] = json!(m.token);
-                                o["expires_at"] = json!(m.expires_at);
-                                o["model"] = json!(m.model);
-                                o
+                        // Same reply form as `dial`: the session's own state, plus the fields.
+                        // Minted off the loop so Stop, onset and takeover stay prompt.
+                        let mut object = state_line(name, Some(&session), Some(seq));
+                        let (out, deps) = (ctx.out.clone(), deps.clone());
+                        tokio::spawn(async move {
+                            match mint_token(&deps, &route).await {
+                                Some(m) => {
+                                    object["token"] = json!(m.token);
+                                    object["expires_at"] = json!(m.expires_at);
+                                    object["model"] = json!(m.model);
+                                }
+                                None => object["refused"] = json!("unavailable"),
                             }
-                            None => {
-                                let mut o = state_line("refused", Some(&session), Some(seq));
-                                o["reason"] = json!("unavailable");
-                                o
-                            }
-                        };
-                        ctx.say(object);
+                            let _ = out.send(object);
+                        });
                     }
                     None => {}
                 }

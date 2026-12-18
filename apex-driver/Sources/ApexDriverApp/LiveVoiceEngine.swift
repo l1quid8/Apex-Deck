@@ -9,8 +9,8 @@ protocol MicControl: AnyObject {
 extension MicSession: MicControl {}
 
 enum VoiceEngineError: Error, Equatable {
-    /// Cloud voice needs an ephemeral token from the host (`voice_token`) and a
-    /// chosen provider; until that is wired the cloud route refuses to start.
+    /// Cloud voice needs a route factory (ephemeral `voice_token` + chosen provider);
+    /// without one the cloud route refuses to start and never falls back to local.
     case cloudUnavailable
 }
 
@@ -18,7 +18,8 @@ struct VoiceEngineParts {
     var makeGate: @Sendable () -> AudioGate = { AudioGate() }
     var makeLocalRoute: @Sendable () -> VoiceRoute = { LocalSpeechRoute() }
     /// nil ⇒ cloud is not available (fail closed, never substitute the local route).
-    var makeCloudRoute: (@Sendable () throws -> VoiceRoute)?
+    /// Async because the route needs an ephemeral token minted by the host first.
+    var makeCloudRoute: (@Sendable () async throws -> VoiceRoute)?
     var makeMic: @Sendable (AudioGate, VoiceRoute, @escaping @Sendable (String) -> Void,
                             @escaping @Sendable (MicSession.StopReason) -> Void) -> MicControl = { gate, route, lost, stopped in
         MicSession(gate: gate, route: route, onRouteLost: lost, onStopped: stopped)
@@ -56,24 +57,27 @@ final class LiveVoiceEngine: VoiceEngine {
 
     init(parts: VoiceEngineParts = VoiceEngineParts()) { self.parts = parts }
 
-    var isRunning: Bool { route != nil }
+    private var running = false
+    var isRunning: Bool { running }
 
     func start(_ mode: VoiceMode, output: @escaping @MainActor (SteeringOutput) -> Void) throws {
         stop()
-        let route: VoiceRoute
+        let makeRoute: @Sendable () async throws -> VoiceRoute
         switch mode {
         case .off: return
-        case .local: route = parts.makeLocalRoute()
+        case .local:
+            let local = parts.makeLocalRoute
+            makeRoute = { local() }
         case .cloud:
             guard let make = parts.makeCloudRoute else { throw VoiceEngineError.cloudUnavailable }
-            route = try make()
+            makeRoute = make
         }
         let gate = parts.makeGate()
         let (stream, continuation) = AsyncStream.makeStream(of: VoiceEvent.self, bufferingPolicy: .bufferingNewest(256))
         generation += 1
         let mine = generation
         self.gate = gate
-        self.route = route
+        running = true
         self.output = output
         self.continuation = continuation
         steering.reset(epoch: gate.epoch)
@@ -87,6 +91,11 @@ final class LiveVoiceEngine: VoiceEngine {
                 self?.failed(generation: mine); return
             }
             guard let self, self.generation == mine else { return }
+            // The route (and, for cloud, its ephemeral token) is created here, off the start call.
+            let route: VoiceRoute
+            do { route = try await makeRoute() } catch { self.failed(generation: mine); return }
+            guard self.generation == mine else { route.stop(); return }
+            self.route = route
             do { try route.start { continuation.yield($0) } } catch { self.failed(generation: mine); return }
             let mic = parts.makeMic(gate, route, { continuation.yield(.routeLost(reason: $0)) }, { reason in
                 if reason != .requested { continuation.yield(.routeLost(reason: "mic_" + reason.rawValue)) }
@@ -103,6 +112,7 @@ final class LiveVoiceEngine: VoiceEngine {
         continuation?.finish(); continuation = nil
         mic?.stop(); mic = nil
         route?.stop(); route = nil
+        running = false
         gate = nil
         output = nil
         inText = false

@@ -482,12 +482,12 @@ async fn confirm_and_act(
     run.emit(phase_event("acting"));
     run.emit(shelf_event("status", doing));
 
-    let opened = run.rpc.fence(true, gen).await;
+    let opened = run.rpc.fence(true, gen, rev).await;
     if run.alive(gen).is_none() {
         return None;
     }
     if opened.is_err() {
-        let _ = run.rpc.fence(false, gen).await;
+        let _ = run.rpc.fence(false, gen, rev).await;
         run.end(gen, "warn", "I couldn't start that");
         return None;
     }
