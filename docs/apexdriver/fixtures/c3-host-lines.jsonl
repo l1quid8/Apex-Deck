@@ -7,6 +7,7 @@
 {"event":"phase","phase":"paused","version":1}
 {"event":"phase","phase":"ready","version":1}
 {"event":"phase","phase":"thinking","version":1}
+{"event":"shelf","message":{"cue":null,"kind":"status","spans":[{"adjust":{"max":1.0,"min":0.0,"ref":"e3","value":0.4,"view":1},"text":"Warmth"},{"text":" · drag to adjust"}]},"version":1}
 {"event":"shelf","message":{"cue":null,"kind":"status","spans":[{"text":"All done"}]},"version":1}
 {"event":"shelf","message":{"cue":null,"kind":"status","spans":[{"text":"Clicking “Blue adapter”"}]},"version":1}
 {"event":"shelf","message":{"cue":null,"kind":"status","spans":[{"text":"Okay, I won't do that"}]},"version":1}

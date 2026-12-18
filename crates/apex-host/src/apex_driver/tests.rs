@@ -831,8 +831,7 @@ mod live {
         };
         // 1. Supervised click → approve → finish, with dial, rects, pause/resume, mute, stop.
         let reply: Arc<Reply> = Arc::new(|m, p| if m == "driver/dial" { Some(json!({"value":0.4,"min":0,"max":1})) } else { default_reply(m, p) });
-        let script = |n: usize, r: &DecisionRequest| Ok(match n { 0 => click(view_of(r), "e1"), 1 => finish(view_of(r)), _ => inspect(view_of(r), "e1") });
-        let mut r = rig_voice(decider(script, false), Level::Supervised, true, reply, |_| {}, "cloud", false).await;
+        let mut r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}, "cloud", false).await;
         r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
         r.app.next().await;
         r.app.send("island_rects", json!({"rects":[[10,20,300,40]]})).await;
@@ -892,7 +891,8 @@ mod live {
     /// The one flow both C2 fixtures describe: target at consent, a dial, the Island rects, a goal, the
     /// cue, the helper's approval, one act, the next observation, and Stop.
     async fn c2_flow(reply: Arc<Reply>, confirmed: Option<serde_json::Value>) -> (Vec<serde_json::Value>, String) {
-        let mut r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}, "cloud", false).await;
+        let script = |n: usize, r: &DecisionRequest| Ok(match n { 0 => click(view_of(r), "e1"), 1 => finish(view_of(r)), _ => inspect(view_of(r), "e1") });
+        let mut r = rig_voice(decider(script, false), Level::Supervised, true, reply, |_| {}, "cloud", false).await;
         r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
         r.app.next().await;
         r.app.send("island_rects", json!({"rects":[[10,20,300,40]]})).await;
@@ -913,8 +913,8 @@ mod live {
         // (C2 `driver/dial` op `probe`) and answer the app with the adjustable word.
         goal(&mut r.app, "make it a little warmer").await;
         let seen = r.app.until(|v| v["phase"] == "ready").await;
-        let span = adjust_span(&seen).expect("the probe's reading became an adjustable word");
-        assert!(span["adjust"]["value"].is_number() && span["adjust"]["min"] == 0 && span["adjust"]["max"] == 1, "{span}");
+        let span = adjust_span(&seen).unwrap_or_else(|| panic!("no adjustable word: {seen:?}"));
+        assert!(span["adjust"]["value"].is_number() && span["adjust"]["min"].as_f64() == Some(0.0) && span["adjust"]["max"].as_f64() == Some(1.0), "{span}");
         r.app.send("stop", json!({})).await;
         r.app.until(|v| v["state"] == "ended").await;
         for _ in 0..100 {
@@ -980,8 +980,11 @@ mod live {
         });
         let (sent, _) = c2_flow(reply, notification).await;
         // The scripted ids must line up with the fixture, or replies would have gone to the wrong calls.
-        assert_eq!(sent.len(), 10);
+        assert_eq!(sent.len(), 13);
         assert_eq!(sent.last().unwrap()["method"], "driver/stop");
+        // The By Feel probe is on the wire as a read-only dial, and nothing in it carries a value.
+        let probe = sent.iter().find(|v| v["method"] == "driver/dial" && v["params"]["op"] == "probe").expect("a probe request");
+        assert!(probe["params"].get("value").is_none());
     }
 
     /// What the Swift app sends (`C3AppLinesTests` asserts the app's encoder produces exactly these

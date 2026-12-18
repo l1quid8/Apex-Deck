@@ -632,6 +632,7 @@ final class LiveSessionTests: XCTestCase {
       }
     }
     XCTAssertEqual(backend.delivered, [.click(ref: "e1")])
+    XCTAssertEqual(backend.dialOps, ["begin", "probe"])   // the host's By Feel probe is accepted, in order
     XCTAssertEqual(ended, 1)   // the fixture ends with driver/stop
     sink.lock(); let replies = sent; sink.unlock()
     let produced = try replies.map { try canonical($0) }.joined(separator: "\n") + "\n"
