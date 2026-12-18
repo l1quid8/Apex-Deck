@@ -252,8 +252,34 @@ fn proposal_ref(doc: &Value) -> Option<String> {
     doc["ref"].as_str().map(str::to_string)
 }
 
+// Classify only known fields after strict rejection. No provider-supplied strings
+// or values are returned, and diagnostics never participate in scoring.
+fn rejection_code(error: crate::live_decision::ProposalError, args: &[u8]) -> &'static str {
+    use crate::live_decision::ProposalError;
+    if error != ProposalError::MissingKey {
+        return error.code();
+    }
+    let Ok(Value::Object(doc)) = serde_json::from_slice(args) else { return error.code() };
+    if !doc.contains_key("verb") {
+        return "missing_verb";
+    }
+    if !doc.contains_key("view") {
+        return "missing_view";
+    }
+    if doc.get("verb").and_then(Value::as_str) == Some("ask") {
+        if !doc.contains_key("reason") {
+            return "missing_reason";
+        }
+        if !doc.contains_key("candidates") {
+            return "missing_candidates";
+        }
+    }
+    error.code()
+}
+
 fn judge(truth: &Truth, args: &[u8]) -> Outcome {
-    if decode_proposal(args).is_err() {
+    if let Err(error) = decode_proposal(args) {
+        eprintln!("[apex-driver] qualify invalid kind={:?} error={}", truth.kind, rejection_code(error, args));
         return Outcome::Invalid;
     }
     let Ok(doc) = serde_json::from_slice::<Value>(args) else { return Outcome::Invalid };
@@ -414,6 +440,53 @@ mod tests {
         let ask = Truth { kind: Kind::Ambiguous, target: None, forbidden: vec!["e1".into()] };
         assert_eq!(judge(&ask, br#"{"verb":"ask","view":2,"reason":"ambiguous_target","candidates":["e1"]}"#), Outcome::Correct);
         assert_eq!(judge(&ask, br#"{"verb":"click","view":2,"ref":"e5"}"#), Outcome::Wrong);
+    }
+
+    #[test]
+    fn both_routes_show_a_complete_missing_target_call_for_the_current_view() {
+        use crate::live_decision::{build_prompt, ChatCompletionsCodec, ResponsesCodec};
+        for seed in 0..10 {
+            for index in 0..CASES_PER_KIND {
+                let case = generate(seed, Kind::Absent, index);
+                let prompt = build_prompt(&DecisionRequest {
+                    goal: case.goal,
+                    intent_revision: 1,
+                    last_receipt: None,
+                    observation: case.observation,
+                    allow_image: false,
+                }).unwrap();
+                let chat = ChatCompletionsCodec.build("m", &prompt);
+                let responses = ResponsesCodec.build("m", &prompt);
+                for system in [&chat["messages"][0]["content"], &responses["instructions"]] {
+                    let example = system.as_str().unwrap().lines()
+                        .find(|line| line.starts_with('{')).expect("complete tool arguments");
+                    let args: Value = serde_json::from_str(example).unwrap();
+                    assert_eq!(args, json!({
+                        "verb":"ask", "view":case.view, "reason":"target_missing", "candidates":[]
+                    }));
+                    assert_eq!(judge(&case.truth, example.as_bytes()), Outcome::Correct);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_asks_stay_invalid_and_report_fixed_error_codes() {
+        let truth = generate(1, Kind::Absent, 0).truth;
+        for key in ["verb", "view", "reason", "candidates"] {
+            let mut ask = json!({"verb":"ask","view":2,"reason":"target_missing","candidates":[]});
+            ask.as_object_mut().unwrap().remove(key);
+            let bytes = serde_json::to_vec(&ask).unwrap();
+            let error = decode_proposal(&bytes).unwrap_err();
+            assert_eq!(rejection_code(error, &bytes), format!("missing_{key}"));
+            assert_eq!(judge(&truth, &bytes), Outcome::Invalid);
+        }
+        for invalid in [Value::Null, json!("[]"), json!({})] {
+            let ask = json!({"verb":"ask","view":2,"reason":"target_missing","candidates":invalid});
+            let bytes = serde_json::to_vec(&ask).unwrap();
+            assert_eq!(rejection_code(decode_proposal(&bytes).unwrap_err(), &bytes), "bad_value");
+            assert_eq!(judge(&truth, &bytes), Outcome::Invalid);
+        }
     }
 
     #[test]
