@@ -5,7 +5,7 @@ import {
   features, shapeFeatures, SHAPE_LENGTH, train, predict, evaluate, revise,
   vocabulary, takeVector, effectiveMode, normalize
 } from './web/model.js'
-import { mouthShape, smoothShape, innerLoop, upperLoop, lowerLoop, cornerLoop } from './web/landmarks.js'
+import { mouthShape, smoothShape, innerLoop, innerUpper, innerLower, upperLoop, lowerLoop, cornerLoop } from './web/landmarks.js'
 
 test('alignment centers the mouth without reflecting the face', () => {
   const face = [[102,94], [156,94], [129,136], [129,158]]
@@ -55,8 +55,9 @@ function fakeFace({ width = 44, gap = 9, tilt = 0, ox = 320, oy = 240, scale = 1
     const v = Math.sin((upper ? t * 2 : (t - 0.5) * 2) * Math.PI)
     put(i, u * half * 0.8, (upper ? -0.4 : 1) * v * (gap / 300) + 0.25)
   })
-  put(13, 0, 0.25 + (gap / 300))
-  put(14, 0, 0.25 - (gap / 300))
+  // MediaPipe's mesh has 13 at the upper inner lip centre and 14 at the lower.
+  put(13, 0, 0.25 - (gap / 300))
+  put(14, 0, 0.25 + (gap / 300))
   put(0, 0, 0.25 - (gap / 200))
   put(17, 0, 0.25 + (gap / 200))
   return points
@@ -83,9 +84,21 @@ test('mouth shape sees the lips open wider and rejects unusable faces', () => {
   const closed = mouthShape(fakeFace({ gap: 4 }))
   const open = mouthShape(fakeFace({ gap: 26 }))
   assert(open.measures[0] > closed.measures[0] * 2, 'inner lip gap should widen')
+  // Upper and lower lip height are measured to the inner centre of their own
+  // lip (landmark 13 above, 14 below), so both stay positive and equal here.
+  assert(closed.measures[3] > 0 && closed.measures[4] > 0, 'upper and lower lip heights stay positive')
   assert.equal(mouthShape(fakeFace({ width: 320 })), null, 'implausible mouth width')
   assert.equal(mouthShape(null), null)
   assert.equal(mouthShape(Array(100).fill({ x: 0, y: 0 })), null)
+})
+
+test('inner lip ring is upper edge then lower edge in mesh order', () => {
+  // Landmark 13 (upper inner centre) sits above 14 (lower inner centre) on an
+  // upright face, and the upper inner edge comes before the lower edge.
+  assert(innerUpper[5] === 13 && innerLower[5] === 14)
+  const face = fakeFace({})
+  assert(face[13].y < face[14].y, 'landmark 13 is the upper inner lip centre')
+  assert.equal(innerLoop.length, 22)
 })
 
 test('smoothing blends toward the new shape', () => {
@@ -156,7 +169,12 @@ test('lip contour features reject still lips and short clips', () => {
 
 test('old image-only takes still train the image model and are skipped by contour models', () => {
   const legacy = rows.map(({ shapeVector, ...row }) => row)
-  const image = train(legacy, 'combined')
+  // Selecting Image + lip contours on an all-image library is refused, not
+  // silently downgraded to Image only.
+  assert.equal(effectiveMode(legacy, 'combined'), 'combined')
+  assert.deepEqual(vocabulary(legacy, 'combined'), [])
+  assert.throws(() => train(legacy, 'combined'), /both mouth imagery and lip contours/)
+  const image = train(legacy, 'image')
   assert.equal(image.mode, 'image')
   assert.equal(image.ids.length, 6)
   assert.equal(vocabulary(legacy, 'shape').length, 0)
@@ -188,6 +206,15 @@ test('combined, image and shape models train and are judged on their own input',
   const stripped = rows.map(({ shapeVector, ...row }) => row)
   assert.equal(evaluate(shape, stripped).correct, 0)
   assert.equal(evaluate(shape, stripped).trials.length, 2)
+  // A model saved before lip contours (no `mode` field) was trained on imagery,
+  // so it must be scored as Image only against both old and new test takes.
+  const legacyModel = { ...train(rows, 'image') }
+  delete legacyModel.mode
+  for (const library of [rows, stripped]) {
+    const result = evaluate(legacyModel, library)
+    assert.equal(result.trials.length, 2)
+    assert.equal(result.correct, 2, 'legacy model should still recognize every held-out test take')
+  }
 })
 
 test('minimum takes are enforced and test features cannot affect weights', () => {

@@ -1,6 +1,6 @@
 import { FaceLandmarker, FilesetResolver } from './vision_bundle.mjs'
 import { alignment, crop } from './core.js'
-import { mouthShape, smoothShape, upperLoop, lowerLoop, innerUpper, innerLower, cornerLoop } from './landmarks.js'
+import { mouthShape, smoothShape, upperLoop, lowerLoop, innerUpper, innerLower, innerLoop, cornerLoop } from './landmarks.js'
 import { SHAPE_LENGTH } from './model.js'
 
 const $ = id => document.getElementById(id)
@@ -8,6 +8,16 @@ const video = $('video'), guide = $('guide'), record = $('record')
 const canvas = document.createElement('canvas')
 canvas.width = canvas.height = 88
 const ctx = canvas.getContext('2d', { willReadFrequently: true })
+
+// Landmark indices for the reference face used by core.js alignment. The
+// alignment expects eye centres (Auto-AVSR's 20words_mean_face.npy), so take
+// the midpoint of each eye's corner pair rather than the outer corners, which
+// would zoom the mouth crop out by about 30%.
+const eyeLeft = [33, 133], eyeRight = [263, 362], nose = 1, mouthCenter = 13
+const average = (face, pair) => ({ x: (face[pair[0]].x + face[pair[1]].x)/2, y: (face[pair[0]].y + face[pair[1]].y)/2 })
+const alignPoints = face => [eyeLeft, eyeRight, nose, mouthCenter].map(k =>
+  Array.isArray(k) ? average(face, k) : face[k])
+
 let active, onTake, onChange
 export const camera = () => ({ ready: !!(active?.transform && active?.shape), recording: !!active?.phrase })
 
@@ -141,7 +151,11 @@ function frame(s, source, time, received) {
     // every 30 ms. Face Landmarker runs on the raw camera frame; only the
     // preview is mirrored.
     if (s.landmarker && time - s.detectedAt >= 30) {
-      const stamp = Math.max(s.timestamp ?? -1, Math.round(performance.now()))
+      // MediaPipe rejects a timestamp that does not strictly increase, even by
+      // a millisecond, so always step past the previous one. The video's own
+      // media clock drives the sampling interval above; the wall clock only
+      // needs to move forward.
+      const stamp = Math.max((s.timestamp ?? -1) + 1, Math.round(performance.now()))
       try {
         const result = s.landmarker.detectForVideo(source, stamp)
         s.timestamp = stamp
@@ -159,7 +173,7 @@ function frame(s, source, time, received) {
     const w = source.displayWidth ?? video.videoWidth
     const h = source.displayHeight ?? video.videoHeight
     const face = landmarks.length === 1 ? landmarks[0] : null
-    const points = face ? [face[33], face[263], face[1], face[13]].map(k => [k.x*w, k.y*h]) : null
+    const points = face ? alignPoints(face).map(k => [k.x*w, k.y*h]) : null
     const valid = points && points.every(([x,y]) => x>0 && x<w && y>0 && y<h)
       && points[1][0] - points[0][0] >= 36
     s.transform = valid ? alignment(points, s.transform) : null
@@ -178,11 +192,16 @@ function frame(s, source, time, received) {
         Math.round((50 + (.5 - k.x)*spanX)*100)/100,
         Math.round((50 + (k.y - .5)*spanY)*100)/100
       ]
-      const ring = loop => loop.map((i, j) => (j ? 'L' : 'M') + map(face[i]).join(' ')).join(' ') + 'Z'
-      $('contour-path').setAttribute('d', ring(upperLoop))
-      $('contour-path-lower').setAttribute('d', ring(lowerLoop))
-      $('contour-path-inner').setAttribute('d', ring(innerUpper) + ' ' + ring(innerLower))
-      $('corner-path').setAttribute('d', cornerLoop.map((i, j) => (j ? 'L' : 'M') + map(face[i]).join(' ')).join(' '))
+      // Each lip is drawn as a closed ring: the outer edge is listed from the
+      // left corner toward the right, then the matching inner edge is traced
+      // back so no straight chord crosses the mouth. The inner lip opening is
+      // one continuous closed loop. The corner pair stays an open line.
+      const line = (loop, close) => loop.map((i, j) => (j ? 'L' : 'M') + map(face[i]).join(' ')).join(' ') + (close ? 'Z' : '')
+      const ring = (outer, inner) => [...outer, ...inner.slice().reverse()]
+      $('contour-path').setAttribute('d', line(ring(upperLoop, innerUpper), true))
+      $('contour-path-lower').setAttribute('d', line(ring(lowerLoop, innerLower), true))
+      $('contour-path-inner').setAttribute('d', line(innerLoop.slice(0, -1), true))
+      $('corner-path').setAttribute('d', line(cornerLoop, false))
       const xs = [], ys = []
       for (const i of [...upperLoop, ...lowerLoop]) {
         const [x, y] = map(face[i])
@@ -253,7 +272,9 @@ async function enable() {
     const vision = await FilesetResolver.forVisionTasks(location.origin)
     if (active !== s) return
     const landmarker = await FaceLandmarker.createFromOptions(vision, {
-      baseOptions: { modelAssetPath: '/face_landmarker.task' }, numFaces: 1, runningMode: 'VIDEO'
+      // Two faces keeps the "One face only" guard reachable: with one, the
+      // landmarker would silently pick a face when someone else walks in.
+      baseOptions: { modelAssetPath: '/face_landmarker.task' }, numFaces: 2, runningMode: 'VIDEO'
     })
     if (active !== s) return landmarker.close()
     s.landmarker = landmarker

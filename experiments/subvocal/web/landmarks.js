@@ -1,8 +1,9 @@
 import { SHAPE_LENGTH } from './model.js'
 
 // MediaPipe Face Landmarker (468-point face mesh) mouth geometry.
-// Landmark indices: 61/291 inner mouth corners, 0/17 outer lip centers,
-// 13/14 inner lip centers, 33/263 outer eye corners, 152 chin tip.
+// Landmark indices: 61/291 inner mouth corners, 0/17 outer lip centres,
+// 13/14 inner lip centres (13 upper, 14 lower), 33/263 outer eye corners,
+// 152 chin tip.
 // The landmarks are normalized into a head-aligned frame: origin between the
 // eyes, +x across the face, +y toward the chin, scaled by eye-to-chin length.
 // Head position, distance and tilt therefore cancel out and mostly lip
@@ -10,8 +11,13 @@ import { SHAPE_LENGTH } from './model.js'
 export const upperLoop = [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291]
 export const lowerLoop = [291, 375, 321, 405, 314, 17, 84, 181, 91, 146, 61]
 // The inner lip line, top then bottom, and the two mouth corners.
-export const innerUpper = [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308]
-export const innerLower = [78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308]
+// The inner lip line is one continuous ring: the upper inner edge runs from the
+// left corner to the right corner, the lower inner edge returns to the left
+// corner. Both sub-lists share their endpoints (78 and 308).
+// `innerUpper`/`innerLower` follow the MediaPipe 468-point mesh, where
+// landmark 13 is the upper inner lip centre and 14 the lower inner lip centre.
+export const innerUpper = [78, 95, 88, 178, 87, 13, 317, 402, 318, 324, 308]
+export const innerLower = [78, 191, 80, 81, 82, 14, 312, 311, 310, 415, 308]
 export const innerLoop = [...innerUpper, ...innerLower]
 export const cornerLoop = [61, 291]
 
@@ -67,13 +73,15 @@ export function mouthShape(points, floor = 0.03) {
     }
   }
   const [u0x, u0y] = normalize(p(0)), [d0x, d0y] = normalize(p(17))
-  const [i14x, i14y] = normalize(p(14)), [i13x, i13y] = normalize(p(13))
+  const [i13x, i13y] = normalize(p(13)), [i14x, i14y] = normalize(p(14))
+  // Inner lip gap, outer lip gap, mouth width, upper-lip height (outer centre
+  // to inner centre of the upper lip), lower-lip height.
   const measures = Float32Array.from([
     Math.hypot(i13x - i14x, i13y - i14y),
     Math.hypot(d0x - u0x, d0y - u0y),
     width,
-    Math.hypot(u0x - i14x, u0y - i14y),
-    Math.hypot(i13x - d0x, i13y - d0y)
+    Math.hypot(u0x - i13x, u0y - i13y),
+    Math.hypot(i14x - d0x, i14y - d0y)
   ])
   if (!measures.every(Number.isFinite)) return null
   return { shape, measures }

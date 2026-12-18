@@ -127,10 +127,11 @@ export function takeVector(row, mode = 'combined') {
   return both.map(x => x/norm)
 }
 
+// Only 'image' stays 'image'. An explicit 'combined' selection never silently
+// downgrades: if the library cannot train that input, the Train tab says so
+// and disables the button instead of training a different kind of model.
 export function effectiveMode(samples, mode = 'combined') {
-  if (mode !== 'combined') return mode
-  const hasShape = samples.some(row => !row.test && row.shapeVector && row.vector)
-  return hasShape ? 'combined' : 'image'
+  return mode
 }
 
 export function vocabulary(samples, mode = 'combined') {
@@ -148,7 +149,7 @@ export function vocabulary(samples, mode = 'combined') {
 function kindOf(row, mode) {
   if (mode === 'image') return row.vector ? 'image' : 'missing'
   if (mode === 'shape') return row.shapeVector ? 'shape' : 'missing'
-  return row.shapeVector && row.vector ? 'combined' : row.vector ? 'image' : 'missing'
+  return row.shapeVector && row.vector ? 'combined' : 'missing'
 }
 
 function probabilities(weights, vector) {
@@ -173,7 +174,9 @@ export function train(samples, mode = 'combined') {
   const labels = vocabulary(samples, mode)
   if (labels.length < 2) throw Error(use === 'shape'
     ? 'Complete three lip-contour training takes for each of two phrases.'
-    : 'Complete three training takes for each of two phrases.')
+    : use === 'combined'
+      ? 'Complete three training takes with both mouth imagery and lip contours for each of two phrases. Image-only takes count only for Image only.'
+      : 'Complete three training takes for each of two phrases.')
   // In a contour mode the input dimensions must match across every take, so
   // old takes without contours are left out of the fit rather than padded.
   const rows = samples.filter(row => !row.test && labels.includes(row.label) &&
@@ -211,7 +214,8 @@ export function predict(model, vector) {
 }
 
 export function evaluate(model, samples) {
-  const mode = model.mode || 'combined'
+  // Models trained before lip contours existed have no `mode` field.
+  const mode = model.mode || 'image'
   const trials = []
   for (const row of samples) {
     if (!row.test) continue

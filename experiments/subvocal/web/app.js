@@ -1,5 +1,5 @@
 import { camera, setupCamera, stop } from './camera.js'
-import { evaluate, features, shapeFeatures, minimum, modes, modeNames, normalize, predict, revise, takeVector, vocabulary } from './model.js'
+import { evaluate, features, shapeFeatures, minimum, modes, modeNames, normalize, predict, revise, takeVector, vocabulary, SHAPE_LENGTH } from './model.js'
 import { openStudio, read, write } from './store.js'
 
 const $ = id => document.getElementById(id)
@@ -39,7 +39,6 @@ for (let i = 0; i <= 12; i++) {
 
 const latest = () => state.models.at(-1)
 const count = (label, split) => state.samples.filter(row => row.label === label && row.test === split).length
-const counts = label => count(label,false) + ' training · ' + count(label,true) + ' test'
 const name = label => label[0].toUpperCase() + label.slice(1)
 const metadata = row => (row.test ? 'Test' : 'Training') + ' · ' + (row.frames/25).toFixed(1) + ' s · ' + row.fps + ' fps'
   + (row.shapeVector ? ' · image + lip contours' : ' · image only')
@@ -50,7 +49,8 @@ function guide(label) {
 
 // A take without lip contours can train the image-only model but not the
 // shape or combined models. Say so plainly instead of silently skipping it.
-const usable = (row, which = mode) => which === 'image' ? !!row.vector : !!row.shapeVector
+const usable = (row, which = mode) => which === 'shape' ? !!row.shapeVector
+  : which === 'combined' ? !!(row.shapeVector && row.vector) : !!row.vector
 const countsFor = (label, split, which = mode) =>
   state.samples.filter(row => row.label === label && row.test === split && usable(row, which)).length
 
@@ -82,8 +82,9 @@ function render() {
   if (tab === 'train') {
     const ready = vocabulary(state.samples, mode)
     const n = countsFor(phrase, test)
-    const total = countsFor(phrase, false) + countsFor(phrase, true)
-    const missingLips = total - n
+    const missingLips = mode !== 'image'
+      ? (count(phrase, false) + count(phrase, true)) - (countsFor(phrase, false) + countsFor(phrase, true))
+      : 0
     $('phrase').textContent = name(phrase)
     $('step').textContent = test ? 'Test take ' + (n+1) : 'Take ' + (n+1) + (n < minimum ? ' of ' + minimum : '')
     $('training').setAttribute('aria-pressed', String(!test))
@@ -92,7 +93,7 @@ function render() {
       button.setAttribute('aria-pressed', String(button.dataset.mode === mode))
     }
     $('mode-note').textContent = mode === 'combined'
-      ? 'Trains on mouth imagery and lip contours together. A take without contours counts only for Image only.'
+      ? 'Trains on mouth imagery and lip contours together. Only takes with both inputs count; older image-only takes count only for Image only.'
       : mode === 'image'
         ? 'Trains on mouth imagery alone, including older takes recorded before lip tracking.'
         : 'Trains on lip-contour geometry alone, without mouth imagery.'
@@ -102,7 +103,7 @@ function render() {
       : 'Silently mouth the phrase above. Record three training takes, then a fresh test take.'
     if (pending) $('instruction').textContent = 'Replay the crop to check that the whole phrase is visible.'
     $('counts').textContent = 'Saved here · ' + countsFor(phrase,false) + ' training · ' + countsFor(phrase,true) + ' test'
-      + (mode === 'image' || !missingLips ? '' : ' · ' + missingLips + ' older image-only')
+      + (missingLips > 0 ? ' · ' + missingLips + ' older image-only' : '')
     $('progress').textContent = ready.length < 2
       ? 'Start with two phrases. Each needs three training takes with the selected input. Add a separate test take for each to measure accuracy.'
       : ready.length + ' phrases ready. Training uses only phrases with at least three training takes.'
@@ -197,17 +198,19 @@ async function action(fn) {
   }
 }
 
-async function commit(next, id, pixels) {
-  state = await write(next,id,pixels)
+// `pixels` is the mouth-crop buffer and `shapes` the optional lip-shape buffer.
+// Both are stored out of line from the catalog by store.js.
+async function commit(next, buffers) {
+  state = await write(next, buffers)
   channel.postMessage(state.revision)
 }
 
 $('save').onclick = () => action(async () => {
   const label = normalize($('label').value)
   if (!label) throw Error('Enter the phrase you mouthed before saving.')
-  const {pixels, ...take} = pending
+  const {pixels, shapes, ...take} = pending
   const row = {...take, id: crypto.randomUUID(), label, created: Date.now()}
-  await commit({...state, samples: [...state.samples, row]},row.id,pixels)
+  await commit({...state, samples: [...state.samples, row]}, {id: row.id, pixels, shapes})
   phrases.add(label)
   discard()
   if (tab === 'train') {
@@ -249,7 +252,9 @@ function fit() {
       else resolve(data.model)
     }
     worker.onerror = () => { worker.terminate(); reject(Error('Training failed. Your saved takes are unchanged.')) }
-    worker.postMessage({ samples: state.samples.filter(row => !row.test).map(({shapes, ...row}) => row), mode })
+    // `shapes` already live in their own store, so the catalog rows sent to the
+    // worker only carry `vector` and `shapeVector`.
+    worker.postMessage({ samples: state.samples.filter(row => !row.test), mode })
   })
 }
 
@@ -293,7 +298,7 @@ async function edit(row) {
   $('replay').onclick = () => play('saved',pixels)
   play('saved',pixels)
   const change = label => action(async () => {
-    await commit(revise(state,row.id,label),label ? undefined : row.id)
+    await commit(revise(state,row.id,label), label ? undefined : {deleteId: row.id})
     if (label) phrases.add(label)
     if (!starters.includes(row.label) && !state.samples.some(s => s.label === row.label)) phrases.delete(row.label)
     guide(phrases.has(phrase) ? phrase : starters[0])
@@ -329,11 +334,15 @@ $('export').onclick = () => action(async () => {
   }
   const parts = []
   for (const sample of state.samples) {
-    const {vector, shapeVector, shapes, ...row} = sample
+    const {vector, shapeVector, shapes: inlineShapes, ...row} = sample
     const pixels = await read(row.id)
     if (!pixels || stale) throw Error('Library changed during export. Reload and try again.')
     const payload = {...row, gray88x88_25fps: base64(pixels)}
-    if (shapes) {
+    if (shapeVector) {
+      // Takes saved before contours moved out of the catalog kept them inline.
+      const stored = await read(row.id + ':shapes')
+      const shapes = stored && stored.length === row.frames * SHAPE_LENGTH ? stored : inlineShapes
+      if (!shapes || shapes.length !== row.frames * SHAPE_LENGTH) throw Error('Lip contours for a saved take are missing. Reload and try again.')
       const bytes = new Uint8Array(shapes.length*4)
       const view = new DataView(bytes.buffer)
       for (let i = 0; i < shapes.length; i++) view.setFloat32(i*4, shapes[i], true)
@@ -381,6 +390,13 @@ for (const button of tabs) button.onclick = () => {
 
 try {
   state = await openStudio()
+  // Takes saved before lip-contour buffers moved out of the catalog keep their
+  // shapes inline; never send that copy back to the catalog or the worker.
+  state = {...state, samples: state.samples.map(row => {
+    if (!row.shapes) return row
+    const {shapes, ...rest} = row
+    return rest
+  })}
   for (const row of state.samples) phrases.add(row.label)
   // Open training in the mode the newest model used, so retraining builds on
   // the same input rather than silently switching. A fresh library starts
