@@ -27,11 +27,15 @@ struct ShelfMessage: Equatable, Sendable {
     let kind: ShelfKind
     let spans: [ShelfSpan]
     let cue: String?
+    /// Dial positions for `adjustable` spans, keyed by span id (`<view>:<ref>`).
+    /// Spans without an entry stay plain text.
+    let dials: [String: DialState]
 
-    init(_ kind: ShelfKind, _ spans: [ShelfSpan], cue: String? = nil) {
+    init(_ kind: ShelfKind, _ spans: [ShelfSpan], cue: String? = nil, dials: [String: DialState] = [:]) {
         self.kind = kind
         self.spans = spans
         self.cue = cue
+        self.dials = dials
     }
 
     init(_ kind: ShelfKind, _ words: String, cue: String? = nil) {

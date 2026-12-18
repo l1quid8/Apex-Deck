@@ -11,6 +11,10 @@ final class DriverRegistry {
   private var owner: (session: String, channel: Int32)?
   private var lastEscape: TimeInterval?
   private var away = false
+  private var live: LiveSession?
+  /// `Server.start` installs `LiveHelperBackend`; the default fails closed.
+  var backendFactory: () -> LiveBackend = { LiveUnwiredBackend() }
+  var captureFactory: () -> LiveCueCapturing = { LiveKeyCapture() }
 
   func admitOperation() -> Bool {
     gate.lock(); defer { gate.unlock() }
@@ -33,7 +37,7 @@ final class DriverRegistry {
     return id
   }
 
-  func reserve(_ session: String, channel: Int32, lease: ActionLease, lifetime: TimeInterval = 120) -> Bool {
+  func reserve(_ session: String, channel: Int32, lease: ActionLease, lifetime: TimeInterval = 600) -> Bool {
     gate.lock(); defer { gate.unlock() }
     guard !away, operations == 0, owner == nil, !lease.isHeld() else { return false }
     // Darwin can block a Unix socket send despite MSG_DONTWAIT alone.
@@ -49,10 +53,26 @@ final class DriverRegistry {
     }
     owner = (session, channel)
     lastEscape = nil
+    live = LiveSession(session: session, backend: backendFactory(), capture: captureFactory(),
+      send: { Wire.send($0, fd: channel) },
+      onEscape: { [weak self] in self?.escape(at: ProcessInfo.processInfo.systemUptime) },
+      onEnd: { [weak self] in self?.stop(session) })
     DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + lifetime) { [weak self] in
       self?.stop(session)
     }
     return true
+  }
+
+  /// Routes one request line from the reservation's reader. Unknown owner ⇒ ignored (already ended).
+  func receive(_ session: String, _ line: Data) {
+    gate.lock(); let target = owner?.session == session ? live : nil; gate.unlock()
+    if let target { target.receive(line) } else { stop(session) }
+  }
+
+  /// Physical input from the listen-only ActivityTap (takeover rule, §3.3). No locks held across the call.
+  func human(_ event: LiveHumanEvent) {
+    gate.lock(); let target = live; gate.unlock()
+    target?.human(event)
   }
 
   func setAway(_ value: Bool) {
@@ -80,6 +100,8 @@ final class DriverRegistry {
     guard let current = owner else { return }
     owner = nil
     lastEscape = nil
+    live?.shutdown()
+    live = nil
     let line = "{\"jsonrpc\":\"2.0\",\"method\":\"driver/ended\",\"params\":{\"session\":\"\(current.session)\"}}\n"
     line.withCString { _ = Darwin.send(current.channel, $0, line.utf8.count, MSG_DONTWAIT) }
     shutdown(current.channel, SHUT_RDWR)

@@ -92,8 +92,10 @@ final class Server {
     electron.isLive = { [unowned self] token in (try? self.turns.check(token)) != nil }
     #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
     driver.setAway(AwayMode.shared.enabled)
+    driver.backendFactory = { [unowned self] in LiveHelperBackend(activity: self.activity) }
     activity.onEscape = { [weak self] in self?.driver.escape(at: ProcessInfo.processInfo.systemUptime) }
     activity.onTapLoss = { [weak self] in self?.driver.stop() }
+    activity.onHuman = { [weak self] event in self?.driver.human(event) }
     #endif
     activity.start()
     DispatchQueue.global().async { self.listen() }
@@ -170,7 +172,7 @@ final class Server {
     // Only the daemon sends frames as large as a screenshot.
     Wire.lines(fd: client, limit: authenticated ? Wire.screenshotResponseLineLimit : Wire.requestLineLimit) { data in
       #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
-      if let reservation { self.driver.stop(reservation); return }
+      if let reservation { self.driver.receive(reservation, data); return }
       #endif
       guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let method = object["method"] as? String else { return }
       let params = object["params"] as? [String: Any] ?? [:]
@@ -517,6 +519,9 @@ final class Server {
     let latch = self.latch
     let hands = latch.handsMark()
     let tookOver = { latch.handsMoved(since: hands) }
+    // Created when the action starts, so waits after it wake on the app's own change reports.
+    var watch: AXChangeWatch?
+    defer { watch?.stop() }
     let (before, after, strayFront) = try ActionCheck.run(targetPID: app.processIdentifier, background: !foreground, validate: { try ActionTrace.span(trace, .validate) {
       try validate()
       mode = try input.mode(for: target, foreground: foreground)
@@ -531,8 +536,8 @@ final class Server {
       return (app?.processIdentifier, app?.localizedName ?? "")
     }, prepare: { try ActionTrace.span(trace, .prepare) { try prepare(mode) } },
       observe: { ActionTrace.span(trace, .observe, n: observations.next()) { observe(target, id: id) } },
-      act: { try ActionTrace.span(trace, .act) { try body(mode) } },
-      wait: { seconds in ActionTrace.span(trace, .wait, n: waits.next(), ms: Int((seconds * 1000).rounded())) { Thread.sleep(forTimeInterval: seconds) } },
+      act: { try ActionTrace.span(trace, .act) { watch = AXChangeWatch(pid: app.processIdentifier); try body(mode) } },
+      wait: { seconds in ActionTrace.span(trace, .wait, n: waits.next(), ms: Int((seconds * 1000).rounded())) { if let watch { watch.wait(seconds) } else { Thread.sleep(forTimeInterval: seconds) } } },
       now: { ProcessInfo.processInfo.systemUptime },
       recover: { original in
         guard mode == .background else { return }

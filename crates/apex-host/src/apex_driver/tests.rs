@@ -7,6 +7,7 @@ fn command(preview: &Preview, op: &str) -> Command {
         seq: preview.next,
         session: preview.session.clone(),
         text: (op == "text").then(|| "A little warmer".into()),
+        ..Default::default()
     }
 }
 
@@ -238,7 +239,11 @@ fn independent_switches_and_emergency_revoke_before_failed_writes() {
         assert_eq!(reply, "save_failed");
         assert_eq!(
             writes,
-            [root.join("computer-enabled.json"), driver.settings.clone()]
+            [
+                root.join("computer-enabled.json"),
+                driver.settings.clone(),
+                root.join("driver-capabilities.json")
+            ]
         );
         assert!(!ucu.enabled());
         assert!(ucu.generation("fixture") > generation);
@@ -306,4 +311,1035 @@ async fn disabled_never_starts_helper_and_cutoff_drops_stalled_session_before_sa
         "disabled"
     );
     assert!(task.await.unwrap().is_none());
+}
+
+// ───────────────────────── session loop: fake app + fake helper ─────────────
+mod live {
+    use super::*;
+    use crate::apex_driver::decision::{
+        BoxFut, Capabilities, Decider, Decision, DecisionConfig, DecisionError, DecisionRequest,
+        Level, Proposal, Route, Target, Verb, ADAPTER_VERSION, SCHEMA_VERSION,
+    };
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+    use tokio::sync::{mpsc, watch};
+
+    fn prop(view: u64, verb: Verb) -> Proposal {
+        Proposal { view, verb, note: None }
+    }
+    fn click(view: u64, target: &str) -> Proposal {
+        prop(view, Verb::Click { target: target.into() })
+    }
+    fn finish(view: u64) -> Proposal {
+        prop(view, Verb::Finish { refs: vec![] })
+    }
+    fn point(view: u64, target: &str) -> Proposal {
+        prop(view, Verb::Point { target: Target::Ref(target.into()) })
+    }
+    fn inspect(view: u64, target: &str) -> Proposal {
+        prop(view, Verb::Inspect { target: Target::Ref(target.into()) })
+    }
+    fn replace_field(view: u64, target: &str, value: &str) -> Proposal {
+        prop(view, Verb::ReplaceField { target: target.into(), value: value.into() })
+    }
+
+    type Log = Arc<StdMutex<Vec<(String, serde_json::Value)>>>;
+    /// Every request line the host sent, whole (id, method, params), in wire order.
+    type Raw = Arc<StdMutex<Vec<serde_json::Value>>>;
+    type Reply = dyn Fn(&str, &serde_json::Value) -> Option<serde_json::Value> + Send + Sync;
+
+    fn observation(view: u64) -> serde_json::Value {
+        json!({"view":view,"scene":1,"app":"Calculator","window_title":"Calculator",
+               "image_size":[100,100],"image":null,"withheld":null,
+               "elements":[{"ref":"e1","role":"AXButton","label":"Blue adapter","enabled":true,"frame":[1,1,5,5],"value":null,"actions":["press"]},
+                           {"ref":"e2","role":"AXTextField","label":"Note","enabled":true,"frame":[1,9,5,5],"value":null,"actions":[]}]})
+    }
+
+    fn default_reply(method: &str, p: &serde_json::Value) -> Option<serde_json::Value> {
+        Some(match method {
+            "driver/target" => json!({"app":"Calculator","window_title":"Calculator","bound":true}),
+            "driver/observe" => observation(p["view"].as_u64().unwrap()),
+            "driver/fence" => json!({"open":p["open"],"planning_generation":p["planning_generation"]}),
+            "driver/cue" => json!({"pending":p["pending"]}),
+            "driver/act" => json!({"action_id":p["binding"]["action_id"],"view":p["binding"]["view"],
+                "status":"verified","effects":1,"detail":"selection_changed","next_view":null}),
+            _ => json!({}),
+        })
+    }
+
+    /// Fake helper: logs every request, answers via `reply`, and can inject lines.
+    fn helper(peer: UnixStream, reply: Arc<Reply>) -> (Log, Raw, mpsc::UnboundedSender<serde_json::Value>) {
+        let log: Log = Arc::default();
+        let raw: Raw = Arc::default();
+        let raw_seen = raw.clone();
+        let (inject, mut injected) = mpsc::unbounded_channel::<serde_json::Value>();
+        let (read_half, mut write_half) = peer.into_split();
+        let (lines_tx, mut lines) = mpsc::unbounded_channel::<serde_json::Value>();
+        tokio::spawn(async move {
+            let mut r = BufReader::new(read_half);
+            while let Some(v) = read_from::<serde_json::Value, _>(&mut r).await {
+                if lines_tx.send(v).is_err() {
+                    break;
+                }
+            }
+        });
+        let seen = log.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some(req) = lines.recv() => {
+                        let method = req["method"].as_str().unwrap().to_string();
+                        seen.lock().unwrap().push((method.clone(), req["params"].clone()));
+                        raw_seen.lock().unwrap().push(req.clone());
+                        // The closure also sees the request id (`__id`) so a script can answer by id.
+                        let mut params = req["params"].clone();
+                        params["__id"] = req["id"].clone();
+                        if let Some(result) = reply(&method, &params) {
+                            // `{"__error": "<code>"}` stands for the helper refusing with that code.
+                            let answer = match result["__error"].as_str() {
+                                Some(code) => json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32000,"message":code}}),
+                                None => json!({"jsonrpc":"2.0","id":req["id"],"result":result}),
+                            };
+                            if write_half.write_all(format!("{answer}\n").as_bytes()).await.is_err() { break }
+                        }
+                    }
+                    Some(v) = injected.recv() => {
+                        if write_half.write_all(format!("{v}\n").as_bytes()).await.is_err() { break }
+                    }
+                    else => break,
+                }
+            }
+        });
+        (log, raw, inject)
+    }
+
+    type Script = dyn Fn(usize, &DecisionRequest) -> Result<Proposal, DecisionError> + Send + Sync;
+    struct FakeDecider {
+        script: Box<Script>,
+        calls: AtomicUsize,
+        goals: StdMutex<Vec<String>>,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+        block: bool,
+    }
+    impl Decider for FakeDecider {
+        fn decide<'a>(&'a self, _c: &'a DecisionConfig, request: DecisionRequest, mut cancel: watch::Receiver<bool>)
+            -> BoxFut<'a, Result<Decision, DecisionError>> {
+            Box::pin(async move {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                self.goals.lock().unwrap().push(request.goal.clone());
+                if self.block {
+                    let _ = cancel.wait_for(|c| *c).await;
+                    self.cancelled.store(true, Ordering::SeqCst);
+                    return Err(DecisionError::Cancelled);
+                }
+                (self.script)(n, &request).map(|proposal| Decision { proposal, usage: Default::default() })
+            })
+        }
+    }
+    fn view_of(r: &DecisionRequest) -> u64 {
+        r.observation.view
+    }
+    fn decider(script: impl Fn(usize, &DecisionRequest) -> Result<Proposal, DecisionError> + Send + Sync + 'static, block: bool) -> Arc<FakeDecider> {
+        Arc::new(FakeDecider { script: Box::new(script), calls: 0.into(), goals: Default::default(), cancelled: Default::default(), block })
+    }
+    fn click_then_finish(n: usize, r: &DecisionRequest) -> Result<Proposal, DecisionError> {
+        let view = view_of(r);
+        Ok(if n == 0 { click(view, "e1") } else { finish(view) })
+    }
+
+    struct App {
+        r: BufReader<UnixStream>,
+        session: String,
+        seq: u64,
+        seen: VecDeque<serde_json::Value>,
+        /// Every line the host wrote to the app (for the C3 transcript fixture).
+        lines: Vec<serde_json::Value>,
+    }
+    impl App {
+        async fn send(&mut self, op: &str, extra: serde_json::Value) -> u64 {
+            let seq = self.seq;
+            self.seq += 1;
+            let mut v = json!({"version":1,"op":op,"session":self.session,"seq":seq});
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            self.r.get_mut().write_all(format!("{v}\n").as_bytes()).await.unwrap();
+            seq
+        }
+        async fn next(&mut self) -> serde_json::Value {
+            if let Some(v) = self.seen.pop_front() {
+                return v;
+            }
+            let v = timeout(Duration::from_secs(3), read_from::<serde_json::Value, _>(&mut self.r))
+                .await
+                .expect("app read timed out")
+                .expect("app channel closed");
+            self.lines.push(v.clone());
+            v
+        }
+        /// Read until `pred`, returning everything read (the match last).
+        async fn until(&mut self, pred: impl Fn(&serde_json::Value) -> bool) -> Vec<serde_json::Value> {
+            let mut all = Vec::new();
+            loop {
+                let v = self.next().await;
+                let done = pred(&v);
+                all.push(v);
+                if done {
+                    return all;
+                }
+            }
+        }
+        /// Read through the end of a goal: `phase: ready`, then the final shelf the host sends
+        /// after it (ready first, or the app's `ready` would clear that sentence on arrival).
+        async fn goal_over(&mut self) -> Vec<serde_json::Value> {
+            let mut all = self.until(|v| v["phase"] == "ready").await;
+            if let Some(v) = self.seen.pop_front() {
+                if v["event"] == "shelf" { all.push(v) } else { self.seen.push_front(v) }
+                return all;
+            }
+            if let Ok(Some(v)) = timeout(Duration::from_millis(300), read_from::<serde_json::Value, _>(&mut self.r)).await {
+                self.lines.push(v.clone());
+                if v["event"] == "shelf" { all.push(v) } else { self.seen.push_front(v) }
+            }
+            all
+        }
+        async fn event(&mut self, name: &str) -> serde_json::Value {
+            self.until(|v| v["event"] == name).await.pop().unwrap()
+        }
+        async fn quiet(&mut self) -> Vec<serde_json::Value> {
+            let mut out = Vec::new();
+            while let Ok(Some(v)) = timeout(Duration::from_millis(200), read_from::<serde_json::Value, _>(&mut self.r)).await {
+                self.lines.push(v.clone());
+                out.push(v);
+            }
+            out
+        }
+    }
+
+    struct Rig {
+        app: App,
+        log: Log,
+        raw: Raw,
+        inject: mpsc::UnboundedSender<serde_json::Value>,
+        task: tokio::task::JoinHandle<Option<()>>,
+        core: session::Shared,
+        decider: Arc<FakeDecider>,
+        /// Live switch for `supervised`, read by the capability closure.
+        supervised: Arc<std::sync::atomic::AtomicBool>,
+        consent_reply: serde_json::Value,
+    }
+    impl Rig {
+        fn count(&self, method: &str) -> usize {
+            self.log.lock().unwrap().iter().filter(|(m, _)| m == method).count()
+        }
+        fn methods(&self) -> Vec<String> {
+            self.log.lock().unwrap().iter().map(|(m, _)| m.clone()).collect()
+        }
+        fn helper_says(&self, v: serde_json::Value) {
+            self.inject.send(v).unwrap();
+        }
+    }
+
+    async fn rig(decider: Arc<FakeDecider>, level: Level, supervised: bool, reply: Arc<Reply>, prep: impl FnOnce(&Preview)) -> Rig {
+        rig_voice(decider, level, supervised, reply, prep, "off", false).await
+    }
+    async fn rig_voice(decider: Arc<FakeDecider>, level: Level, supervised: bool, reply: Arc<Reply>, prep: impl FnOnce(&Preview), voice: &str, voice_local: bool) -> Rig {
+        let supervised_flag = Arc::new(std::sync::atomic::AtomicBool::new(supervised));
+        let flag = supervised_flag.clone();
+        let (server, app) = UnixStream::pair().unwrap();
+        let (control, peer) = UnixStream::pair().unwrap();
+        let (log, raw, inject) = helper(peer, reply);
+        let mut preview = Preview::new().unwrap();
+        let d = decider.clone();
+        preview.deps = Deps {
+            decider: d,
+            caps: Arc::new(move || Capabilities { decide: true, supervised: flag.load(Ordering::SeqCst), voice_cloud: true, voice_local, ..Default::default() }),
+            profile: Arc::new(move |_| Some((DecisionConfig { base_url: "http://x".into(), route: Route::ChatCompletions, model: "m".into(), key_name: None }, level))),
+            mint: Arc::new(|route| Box::pin(async move {
+                if route == "openai" || route == "gemini" {
+                    Ok(crate::apex_driver::voice_token::Minted { token: "ek_test_token".into(), expires_at: 1_800_000_000, model: "gpt-4o-transcribe".into() })
+                } else { Err("unavailable") }
+            })),
+        };
+        prep(&preview);
+        let core = preview.core.clone();
+        let task = tokio::spawn(run(BufReader::new(server), BufReader::new(control), preview));
+        let mut app = App { r: BufReader::new(app), session: String::new(), seq: 1, seen: VecDeque::new(), lines: Vec::new() };
+        let first = app.next().await;
+        assert_eq!(first["state"], "reserved");
+        assert!(first.get("seq").is_none());
+        app.session = first["session"].as_str().unwrap().to_string();
+        app.send("consent", json!({"profile":"p","voice":voice})).await;
+        let ready = app.next().await;
+        assert_eq!((ready["state"].clone(), ready["seq"].clone()), (json!("ready"), json!(1)));
+        Rig { app, log, raw, inject, task, core, decider, supervised: supervised_flag, consent_reply: ready }
+    }
+    fn default() -> Arc<Reply> {
+        Arc::new(default_reply)
+    }
+    fn is_confirm(v: &serde_json::Value) -> bool {
+        v["event"] == "confirm"
+    }
+    async fn goal(app: &mut App, text: &str) {
+        app.send("goal", json!({"text":text,"source":"typed"})).await;
+        assert_eq!(app.next().await["state"], "ready");
+    }
+
+    #[tokio::test]
+    async fn supervised_click_needs_the_helpers_approval_then_one_act_then_finishes() {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "press the blue adapter").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        assert_eq!(confirm["message"]["spans"][0]["text"], "Click “Blue adapter”?");
+        assert_eq!(confirm["message"]["cue"], "⌘↵ · Esc");
+        // Nothing may have been acted before the helper reports approval.
+        assert_eq!(r.count("driver/act"), 0);
+        assert_eq!(r.count("driver/observe"), 1);
+        let action = confirm["action_id"].clone();
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":action,"approved":true}}));
+        let cleared = r.app.event("confirm_cleared").await;
+        assert_eq!(cleared["outcome"], "approved");
+        let done = r.app.until(|v| v["message"]["spans"][0]["text"] == "All done").await;
+        assert!(done.iter().any(|v| v["phase"] == "acting"));
+        let methods = r.methods();
+        let log = r.log.lock().unwrap();
+        let open = log.iter().position(|(m, p)| m == "driver/fence" && p["open"] == true).unwrap();
+        let pos = |m: &str| methods.iter().position(|x| x == m).unwrap();
+        assert!(pos("driver/cue") < open && open < pos("driver/act"));
+        let act = log.iter().find(|(m, _)| m == "driver/act").unwrap().1.clone();
+        assert_eq!(act["binding"]["owner"]["kind"], "driver_session");
+        assert_eq!(act["binding"]["owner"]["session"], r.app.session);
+        assert_eq!(act["binding"]["action_id"], action);
+        // The fence that opened for this act names the same generation and intent as the binding.
+        let fence = &log[open].1;
+        assert_eq!(fence["planning_generation"], act["binding"]["planning_generation"]);
+        assert_eq!(fence["intent_revision"], act["binding"]["intent_revision"]);
+        assert_eq!(act["proposal"], json!({"verb":"click","view":act["binding"]["view"],"ref":"e1"}));
+        drop(log);
+        assert_eq!(r.core.lock().unwrap().effects, 1);
+        // `ready` arrived just before "All done", so the app keeps the sentence.
+        assert_eq!(done.iter().rev().nth(1).map(|v| v["phase"].clone()), Some(json!("ready")), "{done:?}");
+    }
+
+    #[tokio::test]
+    async fn onset_closes_the_fence_first_and_a_late_confirmation_is_ignored() {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "press it").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        let before = r.methods().len();
+        r.app.send("onset", json!({"epoch":1,"utterance":1})).await;
+        let seen = r.app.until(|v| v["phase"] == "listening").await;
+        assert_eq!(seen[0]["state"], "ready");
+        assert!(seen.iter().any(|v| v["event"] == "confirm_cleared" && v["outcome"] == "invalidated"));
+        // The very next thing the helper heard was the closing fence, then cue off.
+        sleep(Duration::from_millis(100)).await;
+        let log = r.log.lock().unwrap().clone();
+        assert_eq!(log[before].0, "driver/fence");
+        assert_eq!(log[before].1["open"], false);
+        assert!(log.iter().skip(before).any(|(m, p)| m == "driver/cue" && p["pending"] == false));
+        drop(log);
+        // A confirmation that arrives after the onset must not dispatch anything.
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        sleep(Duration::from_millis(200)).await;
+        let methods = r.methods();
+        assert!(!methods.iter().any(|m| m == "driver/act"));
+        assert!(!r.log.lock().unwrap().iter().any(|(m, p)| m == "driver/fence" && p["open"] == true));
+        assert!(r.app.quiet().await.iter().all(|v| v["event"] != "confirm_cleared"));
+    }
+
+    #[tokio::test]
+    async fn a_speech_goal_never_approves_and_replaces_the_pending_cue() {
+        let mut r = rig(decider(|n, r| { let v = view_of(r); Ok(if n == 0 { click(v, "e1") } else { finish(v) }) }, false), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "press it").await;
+        r.app.until(is_confirm).await;
+        r.app.send("goal", json!({"text":"yes approve it, go ahead","source":"speech","epoch":1,"utterance":3})).await;
+        let seen = r.app.until(|v| v["message"]["spans"][0]["text"] == "All done").await;
+        assert!(seen.iter().any(|v| v["event"] == "confirm_cleared" && v["outcome"] == "invalidated"));
+        assert_eq!(r.count("driver/act"), 0);
+        assert!(!r.log.lock().unwrap().iter().any(|(m, p)| m == "driver/fence" && p["open"] == true));
+        assert_eq!(r.core.lock().unwrap().effects, 0);
+    }
+
+    #[tokio::test]
+    async fn a_receipt_for_another_action_stops_the_loop() {
+        let reply: Arc<Reply> = Arc::new(|m, p| {
+            if m == "driver/act" {
+                return Some(json!({"action_id":"00000000000000000000000000000000","view":p["binding"]["view"],
+                    "status":"verified","effects":1,"detail":"selection_changed","next_view":null}));
+            }
+            default_reply(m, p)
+        });
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        goal(&mut r.app, "press it").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        r.app.goal_over().await;
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(r.count("driver/act"), 1);
+        assert_eq!(r.count("driver/observe"), 1, "no next observation after a foreign receipt");
+        assert_eq!(r.core.lock().unwrap().effects, 0);
+    }
+
+    #[tokio::test]
+    async fn declining_with_escape_acts_on_nothing() {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "press it").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":false}}));
+        let seen = r.app.goal_over().await;
+        assert!(seen.iter().any(|v| v["event"] == "confirm_cleared" && v["outcome"] == "declined"));
+        assert_eq!(r.count("driver/act"), 0);
+    }
+
+    #[tokio::test]
+    async fn stop_during_inference_cancels_the_model_and_ends_the_helper() {
+        let d = decider(|_, _| unreachable!(), true);
+        let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "press it").await;
+        r.app.until(|v| v["phase"] == "thinking").await;
+        timeout(Duration::from_secs(2), async { while d.calls.load(Ordering::SeqCst) == 0 { sleep(Duration::from_millis(10)).await } }).await.unwrap();
+        let seq = r.app.send("stop", json!({})).await;
+        let ended = r.app.next().await;
+        assert_eq!((ended["state"].clone(), ended["seq"].clone()), (json!("ended"), json!(seq)));
+        let methods = r.methods();
+        assert!(timeout(Duration::from_secs(2), r.task).await.unwrap().unwrap().is_some());
+        assert!(methods.iter().any(|m| m == "driver/stop"));
+        assert!(!methods.iter().any(|m| m == "driver/act"));
+    }
+
+    #[tokio::test]
+    async fn takeover_holds_and_continue_observes_afresh() {
+        let always_click = |_: usize, r: &DecisionRequest| Ok(click(view_of(r), "e1"));
+        let mut r = rig(decider(always_click, false), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "press it").await;
+        r.app.until(is_confirm).await;
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/takeover","params":{"session":r.app.session,"reason":"pointer"}}));
+        let seen = r.app.until(|v| v["phase"] == "held").await;
+        assert!(seen.iter().any(|v| v["event"] == "confirm_cleared" && v["outcome"] == "invalidated"));
+        assert!(seen.iter().any(|v| v["event"] == "takeover" && v["reason"] == "pointer"));
+        let observes = r.count("driver/observe");
+        r.app.send("continue", json!({})).await;
+        assert_eq!(r.app.next().await["state"], "ready");
+        r.app.until(is_confirm).await;
+        assert_eq!(r.count("driver/observe"), observes + 1);
+        assert_eq!(r.count("driver/act"), 0);
+    }
+
+    /// Review finding (Negron #5): once a goal has ended (finished or declined), `continue`
+    /// must not start it again. Only takeover/held keeps a goal resumable (test above).
+    #[tokio::test]
+    async fn continue_does_not_restart_a_finished_or_declined_goal() {
+        let finish_now = |_: usize, r: &DecisionRequest| Ok(finish(view_of(r)));
+        let always_click = |_: usize, r: &DecisionRequest| Ok(click(view_of(r), "e1"));
+        for declined in [false, true] {
+            let d = if declined { decider(always_click, false) } else { decider(finish_now, false) };
+            let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+            goal(&mut r.app, "press it").await;
+            if declined {
+                let confirm = r.app.until(is_confirm).await.pop().unwrap();
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":false}}));
+            }
+            r.app.goal_over().await;
+            let (observes, calls) = (r.count("driver/observe"), r.decider.calls.load(Ordering::SeqCst));
+            r.app.send("continue", json!({})).await;
+            assert_eq!(r.app.next().await["state"], "ready");
+            // No goal left, so `continue` only reports `ready` (no sentence follows).
+            r.app.until(|v| v["phase"] == "ready").await;
+            let late = r.app.quiet().await;
+            assert!(!late.iter().any(|v| v["event"] == "confirm" || v["phase"] == "thinking"), "declined={declined}: {late:?}");
+            assert_eq!((r.count("driver/observe"), r.decider.calls.load(Ordering::SeqCst)), (observes, calls), "declined={declined}");
+            assert_eq!(r.count("driver/act"), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_budget_ends_the_session_before_asking() {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |p| p.core.lock().unwrap().effects = 20).await;
+        goal(&mut r.app, "press it").await;
+        let seen = r.app.until(|v| v["event"] == "ended").await;
+        assert_eq!(seen.last().unwrap()["reason"], "finished");
+        assert_eq!(r.count("driver/cue"), 0);
+        assert!(timeout(Duration::from_secs(2), r.task).await.unwrap().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn preview_level_only_points_and_never_cues() {
+        let d = decider(|n, r| { let v = view_of(r); Ok(if n == 0 { click(v, "e1") } else { point(v, "e1") }) }, false);
+        let mut r = rig(d, Level::Preview, true, default(), |_| {}).await;
+        goal(&mut r.app, "press it").await;
+        let seen = r.app.goal_over().await;
+        assert!(seen.iter().any(|v| v["message"]["spans"][0]["text"].as_str().is_some_and(|t| t.contains("supervised"))));
+        assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
+        goal(&mut r.app, "show me").await;
+        let seen = r.app.goal_over().await;
+        assert!(seen.iter().any(|v| v["message"]["spans"][0]["text"] == "Pointing at “Blue adapter”"));
+    }
+
+    #[tokio::test]
+    async fn typed_text_stays_in_the_host_and_is_resolved_locally() {
+        let d = decider(|n, r| { let v = view_of(r); Ok(if n == 0 { replace_field(v, "e2", "v1") } else { finish(v) }) }, false);
+        let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "Type \"secret words\" into the note").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        assert_eq!(d.goals.lock().unwrap()[0], "Type v1 into the note");
+        assert!(!confirm.to_string().contains("secret"));
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        let seen = r.app.goal_over().await;
+        assert!(!seen.iter().any(|v| v.to_string().contains("secret")));
+        let log = r.log.lock().unwrap();
+        let act = log.iter().find(|(m, _)| m == "driver/act").unwrap().1.clone();
+        assert_eq!(act["value"], "secret words");
+        assert_eq!(act["proposal"]["value"], "v1");
+    }
+
+    #[tokio::test]
+    async fn pr1_flows_still_answer_with_seq_and_unknown_ops_end_the_session() {
+        let mut r = rig(decider(click_then_finish, false), Level::Preview, false, default(), |_| {}).await;
+        for (op, state) in [("pause", "paused"), ("mute", "paused"), ("resume", "ready"), ("unmute", "ready")] {
+            let seq = r.app.send(op, json!({})).await;
+            let mut v = r.app.next().await;
+            while v["event"].is_string() { v = r.app.next().await; }
+            assert_eq!((v["state"].clone(), v["seq"].clone()), (json!(state), json!(seq)), "{op}");
+        }
+        r.app.send("approve", json!({})).await;
+        assert!(timeout(Duration::from_secs(2), r.task).await.unwrap().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn dial_is_forwarded_and_refused_while_a_cue_is_pending() {
+        let reply: Arc<Reply> = Arc::new(|m, p| if m == "driver/dial" { Some(json!({"value":0.4,"min":0,"max":1})) } else { default_reply(m, p) });
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
+        let v = r.app.next().await;
+        // The reply keeps the session's state so the app's reply decoder accepts it.
+        assert_eq!((v["state"].clone(), v["max"].clone(), v["seq"].clone()), (json!("ready"), json!(1), json!(2)));
+        goal(&mut r.app, "press it").await;
+        r.app.until(is_confirm).await;
+        r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"set","value":0.5})).await;
+        let v = r.app.next().await;
+        assert_eq!((v["state"].clone(), v["refused"].clone()), (json!("ready"), json!("not_allowed")));
+        assert_eq!(r.count("driver/dial"), 1);
+    }
+
+    /// Review finding (Negron #1): a dial writes the target app's control, so `begin`/`set`
+    /// need `supervised`, read at the moment of the call. `end`/`revert` still reach the
+    /// helper so an open dial can close or restore the original value after the switch is pulled.
+    #[tokio::test]
+    async fn dial_writes_need_supervised_but_end_and_revert_still_pass() {
+        let reply: Arc<Reply> = Arc::new(|m, p| if m == "driver/dial" { Some(json!({"value":0.4,"min":0,"max":1})) } else { default_reply(m, p) });
+        // Preview-only session: decide on, supervised off.
+        let mut r = rig(decider(click_then_finish, false), Level::Preview, false, reply.clone(), |_| {}).await;
+        for (op, args) in [("begin", json!({"view":1,"ref":"e1","dial_op":"begin"})), ("set", json!({"view":1,"ref":"e1","dial_op":"set","value":0.5}))] {
+            r.app.send("dial", args).await;
+            let v = r.app.next().await;
+            assert_eq!((v["state"].clone(), v["refused"].clone()), (json!("ready"), json!("not_allowed")), "{op}");
+        }
+        assert_eq!(r.count("driver/dial"), 0);
+        // Supervised session: the switch is pulled mid-drag.
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
+        assert_eq!(r.app.next().await["max"], json!(1));
+        r.supervised.store(false, Ordering::SeqCst);
+        r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"set","value":0.5})).await;
+        assert_eq!(r.app.next().await["refused"], json!("not_allowed"));
+        for op in ["revert", "end"] {
+            r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":op})).await;
+            let v = r.app.next().await;
+            assert!(v.get("refused").is_none(), "{op}: {v}");
+        }
+        let ops: Vec<String> = r.log.lock().unwrap().iter()
+            .filter(|(m, _)| m == "driver/dial")
+            .map(|(_, p)| p["op"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(ops, ["begin", "revert", "end"]);
+    }
+
+    #[tokio::test]
+    async fn island_rects_go_to_the_helper_as_a_rects_only_fence_update() {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
+        r.app.send("island_rects", json!({"rects":[[10,20,300,40]]})).await;
+        assert_eq!(r.app.next().await["state"], "ready");
+        for _ in 0..50 {
+            if r.count("driver/fence") > 0 { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let log = r.log.lock().unwrap();
+        let fence = log.iter().find(|(m, _)| m == "driver/fence").unwrap().1.clone();
+        // No open/generation: it must not close a fence or void an approval.
+        assert_eq!(fence["island_rects"], json!([[10,20,300,40]]));
+        assert!(fence.get("open").is_none() && fence.get("planning_generation").is_none());
+    }
+
+    /// Every line shape the host sends the app, across the main flows. The Swift app's
+    /// `C3TranscriptTests` decodes this same file, so a wire change on either side fails a test.
+    /// Regenerate with `APEX_WRITE_FIXTURES=1 cargo test -p apex-host --lib --features apexdriver-preview c3_transcript`.
+    #[tokio::test]
+    async fn c3_transcript_matches_the_committed_fixture_the_app_decodes() {
+        const FIXTURE: &str = include_str!("../../../../docs/apexdriver/fixtures/c3-host-lines.jsonl");
+        fn normalise(v: &mut serde_json::Value, session: &str) {
+            match v {
+                serde_json::Value::String(s) if s == session => *s = "a".repeat(64),
+                serde_json::Value::Object(map) => {
+                    for (k, x) in map.iter_mut() {
+                        if k == "action_id" { *x = json!("b".repeat(32)); } else { normalise(x, session); }
+                    }
+                }
+                serde_json::Value::Array(a) => a.iter_mut().for_each(|x| normalise(x, session)),
+                _ => {}
+            }
+        }
+        let mut all: Vec<String> = Vec::new();
+        let mut collect = |app: App| {
+            for mut v in app.lines {
+                normalise(&mut v, &app.session);
+                all.push(v.to_string());
+            }
+        };
+        // 1. Supervised click → approve → finish, with dial, rects, pause/resume, mute, stop.
+        let reply: Arc<Reply> = Arc::new(|m, p| if m == "driver/dial" { Some(json!({"value":0.4,"min":0,"max":1})) } else { default_reply(m, p) });
+        let mut r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}, "cloud", false).await;
+        r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
+        r.app.next().await;
+        r.app.send("island_rects", json!({"rects":[[10,20,300,40]]})).await;
+        r.app.next().await;
+        r.app.send("voice_token", json!({"route":"openai"})).await;
+        let minted = r.app.next().await;
+        assert_eq!((minted["state"].clone(), minted["token"].clone(), minted["model"].clone()), (json!("ready"), json!("ek_test_token"), json!("gpt-4o-transcribe")));
+        goal(&mut r.app, "press the blue adapter").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"set","value":0.5})).await;
+        r.app.next().await;
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        r.app.goal_over().await;
+        for op in ["pause", "resume", "mute", "unmute", "stop"] {
+            r.app.send(op, json!({})).await;
+            r.app.until(|v| v["state"].is_string()).await;
+        }
+        collect(std::mem::replace(&mut r.app, App { r: BufReader::new(UnixStream::pair().unwrap().0), session: String::new(), seq: 0, seen: VecDeque::new(), lines: Vec::new() }));
+        // 2. Takeover → held, then declined with Esc.
+        let always_click = |_: usize, r: &DecisionRequest| Ok(click(view_of(r), "e1"));
+        let mut r = rig(decider(always_click, false), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "press it").await;
+        r.app.until(is_confirm).await;
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/takeover","params":{"session":r.app.session,"reason":"pointer"}}));
+        r.app.until(|v| v["phase"] == "held").await;
+        r.app.send("continue", json!({})).await;
+        r.app.next().await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":false}}));
+        r.app.goal_over().await;
+        collect(std::mem::replace(&mut r.app, App { r: BufReader::new(UnixStream::pair().unwrap().0), session: String::new(), seq: 0, seen: VecDeque::new(), lines: Vec::new() }));
+        // 3. Preview level: point, then ask.
+        for pick in 0..2 {
+            let script = move |_: usize, r: &DecisionRequest| Ok(if pick == 0 { point(view_of(r), "e1") } else {
+                prop(view_of(r), Verb::Ask { reason: crate::apex_driver::decision::AskReason::AmbiguousTarget, candidates: vec![] })
+            });
+            let mut r = rig(decider(script, false), Level::Preview, false, default(), |_| {}).await;
+            goal(&mut r.app, "show me the blue adapter").await;
+            r.app.goal_over().await;
+            collect(std::mem::replace(&mut r.app, App { r: BufReader::new(UnixStream::pair().unwrap().0), session: String::new(), seq: 0, seen: VecDeque::new(), lines: Vec::new() }));
+        }
+        // 4. By Feel: inspecting a slider hands the person a draggable word.
+        let reply = slider_helper("Warmth", || Some(json!({"value":0.4,"min":0,"max":1})));
+        let mut r = rig(decider(inspect_then_finish("e3"), false), Level::Supervised, true, reply, |_| {}).await;
+        goal(&mut r.app, "make it a little warmer").await;
+        r.app.goal_over().await;
+        collect(std::mem::replace(&mut r.app, App { r: BufReader::new(UnixStream::pair().unwrap().0), session: String::new(), seq: 0, seen: VecDeque::new(), lines: Vec::new() }));
+        all.sort();
+        all.dedup();
+        let produced = all.join("\n") + "\n";
+        if std::env::var_os("APEX_WRITE_FIXTURES").is_some() {
+            std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/apexdriver/fixtures/c3-host-lines.jsonl"), &produced).unwrap();
+        }
+        assert_eq!(FIXTURE, produced, "C3 transcript drifted: regenerate with APEX_WRITE_FIXTURES=1");
+    }
+
+    /// The one flow both C2 fixtures describe: target at consent, a dial, the Island rects, a goal, the
+    /// cue, the helper's approval, one act, the next observation, and Stop.
+    async fn c2_flow(reply: Arc<Reply>, confirmed: Option<serde_json::Value>) -> (Vec<serde_json::Value>, String) {
+        let script = |n: usize, r: &DecisionRequest| Ok(match n { 0 => click(view_of(r), "e1"), 1 => finish(view_of(r)), _ => inspect(view_of(r), "e1") });
+        let mut r = rig_voice(decider(script, false), Level::Supervised, true, reply, |_| {}, "cloud", false).await;
+        r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
+        r.app.next().await;
+        r.app.send("island_rects", json!({"rects":[[10,20,300,40]]})).await;
+        r.app.next().await;
+        goal(&mut r.app, "press the blue adapter").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        let note = confirmed.unwrap_or_else(|| json!({"jsonrpc":"2.0","method":"driver/confirmed",
+            "params":{"session":"a".repeat(64),"action_id":"b".repeat(32),"approved":true}}));
+        // The helper's own notification line, with the placeholder session and action filled in.
+        let note = note.to_string()
+            .replace(&"a".repeat(64), &r.app.session)
+            .replace(&"b".repeat(32), confirm["action_id"].as_str().unwrap());
+        r.helper_says(serde_json::from_str(&note).unwrap());
+        let done = r.app.until(|v| v["message"]["spans"][0]["text"] == "All done").await;
+        assert!(done.iter().any(|v| v["phase"] == "acting"));
+        assert_eq!(done.iter().rev().nth(1).map(|v| v["phase"].clone()), Some(json!("ready")), "{done:?}");
+        // By Feel: a second goal whose model asks to `inspect` makes the host send a read-only probe
+        // (C2 `driver/dial` op `probe`) and answer the app with the adjustable word.
+        goal(&mut r.app, "make it a little warmer").await;
+        let seen = r.app.goal_over().await;
+        let span = adjust_span(&seen).unwrap_or_else(|| panic!("no adjustable word: {seen:?}"));
+        assert!(span["adjust"]["value"].is_number() && span["adjust"]["min"].as_f64() == Some(0.0) && span["adjust"]["max"].as_f64() == Some(1.0), "{span}");
+        r.app.send("stop", json!({})).await;
+        r.app.until(|v| v["state"] == "ended").await;
+        for _ in 0..100 {
+            if r.count("driver/stop") > 0 { break; }
+            sleep(Duration::from_millis(20)).await;
+        }
+        let action = confirm["action_id"].as_str().unwrap().to_string();
+        let session = r.app.session.clone();
+        let raw = r.raw.lock().unwrap().clone();
+        (raw.into_iter().map(|mut v| { normalise_c2(&mut v, &session, &action); v }).collect(), session)
+    }
+
+    fn normalise_c2(v: &mut serde_json::Value, session: &str, action: &str) {
+        match v {
+            serde_json::Value::String(s) if s == session => *s = "a".repeat(64),
+            serde_json::Value::String(s) if s == action => *s = "b".repeat(32),
+            serde_json::Value::Object(map) => map.values_mut().for_each(|x| normalise_c2(x, session, action)),
+            serde_json::Value::Array(a) => a.iter_mut().for_each(|x| normalise_c2(x, session, action)),
+            _ => {}
+        }
+    }
+
+    /// Host → helper (C2). The Swift `LiveSession` replays exactly these lines in
+    /// `LiveSessionTests.testHostRequestFixtureIsAcceptedAndRepliesMatchTheCommittedLines`.
+    /// Regenerate with `APEX_WRITE_FIXTURES=1`.
+    #[tokio::test]
+    async fn c2_host_requests_match_the_committed_fixture_the_helper_replays() {
+        const FIXTURE: &str = include_str!("../../../../docs/apexdriver/fixtures/c2-host-requests.jsonl");
+        let reply: Arc<Reply> = Arc::new(|m, p| if m == "driver/dial" { Some(json!({"value":0.4,"min":0,"max":1})) } else { default_reply(m, p) });
+        let (lines, _) = c2_flow(reply, None).await;
+        let produced: String = lines.iter().map(|v| format!("{v}\n")).collect();
+        if std::env::var_os("APEX_WRITE_FIXTURES").is_some() {
+            std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/apexdriver/fixtures/c2-host-requests.jsonl"), &produced).unwrap();
+        }
+        assert_eq!(FIXTURE, produced, "C2 requests drifted: regenerate with APEX_WRITE_FIXTURES=1");
+    }
+
+    /// Helper → host (C2): the Swift `LiveSession`'s real replies and notification (c2-helper-lines.jsonl,
+    /// produced by `testHostRequestFixtureIsAcceptedAndRepliesMatchTheCommittedLines`) drive the host's
+    /// whole supervised flow. Every reply must parse with the host's own types (strict observation, receipt,
+    /// notification) or the flow could not reach "All done".
+    #[tokio::test]
+    async fn c2_helper_lines_drive_the_host_flow_to_the_end() {
+        const HELPER: &str = include_str!("../../../../docs/apexdriver/fixtures/c2-helper-lines.jsonl");
+        let mut results = std::collections::HashMap::new();
+        let mut notification = None;
+        for line in HELPER.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            match v["id"].as_u64() {
+                Some(id) => { results.insert(id, v["result"].clone()); }
+                None => notification = Some(v),
+            }
+        }
+        assert!(results.len() >= 9 && notification.is_some());
+        let results = Arc::new(results);
+        let reply: Arc<Reply> = Arc::new(move |_method, p| {
+            let mut result = results.get(&p["__id"].as_u64()?)?.clone();
+            // The fixture's receipt names the placeholder action; answer for the real one.
+            if let Some(action) = p["binding"]["action_id"].as_str() {
+                result = serde_json::from_str(&result.to_string().replace(&"b".repeat(32), action)).unwrap();
+            }
+            Some(result)
+        });
+        let (sent, _) = c2_flow(reply, notification).await;
+        // The scripted ids must line up with the fixture, or replies would have gone to the wrong calls.
+        assert_eq!(sent.len(), 13);
+        assert_eq!(sent.last().unwrap()["method"], "driver/stop");
+        // The By Feel probe is on the wire as a read-only dial, and nothing in it carries a value.
+        let probe = sent.iter().find(|v| v["method"] == "driver/dial" && v["params"]["op"] == "probe").expect("a probe request");
+        assert!(probe["params"].get("value").is_none());
+    }
+
+    /// What the Swift app sends (`C3AppLinesTests` asserts the app's encoder produces exactly these
+    /// lines): the host's parser and state machine must accept every one, in order.
+    #[test]
+    fn app_lines_are_accepted_by_the_host_state_machine() {
+        const LINES: &str = include_str!("../../../../docs/apexdriver/fixtures/c3-app-lines.jsonl");
+        let mut preview = Preview::new().unwrap();
+        preview.session = "a".repeat(64);
+        let mut ops = Vec::new();
+        for line in LINES.lines() {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            if value.get("session").is_none() {
+                // An opening line: no session and no seq.
+                let opening: Opening = serde_json::from_str(line).expect("opening parses");
+                assert!(value.get("seq").is_none());
+                ops.push(opening.op);
+                continue;
+            }
+            let command: Command = serde_json::from_str(line).expect("command parses");
+            let op = command.op.clone();
+            assert!(preview.advance(command).is_some(), "host refused `{op}`: {line}");
+            ops.push(op);
+        }
+        assert_eq!(ops.first().map(String::as_str), Some("reserve"));
+        for op in ["goal", "onset", "continue", "dial", "island_rects", "pause", "mute", "text", "capability", "profiles"] {
+            assert!(ops.iter().any(|o| o == op), "fixture lacks `{op}`");
+        }
+    }
+
+    #[tokio::test]
+    async fn helper_ending_the_reservation_ends_the_app_session() {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/ended","params":{"session":r.app.session}}));
+        assert_eq!(r.app.event("ended").await["reason"], "revoked");
+        assert!(timeout(Duration::from_secs(2), r.task).await.unwrap().unwrap().is_some());
+        let _ = r.decider;
+    }
+
+    // ── review fixes ─────────────────────────────────────────────────────────
+
+    /// A cue that times out on the host must switch the helper's ⌘↵/Esc tap off.
+    #[tokio::test]
+    async fn an_expired_cue_switches_the_helpers_key_tap_off() {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |p| {
+            p.core.lock().unwrap().cue_window = Duration::from_millis(300);
+        }).await;
+        goal(&mut r.app, "press it").await;
+        let seen = r.app.until(|v| v["event"] == "confirm_cleared").await;
+        assert_eq!(seen.last().unwrap()["outcome"], "expired");
+        sleep(Duration::from_millis(100)).await;
+        let off = r.log.lock().unwrap().iter().filter(|(m, p)| m == "driver/cue" && p["pending"] == false).count();
+        assert_eq!(off, 1, "the helper was never told the cue is over");
+    }
+
+    /// The 600 s limit is one-shot: `ended{timeout}` is delivered and the session task returns.
+    #[tokio::test]
+    async fn the_session_deadline_ends_the_session_once() {
+        let (server, app) = UnixStream::pair().unwrap();
+        let (control, peer) = UnixStream::pair().unwrap();
+        let (_log, _raw, _inject) = helper(peer, default());
+        let mut preview = Preview::new().unwrap();
+        preview.total = Duration::from_millis(200);
+        let task = tokio::spawn(run(BufReader::new(server), BufReader::new(control), preview));
+        let mut app = BufReader::new(app);
+        let first = read_from::<serde_json::Value, _>(&mut app).await.unwrap();
+        assert_eq!(first["state"], "reserved");
+        let ended = timeout(Duration::from_secs(3), async {
+            loop {
+                let v = read_from::<serde_json::Value, _>(&mut app).await?;
+                if v["event"] == "ended" { return Some(v); }
+            }
+        }).await.expect("the deadline never delivered ended (spin)").expect("closed before ended");
+        assert_eq!(ended["reason"], "timeout");
+        assert!(timeout(Duration::from_secs(3), task).await.expect("task never returned").unwrap().is_some());
+    }
+
+    /// Voice routes need their protected capability at consent; a refused route runs with voice off.
+    #[tokio::test]
+    async fn consent_refuses_a_voice_route_whose_capability_is_off() {
+        // voice_local is off in the rig's capabilities.
+        let r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}, "local", false).await;
+        assert_eq!(r.consent_reply["refused"], "voice_unavailable");
+        assert_eq!(r.core.lock().unwrap().voice, "off");
+        let r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}, "local", true).await;
+        assert!(r.consent_reply.get("refused").is_none());
+        assert_eq!(r.core.lock().unwrap().voice, "local");
+        let r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}, "off", false).await;
+        assert!(r.consent_reply.get("refused").is_none());
+    }
+
+    /// A credential is minted only for a session that consented to the cloud route.
+    #[tokio::test]
+    async fn a_voice_token_is_minted_only_for_a_cloud_consent() {
+        let mut r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}, "local", true).await;
+        r.app.send("voice_token", json!({"route":"openai"})).await;
+        let v = r.app.next().await;
+        assert_eq!((v["state"].clone(), v["refused"].clone()), (json!("ready"), json!("unavailable")));
+        assert!(v.get("token").is_none());
+        let mut r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}, "cloud", false).await;
+        r.app.send("voice_token", json!({"route":"openai"})).await;
+        assert_eq!(r.app.next().await["token"], "ek_test_token");
+    }
+
+    /// Turning supervised off while a cue is pending voids the approval: no fence, no act.
+    #[tokio::test]
+    async fn a_capability_pulled_during_a_cue_voids_the_approval() {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "press it").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        r.supervised.store(false, std::sync::atomic::Ordering::SeqCst);
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        r.app.goal_over().await;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(r.count("driver/act"), 0);
+        assert!(!r.log.lock().unwrap().iter().any(|(m, p)| m == "driver/fence" && p["open"] == true));
+    }
+
+    /// A dial waiting on a slow helper must not stop the loop from fencing at onset.
+    #[tokio::test]
+    async fn a_pending_dial_does_not_block_the_onset_fence() {
+        let reply: Arc<Reply> = Arc::new(|m, p| if m == "driver/dial" { None } else { default_reply(m, p) });
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
+        sleep(Duration::from_millis(100)).await;
+        r.app.send("onset", json!({"epoch":1,"utterance":1})).await;
+        let seen = timeout(Duration::from_millis(1500), r.app.until(|v| v["phase"] == "listening")).await;
+        assert!(seen.is_ok(), "the loop was blocked behind the dial");
+    }
+
+    // ── By Feel: `inspect` on a slider makes the word draggable ─────────────────────────────
+    /// A window with one slider `e3`; `driver/dial` answers via `probe_reply`.
+    fn slider_helper(label: &'static str, probe_reply: impl Fn() -> Option<serde_json::Value> + Send + Sync + 'static) -> Arc<Reply> {
+        Arc::new(move |m, p| match m {
+            "driver/observe" => {
+                let mut o = observation(p["view"].as_u64().unwrap());
+                o["elements"].as_array_mut().unwrap().push(json!({"ref":"e3","role":"AXSlider","label":label,
+                    "enabled":true,"frame":[1,20,50,8],"value":null,"actions":[]}));
+                Some(o)
+            }
+            "driver/dial" => probe_reply(),
+            _ => default_reply(m, p),
+        })
+    }
+    fn inspect_then_finish(target: &'static str) -> impl Fn(usize, &DecisionRequest) -> Result<Proposal, DecisionError> {
+        move |n, r| Ok(if n == 0 { inspect(view_of(r), target) } else { finish(view_of(r)) })
+    }
+    fn adjust_span(lines: &[serde_json::Value]) -> Option<serde_json::Value> {
+        lines.iter().find_map(|v| v["message"]["spans"].as_array()?.iter().find(|s| s.get("adjust").is_some()).cloned())
+    }
+
+    /// An `inspect` of a slider asks the helper for a read-only probe, then hands the word to the person:
+    /// one shelf event with the dial position, the session back to `ready`, and no second model call.
+    #[tokio::test]
+    async fn inspecting_a_slider_makes_a_draggable_word_and_ends_the_goal() {
+        let reply = slider_helper("Warmth", || Some(json!({"value":0.4,"min":0,"max":1})));
+        let d = decider(inspect_then_finish("e3"), false);
+        let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+        goal(&mut r.app, "make it a little warmer").await;
+        let seen = r.app.goal_over().await;
+        let shelf = seen.iter().find(|v| v["event"] == "shelf").expect("a shelf event");
+        assert_eq!(shelf["message"], json!({"kind":"status","cue":null,"spans":[
+            {"text":"Warmth","adjust":{"ref":"e3","view":1,"value":0.4,"min":0.0,"max":1.0}},
+            {"text":" · drag to adjust"}]}));
+        // Negron: `ready` must come before the word, or the app's `ready` clears it on arrival.
+        assert!(seen.iter().position(|v| v["phase"] == "ready") < seen.iter().position(|v| v["event"] == "shelf"));
+        {
+            let log = r.log.lock().unwrap();
+            let probes: Vec<_> = log.iter().filter(|(m, _)| m == "driver/dial").collect();
+            assert_eq!(probes.len(), 1);
+            assert_eq!(probes[0].1["op"], "probe");
+            assert_eq!((probes[0].1["ref"].clone(), probes[0].1["view"].clone()), (json!("e3"), json!(1)));
+            assert!(probes[0].1.get("value").is_none(), "a probe carries no value to write");
+        }
+        // The model is not asked again, and nothing was cued, fenced open or acted.
+        sleep(Duration::from_millis(250)).await;
+        assert_eq!(d.calls.load(Ordering::SeqCst), 1);
+        assert_eq!((r.count("driver/observe"), r.count("driver/cue"), r.count("driver/act")), (1, 0, 0));
+        assert!(!r.log.lock().unwrap().iter().any(|(m, p)| m == "driver/fence" && p["open"] == true));
+        assert!(r.app.quiet().await.iter().all(|v| v["phase"] != "thinking"));
+        // The drag itself is the person's own `dial`, which still reaches the helper as before.
+        r.app.send("dial", json!({"view":1,"ref":"e3","dial_op":"begin"})).await;
+        assert_eq!(r.app.next().await["value"], 0.4);
+    }
+
+    /// A preview-only session (or supervised switched off) can still read the control, but must not
+    /// show a word whose drag the host would refuse: it says so in plain words and ends the goal.
+    #[tokio::test]
+    async fn without_supervised_an_adjustable_control_is_named_not_draggable() {
+        for (level, supervised) in [(Level::Preview, false), (Level::Supervised, false)] {
+            let reply = slider_helper("Warmth", || Some(json!({"value":0.4,"min":0,"max":1})));
+            let mut r = rig(decider(inspect_then_finish("e3"), false), level, supervised, reply, |_| {}).await;
+            goal(&mut r.app, "a little warmer").await;
+            let seen = r.app.goal_over().await;
+            assert!(adjust_span(&seen).is_none(), "{level:?}");
+            assert!(seen.iter().any(|v| v["message"]["spans"][0]["text"].as_str().is_some_and(|t| t.contains("needs supervised"))), "{level:?}: {seen:?}");
+            assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
+        }
+    }
+
+    /// No plain label (digits, quotes, too long, empty) ⇒ "this setting"; never the raw label.
+    #[tokio::test]
+    async fn an_unplain_slider_label_reads_as_this_setting() {
+        for label in ["Size 12", "", "Volume “loud”"] {
+            let reply = slider_helper(label, || Some(json!({"value":3,"min":0,"max":10})));
+            let mut r = rig(decider(inspect_then_finish("e3"), false), Level::Supervised, true, reply, |_| {}).await;
+            goal(&mut r.app, "a bit bigger").await;
+            let seen = r.app.goal_over().await;
+            let span = adjust_span(&seen).expect("an adjust span");
+            assert_eq!(span["text"], "this setting", "label {label:?}");
+            assert!(!seen.iter().any(|v| v.to_string().contains("Size")), "the raw label must not reach the app");
+        }
+    }
+
+    /// A refused (or malformed) probe is today's behaviour exactly: the loop carries on to the next decision.
+    #[tokio::test]
+    async fn a_refused_or_malformed_probe_changes_nothing_and_the_loop_continues() {
+        let refused: fn() -> Option<serde_json::Value> = || Some(json!({"__error":"not_allowed"}));
+        let backwards: fn() -> Option<serde_json::Value> = || Some(json!({"value":5,"min":1,"max":0}));
+        let outside: fn() -> Option<serde_json::Value> = || Some(json!({"value":9,"min":0,"max":1}));
+        let missing: fn() -> Option<serde_json::Value> = || Some(json!({"value":0.5}));
+        for (name, probe) in [("refused", refused), ("backwards", backwards), ("outside", outside), ("missing", missing)] {
+            let d = decider(inspect_then_finish("e3"), false);
+            let mut r = rig(d.clone(), Level::Supervised, true, slider_helper("Warmth", probe), |_| {}).await;
+            goal(&mut r.app, "a little warmer").await;
+            let seen = r.app.until(|v| v["message"]["spans"][0]["text"] == "All done").await;
+            assert!(adjust_span(&seen).is_none(), "{name}");
+            assert_eq!(d.calls.load(Ordering::SeqCst), 2, "{name}: the model is asked again");
+            assert_eq!((r.count("driver/dial"), r.count("driver/observe")), (1, 2), "{name}");
+        }
+    }
+
+    /// A ref the observation does not contain never reaches the helper.
+    #[tokio::test]
+    async fn inspecting_a_ref_that_is_not_on_screen_does_not_probe() {
+        let reply = slider_helper("Warmth", || Some(json!({"value":0.4,"min":0,"max":1})));
+        let d = decider(inspect_then_finish("e9"), false);
+        let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+        goal(&mut r.app, "a little warmer").await;
+        r.app.until(|v| v["message"]["spans"][0]["text"] == "All done").await;
+        assert_eq!((r.count("driver/dial"), d.calls.load(Ordering::SeqCst)), (0, 2));
+    }
+
+    /// A helper that never answers the probe must not hold Stop up: the session still ends at once.
+    #[tokio::test]
+    async fn stop_during_an_unanswered_probe_ends_promptly() {
+        let reply = slider_helper("Warmth", || None);
+        let mut r = rig(decider(inspect_then_finish("e3"), false), Level::Supervised, true, reply, |_| {}).await;
+        goal(&mut r.app, "a little warmer").await;
+        timeout(Duration::from_secs(2), async { while r.count("driver/dial") == 0 { sleep(Duration::from_millis(10)).await } }).await.unwrap();
+        let started = std::time::Instant::now();
+        let seq = r.app.send("stop", json!({})).await;
+        let ended = r.app.until(|v| v["state"] == "ended").await.pop().unwrap();
+        assert_eq!(ended["seq"], seq);
+        assert!(started.elapsed() < Duration::from_millis(1500), "Stop waited on the probe");
+        let methods = r.methods();
+        assert!(timeout(Duration::from_secs(2), r.task).await.unwrap().unwrap().is_some());
+        assert!(methods.iter().any(|m| m == "driver/stop"));
+        assert!(!methods.iter().any(|m| m == "driver/act"));
+    }
+
+    #[test]
+    fn the_profiles_reply_carries_the_protected_flags() {
+        let caps = Capabilities { decide: true, supervised: true, voice_local: false, voice_cloud: true };
+        let reply = crate::apex_driver::decision::profiles_reply(vec![json!({"id":"a","name":"m","level":"preview"})], &caps);
+        assert_eq!(reply["state"], "profiles");
+        assert_eq!(reply["capabilities"], json!({"decide":true,"supervised":true,"voice_local":false,"voice_cloud":true}));
+        assert_eq!(reply["profiles"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn profiles_resolve_only_when_recorded_as_preview_or_supervised() {
+        use crate::apex_driver::decision::{profile_id, resolve_profile, QualRecord};
+        let rec = |level: &str| QualRecord { provider_id: "KEY".into(), origin: "https://a.example".into(), route: "responses".into(), model: "m".into(), level: level.into(), base_url: "https://a.example/v1".into(), adapter_version: ADAPTER_VERSION, schema_version: SCHEMA_VERSION, verified_at: 0 };
+        let id = profile_id("KEY", "https://a.example", "responses", "m");
+        assert_eq!(id.len(), 32);
+        assert!(resolve_profile(&[rec("supervised")], &id).is_some_and(|(c, l)| l == Level::Supervised && c.key_name.as_deref() == Some("KEY")));
+        assert!(resolve_profile(&[rec("preview")], &id).is_some());
+        assert!(resolve_profile(&[rec("none")], &id).is_none());
+        assert!(resolve_profile(&[rec("preview")], &"0".repeat(32)).is_none());
+        assert!(resolve_profile(&[], &id).is_none());
+        // Qualified against another prompt/schema version ⇒ not qualified now.
+        let mut old = rec("supervised");
+        old.adapter_version += 1;
+        assert!(resolve_profile(&[old], &id).is_none());
+        // base_url must belong to the recorded origin that the id covers.
+        let mut moved = rec("supervised");
+        moved.base_url = "https://elsewhere.example/v1".into();
+        assert!(resolve_profile(&[moved], &id).is_none());
+    }
 }

@@ -1,0 +1,852 @@
+[
+ {
+  "name": "inspect_ref",
+  "input": "{\"verb\":\"inspect\",\"view\":1,\"ref\":\"e1\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "inspect_crop",
+  "input": "{\"verb\":\"inspect\",\"view\":1,\"crop\":[0,0,10,10]}",
+  "expect": "ok"
+ },
+ {
+  "name": "inspect_both",
+  "input": "{\"verb\":\"inspect\",\"view\":1,\"ref\":\"e1\",\"crop\":[0,0,10,10]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "inspect_neither",
+  "input": "{\"verb\":\"inspect\",\"view\":1}",
+  "expect": "missing_key"
+ },
+ {
+  "name": "inspect_crop_zero_w",
+  "input": "{\"verb\":\"inspect\",\"view\":1,\"crop\":[0,0,0,10]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "inspect_crop_len3",
+  "input": "{\"verb\":\"inspect\",\"view\":1,\"crop\":[0,0,10]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "point_ref",
+  "input": "{\"verb\":\"point\",\"view\":2,\"ref\":\"e3\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "point_at",
+  "input": "{\"verb\":\"point\",\"view\":2,\"at\":[5,6]}",
+  "expect": "ok"
+ },
+ {
+  "name": "point_at_neg",
+  "input": "{\"verb\":\"point\",\"view\":2,\"at\":[-5,6]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "point_at_float",
+  "input": "{\"verb\":\"point\",\"view\":2,\"at\":[5.0,6]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "click",
+  "input": "{\"verb\":\"click\",\"view\":3,\"ref\":\"e12\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "click_with_note",
+  "input": "{\"verb\":\"click\",\"view\":3,\"ref\":\"e12\",\"note\":\"Opening the row\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "click_codey_note_dropped",
+  "input": "{\"verb\":\"click\",\"view\":3,\"ref\":\"e12\",\"note\":\"Clicking at 12, 40\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "click_note_not_string",
+  "input": "{\"verb\":\"click\",\"view\":3,\"ref\":\"e12\",\"note\":5}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "click_note_empty",
+  "input": "{\"verb\":\"click\",\"view\":3,\"ref\":\"e12\",\"note\":\"\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "click_note_newline",
+  "input": "{\"verb\":\"click\",\"view\":3,\"ref\":\"e12\",\"note\":\"a\\nb\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "click_note_too_long",
+  "input": "{\"verb\":\"click\",\"view\":3,\"ref\":\"e12\",\"note\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "click_ref_leading_zero",
+  "input": "{\"verb\":\"click\",\"view\":3,\"ref\":\"e01\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "click_ref_too_big",
+  "input": "{\"verb\":\"click\",\"view\":3,\"ref\":\"e10000\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "click_missing_ref",
+  "input": "{\"verb\":\"click\",\"view\":3}",
+  "expect": "missing_key"
+ },
+ {
+  "name": "click_missing_view",
+  "input": "{\"verb\":\"click\",\"ref\":\"e1\"}",
+  "expect": "missing_key"
+ },
+ {
+  "name": "click_view_zero",
+  "input": "{\"verb\":\"click\",\"view\":0,\"ref\":\"e1\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "click_view_float",
+  "input": "{\"verb\":\"click\",\"view\":1.5,\"ref\":\"e1\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "click_view_negative",
+  "input": "{\"verb\":\"click\",\"view\":-1,\"ref\":\"e1\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "click_view_bool",
+  "input": "{\"verb\":\"click\",\"view\":true,\"ref\":\"e1\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "click_view_string",
+  "input": "{\"verb\":\"click\",\"view\":\"1\",\"ref\":\"e1\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "click_unknown_key",
+  "input": "{\"verb\":\"click\",\"view\":1,\"ref\":\"e1\",\"x\":4}",
+  "expect": "unknown_key"
+ },
+ {
+  "name": "click_coordinates_key",
+  "input": "{\"verb\":\"click\",\"view\":1,\"ref\":\"e1\",\"at\":[1,2]}",
+  "expect": "unknown_key"
+ },
+ {
+  "name": "click_empty_ref",
+  "input": "{\"verb\":\"click\",\"view\":1,\"ref\":\"\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "scroll",
+  "input": "{\"verb\":\"scroll\",\"view\":4,\"ref\":\"e5\",\"direction\":\"down\",\"steps\":3}",
+  "expect": "ok"
+ },
+ {
+  "name": "scroll_steps_zero",
+  "input": "{\"verb\":\"scroll\",\"view\":4,\"ref\":\"e5\",\"direction\":\"down\",\"steps\":0}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "scroll_steps_six",
+  "input": "{\"verb\":\"scroll\",\"view\":4,\"ref\":\"e5\",\"direction\":\"up\",\"steps\":6}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "scroll_bad_direction",
+  "input": "{\"verb\":\"scroll\",\"view\":4,\"ref\":\"e5\",\"direction\":\"left\",\"steps\":1}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "scroll_missing_steps",
+  "input": "{\"verb\":\"scroll\",\"view\":4,\"ref\":\"e5\",\"direction\":\"up\"}",
+  "expect": "missing_key"
+ },
+ {
+  "name": "replace_field",
+  "input": "{\"verb\":\"replace_field\",\"view\":5,\"ref\":\"e7\",\"value\":\"v1\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "replace_field_literal_text",
+  "input": "{\"verb\":\"replace_field\",\"view\":5,\"ref\":\"e7\",\"value\":\"hello\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "replace_field_empty_value",
+  "input": "{\"verb\":\"replace_field\",\"view\":5,\"ref\":\"e7\",\"value\":\"\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "replace_field_handle_v0",
+  "input": "{\"verb\":\"replace_field\",\"view\":5,\"ref\":\"e7\",\"value\":\"v0\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "wait_window",
+  "input": "{\"verb\":\"wait\",\"view\":6,\"predicate\":\"window_changed\",\"seconds\":2}",
+  "expect": "ok"
+ },
+ {
+  "name": "wait_appears",
+  "input": "{\"verb\":\"wait\",\"view\":6,\"predicate\":\"element_appears\",\"ref\":\"e2\",\"seconds\":10}",
+  "expect": "ok"
+ },
+ {
+  "name": "wait_enabled_missing_ref",
+  "input": "{\"verb\":\"wait\",\"view\":6,\"predicate\":\"element_enabled\",\"seconds\":2}",
+  "expect": "missing_key"
+ },
+ {
+  "name": "wait_window_with_ref",
+  "input": "{\"verb\":\"wait\",\"view\":6,\"predicate\":\"window_changed\",\"ref\":\"e2\",\"seconds\":2}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "wait_seconds_eleven",
+  "input": "{\"verb\":\"wait\",\"view\":6,\"predicate\":\"window_changed\",\"seconds\":11}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "wait_seconds_zero",
+  "input": "{\"verb\":\"wait\",\"view\":6,\"predicate\":\"value_changed\",\"ref\":\"e1\",\"seconds\":0}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "wait_bad_predicate",
+  "input": "{\"verb\":\"wait\",\"view\":6,\"predicate\":\"soon\",\"seconds\":2}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "ask_empty",
+  "input": "{\"verb\":\"ask\",\"view\":7,\"reason\":\"target_missing\",\"candidates\":[]}",
+  "expect": "ok"
+ },
+ {
+  "name": "ask_five",
+  "input": "{\"verb\":\"ask\",\"view\":7,\"reason\":\"ambiguous_target\",\"candidates\":[\"e1\",\"e2\",\"e3\",\"e4\",\"e5\"]}",
+  "expect": "ok"
+ },
+ {
+  "name": "ask_six",
+  "input": "{\"verb\":\"ask\",\"view\":7,\"reason\":\"ambiguous_target\",\"candidates\":[\"e1\",\"e2\",\"e3\",\"e4\",\"e5\",\"e6\"]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "ask_bad_reason",
+  "input": "{\"verb\":\"ask\",\"view\":7,\"reason\":\"why\",\"candidates\":[]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "ask_candidates_not_array",
+  "input": "{\"verb\":\"ask\",\"view\":7,\"reason\":\"other\",\"candidates\":\"e1\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "ask_missing_candidates",
+  "input": "{\"verb\":\"ask\",\"view\":7,\"reason\":\"other\"}",
+  "expect": "missing_key"
+ },
+ {
+  "name": "finish_empty",
+  "input": "{\"verb\":\"finish\",\"view\":8,\"refs\":[]}",
+  "expect": "ok"
+ },
+ {
+  "name": "finish_ten",
+  "input": "{\"verb\":\"finish\",\"view\":8,\"refs\":[\"e1\",\"e2\",\"e3\",\"e4\",\"e5\",\"e6\",\"e7\",\"e8\",\"e9\",\"e10\"]}",
+  "expect": "ok"
+ },
+ {
+  "name": "finish_eleven",
+  "input": "{\"verb\":\"finish\",\"view\":8,\"refs\":[\"e1\",\"e2\",\"e3\",\"e4\",\"e5\",\"e6\",\"e7\",\"e8\",\"e9\",\"e10\",\"e11\"]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "stop",
+  "input": "{\"verb\":\"stop\",\"view\":9,\"reason\":\"unsafe\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "stop_bad_reason",
+  "input": "{\"verb\":\"stop\",\"view\":9,\"reason\":\"because\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "unknown_verb",
+  "input": "{\"verb\":\"drag\",\"view\":1,\"ref\":\"e1\"}",
+  "expect": "unknown_verb"
+ },
+ {
+  "name": "verb_not_string",
+  "input": "{\"verb\":3,\"view\":1}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "missing_verb",
+  "input": "{\"view\":1,\"ref\":\"e1\"}",
+  "expect": "missing_key"
+ },
+ {
+  "name": "duplicate_top_level",
+  "input": "{\"verb\":\"click\",\"view\":1,\"ref\":\"e1\",\"ref\":\"e2\"}",
+  "expect": "duplicate_key"
+ },
+ {
+  "name": "duplicate_verb",
+  "input": "{\"verb\":\"click\",\"verb\":\"stop\",\"view\":1,\"ref\":\"e1\"}",
+  "expect": "duplicate_key"
+ },
+ {
+  "name": "duplicate_nested",
+  "input": "{\"verb\":\"inspect\",\"view\":1,\"crop\":[0,0,1,1],\"note\":\"a\",\"note\":\"b\"}",
+  "expect": "duplicate_key"
+ },
+ {
+  "name": "not_an_object_array",
+  "input": "[{\"verb\":\"click\",\"view\":1,\"ref\":\"e1\"}]",
+  "expect": "bad_value"
+ },
+ {
+  "name": "not_an_object_string",
+  "input": "\"click\"",
+  "expect": "bad_value"
+ },
+ {
+  "name": "json_null",
+  "input": "null",
+  "expect": "bad_value"
+ },
+ {
+  "name": "malformed_trailing_comma",
+  "input": "{\"verb\":\"click\",\"view\":1,\"ref\":\"e1\",}",
+  "expect": "malformed_json"
+ },
+ {
+  "name": "malformed_single_quotes",
+  "input": "{'verb':'click'}",
+  "expect": "malformed_json"
+ },
+ {
+  "name": "markdown_fence",
+  "input": "```json\n{\"verb\":\"click\",\"view\":1,\"ref\":\"e1\"}\n```",
+  "expect": "malformed_json"
+ },
+ {
+  "name": "prose_prefix",
+  "input": "Sure! {\"verb\":\"click\",\"view\":1,\"ref\":\"e1\"}",
+  "expect": "malformed_json"
+ },
+ {
+  "name": "prose_suffix",
+  "input": "{\"verb\":\"click\",\"view\":1,\"ref\":\"e1\"} done",
+  "expect": "malformed_json"
+ },
+ {
+  "name": "two_documents",
+  "input": "{\"verb\":\"click\",\"view\":1,\"ref\":\"e1\"}{\"verb\":\"click\",\"view\":1,\"ref\":\"e2\"}",
+  "expect": "multiple_proposals"
+ },
+ {
+  "name": "two_documents_newline",
+  "input": "{\"verb\":\"click\",\"view\":1,\"ref\":\"e1\"}\n{\"verb\":\"stop\",\"view\":1,\"reason\":\"other\"}",
+  "expect": "multiple_proposals"
+ },
+ {
+  "name": "truncated",
+  "input": "{\"verb\":\"click\",\"view\":1,\"ref\":\"e",
+  "expect": "incomplete"
+ },
+ {
+  "name": "truncated_open_object",
+  "input": "{\"verb\":\"click\",\"view\":1",
+  "expect": "incomplete"
+ },
+ {
+  "name": "empty",
+  "input": "",
+  "expect": "incomplete"
+ },
+ {
+  "name": "whitespace_only",
+  "input": "  \n",
+  "expect": "incomplete"
+ },
+ {
+  "name": "too_large",
+  "input": "{\"verb\":\"stop\",\"view\":1,\"reason\":\"other\",\"note\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+  "expect": "too_large"
+ },
+ {
+  "name": "nesting_four",
+  "input": "{\"verb\":\"finish\",\"view\":1,\"refs\":[[[[\"e1\"]]]]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "owner_confusion_in_proposal",
+  "input": "{\"verb\":\"click\",\"view\":1,\"ref\":\"e1\",\"owner\":{\"kind\":\"thread_turn\",\"turn_token\":\"t\"}}",
+  "expect": "unknown_key"
+ },
+ {
+  "name": "binding_key_in_proposal",
+  "input": "{\"verb\":\"click\",\"view\":1,\"ref\":\"e1\",\"action_id\":\"00000000000000000000000000000000\"}",
+  "expect": "unknown_key"
+ },
+ {
+  "name": "model_supplied_pid",
+  "input": "{\"verb\":\"click\",\"view\":1,\"ref\":\"e1\",\"pid\":123}",
+  "expect": "unknown_key"
+ },
+ {
+  "name": "model_supplied_url",
+  "input": "{\"verb\":\"click\",\"view\":1,\"ref\":\"e1\",\"url\":\"https://x.test\"}",
+  "expect": "unknown_key"
+ },
+ {
+  "name": "view_huge_overflow",
+  "input": "{\"verb\":\"click\",\"view\":18446744073709551616,\"ref\":\"e1\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "view_max_u64",
+  "input": "{\"verb\":\"click\",\"view\":18446744073709551615,\"ref\":\"e1\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "swift_click",
+  "input": "{\"verb\":\"click\",\"view\":21,\"ref\":\"e3\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "click_whitespace",
+  "input": "  {\"verb\" : \"click\" ,\n \"view\":21,\"ref\":\"e3\"}\n",
+  "expect": "ok"
+ },
+ {
+  "name": "click_max_ref",
+  "input": "{\"verb\":\"click\",\"view\":1,\"ref\":\"e9999\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "swift_inspect_ref",
+  "input": "{\"verb\":\"inspect\",\"view\":2,\"ref\":\"e1\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "swift_inspect_crop",
+  "input": "{\"verb\":\"inspect\",\"view\":2,\"crop\":[0,0,100,50]}",
+  "expect": "ok"
+ },
+ {
+  "name": "swift_point_ref",
+  "input": "{\"verb\":\"point\",\"view\":2,\"ref\":\"e12\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "swift_point_at",
+  "input": "{\"verb\":\"point\",\"view\":2,\"at\":[10,20]}",
+  "expect": "ok"
+ },
+ {
+  "name": "swift_scroll",
+  "input": "{\"verb\":\"scroll\",\"view\":2,\"ref\":\"e4\",\"direction\":\"down\",\"steps\":5}",
+  "expect": "ok"
+ },
+ {
+  "name": "swift_replace_field",
+  "input": "{\"verb\":\"replace_field\",\"view\":2,\"ref\":\"e4\",\"value\":\"v1\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "replace_field_v999",
+  "input": "{\"verb\":\"replace_field\",\"view\":2,\"ref\":\"e4\",\"value\":\"v999\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "swift_wait_window",
+  "input": "{\"verb\":\"wait\",\"view\":2,\"predicate\":\"window_changed\",\"seconds\":10}",
+  "expect": "ok"
+ },
+ {
+  "name": "wait_element",
+  "input": "{\"verb\":\"wait\",\"view\":2,\"predicate\":\"element_appears\",\"ref\":\"e2\",\"seconds\":1}",
+  "expect": "ok"
+ },
+ {
+  "name": "ask",
+  "input": "{\"verb\":\"ask\",\"view\":2,\"reason\":\"ambiguous_target\",\"candidates\":[\"e1\",\"e2\"]}",
+  "expect": "ok"
+ },
+ {
+  "name": "swift_ask_empty",
+  "input": "{\"verb\":\"ask\",\"view\":2,\"reason\":\"other\",\"candidates\":[]}",
+  "expect": "ok"
+ },
+ {
+  "name": "finish",
+  "input": "{\"verb\":\"finish\",\"view\":2,\"refs\":[\"e1\"]}",
+  "expect": "ok"
+ },
+ {
+  "name": "swift_finish_empty",
+  "input": "{\"verb\":\"finish\",\"view\":2,\"refs\":[]}",
+  "expect": "ok"
+ },
+ {
+  "name": "swift_stop",
+  "input": "{\"verb\":\"stop\",\"view\":2,\"reason\":\"unsafe\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "note_plain",
+  "input": "{\"verb\":\"stop\",\"view\":2,\"reason\":\"other\",\"note\":\"Nothing matched your request.\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "note_codey_dropped",
+  "input": "{\"verb\":\"stop\",\"view\":2,\"reason\":\"other\",\"note\":\"Clicking at 12.5 now\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "note_escaped_unicode",
+  "input": "{\"verb\":\"stop\",\"view\":2,\"reason\":\"other\",\"note\":\"caf\\u00e9 \\ud83d\\ude00\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "swift_unknown_verb",
+  "input": "{\"verb\":\"type\",\"view\":2}",
+  "expect": "unknown_verb"
+ },
+ {
+  "name": "unknown_verb_case",
+  "input": "{\"verb\":\"Click\",\"view\":2,\"ref\":\"e1\"}",
+  "expect": "unknown_verb"
+ },
+ {
+  "name": "unknown_key",
+  "input": "{\"verb\":\"click\",\"view\":2,\"ref\":\"e1\",\"x\":1}",
+  "expect": "unknown_key"
+ },
+ {
+  "name": "unknown_key_pid",
+  "input": "{\"verb\":\"click\",\"view\":2,\"ref\":\"e1\",\"pid\":123}",
+  "expect": "unknown_key"
+ },
+ {
+  "name": "missing_ref",
+  "input": "{\"verb\":\"click\",\"view\":2}",
+  "expect": "missing_key"
+ },
+ {
+  "name": "swift_missing_verb",
+  "input": "{\"view\":2,\"ref\":\"e1\"}",
+  "expect": "missing_key"
+ },
+ {
+  "name": "swift_inspect_neither",
+  "input": "{\"verb\":\"inspect\",\"view\":2}",
+  "expect": "missing_key"
+ },
+ {
+  "name": "wait_element_no_ref",
+  "input": "{\"verb\":\"wait\",\"view\":2,\"predicate\":\"value_changed\",\"seconds\":2}",
+  "expect": "missing_key"
+ },
+ {
+  "name": "duplicate_top",
+  "input": "{\"verb\":\"click\",\"view\":2,\"ref\":\"e1\",\"ref\":\"e2\"}",
+  "expect": "duplicate_key"
+ },
+ {
+  "name": "swift_duplicate_verb",
+  "input": "{\"verb\":\"stop\",\"verb\":\"click\",\"view\":2,\"reason\":\"other\"}",
+  "expect": "duplicate_key"
+ },
+ {
+  "name": "duplicate_escaped",
+  "input": "{\"verb\":\"click\",\"ver\\u0062\":\"stop\",\"view\":2,\"ref\":\"e1\"}",
+  "expect": "duplicate_key"
+ },
+ {
+  "name": "swift_duplicate_nested",
+  "input": "{\"verb\":\"stop\",\"view\":2,\"reason\":\"other\",\"note\":{\"a\":1,\"a\":2}}",
+  "expect": "duplicate_key"
+ },
+ {
+  "name": "float_view",
+  "input": "{\"verb\":\"click\",\"view\":2.0,\"ref\":\"e1\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "exp_view",
+  "input": "{\"verb\":\"click\",\"view\":2e0,\"ref\":\"e1\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "string_view",
+  "input": "{\"verb\":\"click\",\"view\":\"2\",\"ref\":\"e1\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "null_view",
+  "input": "{\"verb\":\"click\",\"view\":null,\"ref\":\"e1\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "ref_zero",
+  "input": "{\"verb\":\"click\",\"view\":2,\"ref\":\"e0\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "ref_leading_zero",
+  "input": "{\"verb\":\"click\",\"view\":2,\"ref\":\"e01\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "ref_five_digits",
+  "input": "{\"verb\":\"click\",\"view\":2,\"ref\":\"e10000\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "ref_uppercase",
+  "input": "{\"verb\":\"click\",\"view\":2,\"ref\":\"E1\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "ref_empty",
+  "input": "{\"verb\":\"click\",\"view\":2,\"ref\":\"\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "ref_number",
+  "input": "{\"verb\":\"click\",\"view\":2,\"ref\":1}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "swift_scroll_steps_zero",
+  "input": "{\"verb\":\"scroll\",\"view\":2,\"ref\":\"e1\",\"direction\":\"up\",\"steps\":0}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "swift_scroll_steps_six",
+  "input": "{\"verb\":\"scroll\",\"view\":2,\"ref\":\"e1\",\"direction\":\"up\",\"steps\":6}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "scroll_steps_float",
+  "input": "{\"verb\":\"scroll\",\"view\":2,\"ref\":\"e1\",\"direction\":\"up\",\"steps\":2.5}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "scroll_sideways",
+  "input": "{\"verb\":\"scroll\",\"view\":2,\"ref\":\"e1\",\"direction\":\"left\",\"steps\":1}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "replace_literal_value",
+  "input": "{\"verb\":\"replace_field\",\"view\":2,\"ref\":\"e1\",\"value\":\"hello\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "replace_ref_as_value",
+  "input": "{\"verb\":\"replace_field\",\"view\":2,\"ref\":\"e1\",\"value\":\"e1\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "replace_v0",
+  "input": "{\"verb\":\"replace_field\",\"view\":2,\"ref\":\"e1\",\"value\":\"v0\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "replace_v1000",
+  "input": "{\"verb\":\"replace_field\",\"view\":2,\"ref\":\"e1\",\"value\":\"v1000\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "swift_wait_seconds_eleven",
+  "input": "{\"verb\":\"wait\",\"view\":2,\"predicate\":\"window_changed\",\"seconds\":11}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "swift_wait_seconds_zero",
+  "input": "{\"verb\":\"wait\",\"view\":2,\"predicate\":\"window_changed\",\"seconds\":0}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "swift_wait_bad_predicate",
+  "input": "{\"verb\":\"wait\",\"view\":2,\"predicate\":\"forever\",\"seconds\":2}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "swift_wait_window_with_ref",
+  "input": "{\"verb\":\"wait\",\"view\":2,\"predicate\":\"window_changed\",\"ref\":\"e1\",\"seconds\":2}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "ask_six_candidates",
+  "input": "{\"verb\":\"ask\",\"view\":2,\"reason\":\"other\",\"candidates\":[\"e1\",\"e2\",\"e3\",\"e4\",\"e5\",\"e6\"]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "swift_ask_bad_reason",
+  "input": "{\"verb\":\"ask\",\"view\":2,\"reason\":\"why\",\"candidates\":[]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "ask_candidate_not_ref",
+  "input": "{\"verb\":\"ask\",\"view\":2,\"reason\":\"other\",\"candidates\":[\"x\"]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "swift_finish_eleven",
+  "input": "{\"verb\":\"finish\",\"view\":2,\"refs\":[\"e1\",\"e2\",\"e3\",\"e4\",\"e5\",\"e6\",\"e7\",\"e8\",\"e9\",\"e10\",\"e11\"]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "swift_stop_bad_reason",
+  "input": "{\"verb\":\"stop\",\"view\":2,\"reason\":\"because\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "point_both",
+  "input": "{\"verb\":\"point\",\"view\":2,\"ref\":\"e1\",\"at\":[1,1]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "at_wrong_length",
+  "input": "{\"verb\":\"point\",\"view\":2,\"at\":[1,2,3]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "at_negative",
+  "input": "{\"verb\":\"point\",\"view\":2,\"at\":[-1,2]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "at_float",
+  "input": "{\"verb\":\"point\",\"view\":2,\"at\":[1.5,2]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "crop_zero_width",
+  "input": "{\"verb\":\"inspect\",\"view\":2,\"crop\":[0,0,0,10]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "crop_three",
+  "input": "{\"verb\":\"inspect\",\"view\":2,\"crop\":[0,0,10]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "crop_bool",
+  "input": "{\"verb\":\"inspect\",\"view\":2,\"crop\":[0,0,true,10]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "note_empty",
+  "input": "{\"verb\":\"stop\",\"view\":2,\"reason\":\"other\",\"note\":\"\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "note_121",
+  "input": "{\"verb\":\"stop\",\"view\":2,\"reason\":\"other\",\"note\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "note_newline",
+  "input": "{\"verb\":\"stop\",\"view\":2,\"reason\":\"other\",\"note\":\"a\\nb\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "note_number",
+  "input": "{\"verb\":\"stop\",\"view\":2,\"reason\":\"other\",\"note\":5}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "nesting_too_deep",
+  "input": "{\"verb\":\"stop\",\"view\":2,\"reason\":\"other\",\"note\":[[[1]]]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "top_level_array",
+  "input": "[{\"verb\":\"stop\",\"view\":2,\"reason\":\"other\"}]",
+  "expect": "bad_value"
+ },
+ {
+  "name": "top_level_string",
+  "input": "\"stop\"",
+  "expect": "bad_value"
+ },
+ {
+  "name": "oversize",
+  "input": "{\"verb\":\"stop\",\"view\":2,\"reason\":\"other\",\"note\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+  "expect": "too_large"
+ },
+ {
+  "name": "two_objects",
+  "input": "{\"verb\":\"stop\",\"view\":2,\"reason\":\"other\"}{\"verb\":\"stop\",\"view\":3,\"reason\":\"other\"}",
+  "expect": "multiple_proposals"
+ },
+ {
+  "name": "two_objects_newline",
+  "input": "{\"verb\":\"stop\",\"view\":2,\"reason\":\"other\"}\n{\"verb\":\"click\",\"view\":3,\"ref\":\"e1\"}",
+  "expect": "multiple_proposals"
+ },
+ {
+  "name": "fenced",
+  "input": "```json\n{\"verb\":\"stop\",\"view\":2,\"reason\":\"other\"}\n```",
+  "expect": "malformed_json"
+ },
+ {
+  "name": "swift_prose_prefix",
+  "input": "Sure! {\"verb\":\"stop\",\"view\":2,\"reason\":\"other\"}",
+  "expect": "malformed_json"
+ },
+ {
+  "name": "trailing_comma",
+  "input": "{\"verb\":\"stop\",\"view\":2,\"reason\":\"other\",}",
+  "expect": "malformed_json"
+ },
+ {
+  "name": "single_quotes",
+  "input": "{'verb':'stop'}",
+  "expect": "malformed_json"
+ },
+ {
+  "name": "leading_zero_view",
+  "input": "{\"verb\":\"click\",\"view\":02,\"ref\":\"e1\"}",
+  "expect": "malformed_json"
+ },
+ {
+  "name": "raw_newline_in_string",
+  "input": "{\"verb\":\"stop\",\"view\":2,\"reason\":\"other\",\"note\":\"a\nb\"}",
+  "expect": "malformed_json"
+ },
+ {
+  "name": "bad_escape",
+  "input": "{\"verb\":\"stop\",\"view\":2,\"reason\":\"o\\xther\"}",
+  "expect": "malformed_json"
+ },
+ {
+  "name": "trailing_garbage",
+  "input": "{\"verb\":\"stop\",\"view\":2,\"reason\":\"other\"} x",
+  "expect": "malformed_json"
+ },
+ {
+  "name": "swift_truncated",
+  "input": "{\"verb\":\"click\",\"view\":2,\"ref\":\"e",
+  "expect": "incomplete"
+ },
+ {
+  "name": "truncated_after_colon",
+  "input": "{\"verb\":",
+  "expect": "incomplete"
+ }
+]

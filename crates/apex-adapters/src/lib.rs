@@ -16,6 +16,8 @@ mod api_info;
 mod catalog;
 mod claude_session;
 mod live_session;
+pub mod live_decision;
+pub mod live_qualify;
 mod claude_usage;
 mod cli;
 mod gemini_usage;

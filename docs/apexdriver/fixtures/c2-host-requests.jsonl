@@ -1,0 +1,13 @@
+{"id":2,"jsonrpc":"2.0","method":"driver/target","params":{"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"id":3,"jsonrpc":"2.0","method":"driver/dial","params":{"op":"begin","ref":"e1","session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","view":1}}
+{"id":4,"jsonrpc":"2.0","method":"driver/fence","params":{"island_rects":[[10,20,300,40]],"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"id":5,"jsonrpc":"2.0","method":"driver/fence","params":{"intent_revision":0,"island_rects":[[10,20,300,40]],"open":false,"planning_generation":2,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"id":6,"jsonrpc":"2.0","method":"driver/observe","params":{"detail":"ax","session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","view":1}}
+{"id":7,"jsonrpc":"2.0","method":"driver/cue","params":{"action_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","pending":true,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"id":8,"jsonrpc":"2.0","method":"driver/fence","params":{"intent_revision":1,"open":true,"planning_generation":2,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"id":9,"jsonrpc":"2.0","method":"driver/act","params":{"binding":{"action_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","intent_revision":1,"owner":{"kind":"driver_session","session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"planning_generation":2,"view":1},"proposal":{"ref":"e1","verb":"click","view":1},"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"id":10,"jsonrpc":"2.0","method":"driver/observe","params":{"detail":"ax","session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","view":2}}
+{"id":11,"jsonrpc":"2.0","method":"driver/fence","params":{"intent_revision":1,"island_rects":[[10,20,300,40]],"open":false,"planning_generation":3,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"id":12,"jsonrpc":"2.0","method":"driver/observe","params":{"detail":"ax","session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","view":3}}
+{"id":13,"jsonrpc":"2.0","method":"driver/dial","params":{"op":"probe","ref":"e1","session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","view":3}}
+{"id":14,"jsonrpc":"2.0","method":"driver/stop","params":{"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}

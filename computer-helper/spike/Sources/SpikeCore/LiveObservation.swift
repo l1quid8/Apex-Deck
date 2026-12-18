@@ -1,0 +1,168 @@
+import CoreGraphics
+import Foundation
+
+/// §3.2 model-visible projection. Keys are frozen; nil optionals encode as explicit `null`.
+public enum LiveWithheld: String, Codable, Equatable {
+  case modalInserted = "modal_inserted"
+  case captureUnavailable = "capture_unavailable"
+  case targetGone = "target_gone"
+  case occluded
+  case incoherent
+}
+
+public struct LiveElement: Codable, Equatable {
+  public let ref: String, role: String, label: String, enabled: Bool
+  public let frame: [Int]
+  public let value: String?
+  public let actions: [String]
+  enum CodingKeys: String, CodingKey { case ref, role, label, enabled, frame, value, actions }
+  public func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(ref, forKey: .ref); try c.encode(role, forKey: .role)
+    try c.encode(label, forKey: .label); try c.encode(enabled, forKey: .enabled)
+    try c.encode(frame, forKey: .frame)
+    if let value { try c.encode(value, forKey: .value) } else { try c.encodeNil(forKey: .value) }
+    try c.encode(actions, forKey: .actions)
+  }
+}
+
+public struct LiveImage: Codable, Equatable {
+  public let format: String
+  public let base64: String
+  public init(format: String = "jpeg", base64: String) { self.format = format; self.base64 = base64 }
+}
+
+public struct LiveObservation: Codable, Equatable {
+  public let view: UInt64, scene: UInt64
+  public let app: String, windowTitle: String
+  public let imageSize: [Int]
+  public let elements: [LiveElement]
+  public let image: LiveImage?
+  public let withheld: LiveWithheld?
+  enum CodingKeys: String, CodingKey {
+    case view, scene, app, windowTitle = "window_title", imageSize = "image_size", elements, image, withheld
+  }
+  public func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(view, forKey: .view); try c.encode(scene, forKey: .scene)
+    try c.encode(app, forKey: .app); try c.encode(windowTitle, forKey: .windowTitle)
+    try c.encode(imageSize, forKey: .imageSize); try c.encode(elements, forKey: .elements)
+    if let image { try c.encode(image, forKey: .image) } else { try c.encodeNil(forKey: .image) }
+    if let withheld { try c.encode(withheld, forKey: .withheld) } else { try c.encodeNil(forKey: .withheld) }
+  }
+}
+
+public enum LiveText {
+  /// Untrusted UI text: control characters and line breaks stripped, trimmed, ≤ `limit` characters.
+  public static func clean(_ s: String, limit: Int = 120) -> String {
+    let kept = String(String.UnicodeScalarView(s.unicodeScalars.filter {
+      switch $0.properties.generalCategory {
+      case .control, .lineSeparator, .paragraphSeparator: return false
+      default: return true
+      }
+    }))
+    return String(kept.trimmingCharacters(in: .whitespaces).prefix(limit))
+  }
+}
+
+/// One AX node as the projector read it. `frame` is global points.
+public struct LiveNode<H> {
+  public var role: String, subrole: String, label: String
+  public var value: String?
+  public var enabled: Bool
+  public var frame: CGRect?
+  public var actions: [String]
+  public var handle: H
+  public init(role: String, subrole: String = "", label: String, value: String? = nil, enabled: Bool = true,
+              frame: CGRect?, actions: [String] = [], handle: H) {
+    self.role = role; self.subrole = subrole; self.label = label; self.value = value
+    self.enabled = enabled; self.frame = frame; self.actions = actions; self.handle = handle
+  }
+}
+
+/// What a ref resolves to: the native element, plus what was true when it was projected, so
+/// pre-dispatch revalidation can tell "same element, same place" from "something else now".
+public struct LiveEntry<H> {
+  public let handle: H
+  public let role: String
+  public let frame: CGRect
+  /// What the person was shown about this element (label, value, enabled), compared again right
+  /// before an effect: the same node whose meaning changed under an open cue must not be acted on.
+  public let signature: String
+  public init(handle: H, role: String, frame: CGRect, signature: String = "") {
+    self.handle = handle; self.role = role; self.frame = frame; self.signature = signature
+  }
+
+  /// Secure fields contribute no value. Text is cleaned exactly as the projection cleans it.
+  public static func signature(label: String, value: String?, enabled: Bool, secure: Bool) -> String {
+    let shown = secure ? "secure field" : LiveText.clean(label)
+    let content = secure ? "" : (value.map { LiveText.clean($0) } ?? "")
+    return [shown, content, enabled ? "1" : "0"].joined(separator: "\u{1F}")
+  }
+}
+
+/// Native state for the latest view only; any other view number is `stale`.
+public struct ViewTable<H> {
+  public private(set) var view: UInt64 = 0
+  public private(set) var geometry: LiveGeometry?
+  private var entries: [String: LiveEntry<H>] = [:]
+  public init() {}
+  public var count: Int { entries.count }
+
+  /// Installs a newer view, dropping the old one. Equal/older numbers are refused so a late
+  /// result can never replace newer state.
+  public mutating func install(view: UInt64, geometry: LiveGeometry?, entries: [String: LiveEntry<H>]) throws {
+    guard view > self.view else { throw Refusal("stale") }
+    self.view = view; self.geometry = geometry; self.entries = entries
+  }
+  public mutating func clear() { entries = [:]; geometry = nil }
+  public func resolve(ref: String, view: UInt64) throws -> LiveEntry<H> {
+    guard view == self.view, self.view != 0 else { throw Refusal("stale") }
+    guard let e = entries[ref] else { throw Refusal("unknown_ref") }
+    return e
+  }
+}
+
+public enum LiveObservationBuilder {
+  public static let maxElements = 400
+  public static let allowedRoles: Set<String> = [
+    "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXTextField",
+    "AXTextArea", "AXSearchField", "AXComboBox", "AXSlider", "AXIncrementor", "AXStepper", "AXRow",
+    "AXCell", "AXStaticText", "AXLink", "AXTabGroup", "AXScrollArea", "AXList", "AXTable",
+    "AXOutline", "AXImage",
+  ]
+  static let actionNames: [String: String] = [
+    "AXPress": "press", "AXIncrement": "increment", "AXDecrement": "decrement",
+    "AXShowMenu": "show_menu", "AXPick": "pick", "AXConfirm": "confirm", "AXCancel": "cancel",
+  ]
+
+  /// `nodes` arrive depth-first. Elements are kept only if allow-listed and visible in the image.
+  public static func build<H>(view: UInt64, scene: UInt64, app: String, windowTitle: String,
+                              geometry: LiveGeometry, nodes: [LiveNode<H>], image: LiveImage?,
+                              withheld: LiveWithheld? = nil) -> (LiveObservation, [String: LiveEntry<H>]) {
+    let size = [geometry.imageSize.width, geometry.imageSize.height]
+    let app = LiveText.clean(app), title = LiveText.clean(windowTitle)
+    if let withheld {
+      return (LiveObservation(view: view, scene: scene, app: app, windowTitle: title, imageSize: size,
+                              elements: [], image: nil, withheld: withheld), [:])
+    }
+    var out: [LiveElement] = []
+    var table: [String: LiveEntry<H>] = [:]
+    for n in nodes {
+      if out.count >= maxElements { break }
+      let secure = n.subrole == "AXSecureTextField" || n.role == "AXSecureTextField"
+      let role = n.role == "AXSecureTextField" ? "AXTextField" : n.role
+      guard allowedRoles.contains(role), let f = n.frame,
+        let r = try? geometry.imageRect(f, currentGeneration: geometry.generation) else { continue }
+      let ref = "e\(out.count + 1)"
+      let actions = n.actions.compactMap { actionNames[$0] }
+      out.append(LiveElement(ref: ref, role: role, label: secure ? "secure field" : LiveText.clean(n.label),
+                             enabled: n.enabled, frame: [r.x, r.y, r.w, r.h],
+                             value: secure ? nil : n.value.map { LiveText.clean($0) }, actions: actions))
+      table[ref] = LiveEntry(handle: n.handle, role: role, frame: f,
+                             signature: LiveEntry<H>.signature(label: n.label, value: n.value, enabled: n.enabled, secure: secure))
+    }
+    return (LiveObservation(view: view, scene: scene, app: app, windowTitle: title, imageSize: size,
+                            elements: out, image: image, withheld: nil), table)
+  }
+}

@@ -1,0 +1,295 @@
+//! Session state. `Preview` is the ordered, bound command state machine from
+//! PR 1 (now with the §3.4 operations); `Core` is the part the decision task
+//! shares with the session loop. Nothing here does I/O.
+use super::decision::Deps;
+use super::protocol::Command;
+use ring::rand::{SecureRandom, SystemRandom};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
+
+pub(super) const MAX_EFFECTS: u32 = 20;
+pub(super) const MAX_SESSION: Duration = Duration::from_secs(600);
+pub(super) const CUE_WINDOW: Duration = Duration::from_secs(30);
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub(super) enum Phase {
+    Reserved,
+    Ready,
+    Paused,
+    Ended,
+}
+
+/// What the session loop must do after an accepted command.
+#[derive(Debug, PartialEq)]
+pub(super) enum Effect {
+    Consent,
+    Goal { text: String },
+    Onset,
+    /// pause or mute: same fences as onset, plus a phase event for pause.
+    Interrupt,
+    Resume,
+    Continue,
+    Dial { view: u64, target: String, op: String, value: Option<f64> },
+    Rects(Vec<[i64; 4]>),
+    VoiceToken(String),
+}
+
+pub(super) struct Cue {
+    pub action_id: String,
+    pub deadline: Instant,
+    pub answer: Option<oneshot::Sender<bool>>,
+}
+
+pub(super) struct Goal {
+    /// Goal text with quoted literals already replaced by value handles.
+    pub text: String,
+    pub handles: HashMap<String, String>,
+}
+
+/// State shared between the session loop and the decision task. Locked only
+/// briefly, never across an await.
+pub(super) struct Core {
+    pub session: String,
+    pub planning_generation: u64,
+    pub intent_revision: u64,
+    pub next_view: u64,
+    pub effects: u32,
+    pub started: Instant,
+    pub cue: Option<Cue>,
+    /// A cue was (or may have been) switched on in the helper and not yet off.
+    pub cue_off: Option<String>,
+    pub acting: bool,
+    pub goal: Option<Goal>,
+    pub rects: Vec<[i64; 4]>,
+    pub profile: Option<String>,
+    pub voice: String,
+    /// How long a cue waits for ⌘↵ (a field so tests can shorten it).
+    pub cue_window: Duration,
+}
+
+impl Core {
+    pub(super) fn new(session: String) -> Self {
+        Self {
+            session,
+            planning_generation: 1,
+            intent_revision: 0,
+            next_view: 1,
+            effects: 0,
+            started: Instant::now(),
+            cue: None,
+            cue_off: None,
+            acting: false,
+            goal: None,
+            rects: Vec::new(),
+            profile: None,
+            voice: "off".into(),
+            cue_window: CUE_WINDOW,
+        }
+    }
+
+    /// Onset, takeover, stop, mute, new goal: bump the generation and drop the
+    /// pending proposal's cue. Returns the cue that was cleared, if any.
+    pub(super) fn interrupt(&mut self) -> Option<String> {
+        self.planning_generation += 1;
+        self.acting = false;
+        let cue = self.cue.take()?;
+        self.cue_off = Some(cue.action_id.clone());
+        Some(cue.action_id)
+    }
+
+    pub(super) fn budget_left(&self) -> bool {
+        self.effects < MAX_EFFECTS && self.started.elapsed() < MAX_SESSION
+    }
+}
+
+pub(super) type Shared = Arc<Mutex<Core>>;
+
+pub(super) struct Preview {
+    pub(super) session: String,
+    pub(super) next: u64,
+    pub(super) phase: Phase,
+    pub(super) muted: bool,
+    pub(super) core: Shared,
+    pub(super) effect: Option<Effect>,
+    pub(super) deps: Deps,
+    /// The session's lifetime limit (a field so tests can shorten it).
+    pub(super) total: Duration,
+}
+
+impl Preview {
+    pub(super) fn new() -> Option<Self> {
+        let mut bytes = [0u8; 32];
+        SystemRandom::new().fill(&mut bytes).ok()?;
+        let session: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        Some(Self {
+            next: 1,
+            phase: Phase::Reserved,
+            muted: false,
+            core: Arc::new(Mutex::new(Core::new(session.clone()))),
+            session,
+            effect: None,
+            deps: Deps::inert(),
+            total: MAX_SESSION,
+        })
+    }
+
+    /// Validate and apply one command. `None` ⇒ the session ends (any
+    /// malformed, replayed, out-of-order or unknown command). Side effects the
+    /// loop must perform are left in `self.effect`.
+    pub(super) fn advance(&mut self, request: Command) -> Option<&'static str> {
+        if request.version != 1
+            || request.session != self.session
+            || request.seq != self.next
+            || !request.shape_ok()
+        {
+            return None;
+        }
+        use Phase::*;
+        let mut effect = None;
+        match (self.phase, request.op.as_str()) {
+            (Reserved, "consent") => {
+                self.phase = Ready;
+                let mut core = self.core.lock().unwrap();
+                core.profile = request.profile;
+                core.voice = request.voice.unwrap_or_else(|| "off".into());
+                effect = Some(Effect::Consent);
+            }
+            (Paused, "resume") => {
+                self.phase = Ready;
+                effect = Some(Effect::Resume);
+            }
+            (Ready, "pause") => {
+                self.phase = Paused;
+                effect = Some(Effect::Interrupt);
+            }
+            (Paused | Ready, "mute") => {
+                self.muted = true;
+                effect = Some(Effect::Interrupt);
+            }
+            (Paused | Ready, "unmute") => self.muted = false,
+            (Ready, "text" | "goal") => {
+                effect = Some(Effect::Goal { text: request.text? });
+            }
+            (Paused | Ready, "onset") => effect = Some(Effect::Onset),
+            (Ready, "continue") => effect = Some(Effect::Continue),
+            (Ready, "dial") => {
+                effect = Some(Effect::Dial {
+                    view: request.view?,
+                    target: request.target?,
+                    op: request.dial_op?,
+                    value: request.value,
+                });
+            }
+            (Reserved | Ready | Paused, "island_rects") => effect = Some(Effect::Rects(request.rects?)),
+            (Ready | Paused, "voice_token") => effect = Some(Effect::VoiceToken(request.route?)),
+            (Reserved | Ready | Paused, "stop") => self.phase = Ended,
+            _ => return None,
+        }
+        self.effect = effect;
+        self.next = self.next.checked_add(1)?;
+        Some(match self.phase {
+            Ready => "ready",
+            Paused => "paused",
+            Ended => "ended",
+            Reserved => "reserved",
+        })
+    }
+}
+
+pub(super) fn random_hex(bytes: usize) -> Option<String> {
+    let mut raw = vec![0u8; bytes];
+    SystemRandom::new().fill(&mut raw).ok()?;
+    Some(raw.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd(state: &Preview, op: &str) -> Command {
+        Command {
+            version: 1,
+            op: op.into(),
+            session: state.session.clone(),
+            seq: state.next,
+            ..Default::default()
+        }
+    }
+
+    fn goal(state: &Preview, text: &str, speech: bool) -> Command {
+        let mut c = cmd(state, "goal");
+        c.text = Some(text.into());
+        c.source = Some(if speech { "speech" } else { "typed" }.into());
+        if speech {
+            c.epoch = Some(1);
+            c.utterance = Some(1);
+        }
+        c
+    }
+
+    #[test]
+    fn new_operations_are_gated_by_phase_and_set_one_effect() {
+        let mut s = Preview::new().unwrap();
+        let mut rects = cmd(&s, "island_rects");
+        rects.rects = Some(vec![[0, 0, 5, 5]]);
+        assert_eq!(s.advance(rects), Some("reserved"));
+        assert_eq!(s.effect.take(), Some(Effect::Rects(vec![[0, 0, 5, 5]])));
+        // Nothing but consent/rects/stop works before consent.
+        let g = goal(&s, "hi", false);
+        assert_eq!(s.advance(g), None);
+        let mut consent = cmd(&s, "consent");
+        consent.profile = Some("abc".into());
+        consent.voice = Some("local".into());
+        assert_eq!(s.advance(consent), Some("ready"));
+        assert_eq!(s.effect.take(), Some(Effect::Consent));
+        assert_eq!(s.core.lock().unwrap().voice, "local");
+        let g = goal(&s, "make it warmer", true);
+        assert_eq!(s.advance(g), Some("ready"));
+        assert_eq!(s.effect.take(), Some(Effect::Goal { text: "make it warmer".into() }));
+        let mut onset = cmd(&s, "onset");
+        onset.epoch = Some(2);
+        onset.utterance = Some(1);
+        assert_eq!(s.advance(onset), Some("ready"));
+        assert_eq!(s.effect.take(), Some(Effect::Onset));
+        assert_eq!(s.advance(cmd(&s, "pause")), Some("paused"));
+        assert_eq!(s.effect.take(), Some(Effect::Interrupt));
+        // Goals and dials are refused while paused; onset is still accepted.
+        let g = goal(&s, "x", false);
+        assert_eq!(s.advance(g), None);
+        let mut dial = cmd(&s, "dial");
+        dial.view = Some(1);
+        dial.target = Some("e1".into());
+        dial.dial_op = Some("begin".into());
+        assert_eq!(s.advance(dial), None);
+        let mut onset = cmd(&s, "onset");
+        onset.epoch = Some(2);
+        onset.utterance = Some(2);
+        assert_eq!(s.advance(onset), Some("paused"));
+        assert_eq!(s.advance(cmd(&s, "stop")), Some("ended"));
+    }
+
+    #[test]
+    fn interrupt_bumps_generation_and_returns_the_cleared_cue() {
+        let mut core = Core::new(String::new());
+        let g = core.planning_generation;
+        assert_eq!(core.interrupt(), None);
+        assert_eq!(core.planning_generation, g + 1);
+        core.cue = Some(Cue { action_id: "a".into(), deadline: Instant::now(), answer: None });
+        assert_eq!(core.interrupt(), Some("a".into()));
+        assert!(core.cue.is_none());
+        assert_eq!(core.cue_off, Some("a".into()));
+    }
+
+    #[test]
+    fn budget_is_twenty_effects_or_ten_minutes() {
+        let mut core = Core::new(String::new());
+        assert!(core.budget_left());
+        core.effects = MAX_EFFECTS;
+        assert!(!core.budget_left());
+        core.effects = 0;
+        core.started = Instant::now() - MAX_SESSION - Duration::from_secs(1);
+        assert!(!core.budget_left());
+    }
+}

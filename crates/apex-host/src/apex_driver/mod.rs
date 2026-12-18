@@ -1,24 +1,37 @@
-//! One volatile Preview per host. The only possible effect is a desktop
-//! reservation. No model runs, and accepted text is discarded without logging.
+//! One volatile Preview per host: a default-off, supervised driver. The only
+//! unconditional effect is a desktop reservation; the model, the cue and any
+//! act are each gated by a protected capability (see `decision.rs`).
+mod decision;
+mod driver_rpc;
+mod protocol;
+mod session;
+
 use crate::helper_channel;
-use ring::rand::{SecureRandom, SystemRandom};
-use serde::Deserialize;
-use serde_json::json;
+use decision::{ensure_cue_clear, mint_token, new_goal, run_goal, Deps, Run};
+use driver_rpc::{DriverRpc, Note};
+use protocol::{
+    confirm_cleared, ended_event, event, phase_event, read, read_from, reply, state_line, write_line, Channel,
+    Command, Opening,
+};
+use serde_json::{json, Value};
+use session::{Effect, Phase, Preview, Shared};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
+#[cfg(test)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
+use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
-
-type Channel = BufReader<UnixStream>;
-const TOTAL: Duration = Duration::from_secs(120);
 
 pub(crate) struct LiveSessionCoordinator {
     slot: Mutex<()>,
     enabled: watch::Sender<bool>,
     settings: PathBuf,
+    data: PathBuf,
+    deps: Deps,
     writer: std::sync::Mutex<()>,
 }
 
@@ -27,112 +40,6 @@ enum Setting {
     Enable,
     Disable,
     Emergency,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Opening {
-    version: u8,
-    op: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Command {
-    version: u8,
-    op: String,
-    session: String,
-    seq: u64,
-    #[serde(default, deserialize_with = "present_text")]
-    text: Option<String>,
-}
-
-// Missing and null are distinct. Only the text operation accepts this field.
-fn present_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(d).map(Some)
-}
-
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum Phase {
-    Reserved,
-    Ready,
-    Paused,
-    Ended,
-}
-
-struct Preview {
-    session: String,
-    next: u64,
-    phase: Phase,
-    muted: bool,
-}
-impl Preview {
-    fn new() -> Option<Self> {
-        let mut bytes = [0u8; 32];
-        SystemRandom::new().fill(&mut bytes).ok()?;
-        let session = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        Some(Self {
-            session,
-            next: 1,
-            phase: Phase::Reserved,
-            muted: false,
-        })
-    }
-    fn advance(&mut self, request: Command) -> Option<&'static str> {
-        if request.version != 1
-            || request.session != self.session
-            || request.seq != self.next
-            || (request.op == "text") != request.text.is_some()
-        {
-            return None;
-        }
-        use Phase::*;
-        match (self.phase, request.op.as_str()) {
-            (Reserved, "consent") | (Paused, "resume") => self.phase = Ready,
-            (Ready, "pause") => self.phase = Paused,
-            (Paused | Ready, "mute") => self.muted = true,
-            (Paused | Ready, "unmute") => self.muted = false,
-            (Ready, "text") => {
-                let text = request.text?;
-                if text.trim().is_empty() || text.len() > 1024 {
-                    return None;
-                }
-            }
-            (Reserved | Ready | Paused, "stop") => self.phase = Ended,
-            _ => return None,
-        }
-        self.next = self.next.checked_add(1)?;
-        Some(match self.phase {
-            Ready => "ready",
-            Paused => "paused",
-            Ended => "ended",
-            Reserved => return None,
-        })
-    }
-}
-
-async fn read<T: serde::de::DeserializeOwned>(app: &mut Channel) -> Option<T> {
-    let mut line = Vec::new();
-    app.take(8192).read_until(b'\n', &mut line).await.ok()?;
-    if line.last() != Some(&b'\n') {
-        return None;
-    }
-    serde_json::from_slice(&line).ok()
-}
-
-async fn reply(app: &mut Channel, state: &str, id: Option<&str>) -> Option<()> {
-    let mut object = json!({"version":1,"state":state});
-    if let Some(id) = id {
-        object["session"] = json!(id);
-    }
-    let line = format!("{object}\n");
-    timeout(
-        Duration::from_secs(1),
-        app.get_mut().write_all(line.as_bytes()),
-    )
-    .await
-    .ok()?
-    .ok()
 }
 
 // Signature checks run on blocking workers, never on a Tokio reactor. Move
@@ -186,6 +93,8 @@ impl LiveSessionCoordinator {
             .is_some_and(|doc| doc == json!({"enabled":true}));
         Arc::new(Self {
             settings,
+            data: data.to_path_buf(),
+            deps: Deps::production(data.to_path_buf()),
             enabled: watch::channel(enabled).0,
             slot: Mutex::new(()),
             writer: std::sync::Mutex::new(()),
@@ -204,14 +113,17 @@ impl LiveSessionCoordinator {
             drop(self.slot.blocking_lock());
         }
         // UCU revokes all turns before its own first write. Always attempt
-        // both writes, even when the first protected ledger failed.
+        // every write, even when an earlier protected ledger failed.
         let ucu_saved = setting != Setting::Emergency || cut_off_ucu();
         let saved = crate::authority_file::write(
             &self.settings,
             json!({"enabled":enable}).to_string().as_bytes(),
         )
         .is_ok();
-        if !saved || !ucu_saved {
+        // Turning the driver off or pulling the emergency cord also withdraws
+        // every capability (model decisions, supervised acts, voice).
+        let caps_saved = enable || capabilities::clear_all(&self.data);
+        if !saved || !ucu_saved || !caps_saved {
             return "save_failed";
         }
         if enable {
@@ -225,6 +137,15 @@ impl LiveSessionCoordinator {
             "enabled"
         } else {
             "disabled"
+        }
+    }
+
+    fn set_capability(&self, name: &str, on: bool) -> &'static str {
+        let _writer = self.writer.lock().unwrap();
+        if capabilities::set(&self.data, name, on) {
+            if on { "enabled" } else { "disabled" }
+        } else {
+            "save_failed"
         }
     }
 
@@ -248,11 +169,31 @@ impl LiveSessionCoordinator {
         if request.version != 1 || !app.buffer().is_empty() {
             return None;
         }
+        let named = request.name.is_some() || request.on.is_some();
+        if named != (request.op == "capability") {
+            return None;
+        }
         let setting = match request.op.as_str() {
             "enable" => Some(Setting::Enable),
             "disable" => Some(Setting::Disable),
             "emergency" => Some(Setting::Emergency),
             "reserve" => None,
+            "capability" => {
+                let (name, on) = (request.name?, request.on?);
+                let this = self.clone();
+                let state = tokio::task::spawn_blocking(move || this.set_capability(&name, on))
+                    .await
+                    .ok()?;
+                return reply(&mut app, state, None, None).await;
+            }
+            "profiles" => {
+                let path = self.data.join("driver-qualifications.json");
+                let list = tokio::task::spawn_blocking(move || decision::list_profiles(&path))
+                    .await
+                    .ok()?;
+                let object = decision::profiles_reply(list, &(self.deps.caps)());
+                return write_line(app.get_mut(), &object).await;
+            }
             _ => return None,
         };
         if let Some(setting) = setting {
@@ -260,7 +201,7 @@ impl LiveSessionCoordinator {
             let state = tokio::task::spawn_blocking(move || this.change(setting, cut_off_ucu))
                 .await
                 .ok()?;
-            return reply(&mut app, state, None).await;
+            return reply(&mut app, state, None, None).await;
         }
         self.reserve(app, |channel| self.session(channel)).await
     }
@@ -271,10 +212,10 @@ impl LiveSessionCoordinator {
     {
         let mut policy = self.enabled.subscribe();
         if !*policy.borrow() {
-            return reply(&mut app, "disabled", None).await;
+            return reply(&mut app, "disabled", None, None).await;
         }
         let Ok(_slot) = self.slot.try_lock() else {
-            return reply(&mut app, "busy", None).await;
+            return reply(&mut app, "busy", None, None).await;
         };
         // A rapid off/on still invalidates the old subscription. Cover
         // startup, consent, pending reads and blocked replies with one fence.
@@ -286,7 +227,8 @@ impl LiveSessionCoordinator {
     }
 
     async fn session(&self, mut app: Channel) -> Option<()> {
-        let preview = Preview::new()?;
+        let mut preview = Preview::new()?;
+        preview.deps = self.deps.clone();
         let startup = async {
             let mut helper = connect_helper().await?;
             let held = reserve_helper(&mut helper, &preview.session).await?;
@@ -300,34 +242,357 @@ impl LiveSessionCoordinator {
         };
         match result {
             Some((helper, true)) => run(app, helper, preview).await,
-            Some((_, false)) => reply(&mut app, "busy", None).await,
-            None => reply(&mut app, "unavailable", None).await,
+            Some((_, false)) => reply(&mut app, "busy", None, None).await,
+            None => reply(&mut app, "unavailable", None, None).await,
         }
     }
 }
 
-async fn run(mut app: Channel, mut helper: Channel, mut state: Preview) -> Option<()> {
-    // Any helper input (including driver/ended), EOF or error ends the
-    // reservation. Dropping either side never reconnects or retries a command.
-    let session = async {
-        reply(&mut app, "reserved", Some(&state.session)).await?;
-        loop {
-            let request = read(&mut app).await?;
-            let result = state.advance(request)?;
-            if state.phase == Phase::Ended {
-                return Some(());
+/// What the loop owns besides the channels: the running goal and how to cut it.
+struct Ctx {
+    core: Shared,
+    rpc: Arc<DriverRpc>,
+    out: mpsc::UnboundedSender<Value>,
+    task: Option<JoinHandle<()>>,
+    cancel: Option<watch::Sender<bool>>,
+}
+
+impl Ctx {
+    fn say(&self, value: Value) {
+        let _ = self.out.send(value);
+    }
+
+    /// §2 priority: the fence closes first (queued on the wire before
+    /// anything else), then the generation moves on, inference is cancelled
+    /// and the pending proposal and its cue are dropped.
+    fn fence_closed(&self, bump: bool) {
+        let (gen, intent, rects) = {
+            let core = self.core.lock().unwrap();
+            (core.planning_generation + u64::from(bump), core.intent_revision, core.rects.clone())
+        };
+        drop(self.rpc.fence_start(false, gen, intent, Some(&rects)));
+    }
+
+    fn interrupt(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.send_replace(true);
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        let cleared = self.core.lock().unwrap().interrupt();
+        if let Some(action) = cleared {
+            self.say(confirm_cleared(&action, "invalidated"));
+            let (rpc, core) = (self.rpc.clone(), self.core.clone());
+            tokio::spawn(async move { ensure_cue_clear(&rpc, &core).await });
+        }
+    }
+
+    fn start_goal(&mut self, deps: &Deps, target: &watch::Receiver<Option<bool>>, gen: u64, cancel: watch::Sender<bool>) {
+        let run = Run {
+            rpc: self.rpc.clone(),
+            core: self.core.clone(),
+            out: self.out.clone(),
+            deps: deps.clone(),
+            target: target.clone(),
+        };
+        let receiver = cancel.subscribe();
+        self.cancel = Some(cancel);
+        self.task = Some(tokio::spawn(run_goal(run, gen, receiver)));
+    }
+
+    /// `driver/confirmed`: honoured only for the cue that is pending right now.
+    fn confirmed(&mut self, action_id: &str, approved: bool) {
+        let cue = {
+            let mut core = self.core.lock().unwrap();
+            let current = core.cue.as_ref().is_some_and(|c| {
+                c.action_id == action_id && std::time::Instant::now() <= c.deadline
+            });
+            if !current {
+                return;
             }
-            reply(&mut app, result, Some(&state.session)).await?;
+            core.cue_off = None;
+            core.cue.take()
+        };
+        if let Some(mut cue) = cue {
+            self.say(confirm_cleared(action_id, if approved { "approved" } else { "declined" }));
+            if let Some(answer) = cue.answer.take() {
+                let _ = answer.send(approved);
+            }
+        }
+    }
+}
+
+/// Closes both sockets synchronously when `run` ends *or is cancelled*
+/// (revocation drops the future). Aborting the socket-owning tasks only
+/// schedules their drop, so a blocking caller could still see an open peer;
+/// `shutdown(Both)` on a dup'd fd reaches the peer immediately.
+struct Closer {
+    rpc: Arc<DriverRpc>,
+    reader: tokio::task::AbortHandle,
+    sockets: [std::os::unix::net::UnixStream; 2],
+}
+
+impl Closer {
+    fn new(app: std::os::fd::OwnedFd, helper: std::os::fd::OwnedFd, rpc: Arc<DriverRpc>, reader: tokio::task::AbortHandle) -> Self {
+        Self { rpc, reader, sockets: [app.into(), helper.into()] }
+    }
+}
+
+impl Drop for Closer {
+    fn drop(&mut self) {
+        self.rpc.shutdown();
+        self.reader.abort();
+        for socket in &self.sockets {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// Ask the helper to bind the target window (once), when model decisions are allowed.
+fn bind_target(
+    deps: &Deps,
+    rpc: &Arc<DriverRpc>,
+    tx: &Arc<watch::Sender<Option<bool>>>,
+    once: &Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    if !(deps.caps)().decide || once.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let (rpc, tx) = (rpc.clone(), tx.clone());
+    tokio::spawn(async move {
+        let bound = rpc.target().await.is_ok();
+        tx.send_replace(Some(bound));
+    });
+}
+
+async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
+    // Any malformed helper line, EOF or error ends the reservation. Dropping
+    // either side never reconnects or retries a command.
+    if !helper.buffer().is_empty() || !app.buffer().is_empty() {
+        return None;
+    }
+    use std::os::fd::AsFd;
+    let (app, helper) = (app.into_inner(), helper.into_inner());
+    let (app_fd, helper_fd) = (app.as_fd().try_clone_to_owned().ok()?, helper.as_fd().try_clone_to_owned().ok()?);
+    let (read_half, mut write_half) = app.into_split();
+    let (rpc, mut notes) = DriverRpc::start(helper, &state.session);
+    let rpc = Arc::new(rpc);
+    let (out, mut lines) = mpsc::unbounded_channel::<Value>();
+    let (commands_tx, mut commands) = mpsc::unbounded_channel::<Option<Command>>();
+    // A dedicated reader keeps partial lines safe across `select!` rounds.
+    let reader = tokio::spawn(async move {
+        let mut reader = BufReader::new(read_half);
+        loop {
+            let command = read_from::<Command, _>(&mut reader).await;
+            let last = command.is_none();
+            if commands_tx.send(command).is_err() || last {
+                break;
+            }
+        }
+    });
+    let _closer = Closer::new(app_fd, helper_fd, rpc.clone(), reader.abort_handle());
+    let (target_tx, target_rx) = watch::channel(None::<bool>);
+    let target_tx = Arc::new(target_tx);
+    // `driver/target` is the only place the helper chooses a window, and a second call ends the
+    // reservation, so it is asked for at most once per session.
+    let bound_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let deps = state.deps.clone();
+    let mut ctx = Ctx {
+        core: state.core.clone(),
+        rpc: rpc.clone(),
+        out: out.clone(),
+        task: None,
+        cancel: None,
+    };
+    let session = state.session.clone();
+    let deadline = sleep(state.total);
+    tokio::pin!(deadline);
+    ctx.say(state_line("reserved", Some(&session), None));
+
+    let finished = 'session: loop {
+        tokio::select! {
+            biased;
+            note = notes.recv() => match note {
+                None => break 'session None,
+                Some(Note::Ended) => {
+                    ctx.interrupt();
+                    ctx.say(ended_event("revoked"));
+                }
+                Some(Note::Takeover(reason)) => {
+                    // The helper closed the fence itself; drop everything pending.
+                    ctx.interrupt();
+                    ctx.say(event("takeover", json!({"reason":reason})));
+                    ctx.say(phase_event("held"));
+                }
+                Some(Note::Confirmed { action_id, approved }) => ctx.confirmed(&action_id, approved),
+            },
+            _ = &mut deadline => {
+                // One-shot: an elapsed `Sleep` stays ready, so looping here would starve
+                // the `lines` arm and never deliver `ended`. Queue it and leave; the
+                // flush below writes it before both sockets close.
+                ctx.interrupt();
+                ctx.say(ended_event("timeout"));
+                break 'session Some(());
+            }
+            Some(line) = lines.recv() => {
+                if write_line(&mut write_half, &line).await.is_none() {
+                    break 'session None;
+                }
+                if line["event"] == "ended" {
+                    break 'session Some(());
+                }
+            }
+            command = commands.recv() => {
+                let Some(Some(command)) = command else { break 'session None };
+                let Some(name) = state.advance(command) else { break 'session None };
+                let seq = state.next - 1;
+                let effect = state.effect.take();
+                if state.phase == Phase::Ended {
+                    ctx.interrupt();
+                    // Best effort: the helper ends the reservation on stop.
+                    let _ = timeout(Duration::from_millis(300), rpc.stop()).await;
+                    ctx.say(state_line("ended", None, Some(seq)));
+                    break 'session Some(());
+                }
+                let special = matches!(effect, Some(Effect::Dial { .. } | Effect::VoiceToken(_)));
+                if !special {
+                    let mut object = state_line(name, Some(&session), Some(seq));
+                    if matches!(effect, Some(Effect::Consent)) {
+                        // The consented voice route needs its protected capability right now.
+                        // Otherwise the session continues with voice off and says so.
+                        let caps = (deps.caps)();
+                        let mut core = ctx.core.lock().unwrap();
+                        let allowed = match core.voice.as_str() {
+                            "local" => caps.voice_local,
+                            "cloud" => caps.voice_cloud,
+                            _ => true,
+                        };
+                        if !allowed {
+                            core.voice = "off".into();
+                            object["refused"] = json!("voice_unavailable");
+                        }
+                    }
+                    ctx.say(object);
+                }
+                match effect {
+                    Some(Effect::Consent) => bind_target(&deps, &rpc, &target_tx, &bound_once),
+                    Some(Effect::Goal { text }) => {
+                        // Decisions may have been allowed after consent: bind then (still exactly once).
+                        bind_target(&deps, &rpc, &target_tx, &bound_once);
+                        ctx.fence_closed(true);
+                        ctx.interrupt();
+                        let (gen, cancel) = new_goal(&ctx.core, &text);
+                        ctx.start_goal(&deps, &target_rx, gen, cancel);
+                    }
+                    Some(Effect::Continue) => {
+                        ctx.fence_closed(true);
+                        ctx.interrupt();
+                        let (gen, has_goal) = {
+                            let core = ctx.core.lock().unwrap();
+                            (core.planning_generation, core.goal.is_some())
+                        };
+                        if has_goal {
+                            ctx.start_goal(&deps, &target_rx, gen, watch::channel(false).0);
+                        } else {
+                            ctx.say(phase_event("ready"));
+                        }
+                    }
+                    Some(Effect::Onset) => {
+                        ctx.fence_closed(true);
+                        ctx.interrupt();
+                        ctx.say(phase_event("listening"));
+                    }
+                    Some(Effect::Interrupt) => {
+                        ctx.fence_closed(true);
+                        ctx.interrupt();
+                        if name == "paused" {
+                            ctx.say(phase_event("paused"));
+                        }
+                    }
+                    Some(Effect::Resume) => ctx.say(phase_event("ready")),
+                    Some(Effect::Rects(rects)) => {
+                        let rects = {
+                            let mut core = ctx.core.lock().unwrap();
+                            core.rects = rects;
+                            core.rects.clone()
+                        };
+                        drop(rpc.fence_rects(&rects));
+                    }
+                    Some(Effect::Dial { view, target, op, value }) => {
+                        // `begin`/`set` write the target app's control, so they need the
+                        // `supervised` capability read now (a switch turned off mid-session
+                        // stops writes). `end`/`revert` stay open so a dial already open can
+                        // still close or put the original value back.
+                        let writes = !matches!(op.as_str(), "end" | "revert");
+                        let blocked = {
+                            let core = ctx.core.lock().unwrap();
+                            core.cue.is_some() || core.acting
+                        } || (writes && !(deps.caps)().supervised);
+                        // The reply keeps the session's own state (`ready`) so the app's
+                        // reply decoder never meets an unknown state; `value/min/max`
+                        // ride along on success, `refused` on a refusal. The helper call
+                        // runs off the loop (up to 3 s) so onset, Stop and takeover stay prompt.
+                        let mut object = state_line(name, Some(&session), Some(seq));
+                        let (out, rpc) = (ctx.out.clone(), rpc.clone());
+                        tokio::spawn(async move {
+                            let answer = if blocked {
+                                None
+                            } else {
+                                timeout(Duration::from_secs(3), rpc.dial(view, &target, &op, value))
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok)
+                            };
+                            match answer {
+                                Some(v) if v["value"].is_number() && v["min"].is_number() && v["max"].is_number() => {
+                                    for key in ["value", "min", "max"] {
+                                        object[key] = v[key].clone();
+                                    }
+                                }
+                                _ => object["refused"] = json!("not_allowed"),
+                            }
+                            let _ = out.send(object);
+                        });
+                    }
+                    Some(Effect::VoiceToken(route)) => {
+                        // Same reply form as `dial`: the session's own state, plus the fields.
+                        // Minted off the loop so Stop, onset and takeover stay prompt.
+                        let mut object = state_line(name, Some(&session), Some(seq));
+                        let (out, deps, core) = (ctx.out.clone(), deps.clone(), ctx.core.clone());
+                        tokio::spawn(async move {
+                            match mint_token(&deps, &core, &route).await {
+                                Some(m) => {
+                                    object["token"] = json!(m.token);
+                                    object["expires_at"] = json!(m.expires_at);
+                                    object["model"] = json!(m.model);
+                                }
+                                None => object["refused"] = json!("unavailable"),
+                            }
+                            let _ = out.send(object);
+                        });
+                    }
+                    None => {}
+                }
+            }
         }
     };
-    tokio::select! {
-        biased;
-        _ = helper.fill_buf() => return None,
-        result = timeout(TOTAL, session) => result.ok()??,
+    // Flush what was already queued (the final `ended`, a stop reply), then
+    // close everything. Dropping the halves closes both sockets.
+    ctx.interrupt();
+    reader.abort();
+    rpc.shutdown();
+    if finished.is_some() {
+        while let Ok(line) = lines.try_recv() {
+            write_line(&mut write_half, &line).await?;
+        }
     }
-    drop(helper);
-    reply(&mut app, "ended", None).await
+    finished
 }
+
+mod capabilities;
+mod voice_token;
 
 #[cfg(test)]
 mod tests;

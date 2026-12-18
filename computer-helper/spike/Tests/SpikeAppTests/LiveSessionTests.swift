@@ -1,0 +1,717 @@
+#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+import AppKit
+import XCTest
+@testable import SpikeCore
+@testable import SpikeApp
+
+final class FakeBackend: LiveBackend, @unchecked Sendable {
+  var delivered = [LiveAct]()
+  var result: Bool? = true
+  var deliverError: Error?
+  var revalidateError: Error?
+  var bindError: Error?
+  var dialCalls = 0
+  var dialOps = [String]()
+  func bindTarget() throws -> LiveTargetInfo {
+    if let bindError { throw bindError }
+    return LiveTargetInfo(app: "Calculator", windowTitle: "Calculator")
+  }
+  /// When set, `observe` returns the real §3.2 projection (built and encoded like `LiveHelperBackend` does).
+  var projection: ((UInt64) -> [String: Any])?
+  func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any] {
+    projection?(view) ?? ["view": view, "withheld": NSNull()]
+  }
+  var exempt = [CGRect]()
+  var aborts = 0, closes = 0
+  func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws { self.exempt = exempt; if let revalidateError { throw revalidateError } }
+  func abortDial() { aborts += 1 }
+  func close() { closes += 1 }
+  func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
+    try guardOpen()
+    if let deliverError { throw deliverError }
+    delivered.append(act)
+    return result
+  }
+  func dial(view: UInt64, ref: String, op: String, value: Double?) throws -> (value: Double, min: Double, max: Double) {
+    dialCalls += 1
+    dialOps.append(op)
+    return (0.5, 0, 1)
+  }
+}
+
+final class FakeCapture: LiveCueCapturing, @unchecked Sendable {
+  var handler: (@Sendable (LiveCueKey) -> Void)?
+  var starts = 0, stops = 0
+  var canStart = true
+  func start(_ handler: @escaping @Sendable (LiveCueKey) -> Void) -> Bool {
+    starts += 1
+    guard canStart else { return false }
+    self.handler = handler
+    return true
+  }
+  func stop() { stops += 1; handler = nil }
+}
+
+final class LiveSessionTests: XCTestCase {
+  let session = String(repeating: "a", count: 64)
+  let action1 = String(repeating: "1", count: 32)
+  let action2 = String(repeating: "2", count: 32)
+  var backend = FakeBackend()
+  var capture = FakeCapture()
+  var sent = [[String: Any]]()
+  var ended = 0, escapes = 0
+  var keysUp = true
+  let sink = NSLock()
+  var live: LiveSession!
+  var nextID = 2
+
+  override func setUp() {
+    backend = FakeBackend(); capture = FakeCapture(); sent = []; ended = 0; escapes = 0; keysUp = true; nextID = 2; autoApprove = true
+    var config = LiveSession.Config()
+    config.releaseTimeout = 0.05; config.releasePoll = 0.005
+    config.keysUp = { [unowned self] in keysUp }
+    live = LiveSession(session: session, backend: backend, capture: capture, config: config,
+      send: { [unowned self] in sink.lock(); sent.append($0); sink.unlock() },
+      onEscape: { [unowned self] in sink.lock(); escapes += 1; sink.unlock() },
+      onEnd: { [unowned self] in sink.lock(); ended += 1; sink.unlock() })
+  }
+
+  private func drain() { live.actionQueue.sync {}; live.notifyQueue.sync {} }
+  private func line(_ method: String, _ extra: [String: Any] = [:], id: Int? = nil, session: String? = nil) -> Data {
+    var params = extra; params["session"] = session ?? self.session
+    let object: [String: Any] = ["jsonrpc": "2.0", "id": id ?? nextID, "method": method, "params": params]
+    if id == nil { nextID += 1 }
+    return try! JSONSerialization.data(withJSONObject: object)
+  }
+  @discardableResult private func call(_ method: String, _ extra: [String: Any] = [:]) -> [String: Any]? {
+    sink.lock(); let before = sent.count; sink.unlock()
+    live.receive(line(method, extra))
+    drain()
+    sink.lock(); defer { sink.unlock() }
+    return sent.count > before ? sent.last : nil
+  }
+  private func result(_ r: [String: Any]?) -> [String: Any] { (r?["result"] as? [String: Any]) ?? [:] }
+  private func error(_ r: [String: Any]?) -> String? { (r?["error"] as? [String: Any])?["message"] as? String }
+
+  private func binding(gen: Int = 1, intent: Int = 1, view: Int = 1, id: String? = nil) -> [String: Any] {
+    ["owner": ["kind": "driver_session", "session": session], "planning_generation": gen, "intent_revision": intent,
+     "view": view, "action_id": id ?? action1]
+  }
+  /// What the person's ⌘↵ does: cue pending, approve key, keys already up.
+  private func approve(_ id: String) {
+    call("driver/cue", ["action_id": id, "pending": true])
+    capture.handler?(.approve)
+    drain()
+  }
+  var autoApprove = true
+  private func act(_ proposal: [String: Any], value: String? = nil, gen: Int = 1, intent: Int = 1, view: Int = 1, id: String? = nil) -> [String: Any] {
+    if autoApprove, ["click", "scroll", "replace_field"].contains(proposal["verb"] as? String) { approve(id ?? action1) }
+    var p: [String: Any] = ["binding": binding(gen: gen, intent: intent, view: view, id: id), "proposal": proposal]
+    if let value { p["value"] = value }
+    return result(call("driver/act", p))
+  }
+  private let click: [String: Any] = ["verb": "click", "view": 1, "ref": "e1"]
+  /// bound + observed view 1 + fence open at generation 1
+  private func ready() {
+    XCTAssertEqual(result(call("driver/target"))["bound"] as? Bool, true)
+    XCTAssertNotNil(call("driver/observe", ["view": 1, "detail": "ax"])?["result"])
+    XCTAssertEqual(result(call("driver/fence", ["open": true, "planning_generation": 1]))["open"] as? Bool, true)
+  }
+
+  // MARK: channel rules
+  func testBadSessionIdSequenceOrMethodEndsTheReservation() {
+    live.receive(line("driver/target", session: other())); XCTAssertEqual(ended, 1)
+    live.receive(line("driver/target", id: 7)); XCTAssertEqual(ended, 2)
+    live.receive(line("driver/nope")); XCTAssertEqual(ended, 3)
+    live.receive(Data("not json".utf8)); XCTAssertEqual(ended, 4)
+    live.receive(Data(repeating: 32, count: LiveSession.maxRequestLine + 1)); XCTAssertEqual(ended, 5)
+  }
+  private func other() -> String { String(repeating: "b", count: 64) }
+
+  func testIdsMustStartAtTwoAndNeverRepeat() {
+    live.receive(line("driver/target", id: 1)); XCTAssertEqual(ended, 1)
+    setUp()
+    XCTAssertEqual(result(call("driver/target"))["bound"] as? Bool, true)
+    live.receive(line("driver/target", id: 2)); XCTAssertEqual(ended, 1)
+  }
+
+  func testSecondTargetEndsAndTargetRefusalIsAnError() {
+    backend.bindError = Refusal("target_unavailable")
+    XCTAssertEqual(error(call("driver/target")), "target_unavailable")
+    XCTAssertNil(call("driver/target")); XCTAssertEqual(ended, 1)
+  }
+
+  /// Review finding (Negron #4): a refused bind must leave the session unbound, so a later
+  /// fence cannot open and a cue cannot arm the ⌘↵ tap with no target.
+  func testRefusedTargetLeavesNothingBound() {
+    backend.bindError = Refusal("target_unavailable")
+    XCTAssertEqual(error(call("driver/target")), "target_unavailable")
+    XCTAssertEqual(error(call("driver/observe", ["view": 1, "detail": "ax"])), "target_unavailable")
+    XCTAssertEqual(error(call("driver/cue", ["action_id": String(repeating: "c", count: 32), "pending": true])), "not_allowed")
+    XCTAssertEqual(error(call("driver/dial", ["view": 1, "ref": "e1", "op": "begin"])), "not_allowed")
+    XCTAssertEqual(ended, 0)
+  }
+
+  func testObserveNeedsTargetAndStrictlyIncreasingViews() {
+    XCTAssertEqual(error(call("driver/observe", ["view": 1, "detail": "ax"])), "target_unavailable")
+    call("driver/target")
+    XCTAssertNotNil(call("driver/observe", ["view": 5, "detail": "ax"])?["result"])
+    XCTAssertEqual(error(call("driver/observe", ["view": 5, "detail": "ax"])), "stale")
+    XCTAssertEqual(error(call("driver/observe", ["view": 4, "detail": "ax"])), "stale")
+    XCTAssertNil(call("driver/observe", ["view": 6, "detail": "bogus"])); XCTAssertEqual(ended, 1)
+  }
+
+  func testSecondRequestWhileOneIsInFlightEndsButFenceAndStopStillRun() {
+    let gate = DispatchSemaphore(value: 0)
+    live.actionQueue.async { gate.wait() }
+    live.receive(line("driver/target"))          // queued behind the blocker, in flight
+    live.receive(line("driver/observe", ["view": 1, "detail": "ax"]))
+    XCTAssertEqual(ended, 1)
+    gate.signal(); drain()
+  }
+
+  func testFenceAndStopAreProcessedWhileActionRuns() {
+    let gate = DispatchSemaphore(value: 0)
+    live.actionQueue.async { gate.wait() }
+    live.receive(line("driver/target"))
+    live.receive(line("driver/fence", ["open": false, "planning_generation": 2]))
+    sink.lock(); XCTAssertEqual(sent.count, 1); sink.unlock() // fence replied without waiting for the queue
+    live.receive(line("driver/stop")); XCTAssertEqual(ended, 1)
+    gate.signal(); drain()
+  }
+
+  // MARK: fence
+  func testFenceStartsClosedAndOpensOnlyForCurrentGeneration() {
+    call("driver/target")
+    XCTAssertFalse(live.isFenceOpen)
+    XCTAssertEqual(result(call("driver/fence", ["open": true, "planning_generation": 3]))["open"] as? Bool, true)
+    XCTAssertEqual(result(call("driver/fence", ["open": true, "planning_generation": 2]))["open"] as? Bool, false)
+    XCTAssertEqual(result(call("driver/fence", ["open": true, "planning_generation": 3]))["open"] as? Bool, true)
+    XCTAssertEqual(result(call("driver/fence", ["open": false, "planning_generation": 4]))["planning_generation"] as? Int, 4)
+    XCTAssertFalse(live.isFenceOpen)
+  }
+
+  func testFenceRefusesOpenBeforeTargetAndRejectsBadRects() {
+    XCTAssertEqual(result(call("driver/fence", ["open": true, "planning_generation": 1]))["open"] as? Bool, false)
+    XCTAssertNil(call("driver/fence", ["open": false, "planning_generation": 1, "island_rects": [[0, 0, 1]]]))
+    XCTAssertEqual(ended, 1)
+  }
+
+  // MARK: act
+  func testApprovedClickDeliversOnceAndClosesTheFence() {
+    ready()
+    let r = act(click)
+    XCTAssertEqual(r["status"] as? String, "verified"); XCTAssertEqual(r["effects"] as? Int, 1)
+    XCTAssertEqual(backend.delivered, [.click(ref: "e1")])
+    XCTAssertFalse(live.isFenceOpen)
+  }
+
+  func testReceiptMapping() {
+    ready(); backend.result = false
+    XCTAssertEqual(act(click)["status"] as? String, "no_visible_change")
+    call("driver/fence", ["open": true, "planning_generation": 1]); backend.result = nil
+    XCTAssertEqual(act(click, id: action2)["status"] as? String, "not_checked")
+  }
+
+  func testThrowAfterDeliveryStartedIsUncertainNotRetried() {
+    ready(); backend.deliverError = Refusal("boom")
+    let r = act(click)
+    XCTAssertEqual(r["status"] as? String, "uncertain"); XCTAssertEqual(r["effects"] as? Int, 1)
+    XCTAssertFalse(live.isFenceOpen)
+  }
+
+  func testRefusalBeforeAnyInputIsZeroEffects() {
+    ready(); backend.deliverError = LiveNotDelivered(code: "target_gone")
+    let r = act(click)
+    XCTAssertEqual(r["status"] as? String, "refused"); XCTAssertEqual(r["effects"] as? Int, 0)
+  }
+
+  func testRevalidateFailureIsStaleWithZeroEffects() {
+    ready(); backend.revalidateError = Refusal("stale")
+    let r = act(click)
+    XCTAssertEqual(r["status"] as? String, "stale"); XCTAssertEqual(r["effects"] as? Int, 0)
+    XCTAssertTrue(backend.delivered.isEmpty); XCTAssertFalse(live.isFenceOpen)
+  }
+
+  func testEveryBindingFieldIsRechecked() {
+    ready()
+    XCTAssertEqual(act(click, gen: 2)["status"] as? String, "stale")
+    XCTAssertEqual(act(["verb": "click", "view": 2, "ref": "e1"], view: 2)["status"] as? String, "stale")
+    XCTAssertEqual(act(click, intent: 3)["status"] as? String, "verified") // raises the high-water mark
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(click, intent: 2, id: action2)["status"] as? String, "stale")
+    XCTAssertEqual(backend.delivered.count, 1)
+  }
+
+  func testWrongOwnerKindOrSessionEnds() {
+    ready()
+    var b = binding(); b["owner"] = ["kind": "thread_turn", "turn_token": "x"]
+    XCTAssertNil(call("driver/act", ["binding": b, "proposal": click])); XCTAssertEqual(ended, 1)
+  }
+
+  // MARK: approval is minted only by the key capture, for one action
+  func testEffectWithoutApprovalIsRefusedWithZeroEffects() {
+    ready(); autoApprove = false
+    let r = act(click)
+    XCTAssertEqual(r["status"] as? String, "refused"); XCTAssertEqual(r["detail"] as? String, "not_approved")
+    XCTAssertEqual(r["effects"] as? Int, 0); XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testApprovalForAnotherActionDoesNotCount() {
+    ready(); autoApprove = false
+    approve(action2)
+    XCTAssertEqual(act(click)["detail"] as? String, "not_approved")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testDeclinedOrUnreleasedApprovalDoesNotCount() {
+    ready(); autoApprove = false
+    call("driver/cue", ["action_id": action1, "pending": true])
+    capture.handler?(.decline); drain()
+    XCTAssertEqual(act(click)["detail"] as? String, "not_approved")
+    keysUp = false
+    call("driver/cue", ["action_id": action1, "pending": true])
+    capture.handler?(.approve); drain()   // keys never released within the timeout ⇒ approved:false
+    XCTAssertEqual(act(click, id: action1)["detail"] as? String, "not_approved")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testOneApprovalSpendsOnOneActEvenWhenItIsRefused() {
+    ready(); autoApprove = false
+    approve(action1)
+    XCTAssertEqual(act(click, gen: 9)["status"] as? String, "stale")   // spent by the attempt
+    XCTAssertEqual(act(click)["detail"] as? String, "not_approved")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testClosingTheFenceVoidsAnApprovalAndAbortsDials() {
+    ready(); autoApprove = false
+    approve(action1)
+    call("driver/fence", ["open": false, "planning_generation": 1])   // onset closes it first
+    XCTAssertGreaterThanOrEqual(backend.aborts, 1)
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(click)["detail"] as? String, "not_approved")
+  }
+
+  /// The Island resizing between ⌘↵ and the act (a rects-only update) must not void the approval or the fence.
+  func testRectsOnlyFenceUpdateKeepsTheApprovalAndTheFence() {
+    ready(); autoApprove = false
+    approve(action1)
+    let r = result(call("driver/fence", ["island_rects": [[0, 0, 10, 10]]]))
+    XCTAssertEqual(r["open"] as? Bool, true); XCTAssertEqual(r["planning_generation"] as? Int, 1)
+    XCTAssertTrue(live.isFenceOpen)
+    XCTAssertEqual(act(click)["status"] as? String, "verified")
+    XCTAssertNil(call("driver/fence", ["island_rects": [[0, 0, 1]]]))   // malformed rects still end the reservation
+    XCTAssertEqual(ended, 1)
+  }
+
+  func testTakeoverVoidsAnApprovalAndStopClosesTheBackend() {
+    ready(); autoApprove = false
+    approve(action1)
+    live.human(LiveHumanEvent(kind: .pointerButton, location: CGPoint(x: 900, y: 900)))
+    XCTAssertGreaterThanOrEqual(backend.aborts, 1)
+    live.shutdown()
+    XCTAssertEqual(backend.closes, 1)
+  }
+
+  func testIslandRectsReachRevalidate() {
+    ready()
+    call("driver/fence", ["open": true, "planning_generation": 1, "island_rects": [[0, 0, 300, 80]]])
+    XCTAssertEqual(act(click)["status"] as? String, "verified")
+    XCTAssertEqual(backend.exempt, [CGRect(x: 0, y: 0, width: 300, height: 80)])
+  }
+
+  func testExactIntentFromTheFenceIsEnforcedBothWays() {
+    ready()
+    call("driver/fence", ["open": true, "planning_generation": 1, "intent_revision": 4])
+    XCTAssertEqual(act(click, intent: 5)["status"] as? String, "stale")   // newer than the host says
+    call("driver/fence", ["open": true, "planning_generation": 1, "intent_revision": 4])
+    XCTAssertEqual(act(click, intent: 3, id: action2)["status"] as? String, "stale")
+    call("driver/fence", ["open": true, "planning_generation": 1, "intent_revision": 4])
+    XCTAssertEqual(act(click, intent: 4, id: String(repeating: "3", count: 32))["status"] as? String, "verified")
+    XCTAssertNil(call("driver/fence", ["open": true, "planning_generation": 1, "intent_revision": -1])); XCTAssertEqual(ended, 1)
+  }
+
+  func testStrictProposalDecoderRejectsWhatTheHostWouldReject() {
+    ready()
+    XCTAssertEqual(act(["verb": "click", "view": 1, "ref": "e1", "extra": 1])["detail"] as? String, "bad_proposal")
+    XCTAssertEqual(act(["verb": "click", "view": 1, "ref": "x1"], id: action2)["detail"] as? String, "bad_proposal")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testClosedFenceRefuses() {
+    call("driver/target"); call("driver/observe", ["view": 1, "detail": "ax"])
+    call("driver/fence", ["open": false, "planning_generation": 1])
+    let r = act(click)
+    XCTAssertEqual(r["status"] as? String, "refused"); XCTAssertEqual(r["detail"] as? String, "fence_closed")
+  }
+
+  func testActionIdCanNeverDispatchTwice() {
+    ready()
+    XCTAssertEqual(act(click)["status"] as? String, "verified")
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    let r = act(click)
+    XCTAssertEqual(r["detail"] as? String, "action_replayed"); XCTAssertEqual(backend.delivered.count, 1)
+  }
+
+  func testValueOnlyWithReplaceFieldAndRulesAreEnforced() {
+    ready()
+    XCTAssertEqual(act(click, value: "x")["detail"] as? String, "bad_proposal")
+    let replace: [String: Any] = ["verb": "replace_field", "view": 1, "ref": "e2", "value": "v1"]
+    XCTAssertEqual(act(replace, value: "line\nbreak", id: action2)["detail"] as? String, "bad_value")
+    XCTAssertEqual(act(replace, value: String(repeating: "a", count: 513), id: action2)["detail"] as? String, "bad_value")
+    XCTAssertEqual(act(replace, value: "hello", id: action2)["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered, [.replace(ref: "e2", text: "hello")])
+  }
+
+  func testPointAndInspectNeverPostAndOtherVerbsAreRefused() {
+    ready()
+    let r = act(["verb": "point", "view": 1, "ref": "e1"])
+    XCTAssertEqual(r["effects"] as? Int, 0); XCTAssertEqual(r["status"] as? String, "verified")
+    XCTAssertTrue(backend.delivered.isEmpty)
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(["verb": "finish", "view": 1, "refs": []], id: action2)["detail"] as? String, "verb_not_allowed")
+  }
+
+  func testLedgerIsBounded() {
+    ready()
+    for i in 0..<(LiveSession.ledgerLimit + 5) {
+      call("driver/fence", ["open": true, "planning_generation": 1])
+      let id = String(format: "%032x", i + 1)
+      XCTAssertEqual(act(click, id: id)["status"] as? String, "verified")
+    }
+    XCTAssertEqual(backend.delivered.count, LiveSession.ledgerLimit + 5)
+  }
+
+  // MARK: takeover
+  func testPointerEventWithOpenFenceTakesOver() {
+    ready()
+    live.human(LiveHumanEvent(kind: .pointerButton, location: CGPoint(x: 500, y: 500)))
+    XCTAssertFalse(live.isFenceOpen); drain()
+    sink.lock(); let note = sent.last; sink.unlock()
+    XCTAssertEqual(note?["method"] as? String, "driver/takeover")
+    XCTAssertEqual((note?["params"] as? [String: Any])?["reason"] as? String, "pointer")
+    XCTAssertEqual(result(call("driver/fence", ["open": true, "planning_generation": 1]))["open"] as? Bool, false)
+  }
+
+  func testNothingIsTakeoverWhileFenceCueAndActAreAllIdle() {
+    call("driver/target")
+    live.human(LiveHumanEvent(kind: .key, keyCode: 0)); drain()
+    sink.lock(); XCTAssertEqual(sent.count, 1); sink.unlock()
+  }
+
+  func testIslandRectsAreExemptAndKeysAreNeverExempt() {
+    ready()
+    call("driver/fence", ["open": true, "planning_generation": 1, "island_rects": [[100, 100, 200, 50]]])
+    live.human(LiveHumanEvent(kind: .pointerMove, location: CGPoint(x: 150, y: 120)))
+    XCTAssertTrue(live.isFenceOpen)
+    live.human(LiveHumanEvent(kind: .pointerMove, location: CGPoint(x: 150, y: 400)))
+    XCTAssertFalse(live.isFenceOpen)
+  }
+
+  func testKeyboardAndEscapeReasons() {
+    XCTAssertEqual(LiveSession.takeoverReason(LiveHumanEvent(kind: .key, keyCode: 53), releasing: false, cuePending: false), "escape")
+    XCTAssertEqual(LiveSession.takeoverReason(LiveHumanEvent(kind: .key, keyCode: 0), releasing: false, cuePending: false), "keyboard")
+    XCTAssertEqual(LiveSession.takeoverReason(LiveHumanEvent(kind: .scroll), releasing: false, cuePending: false), "pointer")
+    // ⌘ alone is part of ⌘↵ while a cue is pending, but not otherwise.
+    let cmd = LiveHumanEvent(kind: .flags, flags: .maskCommand)
+    XCTAssertNil(LiveSession.takeoverReason(cmd, releasing: false, cuePending: true))
+    XCTAssertEqual(LiveSession.takeoverReason(cmd, releasing: false, cuePending: false), "keyboard")
+    XCTAssertEqual(LiveSession.takeoverReason(LiveHumanEvent(kind: .flags, flags: [.maskCommand, .maskShift]), releasing: true, cuePending: true), "keyboard")
+    // The Return key-up after an approval is exempt only while releasing.
+    let up = LiveHumanEvent(kind: .key, keyCode: 36, isKeyUp: true)
+    XCTAssertNil(LiveSession.takeoverReason(up, releasing: true, cuePending: true))
+    XCTAssertEqual(LiveSession.takeoverReason(up, releasing: false, cuePending: true), "keyboard")
+  }
+
+  func testTakeoverDuringAnActStopsBeforePostingAndLatchesUntilObserve() {
+    ready()
+    let gate = DispatchSemaphore(value: 0), started = DispatchSemaphore(value: 0)
+    final class Blocking: LiveBackend, @unchecked Sendable {
+      let started: DispatchSemaphore, gate: DispatchSemaphore
+      var posted = false
+      init(_ s: DispatchSemaphore, _ g: DispatchSemaphore) { started = s; gate = g }
+      func bindTarget() throws -> LiveTargetInfo { LiveTargetInfo(app: "A", windowTitle: "A") }
+      func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any] { [:] }
+      func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws {}
+      func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
+        started.signal(); gate.wait()
+        try guardOpen()
+        posted = true
+        return true
+      }
+      func dial(view: UInt64, ref: String, op: String, value: Double?) throws -> (value: Double, min: Double, max: Double) { (0, 0, 1) }
+    }
+    let blocking = Blocking(started, gate)
+    live = LiveSession(session: session, backend: blocking, capture: capture, send: { [unowned self] in sink.lock(); sent.append($0); sink.unlock() }, onEnd: {})
+    nextID = 2
+    call("driver/target"); call("driver/observe", ["view": 1, "detail": "ax"])
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    approve(action1)
+    live.receive(line("driver/act", ["binding": binding(), "proposal": click]))
+    XCTAssertEqual(started.wait(timeout: .now() + 1), .success)
+    live.human(LiveHumanEvent(kind: .key, keyCode: 0))
+    gate.signal(); drain()
+    XCTAssertFalse(blocking.posted)
+    sink.lock(); let receipts = sent.compactMap { $0["result"] as? [String: Any] }.filter { $0["action_id"] != nil }; sink.unlock()
+    XCTAssertEqual(receipts.last?["effects"] as? Int, 0)
+    XCTAssertEqual(result(call("driver/fence", ["open": true, "planning_generation": 1]))["open"] as? Bool, false)
+    XCTAssertNotNil(call("driver/observe", ["view": 2, "detail": "ax"])?["result"]) // fresh observation clears the latch
+    XCTAssertEqual(result(call("driver/fence", ["open": true, "planning_generation": 1]))["open"] as? Bool, true)
+  }
+
+  // MARK: cue
+  func testApprovalIsSentOnlyAfterKeysAreReleased() {
+    ready()
+    XCTAssertEqual(result(call("driver/cue", ["action_id": action1, "pending": true]))["pending"] as? Bool, true)
+    XCTAssertEqual(capture.starts, 1)
+    capture.handler?(.approve); drain()
+    sink.lock()
+    let confirmed = sent.last?["params"] as? [String: Any]
+    sink.unlock()
+    XCTAssertEqual(confirmed?["approved"] as? Bool, true)
+    XCTAssertEqual(confirmed?["action_id"] as? String, action1)
+    XCTAssertFalse(live.isCuePending); XCTAssertGreaterThanOrEqual(capture.stops, 1)
+  }
+
+  func testApprovalWithKeysStillDownIsNotApproved() {
+    ready(); keysUp = false
+    call("driver/cue", ["action_id": action1, "pending": true])
+    capture.handler?(.approve); drain()
+    sink.lock(); let confirmed = sent.last?["params"] as? [String: Any]; sink.unlock()
+    XCTAssertEqual(confirmed?["approved"] as? Bool, false)
+  }
+
+  func testDeclineSendsFalseAndFeedsTheEscapeCounter() {
+    ready()
+    call("driver/cue", ["action_id": action1, "pending": true])
+    capture.handler?(.decline); drain()
+    sink.lock(); let confirmed = sent.last?["params"] as? [String: Any]; let e = escapes; sink.unlock()
+    XCTAssertEqual(confirmed?["approved"] as? Bool, false); XCTAssertEqual(e, 1)
+  }
+
+  func testTakeoverInvalidatesAPendingCueAndNeverConfirms() {
+    ready()
+    call("driver/cue", ["action_id": action1, "pending": true])
+    live.human(LiveHumanEvent(kind: .pointerButton, location: CGPoint(x: 900, y: 900))); drain()
+    XCTAssertFalse(live.isCuePending)
+    capture.handler?(.approve) // handler was dropped by stop(); even if invoked late it is ignored
+    drain()
+    sink.lock(); let methods = sent.compactMap { $0["method"] as? String }; sink.unlock()
+    XCTAssertEqual(methods, ["driver/takeover"])
+  }
+
+  func testObserveAndFenceOpenAreRefusedWhileCuePending() {
+    ready()
+    call("driver/cue", ["action_id": action1, "pending": true])
+    XCTAssertEqual(error(call("driver/observe", ["view": 2, "detail": "ax"])), "not_allowed")
+    XCTAssertEqual(result(call("driver/fence", ["open": true, "planning_generation": 1]))["open"] as? Bool, false)
+    call("driver/cue", ["action_id": action1, "pending": false])
+    XCTAssertFalse(live.isCuePending)
+  }
+
+  func testCueNeedsATapAndAHexActionId() {
+    ready(); capture.canStart = false
+    XCTAssertEqual(error(call("driver/cue", ["action_id": action1, "pending": true])), "tap_unavailable")
+    XCTAssertFalse(live.isCuePending)
+    XCTAssertNil(call("driver/cue", ["action_id": "zz", "pending": true])); XCTAssertEqual(ended, 1)
+  }
+
+  func testTapLossInvalidatesCueAndNotifiesTakeover() {
+    ready()
+    call("driver/cue", ["action_id": action1, "pending": true])
+    capture.handler?(.tapLost); drain()
+    sink.lock(); let note = sent.last; sink.unlock()
+    XCTAssertEqual((note?["params"] as? [String: Any])?["reason"] as? String, "tap_lost")
+  }
+
+  // MARK: dial
+  func testDialIsRefusedWhileCuePendingOrTakeoverLatchedButEndStillWorks() {
+    call("driver/target")
+    let ok = result(call("driver/dial", ["view": 1, "ref": "e1", "op": "begin"]))
+    XCTAssertEqual(ok["value"] as? Double, 0.5)
+    call("driver/cue", ["action_id": action1, "pending": true])
+    XCTAssertEqual(error(call("driver/dial", ["view": 1, "ref": "e1", "op": "set", "value": 0.4])), "not_allowed")
+    call("driver/cue", ["action_id": action1, "pending": false])
+    live.human(LiveHumanEvent(kind: .pointerButton)) // no fence/cue/act ⇒ not a takeover
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    live.human(LiveHumanEvent(kind: .pointerButton, location: CGPoint(x: 9, y: 9)))
+    drain()   // the takeover notification is sent off-thread; let it land before the next reply
+    XCTAssertEqual(error(call("driver/dial", ["view": 1, "ref": "e1", "op": "set", "value": 0.4])), "not_allowed")
+    XCTAssertNotNil(call("driver/dial", ["view": 1, "ref": "e1", "op": "revert"])?["result"])
+  }
+
+  /// `probe` is accepted on the wire, and is refused in exactly the states `begin` is: no target, a pending
+  /// cue, a latched takeover. (An open fence alone is fine: the person's own drag runs with no goal.)
+  func testProbeIsOnTheWireAndRefusedLikeBegin() {
+    XCTAssertEqual(error(call("driver/dial", ["view": 1, "ref": "e1", "op": "probe"])), "not_allowed")   // not bound yet
+    call("driver/target")
+    let ok = result(call("driver/dial", ["view": 1, "ref": "e1", "op": "probe"]))
+    XCTAssertEqual([ok["value"] as? Double, ok["min"] as? Double, ok["max"] as? Double], [0.5, 0, 1])
+    XCTAssertEqual(backend.dialOps, ["probe"])
+    call("driver/cue", ["action_id": action1, "pending": true])
+    XCTAssertEqual(error(call("driver/dial", ["view": 1, "ref": "e1", "op": "probe"])), "not_allowed")
+    call("driver/cue", ["action_id": action1, "pending": false])
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    live.human(LiveHumanEvent(kind: .pointerButton, location: CGPoint(x: 9, y: 9)))
+    drain()
+    XCTAssertEqual(error(call("driver/dial", ["view": 1, "ref": "e1", "op": "probe"])), "not_allowed")
+    XCTAssertEqual(backend.dialOps, ["probe"], "refused probes never reach the backend")
+  }
+
+  func testShutdownSilencesEverything() {
+    ready(); live.shutdown()
+    XCTAssertNil(call("driver/observe", ["view": 2, "detail": "ax"]))
+    XCTAssertFalse(live.isFenceOpen)
+  }
+
+  // MARK: key classification
+  func testKeyClassification() {
+    func c(_ code: Int64, _ flags: CGEventFlags, up: Bool = false, repeat r: Bool = false, consumed: Set<Int64> = []) -> LiveKeyCapture.Decision {
+      LiveKeyCapture.classify(keyCode: code, flags: flags, isKeyUp: up, autorepeat: r, consumedDown: consumed)
+    }
+    XCTAssertEqual(c(36, .maskCommand), .approve)
+    XCTAssertEqual(c(76, [.maskCommand, .maskNumericPad, .maskNonCoalesced]), .approve)
+    XCTAssertEqual(c(36, [.maskCommand, .maskAlphaShift]), .approve)
+    XCTAssertEqual(c(36, [.maskCommand, .maskShift]), .pass)
+    XCTAssertEqual(c(36, []), .pass)
+    XCTAssertEqual(c(36, [.maskCommand], repeat: true), .consumeSilently)
+    XCTAssertEqual(c(53, []), .decline)
+    XCTAssertEqual(c(53, [.maskAlphaShift]), .decline)
+    XCTAssertEqual(c(53, .maskShift), .pass)
+    XCTAssertEqual(c(53, .maskCommand), .pass)
+    XCTAssertEqual(c(0, .maskCommand), .pass)
+    XCTAssertEqual(c(36, [], up: true, consumed: [36]), .consumeSilently)
+    XCTAssertEqual(c(36, [], up: true), .pass)
+  }
+
+  // MARK: registry wiring
+  func testRegistryRoutesRequestsAndSurvivesEnd() throws {
+    var sockets = [Int32](repeating: -1, count: 2)
+    XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets), 0)
+    defer { close(sockets[0]); close(sockets[1]) }
+    let registry = DriverRegistry()
+    let fake = FakeBackend()
+    registry.backendFactory = { fake }
+    registry.captureFactory = { FakeCapture() }
+    XCTAssertTrue(registry.reserve(session, channel: sockets[0], lease: ActionLease()))
+    _ = Wire.firstLine(fd: sockets[1], limit: 512, timeout: 1)
+    registry.receive(session, line("driver/target"))
+    let data = try XCTUnwrap(Wire.firstLine(fd: sockets[1], limit: 4096, timeout: 2))
+    let reply = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    XCTAssertEqual((reply["result"] as? [String: Any])?["app"] as? String, "Calculator")
+    registry.receive(session, line("driver/bogus"))
+    let ending = Wire.firstLine(fd: sockets[1], limit: 512, timeout: 1)
+    XCTAssertTrue(ending.map { String(decoding: $0, as: UTF8.self).contains("driver/ended") } == true)
+    XCTAssertTrue(registry.admitOperation()); registry.finishOperation()
+  }
+
+  // MARK: C2 fixtures shared with the Rust host
+
+  private func repoFile(_ path: String) -> URL {
+    var root = URL(fileURLWithPath: #filePath)
+    for _ in 0..<5 { root.deleteLastPathComponent() }
+    return root.appendingPathComponent(path)
+  }
+  private func canonical(_ object: Any) throws -> String {
+    String(decoding: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]), as: UTF8.self)
+  }
+
+  /// Replays the exact request lines the Rust host sends (docs/apexdriver/fixtures/c2-host-requests.jsonl, asserted
+  /// against the host by `c2_host_requests_match_the_committed_fixture_the_helper_replays`) into a real
+  /// `LiveSession`, with ⌘↵ pressed when the cue goes up, and compares everything the helper sends back to
+  /// c2-helper-lines.jsonl, which the Rust host's `c2_helper_lines_drive_the_host_flow_to_the_end` parses with its own types.
+  func testHostRequestFixtureIsAcceptedAndRepliesMatchTheCommittedLines() throws {
+    let requests = try String(contentsOf: repoFile("docs/apexdriver/fixtures/c2-host-requests.jsonl"), encoding: .utf8)
+      .split(separator: "\n").map(String.init)
+    XCTAssertGreaterThanOrEqual(requests.count, 9)
+    let node = LiveNode<Int>(role: "AXButton", label: "Blue adapter", frame: CGRect(x: 10, y: 10, width: 40, height: 20),
+                             actions: ["AXPress"], handle: 1)
+    let geometry = try LiveGeometry(windowFrame: CGRect(x: 0, y: 0, width: 200, height: 100), scale: 1,
+                                    imageSize: IntSize(200, 100), generation: 1)
+    backend.projection = { view in
+      let (obs, _) = LiveObservationBuilder.build(view: view, scene: 4, app: "Calculator", windowTitle: "Calculator",
+                                                  geometry: geometry, nodes: [node], image: nil)
+      return (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(obs))) as? [String: Any] ?? [:]
+    }
+    autoApprove = false
+    for line in requests {
+      live.receive(Data(line.utf8)); drain()
+      let request = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+      if request["method"] as? String == "driver/cue", (request["params"] as? [String: Any])?["pending"] as? Bool == true {
+        capture.handler?(.approve); drain()   // the person's ⌘↵
+      }
+    }
+    XCTAssertEqual(backend.delivered, [.click(ref: "e1")])
+    XCTAssertEqual(backend.dialOps, ["begin", "probe"])   // the host's By Feel probe is accepted, in order
+    XCTAssertEqual(ended, 1)   // the fixture ends with driver/stop
+    sink.lock(); let replies = sent; sink.unlock()
+    let produced = try replies.map { try canonical($0) }.joined(separator: "\n") + "\n"
+    let path = repoFile("docs/apexdriver/fixtures/c2-helper-lines.jsonl")
+    if ProcessInfo.processInfo.environment["APEX_WRITE_FIXTURES"] != nil { try produced.write(to: path, atomically: true, encoding: .utf8) }
+    XCTAssertEqual(try String(contentsOf: path, encoding: .utf8), produced, "regenerate with APEX_WRITE_FIXTURES=1")
+  }
+
+  // MARK: review fixes
+
+  /// A cue the host never clears (expired on its side, lost message) must not keep ⌘↵/Esc captured.
+  func testHelperExpiresAStaleCueAndDestroysTheTap() throws {
+    var config = LiveSession.Config()
+    config.cueWindow = 0.15
+    let capture = FakeCapture()
+    let local = LiveSession(session: session, backend: backend, capture: capture, config: config,
+                            send: { [unowned self] in sink.lock(); sent.append($0); sink.unlock() }, onEnd: {})
+    func go(_ method: String, _ extra: [String: Any]) {
+      var params = extra; params["session"] = session
+      local.receive(try! JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": nextID, "method": method, "params": params] as [String: Any]))
+      nextID += 1
+      local.actionQueue.sync {}
+    }
+    go("driver/target", [:])
+    go("driver/cue", ["action_id": action1, "pending": true])
+    XCTAssertTrue(local.isCuePending)
+    XCTAssertEqual(capture.stops, 0)
+    let deadline = Date().addingTimeInterval(3)
+    while local.isCuePending, Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+    XCTAssertFalse(local.isCuePending)
+    XCTAssertEqual(capture.stops, 1)
+    XCTAssertNil(capture.handler)
+  }
+
+  /// Several threads write lines (reader, action queue, notifications); the transport must see whole lines.
+  func testOutputLinesNeverInterleave() {
+    let inside = NSLock()
+    var active = 0, overlapped = false, lines = 0
+    let local = LiveSession(session: session, backend: backend, capture: capture,
+      send: { _ in
+        inside.lock(); active += 1; if active > 1 { overlapped = true }; lines += 1; inside.unlock()
+        Thread.sleep(forTimeInterval: 0.002)   // a slow, chunked write
+        inside.lock(); active -= 1; inside.unlock()
+      }, onEnd: {})
+    var params: [String: Any] = ["session": session, "open": false, "planning_generation": 1]
+    let fence = { (id: Int) in
+      params["session"] = self.session
+      local.receive(try! JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": id, "method": "driver/fence", "params": params] as [String: Any]))
+    }
+    // Fence replies come from the reader thread; notifications come from the notify queue at the same time.
+    let group = DispatchGroup()
+    group.enter()
+    DispatchQueue.global().async { for id in 2...21 { fence(id) }; group.leave() }
+    group.enter()
+    DispatchQueue.global().async {
+      for _ in 0..<20 { local.notifyQueue.async { local.notifyForTest() } }
+      local.notifyQueue.sync {}
+      group.leave()
+    }
+    group.wait()
+    XCTAssertFalse(overlapped, "two lines were written at the same time")
+    XCTAssertEqual(lines, 40)
+  }
+
+  func testDefaultBackendFailsClosed() {
+    let b = LiveUnwiredBackend()
+    XCTAssertThrowsError(try b.bindTarget())
+    XCTAssertThrowsError(try b.deliver(.click(ref: "e1"), view: 1, id: "x", guardOpen: {}))
+  }
+}
+#endif
