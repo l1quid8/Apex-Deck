@@ -65,6 +65,8 @@ pub(super) struct Core {
     pub rects: Vec<[i64; 4]>,
     pub profile: Option<String>,
     pub voice: String,
+    /// How long a cue waits for ⌘↵ (a field so tests can shorten it).
+    pub cue_window: Duration,
 }
 
 impl Core {
@@ -83,6 +85,7 @@ impl Core {
             rects: Vec::new(),
             profile: None,
             voice: "off".into(),
+            cue_window: CUE_WINDOW,
         }
     }
 
@@ -111,6 +114,8 @@ pub(super) struct Preview {
     pub(super) core: Shared,
     pub(super) effect: Option<Effect>,
     pub(super) deps: Deps,
+    /// The session's lifetime limit (a field so tests can shorten it).
+    pub(super) total: Duration,
 }
 
 impl Preview {
@@ -126,6 +131,7 @@ impl Preview {
             session,
             effect: None,
             deps: Deps::inert(),
+            total: MAX_SESSION,
         })
     }
 

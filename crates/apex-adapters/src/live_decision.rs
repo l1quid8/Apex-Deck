@@ -328,7 +328,22 @@ fn check_base_url(base: &str) -> Option<String> {
     if !(lower.starts_with("https://") || lower.starts_with("http://")) || trimmed.contains('@') || trimmed.contains('?') || trimmed.contains('#') {
         return None;
     }
+    // The key and the screen text ride on this call: plaintext only to this machine.
+    if lower.starts_with("http://") && !is_loopback_host(&lower["http://".len()..]) {
+        return None;
+    }
     Some(trimmed.to_string())
+}
+
+/// `host[:port][/path]` names this machine (`localhost`, `127.x.y.z`, `[::1]`).
+fn is_loopback_host(rest: &str) -> bool {
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host == "localhost" || host == "::1" || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Core call up to the raw proposal bytes, with codec and transport injected.
@@ -482,5 +497,11 @@ mod tests {
         assert!(check_base_url("file:///etc").is_none());
         assert!(check_base_url("https://u:p@host/v1").is_none());
         assert!(check_base_url("https://host/v1?x=1").is_none());
+        // Plaintext HTTP carries the key and screen text: loopback only.
+        assert!(check_base_url("http://203.0.113.9/v1").is_none());
+        assert!(check_base_url("http://localhost.evil.example/v1").is_none());
+        assert!(check_base_url("http://127.0.0.1:8080/v1").is_some());
+        assert!(check_base_url("http://localhost:11434/v1").is_some());
+        assert!(check_base_url("http://[::1]:8080/v1").is_some());
     }
 }

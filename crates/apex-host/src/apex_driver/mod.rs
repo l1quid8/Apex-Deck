@@ -26,8 +26,6 @@ use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
-const TOTAL: Duration = Duration::from_secs(600);
-
 pub(crate) struct LiveSessionCoordinator {
     slot: Mutex<()>,
     enabled: watch::Sender<bool>,
@@ -410,7 +408,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
         cancel: None,
     };
     let session = state.session.clone();
-    let deadline = sleep(TOTAL);
+    let deadline = sleep(state.total);
     tokio::pin!(deadline);
     ctx.say(state_line("reserved", Some(&session), None));
 
@@ -432,8 +430,12 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                 Some(Note::Confirmed { action_id, approved }) => ctx.confirmed(&action_id, approved),
             },
             _ = &mut deadline => {
+                // One-shot: an elapsed `Sleep` stays ready, so looping here would starve
+                // the `lines` arm and never deliver `ended`. Queue it and leave; the
+                // flush below writes it before both sockets close.
                 ctx.interrupt();
                 ctx.say(ended_event("timeout"));
+                break 'session Some(());
             }
             Some(line) = lines.recv() => {
                 if write_line(&mut write_half, &line).await.is_none() {
@@ -457,7 +459,23 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                 }
                 let special = matches!(effect, Some(Effect::Dial { .. } | Effect::VoiceToken(_)));
                 if !special {
-                    ctx.say(state_line(name, Some(&session), Some(seq)));
+                    let mut object = state_line(name, Some(&session), Some(seq));
+                    if matches!(effect, Some(Effect::Consent)) {
+                        // The consented voice route needs its protected capability right now.
+                        // Otherwise the session continues with voice off and says so.
+                        let caps = (deps.caps)();
+                        let mut core = ctx.core.lock().unwrap();
+                        let allowed = match core.voice.as_str() {
+                            "local" => caps.voice_local,
+                            "cloud" => caps.voice_cloud,
+                            _ => true,
+                        };
+                        if !allowed {
+                            core.voice = "off".into();
+                            object["refused"] = json!("voice_unavailable");
+                        }
+                    }
+                    ctx.say(object);
                 }
                 match effect {
                     Some(Effect::Consent) => bind_target(&deps, &rpc, &target_tx, &bound_once),
@@ -508,35 +526,39 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                             let core = ctx.core.lock().unwrap();
                             core.cue.is_some() || core.acting
                         };
-                        let answer = if blocked {
-                            None
-                        } else {
-                            timeout(Duration::from_secs(3), rpc.dial(view, &target, &op, value))
-                                .await
-                                .ok()
-                                .and_then(Result::ok)
-                        };
                         // The reply keeps the session's own state (`ready`) so the app's
                         // reply decoder never meets an unknown state; `value/min/max`
-                        // ride along on success, `refused` on a refusal.
+                        // ride along on success, `refused` on a refusal. The helper call
+                        // runs off the loop (up to 3 s) so onset, Stop and takeover stay prompt.
                         let mut object = state_line(name, Some(&session), Some(seq));
-                        match answer {
-                            Some(v) if v["value"].is_number() && v["min"].is_number() && v["max"].is_number() => {
-                                for key in ["value", "min", "max"] {
-                                    object[key] = v[key].clone();
+                        let (out, rpc) = (ctx.out.clone(), rpc.clone());
+                        tokio::spawn(async move {
+                            let answer = if blocked {
+                                None
+                            } else {
+                                timeout(Duration::from_secs(3), rpc.dial(view, &target, &op, value))
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok)
+                            };
+                            match answer {
+                                Some(v) if v["value"].is_number() && v["min"].is_number() && v["max"].is_number() => {
+                                    for key in ["value", "min", "max"] {
+                                        object[key] = v[key].clone();
+                                    }
                                 }
+                                _ => object["refused"] = json!("not_allowed"),
                             }
-                            _ => object["refused"] = json!("not_allowed"),
-                        }
-                        ctx.say(object);
+                            let _ = out.send(object);
+                        });
                     }
                     Some(Effect::VoiceToken(route)) => {
                         // Same reply form as `dial`: the session's own state, plus the fields.
                         // Minted off the loop so Stop, onset and takeover stay prompt.
                         let mut object = state_line(name, Some(&session), Some(seq));
-                        let (out, deps) = (ctx.out.clone(), deps.clone());
+                        let (out, deps, core) = (ctx.out.clone(), deps.clone(), ctx.core.clone());
                         tokio::spawn(async move {
-                            match mint_token(&deps, &route).await {
+                            match mint_token(&deps, &core, &route).await {
                                 Some(m) => {
                                     object["token"] = json!(m.token);
                                     object["expires_at"] = json!(m.expires_at);

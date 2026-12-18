@@ -504,6 +504,9 @@ mod live {
         task: tokio::task::JoinHandle<Option<()>>,
         core: session::Shared,
         decider: Arc<FakeDecider>,
+        /// Live switch for `supervised`, read by the capability closure.
+        supervised: Arc<std::sync::atomic::AtomicBool>,
+        consent_reply: serde_json::Value,
     }
     impl Rig {
         fn count(&self, method: &str) -> usize {
@@ -518,6 +521,11 @@ mod live {
     }
 
     async fn rig(decider: Arc<FakeDecider>, level: Level, supervised: bool, reply: Arc<Reply>, prep: impl FnOnce(&Preview)) -> Rig {
+        rig_voice(decider, level, supervised, reply, prep, "off", false).await
+    }
+    async fn rig_voice(decider: Arc<FakeDecider>, level: Level, supervised: bool, reply: Arc<Reply>, prep: impl FnOnce(&Preview), voice: &str, voice_local: bool) -> Rig {
+        let supervised_flag = Arc::new(std::sync::atomic::AtomicBool::new(supervised));
+        let flag = supervised_flag.clone();
         let (server, app) = UnixStream::pair().unwrap();
         let (control, peer) = UnixStream::pair().unwrap();
         let (log, raw, inject) = helper(peer, reply);
@@ -525,7 +533,7 @@ mod live {
         let d = decider.clone();
         preview.deps = Deps {
             decider: d,
-            caps: Arc::new(move || Capabilities { decide: true, supervised, voice_cloud: true, ..Default::default() }),
+            caps: Arc::new(move || Capabilities { decide: true, supervised: flag.load(Ordering::SeqCst), voice_cloud: true, voice_local, ..Default::default() }),
             profile: Arc::new(move |_| Some((DecisionConfig { base_url: "http://x".into(), route: Route::ChatCompletions, model: "m".into(), key_name: None }, level))),
             mint: Arc::new(|route| Box::pin(async move {
                 if route == "openai" || route == "gemini" {
@@ -541,10 +549,10 @@ mod live {
         assert_eq!(first["state"], "reserved");
         assert!(first.get("seq").is_none());
         app.session = first["session"].as_str().unwrap().to_string();
-        app.send("consent", json!({"profile":"p","voice":"off"})).await;
+        app.send("consent", json!({"profile":"p","voice":voice})).await;
         let ready = app.next().await;
         assert_eq!((ready["state"].clone(), ready["seq"].clone()), (json!("ready"), json!(1)));
-        Rig { app, log, raw, inject, task, core, decider }
+        Rig { app, log, raw, inject, task, core, decider, supervised: supervised_flag, consent_reply: ready }
     }
     fn default() -> Arc<Reply> {
         Arc::new(default_reply)
@@ -816,7 +824,7 @@ mod live {
         };
         // 1. Supervised click → approve → finish, with dial, rects, pause/resume, mute, stop.
         let reply: Arc<Reply> = Arc::new(|m, p| if m == "driver/dial" { Some(json!({"value":0.4,"min":0,"max":1})) } else { default_reply(m, p) });
-        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        let mut r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}, "cloud", false).await;
         r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
         r.app.next().await;
         r.app.send("island_rects", json!({"rects":[[10,20,300,40]]})).await;
@@ -870,7 +878,7 @@ mod live {
     /// The one flow both C2 fixtures describe: target at consent, a dial, the Island rects, a goal, the
     /// cue, the helper's approval, one act, the next observation, and Stop.
     async fn c2_flow(reply: Arc<Reply>, confirmed: Option<serde_json::Value>) -> (Vec<serde_json::Value>, String) {
-        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        let mut r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}, "cloud", false).await;
         r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
         r.app.next().await;
         r.app.send("island_rects", json!({"rects":[[10,20,300,40]]})).await;
@@ -992,6 +1000,97 @@ mod live {
         let _ = r.decider;
     }
 
+    // ── review fixes ─────────────────────────────────────────────────────────
+
+    /// A cue that times out on the host must switch the helper's ⌘↵/Esc tap off.
+    #[tokio::test]
+    async fn an_expired_cue_switches_the_helpers_key_tap_off() {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |p| {
+            p.core.lock().unwrap().cue_window = Duration::from_millis(300);
+        }).await;
+        goal(&mut r.app, "press it").await;
+        let seen = r.app.until(|v| v["event"] == "confirm_cleared").await;
+        assert_eq!(seen.last().unwrap()["outcome"], "expired");
+        sleep(Duration::from_millis(100)).await;
+        let off = r.log.lock().unwrap().iter().filter(|(m, p)| m == "driver/cue" && p["pending"] == false).count();
+        assert_eq!(off, 1, "the helper was never told the cue is over");
+    }
+
+    /// The 600 s limit is one-shot: `ended{timeout}` is delivered and the session task returns.
+    #[tokio::test]
+    async fn the_session_deadline_ends_the_session_once() {
+        let (server, app) = UnixStream::pair().unwrap();
+        let (control, peer) = UnixStream::pair().unwrap();
+        let (_log, _raw, _inject) = helper(peer, default());
+        let mut preview = Preview::new().unwrap();
+        preview.total = Duration::from_millis(200);
+        let task = tokio::spawn(run(BufReader::new(server), BufReader::new(control), preview));
+        let mut app = BufReader::new(app);
+        let first = read_from::<serde_json::Value, _>(&mut app).await.unwrap();
+        assert_eq!(first["state"], "reserved");
+        let ended = timeout(Duration::from_secs(3), async {
+            loop {
+                let v = read_from::<serde_json::Value, _>(&mut app).await?;
+                if v["event"] == "ended" { return Some(v); }
+            }
+        }).await.expect("the deadline never delivered ended (spin)").expect("closed before ended");
+        assert_eq!(ended["reason"], "timeout");
+        assert!(timeout(Duration::from_secs(3), task).await.expect("task never returned").unwrap().is_some());
+    }
+
+    /// Voice routes need their protected capability at consent; a refused route runs with voice off.
+    #[tokio::test]
+    async fn consent_refuses_a_voice_route_whose_capability_is_off() {
+        // voice_local is off in the rig's capabilities.
+        let r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}, "local", false).await;
+        assert_eq!(r.consent_reply["refused"], "voice_unavailable");
+        assert_eq!(r.core.lock().unwrap().voice, "off");
+        let r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}, "local", true).await;
+        assert!(r.consent_reply.get("refused").is_none());
+        assert_eq!(r.core.lock().unwrap().voice, "local");
+        let r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}, "off", false).await;
+        assert!(r.consent_reply.get("refused").is_none());
+    }
+
+    /// A credential is minted only for a session that consented to the cloud route.
+    #[tokio::test]
+    async fn a_voice_token_is_minted_only_for_a_cloud_consent() {
+        let mut r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}, "local", true).await;
+        r.app.send("voice_token", json!({"route":"openai"})).await;
+        let v = r.app.next().await;
+        assert_eq!((v["state"].clone(), v["refused"].clone()), (json!("ready"), json!("unavailable")));
+        assert!(v.get("token").is_none());
+        let mut r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}, "cloud", false).await;
+        r.app.send("voice_token", json!({"route":"openai"})).await;
+        assert_eq!(r.app.next().await["token"], "ek_test_token");
+    }
+
+    /// Turning supervised off while a cue is pending voids the approval: no fence, no act.
+    #[tokio::test]
+    async fn a_capability_pulled_during_a_cue_voids_the_approval() {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "press it").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        r.supervised.store(false, std::sync::atomic::Ordering::SeqCst);
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        r.app.until(|v| v["phase"] == "ready").await;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(r.count("driver/act"), 0);
+        assert!(!r.log.lock().unwrap().iter().any(|(m, p)| m == "driver/fence" && p["open"] == true));
+    }
+
+    /// A dial waiting on a slow helper must not stop the loop from fencing at onset.
+    #[tokio::test]
+    async fn a_pending_dial_does_not_block_the_onset_fence() {
+        let reply: Arc<Reply> = Arc::new(|m, p| if m == "driver/dial" { None } else { default_reply(m, p) });
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
+        sleep(Duration::from_millis(100)).await;
+        r.app.send("onset", json!({"epoch":1,"utterance":1})).await;
+        let seen = timeout(Duration::from_millis(1500), r.app.until(|v| v["phase"] == "listening")).await;
+        assert!(seen.is_ok(), "the loop was blocked behind the dial");
+    }
+
     #[test]
     fn profiles_resolve_only_when_recorded_as_preview_or_supervised() {
         use crate::apex_driver::decision::{profile_id, resolve_profile, QualRecord};
@@ -1007,5 +1106,9 @@ mod live {
         let mut old = rec("supervised");
         old.adapter_version += 1;
         assert!(resolve_profile(&[old], &id).is_none());
+        // base_url must belong to the recorded origin that the id covers.
+        let mut moved = rec("supervised");
+        moved.base_url = "https://elsewhere.example/v1".into();
+        assert!(resolve_profile(&[moved], &id).is_none());
     }
 }

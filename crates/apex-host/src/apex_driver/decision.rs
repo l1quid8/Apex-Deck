@@ -4,7 +4,7 @@
 //! loop also aborts this task on any interrupt, so a stale task does nothing.
 use super::driver_rpc::{DriverRpc, RpcError};
 use super::protocol::{confirm_event, ended_event, phase_event, plain_label, shelf_event};
-use super::session::{random_hex, Cue, Goal, Shared, CUE_WINDOW};
+use super::session::{random_hex, Cue, Goal, Shared};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::path::PathBuf;
@@ -142,6 +142,11 @@ pub(super) fn resolve_profile(records: &[QualRecord], id: &str) -> Option<(Decis
     if record.adapter_version != ADAPTER_VERSION || record.schema_version != SCHEMA_VERSION {
         return None;
     }
+    // The id covers `origin`; the call goes to `base_url`. They must agree, or editing
+    // the file would move the key and the screen text without changing the id.
+    if apex_adapters::live_qualify::origin_of(&record.base_url).as_deref() != Some(record.origin.as_str()) {
+        return None;
+    }
     let level = match record.level.as_str() {
         "preview" => Level::Preview,
         "supervised" => Level::Supervised,
@@ -174,9 +179,10 @@ pub(super) fn list_profiles(path: &std::path::Path) -> Vec<Value> {
         .collect()
 }
 
-pub(super) async fn mint_token(deps: &Deps, route: &str) -> Option<Minted> {
+/// A token is minted only when the capability is on *and* this session consented to cloud voice.
+pub(super) async fn mint_token(deps: &Deps, core: &Shared, route: &str) -> Option<Minted> {
     let caps = (deps.caps)();
-    if !caps.voice_cloud {
+    if !caps.voice_cloud || core.lock().unwrap().voice != "cloud" {
         return None;
     }
     timeout(Duration::from_secs(10), (deps.mint)(route.to_string()))
@@ -434,7 +440,8 @@ async fn confirm_and_act(
 ) -> Option<Receipt> {
     let action_id = random_hex(16)?;
     let (answer, approval) = oneshot::channel();
-    let deadline = Instant::now() + CUE_WINDOW;
+    let window = run.core.lock().unwrap().cue_window;
+    let deadline = Instant::now() + window;
     {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen || core.cue.is_some() {
@@ -448,6 +455,16 @@ async fn confirm_and_act(
         core.cue_off = Some(action_id.clone());
     }
     let on = run.rpc.cue(&action_id, true).await;
+    if on.is_err() {
+        // The helper may have armed its tap even though the reply failed: switch it off.
+        {
+            let mut core = run.core.lock().unwrap();
+            if core.planning_generation == gen && core.cue.as_ref().is_some_and(|c| c.action_id == action_id) {
+                core.cue = None;
+            }
+        }
+        ensure_cue_clear(&run.rpc, &run.core).await;
+    }
     run.alive(gen)?;
     if on.is_err() {
         run.end(gen, "warn", "I couldn't ask for your OK");
@@ -463,10 +480,17 @@ async fn confirm_and_act(
         }
         Ok(Err(_)) => return None, // invalidated; whoever took the cue reported it
         Err(_) => {
-            let mut core = run.core.lock().unwrap();
-            if core.planning_generation == gen && core.cue.as_ref().is_some_and(|c| c.action_id == action_id) {
-                core.cue = None;
-                drop(core);
+            let expired = {
+                let mut core = run.core.lock().unwrap();
+                let ours = core.planning_generation == gen && core.cue.as_ref().is_some_and(|c| c.action_id == action_id);
+                if ours {
+                    core.cue = None;
+                }
+                ours
+            };
+            if expired {
+                // The helper's ⌘↵/Esc tap must not outlive the cue the person was shown.
+                ensure_cue_clear(&run.rpc, &run.core).await;
                 run.emit(super::protocol::confirm_cleared(&action_id, "expired"));
                 run.end(gen, "status", "Nothing was changed — ask again whenever you're ready");
             }
@@ -474,6 +498,14 @@ async fn confirm_and_act(
         }
     }
     run.alive(gen)?;
+    // A capability pulled while the cue was pending voids the approval.
+    let caps = (run.deps.caps)();
+    if !(caps.decide && caps.supervised) {
+        let rev = run.core.lock().unwrap().intent_revision;
+        let _ = run.rpc.fence(false, gen, rev).await;
+        run.end(gen, "warn", "Supervised mode was switched off, so I didn't do it");
+        return None;
+    }
     let (rev, session) = {
         let mut core = run.core.lock().unwrap();
         core.acting = true;

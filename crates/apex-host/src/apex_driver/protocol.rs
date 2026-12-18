@@ -235,7 +235,7 @@ pub(super) fn plain_label(label: &str) -> Option<String> {
         && label.chars().count() <= 40
         && label
             .chars()
-            .all(|c| !c.is_control() && !c.is_ascii_digit() && !"\"“”<>`\\{}".contains(c));
+            .all(|c| !c.is_control() && !c.is_ascii_digit() && !"\"“”<>`\\{}#".contains(c));
     plain.then(|| label.to_string())
 }
 
@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn labels_stay_plain() {
         assert_eq!(plain_label(" Blue adapter "), Some("Blue adapter".into()));
-        for bad in ["", "7", "x".repeat(41).as_str(), "a\nb", "Say \"hi\"", "128 px"] {
+        for bad in ["", "7", "x".repeat(41).as_str(), "a\nb", "Say \"hi\"", "128 px", "#general", "Join #add"] {
             assert_eq!(plain_label(bad), None, "{bad}");
         }
     }
