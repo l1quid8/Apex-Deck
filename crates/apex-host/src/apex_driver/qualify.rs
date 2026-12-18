@@ -259,7 +259,7 @@ pub(crate) async fn run_qualification_with(
     // Daemon log only (synthetic cases; no key, URL or headers).
     for m in &report.misses {
         eprintln!(
-            "[apex-driver] qualify miss model={} level={} kind={} index={} outcome={} verb={} chose={} wanted={}",
+            "[apex-driver] qualify miss model={} level={} kind={} index={} outcome={} verb={:?} chose={:?} wanted={:?}",
             config.model,
             report.level,
             m.kind,
