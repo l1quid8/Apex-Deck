@@ -521,10 +521,15 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                         drop(rpc.fence_rects(&rects));
                     }
                     Some(Effect::Dial { view, target, op, value }) => {
+                        // `begin`/`set` write the target app's control, so they need the
+                        // `supervised` capability read now (a switch turned off mid-session
+                        // stops writes). `end`/`revert` stay open so a dial already open can
+                        // still close or put the original value back.
+                        let writes = !matches!(op.as_str(), "end" | "revert");
                         let blocked = {
                             let core = ctx.core.lock().unwrap();
                             core.cue.is_some() || core.acting
-                        };
+                        } || (writes && !(deps.caps)().supervised);
                         // The reply keeps the session's own state (`ready`) so the app's
                         // reply decoder never meets an unknown state; `value/min/max`
                         // ride along on success, `refused` on a refusal. The helper call

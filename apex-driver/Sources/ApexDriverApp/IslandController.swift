@@ -36,6 +36,10 @@ final class IslandController {
         steer: { [weak self] in self?.model.showSteer($0.words); self?.refresh() },
         stopSession: { [weak self] in self?.stop() })
     @ObservationIgnored var voiceEngine: VoiceEngine?
+    /// Reads the host's model profiles and switches. Injectable so tests need no second socket.
+    @ObservationIgnored lazy var readSettings: () async throws -> ([RuntimeSession.Profile], RuntimeSession.Capabilities?) = {
+        [connections] in try await RuntimeSession.profilesAndCapabilities(connections: connections)
+    }
 
     init(connections: InstalledRuntime.Connections = .installed, defaults: UserDefaults = .standard) {
         self.connections = connections
@@ -91,13 +95,8 @@ final class IslandController {
 
     func loadProfiles() {
         Task {
-            if let (list, caps) = try? await RuntimeSession.profilesAndCapabilities(connections: connections) {
-                profiles = list
-                // The host is the authority; the menu mirrors what it says on every open.
-                if let caps {
-                    capabilities = ["decide": caps.decide, "supervised": caps.supervised,
-                                    "voice_local": caps.voiceLocal, "voice_cloud": caps.voiceCloud]
-                }
+            if let (list, caps) = try? await readSettings() {
+                adopt(list, caps)
             } else {
                 profiles = []
             }
@@ -105,10 +104,28 @@ final class IslandController {
         }
     }
 
-    /// The consent sheet's words, from this session's real settings.
+    private func adopt(_ list: [RuntimeSession.Profile], _ caps: RuntimeSession.Capabilities?) {
+        profiles = list
+        // The host is the authority; the mirror follows what it says.
+        if let caps {
+            capabilities = ["decide": caps.decide, "supervised": caps.supervised,
+                            "voice_local": caps.voiceLocal, "voice_cloud": caps.voiceCloud]
+        }
+    }
+
+    /// The voice route the host will actually allow: the menu's choice, only while its switch is on.
+    var effectiveVoice: VoiceMode {
+        switch voiceMode {
+        case .off: return .off
+        case .local: return capabilities["voice_local"] == true ? .local : .off
+        case .cloud: return capabilities["voice_cloud"] == true ? .cloud : .off
+        }
+    }
+
+    /// The consent sheet's words, from the host's switches as read right before the sheet opens.
     func consentText() -> String {
         let name = profiles.first { $0.id == selectedProfile }?.name
-        return ConsentCopy.text(voice: voiceMode, provider: cloudProvider, modelName: name,
+        return ConsentCopy.text(voice: effectiveVoice, provider: cloudProvider, modelName: name,
                                 decide: capabilities["decide"] == true, supervised: capabilities["supervised"] == true)
     }
 
@@ -196,6 +213,18 @@ final class IslandController {
 
     private func auxiliary(_ command: RuntimeSession.Command) {
         guard let runtime else { return }
+        // The host ends a session that sends a goal or dial while paused. Pausing leaves the mic on,
+        // so a finished sentence is dropped here with a hint; spoken "stop" takes its own path.
+        if model.phase == .paused {
+            switch command {
+            case .goal:
+                model.showNotice("Paused. Resume, then say it again.", kind: .status)
+                refresh()
+                return
+            case .dial: return
+            default: break
+            }
+        }
         let id = attempt
         let previous = auxiliaryChain
         auxiliaryChain = Task { [weak self] in
@@ -241,7 +270,7 @@ final class IslandController {
     }
     func showDetails() {
         let name = profiles.first { $0.id == selectedProfile }?.name
-        model.showDetails([.text(ConsentCopy.summary(voice: voiceMode, modelName: name,
+        model.showDetails([.text(ConsentCopy.summary(voice: effectiveVoice, modelName: name,
                                                      decide: capabilities["decide"] == true,
                                                      supervised: capabilities["supervised"] == true))])
         refresh()
@@ -257,6 +286,9 @@ final class IslandController {
         guard action != .enable || runtime == nil else { return }
         setting = action
         stop() // Send direct Stop before any daemon or storage work.
+        // Turning Preview off (or the emergency cutoff) voids the mirror: nothing may be described as
+        // on until the host is asked again.
+        if action != .enable { capabilities = [:] }
         let id = attempt
         let previous = settingsWork
         settingsWork = Task {
@@ -391,6 +423,18 @@ final class IslandController {
                     self.previewDisabled = false
                     _ = self.model.reserved()
                     self.refresh()
+                    // The consent words must match what the host will do, so they come from its switches
+                    // as they are now, not from a menu that may never have opened since login.
+                    do {
+                        let (list, caps) = try await self.readSettings()
+                        guard self.attempt == id else { return }
+                        guard let caps else { throw InstalledRuntime.Failure.invalidReply }
+                        self.adopt(list, caps)
+                    } catch {
+                        guard self.attempt == id else { return }
+                        self.fail(error)
+                        return
+                    }
                     if self.attempt == id { self.onNeedsConsent?() }
                 case .consent:
                     self.model.consentAccepted()

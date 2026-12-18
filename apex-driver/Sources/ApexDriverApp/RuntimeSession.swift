@@ -306,6 +306,9 @@ final class RuntimeSession: @unchecked Sendable {
             }
             op = "island_rects"; expected = state ?? .ended
             extra = { $0.rects = rects }
+        case (.paused, .goal), (.paused, .dial):
+            // The host would end the session for these. Refused before sending, the session stays.
+            throw Failure.invalidInput
         default: throw Failure.cancelled
         }
         if session != nil { seq += 1 }

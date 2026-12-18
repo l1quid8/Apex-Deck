@@ -712,6 +712,32 @@ mod live {
         assert_eq!(r.count("driver/act"), 0);
     }
 
+    /// Review finding (Negron #5): once a goal has ended (finished or declined), `continue`
+    /// must not start it again. Only takeover/held keeps a goal resumable (test above).
+    #[tokio::test]
+    async fn continue_does_not_restart_a_finished_or_declined_goal() {
+        let finish_now = |_: usize, r: &DecisionRequest| Ok(finish(view_of(r)));
+        let always_click = |_: usize, r: &DecisionRequest| Ok(click(view_of(r), "e1"));
+        for declined in [false, true] {
+            let d = if declined { decider(always_click, false) } else { decider(finish_now, false) };
+            let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+            goal(&mut r.app, "press it").await;
+            if declined {
+                let confirm = r.app.until(is_confirm).await.pop().unwrap();
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":false}}));
+            }
+            r.app.until(|v| v["phase"] == "ready").await;
+            let (observes, calls) = (r.count("driver/observe"), r.decider.calls.load(Ordering::SeqCst));
+            r.app.send("continue", json!({})).await;
+            assert_eq!(r.app.next().await["state"], "ready");
+            r.app.until(|v| v["phase"] == "ready").await;
+            let late = r.app.quiet().await;
+            assert!(!late.iter().any(|v| v["event"] == "confirm" || v["phase"] == "thinking"), "declined={declined}: {late:?}");
+            assert_eq!((r.count("driver/observe"), r.decider.calls.load(Ordering::SeqCst)), (observes, calls), "declined={declined}");
+            assert_eq!(r.count("driver/act"), 0);
+        }
+    }
+
     #[tokio::test]
     async fn an_exhausted_budget_ends_the_session_before_asking() {
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |p| p.core.lock().unwrap().effects = 20).await;
@@ -779,6 +805,39 @@ mod live {
         let v = r.app.next().await;
         assert_eq!((v["state"].clone(), v["refused"].clone()), (json!("ready"), json!("not_allowed")));
         assert_eq!(r.count("driver/dial"), 1);
+    }
+
+    /// Review finding (Negron #1): a dial writes the target app's control, so `begin`/`set`
+    /// need `supervised`, read at the moment of the call. `end`/`revert` still reach the
+    /// helper so an open dial can close or restore the original value after the switch is pulled.
+    #[tokio::test]
+    async fn dial_writes_need_supervised_but_end_and_revert_still_pass() {
+        let reply: Arc<Reply> = Arc::new(|m, p| if m == "driver/dial" { Some(json!({"value":0.4,"min":0,"max":1})) } else { default_reply(m, p) });
+        // Preview-only session: decide on, supervised off.
+        let mut r = rig(decider(click_then_finish, false), Level::Preview, false, reply.clone(), |_| {}).await;
+        for (op, args) in [("begin", json!({"view":1,"ref":"e1","dial_op":"begin"})), ("set", json!({"view":1,"ref":"e1","dial_op":"set","value":0.5}))] {
+            r.app.send("dial", args).await;
+            let v = r.app.next().await;
+            assert_eq!((v["state"].clone(), v["refused"].clone()), (json!("ready"), json!("not_allowed")), "{op}");
+        }
+        assert_eq!(r.count("driver/dial"), 0);
+        // Supervised session: the switch is pulled mid-drag.
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
+        assert_eq!(r.app.next().await["max"], json!(1));
+        r.supervised.store(false, Ordering::SeqCst);
+        r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"set","value":0.5})).await;
+        assert_eq!(r.app.next().await["refused"], json!("not_allowed"));
+        for op in ["revert", "end"] {
+            r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":op})).await;
+            let v = r.app.next().await;
+            assert!(v.get("refused").is_none(), "{op}: {v}");
+        }
+        let ops: Vec<String> = r.log.lock().unwrap().iter()
+            .filter(|(m, _)| m == "driver/dial")
+            .map(|(_, p)| p["op"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(ops, ["begin", "revert", "end"]);
     }
 
     #[tokio::test]

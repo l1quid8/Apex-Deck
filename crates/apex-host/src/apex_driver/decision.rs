@@ -225,9 +225,17 @@ impl Run {
     fn emit(&self, value: Value) {
         let _ = self.out.send(value);
     }
-    /// Final sentence for this goal, then back to `ready`.
+    /// Final sentence for this goal, then back to `ready`. The goal is over (finished,
+    /// stopped, asked, declined, expired or failed), so a later `continue` must not restart
+    /// it. Takeover, `held`, onset and pause never come here and keep the goal.
     fn end(&self, gen: u64, kind: &str, text: &str) -> Option<()> {
-        self.alive(gen)?;
+        {
+            let mut core = self.core.lock().unwrap();
+            if core.planning_generation != gen {
+                return None;
+            }
+            core.goal = None;
+        }
         self.emit(shelf_event(kind, text));
         self.emit(phase_event("ready"));
         None

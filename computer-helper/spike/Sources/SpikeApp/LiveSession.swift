@@ -136,6 +136,10 @@ final class LiveSession: @unchecked Sendable {
   private var ended = false
   private var nextID = 2
   private var inFlight = false
+  /// A target was asked for once; a second `driver/target` ends the reservation either way.
+  private var targetAttempted = false
+  /// The target is actually bound. Only true after `bindTarget()` succeeded, so a refused
+  /// bind can never let a later fence, cue, observe or dial through.
   private var bound = false
   private var latestView: UInt64 = 0
   private var maxIntent: UInt64 = 0
@@ -263,11 +267,14 @@ final class LiveSession: @unchecked Sendable {
 
   private func target() -> Reply {
     lock.lock()
-    if bound { lock.unlock(); return .end } // a second call ends the reservation
-    bound = true
+    if targetAttempted { lock.unlock(); return .end } // a second call ends the reservation
+    targetAttempted = true
     lock.unlock()
     do {
       let info = try backend.bindTarget()
+      lock.lock()
+      bound = !stopping
+      lock.unlock()
       return .ok(["app": info.app, "window_title": info.windowTitle, "bound": true])
     } catch let e as Refusal { return .fail(e.code) } catch { return .fail("target_unavailable") }
   }

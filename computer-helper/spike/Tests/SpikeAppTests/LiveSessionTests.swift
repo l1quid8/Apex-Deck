@@ -139,6 +139,17 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertNil(call("driver/target")); XCTAssertEqual(ended, 1)
   }
 
+  /// Review finding (Negron #4): a refused bind must leave the session unbound, so a later
+  /// fence cannot open and a cue cannot arm the ⌘↵ tap with no target.
+  func testRefusedTargetLeavesNothingBound() {
+    backend.bindError = Refusal("target_unavailable")
+    XCTAssertEqual(error(call("driver/target")), "target_unavailable")
+    XCTAssertEqual(error(call("driver/observe", ["view": 1, "detail": "ax"])), "target_unavailable")
+    XCTAssertEqual(error(call("driver/cue", ["action_id": String(repeating: "c", count: 32), "pending": true])), "not_allowed")
+    XCTAssertEqual(error(call("driver/dial", ["view": 1, "ref": "e1", "op": "begin"])), "not_allowed")
+    XCTAssertEqual(ended, 0)
+  }
+
   func testObserveNeedsTargetAndStrictlyIncreasingViews() {
     XCTAssertEqual(error(call("driver/observe", ["view": 1, "detail": "ax"])), "target_unavailable")
     call("driver/target")

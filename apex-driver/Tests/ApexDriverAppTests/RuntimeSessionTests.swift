@@ -341,11 +341,13 @@ struct IslandControllerTests {
         }
     }
 
-    private func reserve(defaults: UserDefaults = .standard) async throws -> (IslandController, Pair, Pair) {
+    private func reserve(defaults: UserDefaults = .standard,
+                         settings: RuntimeSession.Capabilities = .init()) async throws -> (IslandController, Pair, Pair) {
         let daemon = try Pair(), helper = try Pair()
         let ui = IslandController(connections: .init(service: { daemon.client }, activate: {
             Issue.record("unexpected launch")
         }, helper: { helper.client }), defaults: defaults)
+        ui.readSettings = { ([], settings) }
         var prompts = 0
         ui.onNeedsConsent = { prompts += 1 }
         ui.reveal()
@@ -605,6 +607,57 @@ struct IslandControllerTests {
         try daemon.answer("paused")
         try await Task.sleep(for: .milliseconds(50))
         #expect(ui.isLive && ui.paused)
+    }
+
+    /// Review finding (Negron #3): a sentence finished while paused must not reach the host (which ends
+    /// the session for a paused goal). It is dropped with a hint and the session stays live and paused.
+    @Test func speechGoalWhilePausedKeepsTheSession() async throws {
+        let engine = MuteEngine()
+        let (ui, daemon, _) = try await reserve(defaults: voiceDefaults("local"))
+        ui.voiceEngine = engine
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request(); try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+        ui.togglePause()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "pause")
+        try daemon.answer("paused")
+        try await waitUntil { ui.paused && !ui.busy }
+        engine.output?(.sendGoal(text: "make it warmer", source: .speech, utterance: 1, epoch: 1))
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(!daemon.server.hasPendingInput())
+        #expect(ui.isLive && ui.paused)
+        #expect(ui.shelf?.words.contains("Resume") == true)
+    }
+
+    /// Review finding (Negron #2): the consent words come from the host's switches read at reserve time,
+    /// not from a menu that never opened. A failed read ends the attempt instead of guessing.
+    @Test func consentWordsComeFromTheHostSwitchesAtReserve() async throws {
+        let on = RuntimeSession.Capabilities(decide: true, supervised: true, voiceLocal: false, voiceCloud: false)
+        let (ui, _, _) = try await reserve(defaults: voiceDefaults("local"), settings: on)
+        let text = ui.consentText()
+        #expect(text.contains("only after you press ⌘↵"))
+        // Local voice chosen in the menu, but its switch is off: the sheet must say the mic stays off.
+        #expect(text.contains("The microphone stays off."))
+        ui.changeSetting(.disable)
+        #expect(ui.capabilities.isEmpty)
+        #expect(ui.consentText().contains("It cannot click or type"))
+    }
+
+    @Test func unreadableSettingsEndTheAttemptBeforeConsent() async throws {
+        let daemon = try Pair(), helper = try Pair()
+        let ui = IslandController(connections: .init(service: { daemon.client }, activate: {
+            Issue.record("unexpected launch")
+        }, helper: { helper.client }))
+        ui.readSettings = { throw Failure.unavailable }
+        ui.onNeedsConsent = { Issue.record("consent shown without the host's switches") }
+        ui.reveal()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "reserve")
+        try daemon.answer("reserved")
+        try await waitUntil { ui.model.phase == .ended }
+        #expect(try helper.request()["method"] as? String == "driver/stop")
     }
 
     /// The host refuses a voice route whose switch is off: the mic never starts.
