@@ -1,6 +1,26 @@
 # Subvocal Studio
 
-A standalone camera-only personal phrase recognition experiment. Train a small model from scratch in a browser. The English ONNX recognizer and its runtime are retired. An optional Deck coach suggests practice material between sessions. It cannot control the camera, save takes or trigger ApexDriver actions.
+A standalone camera-only personal silent lipreading studio. Pick an agent from Deck's local Model Gateway, choose a lip-movement sensitivity (**Minor**, **Medium**, or **Full**), and click **Start training**: Studio automatically gets subtle-speech drills from your chosen agent, captures synchronized `88×88` mouth crops + `46`-point independent lip contours, and trains **SubvocalNet** (a from-scratch PyTorch MPS dual-stream CNN + BiGRU sequence model) locally on your Mac. The retired English ONNX recognizer and its runtime are not used.
+
+## From-scratch PyTorch MPS backend (`neural/`)
+
+When a local Python environment with `torch` and `numpy` is available (via `SUBVOCAL_PYTHON`, `./.venv/bin/python`, or `~/Library/Application Support/ApexDeckPreviews/subvocal-venv/bin/python`), `server.js` runs a persistent local stdin/stdout worker (`neural/service.py`) with zero extra network ports:
+
+- **Architecture (`SubvocalNet-DualStream-BiGRU`):**
+  - **Visual stream:** 4-layer GroupNorm+SiLU 2D CNN over `[normalized_crop, 4× frame_velocity, 3× resting_delta]` to surface subtle micro-movements and inner-lip shadow shifts.
+  - **Geometric lip stream:** 46 head-normalized lip landmarks augmented with centered coordinates, `8×` resting-baseline deltas, `12×` velocity, and `12×` acceleration through a residual temporal Conv1d encoder.
+  - **Sequence backbone:** 2-layer Bidirectional GRU + masked attention pooling + temperature-scaled cosine classifier head with uncertainty abstention.
+- **Local storage (`SUBVOCAL_DATA_DIR`):** Raw crops, lip contours, and PyTorch checkpoints (`v1.pt`, `v2.pt`, …) stay strictly on local disk. Editing or deleting a take in **Dataset** removes any checkpoint trained on it.
+- **Fallback:** Set `SUBVOCAL_NEURAL=0` (or run without a Python venv) to fall back to the built-in browser linear classifier for lightweight CI runs.
+
+## Zero-friction Deck Model Gateway coaching
+
+Configure `SUBVOCAL_ORIGIN`, `SUBVOCAL_GATEWAY_PORT` (Deck's local loopback gateway, e.g. `8787`), and `SUBVOCAL_GATEWAY_KEY_FILE` (a `0600` local token file) or `SUBVOCAL_GATEWAY_KEY`:
+
+- Leave `SUBVOCAL_MODELS` unset (or `*`) to automatically discover all configured agents from Deck's `GET /v1/models`.
+- Leave `SUBVOCAL_COACH_CODE` unset to use strict same-origin CSRF checks (`Host`, `Origin`, `Sec-Fetch-Site: same-origin`, `Content-Type: application/json`) with zero manual password prompts — simply pick an agent in **Train** and click **Start training**.
+- Set `SUBVOCAL_COACH_CODE` (32–256 printable ASCII chars) when explicit bearer session codes are required.
+- Only sensitive-screened text drills and aggregate evaluation observations ever reach the gateway agent. Camera frames, lip coordinates, and neural weights stay local.
 
 ## Run
 

@@ -1,4 +1,5 @@
 import { coachGateway } from './gateway.js'
+import { neuralBackend } from './neural.js'
 import { createServer } from 'node:http'
 import { createReadStream, statSync } from 'node:fs'
 import { extname } from 'node:path'
@@ -7,6 +8,8 @@ const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascrip
   '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' }
 const routes = new Map()
 const coach = coachGateway(process.env)
+const neural = neuralBackend(process.env)
+
 for (const name of ['index.html', 'app.js', 'style.css', 'worker.js', 'core.js', 'model.js', 'camera.js', 'calibration.js', 'store.js', 'landmarks.js',
   'coach.js', 'coach-protocol.js', 'coach-report.js', 'curriculum.js', 'coach.css', 'quality.js', 'practice.js']) {
   routes.set(name === 'index.html' ? '/' : '/' + name, 'web/' + name)
@@ -15,9 +18,33 @@ for (const name of ['face_landmarker.task', 'vision_bundle.mjs', 'vision_wasm_in
   routes.set('/' + name, 'dist/' + name)
 }
 for (const path of routes.values()) statSync(new URL(path, import.meta.url))
-createServer((req, res) => {
+
+const server = createServer((req, res) => {
+  if (req.url === '/api/status' && req.method === 'GET') {
+    if (coach?.host && req.headers.host !== coach.host) {
+      res.writeHead(403).end()
+      return
+    }
+    Promise.all([
+      coach ? coach.meta() : Promise.resolve({ live: false, requiresCode: false, models: [] }),
+      neural.status()
+    ]).then(([coachStatus, neuralStatus]) => {
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Cross-Origin-Resource-Policy': 'same-origin'
+      })
+      res.end(JSON.stringify({ coach: coachStatus, neural: neuralStatus }))
+    }).catch(() => res.destroy())
+    return
+  }
   if (coach && (req.url === '/coach' || req.url === '/coach/models')) {
     coach(req, res).catch(() => res.destroy())
+    return
+  }
+  if (neural.handle && req.url?.startsWith('/api/neural/')) {
+    neural.handle(req, res).catch(() => res.destroy())
     return
   }
   const file = routes.get(req.url)
@@ -35,4 +62,13 @@ createServer((req, res) => {
   const stream = createReadStream(new URL(file, import.meta.url))
   res.on('close', () => stream.destroy())
   stream.on('error', () => res.destroy()).pipe(res)
-}).listen(Number(process.env.PORT || 8811), '127.0.0.1')
+})
+
+const shutdown = () => {
+  neural.close()
+  server.close(() => process.exit(0))
+}
+process.on('SIGTERM', shutdown)
+process.on('SIGINT', shutdown)
+
+server.listen(Number(process.env.PORT || 8811), '127.0.0.1')

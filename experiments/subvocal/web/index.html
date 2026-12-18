@@ -21,7 +21,7 @@
       <button data-tab="dataset">Dataset</button>
       <button data-tab="benchmarks">Benchmarks</button>
     </nav>
-    <span class="local"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>Local recordings</span>
+    <span class="local" id="engine-badge"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg><span id="engine-label">Local recordings</span></span>
   </div>
 </header>
 <main class="wrap">
@@ -29,7 +29,7 @@
   <div id="workspace" hidden>
     <section id="capture">
       <div class="heading">
-        <h1 id="title">Guided calibration</h1>
+        <h1 id="title">Subvocal training</h1>
         <div class="switch" id="method" role="group" aria-label="Recording method">
           <button id="guided">Guided</button>
           <button id="manual">Manual</button>
@@ -66,6 +66,21 @@
         <div class="prompt">
           <section id="train">
             <div id="session">
+              <div class="agent-setup">
+                <div class="agent-row">
+                  <label class="inline-label" for="agent-select">Coach agent</label>
+                  <select id="agent-select" aria-label="Model gateway coach agent"></select>
+                  <span id="gateway-pill" class="pill" hidden></span>
+                </div>
+                <div class="agent-row">
+                  <span class="inline-label" id="sens-label">Lip motion</span>
+                  <div id="sensitivity" class="switch" role="group" aria-labelledby="sens-label">
+                    <button data-sensitivity="subtle">Minor</button>
+                    <button data-sensitivity="medium">Medium</button>
+                    <button data-sensitivity="full">Full</button>
+                  </div>
+                </div>
+              </div>
               <div class="row">
                 <select id="lesson-select" aria-label="Calibration prompts"></select>
                 <span id="tally"></span>
@@ -74,11 +89,16 @@
               <div aria-live="polite" aria-atomic="true">
                 <span id="purpose"></span>
                 <h2 id="prompt"></h2>
+                <p id="agent-tip" hidden></p>
+                <div id="motion-meter" hidden aria-hidden="true"><div id="motion-fill"></div></div>
                 <p id="cue"></p>
               </div>
-              <label id="permission"><input id="consent" type="checkbox" autocomplete="off">Save mouth clips, lip contours and labels in this browser automatically for this session.</label>
-              <button id="begin" class="primary" disabled>Start calibration</button>
-              <button id="cancel" hidden>Stop calibration</button>
+              <label id="permission"><input id="consent" type="checkbox" autocomplete="off">Save mouth clips, lip contours and labels locally to train my Subvocal model.</label>
+              <button id="begin" class="primary" disabled>Start training</button>
+              <div id="session-controls" class="controls" hidden>
+                <button id="tap-take" type="button">Manual take (Space)</button>
+                <button id="cancel" hidden>Stop training</button>
+              </div>
               <button id="try-model" class="primary" hidden>Try Dictate</button>
             </div>
             <div id="single" hidden>
@@ -111,7 +131,7 @@
               <button id="save" class="primary">Save take</button>
             </div>
           </div>
-          <p class="fine">Camera data stays here. No audio. Review or delete saved takes in Dataset.</p>
+          <p class="fine">Camera frames, lip contours and neural weights stay local. Only text drill stats go to your chosen Model Gateway agent.</p>
         </div>
       </div>
       <section id="lesson">
@@ -136,12 +156,12 @@
     <section id="dataset" hidden>
       <div class="heading"><h1>Dataset</h1><button id="export">Export takes</button></div>
       <p id="total"></p>
-      <p>Saved in this browser profile at this address. Clearing site data removes the library. Export a private copy before changing devices.</p>
+      <p>Saved locally on this Mac. Review, relabel or delete takes here; editing or deleting a take removes models trained on it.</p>
       <div id="library"></div>
     </section>
     <section id="benchmarks" hidden>
       <div class="heading"><h1>Benchmarks</h1></div>
-      <p>All versions run on the same current test takes. A missed phrase, an unknown label or an uncertain result counts as a miss. These are new recordings of known phrases.</p>
+      <p>All versions run on the same current held-out test takes. A missed phrase, an unknown label or an uncertain result counts as a miss.</p>
       <div id="scores"></div>
     </section>
   </div>
@@ -170,15 +190,17 @@
   <p id="coach-feedback" role="status"></p>
   <details id="coach-deck">
     <summary>Ask a Deck agent</summary>
-    <p>Review the full message before sharing. A provider may process this text and charge for a turn. Recordings, lip coordinates and model weights stay local.</p>
+    <p>Review the full message before sharing. Recordings, lip coordinates and model weights stay local.</p>
     <label for="coach-prompt">Message to Deck</label>
     <textarea id="coach-prompt" readonly rows="5"></textarea>
     <button id="coach-copy">Copy message</button>
     <div id="coach-direct" hidden>
       <label for="coach-model">Deck gateway model</label>
       <select id="coach-model"></select>
-      <label for="coach-code">Studio access code</label>
-      <input id="coach-code" type="password" maxlength="256" autocomplete="off">
+      <div id="coach-code-wrap">
+        <label for="coach-code">Studio access code</label>
+        <input id="coach-code" type="password" maxlength="256" autocomplete="off">
+      </div>
       <button id="coach-send">Send to agent</button>
     </div>
     <p id="coach-connect">Checking for a Deck gateway…</p>

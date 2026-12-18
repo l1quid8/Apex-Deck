@@ -91,16 +91,25 @@ export function setupCoach(apply) {
     $('insights').replaceChildren()
     $('deck').open = false
   }
+  let requiresCode = true
   $('deck').ontoggle = async () => {
     if (!$('deck').open) return cancel()
     $('direct').hidden = true
     try {
-      const result = await fetch('/coach/models', {redirect:'error'})
-      if (!result.ok) throw Error()
-      const {models} = await result.json()
+      const [modelsRes, statusRes] = await Promise.all([
+        fetch('/coach/models', {redirect:'error'}),
+        fetch('/api/status', {redirect:'error'}).catch(() => null)
+      ])
+      if (!modelsRes.ok) throw Error()
+      const {models} = await modelsRes.json()
+      const status = statusRes?.ok ? await statusRes.json() : null
+      requiresCode = status?.coach ? !!status.coach.requiresCode : true
+      $('code-wrap').hidden = !requiresCode
       $('model').replaceChildren(...models.map(id => new Option(id)))
       $('direct').hidden = false
-      $('connect').textContent = 'Enter the Studio code for this session. Never enter a Deck API key.'
+      $('connect').textContent = requiresCode
+        ? 'Enter the Studio code for this session. Never enter a Deck API key.'
+        : 'Connected to Deck Model Gateway locally. Click Send to agent.'
     } catch {
       $('connect').textContent = 'Direct connection is off. Copy the message to a Deck chat and paste the reply below.'
     }
@@ -119,7 +128,7 @@ export function setupCoach(apply) {
   $('send').onclick = async () => {
     if (!payload || request || !panel.open) return
     const code = $('code').value
-    if (!code) {
+    if (requiresCode && !code) {
       $('error').textContent = 'Enter your Studio access code first.'
       return
     }
@@ -128,14 +137,17 @@ export function setupCoach(apply) {
     $('send').disabled = true
     $('error').textContent = 'Waiting for a practice set…'
     try {
+      const headers = {'Content-Type':'application/json'}
+      if (requiresCode) headers.Authorization = 'Bearer ' + code
       const response = await fetch('/coach', {method:'POST', redirect:'error', signal:current.signal,
-        headers:{'Content-Type':'application/json',Authorization:'Bearer ' + code},
-        body:JSON.stringify({model:$('model').value,...payload})})
+        headers, body:JSON.stringify({model:$('model').value,...payload})})
       if (!response.ok) throw Error()
       const result = parseLesson(await response.text())
       if (request === current && panel.open) suggest(result)
     } catch {
-      if (request === current) $('error').textContent = 'No lesson received. Check the code or use a Deck chat instead.'
+      if (request === current) $('error').textContent = requiresCode
+        ? 'No lesson received. Check the code or use a Deck chat instead.'
+        : 'No lesson received from the gateway agent. Try another model or use local suggestions.'
     } finally {
       if (request === current) cancel()
     }
