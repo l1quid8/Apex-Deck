@@ -41,6 +41,12 @@
                 <g id="contours"></g>
               </svg>
             </div>
+            <svg id="overlay" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+              <path id="contour-path" class="upper"></path>
+              <path id="contour-path-lower" class="lower"></path>
+              <path id="contour-path-inner" class="inner"></path>
+              <path id="corner-path" class="corners-track"></path>
+            </svg>
             <div id="guide" hidden></div>
             <div class="readout"><span id="status" role="status">Camera off</span><span id="timing"></span></div>
           </div>
@@ -86,6 +92,15 @@
       </div>
       <section id="lesson">
         <div class="row"><h2>Phrase list</h2><button id="fit" class="primary">Train model</button></div>
+        <div class="row mode-row">
+          <span id="mode-label">Input for training</span>
+          <div id="mode" class="switch" role="group" aria-labelledby="mode-label">
+            <button data-mode="combined">Image + lip contours</button>
+            <button data-mode="image">Image only</button>
+            <button data-mode="shape">Lip contours only</button>
+          </div>
+        </div>
+        <p id="mode-note"></p>
         <p id="progress"></p>
         <div id="queue"></div>
         <form id="custom" class="controls">
