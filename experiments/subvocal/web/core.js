@@ -24,6 +24,9 @@ export function alignment(points, previous) {
 }
 
 export function crop(ctx, video, transform) {
+  // A rotated or off-center frame may cover only part of the crop.
+  ctx.resetTransform()
+  ctx.clearRect(0, 0, 88, 88)
   ctx.setTransform(...transform.matrix)
   ctx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight)
   const pixels = ctx.getImageData(0, 0, 88, 88).data

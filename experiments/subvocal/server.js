@@ -13,7 +13,7 @@ for (const name of ['lipread_ctc.int8.onnx', 'tokens.json', 'face.tflite',
   'vision_bundle.mjs', 'vision_wasm_internal.js', 'vision_wasm_internal.wasm']) {
   routes.set('/' + name, 'dist/' + name)
 }
-for (const path of routes.values()) statSync(path)
+for (const path of routes.values()) statSync(new URL(path, import.meta.url))
 createServer((req, res) => {
   const file = routes.get(req.url)
   if (!file || !['GET', 'HEAD'].includes(req.method)) return res.writeHead(404).end()
@@ -27,7 +27,7 @@ createServer((req, res) => {
     'X-Content-Type-Options': 'nosniff'
   })
   if (req.method === 'HEAD') return res.end()
-  const stream = createReadStream(file)
+  const stream = createReadStream(new URL(file, import.meta.url))
   res.on('close', () => stream.destroy())
   stream.on('error', () => res.destroy()).pipe(res)
 }).listen(Number(process.env.PORT || 8811), '127.0.0.1')

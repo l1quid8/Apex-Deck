@@ -2,10 +2,11 @@
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 
-await mkdir('dist', { recursive: true })
+const local = path => new URL(path, import.meta.url)
+await mkdir(local('dist/'), { recursive: true })
 const base = 'https://huggingface.co/eschmechel/auto-avsr-lrs3-vsr-int8-onnx/resolve/9359b251b8d9b8e2d63bada99013bb92eee3b087/'
 async function asset(name, sha, url = base + name) {
-  const path = 'dist/' + name
+  const path = local('dist/' + name)
   const valid = bytes => createHash('sha256').update(bytes).digest('hex') === sha
   if (valid(await readFile(path).catch(() => ''))) return
   const response = await fetch(url)
@@ -19,8 +20,8 @@ await asset('tokens.json', '97f0f20cfebadaf51f7cdb9e7a26835fa0fbd6a956701434e899
 await asset('face.tflite', 'b4578f35940bf5a1a655214a1cce5cab13eba73c1297cd78e1a04c2380b0152f',
   'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite')
 for (const file of ['ort.wasm.min.mjs', 'ort-wasm-simd-threaded.mjs', 'ort-wasm-simd-threaded.wasm']) {
-  await copyFile('node_modules/onnxruntime-web/dist/' + file, 'dist/' + file)
+  await copyFile(local('node_modules/onnxruntime-web/dist/' + file), local('dist/' + file))
 }
 for (const file of ['vision_bundle.mjs', 'wasm/vision_wasm_internal.js', 'wasm/vision_wasm_internal.wasm']) {
-  await copyFile('node_modules/@mediapipe/tasks-vision/' + file, 'dist/' + file.split('/').pop())
+  await copyFile(local('node_modules/@mediapipe/tasks-vision/' + file), local('dist/' + file.split('/').pop()))
 }

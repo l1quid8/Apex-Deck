@@ -35,6 +35,21 @@ try {
     }
   })
   await page.goto(url)
+  // A shifted crop must never contain pixels from the previous frame.
+  const edges = await page.evaluate(async () => {
+    const { crop } = await import('/core.js')
+    const source = document.createElement('canvas')
+    source.width = source.height = source.videoWidth = source.videoHeight = 88
+    const paint = source.getContext('2d')
+    paint.fillStyle = 'white'
+    paint.fillRect(0, 0, 88, 88)
+    const ctx = source.cloneNode().getContext('2d')
+    const shifted = x => crop(ctx, source, { matrix: [1, 0, 0, 1, x, 0] })
+    shifted(10)
+    const pixels = shifted(-10)
+    return [pixels[0], pixels[87]]
+  })
+  assert.deepEqual(edges, [255, 0])
   const click = id => page.locator('#' + id).click({timeout: 10000})
   const read = id => page.locator('#' + id).textContent()
   await click('enable')

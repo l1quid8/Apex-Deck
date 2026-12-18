@@ -140,7 +140,7 @@ function frame(s, time) {
       record.disabled = !s.transform || s.busy
       const message = s.busy ? 'Discarding phrase…' : s.transform ? 'Ready'
         : detections.length > 1 ? 'One face only' : 'Move closer · Face camera'
-      if ($('status').textContent !== message) status(message, s.transform ? 'is-live' : '')
+      if ($('status').textContent !== message) status(message, s.busy ? 'is-busy' : s.transform ? 'is-live' : '')
       if (!s.prompted) {
         $('detail').textContent = 'Press Start phrase, mouth a sentence and press Finish within six seconds.'
         s.prompted = true
