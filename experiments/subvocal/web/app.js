@@ -138,7 +138,8 @@ function frame(s, time) {
     const p = s.phrase
     if (!p) {
       record.disabled = !s.transform || s.busy
-      const message = s.transform ? 'Ready' : detections.length > 1 ? 'One face only' : 'Move closer · Face camera'
+      const message = s.busy ? 'Discarding phrase…' : s.transform ? 'Ready'
+        : detections.length > 1 ? 'One face only' : 'Move closer · Face camera'
       if ($('status').textContent !== message) status(message, s.transform ? 'is-live' : '')
       if (!s.prompted) {
         $('detail').textContent = 'Press Start phrase, mouth a sentence and press Finish within six seconds.'
@@ -206,7 +207,16 @@ async function enable() {
   }
 }
 
-$('clear').onclick = () => { transcript.value = '' }
+$('clear').onclick = () => {
+  transcript.value = ''
+  const s = active
+  if (!s?.phrase) return
+  // Drop the phrase identity so even a final already running cannot restore text.
+  clearTimeout(s.phrase.timer)
+  record.disabled = true
+  $('timing').textContent = 'Phrase discarded'
+  resetPhrase(s, 'Transcript cleared. Start a new phrase when ready.')
+}
 $('stop').onclick = () => stop()
 $('enable').onclick = enable
 addEventListener('pagehide', () => stop())

@@ -15,7 +15,7 @@ npm start
 
 The asset step downloads and verifies the weights and tokens, then copies runtime files into ignored `dist/`. The server listens on loopback port 8811 (override with `PORT`). Use loopback on the same device or a private HTTPS proxy. Keep this out of public previews and commercial builds.
 
-Click **Enable camera** and allow video access. On first use the browser downloads about 230 MB. Face the camera in good light, wait for **Ready**, then select **Start phrase**. Silently mouth a short English sentence. Select **Finish** or wait six seconds. Check the editable transcript, tracked frame rate and time from Finish to text. **Stop camera** cancels pending recognition and releases the camera. Hiding the tab also stops it. Clear the field before leaving a shared device.
+Click **Enable camera** and allow video access. On first use the browser downloads about 230 MB. Face the camera in good light, wait for **Ready**, then select **Start phrase**. Silently mouth a short English sentence. Select **Finish** or wait six seconds. Check the editable transcript, tracked frame rate and time from Finish to text. **Stop camera** cancels pending recognition and releases the camera. Hiding the tab also stops it. **Clear** empties the field and discards the current phrase while leaving the camera on. Stop the camera and clear the field before leaving a shared device.
 
 ## Scope and limits
 
