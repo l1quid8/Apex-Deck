@@ -5,7 +5,7 @@
   "scripts": {
     "assets": "node assets.js",
     "start": "node server.js",
-    "test": "node --test test.js"
+    "test": "node --test test.js *.test.js"
   },
   "dependencies": {
     "@mediapipe/tasks-vision": "0.10.35"

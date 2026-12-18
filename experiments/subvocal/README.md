@@ -1,6 +1,6 @@
 # Subvocal Studio
 
-A standalone camera-only personal phrase recognition experiment. Train a small model from scratch in a browser. The English ONNX recognizer and its runtime are retired. There is no connection to Deck, ApexDriver or any agent actions.
+A standalone camera-only personal phrase recognition experiment. Train a small model from scratch in a browser. The English ONNX recognizer and its runtime are retired. An optional Deck coach suggests practice material between sessions. It cannot control the camera, save takes or trigger ApexDriver actions.
 
 ## Run
 
@@ -13,7 +13,7 @@ npm test
 npm start
 ```
 
-The setup downloads and verifies the face landmark model and stages MediaPipe locally. The static server listens on loopback port 8811 (override with PORT). Use loopback on the same device or a private HTTPS proxy. Keep the same browser profile and exact origin, including port, for every session.
+The setup downloads and verifies the face landmark model and stages MediaPipe locally. The Studio server listens on loopback port 8811 (override with PORT). Use loopback on the same device or a private HTTPS proxy. Keep the same browser profile and exact origin, including port, for every session.
 
 ## Guided calibration
 
@@ -23,6 +23,25 @@ The setup downloads and verifies the face landmark model and stages MediaPipe lo
 4. **Stop calibration**, switching tabs, hiding the page or losing the camera ends the session. Completed saves remain local. Resuming requires fresh consent. The camera also shuts off after 30 seconds without a completed take on a prompt.
 
 The detector compares the opening and width of the lips over a short window. It waits for 850 ms of rest, keeps up to 340 ms of pre-roll and ends after 700 ms of stillness. Interrupted tracking, inadequate movement, a second face or a take exceeding six seconds resets the prompt. The cues are experimental. The detector cannot verify the words you mouthed, and unrelated movements or a long pause can produce a mislabeled or incomplete take. Review saved examples in **Dataset**.
+
+## Practice coach
+
+Open **Train → Practice coach**. **Foundation** rotates short commands. **Personal** extracts up to four phrases from commands you paste, one per line, or from short instructions marked `[User]:`, `User:` or `You:` in a pasted Deck excerpt. Leave out sensitive details. Studio never reads your Deck history. The input clears when the dialog closes. **Adaptive** compares the last two model versions against the same current test recordings and prioritizes confused phrases, incomplete training and uncertain matches. These are phrase-level observations. They cannot diagnose a single word, and repeatedly consulting these tests makes them practice feedback. Use fresh recordings for an independent final evaluation.
+
+Review the set and select **Use in calibration**. Allow saving separately before starting. New phrases need three training takes and one test. A completed phrase gets one additional training take and one fresh test. Extreme underexposure and overexposure trigger a retry. Pause and resume in the same tab to keep the practice goals. Replacing the set, changing training input or reloading resets those goals. Saved recordings stay in the library. Corrected labels you explicitly save in Dictate count toward training and can appear in Adaptive.
+
+### Ask a Deck agent
+
+Open **Ask a Deck agent** to inspect the exact text. Copy it into a Deck chat, then paste the JSON answer into Studio and choose **Review reply**. Alternatively use **Send to agent** with a configured gateway. The selected provider may process the shared phrases and generate charges. Only Adaptive includes the local evaluation summary and observations, which can mention additional phrases. Neither path includes frames, contours, model weights, clip IDs or original chat excerpts. A reply must contain two to four distinct phrases and a short tip. Review suggestions before applying them.
+
+Direct sending is disabled by default. To enable it, configure a loopback listener in Deck’s Model gateway settings. Start Studio with these server environment variables supplied privately by the operator. Do not put credentials in source, command arguments, logs or the browser.
+
+- `SUBVOCAL_ORIGIN` is the exact browser origin without a trailing slash, such as `http://127.0.0.1:8811`. A private HTTPS proxy must preserve the original Host and Origin.
+- `SUBVOCAL_GATEWAY_PORT` is the port of Deck’s HTTP listener on 127.0.0.1. `SUBVOCAL_GATEWAY_KEY` is a dedicated, quota-limited gateway key.
+- `SUBVOCAL_MODELS` lists allowed model IDs from that gateway, separated by commas. They are visible to Studio visitors. These are model calls with a coaching prompt, without a bot’s thread history.
+- `SUBVOCAL_COACH_CODE` is a separate random access code of 32–256 printable non-space ASCII characters. Give only this code to the intended Studio user. Rotate it on each start. The direct route closes after 12 hours or when the process stops. The app clears the code after use.
+
+The adapter sends one bounded text request to the loopback gateway, with no redirect, a 45-second timeout, one request in flight and a maximum of six per minute per process. It never sends a prompt on page load, during recording or during inference. Closing a pending request cannot undo a provider call already sent. Run `node coach-smoke.js` to exercise the UI with a mock gateway and no webcam or real model usage.
 
 ## Manual recording and evaluation
 
@@ -37,7 +56,7 @@ Select **Manual** to enter custom phrases, record extra takes or review each cli
 
 ## Privacy and storage
 
-- The server allows only specific GET and HEAD requests. All processing runs locally. Only the camera preview is mirrored. The app never requests audio, saves full video, uploads data or asks an external service for predictions.
+- The default server allows only specific GET and HEAD requests. Configured coaching adds a model list and an authenticated POST for reviewed text. Camera processing, training and predictions stay local. Only the camera preview is mirrored. The app never requests audio or saves full video.
 - Stop cancels active capture. Hiding the page also releases the camera and discards unsaved takes. Manual Save or a guided session with automatic saving enabled stores the label, mouth pixels and lip-contour shapes in IndexedDB, with the large pixel and shape buffers kept out of the catalog record. Model weights and the IDs used to train each version stay there too. Anyone with your browser profile can see this data.
 - Browser storage can be evicted or cleared. Use **Export takes** for a private, unencrypted copy. Each JSONL line contains one example: label, test flag, tracked fps, frame count, timestamp and fields for retraining. `gray88x88_25fps` is base64, contiguous 8-bit grayscale, row-major. Takes recorded with lip tracking also include `lip_shapes_float32_25fps`: base64, little-endian float32, 92 values per 25 Hz frame, stored as 46 (x, y) pairs in head-normalized units (upper outer loop 11 points, lower outer loop 11, mouth corners 2, inner lip line 22). Derived feature vectors are omitted. The file is intended for external training. Studio does not import backups. Deleting site data does not delete downloaded files.
 

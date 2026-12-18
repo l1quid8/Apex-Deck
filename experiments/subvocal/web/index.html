@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Subvocal Studio</title>
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/coach.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -20,7 +21,7 @@
       <button data-tab="dataset">Dataset</button>
       <button data-tab="benchmarks">Benchmarks</button>
     </nav>
-    <span class="local"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>This browser only</span>
+    <span class="local"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>Local recordings</span>
   </div>
 </header>
 <main class="wrap">
@@ -32,6 +33,7 @@
         <div class="switch" id="method" role="group" aria-label="Recording method">
           <button id="guided">Guided</button>
           <button id="manual">Manual</button>
+          <button id="open-coach" aria-haspopup="dialog">Practice coach</button>
         </div>
         <span id="version"></span>
       </div>
@@ -109,7 +111,7 @@
               <button id="save" class="primary">Save take</button>
             </div>
           </div>
-          <p class="fine">No audio or uploads. Review or delete saved takes in Dataset.</p>
+          <p class="fine">Camera data stays here. No audio. Review or delete saved takes in Dataset.</p>
         </div>
       </div>
       <section id="lesson">
@@ -144,6 +146,48 @@
     </section>
   </div>
 </main>
+<dialog id="coach" aria-labelledby="coach-title">
+  <div class="row"><h2 id="coach-title">Practice coach</h2><button id="coach-close">Close</button></div>
+  <p id="coach-score"></p>
+  <ul id="coach-insights"></ul>
+  <div class="switch" id="coach-modes" role="group" aria-label="Practice focus">
+    <button data-focus="foundation">Foundation</button>
+    <button data-focus="personal">Personal</button>
+    <button data-focus="adaptive">Adaptive</button>
+  </div>
+  <p id="coach-hint"></p>
+  <div id="coach-personal" hidden>
+    <label for="coach-source">Your commands or selected Deck messages</label>
+    <textarea id="coach-source" maxlength="12000" rows="3" spellcheck="false" autocomplete="off" placeholder="Move the window&#10;Open the menu"></textarea>
+    <p>Use one command per line or a chat excerpt with [User] labels. Leave out private details. The excerpt stays here and clears on close.</p>
+  </div>
+  <section class="practice-set">
+    <div class="row"><strong id="coach-origin">Local suggestions</strong><button id="coach-next">Another set</button></div>
+    <ol id="coach-phrases"></ol>
+    <p id="coach-tip"></p>
+    <button id="coach-use" class="primary">Use in calibration</button>
+  </section>
+  <p id="coach-feedback" role="status"></p>
+  <details id="coach-deck">
+    <summary>Ask a Deck agent</summary>
+    <p>Review the full message before sharing. A provider may process this text and charge for a turn. Recordings, lip coordinates and model weights stay local.</p>
+    <label for="coach-prompt">Message to Deck</label>
+    <textarea id="coach-prompt" readonly rows="5"></textarea>
+    <button id="coach-copy">Copy message</button>
+    <div id="coach-direct" hidden>
+      <label for="coach-model">Deck gateway model</label>
+      <select id="coach-model"></select>
+      <label for="coach-code">Studio access code</label>
+      <input id="coach-code" type="password" maxlength="256" autocomplete="off">
+      <button id="coach-send">Send to agent</button>
+    </div>
+    <p id="coach-connect">Checking for a Deck gateway…</p>
+    <label for="coach-reply">Or paste the JSON reply from a Deck chat</label>
+    <textarea id="coach-reply" rows="3" autocomplete="off" maxlength="4096" spellcheck="false"></textarea>
+    <button id="coach-review">Review reply</button>
+    <p id="coach-error" role="status"></p>
+  </details>
+</dialog>
 <dialog id="editor">
   <h2>Review take</h2>
   <div class="row playback">
