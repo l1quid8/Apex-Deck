@@ -197,8 +197,14 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let subrole = string(entry.handle, kAXSubroleAttribute) ?? ""
     let role = string(entry.handle, kAXRoleAttribute) ?? ""
     guard !Policy.protectedRole(role, subrole) else { throw Refusal("protected_field") }
+    let enabled = (attr(entry.handle, kAXEnabledAttribute) as? Bool) ?? true
+    let secure = subrole == "AXSecureTextField" || role == "AXSecureTextField"
+    let label = string(entry.handle, kAXTitleAttribute).flatMap { $0.isEmpty ? nil : $0 }
+      ?? string(entry.handle, kAXDescriptionAttribute) ?? ""
+    let signature = LiveEntry<AXUIElement>.signature(label: label, value: secure ? nil : LiveProjector.valueText(entry.handle),
+                                                    enabled: enabled, secure: secure)
     let read = LiveElementRead(handle: entry.handle, role: role == "AXSecureTextField" ? "AXTextField" : role,
-      enabled: (attr(entry.handle, kAXEnabledAttribute) as? Bool) ?? true, frame: rect(entry.handle), windowFrame: windowFrame)
+      enabled: enabled, frame: rect(entry.handle), windowFrame: windowFrame, signature: signature)
     switch LiveVerifier.revalidate(entry, live: read, exempt: exempt, same: Self.identical) {
     case .failure(let refusal): throw refusal
     case .success(let ok):

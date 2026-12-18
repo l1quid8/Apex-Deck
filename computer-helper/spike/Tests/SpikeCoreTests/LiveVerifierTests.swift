@@ -51,6 +51,22 @@ final class LiveVerifierTests: XCTestCase {
     XCTAssertEqual(code(LiveVerifier.revalidate(entry, live: live(enabled: false), exempt: [], same: eq)), "disabled")
     XCTAssertEqual(code(LiveVerifier.revalidate(entry, live: live(frame: entry.frame.offsetBy(dx: 3, dy: 0)), exempt: [], same: eq)), "moved")
   }
+  /// The same node, same place, whose label or value changed while the cue was up is not what was approved.
+  func testRevalidateRefusesChangedContent() {
+    let shown = LiveEntry(handle: 1, role: "AXButton", frame: CGRect(x: 150, y: 150, width: 60, height: 30),
+                          signature: LiveEntry<Int>.signature(label: "Save", value: nil, enabled: true, secure: false))
+    func read(_ label: String, value: String? = nil) -> LiveElementRead<Int> {
+      LiveElementRead(handle: 1, role: "AXButton", enabled: true, frame: shown.frame,
+                      windowFrame: CGRect(x: 100, y: 100, width: 400, height: 300),
+                      signature: LiveEntry<Int>.signature(label: label, value: value, enabled: true, secure: false))
+    }
+    XCTAssertNil(code(LiveVerifier.revalidate(shown, live: read("Save"), exempt: [], same: eq)))
+    XCTAssertEqual(code(LiveVerifier.revalidate(shown, live: read("Delete draft"), exempt: [], same: eq)), "content_changed")
+    XCTAssertEqual(code(LiveVerifier.revalidate(shown, live: read("Save", value: "1"), exempt: [], same: eq)), "content_changed")
+    // A secure field's value never takes part, so it can neither leak nor trip the check.
+    XCTAssertEqual(LiveEntry<Int>.signature(label: "Password", value: "hunter2", enabled: true, secure: true),
+                   LiveEntry<Int>.signature(label: "Other", value: "x", enabled: true, secure: true))
+  }
   func testRevalidateOutsideWindow() {
     let e = LiveEntry(handle: 1, role: "AXButton", frame: CGRect(x: 480, y: 150, width: 60, height: 30))
     XCTAssertEqual(code(LiveVerifier.revalidate(e, live: live(frame: e.frame), exempt: [], same: eq)), "outside_window")

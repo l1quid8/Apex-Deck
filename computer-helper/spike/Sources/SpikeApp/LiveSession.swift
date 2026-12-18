@@ -115,6 +115,9 @@ final class LiveSession: @unchecked Sendable {
     }
     var uptime: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     var sleep: @Sendable (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+    /// The helper's own limit on a pending cue (the host's is 30 s): a lost or late host message
+    /// must not leave the ⌘↵/Esc tap installed.
+    var cueWindow: TimeInterval = 32
   }
 
   let session: String
@@ -128,6 +131,8 @@ final class LiveSession: @unchecked Sendable {
   let notifyQueue: DispatchQueue
 
   private let lock = NSLock()
+  /// One whole line at a time. `send` writes in chunks from the reader, action and notify threads.
+  private let sendLock = NSLock()
   private var ended = false
   private var nextID = 2
   private var inFlight = false
@@ -214,7 +219,9 @@ final class LiveSession: @unchecked Sendable {
   }
   private func emit(_ value: [String: Any]) {
     lock.lock(); let done = ended; lock.unlock()
-    if !done { send(value) }
+    if done { return }
+    sendLock.lock(); defer { sendLock.unlock() }
+    send(value)
   }
   private func notify(_ method: String, _ params: [String: Any]) {
     notifyQueue.async { [self] in
@@ -222,6 +229,11 @@ final class LiveSession: @unchecked Sendable {
       emit(["jsonrpc": "2.0", "method": method, "params": p])
     }
   }
+
+  #if DEBUG
+  /// Test hook: one notification line, as `driver/takeover` would send.
+  func notifyForTest() { notify("driver/takeover", ["reason": "pointer"]) }
+  #endif
 
   /// Ends the reservation (registry sends `driver/ended` and shuts the channel).
   func end() { onEnd() }
@@ -468,7 +480,20 @@ final class LiveSession: @unchecked Sendable {
       lock.lock(); if cueSerial == serial { cueAction = nil }; lock.unlock()
       return .fail("tap_unavailable")
     }
+    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + config.cueWindow) { [weak self] in
+      self?.expireCue(serial: serial)
+    }
     return .ok(["pending": true])
+  }
+
+  /// Independent review timeout: a cue still pending (and not mid-approval) after the window is dropped,
+  /// the tap destroyed and any approval cleared, whatever the host did or did not say.
+  private func expireCue(serial: Int) {
+    lock.lock()
+    guard !ended, cueSerial == serial, cueAction != nil, !releasing else { lock.unlock(); return }
+    cueAction = nil; cueSerial += 1; approvedAction = nil
+    lock.unlock()
+    capture.stop()
   }
 
   /// Runs on the tap thread: only flips state and enqueues. No AX, no IO.

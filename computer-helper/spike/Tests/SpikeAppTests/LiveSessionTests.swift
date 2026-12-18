@@ -620,6 +620,62 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(try String(contentsOf: path, encoding: .utf8), produced, "regenerate with APEX_WRITE_FIXTURES=1")
   }
 
+  // MARK: review fixes
+
+  /// A cue the host never clears (expired on its side, lost message) must not keep ⌘↵/Esc captured.
+  func testHelperExpiresAStaleCueAndDestroysTheTap() throws {
+    var config = LiveSession.Config()
+    config.cueWindow = 0.15
+    let capture = FakeCapture()
+    let local = LiveSession(session: session, backend: backend, capture: capture, config: config,
+                            send: { [unowned self] in sink.lock(); sent.append($0); sink.unlock() }, onEnd: {})
+    func go(_ method: String, _ extra: [String: Any]) {
+      var params = extra; params["session"] = session
+      local.receive(try! JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": nextID, "method": method, "params": params] as [String: Any]))
+      nextID += 1
+      local.actionQueue.sync {}
+    }
+    go("driver/target", [:])
+    go("driver/cue", ["action_id": action1, "pending": true])
+    XCTAssertTrue(local.isCuePending)
+    XCTAssertEqual(capture.stops, 0)
+    let deadline = Date().addingTimeInterval(3)
+    while local.isCuePending, Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+    XCTAssertFalse(local.isCuePending)
+    XCTAssertEqual(capture.stops, 1)
+    XCTAssertNil(capture.handler)
+  }
+
+  /// Several threads write lines (reader, action queue, notifications); the transport must see whole lines.
+  func testOutputLinesNeverInterleave() {
+    let inside = NSLock()
+    var active = 0, overlapped = false, lines = 0
+    let local = LiveSession(session: session, backend: backend, capture: capture,
+      send: { _ in
+        inside.lock(); active += 1; if active > 1 { overlapped = true }; lines += 1; inside.unlock()
+        Thread.sleep(forTimeInterval: 0.002)   // a slow, chunked write
+        inside.lock(); active -= 1; inside.unlock()
+      }, onEnd: {})
+    var params: [String: Any] = ["session": session, "open": false, "planning_generation": 1]
+    let fence = { (id: Int) in
+      params["session"] = self.session
+      local.receive(try! JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": id, "method": "driver/fence", "params": params] as [String: Any]))
+    }
+    // Fence replies come from the reader thread; notifications come from the notify queue at the same time.
+    let group = DispatchGroup()
+    group.enter()
+    DispatchQueue.global().async { for id in 2...21 { fence(id) }; group.leave() }
+    group.enter()
+    DispatchQueue.global().async {
+      for _ in 0..<20 { local.notifyQueue.async { local.notifyForTest() } }
+      local.notifyQueue.sync {}
+      group.leave()
+    }
+    group.wait()
+    XCTAssertFalse(overlapped, "two lines were written at the same time")
+    XCTAssertEqual(lines, 40)
+  }
+
   func testDefaultBackendFailsClosed() {
     let b = LiveUnwiredBackend()
     XCTAssertThrowsError(try b.bindTarget())

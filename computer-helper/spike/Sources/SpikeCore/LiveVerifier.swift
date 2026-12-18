@@ -21,8 +21,11 @@ public struct LiveElementRead<H> {
   public var enabled: Bool
   public var frame: CGRect?
   public var windowFrame: CGRect
-  public init(handle: H?, role: String, enabled: Bool, frame: CGRect?, windowFrame: CGRect) {
+  /// `LiveEntry.signature` computed from the live element.
+  public var signature: String
+  public init(handle: H?, role: String, enabled: Bool, frame: CGRect?, windowFrame: CGRect, signature: String = "") {
     self.handle = handle; self.role = role; self.enabled = enabled; self.frame = frame; self.windowFrame = windowFrame
+    self.signature = signature
   }
 }
 
@@ -62,6 +65,7 @@ public enum LiveVerifier {
     guard same(entry.handle, h) else { return .failure(Refusal("element_changed")) }
     guard live.role == entry.role else { return .failure(Refusal("role_changed")) }
     guard live.enabled else { return .failure(Refusal("disabled")) }
+    guard live.signature == entry.signature else { return .failure(Refusal("content_changed")) }
     guard near(f, entry.frame) else { return .failure(Refusal("moved")) }
     let w = live.windowFrame.insetBy(dx: -frameTolerance, dy: -frameTolerance)
     guard w.contains(f) else { return .failure(Refusal("outside_window")) }

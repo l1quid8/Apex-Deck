@@ -86,6 +86,19 @@ public struct LiveEntry<H> {
   public let handle: H
   public let role: String
   public let frame: CGRect
+  /// What the person was shown about this element (label, value, enabled), compared again right
+  /// before an effect: the same node whose meaning changed under an open cue must not be acted on.
+  public let signature: String
+  public init(handle: H, role: String, frame: CGRect, signature: String = "") {
+    self.handle = handle; self.role = role; self.frame = frame; self.signature = signature
+  }
+
+  /// Secure fields contribute no value. Text is cleaned exactly as the projection cleans it.
+  public static func signature(label: String, value: String?, enabled: Bool, secure: Bool) -> String {
+    let shown = secure ? "secure field" : LiveText.clean(label)
+    let content = secure ? "" : (value.map { LiveText.clean($0) } ?? "")
+    return [shown, content, enabled ? "1" : "0"].joined(separator: "\u{1F}")
+  }
 }
 
 /// Native state for the latest view only; any other view number is `stale`.
@@ -146,7 +159,8 @@ public enum LiveObservationBuilder {
       out.append(LiveElement(ref: ref, role: role, label: secure ? "secure field" : LiveText.clean(n.label),
                              enabled: n.enabled, frame: [r.x, r.y, r.w, r.h],
                              value: secure ? nil : n.value.map { LiveText.clean($0) }, actions: actions))
-      table[ref] = LiveEntry(handle: n.handle, role: role, frame: f)
+      table[ref] = LiveEntry(handle: n.handle, role: role, frame: f,
+                             signature: LiveEntry<H>.signature(label: n.label, value: n.value, enabled: n.enabled, secure: secure))
     }
     return (LiveObservation(view: view, scene: scene, app: app, windowTitle: title, imageSize: size,
                             elements: out, image: image, withheld: nil), table)
