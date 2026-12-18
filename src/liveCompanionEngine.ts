@@ -19,14 +19,23 @@ export const TRANSFORM_MIN_MS = 5000;
 export const TRANSFORM_MAX_MS = 8000;
 export const MAX_LATERAL = 2.5;
 export const LANDING_OFFSET_RATIO = 0.89;
+export const QUICK_REST_MAX_MS = 280;
+export const NORMAL_REST_MAX_MS = 700;
+export const LONG_REST_MIN_MS = 800;
+export const LONG_REST_MAX_MS = 1300;
 
+const MIN_REST_MS = 100;
+const MIN_TRANSFORM_LAND_MS = Math.floor(
+  Math.min(...TRANSFORM_MOVES.map((move) => move.duration[0])) * LANDING_OFFSET_RATIO,
+);
 const MAX_TRANSFORM_LAND_MS = Math.ceil(
   Math.max(...TRANSFORM_MOVES.map((move) => move.duration[1])) * LANDING_OFFSET_RATIO,
 );
 const MIN_REGULAR_BUDGET_MS = 750;
-const SOFT_TRANSFORM_LEAD_MS = 920;
+const SOFT_TRANSFORM_LEAD_MS = 1150;
 const LANDING_MIN_GUARD_MS = 40;
 const LANDING_MAX_GUARD_MS = 80;
+const TIER_BALANCE_GAIN = 0.85;
 
 export const COMPANION_PHRASES: readonly string[] = [
   // Whimsical
@@ -40,11 +49,11 @@ export const COMPANION_PHRASES: readonly string[] = [
   "Wrestling a raccoon…", "Doing wizard stuff…", "Asking the universe…", "Questioning reality…",
 ];
 
-const TIER_WEIGHTS: ReadonlyArray<readonly [CompanionTier, number]> = [
-  ["relaxed", 60],
-  ["playful", 25],
-  ["surprise", 15],
-];
+const TARGET_TIER_SHARE: Record<CompanionTier, number> = {
+  relaxed: 0.6,
+  playful: 0.25,
+  surprise: 0.15,
+};
 
 export interface Play {
   move: CompanionMove;
@@ -78,6 +87,11 @@ export class CompanionDirector {
   private turnRun = 0;
   private lastTurn: 1 | -1 = 1;
   private lastRestLong = false;
+  private readonly tierCounts: Record<CompanionTier, number> = {
+    relaxed: 0,
+    playful: 0,
+    surprise: 0,
+  };
 
   constructor(rng: () => number) {
     this.rng = rng;
@@ -111,7 +125,17 @@ export class CompanionDirector {
     return this.lastTier === "surprise";
   }
 
-  /** Draw the next regular move honoring tier mix, non-repetition, and optional max duration budget. */
+  /** Whether the most recently scheduled rest was a long rest (>= 800ms). */
+  wasLastRestLong(): boolean {
+    return this.lastRestLong;
+  }
+
+  /** Record the actual scheduled rest after any deadline adjustments. */
+  recordRest(restMs: number): void {
+    this.lastRestLong = restMs > NORMAL_REST_MAX_MS;
+  }
+
+  /** Draw the next regular move honoring overall 60/25/15 tier balance, non-repetition, and optional max duration budget. */
   nextPlay(relaxedOnly = false, maxDuration?: number): Play {
     const tiers: CompanionTier[] = relaxedOnly ? ["relaxed"] : ["relaxed", "playful", "surprise"];
     const allowed = COMPANION_MOVES.filter((move) => {
@@ -121,11 +145,15 @@ export class CompanionDirector {
       if (maxDuration !== undefined && move.duration[0] > maxDuration) return false;
       return true;
     });
-    const move = this.chooseByTier(allowed, tiers, maxDuration);
-    return this.materialize(move, maxDuration);
+    const fallback = COMPANION_MOVES.filter(
+      (move) => tiers.includes(move.tier) && (maxDuration === undefined || move.duration[0] <= maxDuration),
+    );
+    const pool = allowed.length > 0 ? allowed : fallback.length > 0 ? fallback : COMPANION_MOVES.filter((move) => tiers.includes(move.tier));
+    const move = this.chooseFromPool(pool);
+    return this.materialize(move, maxDuration, !relaxedOnly);
   }
 
-  /** Draw a timeline-aligned transformation jump (never repeating the previous move or chaining surprises). */
+  /** Draw a timeline-aligned transformation jump (weighted by tier balance, never repeating or chaining surprises). */
   nextTransformPlay(): Play {
     const candidates = TRANSFORM_MOVES.filter((move) => {
       if (move.id === this.lastMoveId) return false;
@@ -134,11 +162,11 @@ export class CompanionDirector {
     });
     const fallback = TRANSFORM_MOVES.filter((move) => !(move.tier === "surprise" && this.lastTier === "surprise"));
     const pool = candidates.length > 0 ? candidates : fallback.length > 0 ? fallback : TRANSFORM_MOVES;
-    const move = pick(this.rng, pool);
-    return this.materialize(move);
+    const move = this.chooseFromPool(pool);
+    return this.materialize(move, undefined, true);
   }
 
-  private materialize(move: CompanionMove, maxDuration?: number): Play {
+  private materialize(move: CompanionMove, maxDuration?: number, trackTier = true): Play {
     let dir: 1 | -1;
     if (move.turns && this.turnRun >= 2) {
       dir = this.lastTurn === 1 ? -1 : 1;
@@ -152,6 +180,7 @@ export class CompanionDirector {
     }
     this.lastMoveId = move.id;
     this.lastTier = move.tier;
+    if (trackTier) this.tierCounts[move.tier]++;
 
     const maxLat = Math.min(move.lateral, MAX_LATERAL);
     const lateral = maxLat === 0 ? 0 : between(this.rng, maxLat * 0.45, maxLat) * dir;
@@ -165,12 +194,19 @@ export class CompanionDirector {
     };
   }
 
-  /** Weight selection by tier share rather than raw move count per tier. */
-  private chooseByTier(moves: readonly CompanionMove[], tiers: readonly CompanionTier[], maxDuration?: number): CompanionMove {
-    const fallback = COMPANION_MOVES.filter((move) => tiers.includes(move.tier) && (maxDuration === undefined || move.duration[0] <= maxDuration));
-    const pool = moves.length > 0 ? moves : fallback.length > 0 ? fallback : COMPANION_MOVES.filter((move) => tiers.includes(move.tier));
+  /** Smooth deficit-aware tier weight so overall plays (regular + transforms) hold 60/25/15 without starving any tier. */
+  private tierWeight(tier: CompanionTier): number {
+    const target = TARGET_TIER_SHARE[tier];
+    const total = this.tierCounts.relaxed + this.tierCounts.playful + this.tierCounts.surprise;
+    const deficit = target * total - this.tierCounts[tier];
+    const adjustment = Math.max(-4, Math.min(4, TIER_BALANCE_GAIN * deficit));
+    return target * Math.exp(adjustment);
+  }
+
+  /** Weight selection by balanced tier share rather than raw move count per tier. */
+  private chooseFromPool(pool: readonly CompanionMove[]): CompanionMove {
     const countInTier = (tier: CompanionTier) => pool.filter((move) => move.tier === tier).length || 1;
-    const shareOf = (tier: CompanionTier) => (TIER_WEIGHTS.find(([name]) => name === tier)?.[1] ?? 1) / countInTier(tier);
+    const shareOf = (tier: CompanionTier) => this.tierWeight(tier) / countInTier(tier);
     const total = pool.reduce((sum, move) => sum + shareOf(move.tier), 0);
     let roll = this.rng() * total;
     for (const move of pool) {
@@ -180,15 +216,27 @@ export class CompanionDirector {
     return pool[pool.length - 1];
   }
 
+  /** Draw a candidate rest without committing it (callers commit the final rest via `recordRest`). */
+  sampleRest(): number {
+    const roll = this.rng();
+    let bucket: 0 | 1 | 2;
+    if (this.lastRestLong) {
+      // Preserve the 35:45 quick-to-normal ratio when a long rest is forbidden.
+      bucket = roll < 0.35 / 0.8 ? 0 : 1;
+    } else {
+      // Exact stationary Markov weights for 35% quick / 45% normal / 20% long with no consecutive longs.
+      bucket = roll < 0.328125 ? 0 : roll < 0.75 ? 1 : 2;
+    }
+    if (bucket === 0) return Math.round(between(this.rng, MIN_REST_MS, QUICK_REST_MAX_MS));
+    if (bucket === 1) return Math.round(between(this.rng, 350, NORMAL_REST_MAX_MS));
+    return Math.round(between(this.rng, LONG_REST_MIN_MS, LONG_REST_MAX_MS));
+  }
+
   /** Rest duration: 35% quick (100–280ms), 45% normal (350–700ms), 20% long (800–1,300ms); never two long rests in a row. */
   nextRest(): number {
-    const roll = this.rng();
-    let bucket = roll < 0.35 ? 0 : roll < 0.8 ? 1 : 2;
-    if (bucket === 2 && this.lastRestLong) bucket = 1;
-    this.lastRestLong = bucket === 2;
-    if (bucket === 0) return Math.round(between(this.rng, 100, 280));
-    if (bucket === 1) return Math.round(between(this.rng, 350, 700));
-    return Math.round(between(this.rng, 800, 1300));
+    const rest = this.sampleRest();
+    this.recordRest(rest);
+    return rest;
   }
 
   /** Delay until the next midair shape + phrase transformation (5,000–8,000ms). */
@@ -204,8 +252,8 @@ export type ScheduledStep =
 
 /**
  * Decide the next rest + move (or midair transformation jump) so successive
- * phrase landings fall strictly inside [5,000ms, 8,000ms] without ever
- * interrupting an in-flight move.
+ * phrase landings fall strictly inside [5,000ms, 8,000ms] without interrupting
+ * an in-flight move or scheduling consecutive long rests.
  */
 export function planNextCompanionStep(
   director: CompanionDirector,
@@ -218,20 +266,29 @@ export function planNextCompanionStep(
   const maxLandingAt = lastLandingAt + TRANSFORM_MAX_MS - LANDING_MAX_GUARD_MS;
   const goal = Math.max(minLandingAt, Math.min(targetLandingAt, maxLandingAt));
 
-  const hardMoveEnd = maxLandingAt - MAX_TRANSFORM_LAND_MS;
+  // Leave enough room after any regular move for at least a minimum quick rest
+  // plus the longest possible transformation landing before maxLandingAt.
+  const hardMoveEnd = maxLandingAt - MAX_TRANSFORM_LAND_MS - MIN_REST_MS;
+  // Never enter the transform branch so early that reaching minLandingAt forces a long rest (> 700ms).
+  const minTransformNow = minLandingAt - MIN_TRANSFORM_LAND_MS - NORMAL_REST_MAX_MS;
   const softMoveEnd = goal - SOFT_TRANSFORM_LEAD_MS;
   const moveDeadline = Math.min(softMoveEnd, hardMoveEnd);
 
-  let rest = immediate ? 0 : director.nextRest();
-  let room = Math.floor(moveDeadline - (now + rest));
-  if (!immediate && room < MIN_REGULAR_BUDGET_MS && Math.floor(moveDeadline - (now + 220)) >= MIN_REGULAR_BUDGET_MS) {
-    rest = Math.min(rest, 220);
-    room = Math.floor(moveDeadline - (now + rest));
-  }
+  const drawnRest = immediate ? 0 : director.sampleRest();
+  const room = Math.floor(moveDeadline - (now + drawnRest));
+  const hardRoom = Math.floor(hardMoveEnd - (now + drawnRest));
 
-  if (room >= MIN_REGULAR_BUDGET_MS) {
-    const startAt = now + rest;
-    const maxDuration = Math.floor(Math.min(goal - 685, hardMoveEnd) - startAt);
+  if (now < minTransformNow || room >= MIN_REGULAR_BUDGET_MS) {
+    let rest = drawnRest;
+    let maxDuration = now < minTransformNow
+      ? hardRoom
+      : Math.floor(Math.min(goal - MIN_TRANSFORM_LAND_MS, hardMoveEnd) - (now + rest));
+    if (!immediate && maxDuration < MIN_REGULAR_BUDGET_MS && hardMoveEnd - (now + MIN_REST_MS) >= MIN_REGULAR_BUDGET_MS) {
+      rest = Math.min(rest, Math.max(MIN_REST_MS, Math.floor(hardMoveEnd - MIN_REGULAR_BUDGET_MS - now)));
+      if (rest > NORMAL_REST_MAX_MS && rest < LONG_REST_MIN_MS) rest = NORMAL_REST_MAX_MS;
+      maxDuration = Math.floor(hardMoveEnd - (now + rest));
+    }
+    director.recordRest(rest);
     return {
       kind: "move",
       restMs: rest,
@@ -241,12 +298,22 @@ export function planNextCompanionStep(
 
   const play = director.nextTransformPlay();
   const landOffset = Math.round(play.duration * LANDING_OFFSET_RATIO);
-  const minLaunchAt = minLandingAt - landOffset;
-  const maxLaunchAt = maxLandingAt - landOffset;
-  const launchAt = Math.max(minLaunchAt, Math.min(goal - landOffset, maxLaunchAt));
+  const minRequiredRest = Math.max(0, Math.ceil(minLandingAt - landOffset - now));
+  const maxAllowedRest = Math.max(0, Math.floor(maxLandingAt - landOffset - now));
+  const maxNonLongRest = Math.min(maxAllowedRest, NORMAL_REST_MAX_MS);
+  let upperRest = director.wasLastRestLong() ? maxNonLongRest : Math.min(maxAllowedRest, LONG_REST_MAX_MS);
+  if (upperRest > NORMAL_REST_MAX_MS && upperRest < LONG_REST_MIN_MS) {
+    upperRest = NORMAL_REST_MAX_MS;
+  }
+  const lowerRest = Math.min(minRequiredRest, upperRest);
+  let rest = Math.max(lowerRest, Math.min(drawnRest, upperRest));
+  if (rest > NORMAL_REST_MAX_MS && rest < LONG_REST_MIN_MS) {
+    rest = NORMAL_REST_MAX_MS;
+  }
+  director.recordRest(rest);
   return {
     kind: "transform",
-    restMs: Math.max(0, Math.round(launchAt - now)),
+    restMs: rest,
     play,
     landOffset,
   };

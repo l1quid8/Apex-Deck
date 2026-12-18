@@ -13,8 +13,12 @@ import {
   COMPANION_PHRASES,
   CompanionDirector,
   LANDING_OFFSET_RATIO,
+  LONG_REST_MAX_MS,
+  LONG_REST_MIN_MS,
   MAX_LATERAL,
+  NORMAL_REST_MAX_MS,
   PHRASE_MEMORY,
+  QUICK_REST_MAX_MS,
   TRANSFORM_MAX_MS,
   TRANSFORM_MIN_MS,
   createCompanionRng,
@@ -280,12 +284,19 @@ test('rests follow 35/45/20 distribution with zero consecutive long rests', () =
   assert.ok(Math.abs(long / 4000 - 0.20) < 0.06, `long ~20% (${long})`);
 });
 
-test('1,000 two-minute landing-deadline simulations produce zero consecutive surprises and strict 5–8s phrase intervals', () => {
+test('1,000 two-minute landing-deadline simulations enforce 5–8s cadence, 60/25/15 overall tier balance, and zero consecutive long rests', () => {
   let maxInterval = 0;
   let minInterval = Infinity;
   let totalLandings = 0;
   let totalMoves = 0;
+  let totalRests = 0;
+  let quickRests = 0;
+  let normalRests = 0;
+  let longRests = 0;
+  let consecutiveLongRests = 0;
   let consecutiveSurprises = 0;
+  const tiers = { relaxed: 0, playful: 0, surprise: 0 };
+  const movesSeen = new Set();
 
   for (let seed = 1; seed <= 1000; seed++) {
     const draw = director(seed * 7919 + 17);
@@ -295,12 +306,33 @@ test('1,000 two-minute landing-deadline simulations produce zero consecutive sur
     let immediate = true;
     let prevTier = null;
     let prevMoveId = null;
+    let prevRestLong = false;
+    let lastDir = null;
+    let turnRun = 0;
 
     const shapes = [draw.nextShape()];
     const phrases = [draw.nextPhrase()];
 
     while (now < 120_000) {
       const plan = planNextCompanionStep(draw, now, lastLandingAt, targetLandingAt, immediate);
+      if (!immediate) {
+        totalRests++;
+        assert.ok(plan.restMs >= 100 && plan.restMs <= LONG_REST_MAX_MS,
+          `seed ${seed}: scheduled rest ${plan.restMs}ms stays inside [100, ${LONG_REST_MAX_MS}]ms`);
+        assert.ok(!(plan.restMs > NORMAL_REST_MAX_MS && plan.restMs < LONG_REST_MIN_MS),
+          `seed ${seed}: scheduled rest ${plan.restMs}ms avoids ambiguous 701–799ms gap`);
+        const isLong = plan.restMs >= LONG_REST_MIN_MS;
+        assert.equal(draw.wasLastRestLong(), isLong, `seed ${seed}: director tracks actual scheduled rest (${plan.restMs}ms)`);
+        if (isLong && prevRestLong) consecutiveLongRests++;
+        prevRestLong = isLong;
+        if (plan.restMs <= QUICK_REST_MAX_MS) quickRests++;
+        else if (plan.restMs <= NORMAL_REST_MAX_MS) normalRests++;
+        else longRests++;
+      } else {
+        assert.equal(plan.restMs, 0);
+        assert.equal(draw.wasLastRestLong(), false);
+        prevRestLong = false;
+      }
       immediate = false;
       now += plan.restMs;
 
@@ -308,8 +340,17 @@ test('1,000 two-minute landing-deadline simulations produce zero consecutive sur
       if (plan.play.move.tier === 'surprise' && prevTier === 'surprise') {
         consecutiveSurprises++;
       }
+      if (plan.play.move.turns) {
+        if (plan.play.dir === lastDir) turnRun++;
+        else turnRun = 1;
+        assert.ok(turnRun <= 2, `seed ${seed}: at most 2 consecutive same-direction turns`);
+        lastDir = plan.play.dir;
+      }
       assert.ok(plan.play.duration >= plan.play.move.duration[0] && plan.play.duration <= plan.play.move.duration[1],
         `seed ${seed}: ${plan.play.move.id} duration ${plan.play.duration} inside authored bounds`);
+
+      tiers[plan.play.move.tier]++;
+      movesSeen.add(plan.play.move.id);
 
       if (plan.kind === 'transform') {
         assert.equal(plan.play.move.transformReady, true);
@@ -343,9 +384,35 @@ test('1,000 two-minute landing-deadline simulations produce zero consecutive sur
   }
 
   assert.equal(consecutiveSurprises, 0, `expected 0 consecutive surprise moves across 1,000 runs (got ${consecutiveSurprises})`);
+  assert.equal(consecutiveLongRests, 0, `expected 0 consecutive long rests across 1,000 runs (got ${consecutiveLongRests})`);
+  assert.equal(movesSeen.size, 16, 'all 16 moves appear across scheduled runs');
   assert.ok(totalLandings >= 15_000 && totalMoves >= 50_000, `tested ${totalLandings} landings and ${totalMoves} moves`);
   assert.ok(minInterval >= TRANSFORM_MIN_MS && maxInterval <= TRANSFORM_MAX_MS,
     `intervals stayed in [${minInterval}ms, ${maxInterval}ms]`);
+
+  const relaxedShare = tiers.relaxed / totalMoves;
+  const playfulShare = tiers.playful / totalMoves;
+  const surpriseShare = tiers.surprise / totalMoves;
+  assert.ok(Math.abs(relaxedShare - 0.60) <= 0.025, `overall relaxed ~60% (got ${(relaxedShare * 100).toFixed(2)}%)`);
+  assert.ok(Math.abs(playfulShare - 0.25) <= 0.025, `overall playful ~25% (got ${(playfulShare * 100).toFixed(2)}%)`);
+  assert.ok(Math.abs(surpriseShare - 0.15) <= 0.025, `overall surprise ~15% (got ${(surpriseShare * 100).toFixed(2)}%)`);
+
+  const quickShare = quickRests / totalRests;
+  const normalShare = normalRests / totalRests;
+  const longShare = longRests / totalRests;
+  assert.ok(Math.abs(quickShare - 0.35) <= 0.03, `scheduled quick rests ~35% (got ${(quickShare * 100).toFixed(2)}%)`);
+  assert.ok(Math.abs(normalShare - 0.45) <= 0.03, `scheduled normal rests ~45% (got ${(normalShare * 100).toFixed(2)}%)`);
+  assert.ok(Math.abs(longShare - 0.20) <= 0.03, `scheduled long rests ~20% (got ${(longShare * 100).toFixed(2)}%)`);
+});
+
+test('gentle relaxedOnly plays do not skew full-mode tier balance afterward', () => {
+  const draw = director(42);
+  for (let i = 0; i < 40; i++) assert.equal(draw.nextPlay(true).move.tier, 'relaxed');
+  const tiers = { relaxed: 0, playful: 0, surprise: 0 };
+  for (let i = 0; i < 1000; i++) tiers[draw.nextPlay(false).move.tier]++;
+  assert.ok(Math.abs(tiers.relaxed / 1000 - 0.60) < 0.05, `relaxed ~60% after gentle period (${tiers.relaxed})`);
+  assert.ok(Math.abs(tiers.playful / 1000 - 0.25) < 0.05, `playful ~25% after gentle period (${tiers.playful})`);
+  assert.ok(Math.abs(tiers.surprise / 1000 - 0.15) < 0.05, `surprise ~15% after gentle period (${tiers.surprise})`);
 });
 
 test('state precedence and truthful labels never shadow Waiting, Quiet, Writing, or Planning', () => {

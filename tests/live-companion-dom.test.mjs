@@ -398,7 +398,46 @@ test('live activity companion: full Chromium physics, real transcript stability,
           assert.ok(morphSnap, 'observed active pixel morph during transformation');
           assert.ok(morphSnap.renderedDy < -2.0, 'rendered morph SVG is genuinely airborne above baseline (dy=' + morphSnap.renderedDy.toFixed(2) + 'px)');
           assert.ok(morphSnap.rectCount >= 45, 'pixel-by-pixel morph renders individual pixel rects (' + morphSnap.rectCount + ')');
-          assert.ok(morphSnap.staticOps.every((op) => op < 0.05), 'static layers hidden during morph');
+          assert.ok(
+            morphSnap.staticOps.every((op) => op < 0.05),
+            'static layers hidden during morph (morph=' + morphSnap.morphOp + ', static=' + JSON.stringify(morphSnap.staticOps) + ')',
+          );
+
+          // Scrub exact layer-handoff boundaries on the active transform animations to prove
+          // zero overlap AND zero empty frames at 39.9%, 40.0%, 40.1%, 52%, 63.9%, 64.0%, 64.1%.
+          const boundaryCheck = await run(() => {
+            const layers = [...document.querySelectorAll('#primary-row .lc-layer')];
+            const anims = layers.map((el) => el.getAnimations()[0]).filter(Boolean);
+            const moverAnim = document.querySelector('#primary-row .lc-mover')?.getAnimations()[0];
+            if (anims.length !== 3) return { ok: false, reason: 'expected 3 layer anims, got ' + anims.length };
+            const duration = Number(anims[0].effect.getTiming().duration);
+            const saved = anims.map((a) => ({ a, time: a.currentTime, state: a.playState }));
+            const samples = [];
+            try {
+              for (const frac of [0, 0.399, 0.4, 0.401, 0.52, 0.639, 0.64, 0.641, 0.89, 0.999]) {
+                for (const a of anims) {
+                  a.pause();
+                  a.currentTime = duration * frac;
+                }
+                const ops = layers.map((el) => Number(getComputedStyle(el).opacity));
+                samples.push({ frac, ops });
+              }
+            } finally {
+              const resumeAt = moverAnim && moverAnim.currentTime != null ? moverAnim.currentTime : null;
+              for (const s of saved) {
+                s.a.currentTime = resumeAt ?? s.time;
+                if (s.state === 'running') s.a.play();
+              }
+            }
+            return { ok: true, samples };
+          });
+          assert.equal(boundaryCheck.ok, true, boundaryCheck.reason || 'boundary scrub ran');
+          for (const sample of boundaryCheck.samples) {
+            const visibleCount = sample.ops.filter((op) => op > 0.05).length;
+            const sum = sample.ops.reduce((acc, op) => acc + op, 0);
+            assert.equal(visibleCount, 1, 'exactly one layer visible at offset ' + sample.frac + ' (ops=' + JSON.stringify(sample.ops) + ')');
+            assert.ok(Math.abs(sum - 1) < 0.01, 'no empty/double frame at offset ' + sample.frac + ' (ops=' + JSON.stringify(sample.ops) + ')');
+          }
 
           await tick(1500);
           const log = await run(() => window.log);

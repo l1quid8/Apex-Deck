@@ -222,17 +222,16 @@ export function LiveActivityCompanion({ mode, status }: Props) {
         svg.appendChild(rect);
         rects.push({ el: rect, pair });
       }
+      cancelElementAnimations(morph);
       morph.innerHTML = "";
       morph.appendChild(svg);
       morph.style.opacity = "0";
 
       morph.animate(
         [
-          { offset: 0, opacity: 0 },
-          { offset: 0.399, opacity: 0 },
-          { offset: 0.4, opacity: 1 },
-          { offset: 0.64, opacity: 1 },
-          { offset: 0.641, opacity: 0 },
+          { offset: 0, opacity: 0, easing: "step-end" },
+          { offset: 0.4, opacity: 1, easing: "step-end" },
+          { offset: 0.64, opacity: 0 },
           { offset: 1, opacity: 0 },
         ],
         { duration, easing: "linear", fill: "forwards" },
@@ -340,28 +339,30 @@ export function LiveActivityCompanion({ mode, status }: Props) {
       lastLandingAt = launchAt + landOffset;
       targetLandingAt = lastLandingAt + director.nextTransformDelay();
 
-      // One shared linear timeline:
+      // One shared linear timeline with exact step-end layer handoffs so
+      // outgoing + morph + incoming is strictly mutually exclusive (sum === 1)
+      // at every point including 40% and 64% boundaries:
       // 12% anticipation -> 40% start pixel morph -> 52% apex & midpoint
       // -> 64% new shape formed -> 89% landing & phrase crossfade -> 100% rest.
+      cancelElementAnimations(outgoing);
+      cancelElementAnimations(incoming);
       outgoing.animate(
         [
-          { offset: 0, opacity: 1 },
-          { offset: 0.4, opacity: 1 },
-          { offset: 0.401, opacity: 0 },
+          { offset: 0, opacity: 1, easing: "step-end" },
+          { offset: 0.4, opacity: 0 },
           { offset: 1, opacity: 0 },
         ],
         { duration, easing: "linear", fill: "forwards" },
       );
-      startPixelMorph(prevShape, nextShape, duration);
       incoming.animate(
         [
-          { offset: 0, opacity: 0 },
-          { offset: 0.639, opacity: 0 },
+          { offset: 0, opacity: 0, easing: "step-end" },
           { offset: 0.64, opacity: 1 },
           { offset: 1, opacity: 1 },
         ],
         { duration, easing: "linear", fill: "forwards" },
       );
+      startPixelMorph(prevShape, nextShape, duration);
 
       scheduleLandingPhrase(mine, nextPhrase, landOffset);
 
