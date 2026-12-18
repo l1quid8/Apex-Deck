@@ -11,13 +11,16 @@ When a local Python environment with `torch` and `numpy` is available (via `SUBV
   - **Geometric lip stream:** 46 head-normalized lip landmarks augmented with centered coordinates, `8×` resting-baseline deltas, `12×` velocity, and `12×` acceleration through a residual temporal Conv1d encoder.
   - **Sequence backbone:** 2-layer Bidirectional GRU + masked attention pooling + temperature-scaled cosine classifier head with uncertainty abstention.
 - **Local storage (`SUBVOCAL_DATA_DIR`):** Raw crops, lip contours, and PyTorch checkpoints (`v1.pt`, `v2.pt`, …) stay strictly on local disk. Editing or deleting a take in **Dataset** removes any checkpoint trained on it.
+- **Worker health:** Requests are answered one at a time. If the request the worker is working on passes its deadline (180 s for training, 60 s for Benchmarks, 15–30 s for saving, editing or checking a take), Studio stops that worker and starts a fresh one on the next request, so later requests never wait behind a stuck run. A request that times out while still queued just gives up without stopping the work ahead of it. While the worker is busy, `/api/status` answers from the last known state. The worker's error output is always read, keeping only the last 4 KB for error messages, so heavy Torch warnings cannot fill the pipe and freeze it.
+- **Dataset edits:** Relabelling or deleting a take updates your browser library first, then the trainer, with two retries. If the trainer still can't be reached, Studio says so, keeps the change in a local queue that survives a reload, retries it on the next page load, and refuses to train until every queued change has reached the trainer. The trainer never learns from a take you relabelled or deleted.
 - **Fallback:** Set `SUBVOCAL_NEURAL=0` (or run without a Python venv) to fall back to the built-in browser linear classifier for lightweight CI runs.
 
 ## Zero-friction Deck Model Gateway coaching
 
 Configure `SUBVOCAL_ORIGIN`, `SUBVOCAL_GATEWAY_PORT` (Deck's local loopback gateway, e.g. `8787`), and `SUBVOCAL_GATEWAY_KEY_FILE` (a `0600` local token file) or `SUBVOCAL_GATEWAY_KEY`:
 
-- Leave `SUBVOCAL_MODELS` unset (or `*`) to automatically discover all configured agents from Deck's `GET /v1/models`.
+- Studio discovers the configured agents from Deck's `GET /v1/models` (cached for 30 seconds) and only allows calls to models in that list.
+- `SUBVOCAL_MODELS` is optional. Leave it unset to allow every discovered model; set comma-separated IDs to restrict the list.
 - Leave `SUBVOCAL_COACH_CODE` unset to use strict same-origin CSRF checks (`Host`, `Origin`, `Sec-Fetch-Site: same-origin`, `Content-Type: application/json`) with zero manual password prompts — simply pick an agent in **Train** and click **Start training**.
 - Set `SUBVOCAL_COACH_CODE` (32–256 printable ASCII chars) when explicit bearer session codes are required.
 - Only sensitive-screened text drills and aggregate evaluation observations ever reach the gateway agent. Camera frames, lip coordinates, and neural weights stay local.
@@ -42,7 +45,7 @@ The setup downloads and verifies the face landmark model and stages MediaPipe lo
 3. Studio saves three training takes per phrase and one separate test take. After completing the set, the camera shuts off and the training worker fits all eligible phrases. Use **Try Dictate** to test the new version. Choose another set to expand the vocabulary.
 4. **Stop calibration**, switching tabs, hiding the page or losing the camera ends the session. Completed saves remain local. Resuming requires fresh consent. The camera also shuts off after 30 seconds without a completed take on a prompt.
 
-The detector compares the opening and width of the lips over a short window. It waits for 850 ms of rest, keeps up to 340 ms of pre-roll and ends after 700 ms of stillness. Interrupted tracking, inadequate movement, a second face or a take exceeding six seconds resets the prompt. The cues are experimental. The detector cannot verify the words you mouthed, and unrelated movements or a long pause can produce a mislabeled or incomplete take. Review saved examples in **Dataset**.
+The detector compares the opening and width of the lips over a short window and keeps up to 340 ms of pre-roll. **Minor** (the default) and **Medium** measure movement against your resting mouth; **Full** uses fixed thresholds. Before the cue it waits for rest: 650 ms on Minor, 750 ms on Medium, 850 ms on Full. A take ends after this much stillness: 560 ms on Minor, 620 ms on Medium, 700 ms on Full. Press **Space** to start and finish a take by hand when your movements are too faint to trigger it. Interrupted tracking, inadequate movement, a second face or a take exceeding six seconds resets the prompt. The cues are experimental. The detector cannot verify the words you mouthed, and unrelated movements or a long pause can produce a mislabeled or incomplete take. Review saved examples in **Dataset**.
 
 ## Practice coach
 
@@ -54,14 +57,13 @@ Review the set and select **Use in calibration**. Allow saving separately before
 
 Open **Ask a Deck agent** to inspect the exact text. Copy it into a Deck chat, then paste the JSON answer into Studio and choose **Review reply**. Alternatively use **Send to agent** with a configured gateway. The selected provider may process the shared phrases and generate charges. Only Adaptive includes the local evaluation summary and observations, which can mention additional phrases. Neither path includes frames, contours, model weights, clip IDs or original chat excerpts. A reply must contain two to four distinct phrases and a short tip. Review suggestions before applying them.
 
-Direct sending is disabled by default. To enable it, configure a loopback listener in Deck’s Model gateway settings. Start Studio with these server environment variables supplied privately by the operator. Do not put credentials in source, command arguments, logs or the browser.
+**Send to agent** and **Start training** use the gateway settings in *Zero-friction Deck Model Gateway coaching* above. Without them, the copy-and-paste path still works. Do not put credentials in source, command arguments, logs or the browser.
 
 - `SUBVOCAL_ORIGIN` is the exact browser origin without a trailing slash, such as `http://127.0.0.1:8811`. A private HTTPS proxy must preserve the original Host and Origin.
-- `SUBVOCAL_GATEWAY_PORT` is the port of Deck’s HTTP listener on 127.0.0.1. `SUBVOCAL_GATEWAY_KEY` is a dedicated, quota-limited gateway key.
-- `SUBVOCAL_MODELS` lists allowed model IDs from that gateway, separated by commas. They are visible to Studio visitors. These are model calls with a coaching prompt, without a bot’s thread history.
-- `SUBVOCAL_COACH_CODE` is a separate random access code of 32–256 printable non-space ASCII characters. Give only this code to the intended Studio user. Rotate it on each start. The direct route closes after 12 hours or when the process stops. The app clears the code after use.
+- Discovered model IDs are visible to Studio visitors. These are model calls with a coaching prompt, without a bot’s thread history.
+- With `SUBVOCAL_COACH_CODE` set, the direct route closes after 12 hours or when the process stops, and the limit drops to six calls per minute.
 
-The adapter sends one bounded text request to the loopback gateway, with no redirect, a 45-second timeout, one request in flight and a maximum of six per minute per process. It never sends a prompt on page load, during recording or during inference. Closing a pending request cannot undo a provider call already sent. Run `node coach-smoke.js` to exercise the UI with a mock gateway and no webcam or real model usage.
+The adapter sends one bounded text request to the loopback gateway, with no redirect, a 60-second timeout, one request in flight and at most 12 per minute per process (six with a coach code). It never sends a prompt on page load, during recording or during inference. Closing a pending request cannot undo a provider call already sent. Run `node coach-smoke.js` to exercise the UI with a mock gateway and no webcam or real model usage.
 
 ## Manual recording and evaluation
 

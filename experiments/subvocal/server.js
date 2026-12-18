@@ -11,7 +11,7 @@ const coach = coachGateway(process.env)
 const neural = neuralBackend(process.env)
 
 for (const name of ['index.html', 'app.js', 'style.css', 'worker.js', 'core.js', 'model.js', 'camera.js', 'calibration.js', 'store.js', 'landmarks.js',
-  'coach.js', 'coach-protocol.js', 'coach-report.js', 'curriculum.js', 'coach.css', 'quality.js', 'practice.js']) {
+  'coach.js', 'coach-protocol.js', 'coach-report.js', 'curriculum.js', 'coach.css', 'quality.js', 'practice.js', 'neural-edits.js']) {
   routes.set(name === 'index.html' ? '/' : '/' + name, 'web/' + name)
 }
 for (const name of ['face_landmarker.task', 'vision_bundle.mjs', 'vision_wasm_internal.js', 'vision_wasm_internal.wasm']) {

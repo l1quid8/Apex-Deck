@@ -8,6 +8,7 @@ import { qualityIssue } from './quality.js'
 import { practiceRound } from './practice.js'
 import { lessons, nextPrompt, sensitivities } from './calibration.js'
 import { openStudio, read, write } from './store.js'
+import { neuralEditQueue } from './neural-edits.js'
 
 const $ = id => document.getElementById(id)
 const say = message => { $('notice').textContent = message }
@@ -22,6 +23,21 @@ let backend = { coach: { live: false, requiresCode: false, models: [] }, neural:
 let neuralEvals = {}
 let coachRound = 0
 const syncedNeuralIds = new Set()
+const neuralEdits = neuralEditQueue(localStorage, async (id, label) => {
+  const res = await fetch('/api/neural/samples/update', {
+    method: 'POST', redirect: 'error',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, label })
+  })
+  const out = await res.json().catch(() => ({}))
+  if (!res.ok) throw Error(out.error || 'The local trainer did not accept the change.')
+  if (Array.isArray(out.models)) backend.neural.models = out.models
+  return out
+})
+const unsyncedEdits = count => count === 1
+  ? '1 label change or deletion has not reached the local trainer yet.'
+  : `${count} label changes or deletions have not reached the local trainer yet.`
+const unsyncedEditsMessage = count => unsyncedEdits(count) + ' Studio will retry before the next training run.'
 
 const channel = new BroadcastChannel('subvocal-studio')
 channel.onmessage = () => {
@@ -693,6 +709,9 @@ $('fit').onclick = () => action(trainModel)
 async function trainModel() {
   if (backend.neural.available) {
     say(`Syncing takes and training SubvocalNet from scratch on ${(backend.neural.device || 'cpu').toUpperCase()}…`)
+    // The trainer must not learn from takes you relabelled or deleted.
+    const { remaining } = await neuralEdits.flush()
+    if (remaining) throw Error(`Training paused: ${unsyncedEdits(remaining)} Try again in a moment.`)
     await syncMissingNeuralTakes()
     const res = await fetch('/api/neural/train', {
       method: 'POST', redirect: 'error',
@@ -757,24 +776,18 @@ async function edit(row) {
   play('saved', pixels)
   const change = label => action(async () => {
     await commit(revise(state, row.id, label), label ? undefined : { deleteId: row.id })
+    let delivered = true
     if (backend.neural.available) {
-      const res = await fetch('/api/neural/samples/update', {
-        method: 'POST', redirect: 'error',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: row.id, label: label ?? null })
-      }).catch(() => null)
-      if (res?.ok) {
-        const out = await res.json()
-        backend.neural.models = out.models || []
-        if (!label) syncedNeuralIds.delete(row.id)
-      }
+      delivered = (await neuralEdits.push(row.id, label ?? null)).ok
+      if (!label) syncedNeuralIds.delete(row.id)
     }
     if (label) phrases.add(label)
     if (!starters.includes(row.label) && !state.samples.some(s => s.label === row.label)) phrases.delete(row.label)
     guide(phrases.has(phrase) ? phrase : starters[0])
     $('editor').close()
     $('scores').replaceChildren()
-    say(label ? 'Label updated.' : 'Take deleted.')
+    const done = label ? 'Label updated in your library.' : 'Take deleted from your library.'
+    say(delivered || !neuralEdits.size ? (label ? 'Label updated.' : 'Take deleted.') : done + ' ' + unsyncedEditsMessage(neuralEdits.size))
   })
   $('update').onclick = () => {
     const label = normalize($('revision').value)
@@ -935,6 +948,12 @@ try {
     }
   }
   populateAgents()
+  if (backend.neural.available && neuralEdits.size) {
+    neuralEdits.flush().then(({ remaining }) => {
+      if (remaining && !stale) say(unsyncedEditsMessage(remaining))
+      else if (!stale) render()
+    })
+  }
   for (const row of state.samples) phrases.add(row.label)
   const savedMode = latest()?.mode
   if (modes.includes(savedMode)) mode = savedMode
