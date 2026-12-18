@@ -16,10 +16,32 @@ export const lowerLoop = [291, 375, 321, 405, 314, 17, 84, 181, 91, 146, 61]
 // corner. Both sub-lists share their endpoints (78 and 308).
 // `innerUpper`/`innerLower` follow the MediaPipe 468-point mesh, where
 // landmark 13 is the upper inner lip centre and 14 the lower inner lip centre.
-export const innerUpper = [78, 95, 88, 178, 87, 13, 317, 402, 318, 324, 308]
-export const innerLower = [78, 191, 80, 81, 82, 14, 312, 311, 310, 415, 308]
+// Every consecutive pair below is a real mesh edge; a wrong neighbour spikes
+// across the mouth instead of outlining a lip.
+export const innerUpper = [78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308]
+export const innerLower = [308, 324, 318, 402, 317, 14, 87, 178, 88, 95, 78]
 export const innerLoop = [...innerUpper, ...innerLower]
 export const cornerLoop = [61, 291]
+
+// The first lip-contour build listed the inner lip ring differently (13/14
+// swapped and edges interleaved). Shapes saved by that build are reordered to
+// the current canonical layout during migration so old and new takes agree.
+const legacyInnerOrder = [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308, 78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308]
+const innerStart = (upperLoop.length + lowerLoop.length + cornerLoop.length) * 2
+const legacyInnerSource = innerLoop.map(i => legacyInnerOrder.indexOf(i))
+export function reorderLegacyShape(shape) {
+  if (!shape || shape.length % SHAPE_LENGTH) return shape
+  const out = new Float32Array(shape.length)
+  for (let base = 0; base < shape.length; base += SHAPE_LENGTH) {
+    for (let i = 0; i < innerStart; i++) out[base + i] = shape[base + i]
+    for (let k = 0; k < innerLoop.length; k++) {
+      const src = base + innerStart + 2 * legacyInnerSource[k]
+      out[base + innerStart + 2 * k] = shape[src]
+      out[base + innerStart + 2 * k + 1] = shape[src + 1]
+    }
+  }
+  return out
+}
 
 // Each shape holds SHAPE_LENGTH values: upper loop, lower loop, the two
 // mouth corners and the inner lip line, as (x, y) pairs. `measures` holds

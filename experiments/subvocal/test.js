@@ -5,7 +5,7 @@ import {
   features, shapeFeatures, SHAPE_LENGTH, train, predict, evaluate, revise,
   vocabulary, takeVector, effectiveMode, normalize
 } from './web/model.js'
-import { mouthShape, smoothShape, innerLoop, innerUpper, innerLower, upperLoop, lowerLoop, cornerLoop } from './web/landmarks.js'
+import { mouthShape, smoothShape, reorderLegacyShape, innerLoop, innerUpper, innerLower, upperLoop, lowerLoop, cornerLoop } from './web/landmarks.js'
 
 test('alignment centers the mouth without reflecting the face', () => {
   const face = [[102,94], [156,94], [129,136], [129,158]]
@@ -92,13 +92,67 @@ test('mouth shape sees the lips open wider and rejects unusable faces', () => {
   assert.equal(mouthShape(Array(100).fill({ x: 0, y: 0 })), null)
 })
 
-test('inner lip ring is upper edge then lower edge in mesh order', () => {
+test('inner lip ring is upper edge then lower edge in mesh order', async () => {
   // Landmark 13 (upper inner centre) sits above 14 (lower inner centre) on an
   // upright face, and the upper inner edge comes before the lower edge.
   assert(innerUpper[5] === 13 && innerLower[5] === 14)
   const face = fakeFace({})
   assert(face[13].y < face[14].y, 'landmark 13 is the upper inner lip centre')
   assert.equal(innerLoop.length, 22)
+  // Every step along the outer and inner lip contours must be a real edge in
+  // MediaPipe's lip mesh; a wrong neighbour spikes across the mouth instead of
+  // outlining the lip.
+  const { FaceLandmarker } = await import('@mediapipe/tasks-vision')
+  const edges = new Set(FaceLandmarker.FACE_LANDMARKS_LIPS.map(({ start, end }) =>
+    Math.min(start, end) + '-' + Math.max(start, end)))
+  const isEdge = (a, b) => a === b || edges.has(Math.min(a, b) + '-' + Math.max(a, b))
+  for (const [name, list] of Object.entries({ upperLoop, lowerLoop, innerUpper, innerLower })) {
+    for (let i = 1; i < list.length; i++) {
+      assert(isEdge(list[i - 1], list[i]), name + ' has non-mesh step ' + list[i - 1] + '->' + list[i])
+    }
+  }
+  // Inner edges run the same direction as the outer loops they pair with, so
+  // the closed rings join only at the corners.
+  assert.equal(innerUpper[0], innerLower.at(-1))
+  assert.equal(innerUpper.at(-1), innerLower[0])
+  assert.equal(upperLoop[0], 61)
+  assert.equal(upperLoop.at(-1), 291)
+  assert.equal(lowerLoop[0], 291)
+  assert.equal(lowerLoop.at(-1), 61)
+  // The inner opening is one closed loop: closing from its last point back to
+  // the first stays on a real mesh edge rather than crossing the mouth.
+  const opening = innerLoop.slice(0, -1)
+  assert(opening.every((p, i) => i === 0 || isEdge(opening[i - 1], p)))
+  assert(isEdge(opening.at(-1), opening[0]))
+})
+
+test('legacy lip contours are reordered to the corrected inner lip layout', () => {
+  // The first lip-contour build wrote inner points in this order; outer loops
+  // and corners were already canonical. Encode each inner landmark's id so the
+  // reorder can be checked directly.
+  const legacyInner = [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308, 78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308]
+  const start = (upperLoop.length + lowerLoop.length + cornerLoop.length) * 2
+  const source = new Float32Array(SHAPE_LENGTH * 2)
+  for (let t = 0; t < 2; t++) {
+    const base = t * SHAPE_LENGTH
+    for (let i = 0; i < start; i++) source[base + i] = i + 1
+    legacyInner.forEach((id, k) => {
+      source[base + start + 2 * k] = id
+      source[base + start + 2 * k + 1] = -id
+    })
+  }
+  const out = reorderLegacyShape(source)
+  assert.equal(out.length, source.length)
+  for (let t = 0; t < 2; t++) {
+    const base = t * SHAPE_LENGTH
+    for (let i = 0; i < start; i++) assert.equal(out[base + i], i + 1)
+    innerLoop.forEach((id, k) => {
+      assert.equal(out[base + start + 2 * k], id)
+      assert.equal(out[base + start + 2 * k + 1], -id)
+    })
+  }
+  const odd = new Float32Array(3)
+  assert.equal(reorderLegacyShape(odd), odd)
 })
 
 test('smoothing blends toward the new shape', () => {

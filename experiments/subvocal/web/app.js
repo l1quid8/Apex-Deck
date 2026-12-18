@@ -389,14 +389,9 @@ for (const button of tabs) button.onclick = () => {
 }
 
 try {
+  // Legacy inline lip-shape buffers are migrated out of the catalog by
+  // openStudio(), so state.samples only ever carry small metadata here.
   state = await openStudio()
-  // Takes saved before lip-contour buffers moved out of the catalog keep their
-  // shapes inline; never send that copy back to the catalog or the worker.
-  state = {...state, samples: state.samples.map(row => {
-    if (!row.shapes) return row
-    const {shapes, ...rest} = row
-    return rest
-  })}
   for (const row of state.samples) phrases.add(row.label)
   // Open training in the mode the newest model used, so retraining builds on
   // the same input rather than silently switching. A fresh library starts
