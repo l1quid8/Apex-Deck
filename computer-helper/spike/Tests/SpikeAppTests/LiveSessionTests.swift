@@ -11,6 +11,7 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   var revalidateError: Error?
   var bindError: Error?
   var dialCalls = 0
+  var dialOps = [String]()
   func bindTarget() throws -> LiveTargetInfo {
     if let bindError { throw bindError }
     return LiveTargetInfo(app: "Calculator", windowTitle: "Calculator")
@@ -33,6 +34,7 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   }
   func dial(view: UInt64, ref: String, op: String, value: Double?) throws -> (value: Double, min: Double, max: Double) {
     dialCalls += 1
+    dialOps.append(op)
     return (0.5, 0, 1)
   }
 }
@@ -526,6 +528,24 @@ final class LiveSessionTests: XCTestCase {
     drain()   // the takeover notification is sent off-thread; let it land before the next reply
     XCTAssertEqual(error(call("driver/dial", ["view": 1, "ref": "e1", "op": "set", "value": 0.4])), "not_allowed")
     XCTAssertNotNil(call("driver/dial", ["view": 1, "ref": "e1", "op": "revert"])?["result"])
+  }
+
+  /// `probe` is accepted on the wire, and is refused in exactly the states `begin` is: no target, a pending
+  /// cue, a latched takeover. (An open fence alone is fine: the person's own drag runs with no goal.)
+  func testProbeIsOnTheWireAndRefusedLikeBegin() {
+    XCTAssertEqual(error(call("driver/dial", ["view": 1, "ref": "e1", "op": "probe"])), "not_allowed")   // not bound yet
+    call("driver/target")
+    let ok = result(call("driver/dial", ["view": 1, "ref": "e1", "op": "probe"]))
+    XCTAssertEqual([ok["value"] as? Double, ok["min"] as? Double, ok["max"] as? Double], [0.5, 0, 1])
+    XCTAssertEqual(backend.dialOps, ["probe"])
+    call("driver/cue", ["action_id": action1, "pending": true])
+    XCTAssertEqual(error(call("driver/dial", ["view": 1, "ref": "e1", "op": "probe"])), "not_allowed")
+    call("driver/cue", ["action_id": action1, "pending": false])
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    live.human(LiveHumanEvent(kind: .pointerButton, location: CGPoint(x: 9, y: 9)))
+    drain()
+    XCTAssertEqual(error(call("driver/dial", ["view": 1, "ref": "e1", "op": "probe"])), "not_allowed")
+    XCTAssertEqual(backend.dialOps, ["probe"], "refused probes never reach the backend")
   }
 
   func testShutdownSilencesEverything() {

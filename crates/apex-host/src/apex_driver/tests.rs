@@ -337,6 +337,9 @@ mod live {
     fn point(view: u64, target: &str) -> Proposal {
         prop(view, Verb::Point { target: Target::Ref(target.into()) })
     }
+    fn inspect(view: u64, target: &str) -> Proposal {
+        prop(view, Verb::Inspect { target: Target::Ref(target.into()) })
+    }
     fn replace_field(view: u64, target: &str, value: &str) -> Proposal {
         prop(view, Verb::ReplaceField { target: target.into(), value: value.into() })
     }
@@ -393,7 +396,11 @@ mod live {
                         let mut params = req["params"].clone();
                         params["__id"] = req["id"].clone();
                         if let Some(result) = reply(&method, &params) {
-                            let answer = json!({"jsonrpc":"2.0","id":req["id"],"result":result});
+                            // `{"__error": "<code>"}` stands for the helper refusing with that code.
+                            let answer = match result["__error"].as_str() {
+                                Some(code) => json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32000,"message":code}}),
+                                None => json!({"jsonrpc":"2.0","id":req["id"],"result":result}),
+                            };
                             if write_half.write_all(format!("{answer}\n").as_bytes()).await.is_err() { break }
                         }
                     }
@@ -824,7 +831,8 @@ mod live {
         };
         // 1. Supervised click → approve → finish, with dial, rects, pause/resume, mute, stop.
         let reply: Arc<Reply> = Arc::new(|m, p| if m == "driver/dial" { Some(json!({"value":0.4,"min":0,"max":1})) } else { default_reply(m, p) });
-        let mut r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}, "cloud", false).await;
+        let script = |n: usize, r: &DecisionRequest| Ok(match n { 0 => click(view_of(r), "e1"), 1 => finish(view_of(r)), _ => inspect(view_of(r), "e1") });
+        let mut r = rig_voice(decider(script, false), Level::Supervised, true, reply, |_| {}, "cloud", false).await;
         r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"begin"})).await;
         r.app.next().await;
         r.app.send("island_rects", json!({"rects":[[10,20,300,40]]})).await;
@@ -866,6 +874,12 @@ mod live {
             r.app.until(|v| v["phase"] == "ready").await;
             collect(std::mem::replace(&mut r.app, App { r: BufReader::new(UnixStream::pair().unwrap().0), session: String::new(), seq: 0, seen: VecDeque::new(), lines: Vec::new() }));
         }
+        // 4. By Feel: inspecting a slider hands the person a draggable word.
+        let reply = slider_helper("Warmth", || Some(json!({"value":0.4,"min":0,"max":1})));
+        let mut r = rig(decider(inspect_then_finish("e3"), false), Level::Supervised, true, reply, |_| {}).await;
+        goal(&mut r.app, "make it a little warmer").await;
+        r.app.until(|v| v["phase"] == "ready").await;
+        collect(std::mem::replace(&mut r.app, App { r: BufReader::new(UnixStream::pair().unwrap().0), session: String::new(), seq: 0, seen: VecDeque::new(), lines: Vec::new() }));
         all.sort();
         all.dedup();
         let produced = all.join("\n") + "\n";
@@ -894,6 +908,13 @@ mod live {
         r.helper_says(serde_json::from_str(&note).unwrap());
         let done = r.app.until(|v| v["message"]["spans"][0]["text"] == "All done").await;
         assert!(done.iter().any(|v| v["phase"] == "acting"));
+        r.app.until(|v| v["phase"] == "ready").await;
+        // By Feel: a second goal whose model asks to `inspect` makes the host send a read-only probe
+        // (C2 `driver/dial` op `probe`) and answer the app with the adjustable word.
+        goal(&mut r.app, "make it a little warmer").await;
+        let seen = r.app.until(|v| v["phase"] == "ready").await;
+        let span = adjust_span(&seen).expect("the probe's reading became an adjustable word");
+        assert!(span["adjust"]["value"].is_number() && span["adjust"]["min"] == 0 && span["adjust"]["max"] == 1, "{span}");
         r.app.send("stop", json!({})).await;
         r.app.until(|v| v["state"] == "ended").await;
         for _ in 0..100 {
@@ -1089,6 +1110,121 @@ mod live {
         r.app.send("onset", json!({"epoch":1,"utterance":1})).await;
         let seen = timeout(Duration::from_millis(1500), r.app.until(|v| v["phase"] == "listening")).await;
         assert!(seen.is_ok(), "the loop was blocked behind the dial");
+    }
+
+    // ── By Feel: `inspect` on a slider makes the word draggable ─────────────────────────────
+    /// A window with one slider `e3`; `driver/dial` answers via `probe_reply`.
+    fn slider_helper(label: &'static str, probe_reply: impl Fn() -> Option<serde_json::Value> + Send + Sync + 'static) -> Arc<Reply> {
+        Arc::new(move |m, p| match m {
+            "driver/observe" => {
+                let mut o = observation(p["view"].as_u64().unwrap());
+                o["elements"].as_array_mut().unwrap().push(json!({"ref":"e3","role":"AXSlider","label":label,
+                    "enabled":true,"frame":[1,20,50,8],"value":null,"actions":[]}));
+                Some(o)
+            }
+            "driver/dial" => probe_reply(),
+            _ => default_reply(m, p),
+        })
+    }
+    fn inspect_then_finish(target: &'static str) -> impl Fn(usize, &DecisionRequest) -> Result<Proposal, DecisionError> {
+        move |n, r| Ok(if n == 0 { inspect(view_of(r), target) } else { finish(view_of(r)) })
+    }
+    fn adjust_span(lines: &[serde_json::Value]) -> Option<serde_json::Value> {
+        lines.iter().find_map(|v| v["message"]["spans"].as_array()?.iter().find(|s| s.get("adjust").is_some()).cloned())
+    }
+
+    /// An `inspect` of a slider asks the helper for a read-only probe, then hands the word to the person:
+    /// one shelf event with the dial position, the session back to `ready`, and no second model call.
+    #[tokio::test]
+    async fn inspecting_a_slider_makes_a_draggable_word_and_ends_the_goal() {
+        let reply = slider_helper("Warmth", || Some(json!({"value":0.4,"min":0,"max":1})));
+        let d = decider(inspect_then_finish("e3"), false);
+        let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+        goal(&mut r.app, "make it a little warmer").await;
+        let seen = r.app.until(|v| v["phase"] == "ready").await;
+        let shelf = seen.iter().find(|v| v["event"] == "shelf").expect("a shelf event");
+        assert_eq!(shelf["message"], json!({"kind":"status","cue":null,"spans":[
+            {"text":"Warmth","adjust":{"ref":"e3","view":1,"value":0.4,"min":0.0,"max":1.0}},
+            {"text":" · drag to adjust"}]}));
+        assert!(seen.iter().position(|v| v["event"] == "shelf") < seen.iter().position(|v| v["phase"] == "ready"));
+        {
+            let log = r.log.lock().unwrap();
+            let probes: Vec<_> = log.iter().filter(|(m, _)| m == "driver/dial").collect();
+            assert_eq!(probes.len(), 1);
+            assert_eq!(probes[0].1["op"], "probe");
+            assert_eq!((probes[0].1["ref"].clone(), probes[0].1["view"].clone()), (json!("e3"), json!(1)));
+            assert!(probes[0].1.get("value").is_none(), "a probe carries no value to write");
+        }
+        // The model is not asked again, and nothing was cued, fenced open or acted.
+        sleep(Duration::from_millis(250)).await;
+        assert_eq!(d.calls.load(Ordering::SeqCst), 1);
+        assert_eq!((r.count("driver/observe"), r.count("driver/cue"), r.count("driver/act")), (1, 0, 0));
+        assert!(!r.log.lock().unwrap().iter().any(|(m, p)| m == "driver/fence" && p["open"] == true));
+        assert!(r.app.quiet().await.iter().all(|v| v["phase"] != "thinking"));
+        // The drag itself is the person's own `dial`, which still reaches the helper as before.
+        r.app.send("dial", json!({"view":1,"ref":"e3","dial_op":"begin"})).await;
+        assert_eq!(r.app.next().await["value"], 0.4);
+    }
+
+    /// No plain label (digits, quotes, too long, empty) ⇒ "this setting"; never the raw label.
+    #[tokio::test]
+    async fn an_unplain_slider_label_reads_as_this_setting() {
+        for label in ["Size 12", "", "Volume “loud”"] {
+            let reply = slider_helper(label, || Some(json!({"value":3,"min":0,"max":10})));
+            let mut r = rig(decider(inspect_then_finish("e3"), false), Level::Supervised, true, reply, |_| {}).await;
+            goal(&mut r.app, "a bit bigger").await;
+            let seen = r.app.until(|v| v["phase"] == "ready").await;
+            let span = adjust_span(&seen).expect("an adjust span");
+            assert_eq!(span["text"], "this setting", "label {label:?}");
+            assert!(!seen.iter().any(|v| v.to_string().contains("Size")), "the raw label must not reach the app");
+        }
+    }
+
+    /// A refused (or malformed) probe is today's behaviour exactly: the loop carries on to the next decision.
+    #[tokio::test]
+    async fn a_refused_or_malformed_probe_changes_nothing_and_the_loop_continues() {
+        let refused: fn() -> Option<serde_json::Value> = || Some(json!({"__error":"not_allowed"}));
+        let backwards: fn() -> Option<serde_json::Value> = || Some(json!({"value":5,"min":1,"max":0}));
+        let outside: fn() -> Option<serde_json::Value> = || Some(json!({"value":9,"min":0,"max":1}));
+        let missing: fn() -> Option<serde_json::Value> = || Some(json!({"value":0.5}));
+        for (name, probe) in [("refused", refused), ("backwards", backwards), ("outside", outside), ("missing", missing)] {
+            let d = decider(inspect_then_finish("e3"), false);
+            let mut r = rig(d.clone(), Level::Supervised, true, slider_helper("Warmth", probe), |_| {}).await;
+            goal(&mut r.app, "a little warmer").await;
+            let seen = r.app.until(|v| v["message"]["spans"][0]["text"] == "All done").await;
+            assert!(adjust_span(&seen).is_none(), "{name}");
+            assert_eq!(d.calls.load(Ordering::SeqCst), 2, "{name}: the model is asked again");
+            assert_eq!((r.count("driver/dial"), r.count("driver/observe")), (1, 2), "{name}");
+        }
+    }
+
+    /// A ref the observation does not contain never reaches the helper.
+    #[tokio::test]
+    async fn inspecting_a_ref_that_is_not_on_screen_does_not_probe() {
+        let reply = slider_helper("Warmth", || Some(json!({"value":0.4,"min":0,"max":1})));
+        let d = decider(inspect_then_finish("e9"), false);
+        let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+        goal(&mut r.app, "a little warmer").await;
+        r.app.until(|v| v["message"]["spans"][0]["text"] == "All done").await;
+        assert_eq!((r.count("driver/dial"), d.calls.load(Ordering::SeqCst)), (0, 2));
+    }
+
+    /// A helper that never answers the probe must not hold Stop up: the session still ends at once.
+    #[tokio::test]
+    async fn stop_during_an_unanswered_probe_ends_promptly() {
+        let reply = slider_helper("Warmth", || None);
+        let mut r = rig(decider(inspect_then_finish("e3"), false), Level::Supervised, true, reply, |_| {}).await;
+        goal(&mut r.app, "a little warmer").await;
+        timeout(Duration::from_secs(2), async { while r.count("driver/dial") == 0 { sleep(Duration::from_millis(10)).await } }).await.unwrap();
+        let started = std::time::Instant::now();
+        let seq = r.app.send("stop", json!({})).await;
+        let ended = r.app.until(|v| v["state"] == "ended").await.pop().unwrap();
+        assert_eq!(ended["seq"], seq);
+        assert!(started.elapsed() < Duration::from_millis(1500), "Stop waited on the probe");
+        let methods = r.methods();
+        assert!(timeout(Duration::from_secs(2), r.task).await.unwrap().unwrap().is_some());
+        assert!(methods.iter().any(|m| m == "driver/stop"));
+        assert!(!methods.iter().any(|m| m == "driver/act"));
     }
 
     #[test]

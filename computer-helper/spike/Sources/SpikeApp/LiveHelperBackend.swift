@@ -67,9 +67,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private var lastElementCount = -1
   /// Set by `revalidate`, used by `deliver` for the same ref in the same view.
   private var resolved: (view: UInt64, ref: String, point: CGPoint)?
-  private let dialLock = NSLock()
-  private var openDial: (dial: AXDial, view: UInt64, ref: String)?
-  private var closed = false
+  private let dials = DialSlot()
 
   init(activity: ActivityTap?) { self.activity = activity }
 
@@ -353,53 +351,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   func dial(view: UInt64, ref: String, op: String, value: Double?) throws -> (value: Double, min: Double, max: Double) {
     guard target != nil else { throw Refusal("not_allowed") }
-    func done(_ r: AXDial.Reading) -> (value: Double, min: Double, max: Double) { (r.value, r.min, r.max) }
-    func refuse(_ error: Error) -> Refusal { Refusal((error as? DialRefusal)?.rawValue ?? "not_allowed") }
     let entry = try table.resolve(ref: ref, view: view)
-    let live = AXDialElement(ax: entry.handle)
-    dialLock.lock()
-    defer { dialLock.unlock() }
-    if closed { throw Refusal("not_allowed") }
-    if op == "begin" {
-      guard openDial == nil else { throw Refusal("not_allowed") }
-      do {
-        let (dial, reading) = try AXDial.begin(live)
-        openDial = (dial, view, ref)
-        return done(reading)
-      } catch { throw refuse(error) }
-    }
-    guard let current = openDial, current.view == view, current.ref == ref else { throw Refusal("not_open") }
-    do {
-      switch op {
-      case "set":
-        guard let value else { throw DialRefusal.badValue }
-        return done(try current.dial.set(value, live: live))
-      case "end":
-        openDial = nil
-        return done(try current.dial.end(live: live))
-      default:
-        openDial = nil
-        return done(try current.dial.revert(live: live))
-      }
-    } catch {
-      if (error as? DialRefusal) != .badValue { openDial = nil }
-      throw refuse(error)
-    }
+    let r = try dials.run(view: view, ref: ref, op: op, value: value, live: AXDialElement(ax: entry.handle))
+    return (r.value, r.min, r.max)
   }
 
-  func abortDial() {
-    dialLock.lock(); defer { dialLock.unlock() }
-    openDial?.dial.abort()
-    openDial = nil
-  }
+  func abortDial() { dials.abort() }
 
   func close() {
-    dialLock.lock()
-    let already = closed
-    closed = true
-    openDial?.dial.abort(); openDial = nil
-    dialLock.unlock()
-    guard !already else { return }
+    guard dials.shutdown() else { return }
     capture?.stop()
     if let listener { activity?.remove(listener) }
     latch.stop()
