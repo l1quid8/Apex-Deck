@@ -269,11 +269,20 @@ impl Run {
 fn error_sentence(error: &DecisionError) -> Option<&'static str> {
     Some(match error {
         DecisionError::Cancelled => return None,
-        DecisionError::Proposal(_) => "I couldn't make sense of that answer — please try again",
+        DecisionError::Proposal(_) => "The model gave an answer I can't use, so nothing changed — try again",
         DecisionError::NoKey => "No key is saved for this model yet",
         DecisionError::Timeout => "The model took too long to answer",
         DecisionError::Http(_) | DecisionError::Transport => "I couldn't reach the model",
     })
+}
+
+/// The app has this control disabled. The helper would refuse it only after ⌘↵,
+/// so say it before any cue: `what` is "click", "scroll" or "type into".
+fn disabled_sentence(name: Option<String>, what: &str) -> String {
+    match name {
+        Some(name) => format!("“{name}” is disabled, so I didn't {what} it"),
+        None => format!("That's disabled, so I didn't {what} it"),
+    }
 }
 
 fn withheld_sentence(reason: Withheld) -> &'static str {
@@ -363,7 +372,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 return run.end(gen, "steer", "I found more than one field with that name");
             }
             if !element.enabled {
-                return run.end(gen, "steer", "That field is disabled");
+                return run.end(gen, "steer", &disabled_sentence(plain_label(&element.label), "type into"));
             }
             Some(&element.element_ref)
         } else {
@@ -389,6 +398,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let proposal = match decided {
             Ok(decision) => decision.proposal,
             Err(error) => {
+                if let DecisionError::Proposal(code) = &error {
+                    // Daemon log only: the reason code, never the model's words.
+                    eprintln!("[apex-driver] model answer unusable: {code}");
+                }
                 return match error_sentence(&error) {
                     Some(text) => run.end(gen, "warn", text),
                     None => None,
@@ -468,9 +481,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 let doing = who.map_or("Clicking that".into(), |l| format!("Clicking “{l}”"));
                 (doing, ask, None)
             }
-            Verb::Scroll { direction, .. } => {
+            Verb::Scroll { direction, target, .. } => {
                 let way = if *direction == Direction::Down { "down" } else { "up" };
-                (format!("Scrolling the list {way}"), format!("Scroll {way}?"), None)
+                match label(&observation, target) {
+                    Some(l) => (format!("Scrolling “{l}” {way}"), format!("Scroll “{l}” {way}?"), None),
+                    None => (format!("Scrolling the list {way}"), format!("Scroll {way}?"), None),
+                }
             }
             Verb::ReplaceField { value, target } => {
                 let literal = handles.get(value).filter(|v| {
@@ -494,8 +510,16 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         if !supervised {
             return run.end(gen, "warn", "I can show you where, but clicking needs supervised mode");
         }
-        if !has_ref(&observation, target) {
+        let Some(element) = find_element(&observation, target) else {
             return run.end(gen, "warn", "I couldn't find that on screen");
+        };
+        if !element.enabled {
+            let what = match &proposal.verb {
+                Verb::Click { .. } => "click",
+                Verb::Scroll { .. } => "scroll",
+                _ => "type into",
+            };
+            return run.end(gen, "steer", &disabled_sentence(plain_label(&element.label), what));
         }
         if !run.core.lock().unwrap().budget_left() {
             run.alive(gen)?;

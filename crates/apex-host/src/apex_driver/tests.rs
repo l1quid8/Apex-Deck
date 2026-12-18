@@ -1480,4 +1480,74 @@ mod live {
         moved.base_url = "https://elsewhere.example/v1".into();
         assert!(resolve_profile(&[moved], &id).is_none());
     }
+
+    /// The helper refuses a disabled control only after ⌘↵, so the person would approve an action
+    /// that can never happen. Whether the model or a typed command picks it: a plain sentence, no cue.
+    #[tokio::test]
+    async fn a_disabled_target_is_named_before_any_cue() {
+        use crate::apex_driver::decision::Direction;
+        let scroll = |v: u64| prop(v, Verb::Scroll { target: "e1".into(), direction: Direction::Down, steps: 3 });
+        let note = |v: u64| replace_field(v, "e2", "v1");
+        let cases: [(&str, fn(u64) -> Proposal, usize, usize, &str); 4] = [
+            ("click Archive", |v| click(v, "e1"), 0, 1, "“Archive” is disabled, so I didn't click it"),
+            ("scroll Archive", scroll, 0, 1, "“Archive” is disabled, so I didn't scroll it"),
+            ("Fill the note with \"words\"", note, 1, 1, "“Note” is disabled, so I didn't type into it"),
+            // The typed command binds the field itself and refuses before asking the model.
+            ("Type \"words\" into the note", note, 1, 0, "“Note” is disabled, so I didn't type into it"),
+        ];
+        for (text, make, disabled, calls, sentence) in cases {
+            let reply = Arc::new(move |method: &str, p: &serde_json::Value| {
+                let mut response = default_reply(method, p)?;
+                if method == "driver/observe" {
+                    response["elements"][0]["label"] = json!("Archive");
+                    response["elements"][disabled]["enabled"] = json!(false);
+                }
+                Some(response)
+            });
+            let d = decider(move |_, r| Ok(make(view_of(r))), false);
+            let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+            goal(&mut r.app, text).await;
+            let said = r.app.until(|v| is_confirm(v) || v["event"] == "shelf").await;
+            let last = said.last().unwrap();
+            assert_eq!(last["message"]["spans"][0]["text"], sentence, "{said:?}");
+            assert_eq!(last["message"]["kind"], "steer");
+            assert_eq!(d.calls.load(Ordering::SeqCst), calls, "{text}");
+            assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0), "{text}");
+        }
+    }
+
+    /// "Scroll down?" can't say which of two lists would move. Name it, as a click cue does.
+    #[tokio::test]
+    async fn the_scroll_cue_names_the_list() {
+        use crate::apex_driver::decision::Direction;
+        let reply = Arc::new(|method: &str, p: &serde_json::Value| {
+            let mut response = default_reply(method, p)?;
+            if method == "driver/observe" {
+                response["elements"][0]["role"] = json!("AXScrollArea");
+                response["elements"][0]["label"] = json!("Items");
+            }
+            Some(response)
+        });
+        let d = decider(|_, r| Ok(prop(view_of(r), Verb::Scroll { target: "e1".into(), direction: Direction::Down, steps: 3 })), false);
+        let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+        goal(&mut r.app, "scroll Items down").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        assert_eq!(confirm["message"]["spans"][0]["text"], "Scroll “Items” down?");
+    }
+
+    /// A reply the adapter can't decode changes nothing. Say it was the model's answer, not the
+    /// person's, and that nothing happened.
+    #[tokio::test]
+    async fn an_unusable_model_answer_says_nothing_changed() {
+        use apex_core::computer_live::ProposalError;
+        let d = decider(|_, _| Err(DecisionError::Proposal(ProposalError::BadValue)), false);
+        let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "click Archive").await;
+        let said = r.app.until(|v| v["event"] == "shelf").await;
+        assert_eq!(
+            said.last().unwrap()["message"]["spans"][0]["text"],
+            "The model gave an answer I can't use, so nothing changed — try again"
+        );
+        assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
+    }
 }
