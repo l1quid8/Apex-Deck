@@ -819,7 +819,7 @@ mod live {
         });
         let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
         let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
-        goal(&mut r.app, "Type test into Note").await;
+        goal(&mut r.app, "Type “two words” into Note without submitting").await;
         let confirm = r.app.event("confirm").await;
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
         r.app.until(|v| v["phase"] == "held").await;

@@ -13,6 +13,11 @@ if (process.platform !== 'darwin' || [...flags].some(f => !['--watch', '--fixtur
 }
 const full = flags.has('--full')
 const fixture = flags.has('--fixture')
+// Never inherit one-off permission to change global shortcuts or rewrite test data.
+const env = { ...process.env }
+delete env.APEX_TEST_GLOBAL_SHORTCUTS
+delete env.APEX_WRITE_FIXTURES
+delete env.APEX_DRIVER_TEST_FIXTURE
 const cargo = ['cargo', 'test', '--offline', '--locked', '-p']
 const helper = ['swift', 'test', '--package-path', 'computer-helper/spike', '-Xswiftc', '-DAPEXDRIVER_PREVIEW']
 const suites = [
@@ -20,7 +25,8 @@ const suites = [
     /note_without_quotes_is_private_and_requires_one_approval .* ok/],
   ['Island', ['swift', 'test', '--package-path', 'apex-driver',
     ...(full ? [] : ['--filter', 'IslandControllerTests|IslandEventModelTests|RuntimeSessionTests'])],
-    /typingDuringListeningDropsASpeechGoalWaitingBehindOnset.*passed/],
+    /typingDuringListeningDropsASpeechGoalWaitingBehindOnset.*passed/,
+    /pauseDuringApprovalSendsPauseAndResumeDoesNotReplayTheAction.*passed/],
   ['Helper', [...helper, '--filter',
     'ApexDriverTests|LiveSessionTests|LiveHelperBackendTests|AXDialTests|' +
       (full ? 'SpikeCoreTests' : 'LivePolicyTests|LiveVerifierTests|LiveProposalTests|ActionCheckTests')],
@@ -36,7 +42,7 @@ async function run([name, [file, ...args], ...required]) {
   console.log('Starting ' + name)
   let output
   try {
-    const result = await promisify(execFile)(file, args, { cwd: root, maxBuffer: 16 * 1024 * 1024 })
+    const result = await promisify(execFile)(file, args, { cwd: root, env, maxBuffer: 16 * 1024 * 1024 })
     output = result.stdout + '\n' + result.stderr
     // Both Cargo and SwiftPM can exit successfully with zero matching tests.
     for (const expected of required) {
@@ -47,7 +53,7 @@ async function run([name, [file, ...args], ...required]) {
   } catch (error) {
     output ??= [error.stdout, error.stderr].join('\n')
     console.error(name + ' failed in ' + seconds(start), error.code ?? error.message)
-    console.error(output.split('\n').filter(line => /failed|error:|panicked|✘/i.test(line)).slice(0, 30).join('\n'))
+    console.error(output.split('\n').filter(line => /\bfailed\b|error:|panicked|✘/i.test(line)).slice(0, 30).join('\n'))
     console.error(output.trim().split('\n').slice(-25).join('\n'))
     return false
   }

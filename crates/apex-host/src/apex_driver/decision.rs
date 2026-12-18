@@ -323,7 +323,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             return run.end(gen, "warn", "Choose a qualified model first");
         };
         let Some(Goal { text: goal_text, handles, field }) = goal else {
-            return run.end(gen, "steer", "Put the text to type in double quotes and name the field");
+            return run.end(gen, "steer", "Try Type “your text” into Field Name");
         };
 
         let view = {
@@ -352,7 +352,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     && e.label.trim().eq_ignore_ascii_case(name)
             });
             let Some(element) = matches.next() else {
-                return run.end(gen, "steer", "I couldn't find that text field");
+                return run.end(gen, "steer", "I couldn't find that field — use its exact name");
             };
             if matches.next().is_some() {
                 return run.end(gen, "steer", "I found more than one field with that name");
@@ -626,6 +626,9 @@ async fn confirm_and_act(
     }
     let (rev, session) = {
         let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen {
+            return None;
+        }
         // A timeout or takeover after dispatch must not make a single edit
         // replayable via Continue, even if we never get its receipt.
         if core.goal.as_ref().is_some_and(|goal| goal.field.is_some()) {

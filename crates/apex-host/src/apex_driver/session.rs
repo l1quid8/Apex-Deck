@@ -47,49 +47,74 @@ pub(super) struct Goal {
     /// Goal text with literals already replaced by value handles.
     pub text: String,
     pub handles: HashMap<String, String>,
-    /// A short unquoted typing command permits only one replacement in this field.
+    /// A direct typing command permits only one replacement in this field.
     pub field: Option<String>,
 }
 
 impl Goal {
-    pub fn parse(text: &str) -> Option<Self> {
-        // Accept only a whole, unambiguous command. Never infer the end of a
-        // multi-word value, or mistake quotes around a destination for the value.
-        let text_body = text.trim();
-        if let Some((verb, rest)) = text_body.split_once(char::is_whitespace) {
-            let rest = rest.trim_start();
-            if verb.eq_ignore_ascii_case("type") && !rest.starts_with(['"', '“']) {
+    pub(super) fn parse(text: &str) -> Option<Self> {
+        // Pasting the whole example in quotes must never authorize typing
+        // the instruction itself. Only unwrap a complete typing command.
+        let body = text.trim();
+        let wrapped = body.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+            .or_else(|| body.strip_prefix('“').and_then(|s| s.strip_suffix('”')));
+        let command = wrapped.unwrap_or(body).trim();
+        if let Some((verb, rest)) = command.split_once(char::is_whitespace) {
+            if verb.eq_ignore_ascii_case("type") {
                 if text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}']) {
                     return None;
                 }
-                let mut words = rest.strip_suffix('.').unwrap_or(rest).split_whitespace();
-                let value = words.next()?;
-                if !value.chars().all(char::is_alphanumeric)
-                    || !words.next()?.eq_ignore_ascii_case("into")
-                {
-                    return None;
-                }
-                let field = super::protocol::plain_label(words.next()?)?;
-                if !field.chars().all(char::is_alphabetic) {
-                    return None;
-                }
-                let suffix = match (words.next(), words.next(), words.next()) {
-                    (None, None, None) => "",
-                    (Some(a), Some(b), None)
-                        if a.eq_ignore_ascii_case("without") && b.eq_ignore_ascii_case("submitting") =>
-                        " without submitting",
-                    _ => return None,
-                };
-                return Some(Self {
-                    text: format!("Type v1 into {field}{suffix}"),
-                    handles: HashMap::from([("v1".into(), value.into())]),
-                    field: Some(field),
-                });
+                return Self::typing(rest.trim_start());
             }
+        }
+        if wrapped.is_some() && !command.contains(['"', '“', '”']) {
+            return None;
         }
         let (clean, values) = super::protocol::extract_literals(text);
         let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
         Some(Self { text: clean, handles, field: None })
+    }
+
+    fn typing(rest: &str) -> Option<Self> {
+        // A bare value must be one word. Quoted text keeps its exact spacing.
+        let (value, tail) = if let Some(s) = rest.strip_prefix('"') {
+            s.split_once('"')?
+        } else if let Some(s) = rest.strip_prefix('“') {
+            s.split_once('”')?
+        } else {
+            let (word, tail) = rest.split_at(rest.find(char::is_whitespace)?);
+            if !word.chars().all(char::is_alphanumeric) { return None; }
+            (word, tail)
+        };
+        if value.is_empty() || value.encode_utf16().count() > 512 || !tail.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let mut words = tail.strip_suffix('.').unwrap_or(tail).split_whitespace();
+        if !words.next()?.eq_ignore_ascii_case("into") { return None; }
+        let mut names: Vec<_> = words.collect();
+        let suffix = match names.as_slice() {
+            [.., a, b] if a.eq_ignore_ascii_case("without") && b.eq_ignore_ascii_case("submitting") => {
+                names.truncate(names.len() - 2);
+                " without submitting"
+            }
+            _ => "",
+        };
+        let article = if names.first()?.eq_ignore_ascii_case("the") {
+            names.remove(0);
+            "the "
+        } else {
+            ""
+        };
+        if names.iter().any(|word| !word.chars().all(char::is_alphabetic)
+            || word.eq_ignore_ascii_case("and") || word.eq_ignore_ascii_case("then")) {
+            return None;
+        }
+        let field = super::protocol::plain_label(&names.join(" "))?;
+        Some(Self {
+            text: format!("Type v1 into {article}{field}{suffix}"),
+            handles: HashMap::from([("v1".into(), value.into())]),
+            field: Some(field),
+        })
     }
 }
 
@@ -268,6 +293,17 @@ mod tests {
         let quoted = Goal::parse("Type “two words” into the note").unwrap();
         assert_eq!(quoted.handles["v1"], "two words");
         assert_eq!(quoted.text, "Type v1 into the note");
+        assert_eq!(quoted.field.as_deref(), Some("note"));
+        for sample in [r#""type test into Note without submitting""#, "“type test into Note without submitting”"] {
+            let pasted = Goal::parse(sample).unwrap();
+            assert_eq!(pasted.handles["v1"], "test");
+            assert_eq!(pasted.field.as_deref(), Some("Note"));
+        }
+        let multi = Goal::parse(r#"Type "two  words" into First Name without submitting"#).unwrap();
+        assert_eq!(multi.field.as_deref(), Some("First Name"));
+        assert_eq!(multi.handles["v1"], "two  words");
+        assert!(Goal::parse("“test”").is_none());
+        assert!(Goal::parse("Type “unfinished into Note").is_none());
         assert_eq!(Goal::parse("select Blue cable").unwrap().text, "select Blue cable");
     }
 
