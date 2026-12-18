@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SwiftUI
 import os
 import Testing
 @testable import ApexDriverApp
@@ -559,6 +560,43 @@ struct IslandControllerTests {
         try await waitUntil { ui.model.phase == .ready && !ui.busy }
         #expect(ui.shelf == nil && !daemon.server.hasPendingInput())
         ui.stop()
+    }
+
+    @Test func correctionFieldKeepsItsFrameBetweenKeyboardChunks() async throws {
+        let (ui, daemon, helper) = try await reserve()
+        defer { ui.stop(); _ = helper }
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        try daemon.answer("ready")
+        try await waitUntil { !ui.busy }
+        ui.openText()
+
+        _ = NSApplication.shared
+        let row = NSHostingView(rootView: TextRow(controller: ui))
+        row.frame = NSRect(x: 0, y: 0, width: 415, height: IslandLayout.shelfHeight)
+        func editor(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.isEditable { return field }
+            for child in view.subviews {
+                if let field = editor(in: child) { return field }
+            }
+            return nil
+        }
+        func fieldFrame() throws -> NSRect {
+            row.layoutSubtreeIfNeeded()
+            let field = try #require(editor(in: row))
+            return field.convert(field.bounds, to: row)
+        }
+        let empty = try fieldFrame()
+        #expect(!empty.isEmpty)
+        // Background entry rechecks the original AX frame every 16 UTF-16 units.
+        for draft in ["select Blue cabl", "select Blue cable", ""] {
+            ui.updateDraft(draft)
+            row.rootView = TextRow(controller: ui)
+            let current = try fieldFrame()
+            #expect(current == empty)
+        }
+        #expect(!daemon.server.hasPendingInput())
     }
 
     #if DEBUG
