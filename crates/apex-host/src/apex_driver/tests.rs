@@ -1092,6 +1092,15 @@ mod live {
     }
 
     #[test]
+    fn the_profiles_reply_carries_the_protected_flags() {
+        let caps = Capabilities { decide: true, supervised: true, voice_local: false, voice_cloud: true };
+        let reply = crate::apex_driver::decision::profiles_reply(vec![json!({"id":"a","name":"m","level":"preview"})], &caps);
+        assert_eq!(reply["state"], "profiles");
+        assert_eq!(reply["capabilities"], json!({"decide":true,"supervised":true,"voice_local":false,"voice_cloud":true}));
+        assert_eq!(reply["profiles"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
     fn profiles_resolve_only_when_recorded_as_preview_or_supervised() {
         use crate::apex_driver::decision::{profile_id, resolve_profile, QualRecord};
         let rec = |level: &str| QualRecord { provider_id: "KEY".into(), origin: "https://a.example".into(), route: "responses".into(), model: "m".into(), level: level.into(), base_url: "https://a.example/v1".into(), adapter_version: ADAPTER_VERSION, schema_version: SCHEMA_VERSION, verified_at: 0 };

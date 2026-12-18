@@ -105,9 +105,13 @@ impl Command {
         if has.iter().enumerate().any(|(i, set)| *set && !allowed.contains(&i)) {
             return false;
         }
+        // `text` keeps its PR 1 byte limit. `goal` is 1–1024 *characters* (spec §3.4), the way the
+        // app counts them; the 8 KiB line limit already bounds the bytes.
         let text_ok = |t: &Option<String>| {
-            t.as_ref()
-                .is_some_and(|t| !t.trim().is_empty() && t.len() <= 1024)
+            t.as_ref().is_some_and(|t| !t.trim().is_empty() && t.len() <= 1024)
+        };
+        let goal_ok = |t: &Option<String>| {
+            t.as_ref().is_some_and(|t| !t.trim().is_empty() && t.chars().count() <= 1024)
         };
         match self.op.as_str() {
             "text" => text_ok(&self.text),
@@ -117,7 +121,7 @@ impl Command {
                     Some("typed") => false,
                     _ => return false,
                 };
-                text_ok(&self.text) && (self.utterance.is_some() && self.epoch.is_some()) == speech
+                goal_ok(&self.text) && (self.utterance.is_some() && self.epoch.is_some()) == speech
                     && (self.utterance.is_some() == self.epoch.is_some())
             }
             "consent" => {
@@ -333,6 +337,9 @@ mod tests {
         assert!(with("goal", json!({"text":"hi","source":"speech","epoch":1,"utterance":2})).shape_ok());
         assert!(!with("goal", json!({"text":"hi","source":"speech"})).shape_ok());
         assert!(!with("goal", json!({"text":"hi","source":"voice"})).shape_ok());
+        // 1–1024 *characters*, as the app counts them: 1024 two-byte characters pass, 1025 do not.
+        assert!(with("goal", json!({"text":"é".repeat(1024),"source":"typed"})).shape_ok());
+        assert!(!with("goal", json!({"text":"é".repeat(1025),"source":"typed"})).shape_ok());
         assert!(with("onset", json!({"epoch":1,"utterance":1})).shape_ok());
         assert!(!cmd(base("onset")).shape_ok());
         let dial = |o: &str, v: Option<f64>| {

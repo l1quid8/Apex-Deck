@@ -180,6 +180,16 @@ pub(super) fn list_profiles(path: &std::path::Path) -> Vec<Value> {
 }
 
 /// A token is minted only when the capability is on *and* this session consented to cloud voice.
+/// The `profiles` reply: the menu list plus the four protected flags, so the app's menu shows the
+/// host's real state on every launch (the app keeps only a mirror).
+pub(super) fn profiles_reply(profiles: Vec<Value>, caps: &Capabilities) -> Value {
+    let mut object = super::protocol::state_line("profiles", None, None);
+    object["profiles"] = json!(profiles);
+    object["capabilities"] = json!({"decide":caps.decide,"supervised":caps.supervised,
+        "voice_local":caps.voice_local,"voice_cloud":caps.voice_cloud});
+    object
+}
+
 pub(super) async fn mint_token(deps: &Deps, core: &Shared, route: &str) -> Option<Minted> {
     let caps = (deps.caps)();
     if !caps.voice_cloud || core.lock().unwrap().voice != "cloud" {

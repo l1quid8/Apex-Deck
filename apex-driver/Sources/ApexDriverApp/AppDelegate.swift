@@ -539,16 +539,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func askConsent() {
         guard consent == nil else { return }
         rememberFocus()
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 175),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 230),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.collectionBehavior.insert(.moveToActiveSpace)
         consent = window
         window.title = "Start an ApexDriver preview?"
-        let body = NSTextField(wrappingLabelWithString:
-            "This local preview reserves the desktop for up to two minutes. Typed instructions stay on this Mac. " +
-            "The microphone, screen capture and computer control stay off.")
-        body.frame = NSRect(x: 20, y: 65, width: 360, height: 90)
+        let body = NSTextField(wrappingLabelWithString: controller.consentText())
+        body.frame = NSRect(x: 20, y: 65, width: 360, height: 145)
         let start = NSButton(title: "Start Preview", target: self, action: #selector(consentGiven))
         let decline = NSButton(title: "Not Now", target: self, action: #selector(consentDeclined))
         decline.keyEquivalent = "\u{1b}"

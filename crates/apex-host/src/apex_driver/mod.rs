@@ -191,8 +191,7 @@ impl LiveSessionCoordinator {
                 let list = tokio::task::spawn_blocking(move || decision::list_profiles(&path))
                     .await
                     .ok()?;
-                let mut object = state_line("profiles", None, None);
-                object["profiles"] = json!(list);
+                let object = decision::profiles_reply(list, &(self.deps.caps)());
                 return write_line(app.get_mut(), &object).await;
             }
             _ => return None,

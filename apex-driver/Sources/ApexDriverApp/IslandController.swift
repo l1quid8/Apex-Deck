@@ -22,8 +22,8 @@ final class IslandController {
     @ObservationIgnored private var changed: (() -> Void)?
     @ObservationIgnored var onNeedsConsent: (() -> Void)?
 
-    /// Last capability the host acknowledged this launch. The host has no read
-    /// op, so this is a mirror, never the authority.
+    /// The capability flags as the host last reported them (`profiles` reply) or acknowledged.
+    /// A mirror, never the authority.
     private(set) var capabilities: [String: Bool] = [:]
     private(set) var profiles: [RuntimeSession.Profile] = []
     private(set) var voiceMode: VoiceMode
@@ -91,9 +91,25 @@ final class IslandController {
 
     func loadProfiles() {
         Task {
-            profiles = (try? await RuntimeSession.profiles(connections: connections)) ?? []
+            if let (list, caps) = try? await RuntimeSession.profilesAndCapabilities(connections: connections) {
+                profiles = list
+                // The host is the authority; the menu mirrors what it says on every open.
+                if let caps {
+                    capabilities = ["decide": caps.decide, "supervised": caps.supervised,
+                                    "voice_local": caps.voiceLocal, "voice_cloud": caps.voiceCloud]
+                }
+            } else {
+                profiles = []
+            }
             refresh()
         }
+    }
+
+    /// The consent sheet's words, from this session's real settings.
+    func consentText() -> String {
+        let name = profiles.first { $0.id == selectedProfile }?.name
+        return ConsentCopy.text(voice: voiceMode, provider: cloudProvider, modelName: name,
+                                decide: capabilities["decide"] == true, supervised: capabilities["supervised"] == true)
     }
 
     var canBecomeKey: Bool { model.canBecomeKey }
@@ -168,8 +184,10 @@ final class IslandController {
     /// Tell the host where the Island is so its own pixels are not "takeover".
     func updateIslandRects(_ rects: [[Int]]) {
         guard rects != lastRects else { return }
-        lastRects = rects
+        // Only what was actually sent counts as sent: rects computed before the session is live
+        // (consent) must go out once it is.
         guard runtime != nil, model.isLive else { return }
+        lastRects = rects
         auxiliary(.islandRects(rects))
     }
 
@@ -193,7 +211,18 @@ final class IslandController {
 
     func consentGiven() { apply(model.consentGiven()) }
     func consentDeclined() { apply(model.consentDeclined()) }
-    func toggleMute() { if !busy { apply(model.toggleMute()) } }
+    /// The audio gate closes first, at the capture boundary, whatever the host is doing; the host is
+    /// told afterwards (and right after any command still in flight). Unmuting waits for the host.
+    func toggleMute() {
+        let muting = model.isLive && !model.muted
+        if muting { voice.setMuted(true) }
+        if busy {
+            if muting { deferredMute = true }
+            return
+        }
+        apply(model.toggleMute())
+    }
+    @ObservationIgnored private var deferredMute = false
     func togglePause() { if !busy { apply(model.togglePause()) } }
     func openText() {
         guard !busy else { return }
@@ -211,7 +240,10 @@ final class IslandController {
         apply(model.dismissText())
     }
     func showDetails() {
-        model.showDetails([.text("Local preview · No model or microphone")])
+        let name = profiles.first { $0.id == selectedProfile }?.name
+        model.showDetails([.text(ConsentCopy.summary(voice: voiceMode, modelName: name,
+                                                     decide: capabilities["decide"] == true,
+                                                     supervised: capabilities["supervised"] == true))])
         refresh()
     }
     func showShortcutNote(_ words: String, kind: ShelfKind = .warn) {
@@ -276,6 +308,7 @@ final class IslandController {
         auxiliaryChain?.cancel()
         auxiliaryChain = nil
         lastRects = []
+        deferredMute = false
         work?.cancel()
         work = nil
         lastEscape = nil
@@ -361,9 +394,13 @@ final class IslandController {
                     if self.attempt == id { self.onNeedsConsent?() }
                 case .consent:
                     self.model.consentAccepted()
-                    self.model.setAudio(cloud: self.voiceMode == .cloud)
-                    if self.voiceMode != .off, !self.voice.begin(self.voiceMode) {
+                    // The host refuses a voice route whose protected switch is off; then voice stays off.
+                    let route: VoiceMode = runtime.lastRefusal == nil ? self.voiceMode : .off
+                    self.model.setAudio(cloud: route == .cloud)
+                    if route != .off, !self.voice.begin(route) {
                         self.model.showNotice("Voice isn’t available. Typing still works.")
+                    } else if self.voiceMode != .off, route == .off {
+                        self.model.showNotice("Voice is turned off in the menu. Typing still works.")
                     }
                     self.refresh()
                 default:
@@ -371,6 +408,10 @@ final class IslandController {
                     if case .unmute = effect { self.voice.setMuted(false) }
                     self.model.acknowledged(effect)
                     self.refresh()
+                }
+                if self.deferredMute {
+                    self.deferredMute = false
+                    if !self.model.muted { self.apply(self.model.toggleMute()) }
                 }
             } catch {
                 guard let self, self.attempt == id else { return }

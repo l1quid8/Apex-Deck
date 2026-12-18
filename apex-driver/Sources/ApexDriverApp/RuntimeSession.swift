@@ -276,6 +276,11 @@ final class RuntimeSession: @unchecked Sendable {
         case (.ready, .onset(let epoch, let utterance)):
             op = "onset"; expected = .ready
             extra = { $0.epoch = epoch; $0.utterance = utterance }
+        case (.paused, .onset(let epoch, let utterance)):
+            // The host accepts speech onset while paused (it only fences). Pausing does not stop the
+            // mic, so this must not end the session.
+            op = "onset"; expected = .paused
+            extra = { $0.epoch = epoch; $0.utterance = utterance }
         case (.ready, .continueDriving): op = "continue"; expected = .ready
         case (.ready, .dial(let ref, let view, let dialOp, let value)):
             guard ref.wholeMatch(of: /e[1-9][0-9]{0,3}/) != nil, view >= 1,
@@ -381,6 +386,35 @@ final class RuntimeSession: @unchecked Sendable {
         }.value
     }
 
+    /// Why the host refused part of the last accepted command (`refused` on a reply), if it did.
+    var lastRefusal: String? { queue.sync { lastReply?.refused } }
+
+    /// The four protected flags as the host holds them (`profiles` reply).
+    struct Capabilities: Sendable, Equatable {
+        var decide = false, supervised = false, voiceLocal = false, voiceCloud = false
+    }
+
+    /// `profiles` op: qualified model profiles and the host's real capability flags, for the menu.
+    static func profilesAndCapabilities(connections: InstalledRuntime.Connections) async throws -> ([Profile], Capabilities?) {
+        try await Task.detached(priority: .userInitiated) {
+            let client = RuntimeSession(connections: connections, onLoss: {})
+            let socket = try client.connectService()
+            try socket.sendLine(JSONSerialization.data(withJSONObject: ["version": 1, "op": "profiles"]) + [10])
+            let data = try socket.nextLine(timeout: .seconds(5))
+            return (try parseProfiles(data), try parseCapabilities(data))
+        }.value
+    }
+
+    static func parseCapabilities(_ data: Data) throws -> Capabilities? {
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let raw = object["capabilities"] else { return nil }
+        guard let flags = raw as? [String: Any], Set(flags.keys) == ["decide", "supervised", "voice_local", "voice_cloud"],
+              let decide = flags["decide"] as? Bool, let supervised = flags["supervised"] as? Bool,
+              let local = flags["voice_local"] as? Bool, let cloud = flags["voice_cloud"] as? Bool
+        else { throw Failure.invalidReply }
+        return Capabilities(decide: decide, supervised: supervised, voiceLocal: local, voiceCloud: cloud)
+    }
+
     /// `profiles` op: qualified model profiles for the menu. Reply, then EOF.
     static func profiles(connections: InstalledRuntime.Connections) async throws -> [Profile] {
         try await Task.detached(priority: .userInitiated) {
@@ -395,7 +429,7 @@ final class RuntimeSession: @unchecked Sendable {
     static func parseProfiles(_ data: Data) throws -> [Profile] {
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               object["version"] as? Int == 1, object["state"] as? String == "profiles",
-              Set(object.keys) == ["version", "state", "profiles"],
+              Set(object.keys) == ["version", "state", "profiles"] || Set(object.keys) == ["version", "state", "profiles", "capabilities"],
               let list = object["profiles"] as? [[String: Any]], list.count <= 32 else { throw Failure.invalidReply }
         return try list.map { item in
             guard Set(item.keys) == ["id", "name", "level"],
