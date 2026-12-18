@@ -33,6 +33,7 @@ struct IslandView: View {
         }
         .preferredColorScheme(.dark)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .coordinateSpace(name: "island")
         .accessibilityElement(children: .contain)
         .accessibilityLabel("ApexDriver")
     }
@@ -41,7 +42,7 @@ struct IslandView: View {
         if controller.model.phase == .typing {
             TextRow(controller: controller)
         } else if shelfOpen, let message = controller.shelf {
-            ShelfRow(message: message)
+            ShelfRow(message: message, controller: controller)
         }
     }
 
@@ -104,15 +105,46 @@ struct IslandView: View {
 /// A sentence. Nothing else.
 struct ShelfRow: View {
     let message: ShelfMessage
+    var controller: IslandController?
 
-    var body: some View {
-        HStack(spacing: 8) {
+    /// Words with a dial are draggable; every other span stays plain text.
+    private var hasDials: Bool {
+        controller != nil && message.spans.contains {
+            if case .adjustable(let id, _) = $0 { return message.dials[id] != nil }
+            return false
+        }
+    }
+
+    @ViewBuilder private var sentence: some View {
+        if hasDials, let controller {
+            GeometryReader { proxy in
+                HStack(spacing: 0) {
+                    ForEach(Array(message.spans.enumerated()), id: \.offset) { _, span in
+                        if case .adjustable(let id, let text) = span, let dial = message.dials[id] {
+                            AdjustableWordView(text: text, dial: dial, controller: controller,
+                                               panelSize: CGSize(width: proxy.size.width + 36, height: IslandLayout.barHeight + IslandLayout.shelfHeight))
+                        } else {
+                            Text(span.words).font(.system(size: 13.5)).foregroundStyle(.white.opacity(0.92))
+                        }
+                    }
+                }
+                .lineLimit(1)
+            }
+            .frame(height: IslandLayout.shelfHeight)
+            .accessibilityElement(children: .contain)
+        } else {
             Text(message.words)
                 .font(.system(size: 13.5, weight: .regular))
                 .foregroundStyle(.white.opacity(0.92))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .accessibilityLabel(message.spoken)
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            sentence
             if let cue = message.cue {
                 Text(cue)
                     .font(.system(size: 11, weight: .medium, design: .monospaced))

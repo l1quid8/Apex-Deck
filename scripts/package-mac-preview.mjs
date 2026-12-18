@@ -68,12 +68,14 @@ export function buildDriverApp(identity, destDir) {
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSMicrophoneUsageDescription</key><string>ApexDriver listens only while a session is running and you have turned the mic on.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>ApexDriver turns your speech into text on this Mac.</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
 `);
   run('/usr/bin/plutil', ['-lint', join(out, 'Contents', 'Info.plist')]);
-  const sign = ['--force', '--options', 'runtime', '--timestamp=none', '--sign', identity, out];
+  const sign = ['--force', '--options', 'runtime', '--entitlements', resolve('apex-driver/Resources/ApexDriver.entitlements'), '--timestamp=none', '--sign', identity, out];
   run('/usr/bin/codesign', sign);
   run('/usr/bin/codesign', ['--verify', '--strict', '--verbose=2', `-R=${DRIVER_IDENTITY_REQUIREMENT}`, out]);
   return out;

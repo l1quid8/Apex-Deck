@@ -1,0 +1,387 @@
+//! C2 client: JSON-RPC 2.0 lines to the helper on the reserved channel.
+//! ids start at 2 and strictly increase on the wire. At most one ordinary
+//! request is in flight (a gate that the *reply* releases, even if the caller
+//! was cancelled); `driver/fence` and `driver/stop` bypass the gate. Responses
+//! are read with an explicit 4 MiB bound, separate from `helper_channel::rpc`.
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot, OwnedMutexGuard};
+use tokio::task::JoinHandle;
+
+pub(super) const MAX_LINE: usize = 4 * 1024 * 1024;
+const CALL_TIMEOUT: Duration = Duration::from_secs(25);
+
+#[derive(Debug, PartialEq)]
+pub(super) enum RpcError {
+    /// The channel closed (or the helper broke protocol) before a reply.
+    Closed,
+    /// The helper answered with an error; the string is its short code.
+    Refused(String),
+    Timeout,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Note {
+    Takeover(String),
+    Confirmed { action_id: String, approved: bool },
+    Ended,
+}
+
+type Reply = Result<Value, RpcError>;
+struct Pending {
+    tx: oneshot::Sender<Reply>,
+    // Dropped (releasing the gate) only when the helper has answered.
+    _gate: Option<OwnedMutexGuard<()>>,
+}
+struct State {
+    next_id: u64,
+    pending: HashMap<u64, Pending>,
+    closed: bool,
+}
+
+pub(super) struct DriverRpc {
+    session: String,
+    state: Arc<Mutex<State>>,
+    out: mpsc::UnboundedSender<Vec<u8>>,
+    gate: Arc<tokio::sync::Mutex<()>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl DriverRpc {
+    /// `reader` must hold no buffered bytes. Notifications arrive on the
+    /// returned channel, which closes when the helper side ends or misbehaves.
+    pub(super) fn start<S>(
+        stream: S,
+        session: &str,
+    ) -> (Self, mpsc::UnboundedReceiver<Note>)
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let (out, mut lines) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (notes_tx, notes) = mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(State {
+            next_id: 2,
+            pending: HashMap::new(),
+            closed: false,
+        }));
+        let writer = tokio::spawn(async move {
+            while let Some(line) = lines.recv().await {
+                if write_half.write_all(&line).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let reader = tokio::spawn(read_loop(
+            BufReader::new(read_half),
+            state.clone(),
+            notes_tx,
+            session.to_string(),
+        ));
+        (
+            Self {
+                session: session.to_string(),
+                state,
+                out,
+                gate: Arc::default(),
+                tasks: Mutex::new(vec![writer, reader]),
+            },
+            notes,
+        )
+    }
+
+    /// Cut both tasks now (dropping the socket halves), whoever still holds us.
+    pub(super) fn shutdown(&self) {
+        for task in self.tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
+        fail_all(&self.state);
+    }
+
+    /// Write one request synchronously (no await before the bytes are queued,
+    /// so a fence is on the wire before anything the caller does next).
+    fn send(&self, method: &str, mut params: Value, gate: Option<OwnedMutexGuard<()>>) -> oneshot::Receiver<Reply> {
+        let (tx, rx) = oneshot::channel();
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            let _ = tx.send(Err(RpcError::Closed));
+            return rx;
+        }
+        params["session"] = json!(self.session);
+        let id = state.next_id;
+        state.next_id += 1;
+        let line = format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        );
+        if line.len() > 64 * 1024 || self.out.send(line.into_bytes()).is_err() {
+            let _ = tx.send(Err(RpcError::Closed));
+            return rx;
+        }
+        state.pending.insert(id, Pending { tx, _gate: gate });
+        rx
+    }
+
+    async fn wait(rx: oneshot::Receiver<Reply>) -> Reply {
+        match tokio::time::timeout(CALL_TIMEOUT, rx).await {
+            Err(_) => Err(RpcError::Timeout),
+            Ok(Err(_)) => Err(RpcError::Closed),
+            Ok(Ok(reply)) => reply,
+        }
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Reply {
+        let gate = self.gate.clone().lock_owned().await;
+        Self::wait(self.send(method, params, Some(gate))).await
+    }
+
+    pub(super) async fn target(&self) -> Reply {
+        self.call("driver/target", json!({})).await
+    }
+
+    pub(super) async fn observe(&self, view: u64, image: bool) -> Reply {
+        let detail = if image { "ax+image" } else { "ax" };
+        self.call("driver/observe", json!({"view":view,"detail":detail})).await
+    }
+
+    pub(super) async fn cue(&self, action_id: &str, pending: bool) -> Reply {
+        self.call("driver/cue", json!({"action_id":action_id,"pending":pending})).await
+    }
+
+    pub(super) async fn act(&self, binding: Value, proposal: Value, value: Option<&str>) -> Reply {
+        let mut params = json!({"binding":binding,"proposal":proposal});
+        if let Some(value) = value {
+            params["value"] = json!(value);
+        }
+        self.call("driver/act", params).await
+    }
+
+    pub(super) async fn dial(&self, view: u64, target: &str, op: &str, value: Option<f64>) -> Reply {
+        let mut params = json!({"view":view,"ref":target,"op":op});
+        if let Some(value) = value {
+            params["value"] = json!(value);
+        }
+        self.call("driver/dial", params).await
+    }
+
+    /// Queue a fence update now and return its (ungated) reply handle.
+    /// `intent_revision` lets the helper check the binding's intent exactly
+    /// (§3.3 five-field re-check) instead of by high-water mark.
+    pub(super) fn fence_start(
+        &self,
+        open: bool,
+        planning_generation: u64,
+        intent_revision: u64,
+        island_rects: Option<&[[i64; 4]]>,
+    ) -> oneshot::Receiver<Reply> {
+        let mut params = json!({"open":open,"planning_generation":planning_generation,
+                                "intent_revision":intent_revision});
+        if let Some(rects) = island_rects {
+            params["island_rects"] = json!(rects);
+        }
+        self.send("driver/fence", params, None)
+    }
+
+    /// Exemption rects only: leaves the fence, the generation and any approval
+    /// exactly as they are (the Island resizing must not void a ⌘↵).
+    pub(super) fn fence_rects(&self, island_rects: &[[i64; 4]]) -> oneshot::Receiver<Reply> {
+        self.send("driver/fence", json!({"island_rects":island_rects}), None)
+    }
+
+    pub(super) async fn fence(&self, open: bool, planning_generation: u64, intent_revision: u64) -> Reply {
+        Self::wait(self.fence_start(open, planning_generation, intent_revision, None)).await
+    }
+
+    pub(super) async fn stop(&self) -> Reply {
+        Self::wait(self.send("driver/stop", json!({}), None)).await
+    }
+}
+
+impl Drop for DriverRpc {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn fail_all(state: &Mutex<State>) {
+    let mut state = state.lock().unwrap();
+    state.closed = true;
+    for (_, pending) in state.pending.drain() {
+        let _ = pending.tx.send(Err(RpcError::Closed));
+    }
+}
+
+async fn read_loop<R: AsyncRead + Unpin>(
+    mut reader: BufReader<R>,
+    state: Arc<Mutex<State>>,
+    notes: mpsc::UnboundedSender<Note>,
+    session: String,
+) {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = (&mut reader)
+            .take(MAX_LINE as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .await;
+        // EOF, error, over-long or unterminated ⇒ the channel is finished.
+        if !matches!(read, Ok(n) if n > 0) || line.last() != Some(&b'\n') || line.len() > MAX_LINE {
+            break;
+        }
+        let Ok(message) = serde_json::from_slice::<Value>(&line) else { break };
+        if let Some(id) = message["id"].as_u64() {
+            let Some(pending) = state.lock().unwrap().pending.remove(&id) else { break };
+            let reply = match message.get("error") {
+                Some(error) if !error.is_null() => Err(RpcError::Refused(code_of(error))),
+                _ => message
+                    .get("result")
+                    .cloned()
+                    .map(Ok)
+                    .unwrap_or(Err(RpcError::Closed)),
+            };
+            let _ = pending.tx.send(reply);
+            continue;
+        }
+        let params = &message["params"];
+        if params["session"] != session.as_str() {
+            break;
+        }
+        let note = match message["method"].as_str() {
+            Some("driver/ended") => Note::Ended,
+            Some("driver/takeover") => match params["reason"].as_str() {
+                Some(r @ ("pointer" | "keyboard" | "escape" | "tap_lost" | "locked")) => {
+                    Note::Takeover(r.into())
+                }
+                _ => break,
+            },
+            Some("driver/confirmed") => match (params["action_id"].as_str(), params["approved"].as_bool()) {
+                (Some(id), Some(approved)) => Note::Confirmed { action_id: id.into(), approved },
+                _ => break,
+            },
+            _ => break,
+        };
+        if notes.send(note).is_err() {
+            break;
+        }
+    }
+    fail_all(&state);
+    // Dropping `notes` tells the session the helper is gone.
+}
+
+fn code_of(error: &Value) -> String {
+    error["message"]
+        .as_str()
+        .or_else(|| error["data"]["code"].as_str())
+        .unwrap_or("refused")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(48)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixStream;
+
+    async fn line(r: &mut BufReader<UnixStream>) -> Value {
+        let mut l = String::new();
+        r.read_line(&mut l).await.unwrap();
+        serde_json::from_str(&l).unwrap()
+    }
+    async fn send(r: &mut BufReader<UnixStream>, v: Value) {
+        r.get_mut().write_all(format!("{v}\n").as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ids_increase_from_two_and_fence_bypasses_the_gate() {
+        let (host, helper) = UnixStream::pair().unwrap();
+        let mut helper = BufReader::new(helper);
+        let (rpc, _notes) = DriverRpc::start(host, "s");
+        let rpc = Arc::new(rpc);
+        let a = tokio::spawn({ let r = rpc.clone(); async move { r.observe(1, false).await } });
+        let first = line(&mut helper).await;
+        assert_eq!((first["id"].clone(), first["method"].clone()), (json!(2), json!("driver/observe")));
+        assert_eq!(first["params"]["session"], "s");
+        // A second ordinary call must wait for the first reply…
+        let b = tokio::spawn({ let r = rpc.clone(); async move { r.cue("a", true).await } });
+        // …but a fence goes straight out while observe is still in flight.
+        let fence = tokio::spawn({ let r = rpc.clone(); async move { r.fence(false, 3, 1).await } });
+        let second = line(&mut helper).await;
+        assert_eq!((second["id"].clone(), second["method"].clone()), (json!(3), json!("driver/fence")));
+        send(&mut helper, json!({"jsonrpc":"2.0","id":3,"result":{"open":false,"planning_generation":3}})).await;
+        assert!(fence.await.unwrap().is_ok());
+        send(&mut helper, json!({"jsonrpc":"2.0","id":2,"result":{"view":1}})).await;
+        assert_eq!(a.await.unwrap().unwrap()["view"], 1);
+        let third = line(&mut helper).await;
+        assert_eq!((third["id"].clone(), third["method"].clone()), (json!(4), json!("driver/cue")));
+        send(&mut helper, json!({"jsonrpc":"2.0","id":4,"error":{"code":-32000,"message":"not_allowed"}})).await;
+        assert_eq!(b.await.unwrap(), Err(RpcError::Refused("not_allowed".into())));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_caller_still_holds_the_gate_until_the_helper_replies() {
+        let (host, helper) = UnixStream::pair().unwrap();
+        let mut helper = BufReader::new(helper);
+        let (rpc, _notes) = DriverRpc::start(host, "s");
+        let rpc = Arc::new(rpc);
+        let a = tokio::spawn({ let r = rpc.clone(); async move { r.observe(1, false).await } });
+        let first = line(&mut helper).await;
+        a.abort();
+        let _ = a.await;
+        let b = tokio::spawn({ let r = rpc.clone(); async move { r.observe(2, false).await } });
+        assert!(tokio::time::timeout(Duration::from_millis(150), line(&mut helper)).await.is_err());
+        send(&mut helper, json!({"jsonrpc":"2.0","id":first["id"],"result":{}})).await;
+        let next = line(&mut helper).await;
+        assert_eq!(next["params"]["view"], 2);
+        send(&mut helper, json!({"jsonrpc":"2.0","id":next["id"],"result":{"view":2}})).await;
+        assert!(b.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn notifications_are_demuxed_and_bad_ones_close_the_channel() {
+        let (host, helper) = UnixStream::pair().unwrap();
+        let mut helper = BufReader::new(helper);
+        let (rpc, mut notes) = DriverRpc::start(host, "s");
+        send(&mut helper, json!({"jsonrpc":"2.0","method":"driver/takeover","params":{"session":"s","reason":"pointer"}})).await;
+        send(&mut helper, json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":"s","action_id":"ab","approved":true}})).await;
+        assert_eq!(notes.recv().await, Some(Note::Takeover("pointer".into())));
+        assert_eq!(notes.recv().await, Some(Note::Confirmed { action_id: "ab".into(), approved: true }));
+        let pending = tokio::spawn(async move { rpc.observe(1, false).await });
+        let _ = line(&mut helper).await;
+        send(&mut helper, json!({"jsonrpc":"2.0","method":"driver/takeover","params":{"session":"other","reason":"pointer"}})).await;
+        assert_eq!(notes.recv().await, None);
+        assert_eq!(pending.await.unwrap(), Err(RpcError::Closed));
+    }
+
+    #[tokio::test]
+    async fn oversize_and_unknown_replies_end_the_channel() {
+        for bad in [true, false] {
+            let (host, helper) = UnixStream::pair().unwrap();
+            let mut helper = BufReader::new(helper);
+            let (rpc, mut notes) = DriverRpc::start(host, "s");
+            if bad {
+                let helper_stream = helper.get_mut();
+                let blob = vec![b'x'; MAX_LINE + 16];
+                let write = async { let _ = helper_stream.write_all(&blob).await; };
+                tokio::select! { _ = write => {}, n = notes.recv() => assert_eq!(n, None) }
+            } else {
+                send(&mut helper, json!({"jsonrpc":"2.0","id":99,"result":{}})).await;
+                assert_eq!(notes.recv().await, None);
+            }
+            assert_eq!(rpc.fence(false, 1, 1).await, Err(RpcError::Closed));
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_closes_both_halves() {
+        let (host, mut helper) = UnixStream::pair().unwrap();
+        let (rpc, _notes) = DriverRpc::start(host, "s");
+        drop(rpc);
+        let mut byte = [0];
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), helper.read(&mut byte)).await.unwrap().unwrap(), 0);
+    }
+}

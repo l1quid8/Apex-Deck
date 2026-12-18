@@ -45,6 +45,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var focus = FocusMemory<NSRunningApplication>()
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        var voiceParts = VoiceEngineParts()
+        voiceParts.makeCloudRoute = { [weak controller] in
+            guard let controller else { throw VoiceEngineError.cloudUnavailable }
+            return try await controller.makeCloudRoute()
+        }
+        controller.voiceEngine = LiveVoiceEngine(parts: voiceParts)
         controller.observe { [weak self] in self?.refresh() }
         controller.onNeedsConsent = { [weak self] in self?.askConsent() }
         restoreShortcut()
@@ -224,6 +230,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let panel = self.panel ?? IslandPanel()
         self.panel = panel
         panel.setFrame(frame, display: true)
+        // The helper must not read the Island's own pixels as a takeover.
+        controller.updateIslandRects([IslandRects.global(
+            frame: frame, primaryScreenHeight: NSScreen.screens.first?.frame.height ?? frame.maxY)])
         if let hosting {
             hosting.rootView = view
         } else {
@@ -321,6 +330,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
         }
         menu.addItem(.separator())
+        addDriverItems(to: menu)
+        menu.addItem(.separator())
         if controller.setting == nil {
             // Bind the action to its displayed title. An asynchronous reply
             // while this menu is open must never invert the user's choice.
@@ -335,6 +346,94 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                      action: #selector(emergencyOff), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit ApexDriver", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    }
+
+    // MARK: Model decisions, supervised clicks, voice, profile
+
+    private func addDriverItems(to menu: NSMenu) {
+        controller.loadProfiles()
+        let decide = menu.addItem(withTitle: "Allow model decisions", action: #selector(toggleDecide), keyEquivalent: "")
+        decide.target = self
+        decide.state = controller.capabilities["decide"] == true ? .on : .off
+        let supervised = menu.addItem(withTitle: "Allow supervised clicks…", action: #selector(toggleSupervised), keyEquivalent: "")
+        supervised.target = self
+        supervised.state = controller.capabilities["supervised"] == true ? .on : .off
+
+        let voice = NSMenuItem(title: "Voice", action: nil, keyEquivalent: "")
+        let voiceMenu = NSMenu(title: "Voice")
+        for (title, mode, provider, action) in [("Off", VoiceMode.off, CloudProvider?.none, #selector(voiceOff)),
+                                                ("On this Mac", .local, nil, #selector(voiceLocal)),
+                                                ("Cloud · OpenAI…", .cloud, .openai, #selector(voiceCloudOpenAI)),
+                                                ("Cloud · Gemini…", .cloud, .gemini, #selector(voiceCloudGemini))] {
+            let item = voiceMenu.addItem(withTitle: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.state = controller.voiceMode == mode && (provider == nil || provider == controller.cloudProvider) ? .on : .off
+        }
+        voice.submenu = voiceMenu
+        let cloudName = controller.cloudProvider == .openai ? "Cloud · OpenAI" : "Cloud · Gemini"
+        voice.title = "Voice: " + (["off": "Off", "local": "On this Mac", "cloud": cloudName][controller.voiceMode.rawValue] ?? "Off")
+        menu.addItem(voice)
+
+        let model = NSMenuItem(title: "Model", action: nil, keyEquivalent: "")
+        if controller.profiles.isEmpty {
+            model.title = "No qualified model yet"
+            model.isEnabled = false
+        } else {
+            let list = NSMenu(title: "Model")
+            for profile in controller.profiles {
+                let item = list.addItem(withTitle: profile.name, action: #selector(chooseModel(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = profile.id
+                item.state = controller.selectedProfile == profile.id ? .on : .off
+            }
+            model.title = "Model: " + (controller.profiles.first { $0.id == controller.selectedProfile }?.name ?? "Choose…")
+            model.submenu = list
+        }
+        menu.addItem(model)
+    }
+
+    /// Native confirmation first; nothing is sent unless the person agrees.
+    private func confirm(_ title: String, _ detail: String, button: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        alert.alertStyle = .warning
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    @objc private func toggleDecide() {
+        controller.setCapability("decide", on: controller.capabilities["decide"] != true)
+    }
+
+    @objc private func toggleSupervised() {
+        if controller.capabilities["supervised"] == true {
+            controller.setCapability("supervised", on: false)
+        } else if confirm("Allow supervised clicks?",
+                          "ApexDriver may click, scroll and fill one field at a time in the app you are using. " +
+                          "Each action waits for you to press ⌘↵. Esc declines.", button: "Allow") {
+            controller.setCapability("supervised", on: true)
+        }
+    }
+
+    @objc private func voiceOff() { controller.chooseVoice(.off) }
+    @objc private func voiceLocal() {
+        controller.chooseVoice(.local)
+        controller.setCapability("voice_local", on: true)
+    }
+    @objc private func voiceCloudOpenAI() { chooseCloud(.openai, "OpenAI") }
+    @objc private func voiceCloudGemini() { chooseCloud(.gemini, "Google Gemini") }
+    private func chooseCloud(_ provider: CloudProvider, _ name: String) {
+        guard confirm("Use cloud voice?",
+                      "Your speech leaves this Mac and goes to \(name) to be turned into text. " +
+                      "Nothing is recorded by ApexDriver.", button: "Use Cloud Voice") else { return }
+        controller.chooseVoice(.cloud, provider: provider)
+        controller.setCapability("voice_cloud", on: true)
+    }
+    @objc private func chooseModel(_ sender: NSMenuItem) {
+        controller.chooseProfile(sender.representedObject as? String)
     }
 
     private func restoreShortcut() {
@@ -440,16 +539,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func askConsent() {
         guard consent == nil else { return }
         rememberFocus()
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 175),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 230),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.collectionBehavior.insert(.moveToActiveSpace)
         consent = window
         window.title = "Start an ApexDriver preview?"
-        let body = NSTextField(wrappingLabelWithString:
-            "This local preview reserves the desktop for up to two minutes. Typed instructions stay on this Mac. " +
-            "The microphone, screen capture and computer control stay off.")
-        body.frame = NSRect(x: 20, y: 65, width: 360, height: 90)
+        let body = NSTextField(wrappingLabelWithString: controller.consentText())
+        body.frame = NSRect(x: 20, y: 65, width: 360, height: 145)
         let start = NSButton(title: "Start Preview", target: self, action: #selector(consentGiven))
         let decline = NSButton(title: "Not Now", target: self, action: #selector(consentDeclined))
         decline.keyEquivalent = "\u{1b}"

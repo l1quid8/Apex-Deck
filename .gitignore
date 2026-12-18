@@ -10,3 +10,6 @@ build/DerivedData/
 err*.txt
 __pycache__/
 .superpowers/
+
+# Built helper bundle (packaging output)
+build/unified-computer-use/

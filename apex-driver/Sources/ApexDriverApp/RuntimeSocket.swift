@@ -3,9 +3,12 @@ import Foundation
 
 /// Each instance owns one descriptor. Only the session queue reads replies.
 /// Stop can interrupt that queue with shutdown without closing/reusing the fd.
-final class RuntimeSocket: Sendable {
+final class RuntimeSocket: @unchecked Sendable {
     typealias Failure = InstalledRuntime.Failure
     let fd: Int32
+    /// Bytes read past the last full line. Only the session queue touches this.
+    private let bufferLock = NSLock()
+    private var buffer: [UInt8] = []
 
     init(taking fd: Int32) throws {
         var yes: Int32 = 1
@@ -100,5 +103,65 @@ final class RuntimeSocket: Sendable {
             if result >= 0 || errno != EINTR { return result != 0 }
         }
         return true
+    }
+
+    // MARK: Line stream (post-reserve: replies and events interleave)
+
+    private static let maxStreamLine = RuntimeEvent.maxLine
+
+    /// Read whatever is available without blocking. Throws on EOF or a line
+    /// over the bound; returns every complete line.
+    func drainLines() throws -> [Data] {
+        try bufferLock.withLock {
+            try fill(wait: nil)
+            return try takeLines()
+        }
+    }
+
+    /// Next complete line, blocking until `timeout`. Classifies nothing.
+    func nextLine(timeout: Duration) throws -> Data {
+        let deadline = ContinuousClock.now + timeout
+        return try bufferLock.withLock {
+            while true {
+                if let line = try takeLines(limit: 1).first { return line }
+                try fill(wait: deadline)
+            }
+        }
+    }
+
+    /// Peer closed? (recv peek returns 0.) Data pending is not closure.
+    func isClosedByPeer() -> Bool {
+        var byte: UInt8 = 0
+        let n = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+        if n == 0 { return true }
+        return n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR
+    }
+
+    private func fill(wait deadline: ContinuousClock.Instant?) throws {
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while true {
+            if let deadline, !buffer.contains(10) { try wait(for: POLLIN, until: deadline) }
+            let n = chunk.withUnsafeMutableBytes { recv(fd, $0.baseAddress, $0.count, 0) }
+            if n < 0 && errno == EINTR { continue }
+            if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if deadline != nil && !buffer.contains(10) { continue }
+                return
+            }
+            guard n > 0 else { throw Failure.disconnected }
+            buffer.append(contentsOf: chunk.prefix(n))
+            if buffer.count > Self.maxStreamLine * 2 { throw Failure.invalidReply }
+            if deadline != nil || n < chunk.count { return }
+        }
+    }
+
+    private func takeLines(limit: Int = .max) throws -> [Data] {
+        var lines: [Data] = []
+        while lines.count < limit, let newline = buffer.firstIndex(of: 10) {
+            guard newline <= Self.maxStreamLine else { throw Failure.invalidReply }
+            lines.append(Data(buffer[..<newline]))
+            buffer.removeSubrange(...newline)
+        }
+        if buffer.count > Self.maxStreamLine { throw Failure.invalidReply }
+        return lines
     }
 }

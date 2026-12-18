@@ -1,0 +1,29 @@
+{"action_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","event":"confirm","message":{"cue":"⌘↵ · Esc","kind":"confirm","spans":[{"text":"Click “Blue adapter”?"}]},"version":1}
+{"action_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","event":"confirm_cleared","outcome":"approved","version":1}
+{"action_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","event":"confirm_cleared","outcome":"declined","version":1}
+{"action_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","event":"confirm_cleared","outcome":"invalidated","version":1}
+{"event":"phase","phase":"acting","version":1}
+{"event":"phase","phase":"held","version":1}
+{"event":"phase","phase":"paused","version":1}
+{"event":"phase","phase":"ready","version":1}
+{"event":"phase","phase":"thinking","version":1}
+{"event":"shelf","message":{"cue":null,"kind":"status","spans":[{"adjust":{"max":1.0,"min":0.0,"ref":"e3","value":0.4,"view":1},"text":"Warmth"},{"text":" · drag to adjust"}]},"version":1}
+{"event":"shelf","message":{"cue":null,"kind":"status","spans":[{"text":"All done"}]},"version":1}
+{"event":"shelf","message":{"cue":null,"kind":"status","spans":[{"text":"Clicking “Blue adapter”"}]},"version":1}
+{"event":"shelf","message":{"cue":null,"kind":"status","spans":[{"text":"Okay, I won't do that"}]},"version":1}
+{"event":"shelf","message":{"cue":null,"kind":"status","spans":[{"text":"Pointing at “Blue adapter”"}]},"version":1}
+{"event":"shelf","message":{"cue":null,"kind":"steer","spans":[{"text":"I found more than one match — which one do you mean?"}]},"version":1}
+{"event":"takeover","reason":"pointer","version":1}
+{"expires_at":1800000000,"model":"gpt-4o-transcribe","seq":4,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"ready","token":"ek_test_token","version":1}
+{"max":1,"min":0,"seq":2,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"ready","value":0.4,"version":1}
+{"refused":"not_allowed","seq":6,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"ready","version":1}
+{"seq":1,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"ready","version":1}
+{"seq":10,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"ready","version":1}
+{"seq":11,"state":"ended","version":1}
+{"seq":2,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"ready","version":1}
+{"seq":3,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"ready","version":1}
+{"seq":5,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"ready","version":1}
+{"seq":7,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"paused","version":1}
+{"seq":8,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"ready","version":1}
+{"seq":9,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"ready","version":1}
+{"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"reserved","version":1}

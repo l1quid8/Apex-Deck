@@ -18,8 +18,10 @@ private struct Pair: Sendable {
         server = try RuntimeSocket(taking: ends[1])
     }
 
-    func answer(_ state: String, session: String = nonce, version: Int = 1) throws {
-        let reply = try JSONSerialization.data(withJSONObject: ["version": version, "state": state, "session": session] as [String: Any])
+    func answer(_ state: String, session: String = nonce, version: Int = 1, extra: [String: Any] = [:]) throws {
+        var object: [String: Any] = ["version": version, "state": state, "session": session]
+        for (key, value) in extra { object[key] = value }
+        let reply = try JSONSerialization.data(withJSONObject: object)
         try server.sendLine(reply + [10])
     }
 
@@ -339,11 +341,13 @@ struct IslandControllerTests {
         }
     }
 
-    private func reserve() async throws -> (IslandController, Pair, Pair) {
+    private func reserve(defaults: UserDefaults = .standard,
+                         settings: RuntimeSession.Capabilities = .init()) async throws -> (IslandController, Pair, Pair) {
         let daemon = try Pair(), helper = try Pair()
         let ui = IslandController(connections: .init(service: { daemon.client }, activate: {
             Issue.record("unexpected launch")
-        }, helper: { helper.client }))
+        }, helper: { helper.client }), defaults: defaults)
+        ui.readSettings = { ([], settings) }
         var prompts = 0
         ui.onNeedsConsent = { prompts += 1 }
         ui.reveal()
@@ -463,6 +467,33 @@ struct IslandControllerTests {
         #expect(!ui.model.isVisible)
     }
 
+    /// Negron (review 2): the host ends a goal with `phase: ready` and then its sentence. Replayed in that
+    /// order, the final sentence and a By Feel word must both survive, and the word must outlast the
+    /// 3 s auto-hide that plain status sentences get (hiding it mid-drag would revert the drag).
+    @Test func theHostsEndOfGoalOrderKeepsTheSentenceAndTheDraggableWord() async throws {
+        let (ui, daemon, _) = try await reserve()
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "consent")
+        try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+
+        ui.handle(.phase(.thinking))
+        ui.handle(.phase(.ready))
+        ui.handle(.shelf(ShelfMessage(.status, "All done")))
+        #expect(ui.model.phase == .ready && ui.shelf?.words == "All done")
+
+        let dial = DialState(ref: "e3", view: 1, value: 0.4, min: 0, max: 1)
+        let word = ShelfMessage(.status, [.adjustable(id: "1:e3", text: "Warmth"), .text(" · drag to adjust")],
+                                dials: ["1:e3": dial])
+        ui.handle(.phase(.thinking))
+        ui.handle(.phase(.ready))
+        ui.handle(.shelf(word))
+        #expect(ui.shelf == word)
+        try await Task.sleep(for: .milliseconds(3400))
+        #expect(ui.shelf == word, "a draggable word must not auto-hide")
+    }
+
     @Test func typingMutePauseAndDoubleEscape() async throws {
         let (ui, daemon, helper) = try await reserve()
         func accept(_ op: String, _ state: String, seq: Int) async throws {
@@ -529,4 +560,155 @@ struct IslandControllerTests {
         #expect(try second.request()["op"] as? String == "reserve")
         ui.stop()
     }
+
+    // MARK: review fixes
+
+    private func voiceDefaults(_ mode: String) -> UserDefaults {
+        let suite = "dev.apexdeck.driver.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defaults.set(mode, forKey: "driverVoice")
+        return defaults
+    }
+
+    /// Mute closes the audio gate at once; the host hears about it afterwards.
+    @Test func muteClosesTheAudioGateBeforeTheHostReplies() async throws {
+        let engine = MuteEngine()
+        let (ui, daemon, _) = try await reserve(defaults: voiceDefaults("local"))
+        ui.voiceEngine = engine
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "consent")
+        try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+        #expect(engine.started == [.local])
+        ui.toggleMute()
+        // The host has not answered `mute` yet.
+        #expect(engine.muted == [true])
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "mute")
+        #expect(!ui.muted)
+        try daemon.answer("ready")
+        try await waitUntil { ui.muted }
+    }
+
+    /// Pressing Mute while another command is in flight is not dropped: the gate closes now and the
+    /// host is told as soon as the earlier command is answered.
+    @Test func muteDuringACommandInFlightIsDeferredNotDropped() async throws {
+        let engine = MuteEngine()
+        let (ui, daemon, _) = try await reserve(defaults: voiceDefaults("local"))
+        ui.voiceEngine = engine
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request(); try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+        ui.openText(); ui.updateDraft("warmer"); ui.submitDraft()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "text")
+        ui.toggleMute()
+        #expect(engine.muted == [true])
+        try daemon.answer("ready")
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "mute")
+        try daemon.answer("ready")
+        try await waitUntil { ui.muted }
+    }
+
+    /// Speech onset while paused is accepted by the host; it must not end the session.
+    @Test func speechOnsetWhilePausedKeepsTheSession() async throws {
+        let engine = MuteEngine()
+        let (ui, daemon, _) = try await reserve(defaults: voiceDefaults("local"))
+        ui.voiceEngine = engine
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request(); try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+        ui.togglePause()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "pause")
+        try daemon.answer("paused")
+        try await waitUntil { ui.paused && !ui.busy }
+        engine.output?(.sendOnset(epoch: 1, utterance: 1))
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "onset")
+        try daemon.answer("paused")
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(ui.isLive && ui.paused)
+    }
+
+    /// Review finding (Negron #3): a sentence finished while paused must not reach the host (which ends
+    /// the session for a paused goal). It is dropped with a hint and the session stays live and paused.
+    @Test func speechGoalWhilePausedKeepsTheSession() async throws {
+        let engine = MuteEngine()
+        let (ui, daemon, _) = try await reserve(defaults: voiceDefaults("local"))
+        ui.voiceEngine = engine
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request(); try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+        ui.togglePause()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "pause")
+        try daemon.answer("paused")
+        try await waitUntil { ui.paused && !ui.busy }
+        engine.output?(.sendGoal(text: "make it warmer", source: .speech, utterance: 1, epoch: 1))
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(!daemon.server.hasPendingInput())
+        #expect(ui.isLive && ui.paused)
+        #expect(ui.shelf?.words.contains("Resume") == true)
+    }
+
+    /// Review finding (Negron #2): the consent words come from the host's switches read at reserve time,
+    /// not from a menu that never opened. A failed read ends the attempt instead of guessing.
+    @Test func consentWordsComeFromTheHostSwitchesAtReserve() async throws {
+        let on = RuntimeSession.Capabilities(decide: true, supervised: true, voiceLocal: false, voiceCloud: false)
+        let (ui, _, _) = try await reserve(defaults: voiceDefaults("local"), settings: on)
+        let text = ui.consentText()
+        #expect(text.contains("only after you press ⌘↵"))
+        // Local voice chosen in the menu, but its switch is off: the sheet must say the mic stays off.
+        #expect(text.contains("The microphone stays off."))
+        ui.changeSetting(.disable)
+        #expect(ui.capabilities.isEmpty)
+        #expect(ui.consentText().contains("It cannot click or type"))
+    }
+
+    @Test func unreadableSettingsEndTheAttemptBeforeConsent() async throws {
+        let daemon = try Pair(), helper = try Pair()
+        let ui = IslandController(connections: .init(service: { daemon.client }, activate: {
+            Issue.record("unexpected launch")
+        }, helper: { helper.client }))
+        ui.readSettings = { throw Failure.unavailable }
+        ui.onNeedsConsent = { Issue.record("consent shown without the host's switches") }
+        ui.reveal()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "reserve")
+        try daemon.answer("reserved")
+        try await waitUntil { ui.model.phase == .ended }
+        #expect(try helper.request()["method"] as? String == "driver/stop")
+    }
+
+    /// The host refuses a voice route whose switch is off: the mic never starts.
+    @Test func aRefusedVoiceRouteLeavesTheMicrophoneOff() async throws {
+        let engine = MuteEngine()
+        let (ui, daemon, _) = try await reserve(defaults: voiceDefaults("local"))
+        ui.voiceEngine = engine
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["voice"] as? String == "local")
+        try daemon.answer("ready", extra: ["refused": "voice_unavailable"])
+        try await waitUntil { ui.isLive && !ui.busy }
+        #expect(engine.started.isEmpty)
+    }
+}
+
+@MainActor
+private final class MuteEngine: VoiceEngine {
+    var started: [VoiceMode] = []
+    var muted: [Bool] = []
+    var output: (@MainActor (SteeringOutput) -> Void)?
+    func start(_ mode: VoiceMode, output: @escaping @MainActor (SteeringOutput) -> Void) throws {
+        started.append(mode); self.output = output
+    }
+    func stop() {}
+    func setMuted(_ muted: Bool) { self.muted.append(muted) }
 }

@@ -13,6 +13,7 @@ mod approval;
 pub mod agent_copies;
 mod print_scope;
 pub use print_scope::PrintScope;
+pub mod computer_live;
 pub mod concurrent;
 mod continuation;
 pub mod curation;

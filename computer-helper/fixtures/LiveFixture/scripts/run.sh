@@ -1,0 +1,26 @@
+#!/bin/bash
+# Build the fixture, wrap it in a minimal .app bundle, and run it. Extra args pass through: --seed N, --delay MS.
+# ApexDriver binds a window only when its owner has a bundle ID, and the bare SwiftPM binary has none.
+# The bundle ID is outside `dev.apexdeck.`, which Live refuses as a target. Stdout still carries the JSON truth lines.
+set -euo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd)"
+swift build --package-path "$here" >&2
+bin="$(swift build --package-path "$here" --show-bin-path)/LiveFixture"
+app="$here/.build/LiveFixture.app"
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS"
+cp "$bin" "$app/Contents/MacOS/LiveFixture"
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>test.apexdriver.livefixture</string>
+<key>CFBundleName</key><string>Live Fixture</string>
+<key>CFBundleExecutable</key><string>LiveFixture</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>13.0</string>
+</dict></plist>
+PLIST
+codesign --force --sign - "$app" >&2
+exec "$app/Contents/MacOS/LiveFixture" "$@"
