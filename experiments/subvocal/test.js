@@ -1,6 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { alignment, sample } from './web/core.js'
+import { alignment } from './web/core.js'
+import {
+  features, shapeFeatures, SHAPE_LENGTH, train, predict, evaluate, revise,
+  vocabulary, takeVector, effectiveMode, normalize
+} from './web/model.js'
+import { mouthShape, smoothShape, innerLoop, upperLoop, lowerLoop, cornerLoop } from './web/landmarks.js'
 
 test('alignment centers the mouth without reflecting the face', () => {
   const face = [[102,94], [156,94], [129,136], [129,158]]
@@ -11,15 +16,86 @@ test('alignment centers the mouth without reflecting the face', () => {
   assert.equal(alignment(Array(4).fill([0,0])), null)
 })
 
-test('sampling uses timestamps and caps at six seconds', () => {
-  const frame = time => ({time, pixels: Uint8Array.of(time)})
-  const data = sample([0,30,60,90,120].map(frame))
-  assert.deepEqual([0,1,2,3].map(i => data[i*88*88]), [0,30,90,120])
-  assert.equal(sample([frame(0),frame(10000)]).length, 150*88*88)
+// A synthetic 468-point face: landmarks are placed by index only where the
+// mouth contour reads them; everything else is filler far from the mouth.
+// Units are "eye distance" (100 px) so the geometry reads like a real face:
+// eyes at -0.5, mouth center at +0.25, chin at +0.9 in that frame.
+function fakeFace({ width = 44, gap = 9, tilt = 0, ox = 320, oy = 240, scale = 100 } = {}) {
+  const points = Array.from({ length: 478 }, () => ({ x: ox - 400, y: oy - 400 }))
+  const put = (i, x, y) => {
+    // Apply head tilt around the face center, then position and scale.
+    const rx = x * Math.cos(tilt) - y * Math.sin(tilt)
+    const ry = x * Math.sin(tilt) + y * Math.cos(tilt)
+    points[i] = { x: ox + rx * scale, y: oy + ry * scale }
+  }
+  // Eyes: left (subject's right) at -0.35, right at +0.35, both at y = -0.5;
+  // chin at y = +0.75. Everything in "eye distance" units.
+  put(33, -0.5, -0.5)
+  put(263, 0.5, -0.5)
+  put(10, 0, -1.0)
+  put(152, 0, 0.9)
+  const half = width / 200
+  const around = list => list.forEach((i, k) => {
+    const t = k / list.length
+    // Upper half of the loop bulges up, lower half bulges down.
+    const upper = t < 0.5
+    const u = Math.cos((upper ? t * 2 : (t - 0.5) * 2) * Math.PI)
+    const v = Math.sin((upper ? t * 2 : (t - 0.5) * 2) * Math.PI)
+    put(i, u * half, (upper ? -1 : 1) * v * (gap / 200) + 0.25)
+  })
+  // Outer lips, inner lips, corners.
+  around(upperLoop)
+  around(lowerLoop)
+  put(61, -half, 0.25)
+  put(291, half, 0.25)
+  innerLoop.forEach((i, k) => {
+    const t = k / innerLoop.length
+    const upper = t < 0.5
+    const u = Math.cos((upper ? t * 2 : (t - 0.5) * 2) * Math.PI)
+    const v = Math.sin((upper ? t * 2 : (t - 0.5) * 2) * Math.PI)
+    put(i, u * half * 0.8, (upper ? -0.4 : 1) * v * (gap / 300) + 0.25)
+  })
+  put(13, 0, 0.25 + (gap / 300))
+  put(14, 0, 0.25 - (gap / 300))
+  put(0, 0, 0.25 - (gap / 200))
+  put(17, 0, 0.25 + (gap / 200))
+  return points
+}
+
+function shapeOf(options) {
+  const result = mouthShape(fakeFace(options))
+  assert(result, 'shape should be measurable')
+  return result.shape
+}
+
+test('mouth shape is independent of head position, distance and tilt', () => {
+  const base = shapeOf({})
+  assert.equal(base.length, SHAPE_LENGTH)
+  for (const variant of [{ ox: 100, oy: 90 }, { scale: 220 }, { tilt: .35 }, { ox: 500, oy: 420, scale: 60, tilt: -.2 }]) {
+    const other = shapeOf(variant)
+    for (let i = 0; i < base.length; i++) {
+      assert(Math.abs(base[i] - other[i]) < 2e-3, `component ${i} drifted by ${base[i] - other[i]} under ${JSON.stringify(variant)}`)
+    }
+  }
 })
 
-import { features, normalize, train, predict, evaluate, revise } from './web/model.js'
+test('mouth shape sees the lips open wider and rejects unusable faces', () => {
+  const closed = mouthShape(fakeFace({ gap: 4 }))
+  const open = mouthShape(fakeFace({ gap: 26 }))
+  assert(open.measures[0] > closed.measures[0] * 2, 'inner lip gap should widen')
+  assert.equal(mouthShape(fakeFace({ width: 320 })), null, 'implausible mouth width')
+  assert.equal(mouthShape(null), null)
+  assert.equal(mouthShape(Array(100).fill({ x: 0, y: 0 })), null)
+})
 
+test('smoothing blends toward the new shape', () => {
+  const a = Float32Array.from([0, 0, 0, 0])
+  const b = Float32Array.from([10, 10, 10, 10])
+  assert.deepEqual(Array.from(smoothShape(a, b, .25)), [2.5, 2.5, 2.5, 2.5])
+  assert.deepEqual(Array.from(smoothShape(null, b)), [10, 10, 10, 10])
+})
+
+// Synthetic mouth crops: a dark vertical bar that widens over time.
 function clip(axis, idle = 4, tint = 0) {
   const pixels = new Uint8Array(88*88*(24+idle*2)).fill(160+tint)
   for (let t = 0; t < 24; t++) {
@@ -31,11 +107,30 @@ function clip(axis, idle = 4, tint = 0) {
   }
   return pixels
 }
+
+// Synthetic lip shapes: 26 frames of a mouth opening in x or y.
+function shapeClip(axis, idle = 4, frames = 24) {
+  const count = frames + idle * 2
+  const shapes = []
+  for (let t = 0; t < count; t++) {
+    const s = new Float32Array(SHAPE_LENGTH)
+    for (let i = 0; i < SHAPE_LENGTH; i += 2) {
+      const phase = Math.min(1, Math.max(0, (t - idle) / frames))
+      s[i] = axis === 'x' ? -.1 + phase * .05 : (i % 4 === 0 ? -.05 : .05)
+      s[i+1] = axis === 'y' ? -.05 + phase * .1 : (i % 4 === 0 ? -.03 : .03)
+    }
+    shapes.push(s)
+  }
+  return { shapes, frames: count }
+}
+
 const rows = ['x','y'].flatMap(label => [0,1,2,3].map(i => ({
-  id:label+i, label, test:i === 3, vector:features(clip(label,i+4,5*i))
+  id:label+i, label, test:i === 3,
+  vector:features(clip(label,i+4,5*i)),
+  shapeVector:shapeFeatures(shapeClip(label,i+4).shapes, 24+(i+4)*2)
 })))
 
-test('feature extractor rejects static input and short clips, normalizes timing and lighting', () => {
+test('image features reject static input and short clips, normalize timing and lighting', () => {
   assert.throws(() => features(new Uint8Array(88*88*25)),/movement/)
   assert.throws(() => features(new Uint8Array(88*88*10)),/longer/)
   const reference = features(clip('x'))
@@ -43,21 +138,83 @@ test('feature extractor rejects static input and short clips, normalizes timing 
   assert.equal(normalize('  Remind   Me '),'remind me')
 })
 
+test('lip contour features reject still lips and short clips', () => {
+  const still = Array.from({ length: 26 }, () => new Float32Array(SHAPE_LENGTH).fill(.2))
+  assert.throws(() => shapeFeatures(still, 26), /movement/)
+  assert.throws(() => shapeFeatures(still.slice(0, 8), 8), /longer/)
+  const vector = shapeFeatures(shapeClip('x').shapes, 32)
+  assert.equal(vector.length, SHAPE_LENGTH * 12 * 2)
+  const norm = Math.sqrt(vector.reduce((s, x) => s + x*x, 0))
+  assert(Math.abs(norm - 1) < 1e-6)
+  // The camera hands over one flat Float32Array of frames; both layouts must match.
+  const clip = shapeClip('y', 3)
+  const flat = new Float32Array(clip.frames * SHAPE_LENGTH)
+  clip.shapes.forEach((row, t) => flat.set(row, t * SHAPE_LENGTH))
+  assert.deepEqual(Array.from(shapeFeatures(flat, clip.frames)), Array.from(shapeFeatures(clip.shapes, clip.frames)))
+  assert.throws(() => shapeFeatures(flat.subarray(1), clip.frames), /longer/)
+})
+
+test('old image-only takes still train the image model and are skipped by contour models', () => {
+  const legacy = rows.map(({ shapeVector, ...row }) => row)
+  const image = train(legacy, 'combined')
+  assert.equal(image.mode, 'image')
+  assert.equal(image.ids.length, 6)
+  assert.equal(vocabulary(legacy, 'shape').length, 0)
+  assert.throws(() => train(legacy, 'shape'), /lip-contour/)
+  // Mixing old (image-only) and new takes: contour modes skip the old takes,
+  // image mode keeps using them.
+  const fresh = rows.map(row => ({ ...row, id: row.id + '-new' }))
+  const mixed = [...legacy, ...fresh]
+  assert.equal(effectiveMode(mixed, 'combined'), 'combined')
+  assert.deepEqual(train(mixed).ids, fresh.filter(row => !row.test).map(row => row.id))
+  assert.equal(train(mixed, 'image').ids.length, 12)
+  // In combined mode, old image-only takes are excluded from the vocabulary too.
+  const onlyOldForSecond = mixed.map(row => row.label === 'y' && row.shapeVector ? { ...row, shapeVector: undefined } : row)
+  assert.deepEqual(vocabulary(onlyOldForSecond, 'combined'), ['x'])
+})
+
+test('combined, image and shape models train and are judged on their own input', () => {
+  for (const mode of ['combined', 'image', 'shape']) {
+    const model = train(rows, mode)
+    assert.equal(model.mode, mode)
+    assert.equal(model.ids.length, 6)
+    const {correct, trials} = evaluate(model, rows)
+    assert.equal(trials.length, 2)
+    assert.equal(correct, 2, mode + ' should separate the synthetic clips')
+    assert.deepEqual(train(rows.filter(row => !row.test), mode), model, mode + ' must ignore test takes')
+  }
+  const shape = train(rows, 'shape')
+  // A take without contours cannot be judged by the contour model.
+  const stripped = rows.map(({ shapeVector, ...row }) => row)
+  assert.equal(evaluate(shape, stripped).correct, 0)
+  assert.equal(evaluate(shape, stripped).trials.length, 2)
+})
+
 test('minimum takes are enforced and test features cannot affect weights', () => {
   assert.throws(() => train(rows.slice(1)), /three/)
   const model = train(rows)
   assert.equal(model.ids.length,6)
-  assert.deepEqual(train(rows.filter(row => !row.test)),model)
-  assert.equal(evaluate(model,rows).correct,2)
   assert.equal(predict(model,new Float32Array(1440)),'')
+  assert.equal(predict(model,null),'')
+})
+
+test('take vectors select the model input and normalize', () => {
+  const combined = takeVector(rows[0], 'combined')
+  assert.equal(combined.length, rows[0].vector.length + SHAPE_LENGTH * 12 * 2)
+  assert(Math.abs(Math.sqrt(combined.reduce((s, x) => s + x*x, 0)) - 1) < 1e-6)
+  assert.equal(takeVector(rows[0], 'image'), rows[0].vector)
+  assert.equal(takeVector(rows[0], 'shape'), rows[0].shapeVector)
+  // Legacy take in shape mode falls back to its imagery.
+  const { shapeVector, ...legacy } = rows[0]
+  assert.equal(takeVector(legacy, 'shape'), legacy.vector)
 })
 
 test('changing a training example removes only dependent models, test edits rescore', () => {
   const model = train(rows)
-  const newer = train([...rows,{ ...rows[0], id:'extra' }])
+  const newer = train(rows.map(row => ({ ...row, id: row.id + '-b' })))
   const state = { samples:[...rows,{ ...rows[0],id:'extra' }],models:[model,newer] }
-  assert.deepEqual(revise(state,'extra').models,[model])
-  assert.equal(revise(state,'x0','other').models.length,0)
+  assert.deepEqual(revise(state,'extra').models,[model,newer])
+  assert.equal(revise(state,'x0','other').models.length,1)
   const updated = revise(state,'x3','other')
   assert.equal(updated.models.length,2)
   assert.equal(evaluate(model,updated.samples).correct,1)

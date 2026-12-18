@@ -1,5 +1,5 @@
 import { camera, setupCamera, stop } from './camera.js'
-import { evaluate, features, minimum, normalize, predict, revise, vocabulary } from './model.js'
+import { evaluate, features, shapeFeatures, minimum, modes, modeNames, normalize, predict, revise, takeVector, vocabulary } from './model.js'
 import { openStudio, read, write } from './store.js'
 
 const $ = id => document.getElementById(id)
@@ -7,7 +7,7 @@ const say = message => { $('notice').textContent = message }
 const tabs = [...document.querySelectorAll('nav button')]
 const starters = ['move the window', 'stop right there']
 const phrases = new Set(starters)
-let state, pending, busy = false, tab = 'train', phrase = starters[0], test = false
+let state, pending, busy = false, tab = 'train', phrase = starters[0], test = false, mode = 'combined'
 let playback, stale = false
 const channel = new BroadcastChannel('subvocal-studio')
 channel.onmessage = () => {
@@ -42,10 +42,17 @@ const count = (label, split) => state.samples.filter(row => row.label === label 
 const counts = label => count(label,false) + ' training · ' + count(label,true) + ' test'
 const name = label => label[0].toUpperCase() + label.slice(1)
 const metadata = row => (row.test ? 'Test' : 'Training') + ' · ' + (row.frames/25).toFixed(1) + ' s · ' + row.fps + ' fps'
+  + (row.shapeVector ? ' · image + lip contours' : ' · image only')
 function guide(label) {
   phrase = label
-  test = count(label,false) >= minimum && count(label,true) === 0
+  test = countsFor(label,false) >= minimum && countsFor(label,true) === 0
 }
+
+// A take without lip contours can train the image-only model but not the
+// shape or combined models. Say so plainly instead of silently skipping it.
+const usable = (row, which = mode) => which === 'image' ? !!row.vector : !!row.shapeVector
+const countsFor = (label, split, which = mode) =>
+  state.samples.filter(row => row.label === label && row.test === split && usable(row, which)).length
 
 function controls() {
   const {ready, recording} = camera()
@@ -53,8 +60,8 @@ function controls() {
   $('record').disabled = !recording && (!ready || locked || (tab === 'dictate' && !latest()))
   $('record').classList.toggle('recording', recording)
   $('record').textContent = recording ? 'Finish' : tab === 'train' ? 'Record take' : 'Start phrase'
-  for (const button of document.querySelectorAll('#lesson button, .switch button')) button.disabled = locked
-  $('fit').disabled = locked || vocabulary(state.samples).length < 2
+  for (const button of document.querySelectorAll('#lesson button, .switch button, #mode button')) button.disabled = locked
+  $('fit').disabled = locked || vocabulary(state.samples, mode).length < 2
   $('new').disabled = locked
   $('save').disabled = $('discard').disabled = $('clear').disabled = busy || recording
   for (const button of tabs) button.disabled = busy
@@ -73,31 +80,42 @@ function render() {
   $('version').textContent = latest() ? 'Personal model v' + latest().version : 'No model trained'
   $('review').hidden = !pending
   if (tab === 'train') {
-    const ready = vocabulary(state.samples)
-    const n = count(phrase,test)
+    const ready = vocabulary(state.samples, mode)
+    const n = countsFor(phrase, test)
+    const total = countsFor(phrase, false) + countsFor(phrase, true)
+    const missingLips = total - n
     $('phrase').textContent = name(phrase)
     $('step').textContent = test ? 'Test take ' + (n+1) : 'Take ' + (n+1) + (n < minimum ? ' of ' + minimum : '')
     $('training').setAttribute('aria-pressed', String(!test))
     $('testing').setAttribute('aria-pressed', String(test))
+    for (const button of document.querySelectorAll('#mode button')) {
+      button.setAttribute('aria-pressed', String(button.dataset.mode === mode))
+    }
+    $('mode-note').textContent = mode === 'combined'
+      ? 'Trains on mouth imagery and lip contours together. A take without contours counts only for Image only.'
+      : mode === 'image'
+        ? 'Trains on mouth imagery alone, including older takes recorded before lip tracking.'
+        : 'Trains on lip-contour geometry alone, without mouth imagery.'
     $('instruction').textContent = test
       ? 'Mouth it again without sound. This recording is reserved for testing and will never train the model.'
       : n >= minimum ? 'Training takes complete. Add more examples or select Test to measure recognition.'
       : 'Silently mouth the phrase above. Record three training takes, then a fresh test take.'
     if (pending) $('instruction').textContent = 'Replay the crop to check that the whole phrase is visible.'
-    $('counts').textContent = 'Saved here · ' + counts(phrase)
+    $('counts').textContent = 'Saved here · ' + countsFor(phrase,false) + ' training · ' + countsFor(phrase,true) + ' test'
+      + (mode === 'image' || !missingLips ? '' : ' · ' + missingLips + ' older image-only')
     $('progress').textContent = ready.length < 2
-      ? 'Start with two phrases. Each needs three training takes. Add a separate test take for each to measure accuracy.'
+      ? 'Start with two phrases. Each needs three training takes with the selected input. Add a separate test take for each to measure accuracy.'
       : ready.length + ' phrases ready. Training uses only phrases with at least three training takes.'
     $('queue').replaceChildren(...[...phrases].map(label => {
       const button = element('button',name(label))
       button.setAttribute('aria-pressed',String(label === phrase))
-      button.append(element('small',counts(label)))
+      button.append(element('small',countsFor(label,false) + ' training · ' + countsFor(label,true) + ' test'))
       button.onclick = () => { guide(label); render(); window.scrollTo(0,0) }
       return button
     }))
   } else if (tab === 'dictate') {
     $('known').textContent = latest() ? 'Recognizes only these phrases · ' + latest().labels.join(' · ') +
-      '. Other movements can still produce a wrong match.' : 'Train a model with at least two phrases first.'
+      '. Other movements can still produce a wrong match. Input: ' + (modeNames[latest().mode] || modeNames.image) + '.' : 'Train a model with at least two phrases first.'
   } else if (tab === 'dataset') library()
   else benchmarks()
   controls()
@@ -130,13 +148,22 @@ function discard() {
   controls()
 }
 
-function review({ pixels, fps, finished }) {
-  let vector
-  try { vector = features(pixels) }
-  catch (error) { $('detail').textContent = error.message; return }
+function review({ pixels, shapes, frames, fps, finished }) {
+  let vector, shapeVector, imageError, shapeError
+  try { vector = features(pixels) } catch (error) { imageError = error }
+  try { shapeVector = shapes ? shapeFeatures(shapes, frames) : null } catch (error) { shapeError = error }
   const dictating = tab === 'dictate'
-  const guess = dictating ? predict(latest(),vector) : phrase
-  pending = { pixels, fps, vector, test: !dictating && test, frames: pixels.length/(88*88) }
+  const model = latest()
+  const which = dictating ? (model?.mode || 'image') : mode
+  const ready = which === 'image' ? !!vector : which === 'shape' ? !!shapeVector : !!(vector && shapeVector)
+  if (!ready) {
+    const error = which === 'image' ? imageError : shapeError || imageError
+    $('detail').textContent = error?.message || 'Record a longer take.'
+    return
+  }
+  let guess = phrase
+  if (dictating) guess = predict(model, takeVector({vector, shapeVector}, which))
+  pending = { pixels, shapes: shapeVector ? shapes : null, shapeVector, fps, vector, test: !dictating && test, frames: pixels.length/(88*88) }
   $('label').value = guess
   $('result').textContent = dictating ? (guess ? 'Check the match' : 'Uncertain · no text added') : 'Review your take'
   $('stats').textContent = metadata(pending)
@@ -184,8 +211,8 @@ $('save').onclick = () => action(async () => {
   phrases.add(label)
   discard()
   if (tab === 'train') {
-    const done = count(label,false) >= minimum && count(label,true) > 0
-    guide(done ? [...phrases].find(p => count(p,false) < minimum || !count(p,true)) ?? label : label)
+    const done = countsFor(label,false) >= minimum && countsFor(label,true) > 0
+    guide(done ? [...phrases].find(p => countsFor(p,false) < minimum || !countsFor(p,true)) ?? label : label)
   }
   $('detail').textContent = 'Saved locally. Record another take when ready.'
   window.scrollTo(0,0)
@@ -196,6 +223,12 @@ $('play').onclick = () => play('preview',pending.pixels)
 $('clear').onclick = () => { $('transcript').value = ''; discard() }
 $('training').onclick = () => { test = false; render() }
 $('testing').onclick = () => { test = true; render() }
+for (const button of document.querySelectorAll('#mode button')) button.onclick = () => {
+  if (busy || pending || camera().recording || !modes.includes(button.dataset.mode)) return
+  mode = button.dataset.mode
+  guide(phrase)
+  render()
+}
 $('custom').onsubmit = event => {
   event.preventDefault()
   const label = normalize($('new').value)
@@ -216,7 +249,7 @@ function fit() {
       else resolve(data.model)
     }
     worker.onerror = () => { worker.terminate(); reject(Error('Training failed. Your saved takes are unchanged.')) }
-    worker.postMessage(state.samples.filter(row => !row.test))
+    worker.postMessage({ samples: state.samples.filter(row => !row.test).map(({shapes, ...row}) => row), mode })
   })
 }
 
@@ -224,16 +257,19 @@ $('fit').onclick = () => action(async () => {
   say('Training in this browser…')
   const model = await fit()
   model.version = state.version + 1
+  model.mode = model.mode || 'image'
   await commit({...state, models:[...state.models,model],version:model.version})
   const {correct,trials} = evaluate(model,state.samples)
   window.scrollTo(0,0)
-  say('Model v' + model.version + ' trained on ' + model.ids.length + ' takes. ' +
+  say('Model v' + model.version + ' (' + (modeNames[model.mode] || modeNames.image) + ') trained on ' + model.ids.length + ' takes. ' +
     (trials.length ? correct + '/' + trials.length + ' test takes matched. ' : 'No test takes yet. ') + 'Try Dictate or open Benchmarks.')
 })
 
 function library() {
   const rows = state.samples
+  const withContours = rows.filter(row => row.shapeVector).length
   $('total').textContent = rows.length + ' saved takes · ' + (rows.reduce((n,row) => n+row.frames*88*88,0)/1e6).toFixed(1) + ' MB of mouth crops'
+    + (withContours ? ' · ' + withContours + ' with lip contours' : '')
   $('export').disabled = !rows.length
   $('library').replaceChildren(...rows.slice().reverse().map(row => {
     const item = element('div','','item')
@@ -286,13 +322,24 @@ $('editor').onclose = () => {
 // Stream one JSON line per example into a local Blob. No external services.
 $('export').onclick = () => action(async () => {
   if (!confirm('Download a private, unencrypted file with your mouth crops and labels?')) return
+  const base64 = bytes => {
+    let binary = ''
+    for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i,i+8192))
+    return btoa(binary)
+  }
   const parts = []
-  for (const {vector, ...row} of state.samples) {
+  for (const sample of state.samples) {
+    const {vector, shapeVector, shapes, ...row} = sample
     const pixels = await read(row.id)
     if (!pixels || stale) throw Error('Library changed during export. Reload and try again.')
-    let binary = ''
-    for (let i = 0; i < pixels.length; i += 8192) binary += String.fromCharCode(...pixels.subarray(i,i+8192))
-    parts.push(new Blob([JSON.stringify({...row, gray88x88_25fps: btoa(binary)})+'\n']))
+    const payload = {...row, gray88x88_25fps: base64(pixels)}
+    if (shapes) {
+      const bytes = new Uint8Array(shapes.length*4)
+      const view = new DataView(bytes.buffer)
+      for (let i = 0; i < shapes.length; i++) view.setFloat32(i*4, shapes[i], true)
+      payload.lip_shapes_float32_25fps = base64(bytes)
+    }
+    parts.push(new Blob([JSON.stringify(payload)+'\n']))
   }
   const link = document.createElement('a')
   link.download = 'subvocal-takes-' + Date.now() + '.jsonl'
@@ -310,7 +357,7 @@ function benchmarks() {
     panel.open = model === latest()
     const score = trials.length ? correct + '/' + trials.length + ' matched (' + Math.round(100*correct/trials.length) + '%)' : 'No test takes'
     panel.append(element('summary','Model v' + model.version + ' · ' + score))
-    panel.append(element('p',model.ids.length + ' training takes · ' + model.labels.join(' · ')))
+    panel.append(element('p',model.ids.length + ' training takes · ' + (modeNames[model.mode] || modeNames.image) + ' · ' + model.labels.join(' · ')))
     const missing = model.labels.filter(label => !trials.some(t => t.expected === label))
     if (missing.length) panel.append(element('p','Untested · ' + missing.join(' · ')))
     for (const trial of trials) {
@@ -335,7 +382,13 @@ for (const button of tabs) button.onclick = () => {
 try {
   state = await openStudio()
   for (const row of state.samples) phrases.add(row.label)
-  guide([...phrases].find(label => count(label,false) < minimum || !count(label,true)) ?? starters[0])
+  // Open training in the mode the newest model used, so retraining builds on
+  // the same input rather than silently switching. A fresh library starts
+  // with both inputs; an old all-image library stays on imagery.
+  const savedMode = latest()?.mode
+  if (modes.includes(savedMode)) mode = savedMode
+  else mode = state.samples.length && !state.samples.some(row => row.shapeVector) ? 'image' : 'combined'
+  guide([...phrases].find(label => countsFor(label,false) < minimum || !countsFor(label,true)) ?? starters[0])
   setupCamera(review,controls)
   function leave() {
     stop()

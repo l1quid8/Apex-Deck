@@ -1,5 +1,7 @@
-import { FaceDetector, FilesetResolver } from './vision_bundle.mjs'
-import { alignment, crop, sample } from './core.js'
+import { FaceLandmarker, FilesetResolver } from './vision_bundle.mjs'
+import { alignment, crop } from './core.js'
+import { mouthShape, smoothShape, upperLoop, lowerLoop, innerUpper, innerLower, cornerLoop } from './landmarks.js'
+import { SHAPE_LENGTH } from './model.js'
 
 const $ = id => document.getElementById(id)
 const video = $('video'), guide = $('guide'), record = $('record')
@@ -7,7 +9,7 @@ const canvas = document.createElement('canvas')
 canvas.width = canvas.height = 88
 const ctx = canvas.getContext('2d', { willReadFrequently: true })
 let active, onTake, onChange
-export const camera = () => ({ ready: !!active?.transform, recording: !!active?.phrase })
+export const camera = () => ({ ready: !!(active?.transform && active?.shape), recording: !!active?.phrase })
 
 function status(message) {
   if ($('status').textContent !== message) $('status').textContent = message
@@ -22,13 +24,15 @@ export function stop(reason) {
     if (s.callback !== undefined) video.cancelVideoFrameCallback(s.callback)
     s.reader?.cancel().catch(() => {})
     s.stream?.getTracks().forEach(track => track.stop())
-    s.detector?.close()
+    s.landmarker?.close()
     s.phrase = null
   }
   video.srcObject = null
   $('timing').textContent = ''
   canvas.width = 88
-  guide.hidden = $('stop').hidden = true
+  guide.hidden = true
+  for (const id of ['contour-path', 'contour-path-lower', 'contour-path-inner', 'corner-path']) $(id).setAttribute('d', '')
+  $('stop').hidden = true
   $('idle').hidden = $('enable').hidden = false
   $('detail').textContent = reason || 'Face the camera in even light. Your microphone stays off.'
   status('Camera off')
@@ -46,12 +50,38 @@ function finish(s) {
   const fps = seconds > 0 ? Math.round(p.frames.length/seconds) : 0
   $('timing').textContent = seconds.toFixed(1) + ' s · ' + fps + ' fps'
   onChange()
-  if (p.frames.length < 12 || finished - p.frames.at(-1).received > 350 || seconds < .6 || fps < 10 || p.lost) {
+  // Face Landmarker is heavier than the old detector; accept slower cameras
+  // as long as the mouth was tracked continuously for long enough to resample.
+  if (p.frames.length < 10 || finished - p.frames.at(-1).received > 350 || seconds < .6 || fps < 6 || p.lost) {
     $('detail').textContent = 'Too little clear video. Keep one face in view and try again for 2–5 seconds.'
     return
   }
   $('detail').textContent = ''
-  onTake({ pixels: sample(p.frames), fps, finished })
+  // Resample both inputs on one 25 Hz clock so pixel frame i and shape frame
+  // i always describe the same instant. Shapes come from the same detected
+  // frame; missing detections are filled from the previous track.
+  const { pixels, shapes, frames } = sampleTake(p.frames)
+  onTake({ pixels, shapes, frames, fps, finished, lips: p.frames.filter(f => f.shape).length })
+}
+
+// Nearest captured frame on the model's 25 Hz clock, regardless of webcam fps.
+// Pixels are 88x88 gray rows; shapes are SHAPE_LENGTH floats per sampled frame.
+function sampleTake(frames) {
+  const count = Math.min(150, 1 + Math.round((frames.at(-1).time - frames[0].time)/40))
+  const pixels = new Uint8Array(count*88*88)
+  const shapes = new Float32Array(count*SHAPE_LENGTH)
+  let j = 0
+  let used = 0
+  for (let i = 0; i < count; i++) {
+    const target = frames[0].time + i*40
+    while (j+1 < frames.length && (frames[j].time + frames[j+1].time)/2 <= target) j++
+    pixels.set(frames[j].pixels, i*88*88)
+    if (frames[j].shape) {
+      shapes.set(frames[j].shape, i*SHAPE_LENGTH)
+      used++
+    } else if (i) shapes.set(shapes.subarray((i-1)*SHAPE_LENGTH, i*SHAPE_LENGTH), i*SHAPE_LENGTH)
+  }
+  return { pixels, shapes, frames: count, lips: used }
 }
 
 record.onclick = () => {
@@ -100,33 +130,76 @@ function frame(s, source, time, received) {
   // Camera timestamps can restart when a device changes format.
   if (!Number.isFinite(time)) return
   if (time < s.last) {
-    s.detections = s.transform = null
+    s.detections = s.transform = s.shape = null
+    s.detectedAt = -Infinity
     if (s.phrase) s.phrase.lost = true
   } else if (time - s.last < 18) return
   s.last = time
   try {
-    // Track at ~12 Hz. Keep sampling mouth crops on every delivered video frame.
-    if (!s.detections || time - s.detectedAt >= 80) {
-      s.detections = s.detector.detect(source).detections
+    // Track every delivered frame (25 Hz on a typical webcam) so the lip
+    // contours stay in step with the mouth crops, but never more often than
+    // every 30 ms. Face Landmarker runs on the raw camera frame; only the
+    // preview is mirrored.
+    if (s.landmarker && time - s.detectedAt >= 30) {
+      const stamp = Math.max(s.timestamp ?? -1, Math.round(performance.now()))
+      try {
+        const result = s.landmarker.detectForVideo(source, stamp)
+        s.timestamp = stamp
+        s.misses = 0
+        s.detections = result.faceLandmarks ?? []
+      } catch (error) {
+        // One unreadable frame should not end the session unless it repeats.
+        s.misses = (s.misses || 0) + 1
+        if (s.misses > 8) throw error
+        s.detections = []
+      }
       s.detectedAt = time
     }
-    const detections = s.detections
+    const landmarks = s.detections || []
     const w = source.displayWidth ?? video.videoWidth
     const h = source.displayHeight ?? video.videoHeight
-    const points = detections.length === 1 && detections[0].keypoints.slice(0,4).map(k => [k.x*w,k.y*h])
+    const face = landmarks.length === 1 ? landmarks[0] : null
+    const points = face ? [face[33], face[263], face[1], face[13]].map(k => [k.x*w, k.y*h]) : null
     const valid = points && points.every(([x,y]) => x>0 && x<w && y>0 && y<h)
       && points[1][0] - points[0][0] >= 36
     s.transform = valid ? alignment(points, s.transform) : null
-    guide.hidden = !s.transform
-    if (s.transform) {
-      const scale = Math.max(video.clientWidth/w, video.clientHeight/h)
-      guide.style.left = video.clientWidth/2 - (points[3][0]-w/2)*scale + 'px'
-      guide.style.top = video.clientHeight/2 + (points[3][1]-h/2)*scale + 'px'
-      guide.style.width = 1.55*(points[1][0]-points[0][0])*scale + 'px'
+    const measured = face ? mouthShape(face, 0.03) : null
+    // Smooth the contours over time, but only while a single face stays in view.
+    s.shape = measured ? smoothShape(s.shape, measured.shape) : null
+    guide.hidden = !s.transform || !s.shape
+    const vw = video.clientWidth, vh = video.clientHeight
+    if (s.transform && s.shape && vw > 0 && vh > 0) {
+      // The preview is mirrored and uses object-fit: cover, so map each
+      // normalized landmark into the visible part of the frame, flip it to
+      // match the preview, then place it in the 0-100 overlay viewBox.
+      const cover = Math.max(vw/w, vh/h)
+      const spanX = w*cover/vw*100, spanY = h*cover/vh*100
+      const map = k => [
+        Math.round((50 + (.5 - k.x)*spanX)*100)/100,
+        Math.round((50 + (k.y - .5)*spanY)*100)/100
+      ]
+      const ring = loop => loop.map((i, j) => (j ? 'L' : 'M') + map(face[i]).join(' ')).join(' ') + 'Z'
+      $('contour-path').setAttribute('d', ring(upperLoop))
+      $('contour-path-lower').setAttribute('d', ring(lowerLoop))
+      $('contour-path-inner').setAttribute('d', ring(innerUpper) + ' ' + ring(innerLower))
+      $('corner-path').setAttribute('d', cornerLoop.map((i, j) => (j ? 'L' : 'M') + map(face[i]).join(' ')).join(' '))
+      const xs = [], ys = []
+      for (const i of [...upperLoop, ...lowerLoop]) {
+        const [x, y] = map(face[i])
+        xs.push(x*vw/100); ys.push(y*vh/100)
+      }
+      const left = Math.min(...xs), right = Math.max(...xs), top = Math.min(...ys), bottom = Math.max(...ys)
+      guide.style.left = (left + right)/2 + 'px'
+      guide.style.top = (top + bottom)/2 + 'px'
+      guide.style.width = Math.max(1, right - left) + 'px'
+      guide.style.height = Math.max(1, bottom - top) + 'px'
+    } else if (!s.transform || !s.shape) {
+      for (const id of ['contour-path', 'contour-path-lower', 'contour-path-inner', 'corner-path']) $(id).setAttribute('d', '')
     }
     const p = s.phrase
     if (!p) {
-      const message = s.transform ? 'Ready' : detections.length > 1 ? 'One face only' : 'Move closer · Face camera'
+      const message = s.transform && s.shape ? 'Ready'
+        : landmarks.length > 1 ? 'One face only' : 'Move closer · Face camera'
       if (message !== $('status').textContent) {
         status(message)
         onChange()
@@ -143,21 +216,21 @@ function frame(s, source, time, received) {
     $('timing').textContent = (Math.max(0, elapsed)/1000).toFixed(1) + ' / 6.0 s'
     const last = p.frames.at(-1)
     const stalled = received - (last?.received ?? p.started) > 350 || (last && time - last.time > 350)
-    if (detections.length > 1 || stalled) p.lost = true
-    if (!s.transform || p.lost) {
+    if (landmarks.length > 1 || stalled) p.lost = true
+    if (!s.transform || !s.shape || p.lost) {
       status('Tracking lost')
       if (p.lost) finish(s)
       return
     }
     status('Recording')
-    p.frames.push({ time, received, pixels: crop(ctx, source, s.transform) })
+    p.frames.push({ time, received, pixels: crop(ctx, source, s.transform), shape: s.shape ? Float32Array.from(s.shape) : null })
   } catch {
     stop('Face tracking failed. Restart the camera in a supported desktop browser.')
   }
 }
 
 async function enable() {
-  const s = active = { last: -Infinity }
+  const s = active = { last: -Infinity, detectedAt: -Infinity }
   $('enable').hidden = true
   $('stop').hidden = false
   status('Requesting camera…')
@@ -172,23 +245,23 @@ async function enable() {
     stream.getVideoTracks()[0].onended = () => {
       if (active === s) stop('Camera disconnected. Reconnect it and try again.')
     }
-    s.timeout = setTimeout(() => stop('Tracker or camera timed out. Check your connection and retry.'), 45000)
+    s.timeout = setTimeout(() => stop('Tracker or camera timed out. Check your connection and retry.'), 60000)
     await video.play()
     if (active !== s) return
     status('Finding face…')
     $('idle').hidden = true
     const vision = await FilesetResolver.forVisionTasks(location.origin)
     if (active !== s) return
-    const detector = await FaceDetector.createFromOptions(vision, {
-      baseOptions: { modelAssetPath: '/face.tflite' }, minDetectionConfidence: .5
+    const landmarker = await FaceLandmarker.createFromOptions(vision, {
+      baseOptions: { modelAssetPath: '/face_landmarker.task' }, numFaces: 1, runningMode: 'VIDEO'
     })
-    if (active !== s) return detector.close()
-    s.detector = detector
+    if (active !== s) return landmarker.close()
+    s.landmarker = landmarker
     void capture(s)
   } catch (error) {
     if (active !== s) return
     stop(error.name === 'NotAllowedError' ? 'Allow camera access in site settings, then try again.'
-      : s.stream ? 'Unable to start face tracking. Try desktop Chrome.' : 'Check your camera connection and access settings.')
+      : s.stream ? 'Unable to start lip tracking. Try desktop Chrome.' : 'Check your camera connection and access settings.')
   }
 }
 

@@ -1,4 +1,4 @@
-// Only the face tracker is downloaded. Speech weights are trained locally.
+// Only the face landmark model is downloaded. Speech weights are trained locally.
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 
@@ -14,8 +14,8 @@ async function asset(name, sha, url) {
   if (!valid(bytes)) throw Error('Digest mismatch for ' + name)
   await writeFile(path, bytes)
 }
-await asset('face.tflite', 'b4578f35940bf5a1a655214a1cce5cab13eba73c1297cd78e1a04c2380b0152f',
-  'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite')
+await asset('face_landmarker.task', '64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff',
+  'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task')
 for (const file of ['vision_bundle.mjs', 'wasm/vision_wasm_internal.js', 'wasm/vision_wasm_internal.wasm']) {
   await copyFile(local('node_modules/@mediapipe/tasks-vision/' + file), local('dist/' + file.split('/').pop()))
 }
