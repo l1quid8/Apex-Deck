@@ -74,26 +74,45 @@ public enum ActionCheck {
   /// the target can't become the baseline's front app; the rest of the baseline stays after it.
   /// If `prepare` or `act` throws, `recover` gets that front app before the error is rethrown,
   /// so a failed action gets the same guarded front-app restore as a successful one.
+  ///
+  /// `envelope` (ApexDriver Live only) supplies the recent stream frames. When it holds at least one
+  /// frame on the same grid as the baseline, the per-pixel range of those frames replaces the baseline
+  /// pixels plus the 0.12 s ambient probe as the reference, and no probe is taken. If the range says
+  /// too much moves on its own (`Envelope.maxMovingShare`) the pixels are treated as unavailable
+  /// ("couldn't check"). `streamAfter(t)` then yields the newest stream frame captured after clock
+  /// reading `t` (the instant just before the input), so after-samples need no one-shot capture;
+  /// no such frame within the budget means the window did not repaint. With `envelope` nil or
+  /// unusable, everything below behaves exactly as without it.
   public static func run(targetPID: Int32, background: Bool = false, validate: () throws -> Void, focus: () throws -> Void,
     front: (() -> (pid: Int32?, name: String))? = nil,
     prepare: () throws -> Void, observe: () -> ActionView, act: () throws -> Void, wait: (Double) -> Void, now: () -> Double,
-    recover: ((pid: Int32?, name: String)?) -> Void = { _ in }) throws
+    recover: ((pid: Int32?, name: String)?) -> Void = { _ in },
+    envelope: (() -> ChangeEvidence.Envelope?)? = nil,
+    streamAfter: ((Double) -> ChangeEvidence.Frame?)? = nil) throws
     -> (before: ActionView, after: ActionView, strayFront: ActionView?) {
     try validate()
     try focus()
     let original = front?()
     var before: ActionView
     var ambient = [Bool]()
+    var reference: ChangeEvidence.Envelope.Reference?
+    var actStamp = 0.0
     do {
       try prepare()
       before = observe()
       if let original { before.frontPID = original.pid; before.frontName = original.name }
       // Two quiet observations: whatever already moves on its own (caret, spinner, clock) is masked
       // out of the later diff. Skipped when there is no thumbnail to mask.
-      if before.pixels != nil {
+      if let env = envelope?(), let newest = env.frames.last, let ref = env.reference(now: now()),
+        before.pixels.map({ $0.count == ref.pixelCount }) ?? true {
+        // The stream's own recent range is the reference: no second quiet sample.
+        reference = ref
+        before.pixels = ref.tooBusy ? nil : newest.pixels
+      } else if before.pixels != nil {
         wait(0.12)
         if let a = before.pixels, let b = observe().pixels { ambient = ChangeEvidence.ambientMask(a, b) }
       }
+      if reference != nil { actStamp = now() }
       try act()
     } catch {
       // A field click can raise the target and the typing then fail: put the front right,
@@ -104,6 +123,15 @@ public enum ActionCheck {
     let until = now() + 1
     wait(0.25)
     var after = observe()
+    // Envelope mode: the pixels `after` carries are the newest stream frame seen after the input
+    // (the baseline's own newest frame until one arrives, so "no repaint" reads as unchanged).
+    var shown = before.pixels
+    func adopt() {
+      guard reference != nil else { return }
+      if before.pixels == nil { after.pixels = nil }  // too busy to judge
+      else if streamAfter != nil { after.pixels = shown }
+    }
+    adopt()
     func stray(_ view: ActionView) -> Bool { isStray(view, targetPID: targetPID, background: background, before: before) }
     var strayFront = stray(after) ? after : nil
     // Pages and menus can take a moment to react. Accessibility evidence is believed at once; a
@@ -115,6 +143,20 @@ public enum ActionCheck {
     func clock() -> Double { if let stamp { return stamp }; let t = now(); stamp = t; return t }
     func sample() -> Bool? {  // nil: undecided, keep waiting
       if axChanged(before, after) { return true }
+      if let reference {
+        guard before.pixels != nil else { return false }  // too busy to judge: stop waiting
+        if let streamAfter {
+          // A window that has not repainted since the input has nothing new to show: keep waiting
+          // (the budget ends it as "no visible change"). The newest frame is the window's current look.
+          guard let frame = streamAfter(actStamp), frame.time > actStamp else { return nil }
+          shown = frame.pixels
+          adopt()
+        }
+        guard let b = after.pixels else { return false }
+        let hit = reference.differs(b)
+        persistence.add(hit: hit, at: hit ? clock() : 0)
+        return persistence.confirmed ? true : nil
+      }
       guard let a = before.pixels, let b = after.pixels else { return false }  // can't tell: stop waiting
       let hit = ChangeEvidence.pixelsDiffer(a, b, mask: ambient)
       persistence.add(hit: hit, at: hit ? clock() : 0)
@@ -124,6 +166,7 @@ public enum ActionCheck {
     while verdict == nil, clock() < until {
       wait(0.2)
       after = observe()
+      adopt()
       stamp = nil
       if strayFront == nil, stray(after) { strayFront = after }
       verdict = sample()
