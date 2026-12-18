@@ -62,7 +62,13 @@ async function run([name, [file, ...args], ...required]) {
 function seconds(start) { return ((performance.now() - start) / 1000).toFixed(1) + 's' }
 
 async function check() {
-  const results = await Promise.all(suites.map(run))
+  // Keep cold builds from competing with timing-sensitive transport checks.
+  const results = []
+  if (full) {
+    for (const suite of suites) results.push(await run(suite))
+  } else {
+    results.push(...await Promise.all(suites.map(run)))
+  }
   // Keep the opt-in window test separate from other SwiftPM jobs and screen activity.
   if (fixture && results.every(Boolean)) {
     results.push(await run(['Note window', ['computer-helper/fixtures/LiveFixture/scripts/run.sh',

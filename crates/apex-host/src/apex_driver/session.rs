@@ -56,8 +56,17 @@ impl Goal {
         // Pasting the whole example in quotes must never authorize typing
         // the instruction itself. Only unwrap a complete typing command.
         let body = text.trim();
-        let wrapped = body.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-            .or_else(|| body.strip_prefix('“').and_then(|s| s.strip_suffix('”')));
+        let outer = body.strip_suffix('.').unwrap_or(body).trim_end();
+        let wrapped = outer.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+            .or_else(|| outer.strip_prefix('“').and_then(|s| s.strip_suffix('”')));
+        // A trailing clause or missing closing quote is ambiguous. Don't
+        // fall through and turn a quoted instruction into a writable value.
+        if wrapped.is_none() && body.starts_with(['"', '“'])
+            && body.trim_start_matches(['"', '“']).split_whitespace().next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("type"))
+        {
+            return None;
+        }
         let command = wrapped.unwrap_or(body).trim();
         if let Some((verb, rest)) = command.split_once(char::is_whitespace) {
             if verb.eq_ignore_ascii_case("type") {
@@ -294,7 +303,10 @@ mod tests {
         assert_eq!(quoted.handles["v1"], "two words");
         assert_eq!(quoted.text, "Type v1 into the note");
         assert_eq!(quoted.field.as_deref(), Some("note"));
-        for sample in [r#""type test into Note without submitting""#, "“type test into Note without submitting”"] {
+        for sample in [
+            r#""type test into Note without submitting""#, "“type test into Note without submitting”",
+            r#""type test into Note without submitting"."#, "“type test into Note without submitting”.",
+        ] {
             let pasted = Goal::parse(sample).unwrap();
             assert_eq!(pasted.handles["v1"], "test");
             assert_eq!(pasted.field.as_deref(), Some("Note"));
@@ -303,6 +315,8 @@ mod tests {
         assert_eq!(multi.field.as_deref(), Some("First Name"));
         assert_eq!(multi.handles["v1"], "two  words");
         assert!(Goal::parse("“test”").is_none());
+        assert!(Goal::parse("“type test into Note” please").is_none());
+        assert!(Goal::parse("\"type test into Note").is_none());
         assert!(Goal::parse("Type “unfinished into Note").is_none());
         assert_eq!(Goal::parse("select Blue cable").unwrap().text, "select Blue cable");
     }
