@@ -90,13 +90,21 @@ final class LiveFixtureTests: XCTestCase {
         return true
       }
       XCTAssertTrue(enabled)
-      guard child.isRunning, pid(note) == id, same(element(note, kAXWindowAttribute), window),
-            string(note, kAXValueAttribute) == "" else { throw Refusal("wrong_fixture") }
-      XCTAssertEqual(AXUIElementSetAttributeValue(note, kAXValueAttribute as CFString, "test" as CFString), .success)
-      XCTAssertEqual(string(note, kAXValueAttribute), "test")
-      let last = try XCTUnwrap(recorded().last)
-      XCTAssertEqual(last["selected_row"] as? String, "Blue adapter")
-      XCTAssertEqual(last["delayed_count"] as? Int, 0)
+      var previous = ""
+      for sample in ["test", "test", ""] {
+        guard child.isRunning, pid(note) == id, same(element(note, kAXWindowAttribute), window),
+              attr(note, kAXEnabledAttribute) as? Bool == true,
+              string(note, kAXValueAttribute) == previous else { throw Refusal("wrong_fixture") }
+        XCTAssertEqual(AXUIElementSetAttributeValue(note, kAXValueAttribute as CFString, sample as CFString), .success)
+        XCTAssertEqual(string(note, kAXValueAttribute), sample)
+        XCTAssertEqual(try recorded().last?["note"] as? String, sample)
+        previous = sample
+      }
+      let entries = try recorded()
+      XCTAssertEqual(entries.compactMap { $0["event"] as? String }, ["start", "select", "note", "note"])
+      XCTAssertEqual(entries.compactMap { $0["note"] as? String }, ["", "", "test", ""])
+      XCTAssertTrue(entries.dropFirst().allSatisfy { $0["selected_row"] as? String == "Blue adapter" })
+      XCTAssertTrue(entries.allSatisfy { $0["delayed_count"] as? Int == 0 })
       return
     }
     let slider = AXDialElement(ax: try control("AXSlider", "Warmth"))

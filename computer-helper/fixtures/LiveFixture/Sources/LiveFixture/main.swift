@@ -35,6 +35,7 @@ final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NS
   let rowTable = NSTableView()
   let listTable = NSTableView()
   let note = NSTextField()
+  private var noteObservation: NSKeyValueObservation?
   let size = SizeField()
   let slider = NSSlider(value: 0.5, minValue: 0, maxValue: 1, target: nil, action: nil)
   let status = NSTextField(wrappingLabelWithString: "")
@@ -63,7 +64,12 @@ final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NS
   }
 
   func controlTextDidChange(_ n: Notification) {
-    if (n.object as? NSTextField) === note { truth.note = note.stringValue; truth.emit("note") }
+    if (n.object as? NSTextField) === note { noteChanged() }
+  }
+  func noteChanged() {
+    guard truth.note != note.stringValue else { return }
+    truth.note = note.stringValue
+    truth.emit("note")
   }
   func controlTextDidEndEditing(_ n: Notification) {
     if (n.object as? NSTextField) === size { commitSize() }
@@ -143,6 +149,8 @@ final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NS
     label("Note", 580)
     note.frame = NSRect(x: 16, y: 556, width: 300, height: 24)
     note.placeholderString = "Note"; note.setAccessibilityLabel("Note")
+    // Accessibility writes can update the cell without a text-editing notification.
+    noteObservation = note.cell?.observe(\.objectValue) { [weak self] _, _ in self?.noteChanged() }
     note.isEnabled = false; note.delegate = self; v.addSubview(note)
 
     let dis = NSButton(title: "Archive", target: nil, action: nil)
