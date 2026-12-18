@@ -24,12 +24,12 @@ struct IslandView: View {
         }
         .frame(maxWidth: .infinity)
         .frame(height: contentHeight, alignment: .top)
-        .background(Self.ink)
+        .background {
+            IslandSurfaceBackground(finish: controller.finish, layout: layout, shelfOpen: shelfOpen)
+        }
         .clipShape(IslandShape(pill: layout.isPill))
         .overlay {
-            if layout.isPill {
-                RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.2), lineWidth: 0.5)
-            }
+            IslandSurfaceOverlay(finish: controller.finish, layout: layout)
         }
         .preferredColorScheme(.dark)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -42,7 +42,7 @@ struct IslandView: View {
         if controller.model.phase == .typing {
             TextRow(controller: controller)
         } else if shelfOpen, let message = controller.shelf {
-            ShelfRow(message: message, controller: controller)
+            ShelfRow(message: message, controller: controller, finish: controller.finish)
         }
     }
 
@@ -51,14 +51,17 @@ struct IslandView: View {
             if controller.model.showsWings {
                 HStack(spacing: 0) {
                     Button(action: controller.toggleMute) {
-                        Waveform(muted: controller.muted, cloud: controller.model.cloudAudio)
+                        Waveform(muted: controller.muted,
+                                 cloud: controller.model.cloudAudio,
+                                 localColor: controller.finish.localWaveColor,
+                                 cloudColor: controller.finish.cloudWaveColor)
                     }
                     .accessibilityLabel(controller.muted ? "Unmute preview" : "Mute preview")
                     .accessibilityValue(controller.audioLabel)
                     .disabled(controller.busy)
                     if controller.model.cloudAudio {
                         Text("Cloud").font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Self.cloud).fixedSize()
+                            .foregroundStyle(controller.finish.cloudWaveColor).fixedSize()
                     }
                     Button(action: controller.showDetails) {
                         Text(controller.paused ? "Paused" : controller.target)
@@ -91,7 +94,7 @@ struct IslandView: View {
                     .fill(Self.stop)
                     .frame(width: 9, height: 9)
                     .padding(4)
-                    .background(Self.stop.opacity(0.18), in: .circle)
+                    .background(controller.finish.stopBadgeBackground, in: .circle)
             }
             .accessibilityLabel(controller.model.phase == .ended ? "Dismiss" : "Stop")
         }
@@ -106,6 +109,7 @@ struct IslandView: View {
 struct ShelfRow: View {
     let message: ShelfMessage
     var controller: IslandController?
+    var finish: IslandFinish = .black
 
     /// Words with a dial are draggable; every other span stays plain text.
     private var hasDials: Bool {
@@ -155,8 +159,8 @@ struct ShelfRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 18)
         .frame(height: IslandLayout.shelfHeight)
-        .background(IslandView.ink)
-        .overlay(alignment: .top) { Rectangle().fill(.white.opacity(0.08)).frame(height: 1) }
+        .background(finish == .glass ? Color.clear : IslandView.ink)
+        .overlay(alignment: .top) { Rectangle().fill(.white.opacity(finish.shelfDividerOpacity)).frame(height: 1) }
     }
 }
 
@@ -165,13 +169,15 @@ struct ShelfRow: View {
 struct Waveform: View {
     let muted: Bool
     let cloud: Bool
+    var localColor: Color = IslandView.local
+    var cloudColor: Color = IslandView.cloud
     private let heights: [CGFloat] = [5, 11, 16, 8, 13]
 
     var body: some View {
         HStack(spacing: 2.5) {
             ForEach(Array(heights.enumerated()), id: \.offset) { _, height in
                 Capsule()
-                    .fill(muted ? .white.opacity(0.35) : (cloud ? IslandView.cloud : IslandView.local))
+                    .fill(muted ? .white.opacity(0.35) : (cloud ? cloudColor : localColor))
                     .frame(width: 2.5, height: muted ? 3 : height)
             }
         }

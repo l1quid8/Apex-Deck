@@ -561,6 +561,7 @@ mod live {
                     Ok(crate::apex_driver::voice_token::Minted { token: "ek_test_token".into(), expires_at: 1_800_000_000, model: "gpt-4o-transcribe".into() })
                 } else { Err("unavailable") }
             })),
+            saved_agents: Arc::new(Vec::new),
         };
         prep(&preview);
         let core = preview.core.clone();

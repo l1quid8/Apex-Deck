@@ -407,6 +407,33 @@ final class RuntimeSession: @unchecked Sendable {
         var decide = false, supervised = false, voiceLocal = false, voiceCloud = false
     }
 
+    struct DriverSettings: Equatable, Sendable {
+        var profiles: [Profile] = []
+        var capabilities: Capabilities?
+        var agents: [DriverAgent] = []
+        var qualifyTargets: [QualifyTarget] = []
+    }
+
+    /// `profiles` op: qualified model profiles, host capability flags, saved Deck agents, and qualification targets.
+    static func driverSettings(connections: InstalledRuntime.Connections) async throws -> DriverSettings {
+        try await Task.detached(priority: .userInitiated) {
+            let client = RuntimeSession(connections: connections, onLoss: {})
+            let socket = try client.connectService()
+            try socket.sendLine(JSONSerialization.data(withJSONObject: ["version": 1, "op": "profiles"]) + [10])
+            let data = try socket.nextLine(timeout: .seconds(5))
+            return try parseDriverSettings(data)
+        }.value
+    }
+
+    static func parseDriverSettings(_ data: Data) throws -> DriverSettings {
+        DriverSettings(
+            profiles: try parseProfiles(data),
+            capabilities: try parseCapabilities(data),
+            agents: try DriverWireParser.parseAgents(data),
+            qualifyTargets: try DriverWireParser.parseQualifyTargets(data)
+        )
+    }
+
     /// `profiles` op: qualified model profiles and the host's real capability flags, for the menu.
     static func profilesAndCapabilities(connections: InstalledRuntime.Connections) async throws -> ([Profile], Capabilities?) {
         try await Task.detached(priority: .userInitiated) {
@@ -439,10 +466,19 @@ final class RuntimeSession: @unchecked Sendable {
         }.value
     }
 
+    private static let requiredProfilesReplyKeys: Set<String> = ["version", "state", "profiles"]
+    private static let allowedProfilesReplyKeys: Set<String> = [
+        "version", "state", "profiles", "capabilities", "agents", "qualify_targets"
+    ]
+
     static func parseProfiles(_ data: Data) throws -> [Profile] {
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw Failure.invalidReply
+        }
+        let keys = Set(object.keys)
+        guard requiredProfilesReplyKeys.isSubset(of: keys),
+              keys.isSubset(of: allowedProfilesReplyKeys),
               object["version"] as? Int == 1, object["state"] as? String == "profiles",
-              Set(object.keys) == ["version", "state", "profiles"] || Set(object.keys) == ["version", "state", "profiles", "capabilities"],
               let list = object["profiles"] as? [[String: Any]], list.count <= 32 else { throw Failure.invalidReply }
         return try list.map { item in
             guard Set(item.keys) == ["id", "name", "level"],
@@ -451,6 +487,43 @@ final class RuntimeSession: @unchecked Sendable {
                   let level = item["level"] as? String, ["preview", "supervised"].contains(level)
             else { throw Failure.invalidReply }
             return Profile(id: id, name: name, level: level)
+        }
+    }
+
+    private struct QualifyRequest: Encodable {
+        let version: Int
+        let op: String
+        let target: String
+    }
+
+    /// `qualify` op: runs synthetic safety checks for a saved Deck agent or preset model.
+    static func qualify(target: String, connections: InstalledRuntime.Connections) async throws -> QualifyOutcome {
+        guard (1...128).contains(target.count),
+              target.unicodeScalars.count <= 128,
+              !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !target.unicodeScalars.contains(where: { $0.value <= 0x1F || (0x7F...0x9F).contains($0.value) })
+        else { throw Failure.invalidInput }
+        let client = RuntimeSession(connections: connections, onLoss: {})
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) {
+                do {
+                    guard !client.gate.withLock({ client.stopped }) else { throw Failure.cancelled }
+                    let socket = try client.connectService()
+                    try client.gate.withLock {
+                        guard !client.stopped else { throw Failure.cancelled }
+                        client.service = socket
+                    }
+                    let frame = try JSONEncoder().encode(QualifyRequest(version: 1, op: "qualify", target: target)) + [10]
+                    try socket.sendLine(frame)
+                    let data = try socket.nextLine(timeout: .seconds(130))
+                    return try DriverWireParser.parseQualifyOutcome(data)
+                } catch {
+                    if client.gate.withLock({ client.stopped }) { throw Failure.cancelled }
+                    throw error
+                }
+            }.value
+        } onCancel: {
+            client.stop()
         }
     }
 }

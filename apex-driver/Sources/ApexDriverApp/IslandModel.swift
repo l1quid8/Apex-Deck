@@ -134,10 +134,19 @@ struct IslandModel: Sendable {
         return [.consent]
     }
 
+    /// Full-access agents skip the blocking native consent sheet while keeping
+    /// the wire `reserve -> consent -> ready` state machine intact.
+    mutating func autoConsentForFullAccess() -> [IslandEffect] {
+        guard phase == .consent || phase == .reserving else { return [] }
+        phase = .consenting
+        shelf = nil
+        return [.consent]
+    }
+
     mutating func consentAccepted() {
         guard phase == .consenting else { return }
         phase = .ready
-        shelf = ShelfMessage(.status, "Preview only. The microphone is off.")
+        shelf = nil
     }
 
     /// The consent sheet was declined or dismissed.
@@ -171,21 +180,33 @@ struct IslandModel: Sendable {
     mutating func acknowledged(_ effect: IslandEffect) {
         guard isLive else { return }
         switch effect {
-        case .mute, .unmute:
-            muted = effect == .mute
+        case .mute:
+            muted = true
             if phase == .typing { shelf = draftMessage(); return }
             if phase == .reviewing { return }
-        case .pause: phase = .paused
-        case .resume: phase = .ready
+            if phase == .ready || phase == .paused {
+                shelf = ShelfMessage(.status, "Preview muted")
+            }
+        case .unmute:
+            muted = false
+            if phase == .typing { shelf = draftMessage(); return }
+            if phase == .reviewing { return }
+            if phase == .ready {
+                shelf = nil
+            } else if phase == .paused {
+                shelf = ShelfMessage(.status, "Paused")
+            }
+        case .pause:
+            phase = .paused
+            shelf = ShelfMessage(.status, "Paused")
+        case .resume:
+            phase = .ready
+            shelf = nil
         case .text:
             draft = ""
+        case .continueDriving, .reserve, .consent, .stop:
             return
-        case .continueDriving, .reserve, .consent, .stop: return
         }
-        // Driving phases and held own their sentence; only quiet states reword it.
-        guard phase == .ready || phase == .paused else { return }
-        shelf = ShelfMessage(.status, phase == .paused ? "Paused" :
-            (muted ? "Preview muted" : "Preview only. The microphone is off."))
     }
 
     /// Open text entry. Suspends dispatch and takes key focus.

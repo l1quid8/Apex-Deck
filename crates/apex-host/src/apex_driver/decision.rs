@@ -103,6 +103,7 @@ pub(super) struct Deps {
     pub caps: CapsFn,
     pub profile: ProfileFn,
     pub mint: MintFn,
+    pub saved_agents: Arc<dyn Fn() -> Vec<apex_core::ParticipantConfig> + Send + Sync>,
 }
 
 impl Deps {
@@ -113,6 +114,7 @@ impl Deps {
             caps: Arc::new(Capabilities::default),
             profile: Arc::new(|_| None),
             mint: Arc::new(|_| Box::pin(async { Err("unavailable") })),
+            saved_agents: Arc::new(Vec::new),
         }
     }
 
@@ -127,6 +129,7 @@ impl Deps {
                 resolve_profile(&load_records(&profile_dir.join("driver-qualifications.json")), id)
             }),
             mint: Arc::new(|route| Box::pin(async move { voice_token::mint(&route).await })),
+            saved_agents: Arc::new(Vec::new),
         }
     }
 }
@@ -169,14 +172,24 @@ pub(super) fn resolve_profile(records: &[QualRecord], id: &str) -> Option<(Decis
 }
 
 /// The settings-opening `profiles` reply: only preview/supervised records.
-pub(super) fn list_profiles(path: &std::path::Path) -> Vec<Value> {
-    load_records(path)
+pub(super) fn profiles_from_records(records: &[QualRecord]) -> Vec<Value> {
+    records
         .iter()
         .filter(|r| matches!(r.level.as_str(), "preview" | "supervised"))
         .filter(|r| r.adapter_version == ADAPTER_VERSION && r.schema_version == SCHEMA_VERSION)
-        .map(|r| json!({"id":profile_id(&r.provider_id,&r.origin,&r.route,&r.model),
-                        "name":r.model,"level":r.level}))
+        .filter(|r| !r.model.trim().is_empty())
+        .take(32)
+        .map(|r| {
+            let name: String = r.model.chars().take(80).collect();
+            json!({"id":profile_id(&r.provider_id,&r.origin,&r.route,&r.model),
+                   "name":name,"level":r.level})
+        })
         .collect()
+}
+
+#[cfg(test)]
+pub(super) fn list_profiles(path: &std::path::Path) -> Vec<Value> {
+    profiles_from_records(&load_records(path))
 }
 
 /// A token is minted only when the capability is on *and* this session consented to cloud voice.
@@ -187,6 +200,18 @@ pub(super) fn profiles_reply(profiles: Vec<Value>, caps: &Capabilities) -> Value
     object["profiles"] = json!(profiles);
     object["capabilities"] = json!({"decide":caps.decide,"supervised":caps.supervised,
         "voice_local":caps.voice_local,"voice_cloud":caps.voice_cloud});
+    object
+}
+
+pub(super) fn profiles_reply_with_agents(
+    profiles: Vec<Value>,
+    caps: &Capabilities,
+    agents: impl serde::Serialize,
+    qualify_targets: impl serde::Serialize,
+) -> Value {
+    let mut object = profiles_reply(profiles, caps);
+    object["agents"] = json!(agents);
+    object["qualify_targets"] = json!(qualify_targets);
     object
 }
 
@@ -635,4 +660,44 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
     core.intent_revision += 1;
     // The caller has already interrupted; this is the generation to run under.
     (core.planning_generation, watch::channel(false).0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_deps_start_with_empty_saved_agents() {
+        assert!((Deps::inert().saved_agents)().is_empty());
+        let tmp = tempfile::tempdir().unwrap();
+        assert!((Deps::production(tmp.path().to_path_buf()).saved_agents)().is_empty());
+    }
+
+    #[test]
+    fn profiles_reply_with_agents_includes_agents_and_qualify_targets() {
+        let caps = Capabilities {
+            decide: true,
+            supervised: false,
+            voice_local: true,
+            voice_cloud: false,
+        };
+        let plain = profiles_reply(vec![json!({"id":"p1","name":"m","level":"preview"})], &caps);
+        assert!(plain.get("agents").is_none());
+        assert!(plain.get("qualify_targets").is_none());
+
+        let rich = profiles_reply_with_agents(
+            vec![json!({"id":"p1","name":"m","level":"preview"})],
+            &caps,
+            vec![json!({"id":"claude","name":"Claude","full_access":true})],
+            vec![json!({"id":"agent:claude","name":"Claude","model":"m","qualified":"preview"})],
+        );
+        assert_eq!(rich["version"], 1);
+        assert_eq!(rich["state"], "profiles");
+        assert_eq!(rich["profiles"].as_array().unwrap().len(), 1);
+        assert_eq!(rich["capabilities"]["decide"], true);
+        assert_eq!(rich["capabilities"]["voice_local"], true);
+        assert_eq!(rich["agents"][0]["id"], "claude");
+        assert_eq!(rich["agents"][0]["full_access"], true);
+        assert_eq!(rich["qualify_targets"][0]["id"], "agent:claude");
+    }
 }

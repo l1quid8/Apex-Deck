@@ -26,9 +26,14 @@ final class IslandController {
     /// A mirror, never the authority.
     private(set) var capabilities: [String: Bool] = [:]
     private(set) var profiles: [RuntimeSession.Profile] = []
+    private(set) var agents: [DriverAgent] = []
+    private(set) var qualifyTargets: [QualifyTarget] = []
     private(set) var voiceMode: VoiceMode
     private(set) var cloudProvider: CloudProvider
     private(set) var selectedProfile: String?
+    private(set) var selectedAgentID: String?
+    private(set) var finish: IslandFinish
+    private(set) var qualifyingTargetID: String?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private(set) lazy var voice = VoiceCoordinator(
         engine: voiceEngine,
@@ -36,10 +41,26 @@ final class IslandController {
         steer: { [weak self] in self?.model.showSteer($0.words); self?.refresh() },
         stopSession: { [weak self] in self?.stop() })
     @ObservationIgnored var voiceEngine: VoiceEngine?
-    /// Reads the host's model profiles and switches. Injectable so tests need no second socket.
-    @ObservationIgnored lazy var readSettings: () async throws -> ([RuntimeSession.Profile], RuntimeSession.Capabilities?) = {
-        [connections] in try await RuntimeSession.profilesAndCapabilities(connections: connections)
+    /// Legacy settings reader kept optional so existing tests assigning `controller.readSettings` work unchanged.
+    @ObservationIgnored var readSettings: (() async throws -> ([RuntimeSession.Profile], RuntimeSession.Capabilities?))?
+    /// Reads the host's model profiles, capabilities, saved agents and qualification targets. Injectable for tests.
+    @ObservationIgnored lazy var readDriverSettings: () async throws -> RuntimeSession.DriverSettings = {
+        [connections] in try await RuntimeSession.driverSettings(connections: connections)
     }
+    /// Runs an explicit model qualification request against the host. Injectable for tests.
+    @ObservationIgnored lazy var runQualify: (String) async throws -> QualifyOutcome = {
+        [connections] target in try await RuntimeSession.qualify(target: target, connections: connections)
+    }
+
+    var activeAgent: DriverAgent? {
+        AgentSelectionPolicy.activeAgent(
+            in: agents,
+            selectedID: selectedAgentID,
+            selectedProfile: selectedProfile
+        )
+    }
+
+    @ObservationIgnored private var pendingSwitchNotice: String?
 
     init(connections: InstalledRuntime.Connections = .installed, defaults: UserDefaults = .standard) {
         self.connections = connections
@@ -47,6 +68,102 @@ final class IslandController {
         voiceMode = VoiceMode(rawValue: defaults.string(forKey: "driverVoice") ?? "") ?? .off
         cloudProvider = CloudProvider(rawValue: defaults.string(forKey: "driverVoiceProvider") ?? "") ?? .openai
         selectedProfile = defaults.string(forKey: "driverProfile")
+        selectedAgentID = defaults.string(forKey: "driverAgent")
+        finish = IslandFinish(rawValue: defaults.string(forKey: "islandFinish") ?? "") ?? .glass
+    }
+
+    func setFinish(_ next: IslandFinish) {
+        finish = next
+        defaults.set(next.rawValue, forKey: "islandFinish")
+        refresh()
+    }
+
+    func chooseAgent(_ id: String) {
+        guard !id.isEmpty else { return }
+        guard AgentSelectionPolicy.canSwitch(in: model.phase) else {
+            model.showNotice("Pause to switch drivers.")
+            refresh()
+            return
+        }
+        guard let agent = agents.first(where: { $0.id == id }) else { return }
+        guard let pid = agent.profileID else {
+            model.showNotice("\(agent.name) can’t drive (app-based agent).")
+            refresh()
+            return
+        }
+        guard agent.isQualified else {
+            model.showNotice("Test \(agent.name) in Test a model… first.", kind: .status)
+            refresh()
+            return
+        }
+        let wasPaused = model.phase == .paused
+        selectedAgentID = agent.id
+        defaults.set(agent.id, forKey: "driverAgent")
+        selectedProfile = pid
+        defaults.set(pid, forKey: "driverProfile")
+        if wasPaused {
+            stop()
+            pendingSwitchNotice = "Switched to \(agent.name) · goal ended"
+            reveal()
+        } else {
+            refresh()
+        }
+    }
+
+    func qualifyTarget(_ targetID: String) {
+        let trimmed = targetID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, qualifyingTargetID == nil else { return }
+        let priorAgentID = qualifyTargets.first(where: { $0.id == trimmed })?.agentID
+        let prefixAgentID = trimmed.hasPrefix("agent:") ? String(trimmed.dropFirst("agent:".count)) : nil
+        qualifyingTargetID = trimmed
+        refresh()
+        Task {
+            defer {
+                qualifyingTargetID = nil
+                refresh()
+            }
+            do {
+                let outcome = try await runQualify(trimmed)
+                if let settings = try? await fetchDriverSettings() {
+                    adopt(settings)
+                }
+                if outcome.ok {
+                    if outcome.level == "supervised" || outcome.level == "preview" {
+                        if AgentSelectionPolicy.canSwitch(in: model.phase) {
+                            if let pid = outcome.profileID {
+                                chooseProfile(pid)
+                            }
+                            let candidateID = qualifyTargets.first(where: { $0.id == trimmed })?.agentID
+                                ?? priorAgentID
+                                ?? prefixAgentID
+                            if let candidateID,
+                               let agent = agents.first(where: {
+                                   $0.id == candidateID && $0.canDrive && $0.profileID == outcome.profileID
+                               }) {
+                                selectedAgentID = agent.id
+                                defaults.set(agent.id, forKey: "driverAgent")
+                            } else if let pid = outcome.profileID,
+                                      let agent = agents.first(where: { $0.profileID == pid && $0.canDrive }) {
+                                selectedAgentID = agent.id
+                                defaults.set(agent.id, forKey: "driverAgent")
+                            }
+                        }
+                    }
+                    switch outcome.level {
+                    case "supervised":
+                        model.showNotice("Model ready for supervised clicks.", kind: .status)
+                    case "preview":
+                        model.showNotice("Model ready for pointing only.", kind: .status)
+                    default:
+                        model.showNotice("Model didn’t pass the safety check.", kind: .status)
+                    }
+                } else {
+                    model.showNotice("Couldn’t test model. Check API key and Deck.", kind: .warn)
+                }
+            } catch {
+                model.showNotice("Couldn’t test model. Check API key and Deck.", kind: .warn)
+            }
+        }
     }
 
     func chooseVoice(_ mode: VoiceMode, provider: CloudProvider? = nil) {
@@ -74,6 +191,13 @@ final class IslandController {
     func chooseProfile(_ id: String?) {
         selectedProfile = id
         defaults.set(id, forKey: "driverProfile")
+        if let selectedAgentID,
+           let agent = agents.first(where: { $0.id == selectedAgentID }),
+           agent.profileID != id {
+            self.selectedAgentID = nil
+            defaults.removeObject(forKey: "driverAgent")
+        }
+        refresh()
     }
 
     /// Settings-opening `capability` op. The caller has already shown any
@@ -95,21 +219,43 @@ final class IslandController {
 
     func loadProfiles() {
         Task {
-            if let (list, caps) = try? await readSettings() {
-                adopt(list, caps)
+            if let settings = try? await fetchDriverSettings() {
+                adopt(settings)
+                if selectedProfile == nil, let pid = activeAgent?.profileID {
+                    selectedProfile = pid
+                }
             } else {
                 profiles = []
+                agents = []
+                qualifyTargets = []
             }
             refresh()
         }
     }
 
-    private func adopt(_ list: [RuntimeSession.Profile], _ caps: RuntimeSession.Capabilities?) {
-        profiles = list
+    private func fetchDriverSettings() async throws -> RuntimeSession.DriverSettings {
+        if let readSettings {
+            let (list, caps) = try await readSettings()
+            return RuntimeSession.DriverSettings(
+                profiles: list,
+                capabilities: caps,
+                agents: agents,
+                qualifyTargets: qualifyTargets
+            )
+        }
+        return try await readDriverSettings()
+    }
+
+    private func adopt(_ settings: RuntimeSession.DriverSettings) {
+        profiles = settings.profiles
+        agents = settings.agents
+        qualifyTargets = settings.qualifyTargets
         // The host is the authority; the mirror follows what it says.
-        if let caps {
+        if let caps = settings.capabilities {
             capabilities = ["decide": caps.decide, "supervised": caps.supervised,
                             "voice_local": caps.voiceLocal, "voice_cloud": caps.voiceCloud]
+        } else {
+            capabilities = [:]
         }
     }
 
@@ -341,6 +487,7 @@ final class IslandController {
         auxiliaryChain = nil
         lastRects = []
         deferredMute = false
+        pendingSwitchNotice = nil
         work?.cancel()
         work = nil
         lastEscape = nil
@@ -429,18 +576,53 @@ final class IslandController {
                     // The consent words must match what the host will do, so they come from its switches
                     // as they are now, not from a menu that may never have opened since login.
                     do {
-                        let (list, caps) = try await self.readSettings()
+                        let settings = try await self.fetchDriverSettings()
                         guard self.attempt == id else { return }
-                        guard let caps else { throw InstalledRuntime.Failure.invalidReply }
-                        self.adopt(list, caps)
+                        guard settings.capabilities != nil else {
+                            throw InstalledRuntime.Failure.invalidReply
+                        }
+                        self.adopt(settings)
+                        if let selectedID = self.selectedAgentID,
+                           let chosen = self.agents.first(where: { $0.id == selectedID && $0.canDrive }),
+                           let pid = chosen.profileID {
+                            if self.selectedProfile == nil || !self.profiles.contains(where: { $0.id == self.selectedProfile }) {
+                                self.selectedProfile = pid
+                            }
+                        } else if !self.profiles.contains(where: { $0.id == self.selectedProfile }),
+                                  let fallback = self.activeAgent,
+                                  let pid = fallback.profileID {
+                            self.selectedProfile = pid
+                        }
                     } catch {
                         guard self.attempt == id else { return }
                         self.fail(error)
                         return
                     }
-                    if self.attempt == id { self.onNeedsConsent?() }
+                    guard self.attempt == id, self.model.phase == .consent else { return }
+                    let profileConfirmed = self.selectedProfile.map { pid in
+                        self.profiles.contains { $0.id == pid }
+                    } ?? false
+                    if profileConfirmed,
+                       AgentSelectionPolicy.shouldSkipConsent(
+                           selectedAgentID: self.selectedAgentID,
+                           activeAgent: self.activeAgent,
+                           selectedProfile: self.selectedProfile
+                       ) {
+                        self.apply(self.model.autoConsentForFullAccess())
+                    } else {
+                        if let notice = self.pendingSwitchNotice {
+                            self.pendingSwitchNotice = nil
+                            self.model.showNotice(notice, kind: .status)
+                            self.refresh()
+                        }
+                        self.onNeedsConsent?()
+                    }
                 case .consent:
                     self.model.consentAccepted()
+                    if let notice = self.pendingSwitchNotice {
+                        self.pendingSwitchNotice = nil
+                        self.model.showNotice(notice, kind: .status)
+                    }
                     // The host refuses a voice route whose protected switch is off; then voice stays off.
                     let route: VoiceMode = runtime.lastRefusal == nil ? self.voiceMode : .off
                     self.model.setAudio(cloud: route == .cloud)

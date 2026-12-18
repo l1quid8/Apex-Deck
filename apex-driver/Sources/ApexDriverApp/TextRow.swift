@@ -10,7 +10,7 @@ struct TextRow: View {
         HStack(spacing: 8) {
             Text("›")
                 .font(.system(size: 16, weight: .regular))
-                .foregroundStyle(IslandView.local)
+                .foregroundStyle(controller.finish.localWaveColor)
                 .accessibilityHidden(true)
             TextField(controller.muted ? "Mic muted · Type…" : "Type a correction…",
                       text: Binding(get: { controller.draft },
@@ -25,7 +25,7 @@ struct TextRow: View {
             if controller.model.draftTooLong {
                 Text("Shorten to send")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(IslandView.cloud)
+                    .foregroundStyle(controller.finish.cloudWaveColor)
                     .fixedSize()
                     .accessibilityLabel("Instruction too long. Shorten it to send.")
             } else if controller.model.canSubmitDraft {
@@ -43,8 +43,8 @@ struct TextRow: View {
         }
         .padding(.horizontal, 18)
         .frame(height: IslandLayout.shelfHeight)
-        .background(IslandView.ink)
-        .overlay(alignment: .top) { Rectangle().fill(.white.opacity(0.08)).frame(height: 1) }
+        .background(controller.finish == .glass ? Color.clear : IslandView.ink)
+        .overlay(alignment: .top) { Rectangle().fill(.white.opacity(controller.finish.shelfDividerOpacity)).frame(height: 1) }
         .onAppear { focused = true }
         .onChange(of: controller.model.phase) { _, phase in
             focused = phase == .typing
