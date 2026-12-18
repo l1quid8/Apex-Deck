@@ -625,13 +625,22 @@ mod live {
 
     #[tokio::test]
     async fn onset_closes_the_fence_first_and_a_late_confirmation_is_ignored() {
+        check_pending_interrupt("onset", json!({"epoch":1,"utterance":1}), "ready", "listening").await;
+    }
+
+    #[tokio::test]
+    async fn pause_closes_the_fence_first_and_a_late_confirmation_is_ignored() {
+        check_pending_interrupt("pause", json!({}), "paused", "paused").await;
+    }
+
+    async fn check_pending_interrupt(op: &str, params: serde_json::Value, state: &str, phase: &str) {
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
         goal(&mut r.app, "press it").await;
         let confirm = r.app.until(is_confirm).await.pop().unwrap();
         let before = r.methods().len();
-        r.app.send("onset", json!({"epoch":1,"utterance":1})).await;
-        let seen = r.app.until(|v| v["phase"] == "listening").await;
-        assert_eq!(seen[0]["state"], "ready");
+        r.app.send(op, params).await;
+        let seen = r.app.until(|v| v["phase"] == phase).await;
+        assert_eq!(seen[0]["state"], state);
         assert!(seen.iter().any(|v| v["event"] == "confirm_cleared" && v["outcome"] == "invalidated"));
         // The very next thing the helper heard was the closing fence, then cue off.
         sleep(Duration::from_millis(100)).await;
@@ -640,7 +649,7 @@ mod live {
         assert_eq!(log[before].1["open"], false);
         assert!(log.iter().skip(before).any(|(m, p)| m == "driver/cue" && p["pending"] == false));
         drop(log);
-        // A confirmation that arrives after the onset must not dispatch anything.
+        // A confirmation that arrives after the interruption must not dispatch anything.
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
         sleep(Duration::from_millis(200)).await;
         let methods = r.methods();

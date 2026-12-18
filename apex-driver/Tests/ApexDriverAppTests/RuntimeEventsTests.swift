@@ -128,6 +128,37 @@ struct IslandEventModelTests {
         #expect(m.shelf?.words == "Approved once")
     }
 
+    @Test func pauseIsAvailableWhileTheIslandIsWorking() {
+        for phase in [DriverPhase.thinking, .listening, .acting, .held] {
+            var m = live()
+            m.driverPhase(phase)
+            #expect(m.togglePause() == [.pause])
+        }
+    }
+
+    @Test func pausingACueWaitsForAcknowledgementAndIgnoresLateEvents() {
+        var m = live()
+        m.confirmRequested(actionID: action, message: .confirm("Click Apply?"))
+        #expect(m.togglePause() == [.pause])
+        #expect(m.capturesConfirmKeys && m.pendingActionID == action)
+        // The host can acknowledge before confirm_cleared reaches the main actor.
+        m.acknowledged(.pause)
+        #expect(!m.capturesConfirmKeys && m.pendingConfirm == nil && m.pendingActionID == nil)
+        m.confirmCleared(actionID: action, outcome: .invalidated)
+        m.driverPhase(.paused)
+        m.driverPhase(.listening)
+        m.tookOver(.pointer)
+        m.driverPhase(.held)
+        m.driverPhase(.ready)
+        m.confirmRequested(actionID: action, message: .confirm("Click Apply?"))
+        #expect(m.phase == .paused && m.shelf?.words == "Paused")
+        #expect(m.togglePause() == [.resume])
+        m.acknowledged(.resume)
+        #expect(m.phase == .ready && m.shelf == nil && m.pendingActionID == nil)
+        m.driverPhase(.thinking)
+        #expect(m.phase == .thinking)
+    }
+
     @Test func invalidConfirmIsRefused() {
         var m = live()
         m.confirmRequested(actionID: action, message: ShelfMessage(.status, "Hi"))

@@ -519,6 +519,36 @@ struct IslandControllerTests {
         ui.stop()
     }
 
+    @Test func pauseDuringApprovalSendsPauseAndResumeDoesNotReplayTheAction() async throws {
+        let (ui, daemon, _) = try await reserve()
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+
+        let id = String(repeating: "a", count: 32)
+        ui.handle(.confirm(actionID: id, message: .confirm("Type your note?")))
+        ui.togglePause()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "pause")
+        #expect(ui.model.pendingActionID == id && !ui.paused)
+        try daemon.answer("paused")
+        try await waitUntil { ui.paused && !ui.busy }
+        ui.handle(.confirmCleared(actionID: id, outcome: .invalidated))
+        ui.handle(.phase(.paused))
+        ui.handle(.phase(.listening))
+        #expect(ui.paused && ui.model.pendingActionID == nil)
+
+        ui.togglePause()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "resume")
+        try daemon.answer("ready")
+        try await waitUntil { ui.model.phase == .ready && !ui.busy }
+        #expect(ui.shelf == nil && !daemon.server.hasPendingInput())
+        ui.stop()
+    }
+
     @Test func typingMutePauseAndDoubleEscape() async throws {
         let (ui, daemon, helper) = try await reserve()
         func accept(_ op: String, _ state: String, seq: Int) async throws {
