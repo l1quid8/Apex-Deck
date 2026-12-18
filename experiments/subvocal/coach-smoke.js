@@ -71,6 +71,10 @@ try {
       const db = request.result
       const tx = db.transaction('library', 'readwrite')
       tx.objectStore('library').put({revision:0, version:0, models:[], samples:[
+        // The old 300-character cutoff left "private.test@example" in the prompt.
+        {id:'long-1', label:'a'.repeat(120), test:false},
+        {id:'long-2', label:'b'.repeat(120), test:false},
+        {id:'private', label:'private.test@example.invalid', test:false},
         {id:'seed-1', label:'open the menu', test:false},
         {id:'seed-2', label:'close the panel', test:true}
       ]}, 'catalog')
@@ -89,6 +93,18 @@ try {
     'seeded examples should make Adaptive the initial focus')
   assert.match(await page.locator('#coach-score').innerText(), /No trained model yet/)
   assert.equal(await page.locator('#coach-phrases li').count(), 2)
+
+  const adaptivePreview = await page.inputValue('#coach-prompt')
+  await page.click('#coach-deck summary')
+  await page.waitForFunction(() => !document.querySelector('#coach-direct').hidden)
+  await page.fill('#coach-code', CODE)
+  await page.click('#coach-send')
+  await page.waitForFunction(() => document.querySelector('#coach-origin').textContent === 'Agent suggestions')
+  assert.equal(upstreamCalls.length, 1)
+  const adaptiveCall = upstreamCalls.shift()
+  assert.equal(adaptiveCall.body.messages[0].content, adaptivePreview)
+  assert.match(adaptivePreview, /"mode":"adaptive"/)
+  assert.doesNotMatch(JSON.stringify(adaptiveCall), /private\.test/)
 
   await page.click('#coach-modes button[data-focus=foundation]')
   const firstFoundation = await page.locator('#coach-phrases').innerText()

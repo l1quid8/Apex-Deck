@@ -1,4 +1,5 @@
 import { evaluate, minimum, modeNames } from './model.js'
+import { sensitive } from './curriculum.js'
 
 const version = model => Number.isFinite(model.version) ? 'v' + model.version : 'legacy model'
 const available = (row, mode) => mode === 'image' ? !!row.vector
@@ -26,6 +27,8 @@ export function coachReport(state, mode = 'combined') {
   const current = results.at(-1)
   const summary = current ? results.map(r => r.summary).join(' ')
     : 'No trained model yet. Start with at least two phrases.'
+  // Score every take, but screen whole labels before composing bounded notes.
+  // A truncated email or credential may no longer match the prompt filter.
   const focus = new Set(), observations = []
   if (results.length === 2 && tests.length) {
     const old = results[0]
@@ -35,6 +38,7 @@ export function coachReport(state, mode = 'combined') {
       ' ' + change + (delta ? ' than ' : ' as ') + version(old.model) + '.')
     const changes = new Map()
     current.trials.forEach(({expected,actual}, i) => {
+      if (sensitive.test(expected)) return
       const gain = Number(actual === expected) - Number(old.trials[i].actual === expected)
       changes.set(expected,(changes.get(expected) || 0) + gain)
     })
@@ -45,6 +49,7 @@ export function coachReport(state, mode = 'combined') {
 
   const pairs = new Map(), uncertain = new Set()
   for (const {expected,actual} of current?.known ?? []) {
+    if (sensitive.test(expected) || sensitive.test(actual)) continue
     if (!actual) uncertain.add(expected)
     else if (expected !== actual) {
       const key = JSON.stringify([expected,actual])
@@ -60,6 +65,7 @@ export function coachReport(state, mode = 'combined') {
   }
   const counts = new Map()
   for (const row of samples) {
+    if (sensitive.test(row.label)) continue
     const n = counts.get(row.label) ?? 0
     counts.set(row.label,n + Number(!row.test && available(row,mode)))
   }

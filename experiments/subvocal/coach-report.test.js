@@ -82,6 +82,25 @@ test('report output contains no sample/model identifiers and observations stay b
   assert(report.observations.every(text => text.length <= 300))
 })
 
+test('Adaptive filters complete labels before the 300-character observation limit can split an email', () => {
+  const samples = ['a'.repeat(115), 'b'.repeat(115), 'private.test@example.invalid', 'open the menu']
+    .map(label => row(label, false))
+  const report = coachReport({samples})
+  assert.doesNotMatch(report.observations.join(' '), /private\.test/)
+  assert.match(report.observations.join(' '), /open the menu/)
+  assert.doesNotMatch(JSON.stringify(report.focus), /private\.test/)
+})
+
+test('sensitive labels still count toward scores but stay out of changes, confusion and uncertainty', () => {
+  const labels = ['open', 'private.test@example.invalid']
+  const samples = [row('open', true), row(labels[1], true, {vector:Float32Array.of(0, 1)}),
+    row(labels[1], true, {vector:Float32Array.of(1, 1)})]
+  const report = coachReport({samples, models:[model(1, labels), model(2, labels, [[0, 2], [2, 0]])]})
+  assert.match(report.summary, /matched 2\/3.*matched 0\/3.*1 uncertain/)
+  assert.match(report.observations.join(' '), /open -1/)
+  assert.doesNotMatch(JSON.stringify(report), /private\.test/)
+})
+
 test('a repeated confusion leads the next set, ahead of uncertain or incomplete labels', () => {
   const samples = [
     row('open', true, { vector: Float32Array.from([0,1]) }),
