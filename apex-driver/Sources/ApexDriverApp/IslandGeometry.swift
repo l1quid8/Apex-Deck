@@ -1,21 +1,22 @@
 import CoreGraphics
 
 #if DEBUG
-/// A minimized window can resize the Dock while the practice prompt is open.
-/// Before consent there is no goal, approval or bound control to invalidate.
+/// A Dock tile appearing or disappearing changes only the lower work-area inset.
+/// The Island is anchored to the top. No screen coordinates change, and the
+/// practice helper independently revalidates the child window before input.
 struct PracticeDisplay: Equatable {
     let id: UInt32
     let frame: CGRect
     let visible: CGRect
     let scale: CGFloat
 
-    static func canKeepPrompt(_ phase: IslandPhase, from old: [Self], to new: [Self]) -> Bool {
-        guard phase == .reserving || phase == .consent,
-              old.count == new.count, old != new else { return false }
+    static func onlyDockInsetChanged(from old: [Self], to new: [Self]) -> Bool {
+        guard old.count == new.count, old != new else { return false }
         return zip(old, new).allSatisfy { a, b in
             a.id != 0 && a.id == b.id && a.frame == b.frame && a.scale == b.scale &&
             a.visible.minX == b.visible.minX && a.visible.maxX == b.visible.maxX &&
-            a.visible.maxY == b.visible.maxY && !b.visible.isEmpty
+            a.visible.maxY == b.visible.maxY && !a.visible.isEmpty && !b.visible.isEmpty &&
+            a.frame.contains(a.visible) && b.frame.contains(b.visible)
         }
     }
 }

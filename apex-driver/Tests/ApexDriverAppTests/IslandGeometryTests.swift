@@ -5,20 +5,21 @@ import Testing
 /// Geometry is pure, so it can be checked without hardware.
 struct IslandGeometryTests {
     #if DEBUG
-    @Test func dockResizeOnlyPreservesPracticeBeforeConsent() {
+    @Test func dockResizeAloneDoesNotClosePractice() {
         func display(_ bottom: CGFloat, id: UInt32 = 1, scale: CGFloat = 2, top: CGFloat = 849) -> PracticeDisplay {
             PracticeDisplay(id: id, frame: CGRect(x: 0, y: 0, width: 1352, height: 878),
                             visible: CGRect(x: 0, y: bottom, width: 1352, height: top - bottom), scale: scale)
         }
-        let before = [display(83)]
+        let before = [display(81)]
         let after = [display(78)]
-        #expect(PracticeDisplay.canKeepPrompt(.reserving, from: before, to: after))
-        #expect(PracticeDisplay.canKeepPrompt(.consent, from: after, to: before))
-        for phase in [IslandPhase.consenting, .ready, .reviewing, .acting, .paused, .typing] {
-            #expect(!PracticeDisplay.canKeepPrompt(phase, from: before, to: after))
-        }
-        for changed in [[], before, [display(78, id: 2)], [display(78, scale: 1)], [display(78, top: 840)]] {
-            #expect(!PracticeDisplay.canKeepPrompt(.consent, from: before, to: changed))
+        #expect(PracticeDisplay.onlyDockInsetChanged(from: before, to: after))
+        #expect(PracticeDisplay.onlyDockInsetChanged(from: after, to: before))
+        let external = PracticeDisplay(id: 2, frame: CGRect(x: 0, y: 878, width: 1920, height: 1080),
+                                       visible: CGRect(x: 0, y: 878, width: 1920, height: 1050), scale: 1)
+        #expect(PracticeDisplay.onlyDockInsetChanged(from: before + [external], to: after + [external]))
+        #expect(!PracticeDisplay.onlyDockInsetChanged(from: before + [external], to: [external] + after))
+        for changed in [[], before, [display(-1)], [display(849)], [display(78, id: 2)], [display(78, scale: 1)], [display(78, top: 840)]] {
+            #expect(!PracticeDisplay.onlyDockInsetChanged(from: before, to: changed))
         }
     }
     #endif

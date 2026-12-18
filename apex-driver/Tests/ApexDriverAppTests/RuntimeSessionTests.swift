@@ -561,6 +561,59 @@ struct IslandControllerTests {
         ui.stop()
     }
 
+    #if DEBUG
+    @Test func practiceNeedsFocusAndReturnReleaseBeforeSendingOnce() async throws {
+        let (ui, daemon, helper) = try await reserve()
+        defer { ui.stop(); _ = helper }
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        try daemon.answer("ready")
+        try await waitUntil { !ui.busy }
+
+        ui.practiceIsFront = { false }
+        ui.openText()
+        ui.updateDraft("select Blue cable")
+        ui.submitDraft()
+        #expect(ui.draft == "select Blue cable" && !ui.canBecomeKey)
+        #expect(ui.shelf?.kind == .warn && !daemon.server.hasPendingInput())
+
+        ui.practiceIsFront = { true }
+        var held = true
+        ui.practiceReturnDown = { held }
+        ui.openText()
+        ui.submitDraft()
+        try await Task.sleep(for: .milliseconds(75))
+        #expect(ui.canBecomeKey && !daemon.server.hasPendingInput())
+        ui.dismissText()
+        ui.openText()
+        held = false
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(ui.canBecomeKey && !daemon.server.hasPendingInput())
+
+        held = true
+        ui.submitDraft()
+        ui.updateDraft("select Blue adapter")
+        held = false
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(ui.canBecomeKey && !daemon.server.hasPendingInput())
+
+        held = true
+        ui.submitDraft()
+        ui.submitDraft()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(!daemon.server.hasPendingInput())
+        held = false
+        try await waitUntil { daemon.server.hasPendingInput() }
+        let request = try daemon.request()
+        #expect(request["op"] as? String == "text")
+        #expect(request["text"] as? String == "select Blue adapter")
+        try daemon.answer("ready")
+        try await waitUntil { !ui.busy }
+        #expect(ui.draft.isEmpty && !daemon.server.hasPendingInput())
+    }
+    #endif
+
     @Test func typingMutePauseAndDoubleEscape() async throws {
         let (ui, daemon, helper) = try await reserve()
         func accept(_ op: String, _ state: String, seq: Int) async throws {

@@ -90,6 +90,14 @@ final class LiveFixtureTests: XCTestCase {
         return true
       }
       XCTAssertTrue(enabled)
+      // The real driver focuses the empty field before replacing it. A bare
+      // AXValue write skips AppKit's field editor and can hide a focus crash.
+      guard child.isRunning, pid(note) == id, same(element(note, kAXWindowAttribute), window)
+      else { throw Refusal("wrong_fixture") }
+      XCTAssertEqual(AXUIElementSetAttributeValue(note, kAXFocusedAttribute as CFString, kCFBooleanTrue), .success)
+      XCTAssertEqual(string(note, kAXValueAttribute), "")
+      XCTAssertEqual(attr(note, kAXFocusedAttribute) as? Bool, true)
+      XCTAssertEqual(try recorded().compactMap { $0["event"] as? String }, ["start", "select"])
       var previous = ""
       for sample in ["test", "test", ""] {
         guard child.isRunning, pid(note) == id, same(element(note, kAXWindowAttribute), window),

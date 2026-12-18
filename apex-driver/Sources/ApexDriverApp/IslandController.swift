@@ -308,6 +308,16 @@ final class IslandController {
 
     /// A host event (C3). Order is preserved by the main actor hop.
     func handle(_ event: RuntimeEvent) {
+        #if APEX_DRIVER_PRACTICE
+        switch event {
+        case .phase(let phase): NSLog("[Driver Dev] phase %@", String(describing: phase))
+        case .shelf(let message): NSLog("[Driver Dev] shelf %@", String(describing: message.kind))
+        case .confirm: NSLog("[Driver Dev] cue")
+        case .confirmCleared(_, let outcome): NSLog("[Driver Dev] cue %@", String(describing: outcome))
+        case .takeover(let reason): NSLog("[Driver Dev] takeover %@", String(describing: reason))
+        case .ended(let reason): NSLog("[Driver Dev] ended %@", String(describing: reason))
+        }
+        #endif
         let wasTyping = model.canBecomeKey
         switch event {
         case .phase(let phase): model.driverPhase(phase)
@@ -435,9 +445,52 @@ final class IslandController {
         voice.textBegan()
         apply(model.openText())
     }
-    func updateDraft(_ value: String) { model.updateDraft(value) }
+    #if DEBUG
+    // Only the offline runtime sets these. A local plan can arm a cue before
+    // the key-up for the Return that sent the goal. Keep the editor until
+    // release, rather than exempting any input from the helper's takeover rule.
+    @ObservationIgnored var practiceIsFront: (() -> Bool)?
+    @ObservationIgnored var practiceReturnDown: (() -> Bool)?
+    @ObservationIgnored private var pendingSubmit: Task<Void, Never>?
+    #endif
+
+    func updateDraft(_ value: String) {
+        #if DEBUG
+        if draft != value { pendingSubmit?.cancel() }
+        #endif
+        model.updateDraft(value)
+    }
     func submitDraft() {
-        guard !busy else { return }
+        guard !busy, model.canSubmitDraft else { return }
+        #if DEBUG
+        pendingSubmit?.cancel()
+        if let down = practiceReturnDown, down() {
+            pendingSubmit = Task { [weak self] in
+                let deadline = ContinuousClock.now + .seconds(2)
+                while down() {
+                    guard ContinuousClock.now < deadline else { return }
+                    do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
+                }
+                guard !Task.isCancelled else { return }
+                self?.sendDraft()
+            }
+            return
+        }
+        #endif
+        sendDraft()
+    }
+
+    private func sendDraft() {
+        guard !busy, model.canSubmitDraft else { return }
+        #if DEBUG
+        if practiceIsFront?() == false {
+            voice.textEnded()
+            _ = model.dismissText()
+            model.showNotice("Click the practice title bar, then resend.")
+            refresh()
+            return
+        }
+        #endif
         voice.textEnded()
         apply(model.submitDraft())
     }
@@ -561,6 +614,12 @@ final class IslandController {
     }
 
     private func refresh() {
+        #if DEBUG
+        if !model.canBecomeKey {
+            pendingSubmit?.cancel()
+            pendingSubmit = nil
+        }
+        #endif
         retract?.cancel()
         changed?()
         guard let shelf, model.phase == .ready || model.phase == .ended || model.phase == .paused else { return }

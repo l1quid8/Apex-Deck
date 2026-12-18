@@ -121,10 +121,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     public func applicationDidChangeScreenParameters(_ notification: Notification) {
         #if APEX_DRIVER_PRACTICE
         let current = displays()
-        if PracticeDisplay.canKeepPrompt(controller.model.phase, from: practiceDisplays, to: current) {
+        if PracticeDisplay.onlyDockInsetChanged(from: practiceDisplays, to: current) {
             practiceDisplays = current
             return
         }
+        if controller.model.isVisible { NSLog("[Driver Dev] Stopping because the display layout changed") }
         #endif
         if controller.model.isVisible { stop() }
     }

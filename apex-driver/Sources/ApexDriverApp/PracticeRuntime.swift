@@ -2,7 +2,7 @@
 #if !DEBUG
 #error("ApexDriver practice is debug-only")
 #endif
-import Foundation
+import AppKit
 import Darwin
 
 /// One fresh pair of children per reveal. No listener or environment-supplied
@@ -18,6 +18,17 @@ final class PracticeRuntime: @unchecked Sendable {
             activate: { throw InstalledRuntime.Failure.unavailable },
             helper: { try runtime.takeStop() }
         ))
+        // The helper still checks the child PID, executable, window and focus
+        // before dispatch. Avoid offering an approval it cannot deliver.
+        let fixture = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("Practice.app")
+        controller.practiceIsFront = {
+            guard let app = NSWorkspace.shared.frontmostApplication else { return false }
+            return app.bundleIdentifier == "test.apexdriver.practice" && app.bundleURL?.path == fixture.path
+        }
+        controller.practiceReturnDown = {
+            CGEventSource.keyState(.combinedSessionState, key: 36) ||
+                CGEventSource.keyState(.combinedSessionState, key: 76)
+        }
         controller.chooseVoice(.off)
         controller.chooseProfile("practice")
         controller.readSettings = {

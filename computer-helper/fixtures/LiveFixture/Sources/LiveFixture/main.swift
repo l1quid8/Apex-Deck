@@ -67,9 +67,16 @@ final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NS
   func controlTextDidChange(_ n: Notification) {
     if (n.object as? NSTextField) === note { noteChanged() }
   }
+  private var readingNote = false
   func noteChanged() {
-    guard truth.note != note.stringValue else { return }
-    truth.note = note.stringValue
+    // During first focus, NSCell.stringValue can itself set objectValue.
+    // Keep the observer synchronous, but read once per outermost change.
+    guard !readingNote else { return }
+    readingNote = true
+    defer { readingNote = false }
+    let value = note.stringValue
+    guard truth.note != value else { return }
+    truth.note = value
     truth.emit("note")
   }
   func controlTextDidEndEditing(_ n: Notification) {

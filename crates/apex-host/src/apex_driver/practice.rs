@@ -2,7 +2,8 @@
 //! stored profiles, provider credentials, qualification or cloud voice.
 use super::decision::*;
 use super::{read, reserve_helper, run, BufReader, Opening, Preview, UnixStream};
-use std::sync::Arc;
+use apex_core::computer_live::Element;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::watch;
@@ -30,7 +31,7 @@ pub async fn serve_practice(app: UnixStream, helper: UnixStream) {
         return;
     }
     session.deps = Deps {
-        decider: Arc::new(Practice),
+        decider: Arc::new(Practice::default()),
         caps: Arc::new(|| Capabilities {
             decide: true,
             supervised: true,
@@ -54,7 +55,79 @@ pub async fn serve_practice(app: UnixStream, helper: UnixStream) {
     run(app, helper, session).await;
 }
 
-struct Practice;
+// Only the practice planner knows the fixture vocabulary. A repaint alone
+// doesn't prove a row was selected, and a one-digit Apply count change can
+// be too small for the visual threshold. Check the next AX observation.
+#[derive(Default)]
+struct Practice {
+    pending: Mutex<Option<(u64, u64, Expected)>>,
+}
+
+enum Expected {
+    Selected(String),
+    Applied(u32),
+    Scrolled,
+}
+
+fn status(elements: &[Element]) -> Option<&str> {
+    let mut labels = elements
+        .iter()
+        .filter(|e| e.role == "AXStaticText" && e.label == "Status");
+    let value = labels.next()?.value.as_deref()?;
+    labels.next().is_none().then_some(value)
+}
+
+fn count(elements: &[Element]) -> Option<u32> {
+    let last = status(elements)?.rsplit('·').next()?.trim();
+    last.strip_prefix("Applied ")?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+impl Expected {
+    fn for_plan(verb: &Verb, elements: &[Element]) -> Option<Self> {
+        match verb {
+            Verb::Click { target } => {
+                let label = &elements.iter().find(|e| &e.element_ref == target)?.label;
+                match label.as_str() {
+                    "Blue adapter" | "Blue cable" => Some(Self::Selected(label.clone())),
+                    "Apply" => Some(Self::Applied(count(elements)?.checked_add(1)?)),
+                    _ => None,
+                }
+            }
+            Verb::Scroll { .. } => Some(Self::Scrolled),
+            _ => None,
+        }
+    }
+
+    fn seen(&self, elements: &[Element], receipt: &Receipt) -> bool {
+        if receipt.effects != 1
+            || !matches!(
+                receipt.status,
+                ReceiptStatus::Verified
+                    | ReceiptStatus::NoVisibleChange
+                    | ReceiptStatus::NotChecked
+            )
+        {
+            return false;
+        }
+        match self {
+            Self::Selected(name) => {
+                status(elements)
+                    .and_then(|s| s.split_once('·'))
+                    .is_some_and(|(row, _)| row.trim() == name)
+                    && elements
+                        .iter()
+                        .any(|e| e.role == "AXTextField" && e.label == "Note" && e.enabled)
+            }
+            Self::Applied(expected) => count(elements) == Some(*expected),
+            Self::Scrolled => receipt.status == ReceiptStatus::Verified,
+        }
+    }
+}
+
 impl Decider for Practice {
     fn decide<'a>(
         &'a self,
@@ -63,10 +136,28 @@ impl Decider for Practice {
         _: watch::Receiver<bool>,
     ) -> BoxFut<'a, Result<Decision, DecisionError>> {
         Box::pin(async move {
-            let verb = if request.last_receipt.is_some() {
-                Verb::Finish { refs: vec![] }
+            let elements = &request.observation.elements;
+            let mut pending = self.pending.lock().unwrap();
+            let verb = if let Some(receipt) = request.last_receipt {
+                let seen = pending.take().is_some_and(|(rev, view, expected)| {
+                    rev == request.intent_revision
+                        && view == receipt.view
+                        && request.observation.view > view
+                        && expected.seen(elements, &receipt)
+                });
+                // Never retry a side effect, including when evidence is missing.
+                if seen {
+                    Verb::Finish { refs: vec![] }
+                } else {
+                    Verb::Stop {
+                        reason: StopReason::Other,
+                    }
+                }
             } else {
-                plan(&request.goal, &request.observation.elements)
+                let verb = plan(&request.goal, elements);
+                *pending = Expected::for_plan(&verb, elements)
+                    .map(|expected| (request.intent_revision, request.observation.view, expected));
+                verb
             };
             Ok(Decision {
                 proposal: Proposal {
@@ -82,7 +173,7 @@ impl Decider for Practice {
 
 // Keep the vocabulary deliberately small. The normal goal parser has already
 // replaced the literal with v1 and the coordinator still validates the field.
-fn plan(text: &str, elements: &[apex_core::computer_live::Element]) -> Verb {
+fn plan(text: &str, elements: &[Element]) -> Verb {
     let ask = |reason| Verb::Ask {
         reason,
         candidates: vec![],
@@ -145,7 +236,63 @@ fn plan(text: &str, elements: &[apex_core::computer_live::Element]) -> Verb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use apex_core::computer_live::Element;
+    #[test]
+    fn repaint_is_not_a_selection_and_a_small_counter_change_is_visible_in_ax() {
+        let mut elements = vec![
+            Element {
+                element_ref: "e1".into(),
+                label: "Status".into(),
+                role: "AXStaticText".into(),
+                enabled: true,
+                frame: [0; 4],
+                value: Some("Blue adapter  ·  0 characters  ·  Applied 2 times".into()),
+                actions: vec![],
+            },
+            Element {
+                element_ref: "e2".into(),
+                label: "Note".into(),
+                role: "AXTextField".into(),
+                enabled: true,
+                frame: [0; 4],
+                value: None,
+                actions: vec![],
+            },
+            Element {
+                element_ref: "e3".into(),
+                label: "Apply".into(),
+                role: "AXButton".into(),
+                enabled: true,
+                frame: [0; 4],
+                value: None,
+                actions: vec![],
+            },
+        ];
+        let mut receipt = Receipt {
+            action_id: "id".into(),
+            view: 1,
+            status: ReceiptStatus::Verified,
+            effects: 1,
+            detail: "changed".into(),
+            next_view: None,
+        };
+        let row = Expected::Selected("Blue cable".into());
+        let apply = Expected::for_plan(&plan("click Apply", &elements), &elements).unwrap();
+        assert!(!row.seen(&elements, &receipt));
+        assert!(!apply.seen(&elements, &receipt));
+        elements[0].value = Some("Blue cable  ·  0 characters  ·  Applied 3 times".into());
+        assert!(row.seen(&elements, &receipt));
+        elements[1].enabled = false;
+        assert!(!row.seen(&elements, &receipt));
+        receipt.status = ReceiptStatus::NoVisibleChange;
+        assert!(apply.seen(&elements, &receipt));
+        assert!(!Expected::Scrolled.seen(&elements, &receipt));
+        receipt.status = ReceiptStatus::Refused;
+        assert!(!apply.seen(&elements, &receipt));
+        receipt.status = ReceiptStatus::Verified;
+        elements[0].value = None;
+        assert!(!apply.seen(&elements, &receipt));
+    }
+
     #[tokio::test]
     async fn owner_loss_cancels_a_stalled_practice_reservation() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
