@@ -1139,6 +1139,13 @@ html[data-platform="windows"] .titlebar {
   min-width: min(260px, 100% - 48px);
 }
 .bot-row:has(> .bubble.writing) { min-width: min(308px, 100%); }
+/* Reserve room for rotating companion phrases so changing phrase length never shifts the bubble or footer. */
+.bubble.writing:has(.working-line-companion),
+.bot-row > .bubble.writing:has(.working-line-companion) {
+  flex: 1 1 auto;
+  min-width: min(320px, 100% - 48px);
+}
+.bot-row:has(> .bubble.writing .working-line-companion) { min-width: min(368px, 100%); }
 .draft-text {
   color: var(--muted);
 }
@@ -1523,6 +1530,15 @@ html[data-platform="windows"] .titlebar {
   transform-origin: 50% 100%;
   will-change: transform;
 }
+.lc-rotor {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 18px;
+  height: 18px;
+  transform-origin: 50% 50%;
+  will-change: transform;
+}
 .lc-layer {
   position: absolute;
   inset: 0;
@@ -1539,7 +1555,10 @@ html[data-platform="windows"] .titlebar {
 .lc-art .lc-p { fill: var(--lc-ink); }
 .lc-art .lc-s { fill: var(--lc-dim); }
 .lc-phrase {
+  flex: 1 1 0;
+  width: 0;
   min-width: 0;
+  contain: inline-size;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1570,7 +1589,7 @@ html[data-platform="windows"] .titlebar {
   background: color-mix(in srgb, var(--accent) 55%, transparent);
 }
 @media (prefers-reduced-motion: reduce) {
-  .lc-mover { will-change: auto; }
+  .lc-mover, .lc-rotor { will-change: auto; }
 }
 .working-status {
   min-width: 0;

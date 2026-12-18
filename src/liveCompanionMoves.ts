@@ -199,21 +199,21 @@ export const COMPANION_MOVES: readonly CompanionMove[] = [
     ],
   },
   {
-    id: "quarter-turn", tier: "playful", duration: [750, 1000], amplitude: [4, 5], lateral: 0, turns: true,
+    id: "quarter-turn", tier: "playful", duration: [750, 1000], amplitude: [4, 5], lateral: 0, turns: true, transformReady: true,
     poses: (amp, dir) => [
       pose(0),
       pose(0.12, 0.8, 0, 0, 0, 1.11, 0.88),
       pose(0.32, -amp * 0.88, 0, dir * 56, 0, 0.97, 1.04),
-      pose(0.50, -amp, 0, dir * 92, 0, 1, 1),
+      pose(0.52, -amp, 0, dir * 92, 0, 1, 1),
       pose(0.66, -amp * 0.86, 0, dir * 96, 0, 1, 1),
-      pose(0.82, -amp * 0.25, 0, dir * 34, 0, 0.99, 1.01),
-      pose(0.90, 0.55, 0, 0, 0, 1.08, 0.91),
-      pose(0.96, -0.25, 0, 0, 0, 0.99, 1.02),
+      pose(0.81, -amp * 0.25, 0, dir * 34, 0, 0.99, 1.01),
+      pose(0.89, 0.55, 0, 0, 0, 1.08, 0.91),
+      pose(0.95, -0.25, 0, 0, 0, 0.99, 1.02),
       pose(1),
     ],
   },
   {
-    id: "coin-flip", tier: "playful", duration: [800, 1100], amplitude: [4, 5], lateral: 0, turns: true,
+    id: "coin-flip", tier: "playful", duration: [800, 1100], amplitude: [4, 5], lateral: 0, turns: true, transformReady: true,
     poses: (amp, dir) => [
       pose(0, 0, 0, 0, 0, 1, 1),
       pose(0.12, 0.8, 0, 0, 0, 1.11, 0.89),
@@ -298,15 +298,33 @@ export function companionMove(id: string): CompanionMove | undefined {
 export const RELAXED_MOVES: readonly CompanionMove[] = COMPANION_MOVES.filter((move) => move.tier === "relaxed");
 export const TRANSFORM_MOVES: readonly CompanionMove[] = COMPANION_MOVES.filter((move) => move.transformReady === true);
 
-/** Convert authored poses into linear WAAPI keyframes on the shared moving container. */
-export function buildCompanionFrames(poses: readonly CompanionPose[]): Keyframe[] {
+export interface CompanionFrames {
+  /** Translation + bottom-origin squash/stretch keyframes for `.lc-mover` (`transform-origin: 50% 100%`). */
+  body: Keyframe[];
+  /** Center-origin Z-rotation and Y-axis coin-flip keyframes for `.lc-rotor` (`transform-origin: 50% 50%`). */
+  spin: Keyframe[];
+}
+
+/**
+ * Convert authored poses into separated linear WAAPI keyframes:
+ * - `body` moves and squashes/stretches `.lc-mover` around its bottom edge (`50% 100%`).
+ * - `spin` rotates `.lc-rotor` around its geometric center (`50% 50%`), so a 180° peak
+ *   spin stays at `-amp` instead of swinging downward around the feet.
+ */
+export function buildCompanionFrames(poses: readonly CompanionPose[]): CompanionFrames {
   const uses3D = poses.some((pose) => pose.ry !== 0);
-  return poses.map((pose) => {
-    const base = `translate3d(${pose.x.toFixed(2)}px, ${pose.y.toFixed(2)}px, 0) rotate(${pose.rot.toFixed(2)}deg)`;
-    return {
+  const body: Keyframe[] = [];
+  const spin: Keyframe[] = [];
+  for (const pose of poses) {
+    body.push({
       offset: pose.offset,
-      transform: uses3D ? `perspective(120px) ${base} rotateY(${pose.ry.toFixed(2)}deg)` : base,
-      scale: `${pose.sx.toFixed(3)} ${pose.sy.toFixed(3)}`,
-    };
-  });
+      transform: `translate3d(${pose.x.toFixed(2)}px, ${pose.y.toFixed(2)}px, 0) scale(${pose.sx.toFixed(3)}, ${pose.sy.toFixed(3)})`,
+    });
+    const rot = `rotate(${pose.rot.toFixed(2)}deg)`;
+    spin.push({
+      offset: pose.offset,
+      transform: uses3D ? `perspective(120px) ${rot} rotateY(${pose.ry.toFixed(2)}deg)` : rot,
+    });
+  }
+  return { body, spin };
 }

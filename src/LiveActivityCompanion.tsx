@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { buildMorphPlan, companionShapeMarkup } from "./liveCompanionShapes.ts";
-import { CompanionDirector, seededRng, type Play } from "./liveCompanionEngine.ts";
+import {
+  CompanionDirector,
+  createCompanionRng,
+  planNextCompanionStep,
+  type Play,
+} from "./liveCompanionEngine.ts";
 import { buildCompanionFrames } from "./liveCompanionMoves.ts";
 
 /**
@@ -48,6 +53,7 @@ export function LiveActivityCompanion({ mode, status }: Props) {
   const [reduced, setReduced] = useState(() => motionQuery()?.matches === true);
 
   const moverRef = useRef<HTMLSpanElement | null>(null);
+  const rotorRef = useRef<HTMLSpanElement | null>(null);
   const layerARef = useRef<HTMLSpanElement | null>(null);
   const layerBRef = useRef<HTMLSpanElement | null>(null);
   const morphRef = useRef<HTMLSpanElement | null>(null);
@@ -69,12 +75,13 @@ export function LiveActivityCompanion({ mode, status }: Props) {
 
   useEffect(() => {
     const mover = moverRef.current;
+    const rotor = rotorRef.current;
     const layerA = layerARef.current;
     const layerB = layerBRef.current;
     const morph = morphRef.current;
-    if (!mover || !layerA || !layerB || !morph) return;
+    if (!mover || !rotor || !layerA || !layerB || !morph) return;
 
-    const director = directorRef.current ?? new CompanionDirector(seededRng((Date.now() ^ 0x9e3779b9) >>> 0));
+    const director = directorRef.current ?? new CompanionDirector(createCompanionRng());
     directorRef.current = director;
 
     const layerOf = (which: "a" | "b") => (which === "a" ? layerA : layerB);
@@ -96,6 +103,7 @@ export function LiveActivityCompanion({ mode, status }: Props) {
 
     const resetVisuals = () => {
       cancelElementAnimations(mover);
+      cancelElementAnimations(rotor);
       cancelElementAnimations(layerA);
       cancelElementAnimations(layerB);
       cancelElementAnimations(morph);
@@ -113,8 +121,8 @@ export function LiveActivityCompanion({ mode, status }: Props) {
         cancelElementAnimations(phraseNode);
         phraseNode.style.opacity = "1";
       }
-      mover.style.transform = "translate3d(0, 0, 0) rotate(0deg)";
-      mover.style.scale = "1 1";
+      mover.style.transform = "translate3d(0, 0, 0) scale(1, 1)";
+      rotor.style.transform = "rotate(0deg)";
       mover.removeAttribute("data-transforming");
     };
 
@@ -123,20 +131,18 @@ export function LiveActivityCompanion({ mode, status }: Props) {
 
     let epoch = 0;
     let moveTimer = 0;
-    let transformTimer = 0;
     let phraseSwapTimer = 0;
     let phraseCleanTimer = 0;
-    let animation: Animation | null = null;
-    let transformDue = false;
+    let activeAnimations: Animation[] = [];
+    let lastLandingAt = 0;
+    let targetLandingAt = 0;
     let stopped = false;
 
     const clearAllTimers = () => {
       window.clearTimeout(moveTimer);
-      window.clearTimeout(transformTimer);
       window.clearTimeout(phraseSwapTimer);
       window.clearTimeout(phraseCleanTimer);
       moveTimer = 0;
-      transformTimer = 0;
       phraseSwapTimer = 0;
       phraseCleanTimer = 0;
     };
@@ -144,9 +150,8 @@ export function LiveActivityCompanion({ mode, status }: Props) {
     const cancelActive = () => {
       epoch++;
       clearAllTimers();
-      animation?.cancel();
-      animation = null;
-      transformDue = false;
+      for (const anim of activeAnimations) anim.cancel();
+      activeAnimations = [];
       resetVisuals();
     };
 
@@ -265,51 +270,57 @@ export function LiveActivityCompanion({ mode, status }: Props) {
     };
 
     const run = (action: Play, onDone: () => void) => {
-      animation = mover.animate(buildCompanionFrames(action.move.poses(action.amplitude, action.dir, action.lateral)), {
+      const frames = buildCompanionFrames(action.move.poses(action.amplitude, action.dir, action.lateral));
+      const timing: KeyframeAnimationOptions = {
         duration: action.duration,
         easing: "linear",
         fill: "none",
-      });
-      animation.onfinish = () => {
-        animation = null;
+      };
+      const bodyAnim = mover.animate(frames.body, timing);
+      const spinAnim = rotor.animate(frames.spin, timing);
+      activeAnimations = [bodyAnim, spinAnim];
+      bodyAnim.onfinish = () => {
+        activeAnimations = [];
         onDone();
       };
     };
 
-    const finishMove = (mine: number) => {
-      if (mine !== epoch || stopped) return;
-      mover.style.transform = "translate3d(0, 0, 0) rotate(0deg)";
-      mover.style.scale = "1 1";
-      if (transformDue && mode === "full") {
-        transformDue = false;
-        transform(mine);
+    const scheduleNext = (mine: number, immediate = false) => {
+      if (mine !== epoch || stopped || document.hidden) return;
+      if (mode !== "full") {
+        const rest = immediate ? 0 : director.nextRest();
+        const launch = () => {
+          if (mine !== epoch || stopped || document.hidden) return;
+          run(director.nextPlay(true), () => finishMove(mine));
+        };
+        if (rest === 0) launch();
+        else moveTimer = window.setTimeout(launch, rest);
         return;
       }
-      moveTimer = window.setTimeout(() => step(mine), director.nextRest());
-    };
 
-    const step = (mine: number) => {
-      if (mine !== epoch || stopped) return;
-      run(director.nextPlay(mode !== "full"), () => finishMove(mine));
-    };
-
-    const armTransform = (mine: number) => {
-      transformTimer = window.setTimeout(() => {
-        if (mine !== epoch || stopped) return;
-        transformDue = true;
-        // Never interrupt an active move; launch right away only if currently resting.
-        if (!animation) {
-          window.clearTimeout(moveTimer);
-          moveTimer = 0;
-          transformDue = false;
-          transform(mine);
+      const plan = planNextCompanionStep(director, performance.now(), lastLandingAt, targetLandingAt, immediate);
+      const launch = () => {
+        if (mine !== epoch || stopped || document.hidden) return;
+        if (plan.kind === "transform") {
+          transform(mine, plan.play, plan.landOffset);
+        } else {
+          run(plan.play, () => finishMove(mine));
         }
-      }, director.nextTransformDelay());
+      };
+      if (plan.restMs === 0) launch();
+      else moveTimer = window.setTimeout(launch, plan.restMs);
     };
 
-    const transform = (mine: number) => {
-      if (mine !== epoch || stopped) return;
-      const action = director.nextTransformPlay();
+    const finishMove = (mine: number) => {
+      if (mine !== epoch || stopped || document.hidden) return;
+      mover.style.transform = "translate3d(0, 0, 0) scale(1, 1)";
+      rotor.style.transform = "rotate(0deg)";
+      scheduleNext(mine, false);
+    };
+
+    const transform = (mine: number, action: Play, landOffset: number) => {
+      if (mine !== epoch || stopped || document.hidden) return;
+      const launchAt = performance.now();
       const prevShape = shapeIdRef.current;
       const nextShape = director.nextShape();
       const nextPhrase = director.nextPhrase();
@@ -324,6 +335,11 @@ export function LiveActivityCompanion({ mode, status }: Props) {
       mover.setAttribute("data-transforming", "true");
 
       const duration = action.duration;
+      // Anchor the next deadline directly to this landing so successive phrase
+      // intervals stay strictly inside 5–8 seconds.
+      lastLandingAt = launchAt + landOffset;
+      targetLandingAt = lastLandingAt + director.nextTransformDelay();
+
       // One shared linear timeline:
       // 12% anticipation -> 40% start pixel morph -> 52% apex & midpoint
       // -> 64% new shape formed -> 89% landing & phrase crossfade -> 100% rest.
@@ -347,7 +363,7 @@ export function LiveActivityCompanion({ mode, status }: Props) {
         { duration, easing: "linear", fill: "forwards" },
       );
 
-      scheduleLandingPhrase(mine, nextPhrase, Math.round(duration * 0.89));
+      scheduleLandingPhrase(mine, nextPhrase, landOffset);
 
       run(action, () => {
         if (mine !== epoch || stopped) return;
@@ -364,17 +380,18 @@ export function LiveActivityCompanion({ mode, status }: Props) {
         shapeIdRef.current = nextShape;
         mover.removeAttribute("data-transforming");
         setShape(nextShape);
-        if (mode === "full") armTransform(mine);
         finishMove(mine);
       });
     };
 
     const startLoop = () => {
-      if (stopped) return;
+      if (stopped || document.hidden) return;
       cancelActive();
       const mine = epoch;
-      if (mode === "full") armTransform(mine);
-      step(mine);
+      const now = performance.now();
+      lastLandingAt = now;
+      targetLandingAt = now + director.nextTransformDelay();
+      scheduleNext(mine, true);
     };
 
     const onVisibility = () => {
@@ -383,9 +400,7 @@ export function LiveActivityCompanion({ mode, status }: Props) {
     };
     document.addEventListener("visibilitychange", onVisibility);
 
-    // Start on mount even in offscreen test windows (where document.hidden can be
-    // true initially), while still honoring real visibilitychange suspend/resume.
-    startLoop();
+    if (!document.hidden) startLoop();
 
     return () => {
       stopped = true;
@@ -401,9 +416,11 @@ export function LiveActivityCompanion({ mode, status }: Props) {
     <span className="lc" data-mode={mode} data-shape={shape}>
       <span className="lc-slot" aria-hidden="true">
         <span className="lc-mover" ref={moverRef}>
-          <span className="lc-layer" ref={layerARef} />
-          <span className="lc-layer" ref={layerBRef} />
-          <span className="lc-layer lc-morph" ref={morphRef} />
+          <span className="lc-rotor" ref={rotorRef}>
+            <span className="lc-layer" ref={layerARef} />
+            <span className="lc-layer" ref={layerBRef} />
+            <span className="lc-layer lc-morph" ref={morphRef} />
+          </span>
         </span>
       </span>
       <span className="lc-phrase" ref={phraseRef} aria-hidden={novelty ? "true" : undefined}>{text}</span>

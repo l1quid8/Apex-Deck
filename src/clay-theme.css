@@ -471,6 +471,8 @@
 /* No avatar gutter here, so a reply being written keeps its 260px floor
    wherever the thread itself is that wide. */
 :root[data-deck-theme="clay"] .bot-row > .bubble.writing { min-width: min(260px, 100%); }
+:root[data-deck-theme="clay"] .bot-row:has(> .bubble.writing .working-line-companion) { min-width: min(320px, 100%); }
+:root[data-deck-theme="clay"] .bot-row > .bubble.writing:has(.working-line-companion) { min-width: min(320px, 100%); }
 :root[data-deck-theme="clay"] .bot-row > .identicon {
   position: absolute;
   left: 0;

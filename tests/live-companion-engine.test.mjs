@@ -12,10 +12,13 @@ import { COMPANION_MOVES, TRANSFORM_MOVES, buildCompanionFrames } from '../src/l
 import {
   COMPANION_PHRASES,
   CompanionDirector,
+  LANDING_OFFSET_RATIO,
   MAX_LATERAL,
   PHRASE_MEMORY,
   TRANSFORM_MAX_MS,
   TRANSFORM_MIN_MS,
+  createCompanionRng,
+  planNextCompanionStep,
   seededRng,
 } from '../src/liveCompanionEngine.ts';
 import { companionModeFor, companionStatusFor } from '../src/liveCompanionState.ts';
@@ -158,8 +161,29 @@ test('coin flip performs a true Y-axis 360° flip with consistent 3D WAAPI trans
   assert.ok(ccw.every((p, i) => Math.abs(p.ry + cw[i].ry) < EPS), 'coin flip mirrors direction');
 
   const keyframes = buildCompanionFrames(cw);
-  assert.ok(keyframes.every((kf) => String(kf.transform).includes('perspective(120px)') && String(kf.transform).includes('rotateY(')),
-    'every keyframe uses identical 3D transform function list so Chromium interpolates rotateY smoothly');
+  assert.ok(keyframes.body.every((kf) => String(kf.transform).includes('translate3d(') && String(kf.transform).includes('scale(') && !String(kf.transform).includes('rotate')),
+    'body keyframes carry only translation and bottom-origin squash/stretch');
+  assert.ok(keyframes.spin.every((kf) => String(kf.transform).includes('perspective(120px)') && String(kf.transform).includes('rotateY(') && !String(kf.transform).includes('translate')),
+    'every spin keyframe uses identical 3D transform function list on the center-origin rotor');
+});
+
+test('simultaneous companions get independent per-instance randomness', () => {
+  const realNow = Date.now;
+  Date.now = () => 1_777_777_777_000; // Freeze wall-clock to the exact same millisecond.
+  try {
+    const signatures = new Set();
+    for (let i = 0; i < 20; i++) {
+      const draw = new CompanionDirector(createCompanionRng());
+      const firstShape = draw.nextShape();
+      const firstPhrase = draw.nextPhrase();
+      const firstPlay = draw.nextPlay();
+      const secondPlay = draw.nextPlay();
+      signatures.add(`${firstShape}|${firstPhrase}|${firstPlay.move.id}:${firstPlay.duration}|${secondPlay.move.id}:${secondPlay.duration}`);
+    }
+    assert.equal(signatures.size, 20, 'all 20 simultaneously mounted companions receive independent sequences');
+  } finally {
+    Date.now = realNow;
+  }
 });
 
 test('shape bag exhausts all 12 without boundary repeats and without Apex bias', () => {
@@ -256,54 +280,72 @@ test('rests follow 35/45/20 distribution with zero consecutive long rests', () =
   assert.ok(Math.abs(long / 4000 - 0.20) < 0.06, `long ~20% (${long})`);
 });
 
-test('honest two-minute simulation rotates shapes and phrases on the real 5–8s cadence without interrupting moves', () => {
-  const draw = director(2026);
-  let now = 0;
-  let nextTransformAt = draw.nextTransformDelay();
-  assert.ok(nextTransformAt >= TRANSFORM_MIN_MS && nextTransformAt <= TRANSFORM_MAX_MS);
+test('1,000 two-minute landing-deadline simulations produce zero consecutive surprises and strict 5–8s phrase intervals', () => {
+  let maxInterval = 0;
+  let minInterval = Infinity;
+  let totalLandings = 0;
+  let totalMoves = 0;
+  let consecutiveSurprises = 0;
 
-  const shapes = [draw.nextShape()];
-  const phrases = [draw.nextPhrase()];
-  const transformTimes = [];
-  let lastMoveId = null;
+  for (let seed = 1; seed <= 1000; seed++) {
+    const draw = director(seed * 7919 + 17);
+    let now = 0;
+    let lastLandingAt = 0;
+    let targetLandingAt = draw.nextTransformDelay();
+    let immediate = true;
+    let prevTier = null;
+    let prevMoveId = null;
 
-  while (now < 120_000) {
-    if (now >= nextTransformAt) {
-      const tPlay = draw.nextTransformPlay();
-      assert.notEqual(tPlay.move.id, lastMoveId, 'transform jump does not repeat previous move');
-      assert.equal(tPlay.move.transformReady, true);
-      transformTimes.push(now);
-      now += tPlay.duration;
-      shapes.push(draw.nextShape());
-      phrases.push(draw.nextPhrase());
-      lastMoveId = tPlay.move.id;
-      const delay = draw.nextTransformDelay();
-      assert.ok(delay >= TRANSFORM_MIN_MS && delay <= TRANSFORM_MAX_MS);
-      nextTransformAt = now + delay;
-      now += draw.nextRest();
-      continue;
+    const shapes = [draw.nextShape()];
+    const phrases = [draw.nextPhrase()];
+
+    while (now < 120_000) {
+      const plan = planNextCompanionStep(draw, now, lastLandingAt, targetLandingAt, immediate);
+      immediate = false;
+      now += plan.restMs;
+
+      assert.notEqual(plan.play.move.id, prevMoveId, `seed ${seed}: never repeat previous move (${plan.play.move.id})`);
+      if (plan.play.move.tier === 'surprise' && prevTier === 'surprise') {
+        consecutiveSurprises++;
+      }
+      assert.ok(plan.play.duration >= plan.play.move.duration[0] && plan.play.duration <= plan.play.move.duration[1],
+        `seed ${seed}: ${plan.play.move.id} duration ${plan.play.duration} inside authored bounds`);
+
+      if (plan.kind === 'transform') {
+        assert.equal(plan.play.move.transformReady, true);
+        const landAt = now + plan.landOffset;
+        const interval = landAt - lastLandingAt;
+        assert.ok(interval >= TRANSFORM_MIN_MS && interval <= TRANSFORM_MAX_MS,
+          `seed ${seed}: landing interval ${interval}ms must stay within [${TRANSFORM_MIN_MS}, ${TRANSFORM_MAX_MS}]ms`);
+        if (interval > maxInterval) maxInterval = interval;
+        if (interval < minInterval) minInterval = interval;
+        totalLandings++;
+        lastLandingAt = landAt;
+        targetLandingAt = lastLandingAt + draw.nextTransformDelay();
+        shapes.push(draw.nextShape());
+        phrases.push(draw.nextPhrase());
+      }
+
+      now += plan.play.duration;
+      prevMoveId = plan.play.move.id;
+      prevTier = plan.play.move.tier;
+      totalMoves++;
     }
 
-    const play = draw.nextPlay();
-    assert.notEqual(play.move.id, lastMoveId);
-    lastMoveId = play.move.id;
-    // Current move always finishes cleanly before a due transformation starts.
-    now += play.duration;
-    if (now >= nextTransformAt) continue;
-    const rest = draw.nextRest();
-    if (now + rest >= nextTransformAt) {
-      now = nextTransformAt;
-    } else {
-      now += rest;
+    if (seed <= 25) {
+      assert.ok(shapes.length >= 15, `seed ${seed}: >= 15 shapes in 2 min (got ${shapes.length})`);
+      assert.equal(new Set(shapes.slice(0, 12)).size, 12, `seed ${seed}: first 12 shapes exhaust the full library`);
+      for (let i = 1; i < shapes.length; i++) assert.notEqual(shapes[i], shapes[i - 1], 'no consecutive duplicate shapes');
+      for (let i = PHRASE_MEMORY; i < phrases.length; i++) {
+        assert.ok(!phrases.slice(i - PHRASE_MEMORY, i).includes(phrases[i]), 'no phrase repeat inside last 8');
+      }
     }
   }
 
-  assert.ok(transformTimes.length >= 13, `expected >= 13 automatic transforms in 2 min (got ${transformTimes.length})`);
-  assert.equal(new Set(shapes.slice(0, 12)).size, 12, 'first 12 shapes exhaust the full library');
-  for (let i = 1; i < shapes.length; i++) assert.notEqual(shapes[i], shapes[i - 1], 'never consecutive duplicate shapes');
-  for (let i = PHRASE_MEMORY; i < phrases.length; i++) {
-    assert.ok(!phrases.slice(i - PHRASE_MEMORY, i).includes(phrases[i]), 'never repeat a phrase within last 8');
-  }
+  assert.equal(consecutiveSurprises, 0, `expected 0 consecutive surprise moves across 1,000 runs (got ${consecutiveSurprises})`);
+  assert.ok(totalLandings >= 15_000 && totalMoves >= 50_000, `tested ${totalLandings} landings and ${totalMoves} moves`);
+  assert.ok(minInterval >= TRANSFORM_MIN_MS && maxInterval <= TRANSFORM_MAX_MS,
+    `intervals stayed in [${minInterval}ms, ${maxInterval}ms]`);
 });
 
 test('state precedence and truthful labels never shadow Waiting, Quiet, Writing, or Planning', () => {
@@ -327,14 +369,18 @@ test('state precedence and truthful labels never shadow Waiting, Quiet, Writing,
   assert.equal(companionModeFor(base), 'full');
 });
 
-test('component uses one shared container, linear WAAPI timing, and honors reduced motion and visibility', async () => {
+test('component separates bottom-origin mover from center-origin rotor, uses linear WAAPI timing, and guards document.hidden', async () => {
   const source = await readFile(new URL('../src/LiveActivityCompanion.tsx', import.meta.url), 'utf8');
-  assert.match(source, /className="lc-mover"[\s\S]{0,400}className="lc-layer lc-morph"/);
+  const css = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
+  assert.match(source, /className="lc-mover"[\s\S]{0,120}className="lc-rotor"[\s\S]{0,300}className="lc-layer lc-morph"/);
   assert.match(source, /easing: "linear"/);
   assert.doesNotMatch(source, /cubic-bezier/);
   assert.match(source, /offset: 0\.4/);
   assert.match(source, /offset: 0\.64/);
-  assert.match(source, /duration \* 0\.89/);
+  assert.equal(LANDING_OFFSET_RATIO, 0.89);
   assert.match(source, /prefers-reduced-motion: reduce/);
   assert.match(source, /visibilitychange/);
+  assert.match(source, /if \(!document\.hidden\) startLoop\(\)/);
+  assert.match(css, /\.lc-mover\s*\{[^}]*transform-origin:\s*50% 100%/);
+  assert.match(css, /\.lc-rotor\s*\{[^}]*transform-origin:\s*50% 50%/);
 });

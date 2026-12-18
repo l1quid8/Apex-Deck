@@ -8,24 +8,30 @@ import { createServer } from 'vite';
 import { runElectronScenario } from './helpers/electron-test.mjs';
 
 /**
- * Full Chromium DOM verification of the desktop live activity companion:
+ * Full Chromium DOM verification of the desktop live activity companion inside
+ * the real `.transcript > .bot-row > .identicon + .bubble.bot.writing` markup:
+ * - Rendered artwork coordinates on the 770ms reference spin jump (12% squash, 52% peak -4.5px UP, 89% landing)
  * - Growing 22/44/66/88px live activity window compatibility + quiet static dot
- * - Fixed 32px companion footer, 0px layout shift across phrases/modes/narrow widths (430px & 360px)
- * - Shared moving container for static + pixel-morph layers, airborne 40%-64% rearrangement with no empty frame
- * - Phrase opacity stays 1 during flight and changes right on the 89% landing frame
- * - Transitioning to "Waiting for you" MID-TRANSFORMATION cancels everything with zero stale overwrite
- * - Gentle mode ("Writing"), live prefers-reduced-motion toggle, light/dark themes, visibilitychange pause/resume
- * - Two uninterrupted minutes of automatic shape + phrase rotation
+ * - Zero horizontal/vertical shift of `.bot-row`, `.bubble`, timer, and Stop across shortest/longest phrases at 430px, 360px, and 900px
+ * - Simultaneous companions get independent shapes, phrases, and move schedules
+ * - Shared moving + rotating containers, airborne 40%–64% pixel morph, opaque flight phrase, 89% landing swap
+ * - Mid-transformation transition to "Waiting for you" cancels immediately with zero stale overwrite
+ * - Switching to "Writing" (or mounting) while `document.hidden === true` never starts animation until visible
+ * - Two uninterrupted minutes of automatic operation with strict 5–8s phrase intervals and full 12-shape bag exhaustion
  */
-test('live activity companion: full Chromium physics, midair morph, narrow layout, mid-transform Waiting, and 2-minute run', { timeout: 260000 }, async () => {
+test('live activity companion: full Chromium physics, real transcript stability, independence, hidden guard, and 2-minute run', { timeout: 260000 }, async () => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'apex-live-companion-dom-'));
-  const fixture = `<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><body><div id="root"></div>
+  const fixture = `<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="margin:0"><div id="root"></div>
     <script type="module">
     import React, { useState } from 'react';
     import { createRoot } from 'react-dom/client';
     import '/src/styles.css';
     import { WorkSteps } from '/src/WorkSteps.tsx';
     import { LiveActivityCompanion } from '/src/LiveActivityCompanion.tsx';
+    import { COMPANION_MOVES, buildCompanionFrames } from '/src/liveCompanionMoves.ts';
+
+    window.__companionMoves = COMPANION_MOVES;
+    window.__buildCompanionFrames = buildCompanionFrames;
 
     const ALL_STEPS = [
       { key: 's1', parent: null, kind: 'command', label: 'Checking git status', folder: null, detail: 'git status --short', output: 'M src/App.tsx', status: 'done', exit_code: 0, duration_ms: 120 },
@@ -36,13 +42,26 @@ test('live activity companion: full Chromium physics, midair morph, narrow layou
       { key: 's6', parent: null, kind: 'command', label: 'Typechecking', folder: null, detail: 'npx tsc --noEmit', output: 'ok', status: 'running', exit_code: null, duration_ms: null },
     ];
 
+    function FakeAvatar() {
+      return React.createElement('span', { className: 'identicon working', style: { '--who': '#2dd4bf' }, 'aria-hidden': 'true' },
+        Array.from({ length: 25 }, (_, i) => React.createElement('i', { key: i, className: i % 3 === 0 ? 'on' : '' }))
+      );
+    }
+
     function Harness() {
       const [mode, setMode] = useState('full');
+      const [status, setStatus] = useState('Writing');
       const [count, setCount] = useState(1);
+      const [showSteps, setShowSteps] = useState(true);
       const [instance, setInstance] = useState(0);
+      const [peers, setPeers] = useState(0);
       window.setMode = setMode;
+      window.setStatusText = setStatus;
       window.setStepCount = setCount;
+      window.setShowSteps = setShowSteps;
       window.remountCompanion = () => setInstance((n) => n + 1);
+      window.setPeerCount = setPeers;
+
       const steps = ALL_STEPS.slice(0, count).map((step, index, list) =>
         index === list.length - 1 ? { ...step, status: 'running' } : { ...step, status: 'done' }
       );
@@ -52,23 +71,44 @@ test('live activity companion: full Chromium physics, midair morph, narrow layou
         structured: true,
         timeline: [{ kind: 'text', text: 'On it.' }, { kind: 'activity', keys: steps.map((s) => s.key) }],
       };
-      return React.createElement('div', { id: 'wrap', style: { width: '430px', padding: '16px', boxSizing: 'border-box' } },
-        React.createElement('div', { className: 'bubble bot writing', id: 'bubble' },
-          React.createElement('span', { className: 'speaker' }, 'Negron'),
-          React.createElement(WorkSteps, { turn, live: true, liveWindow: true, companion: true }),
-          React.createElement('div', { className: 'working-line working-line-compact working-line-companion' },
-            React.createElement(LiveActivityCompanion, {
-              key: instance,
-              mode,
-              status: mode === 'waiting' ? 'Waiting for you' : mode === 'gentle' ? 'Writing' : undefined,
-            }),
-            React.createElement('span', { className: 'working-right' },
-              React.createElement('span', { className: 'working-time' }, '12s'),
-              React.createElement('button', { type: 'button', className: 'bubble-stop', id: 'stop', onClick: () => { window.stopClicked = true; } }, 'Stop'),
+
+      return React.createElement('div', { id: 'pane', style: { width: '430px', display: 'flex', flexDirection: 'column', boxSizing: 'border-box' } },
+        React.createElement('div', { className: 'transcript', id: 'transcript' },
+          React.createElement('div', { className: 'bot-row', id: 'primary-row' },
+            React.createElement(FakeAvatar),
+            React.createElement('div', { className: 'bubble bot writing', id: 'bubble' },
+              React.createElement('span', { className: 'speaker' }, 'Negron'),
+              showSteps && React.createElement(WorkSteps, { turn, live: true, liveWindow: true, companion: true }),
+              React.createElement('div', { className: 'working-line working-line-compact working-line-companion' },
+                React.createElement(LiveActivityCompanion, {
+                  key: instance,
+                  mode,
+                  status: mode === 'waiting' ? 'Waiting for you' : status,
+                }),
+                React.createElement('span', { className: 'working-right' },
+                  React.createElement('span', { className: 'working-time' }, '12s'),
+                  React.createElement('button', { type: 'button', className: 'bubble-stop', id: 'stop', onClick: () => { window.stopClicked = true; } }, 'Stop'),
+                ),
+              ),
             ),
           ),
+          Array.from({ length: peers }, (_, idx) =>
+            React.createElement('div', { className: 'bot-row peer-row', key: 'peer-' + idx },
+              React.createElement(FakeAvatar),
+              React.createElement('div', { className: 'bubble bot writing' },
+                React.createElement('span', { className: 'speaker' }, 'Peer ' + (idx + 1)),
+                React.createElement('div', { className: 'working-line working-line-companion' },
+                  React.createElement(LiveActivityCompanion, { mode: 'full' }),
+                  React.createElement('span', { className: 'working-right' },
+                    React.createElement('span', { className: 'working-time' }, '1s'),
+                    React.createElement('button', { type: 'button', className: 'bubble-stop' }, 'Stop'),
+                  ),
+                ),
+              ),
+            )
+          ),
+          React.createElement('div', { id: 'below', style: { height: '40px' } }, 'Composer below'),
         ),
-        React.createElement('div', { id: 'below', style: { marginTop: '12px', height: '40px' } }, 'Composer below'),
       );
     }
 
@@ -100,7 +140,7 @@ test('live activity companion: full Chromium physics, midair morph, narrow layou
 
       app.whenReady().then(async () => {
         const win = new BrowserWindow({
-          width: 900, height: 900, show: false,
+          width: 430, height: 900, show: false,
           webPreferences: { contextIsolation: true, offscreen: true, backgroundThrottling: false },
         });
         const run = (fn, ...args) => win.webContents.executeJavaScript('(' + fn.toString() + ')(' + args.map((a) => JSON.stringify(a)).join(',') + ')');
@@ -111,19 +151,25 @@ test('live activity companion: full Chromium physics, midair morph, narrow layou
           await tick(200);
 
           const geometry = () => run(() => {
-            const wrap = document.getElementById('wrap').getBoundingClientRect();
-            const row = document.querySelector('.working-line');
+            const pane = document.getElementById('pane').getBoundingClientRect();
+            const transcript = document.getElementById('transcript').getBoundingClientRect();
+            const botRow = document.getElementById('primary-row').getBoundingClientRect();
+            const bubble = document.getElementById('bubble').getBoundingClientRect();
+            const row = document.querySelector('#primary-row .working-line');
             const line = row.getBoundingClientRect();
             const style = getComputedStyle(row);
             const contentHeight = line.height - Number.parseFloat(style.paddingTop) - Number.parseFloat(style.borderTopWidth);
-            const time = document.querySelector('.working-time').getBoundingClientRect();
+            const time = document.querySelector('#primary-row .working-time').getBoundingClientRect();
             const stop = document.getElementById('stop').getBoundingClientRect();
             const below = document.getElementById('below').getBoundingClientRect();
-            const list = document.querySelector('.work-steps-window').getBoundingClientRect();
-            const spinner = document.querySelector('.work-steps-window .work-steps-spinner');
+            const list = document.querySelector('#primary-row .work-steps-window')?.getBoundingClientRect() ?? null;
+            const spinner = document.querySelector('#primary-row .work-steps-window .work-steps-spinner');
             const spinnerStyle = spinner ? getComputedStyle(spinner) : null;
             return {
-              wrapRight: wrap.right,
+              paneRight: pane.right,
+              transcriptRight: transcript.right,
+              botRowWidth: botRow.width,
+              bubbleWidth: bubble.width,
               lineHeight: Math.round(contentHeight),
               timeLeft: time.left,
               timeTop: time.top,
@@ -131,13 +177,61 @@ test('live activity companion: full Chromium physics, midair morph, narrow layou
               stopRight: stop.right,
               stopTop: stop.top,
               belowTop: below.top,
-              windowHeight: Math.round(list.height),
+              windowHeight: list ? Math.round(list.height) : null,
               spinnerAnim: spinnerStyle?.animationName ?? null,
               spinnerWidth: spinnerStyle ? Number.parseFloat(spinnerStyle.width) : null,
             };
           });
 
-          // ---- 1. Growing 22/44/66/88px live window compatibility + quiet static dot
+          // ---- 1. Rendered spin-jump artwork coordinates in Chromium (regression for +13.5px downward bug)
+          await run(() => window.setMode('waiting'));
+          await tick(80);
+          const spinCheck = await run(() => {
+            const mover = document.querySelector('#primary-row .lc-mover');
+            const rotor = document.querySelector('#primary-row .lc-rotor');
+            const art = document.querySelector('#primary-row .lc-art');
+            const restRect = art.getBoundingClientRect();
+            const restCenterY = restRect.top + restRect.height / 2;
+
+            const spinMove = window.__companionMoves.find((m) => m.id === 'spin-jump');
+            const frames = window.__buildCompanionFrames(spinMove.poses(4.5, 1, 0));
+            const bodyAnim = mover.animate(frames.body, { duration: 770, easing: 'linear', fill: 'both' });
+            const spinAnim = rotor.animate(frames.spin, { duration: 770, easing: 'linear', fill: 'both' });
+            bodyAnim.pause();
+            spinAnim.pause();
+
+            const sampleAt = (ratio) => {
+              const t = 770 * ratio;
+              bodyAnim.currentTime = t;
+              spinAnim.currentTime = t;
+              const r = art.getBoundingClientRect();
+              return {
+                topDelta: r.top - restRect.top,
+                bottomDelta: r.bottom - restRect.bottom,
+                centerDelta: (r.top + r.height / 2) - restCenterY,
+                height: r.height,
+                width: r.width,
+              };
+            };
+
+            const at12 = sampleAt(0.12);
+            const at52 = sampleAt(0.52);
+            const at89 = sampleAt(0.89);
+            const at100 = sampleAt(1.0);
+            bodyAnim.cancel();
+            spinAnim.cancel();
+            return { at12, at52, at89, at100 };
+          });
+          assert.ok(spinCheck.at12.bottomDelta > 0.5 && spinCheck.at12.bottomDelta < 1.5, '12% anticipation moves feet down ~1px (got ' + spinCheck.at12.bottomDelta.toFixed(2) + ')');
+          assert.ok(spinCheck.at12.height < 17, '12% anticipation squashes vertically (h=' + spinCheck.at12.height.toFixed(2) + ')');
+          assert.ok(Math.abs(spinCheck.at52.centerDelta - (-4.5)) < 0.35, '52% spin peak lifts artwork UP by 4.5px, never downward (got ' + spinCheck.at52.centerDelta.toFixed(2) + 'px)');
+          assert.ok(Math.abs(spinCheck.at52.topDelta - (-4.5)) < 0.35, '52% spin peak top moves UP by 4.5px (got ' + spinCheck.at52.topDelta.toFixed(2) + 'px)');
+          assert.ok(spinCheck.at89.bottomDelta > 0.5 && spinCheck.at89.height < 17.2, '89% landing squashes on ground (bottomDelta=' + spinCheck.at89.bottomDelta.toFixed(2) + ')');
+          assert.ok(Math.abs(spinCheck.at100.centerDelta) < 0.1 && Math.abs(spinCheck.at100.topDelta) < 0.1, '100% returns exactly to neutral');
+
+          // ---- 2. Growing 22/44/66/88px live window compatibility + quiet static dot
+          await run(() => window.setMode('full'));
+          await tick(60);
           for (const [count, expectedHeight] of [[1, 22], [2, 44], [3, 66], [4, 88], [6, 88]]) {
             await run((n) => window.setStepCount(n), count);
             await tick(60);
@@ -148,18 +242,113 @@ test('live activity companion: full Chromium physics, midair morph, narrow layou
             assert.equal(snap.spinnerWidth, 5, 'quiet static dot is 5px');
           }
 
-          // Instrument phrases, shapes, moves, and flight opacity checks.
+          // ---- 3. Real .transcript > .bot-row width & footer stability across shortest/longest phrases at 430px, 360px, and 900px
+          const PHRASES_TO_CHECK = [
+            'Writing',
+            'Noodling…',
+            'Simmering…',
+            'Putting it together…',
+            'Taking a closer look…',
+            'Questioning reality…',
+            'Bribing the compiler…',
+            'Waiting for you',
+          ];
+          for (const viewportWidth of [430, 360, 900]) {
+            win.setSize(viewportWidth, 900);
+            await run((w) => { document.getElementById('pane').style.width = w + 'px'; }, viewportWidth);
+            await tick(80);
+            for (const withSteps of [false, true]) {
+              await run((flag) => { window.setShowSteps(flag); window.setStepCount(1); window.setMode('gentle'); }, withSteps);
+              await tick(60);
+              let baseline = null;
+              for (const text of PHRASES_TO_CHECK) {
+                await run((label) => { window.setStatusText(label); }, text);
+                await tick(30);
+                const snap = await geometry();
+                assert.equal(snap.lineHeight, 32, viewportWidth + 'px row stays 32px for "' + text + '"');
+                assert.ok(snap.timeLeft < snap.stopLeft, viewportWidth + 'px timer before Stop');
+                assert.ok(Math.abs(snap.timeTop - snap.stopTop) < 4, viewportWidth + 'px timer & Stop stay on one line');
+                assert.ok(snap.stopRight <= snap.paneRight + 0.5, viewportWidth + 'px Stop stays inside pane');
+                if (!baseline) {
+                  baseline = snap;
+                } else {
+                  assert.ok(Math.abs(snap.bubbleWidth - baseline.bubbleWidth) < 0.25,
+                    viewportWidth + 'px (steps=' + withSteps + ') bubble width shifted on "' + text + '": ' + baseline.bubbleWidth + ' -> ' + snap.bubbleWidth);
+                  assert.ok(Math.abs(snap.botRowWidth - baseline.botRowWidth) < 0.25,
+                    viewportWidth + 'px (steps=' + withSteps + ') bot-row width shifted on "' + text + '": ' + baseline.botRowWidth + ' -> ' + snap.botRowWidth);
+                  assert.ok(Math.abs(snap.timeLeft - baseline.timeLeft) < 0.25,
+                    viewportWidth + 'px (steps=' + withSteps + ') timer shifted on "' + text + '": ' + baseline.timeLeft + ' -> ' + snap.timeLeft);
+                  assert.ok(Math.abs(snap.stopLeft - baseline.stopLeft) < 0.25,
+                    viewportWidth + 'px (steps=' + withSteps + ') Stop shifted on "' + text + '": ' + baseline.stopLeft + ' -> ' + snap.stopLeft);
+                  assert.ok(Math.abs(snap.belowTop - baseline.belowTop) < 0.25,
+                    viewportWidth + 'px (steps=' + withSteps + ') vertical shift on "' + text + '"');
+                }
+              }
+            }
+          }
+          win.setSize(430, 900);
+          await run(() => { document.getElementById('pane').style.width = '430px'; window.setShowSteps(true); window.setStepCount(6); window.setMode('full'); });
+          await tick(100);
+
+          // ---- 4. Simultaneous companions receive independent shapes, phrases, and movement durations
+          await run(() => window.setPeerCount(4));
+          await tick(120);
+          const peerData = await run(() => {
+            return [...document.querySelectorAll('.peer-row .lc')].map((el) => {
+              const anim = el.querySelector('.lc-mover')?.getAnimations()[0];
+              return {
+                shape: el.dataset.shape,
+                phrase: el.querySelector('.lc-phrase')?.textContent,
+                duration: anim ? Number(anim.effect.getTiming().duration) : null,
+              };
+            });
+          });
+          assert.equal(peerData.length, 4);
+          const uniquePeers = new Set(peerData.map((p) => p.shape + '|' + p.phrase + '|' + p.duration));
+          assert.equal(uniquePeers.size, 4, 'all 4 simultaneously mounted companions have independent state: ' + JSON.stringify(peerData));
+          await run(() => window.setPeerCount(0));
+          await tick(60);
+
+          // ---- 5. Preserved activity interactions (Show all, row details, Stop)
+          assert.equal(await run(() => document.querySelector('#primary-row .work-steps-window-toggle')?.textContent), 'Show all');
+          await run(() => document.querySelector('#primary-row .work-steps-window-toggle').click());
+          await tick(80);
+          assert.equal(await run(() => document.querySelector('#primary-row .work-steps-window-toggle')?.textContent), 'Show recent');
+          assert.equal(await run(() => document.querySelectorAll('#primary-row .work-steps-window .work-steps-item').length), 6);
+          await run(() => document.querySelector('#primary-row .work-steps-window-toggle').click());
+          await tick(80);
+          assert.equal(await run(() => document.querySelector('#primary-row .work-steps-window-toggle')?.textContent), 'Show all');
+          const rowCount = await run(() => document.querySelectorAll('#primary-row .work-steps-window .work-steps-step').length);
+          await run((idx) => document.querySelectorAll('#primary-row .work-steps-window .work-steps-step')[idx].click(), rowCount - 1);
+          await tick(80);
+          assert.equal(await run((idx) => document.querySelectorAll('#primary-row .work-steps-window .work-steps-step')[idx].getAttribute('aria-expanded'), rowCount - 1), 'true');
+          await run((idx) => document.querySelectorAll('#primary-row .work-steps-window .work-steps-step')[idx].click(), rowCount - 1);
+          await run(() => document.getElementById('stop').click());
+          assert.equal(await run(() => window.stopClicked === true), true);
+
+          // ---- 6. Shared moving/rotating container & airborne pixel-by-pixel swap + 89% landing phrase sync
+          const structure = await run(() => {
+            const mover = document.querySelector('#primary-row .lc-mover');
+            const rotor = document.querySelector('#primary-row .lc-rotor');
+            const layers = [...document.querySelectorAll('#primary-row .lc-layer')];
+            return {
+              rotorInsideMover: rotor.parentElement === mover,
+              count: layers.length,
+              allInsideRotor: layers.every((el) => el.parentElement === rotor),
+            };
+          });
+          assert.equal(structure.rotorInsideMover, true, 'rotor sits inside mover');
+          assert.equal(structure.count, 3, 'two static layers + morph layer');
+          assert.equal(structure.allInsideRotor, true, 'all artwork layers share one moving + rotating container');
+
           await run(() => {
-            window.log = { phrases: [], moves: [], shapes: [], flightOpacityMin: 1 };
-            const phrase = document.querySelector('.lc-phrase');
+            window.log = { phrases: [], moves: [], flightOpacityMin: 1 };
+            const phrase = document.querySelector('#primary-row .lc-phrase');
             new MutationObserver(() => window.log.phrases.push({ at: performance.now(), text: phrase.textContent }))
               .observe(phrase, { childList: true, characterData: true, subtree: true });
-            const root = document.querySelector('.lc');
-            new MutationObserver(() => window.log.shapes.push({ at: performance.now(), shape: root.dataset.shape }))
-              .observe(root, { attributes: true, attributeFilter: ['data-shape'] });
             const seen = new Set();
             const sample = () => {
-              const mover = document.querySelector('.lc-mover');
+              const mover = document.querySelector('#primary-row .lc-mover');
               const anim = mover?.getAnimations()[0];
               if (anim) {
                 if (!seen.has(anim)) {
@@ -185,77 +374,31 @@ test('live activity companion: full Chromium physics, midair morph, narrow layou
             requestAnimationFrame(sample);
           });
 
-          // ---- 2. Narrow layout stability (430px and 360px)
-          const base = await geometry();
-          assert.equal(base.lineHeight, 32);
-          assert.equal(base.windowHeight, 88);
-          assert.ok(base.timeLeft < base.stopLeft, 'timer anchored before Stop');
-          assert.ok(Math.abs(base.timeTop - base.stopTop) < 4, 'timer and Stop on one line at 430px');
-          assert.ok(base.stopRight <= base.wrapRight, 'Stop does not wrap or overflow at 430px');
-
-          for (let i = 0; i < 6; i++) {
-            await tick(600);
-            const snap = await geometry();
-            assert.equal(snap.lineHeight, 32, 'row height stays 32px');
-            assert.equal(snap.belowTop, base.belowTop, 'nothing below footer shifts');
-            assert.ok(Math.abs(snap.timeLeft - base.timeLeft) < 0.5, 'timer never shifts horizontally');
-            assert.ok(Math.abs(snap.stopLeft - base.stopLeft) < 0.5, 'Stop never shifts horizontally');
-          }
-
-          await run(() => { document.getElementById('wrap').style.width = '360px'; });
-          await tick(200);
-          const narrow = await geometry();
-          assert.equal(narrow.lineHeight, 32, 'still 32px at 360px');
-          assert.ok(Math.abs(narrow.timeTop - narrow.stopTop) < 4, 'timer and Stop on one line at 360px');
-          assert.ok(narrow.stopRight <= narrow.wrapRight, 'Stop stays inside 360px pane');
-
-          // ---- 3. Preserved activity interactions (Show all, row details, Stop)
-          assert.equal(await run(() => document.querySelector('.work-steps-window-toggle')?.textContent), 'Show all');
-          await run(() => document.querySelector('.work-steps-window-toggle').click());
-          await tick(80);
-          assert.equal(await run(() => document.querySelector('.work-steps-window-toggle')?.textContent), 'Show recent');
-          assert.equal(await run(() => document.querySelectorAll('.work-steps-window .work-steps-item').length), 6);
-          await run(() => document.querySelector('.work-steps-window-toggle').click());
-          await tick(80);
-          assert.equal(await run(() => document.querySelector('.work-steps-window-toggle')?.textContent), 'Show all');
-          const rowCount = await run(() => document.querySelectorAll('.work-steps-window .work-steps-step').length);
-          await run((idx) => document.querySelectorAll('.work-steps-window .work-steps-step')[idx].click(), rowCount - 1);
-          await tick(80);
-          assert.equal(await run((idx) => document.querySelectorAll('.work-steps-window .work-steps-step')[idx].getAttribute('aria-expanded'), rowCount - 1), 'true');
-          await run((idx) => document.querySelectorAll('.work-steps-window .work-steps-step')[idx].click(), rowCount - 1);
-          await run(() => document.getElementById('stop').click());
-          assert.equal(await run(() => window.stopClicked === true), true);
-
-          // ---- 4. Shared moving container & airborne pixel-by-pixel swap + 89% landing phrase sync
-          const structure = await run(() => {
-            const mover = document.querySelector('.lc-mover');
-            const layers = [...document.querySelectorAll('.lc-layer')];
-            return { count: layers.length, allInsideMover: layers.every((el) => el.parentElement === mover) };
+          const restCenterY = await run(() => {
+            const slot = document.querySelector('#primary-row .lc-slot').getBoundingClientRect();
+            return slot.top + slot.height / 2;
           });
-          assert.equal(structure.count, 3, 'two static layers + morph layer');
-          assert.equal(structure.allInsideMover, true, 'all artwork layers share one moving container');
-
-          await run(() => { window.log.phrases.length = 0; window.log.moves.length = 0; window.log.flightOpacityMin = 1; });
           const swapDeadline = Date.now() + 20000;
           let morphSnap = null;
           while (Date.now() < swapDeadline && !morphSnap) {
-            morphSnap = await run(() => {
-              const mover = document.querySelector('.lc-mover');
+            morphSnap = await run((baseCenterY) => {
+              const mover = document.querySelector('#primary-row .lc-mover');
               if (mover?.dataset.transforming !== 'true') return null;
-              const morph = document.querySelector('.lc-morph');
+              const morph = document.querySelector('#primary-row .lc-morph');
               const morphOp = Number(getComputedStyle(morph).opacity);
               if (morphOp < 0.5) return null;
-              const staticOps = [...document.querySelectorAll('.lc-layer:not(.lc-morph)')].map((el) => Number(getComputedStyle(el).opacity));
-              const matrix = new DOMMatrix(getComputedStyle(mover).transform);
+              const staticOps = [...document.querySelectorAll('#primary-row .lc-layer:not(.lc-morph)')].map((el) => Number(getComputedStyle(el).opacity));
+              const svgRect = morph.querySelector('svg')?.getBoundingClientRect();
+              const renderedDy = svgRect ? (svgRect.top + svgRect.height / 2) - baseCenterY : 0;
               const rectCount = morph.querySelectorAll('rect').length;
-              return { translateY: matrix.m42, morphOp, staticOps, rectCount };
-            });
+              return { renderedDy, morphOp, staticOps, rectCount };
+            }, restCenterY);
             if (!morphSnap) await tick(16);
           }
           assert.ok(morphSnap, 'observed active pixel morph during transformation');
-          assert.ok(morphSnap.translateY < -1.5, 'pixel morph occurs airborne (y=' + morphSnap.translateY.toFixed(2) + ')');
+          assert.ok(morphSnap.renderedDy < -2.0, 'rendered morph SVG is genuinely airborne above baseline (dy=' + morphSnap.renderedDy.toFixed(2) + 'px)');
           assert.ok(morphSnap.rectCount >= 45, 'pixel-by-pixel morph renders individual pixel rects (' + morphSnap.rectCount + ')');
-          assert.ok(morphSnap.staticOps.every((op) => op < 0.05), 'static layers hidden during morph (never both full opacity)');
+          assert.ok(morphSnap.staticOps.every((op) => op < 0.05), 'static layers hidden during morph');
 
           await tick(1500);
           const log = await run(() => window.log);
@@ -268,31 +411,34 @@ test('live activity companion: full Chromium physics, midair morph, narrow layou
             assert.ok(Math.abs(ratio - 0.89) < 0.06, 'phrase swaps on 89% landing frame (ratio=' + ratio.toFixed(3) + ')');
           }
 
-          // ---- 5. Enter "Waiting for you" MID-TRANSFORMATION -> instant cancel, zero stale overwrite
+          // ---- 7. Enter "Waiting for you" MID-TRANSFORMATION -> instant cancel, zero stale overwrite
           const midDeadline = Date.now() + 20000;
           let caughtTransform = false;
           while (Date.now() < midDeadline && !caughtTransform) {
-            caughtTransform = await run(() => document.querySelector('.lc-mover')?.dataset.transforming === 'true');
+            caughtTransform = await run(() => document.querySelector('#primary-row .lc-mover')?.dataset.transforming === 'true');
             if (!caughtTransform) await tick(16);
           }
           assert.equal(caughtTransform, true, 'caught an active transformation in flight');
           await run(() => window.setMode('waiting'));
           await tick(50);
           const waitingNow = await run(() => {
-            const mover = document.querySelector('.lc-mover');
-            const phrase = document.querySelector('.lc-phrase');
-            const morph = document.querySelector('.lc-morph');
-            const staticLayers = [...document.querySelectorAll('.lc-layer:not(.lc-morph)')];
+            const mover = document.querySelector('#primary-row .lc-mover');
+            const rotor = document.querySelector('#primary-row .lc-rotor');
+            const phrase = document.querySelector('#primary-row .lc-phrase');
+            const morph = document.querySelector('#primary-row .lc-morph');
+            const staticLayers = [...document.querySelectorAll('#primary-row .lc-layer:not(.lc-morph)')];
             const visibleStatic = staticLayers.filter((el) => Number(getComputedStyle(el).opacity) > 0.9 && el.innerHTML !== '');
             const totalAnims =
               mover.getAnimations().length +
+              rotor.getAnimations().length +
               phrase.getAnimations().length +
-              [...document.querySelectorAll('.lc-layer')].reduce((sum, el) => sum + el.getAnimations().length, 0);
+              [...document.querySelectorAll('#primary-row .lc-layer')].reduce((sum, el) => sum + el.getAnimations().length, 0);
             return {
               text: phrase.textContent,
               phraseOpacity: Number(getComputedStyle(phrase).opacity),
               totalAnims,
-              transform: getComputedStyle(mover).transform,
+              moverTransform: getComputedStyle(mover).transform,
+              rotorTransform: getComputedStyle(rotor).transform,
               morphEmpty: morph.innerHTML === '',
               visibleStaticCount: visibleStatic.length,
             };
@@ -300,30 +446,31 @@ test('live activity companion: full Chromium physics, midair morph, narrow layou
           assert.equal(waitingNow.text, 'Waiting for you', 'Waiting appears immediately');
           assert.equal(waitingNow.phraseOpacity, 1, 'Waiting text is fully opaque');
           assert.equal(waitingNow.totalAnims, 0, 'all animations cancelled immediately');
-          assert.match(waitingNow.transform, /^matrix\\(1, 0, 0, 1, 0, 0\\)$/, 'companion snaps upright to neutral');
+          assert.match(waitingNow.moverTransform, /^matrix\\(1, 0, 0, 1, 0, 0\\)$/, 'mover snaps neutral');
+          assert.match(waitingNow.rotorTransform, /^matrix\\(1, 0, 0, 1, 0, 0\\)$/, 'rotor snaps upright');
           assert.equal(waitingNow.morphEmpty, true, 'morph layer cleaned up');
           assert.equal(waitingNow.visibleStaticCount, 1, 'exactly one crisp static shape remains');
 
           await tick(3000);
-          assert.equal(await run(() => document.querySelector('.lc-phrase').textContent), 'Waiting for you', 'no stale phrase overwrites Waiting');
+          assert.equal(await run(() => document.querySelector('#primary-row .lc-phrase').textContent), 'Waiting for you', 'no stale phrase overwrites Waiting');
 
-          // ---- 6. Gentle mode ("Writing"): keeps moving with relaxed moves, preserves label
-          await run(() => { window.log.moves.length = 0; window.setMode('gentle'); });
+          // ---- 8. Gentle mode ("Writing"): keeps moving with relaxed moves, preserves label
+          await run(() => { window.log.moves.length = 0; window.setStatusText('Writing'); window.setMode('gentle'); });
           await tick(300);
-          assert.equal(await run(() => document.querySelector('.lc-phrase').textContent), 'Writing');
+          assert.equal(await run(() => document.querySelector('#primary-row .lc-phrase').textContent), 'Writing');
           await tick(4500);
           const gentle = await run(() => ({
             moves: window.log.moves.length,
-            phrase: document.querySelector('.lc-phrase').textContent,
+            phrase: document.querySelector('#primary-row .lc-phrase').textContent,
           }));
           assert.ok(gentle.moves >= 2, 'gentle mode keeps moving (' + gentle.moves + ' moves)');
           assert.equal(gentle.phrase, 'Writing', 'gentle mode preserves truthful label');
 
-          // ---- 7. Light/dark themes + live prefers-reduced-motion toggle
+          // ---- 9. Light/dark themes + live prefers-reduced-motion toggle
           const colors = await run(() => {
-            const darkInk = getComputedStyle(document.querySelector('.lc-art .lc-p')).fill;
+            const darkInk = getComputedStyle(document.querySelector('#primary-row .lc-art .lc-p')).fill;
             document.documentElement.dataset.deckLight = 'true';
-            const lightInk = getComputedStyle(document.querySelector('.lc-art .lc-p')).fill;
+            const lightInk = getComputedStyle(document.querySelector('#primary-row .lc-art .lc-p')).fill;
             delete document.documentElement.dataset.deckLight;
             return { darkInk, lightInk };
           });
@@ -337,8 +484,9 @@ test('live activity companion: full Chromium physics, midair morph, narrow layou
           });
           await tick(300);
           const reducedState = await run(() => ({
-            animations: document.querySelector('.lc-mover').getAnimations().length,
-            width: document.querySelector('.lc-art').getBoundingClientRect().width,
+            animations: document.querySelector('#primary-row .lc-mover').getAnimations().length +
+              document.querySelector('#primary-row .lc-rotor').getAnimations().length,
+            width: document.querySelector('#primary-row .lc-art').getBoundingClientRect().width,
           }));
           assert.equal(reducedState.animations, 0, 'reduced motion stops animation loop');
           assert.ok(reducedState.width >= 17, 'static 18px artwork remains clearly visible');
@@ -347,36 +495,49 @@ test('live activity companion: full Chromium physics, midair morph, narrow layou
           });
           await win.webContents.debugger.detach();
           await tick(300);
-          assert.ok(await run(() => document.querySelector('.lc-mover').getAnimations().length) > 0, 'motion resumes live');
+          assert.ok(await run(() => document.querySelector('#primary-row .lc-mover').getAnimations().length) > 0, 'motion resumes live');
 
-          // ---- 7b. visibilitychange suspend/resume
+          // ---- 10. visibilitychange suspend/resume + switching to Writing / remounting while hidden
           await run(() => {
             window.__fakeHidden = true;
             Object.defineProperty(document, 'hidden', { configurable: true, get: () => window.__fakeHidden });
             document.dispatchEvent(new Event('visibilitychange'));
           });
           await tick(100);
-          assert.equal(await run(() => document.querySelector('.lc-mover').getAnimations().length), 0, 'hidden document suspends companion animations');
+          assert.equal(await run(() => document.querySelector('#primary-row .lc-mover').getAnimations().length + document.querySelector('#primary-row .lc-rotor').getAnimations().length), 0, 'hidden document suspends companion animations');
+
+          // Switch to Writing while hidden -> must NOT restart animation!
+          await run(() => { window.setStatusText('Writing'); window.setMode('gentle'); });
+          await tick(400);
+          assert.equal(await run(() => document.querySelector('#primary-row .lc-phrase').textContent), 'Writing', 'label still updates while hidden');
+          assert.equal(await run(() => document.querySelector('#primary-row .lc-mover').getAnimations().length + document.querySelector('#primary-row .lc-rotor').getAnimations().length), 0, 'switching to Writing while hidden does NOT restart animation');
+
+          // Remount in full mode while hidden -> must NOT start animation until visible!
+          await run(() => { window.setMode('full'); window.remountCompanion(); });
+          await tick(350);
+          assert.equal(await run(() => document.querySelector('#primary-row .lc-mover').getAnimations().length + document.querySelector('#primary-row .lc-rotor').getAnimations().length), 0, 'mounting while hidden does NOT start animation');
+
           await run(() => {
             window.__fakeHidden = false;
             document.dispatchEvent(new Event('visibilitychange'));
           });
           await tick(250);
-          assert.ok(await run(() => document.querySelector('.lc-mover').getAnimations().length) > 0, 'visible document resumes companion naturally');
+          assert.ok(await run(() => document.querySelector('#primary-row .lc-mover').getAnimations().length) > 0, 'visible document resumes companion naturally');
 
-          // ---- 8. Two uninterrupted minutes of automatic operation from a fresh bag
+          // ---- 11. Two uninterrupted minutes of automatic operation: strict 5–8s intervals + 12-shape bag exhaustion
           await run(() => window.remountCompanion());
           await tick(120);
           const initial = await run(() => {
-            const root = document.querySelector('.lc');
-            const phrase = document.querySelector('.lc-phrase');
+            const root = document.querySelector('#primary-row .lc');
+            const phrase = document.querySelector('#primary-row .lc-phrase');
             window.longLog = {
+              startedAt: performance.now(),
               shapes: [root.dataset.shape],
-              phrases: [phrase.textContent],
+              phrases: [{ at: performance.now(), text: phrase.textContent }],
             };
             new MutationObserver(() => window.longLog.shapes.push(root.dataset.shape))
               .observe(root, { attributes: true, attributeFilter: ['data-shape'] });
-            new MutationObserver(() => window.longLog.phrases.push(phrase.textContent))
+            new MutationObserver(() => window.longLog.phrases.push({ at: performance.now(), text: phrase.textContent }))
               .observe(phrase, { childList: true, characterData: true, subtree: true });
             return { shape: root.dataset.shape, phrase: phrase.textContent };
           });
@@ -384,15 +545,25 @@ test('live activity companion: full Chromium physics, midair morph, narrow layou
           await tick(120000);
           const long = await run(() => window.longLog);
           const shapes = long.shapes;
-          const texts = long.phrases;
-          assert.ok(shapes.length >= 13, 'automatic shape rotations in 2 minutes (' + (shapes.length - 1) + ' changes)');
+          const phraseEvents = long.phrases;
+          const texts = phraseEvents.map((e) => e.text);
+          assert.ok(shapes.length >= 15, 'automatic shape rotations in 2 minutes (' + (shapes.length - 1) + ' changes)');
           assert.equal(new Set(shapes.slice(0, 12)).size, 12, 'first bag exhausts all 12 shapes (' + shapes.length + ' total, ' + new Set(shapes.slice(0, 12)).size + ' distinct in first 12)');
           for (let i = 1; i < shapes.length; i++) assert.notEqual(shapes[i], shapes[i - 1], 'no consecutive shape repeat');
-          assert.ok(texts.length >= 13, 'automatic phrase rotations in 2 minutes (' + (texts.length - 1) + ' changes)');
+          assert.ok(texts.length >= 15, 'automatic phrase rotations in 2 minutes (' + (texts.length - 1) + ' changes)');
           for (let i = 8; i < texts.length; i++) {
             assert.ok(!texts.slice(i - 8, i).includes(texts[i]), 'no phrase repeat inside last 8');
           }
           assert.ok(texts.every((t) => t.trim().length > 0), 'phrases are never blank');
+
+          // Check successive phrase-to-phrase intervals (skip index 1 vs mount start by ~120ms tick offset).
+          const intervals = [];
+          for (let i = 2; i < phraseEvents.length; i++) {
+            const dt = phraseEvents[i].at - phraseEvents[i - 1].at;
+            intervals.push(Math.round(dt));
+            assert.ok(dt >= 4900 && dt <= 8100, 'phrase interval #' + i + ' stayed inside 5–8s window (got ' + Math.round(dt) + 'ms)');
+          }
+          assert.ok(intervals.length >= 13, 'measured ' + intervals.length + ' consecutive landing intervals: max=' + Math.max(...intervals) + 'ms, min=' + Math.min(...intervals) + 'ms');
 
           win.destroy();
           app.exit(0);
