@@ -105,3 +105,19 @@ dialog h2 { margin-bottom:20px }
   .item { flex-wrap:wrap }
 }
 @media(prefers-reduced-motion:reduce) { button { transition:none } }
+
+/* Tracked lip contours over the mirrored preview. Colour is backed by shape:
+   the upper lip is a closed ring, the lower lip a second ring and the inner
+   lip opening a dotted closed loop; the two corners are joined by a dashed line. */
+#overlay { position:absolute; inset:0; width:100%; height:100%; pointer-events:none }
+#overlay path { fill:none; stroke-width:2.2px; vector-effect:non-scaling-stroke; stroke-linecap:round; stroke-linejoin:round }
+#overlay .upper { stroke:#7ef2a8 }
+#overlay .lower { stroke:#8fd3ff }
+#overlay .inner { stroke:#ffd27a; stroke-dasharray:3 4; stroke-width:1.6px }
+#overlay .corners-track { stroke:#ffb38a; stroke-dasharray:1 5; stroke-width:3px }
+#guide { border-style:dashed; border-color:#85ffdf88 }
+.mode-row { margin-top:14px; flex-wrap:wrap; justify-content:flex-start }
+#mode-label { font-size:14px; color:var(--muted); font-weight:550 }
+#mode { flex-wrap:wrap }
+#mode button { padding:6px 10px; font-size:13px }
+#mode-note { margin:8px 0 14px; font-size:14px }

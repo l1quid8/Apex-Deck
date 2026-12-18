@@ -1,6 +1,7 @@
 // Use a local, audio-free face video as a simulated camera. Never open a device.
 import { chromium } from 'playwright-core'
 import assert from 'node:assert/strict'
+import { SHAPE_LENGTH } from './web/model.js'
 const [file, other, url = 'http://127.0.0.1:8811'] = process.argv.slice(2)
 assert(file && other, 'Supply paths to two distinct silent face MP4s')
 const browser = await chromium.launch({ channel: 'chrome', headless: true })
@@ -81,6 +82,9 @@ try {
     await page.evaluate(value => { window.second = value },second)
     await click('enable')
     await wait('#record:enabled')
+    const contours = await page.evaluate(() => ['contour-path','contour-path-lower','contour-path-inner','corner-path']
+      .map(id => document.getElementById(id).getAttribute('d')))
+    assert(contours.every(d => d && d.length > 10), 'tracked lip contours should be visible before recording')
   }
   const take = async () => {
     await click('record')
@@ -89,6 +93,7 @@ try {
       throw error
     })
     console.log(await read('phrase'), await read('stats'))
+    assert.match(await read('stats'), /image \+ lip contours/)
   }
   const release = async () => {
     await click('stop')
@@ -98,6 +103,8 @@ try {
       assert(await page.evaluate(() => window.testFrames.length > 0 &&
         window.testFrames.every(frame => frame.codedWidth === 0)))
     }
+    assert(await page.evaluate(() => ['contour-path','contour-path-lower','contour-path-inner','corner-path']
+      .every(id => !document.getElementById(id).getAttribute('d'))), 'stopping the camera clears contour paths')
   }
   const tab = name => page.click('[data-tab="' + name + '"]')
   await page.evaluate(() => {
@@ -136,20 +143,52 @@ try {
   }
   await click('fit')
   await page.waitForFunction(() => document.querySelector('#version').textContent.includes('v1'))
+  assert.match(await read('notice'), /Image \+ lip contours/)
+  for (const [which, version, name] of [['image','v2','Image only'], ['shape','v3','Lip contours only']]) {
+    await page.locator('#mode button[data-mode="' + which + '"]').click()
+    await click('fit')
+    await page.waitForFunction(v => document.querySelector('#version').textContent.includes(v), version)
+    assert.match(await read('notice'), new RegExp(name))
+  }
   await page.reload()
   await tab('benchmarks')
   console.log('Repeated fixtures, not a quality estimate:',await read('scores'))
-  assert.match(await read('scores'),/6 training takes/)
+  const scores = await read('scores')
+  assert.match(scores, /6 training takes/)
+  assert.match(scores, /Image \+ lip contours/)
+  assert.match(scores, /Image only/)
+  assert.match(scores, /Lip contours only/)
+  // Fixture A is repeated synthetic footage, so the newest contour-only model
+  // may legitimately abstain on it; what matters is that the run completes.
+  console.log('Fixture A abstention (expected for repeated fixtures):',await read('scores'))
   await tab('dictate')
   await start(false)
   await take()
   console.log('Fixture A prediction:',await page.inputValue('#transcript'),await read('timing'))
+  // Repeated synthetic footage may either match the phrase or abstain; both
+  // are valid for the contour-only model as long as the run completes.
+  const contourPrediction = await page.inputValue('#transcript')
+  assert(contourPrediction === '' || contourPrediction === 'Move the window')
+  await click('clear')
+  assert.equal(await page.inputValue('#transcript'),'')
+  await release()
+  // The image-only model still recognizes the trained phrase from imagery.
+  await tab('train')
+  await page.locator('#mode button[data-mode="image"]').click()
+  await click('fit')
+  await page.waitForFunction(() => document.querySelector('#version').textContent.includes('v4'))
+  assert.match(await read('notice'), /Image only/)
+  await tab('dictate')
+  await start(false)
+  await take()
+  console.log('Fixture A prediction with Image only:',await page.inputValue('#transcript'),await read('timing'))
   assert.equal(await page.inputValue('#transcript'),'Move the window')
   await click('clear')
   assert.equal(await page.inputValue('#transcript'),'')
   await release()
   await tab('dataset')
   assert.match(await read('total'),/^8 saved/)
+  assert.match(await read('total'),/8 with lip contours/)
   page.on('dialog',d => d.accept())
   const download = page.waitForEvent('download')
   await click('export')
@@ -160,6 +199,8 @@ try {
   assert.equal(lines.length,8)
   assert.equal(lines.filter(row => row.test).length,2)
   assert(lines.every(row => Buffer.from(row.gray88x88_25fps,'base64').length === row.frames*88*88))
+  assert(lines.every(row => Buffer.from(row.lip_shapes_float32_25fps,'base64').length === row.frames*SHAPE_LENGTH*4))
+  assert(lines.every(row => !('vector' in row) && !('shapeVector' in row) && !('shapes' in row)))
   await page.locator('#library button').first().click()
   await page.fill('#revision','new sentence')
   await click('update')

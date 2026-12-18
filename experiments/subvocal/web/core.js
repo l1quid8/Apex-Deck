@@ -36,16 +36,3 @@ export function crop(ctx, video, transform) {
   }
   return gray
 }
-
-// Nearest captured frame on the model's 25 Hz clock, regardless of webcam fps.
-export function sample(frames) {
-  const count = Math.min(150, 1 + Math.round((frames.at(-1).time - frames[0].time)/40))
-  const result = new Uint8Array(count*88*88)
-  let j = 0
-  for (let i = 0; i < count; i++) {
-    const target = frames[0].time + i*40
-    while (j+1 < frames.length && (frames[j].time + frames[j+1].time)/2 <= target) j++
-    result.set(frames[j].pixels, i*88*88)
-  }
-  return result
-}
