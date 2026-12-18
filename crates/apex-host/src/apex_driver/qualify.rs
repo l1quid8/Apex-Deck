@@ -256,6 +256,21 @@ pub(crate) async fn run_qualification_with(
         Err(err) => return error_reply(decision_error_code(&err)),
     };
 
+    // Daemon log only (synthetic cases; no key, URL or headers).
+    for m in &report.misses {
+        eprintln!(
+            "[apex-driver] qualify miss model={} level={} kind={} index={} outcome={} verb={} chose={} wanted={}",
+            config.model,
+            report.level,
+            m.kind,
+            m.index,
+            m.outcome,
+            m.verb.as_deref().unwrap_or("-"),
+            m.chosen_label.as_deref().unwrap_or("-"),
+            m.wanted,
+        );
+    }
+
     let Some(record) = record_for(&config, route_str, &report, now_secs) else {
         return error_reply("save_failed");
     };
