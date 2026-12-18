@@ -48,17 +48,26 @@ final class AXDial {
   private var open = true
   private let clock: () -> TimeInterval
 
-  /// Returns the dial plus its starting reading, or throws a refusal code.
-  static func begin(_ element: DialElement, clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime })
-    throws -> (AXDial, Reading) {
+  /// The checks every dial start shares: role, settable value, a finite reading, bounds. `begin` and
+  /// `probe` both go through here so they can never accept different elements. Reads only.
+  private static func start(_ element: DialElement) throws -> (DialPolicy, Reading) {
     guard DialKind.forRole(element.role) != nil else { throw DialRefusal.notAllowed }
     guard element.valueSettable() else { throw DialRefusal.notAllowed }
     guard let original = element.readNumber() else { throw DialRefusal.badValue }
     let policy = try DialPolicy(role: element.role, frame: element.frame, original: original,
       min: element.bound(kAXMinValueAttribute), max: element.bound(kAXMaxValueAttribute))
-    let dial = AXDial(element, policy, clock)
-    return (dial, Reading(value: original, min: policy.min, max: policy.max))
+    return (policy, Reading(value: original, min: policy.min, max: policy.max))
   }
+
+  /// Returns the dial plus its starting reading, or throws a refusal code.
+  static func begin(_ element: DialElement, clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime })
+    throws -> (AXDial, Reading) {
+    let (policy, reading) = try start(element)
+    return (AXDial(element, policy, clock), reading)
+  }
+
+  /// The reading `begin` would return, with no dial opened and nothing written to the element.
+  static func probe(_ element: DialElement) throws -> Reading { try start(element).1 }
 
   private init(_ e: DialElement, _ p: DialPolicy, _ c: @escaping () -> TimeInterval) { element = e; policy = p; clock = c }
 
@@ -103,5 +112,68 @@ final class AXDial {
   /// Onset, takeover, stop: end with no further write.
   func abort() { open = false }
   var isOpen: Bool { open }
+}
+
+/// The one open-dial slot of a helper session, with the op dispatch `driver/dial` needs.
+/// Separate from the AX plumbing so it is testable with fake elements.
+final class DialSlot {
+  private let lock = NSLock()
+  private var open: (dial: AXDial, view: UInt64, ref: String)?
+  private var closed = false
+
+  /// `live` is the element the caller resolved from `ref`. Throws `Refusal` with the wire code.
+  func run(view: UInt64, ref: String, op: String, value: Double?, live: DialElement) throws -> AXDial.Reading {
+    func refuse(_ error: Error) -> Refusal { Refusal((error as? DialRefusal)?.rawValue ?? "not_allowed") }
+    lock.lock()
+    defer { lock.unlock() }
+    if closed { throw Refusal("not_allowed") }
+    if op == "probe" {
+      // Read-only: the same checks as `begin`, but no dial opens and nothing is written.
+      guard open == nil else { throw Refusal("not_allowed") }
+      do { return try AXDial.probe(live) } catch { throw refuse(error) }
+    }
+    if op == "begin" {
+      guard open == nil else { throw Refusal("not_allowed") }
+      do {
+        let (dial, reading) = try AXDial.begin(live)
+        open = (dial, view, ref)
+        return reading
+      } catch { throw refuse(error) }
+    }
+    guard let current = open, current.view == view, current.ref == ref else { throw Refusal("not_open") }
+    do {
+      switch op {
+      case "set":
+        guard let value else { throw DialRefusal.badValue }
+        return try current.dial.set(value, live: live)
+      case "end":
+        open = nil
+        return try current.dial.end(live: live)
+      default:
+        open = nil
+        return try current.dial.revert(live: live)
+      }
+    } catch {
+      if (error as? DialRefusal) != .badValue { open = nil }
+      throw refuse(error)
+    }
+  }
+
+  var hasOpenDial: Bool { lock.lock(); defer { lock.unlock() }; return open != nil }
+
+  func abort() {
+    lock.lock(); defer { lock.unlock() }
+    open?.dial.abort()
+    open = nil
+  }
+
+  /// Ends the slot for good. Returns false when it was already shut down.
+  func shutdown() -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    let already = closed
+    closed = true
+    open?.dial.abort(); open = nil
+    return !already
+  }
 }
 #endif

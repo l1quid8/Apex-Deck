@@ -216,6 +216,27 @@ pub(super) fn shelf_event(kind: &str, text: &str) -> Value {
     event("shelf", json!({"message":shelf_message(kind, text)}))
 }
 
+/// By Feel: a status sentence whose first span is a draggable word (spec §3.4). `label` is already
+/// `plain_label`-clean or `None` (then the words are "this setting"). Returns `None` unless the
+/// reading is one the app's strict decoder accepts: a finite `value` inside `min < max`, and a
+/// helper-style ref. The sentence carries no number; the dial position rides in `adjust` only.
+pub(super) fn adjust_message(label: Option<&str>, view: u64, target: &str, value: f64, min: f64, max: f64) -> Option<Value> {
+    if !(valid_ref(target) && view >= 1 && value.is_finite() && min.is_finite() && max.is_finite() && min < max)
+        || !(min..=max).contains(&value)
+    {
+        return None;
+    }
+    Some(json!({"kind":"status","spans":[
+        {"text":label.unwrap_or("this setting"),
+         "adjust":{"ref":target,"view":view,"value":value,"min":min,"max":max}},
+        {"text":" · drag to adjust"}],
+        "cue":Value::Null}))
+}
+
+pub(super) fn adjust_event(message: Value) -> Value {
+    event("shelf", json!({"message":message}))
+}
+
 pub(super) fn confirm_event(action_id: &str, text: &str) -> Value {
     event(
         "confirm",
@@ -351,6 +372,8 @@ mod tests {
         };
         assert!(dial("begin", None) && dial("set", Some(0.5)) && dial("revert", None));
         assert!(!dial("set", None) && !dial("begin", Some(1.0)) && !dial("poke", None));
+        // `probe` is the host's own read-only question to the helper; the app can never send it.
+        assert!(!dial("probe", None) && !dial("probe", Some(0.5)));
         assert!(with("island_rects", json!({"rects":[[0,0,10,10]]})).shape_ok());
         assert!(!with("island_rects", json!({"rects":[[0,0,0,10]]})).shape_ok());
         assert!(!with("island_rects", json!({"rects":vec![[0,0,1,1];5]})).shape_ok());
@@ -384,6 +407,42 @@ mod tests {
         for bad in ["", "7", "x".repeat(41).as_str(), "a\nb", "Say \"hi\"", "128 px", "#general", "Join #add"] {
             assert_eq!(plain_label(bad), None, "{bad}");
         }
+    }
+
+    /// The words the app's `hasCodeyText` keys on, restated: a digit, `=`, `#`, or a run of 8+ hex.
+    fn codey(text: &str) -> bool {
+        text.chars().any(|c| c.is_ascii_digit() || c == '=' || c == '#')
+            || text.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w.len() >= 8 && w.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+
+    #[test]
+    fn the_adjust_sentence_is_plain_copy_and_carries_the_dial_only_in_the_span() {
+        let m = adjust_message(plain_label("Warmth").as_deref(), 7, "e3", 0.4, 0.0, 1.0).unwrap();
+        assert_eq!(m["kind"], "status");
+        assert!(m["cue"].is_null());
+        let words: String = m["spans"].as_array().unwrap().iter().map(|s| s["text"].as_str().unwrap()).collect();
+        assert_eq!(words, "Warmth · drag to adjust");
+        assert!(!codey(&words), "{words}");
+        assert_eq!(m["spans"][0]["adjust"], json!({"ref":"e3","view":7,"value":0.4,"min":0.0,"max":1.0}));
+        assert!(m["spans"][1].get("adjust").is_none());
+        // No label ⇒ the stock words, also plain.
+        let m = adjust_message(None, 1, "e12", 3.0, 0.0, 10.0).unwrap();
+        assert_eq!(m["spans"][0]["text"], "this setting");
+        assert!(!codey("this setting · drag to adjust"));
+    }
+
+    #[test]
+    fn an_adjust_reading_the_app_would_reject_is_never_built() {
+        // The app decodes strictly and drops the whole message, so the host must not send these.
+        for (target, view, value, min, max) in [
+            ("3", 1, 0.5, 0.0, 1.0), ("e0", 1, 0.5, 0.0, 1.0), ("e10000", 1, 0.5, 0.0, 1.0), ("e1", 0, 0.5, 0.0, 1.0),
+            ("e1", 1, 2.0, 0.0, 1.0), ("e1", 1, -1.0, 0.0, 1.0), ("e1", 1, 0.5, 1.0, 1.0), ("e1", 1, 0.5, 1.0, 0.0),
+            ("e1", 1, f64::NAN, 0.0, 1.0), ("e1", 1, 0.5, f64::NEG_INFINITY, 1.0), ("e1", 1, 0.5, 0.0, f64::INFINITY),
+        ] {
+            assert!(adjust_message(None, view, target, value, min, max).is_none(), "{target} {view} {value} {min} {max}");
+        }
+        assert!(adjust_message(None, 1, "e1", 0.0, 0.0, 1.0).is_some());
+        assert!(adjust_message(None, 1, "e1", 1.0, 0.0, 1.0).is_some());
     }
 
     #[test]

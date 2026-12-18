@@ -35,6 +35,27 @@ import Testing
         #expect(events >= 12 && replies >= 10)
     }
 
+    /// By Feel: the host's own line for an `inspect` of a slider (a real transcript line, not a hand-written one)
+    /// decodes to a draggable word carrying the helper's reading, followed by plain words.
+    @Test func theHostsInspectLineDecodesToAnAdjustableWord() throws {
+        var found: ShelfMessage?
+        for line in try Self.lines() {
+            guard case .event(.shelf(let message)) = RuntimeEvent.classify(line), !message.dials.isEmpty else { continue }
+            found = message
+        }
+        let message = try #require(found, "the fixture has no shelf line with an adjust span")
+        #expect(message.kind == .status && message.cue == nil)
+        #expect(message.isValid && !message.hasCodeyText)
+        #expect(message.spans == [.adjustable(id: "1:e3", text: "Warmth"), .text(" · drag to adjust")])
+        let dial = try #require(message.dials["1:e3"])
+        #expect(dial == DialState(ref: "e3", view: 1, value: 0.4, min: 0, max: 1))
+        // The view-model drags it: from the helper's value, one word-width moves the full range.
+        let gesture = DialGesture(state: dial, wordWidth: 100)
+        #expect(gesture.value(forTranslation: 10) == 0.5)
+        #expect(DialGesture.fraction(dial.value, in: dial) == 0.4)
+        #expect(message.words == "Warmth · drag to adjust")
+    }
+
     @Test func everyShelfSentenceFromTheHostIsPlainCopy() throws {
         for line in try Self.lines() {
             guard case .event(let event) = RuntimeEvent.classify(line) else { continue }

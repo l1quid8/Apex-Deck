@@ -33,7 +33,7 @@ protocol LiveBackend: AnyObject {
   /// Posts exactly one effect and verifies it. `guardOpen` must be called immediately before every
   /// posted input event and throws when the fence has closed. Returns ActionCheck's `changed`.
   func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool?
-  /// AXDial: AX value writes only, never input events.
+  /// AXDial: AX value writes only, never input events. `op` "probe" only reads (no dial opens).
   func dial(view: UInt64, ref: String, op: String, value: Double?) throws -> (value: Double, min: Double, max: Double)
   /// Onset, takeover, stop: end any open dial with no further write.
   func abortDial()
@@ -446,7 +446,7 @@ final class LiveSession: @unchecked Sendable {
 
   private func dial(_ p: [String: Any]) -> Reply {
     guard let view = Self.uint(p["view"]), let ref = p["ref"] as? String, let op = p["op"] as? String,
-      ["begin", "set", "end", "revert"].contains(op) else { return .end }
+      ["probe", "begin", "set", "end", "revert"].contains(op) else { return .end }
     var value: Double?
     if let raw = p["value"] {
       guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite else { return .end }

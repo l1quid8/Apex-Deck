@@ -62,5 +62,53 @@ final class AXDialTests: XCTestCase {
     XCTAssertEqual(try d.end(live: Fake(id: 1, box: b)).value, 50)
     XCTAssertEqual(b.writes, [50])
   }
+
+  // MARK: probe (read-only; By Feel words)
+  func testProbeReadsWithoutOpeningADialOrWriting() throws {
+    let slot = DialSlot()
+    let b = Box(); b.value = 0.3
+    let r = try slot.run(view: 1, ref: "e1", op: "probe", value: nil, live: Fake(id: 1, box: b))
+    XCTAssertEqual(r, AXDial.Reading(value: 0.3, min: 0, max: 1))
+    XCTAssertFalse(slot.hasOpenDial)
+    XCTAssertTrue(b.writes.isEmpty, "a probe never writes")
+    // Nothing is open: a `set` is not_open, and a `begin` still succeeds.
+    for op in ["set", "end", "revert"] {
+      XCTAssertThrowsError(try slot.run(view: 1, ref: "e1", op: op, value: 0.9, live: Fake(id: 1, box: b))) {
+        XCTAssertEqual(($0 as? Refusal)?.code, "not_open", op)
+      }
+    }
+    XCTAssertTrue(b.writes.isEmpty)
+    XCTAssertEqual(try slot.run(view: 1, ref: "e1", op: "begin", value: nil, live: Fake(id: 1, box: b)).value, 0.3)
+    XCTAssertTrue(slot.hasOpenDial)
+  }
+
+  func testProbeRefusesWhatBeginRefusesWithTheSameCodes() {
+    func codes(_ prepare: (Box) -> Void) -> (String?, String?) {
+      let b = Box(); prepare(b)
+      func code(_ op: String) -> String? {
+        do { _ = try DialSlot().run(view: 1, ref: "e1", op: op, value: nil, live: Fake(id: 1, box: b)); return nil }
+        catch { return (error as? Refusal)?.code }
+      }
+      return (code("probe"), code("begin"))
+    }
+    let button = codes { $0.role = "AXButton" }
+    XCTAssertEqual(button.0, "not_allowed"); XCTAssertEqual(button.0, button.1)
+    let locked = codes { $0.settable = false }
+    XCTAssertEqual(locked.0, "not_allowed"); XCTAssertEqual(locked.0, locked.1)
+    let unbounded = codes { $0.hi = nil }
+    XCTAssertEqual(unbounded.0, "no_bounds"); XCTAssertEqual(unbounded.0, unbounded.1)
+  }
+
+  func testProbeIsRefusedWhileADialIsOpenOrTheSlotIsClosedAndLeavesTheOpenDialAlone() throws {
+    let slot = DialSlot(); let b = Box()
+    _ = try slot.run(view: 1, ref: "e1", op: "begin", value: nil, live: Fake(id: 1, box: b))
+    XCTAssertThrowsError(try slot.run(view: 1, ref: "e1", op: "probe", value: nil, live: Fake(id: 1, box: b))) {
+      XCTAssertEqual(($0 as? Refusal)?.code, "not_allowed")
+    }
+    XCTAssertTrue(slot.hasOpenDial)
+    XCTAssertTrue(slot.shutdown())
+    XCTAssertThrowsError(try slot.run(view: 1, ref: "e1", op: "probe", value: nil, live: Fake(id: 1, box: b)))
+    XCTAssertFalse(slot.shutdown())
+  }
 }
 #endif

@@ -3,7 +3,7 @@
 //! Every await is followed by a planning-generation re-check; the session
 //! loop also aborts this task on any interrupt, so a stale task does nothing.
 use super::driver_rpc::{DriverRpc, RpcError};
-use super::protocol::{confirm_event, ended_event, phase_event, plain_label, shelf_event};
+use super::protocol::{adjust_event, adjust_message, confirm_event, ended_event, phase_event, plain_label, shelf_event};
 use super::session::{random_hex, Cue, Goal, Shared};
 use serde_json::{json, Value};
 use std::future::Future;
@@ -350,7 +350,18 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
 
         let (sentence, ask, value) = match &proposal.verb {
-            Verb::Inspect { .. } => continue,
+            Verb::Inspect { target } => {
+                // By Feel: inspecting a slider, stepper or number field hands the control to the
+                // person's own hand. A refused or slow probe changes nothing: the loop goes on.
+                let Target::Ref(target) = target else { continue };
+                if !has_ref(&observation, target) { continue }
+                if let Some(message) = probe_adjustable(run, gen, view, &observation, target).await? {
+                    run.emit(adjust_event(message));
+                    run.emit(phase_event("ready"));
+                    return None;
+                }
+                continue;
+            }
             Verb::Wait { seconds, .. } => {
                 tokio::time::sleep(Duration::from_secs(u64::from(*seconds).clamp(1, 10))).await;
                 run.alive(gen)?;
@@ -435,6 +446,23 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         last_receipt = Some(receipt);
     }
     run.end(gen, "steer", "I've taken a lot of steps — tell me what to do next")
+}
+
+/// Read-only `driver/dial` probe for one ref. `Some(Some(message))` when it is a numeric control;
+/// `Some(None)` when the helper refuses, times out or answers badly; `None` once this goal is stale.
+/// Bounded like the app's own dial path (3 s), and the whole decision task is aborted on
+/// Stop/onset/takeover, so it can never hold any of those up.
+async fn probe_adjustable(run: &Run, gen: u64, view: u64, observation: &Observation, target: &str) -> Option<Option<Value>> {
+    let reading = timeout(Duration::from_secs(3), run.rpc.dial(view, target, "probe", None))
+        .await
+        .ok()
+        .and_then(Result::ok);
+    run.alive(gen)?;
+    let number = |key: &str| reading.as_ref().and_then(|v| v[key].as_f64());
+    let (Some(value), Some(min), Some(max)) = (number("value"), number("min"), number("max")) else {
+        return Some(None);
+    };
+    Some(adjust_message(label(observation, target).as_deref(), view, target, value, min, max))
 }
 
 /// Delivery may be partial: suspend, never retry.
