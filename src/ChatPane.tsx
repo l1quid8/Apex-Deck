@@ -119,6 +119,8 @@ import { DiffPanel } from "./DiffPanel";
 import { ChangedFilesStrip } from "./ChangedFilesStrip";
 import { GitChangesMenu, type GitMenuRequest } from "./GitChangesMenu";
 import { MAX_STEPS_SHOWN, SavedSteps, WorkSteps, InterruptedSteps } from "./WorkSteps.tsx";
+import { LiveActivityCompanion } from "./LiveActivityCompanion.tsx";
+import { companionModeFor, companionStatusFor } from "./liveCompanionState.ts";
 import { applyStepEvent, createStepsIndexLoader, currentActivityLabel, dropStepsFrom, emptyTurnSteps, hasLiveActivityWindow, restoreTurnSteps, readReplySteps, savedEntry, type TurnSteps } from "./workSteps.ts";
 import { applyProgressEvent, restoreProgress, type TurnProgress as TurnProgressMap } from "./turnProgress.ts";
 import { turnFilesFor } from "./turnChanges";
@@ -4363,7 +4365,24 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           const quiet = turn && !asks[id]?.length && config && isCommandLine(config.backend) ? quietLine(heard.current.get(id) ?? turn.startedAt, now) : null;
           const curating = isCurating(steps);
           const liveActivity = turn ? currentActivityLabel(turn.work, steps, turn.phase) : null;
-          const showingLiveActivity = Boolean(turn && hasLiveActivityWindow(turn.work) && liveActivity && !asks[id]?.length && !quiet && !curating);
+          const hasLiveWindow = Boolean(turn && hasLiveActivityWindow(turn.work));
+          const showingLiveActivity = Boolean(hasLiveWindow && liveActivity && !asks[id]?.length && !quiet && !curating);
+          const companionState = {
+            running: !!turn,
+            quiet: !!quiet,
+            asking: !!asks[id]?.length,
+            curating,
+            planning: planOn,
+            writing: turn?.phase === "writing",
+            toolOutsideWindow: Boolean(liveActivity && turn && !hasLiveWindow),
+          };
+          const companion = companionModeFor(companionState);
+          const companionStatus = companionStatusFor(companionState, {
+            quiet,
+            curatingText: CURATE_WORKING,
+            toolText: liveActivity ? toolLine(liveActivity) : null,
+            phaseText: phaseLabel(turn?.phase),
+          });
           return (
             <div key={`d${id}`} className="bot-row">
               <Avatar seed={appearance(id).seed} color={color(id)} working={!asks[id]?.length} levels={levelsFor(id)} refills={refillsFor(id)} />
@@ -4372,7 +4391,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                   {agentName(id)}
                 </span>
                 {turn && (turn.work.structured || turn.work.todo.length > 0) ? (
-                  <WorkSteps turn={turn.work} live liveWindow renderText={(text) => <Markdown text={text} onOpen={openTarget} />} />
+                  <WorkSteps turn={turn.work} live liveWindow companion={Boolean(companion)} renderText={(text) => <Markdown text={text} onOpen={openTarget} />} />
                 ) : steps.length > 0 && !curating && (
                   <ul className="steps" aria-label="Steps so far">
                     {hidden > 0 && <li className="step done">{hidden === 1 ? "1 earlier step" : `${hidden} earlier steps`}</li>}
@@ -4401,19 +4420,23 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                   />
                 ))}
                 {answered[id] && <div className="qform-answered">You answered: {answered[id]}</div>}
-                <div className={`working-line ${asks[id]?.length ? "asking" : quiet ? "quiet" : ""}${showingLiveActivity ? " working-line-compact" : ""}`} role={showingLiveActivity ? undefined : "status"}>
-                  {!showingLiveActivity && (
+                <div className={`working-line ${asks[id]?.length ? "asking" : quiet ? "quiet" : ""}${showingLiveActivity ? " working-line-compact" : ""}${companion ? " working-line-companion" : ""}`} role={companion === "full" ? undefined : "status"}>
+                  {companion ? (
+                    <LiveActivityCompanion mode={companion} status={companionStatus} />
+                  ) : !showingLiveActivity ? (
                     <>
                       <span className="working-dots" aria-hidden="true">
                         <i />
                         <i />
                         <i />
                       </span>
-                      <span className="working-status">{asks[id]?.length ? "Waiting for you" : quiet ?? (curating ? CURATE_WORKING : liveActivity ? toolLine(liveActivity) : planOn ? "Planning" : phaseLabel(turn?.phase))}</span>
+                      <span className="working-status">{companionStatus}</span>
                     </>
-                  )}
-                  {turn && !quiet && <span className="working-time">{elapsed(now - turn.startedAt)}</span>}
-                  {turn && <button type="button" className="bubble-stop" aria-label={`Stop ${agentName(id)}`} title={chargeWarning([id]) ? `Stop ${agentName(id)}. ${chargeWarning([id])}` : `Stop ${agentName(id)}`} onClick={() => stopBots(id)}><StopSquare /> Stop</button>}
+                  ) : null}
+                  <span className="working-right">
+                    {turn && !quiet && <span className="working-time">{elapsed(now - turn.startedAt)}</span>}
+                    {turn && <button type="button" className="bubble-stop" aria-label={`Stop ${agentName(id)}`} title={chargeWarning([id]) ? `Stop ${agentName(id)}. ${chargeWarning([id])}` : `Stop ${agentName(id)}`} onClick={() => stopBots(id)}><StopSquare /> Stop</button>}
+                  </span>
                 </div>
               </div>
             </div>

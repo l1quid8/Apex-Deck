@@ -31,6 +31,8 @@ interface Props {
   live: boolean;
   /** Grow to maxShown rows on desktop, then glide older steps up as new steps arrive. */
   liveWindow?: boolean;
+  /** Desktop companion is visible below, so replace the active-row spinner with a quiet dot. */
+  companion?: boolean;
   /** Start with every row shown. Defaults to folded while live. */
   initiallyOpen?: boolean;
   /** Top-level rows a folded list shows; the phone passes more. */
@@ -40,7 +42,7 @@ interface Props {
 }
 
 /** A bot's steps for one reply: a to-do list, then the latest rows, each opening to its command and output. */
-export function WorkSteps({ turn, live, liveWindow = false, initiallyOpen, maxShown = MAX_STEPS_SHOWN, renderText }: Props) {
+export function WorkSteps({ turn, live, liveWindow = false, companion = false, initiallyOpen, maxShown = MAX_STEPS_SHOWN, renderText }: Props) {
   const [expanded, setExpanded] = useState<boolean>(initiallyOpen ?? !live);
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const windowListRef = useRef<HTMLUListElement | null>(null);
@@ -265,6 +267,7 @@ export function WorkSteps({ turn, live, liveWindow = false, initiallyOpen, maxSh
           className={`work-steps-list work-steps-window${windowClipped ? " work-steps-window-clipped" : ""}${windowInspecting ? " work-steps-window-inspecting" : ""}`}
           style={{ "--work-steps-window-rows": windowRows } as CSSProperties}
           aria-label="Live activity"
+          data-companion={companion ? "true" : undefined}
         >
           {windowVisibleNodes.map((node) => renderNode(node, { liveWindowItem: true, enter: enteringKeys.has(node.step.key) }))}
         </ul>

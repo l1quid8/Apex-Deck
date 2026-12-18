@@ -1139,6 +1139,13 @@ html[data-platform="windows"] .titlebar {
   min-width: min(260px, 100% - 48px);
 }
 .bot-row:has(> .bubble.writing) { min-width: min(308px, 100%); }
+/* Reserve room for rotating companion phrases so changing phrase length never shifts the bubble or footer. */
+.bubble.writing:has(.working-line-companion),
+.bot-row > .bubble.writing:has(.working-line-companion) {
+  flex: 1 1 auto;
+  min-width: min(320px, 100% - 48px);
+}
+.bot-row:has(> .bubble.writing .working-line-companion) { min-width: min(368px, 100%); }
 .draft-text {
   color: var(--muted);
 }
@@ -1456,6 +1463,22 @@ html[data-platform="windows"] .titlebar {
   line-height: 1.4;
   color: var(--accent);
   white-space: nowrap;
+  flex-wrap: nowrap;
+}
+.working-right {
+  margin-left: auto;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.working-line-companion .working-time {
+  color: #858585;
+  font-size: 12px;
+}
+:root[data-deck-light="true"] .working-line-companion .working-time {
+  color: #767676;
 }
 .steps + .working-line,
 .work-steps + .working-line,
@@ -1464,10 +1487,109 @@ html[data-platform="windows"] .titlebar {
   padding-top: 0;
   margin-top: 0;
 }
-.work-steps + .working-line.working-line-compact {
+.work-steps + .working-line.working-line-compact,
+.work-steps + .working-line.working-line-companion {
   margin-top: 6px;
   padding-top: 7px;
   border-top: 1px solid var(--line);
+}
+.working-line.working-line-companion {
+  height: 32px;
+  box-sizing: content-box;
+}
+
+/* Desktop live activity companion: strict grayscale, no glow, pill, gradient, or shadow. */
+.lc {
+  --lc-ink: #d4d4d4;
+  --lc-dim: #858585;
+  --lc-words: #b8b8b8;
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+:root[data-deck-light="true"] .lc {
+  --lc-ink: #3a3a3a;
+  --lc-dim: #7a7a7a;
+  --lc-words: #595959;
+}
+.lc-slot {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  overflow: visible;
+}
+.lc-mover {
+  position: relative;
+  display: block;
+  width: 18px;
+  height: 18px;
+  transform-origin: 50% 100%;
+  will-change: transform;
+}
+.lc-rotor {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 18px;
+  height: 18px;
+  transform-origin: 50% 50%;
+  will-change: transform;
+}
+.lc-layer {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+.lc-layer > svg,
+.lc-art {
+  display: block;
+  width: 18px;
+  height: 18px;
+  overflow: visible;
+}
+.lc-art .lc-p { fill: var(--lc-ink); }
+.lc-art .lc-s { fill: var(--lc-dim); }
+.lc-phrase {
+  flex: 1 1 0;
+  width: 0;
+  min-width: 0;
+  contain: inline-size;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--lc-words);
+}
+.lc[data-mode="waiting"] .lc-phrase {
+  color: var(--warn);
+}
+.lc-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+/* Replace the continuous active-row spinner with a quiet static dot while the companion is shown. */
+.work-steps-window[data-companion="true"] .work-steps-spinner {
+  animation: none;
+  width: 5px;
+  height: 5px;
+  padding: 0;
+  margin-right: 2px;
+  border: 0;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+@media (prefers-reduced-motion: reduce) {
+  .lc-mover, .lc-rotor { will-change: auto; }
 }
 .working-status {
   min-width: 0;
@@ -3694,9 +3816,10 @@ div.ws-name:focus-visible { outline: 2px solid var(--accent); outline-offset: 1p
 .sidebar-handle.overlay { position: absolute; top: 0; bottom: 0; z-index: 31; margin: 0; transform: translateX(50%); }
 
 /* Each reply's Working row ends in its own Stop, quiet until you point at it. */
-.working-line > .bubble-stop { display: inline-flex; align-items: center; gap: 5px; margin: -3px 0 -3px auto; padding: 2px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 11px; line-height: 16px; min-height: 0; }
-.working-line > .bubble-stop svg { color: var(--danger); }
-.working-line > .bubble-stop:hover { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.working-line .bubble-stop { display: inline-flex; align-items: center; gap: 5px; flex: none; white-space: nowrap; margin: -3px 0 -3px auto; padding: 2px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 11px; line-height: 16px; min-height: 0; }
+.working-line .working-right > .bubble-stop { margin: -3px 0; }
+.working-line .bubble-stop svg { color: var(--danger); }
+.working-line .bubble-stop:hover { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
 
 /* A queued message waits in the conversation under the replies: quoted italic text, no box. */
 .queued-inline { align-self: flex-end; max-width: 85%; display: flex; flex-direction: column; align-items: flex-end; gap: 2px; padding: 0 4px; margin-left: auto; }
