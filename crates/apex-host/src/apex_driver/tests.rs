@@ -1550,4 +1550,22 @@ mod live {
         );
         assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
     }
+
+    /// After an approved act, "nothing changed" would be false: the click happened. An unusable
+    /// next answer stops the goal without saying the earlier step didn't count.
+    #[tokio::test]
+    async fn an_unusable_answer_after_an_act_does_not_say_nothing_changed() {
+        use apex_core::computer_live::ProposalError;
+        let d = decider(
+            |n, r| if n == 0 { Ok(click(view_of(r), "e1")) } else { Err(DecisionError::Proposal(ProposalError::BadValue)) },
+            false,
+        );
+        let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "press the blue adapter").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        let said = r.app.until(|v| v["event"] == "shelf" && v["message"]["kind"] == "warn").await;
+        assert_eq!(said.last().unwrap()["message"]["spans"][0]["text"], "I couldn't use the model's next answer, so I stopped");
+        assert_eq!((r.count("driver/act"), r.decider.calls.load(Ordering::SeqCst)), (1, 2));
+    }
 }

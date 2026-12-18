@@ -266,9 +266,11 @@ impl Run {
     }
 }
 
-fn error_sentence(error: &DecisionError) -> Option<&'static str> {
+/// `acted`: this goal already sent an act, so "nothing changed" would no longer be true.
+fn error_sentence(error: &DecisionError, acted: bool) -> Option<&'static str> {
     Some(match error {
         DecisionError::Cancelled => return None,
+        DecisionError::Proposal(_) if acted => "I couldn't use the model's next answer, so I stopped",
         DecisionError::Proposal(_) => "The model gave an answer I can't use, so nothing changed — try again",
         DecisionError::NoKey => "No key is saved for this model yet",
         DecisionError::Timeout => "The model took too long to answer",
@@ -303,6 +305,8 @@ pub(super) async fn run_goal(run: Run, gen: u64, cancel: watch::Receiver<bool>) 
 
 async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()> {
     let mut last_receipt: Option<Receipt> = None;
+    // Set once an act is sent; `last_receipt` can't tell, as each decision takes it.
+    let mut acted = false;
     for _ in 0..MAX_STEPS {
         run.alive(gen)?;
         run.emit(phase_event("thinking"));
@@ -402,7 +406,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     // Daemon log only: the reason code, never the model's words.
                     eprintln!("[apex-driver] model answer unusable: {code}");
                 }
-                return match error_sentence(&error) {
+                return match error_sentence(&error, acted) {
                     Some(text) => run.end(gen, "warn", text),
                     None => None,
                 }
@@ -529,6 +533,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
 
         let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref()).await?;
+        acted = true;
         match receipt.status {
             // A single-field command is complete. Don't send the edited field
             // back to the provider or let it propose a follow-up submit.

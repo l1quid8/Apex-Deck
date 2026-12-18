@@ -320,15 +320,17 @@ fn en<T: Copy>(v: Strict, table: &[(&str, T)]) -> Result<T, ProposalError> {
     table.iter().find(|(n, _)| *n == s).map(|(_, t)| *t).ok_or(ProposalError::BadValue)
 }
 
+/// Every verb a proposal may name; anything else is `UnknownVerb`.
+pub const PROPOSAL_VERBS: [&str; 9] =
+    ["inspect", "point", "click", "scroll", "replace_field", "wait", "ask", "finish", "stop"];
+
 fn build(mut f: Fields) -> Result<Proposal, ProposalError> {
     use ProposalError as E;
     let verb_name = match need(&mut f, "verb")? {
         Strict::Str(s) => s,
         _ => return Err(E::BadValue),
     };
-    const KNOWN: [&str; 9] =
-        ["inspect", "point", "click", "scroll", "replace_field", "wait", "ask", "finish", "stop"];
-    if !KNOWN.contains(&verb_name.as_str()) {
+    if !PROPOSAL_VERBS.contains(&verb_name.as_str()) {
         return Err(E::UnknownVerb);
     }
     let allowed: &[&str] = match verb_name.as_str() {

@@ -265,7 +265,7 @@ pub(crate) async fn run_qualification_with(
             m.kind,
             m.index,
             m.outcome,
-            m.verb.as_deref().unwrap_or("-"),
+            m.verb.unwrap_or("-"),
             m.chosen_label.as_deref().unwrap_or("-"),
             m.wanted,
         );
