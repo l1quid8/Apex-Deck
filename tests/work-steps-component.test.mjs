@@ -250,7 +250,7 @@ test('desktop liveWindow anchors newest steps at the bottom, keeps checklist abo
   const render = mount({ turn: { ...turn(steps, todo), timeline }, live: true, liveWindow: true });
   let tree = render();
 
-  // Leading text -> checklist -> fixed-height live window (no <details> wrapper for the live group).
+  // Leading text -> checklist -> live window (no <details> wrapper for the live group).
   assert.equal(all(tree, (n) => n.type === 'details').length, 0);
   const flat = text(tree);
   assert.ok(flat.indexOf('Running the suite now.') < flat.indexOf('Fix the stale fixture'));

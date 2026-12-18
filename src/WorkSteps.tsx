@@ -29,7 +29,7 @@ export function formatDuration(ms: number): string {
 interface Props {
   turn: TurnSteps;
   live: boolean;
-  /** Desktop fixed-height live window: newest step pinned at bottom, finished steps glide up. */
+  /** Grow to maxShown rows on desktop, then glide older steps up as new steps arrive. */
   liveWindow?: boolean;
   /** Start with every row shown. Defaults to folded while live. */
   initiallyOpen?: boolean;
@@ -302,7 +302,7 @@ export function WorkSteps({ turn, live, liveWindow = false, initiallyOpen, maxSh
     );
   };
 
-  // On desktop live turns, keep the checklist right above the fixed-height live activity window.
+  // On desktop live turns, keep the checklist right above the activity window.
   const placeTodoAboveLiveWindow = useLiveWindow && Boolean(turn.timeline) && liveActivityIndex >= 0 && todoList !== null;
 
   return (

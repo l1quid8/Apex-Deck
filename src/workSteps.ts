@@ -78,7 +78,7 @@ export function stepsCountLabel(count: number): string {
 }
 
 /**
- * Index of the timeline activity entry rendered as the desktop fixed-height live window,
+ * Index of the timeline activity entry rendered as the desktop live window,
  * or -1 when the turn has moved past activity (for example, streaming text after finished steps).
  */
 export function liveWindowTimelineIndex(turn: TurnSteps, nodes: readonly StepNode[]): number {
