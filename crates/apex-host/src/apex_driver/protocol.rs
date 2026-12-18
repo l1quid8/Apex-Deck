@@ -11,14 +11,74 @@ pub(super) type Channel = BufReader<UnixStream>;
 
 /// The line that opens a connection. Carries no session and no `seq`.
 #[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawOpening")]
 pub(super) struct Opening {
     pub version: u8,
     pub op: String,
-    #[serde(default, deserialize_with = "present")]
     pub name: Option<String>,
-    #[serde(default, deserialize_with = "present")]
     pub on: Option<bool>,
+    pub target: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOpening {
+    version: u8,
+    op: String,
+    #[serde(default, deserialize_with = "present")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    on: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    target: Option<String>,
+}
+
+impl TryFrom<RawOpening> for Opening {
+    type Error = &'static str;
+
+    fn try_from(raw: RawOpening) -> Result<Self, Self::Error> {
+        if (raw.name.is_some() || raw.on.is_some()) && raw.op != "capability" {
+            return Err("unexpected capability fields");
+        }
+        if raw.target.is_some() && raw.op != "qualify" {
+            return Err("unexpected field `target`");
+        }
+        Ok(Self {
+            version: raw.version,
+            op: raw.op,
+            name: raw.name,
+            on: raw.on,
+            target: raw.target,
+        })
+    }
+}
+
+pub(super) fn valid_qualify_target(target: &str) -> bool {
+    !target.trim().is_empty()
+        && (1..=128).contains(&target.chars().count())
+        && target.chars().all(|c| !c.is_control())
+}
+
+impl Opening {
+    /// Strict per-operation field shape for connection-opening lines.
+    pub(super) fn shape_ok(&self) -> bool {
+        if self.version != 1 {
+            return false;
+        }
+        let named = self.name.is_some() || self.on.is_some();
+        if named != (self.op == "capability") {
+            return false;
+        }
+        if self.target.is_some() != (self.op == "qualify") {
+            return false;
+        }
+        match self.op.as_str() {
+            "enable" | "disable" | "emergency" | "reserve" | "profiles" => true,
+            "capability" => self.name.is_some() && self.on.is_some(),
+            "qualify" => self.target.as_deref().is_some_and(valid_qualify_target),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -453,5 +513,55 @@ mod tests {
         assert!(confirm.get("seq").is_none());
         assert_eq!(confirm["message"]["cue"], "⌘↵ · Esc");
         assert!(shelf_message("status", "Hi")["cue"].is_null());
+    }
+
+    #[test]
+    fn opening_enforces_strict_fields_and_qualify_target_bounds() {
+        let ok_qualify: Opening = serde_json::from_value(json!({
+            "version": 1,
+            "op": "qualify",
+            "target": "preset:openai:gpt-4o-mini"
+        }))
+        .unwrap();
+        assert!(ok_qualify.shape_ok());
+        assert_eq!(ok_qualify.target.as_deref(), Some("preset:openai:gpt-4o-mini"));
+
+        let max_target: Opening = serde_json::from_value(json!({
+            "version": 1,
+            "op": "qualify",
+            "target": "é".repeat(128)
+        }))
+        .unwrap();
+        assert!(max_target.shape_ok());
+
+        for bad in [
+            json!({"version": 1, "op": "qualify", "target": null}),
+            json!({"version": 1, "op": "qualify", "target": "agent:a", "extra": 1}),
+            json!({"version": 1, "op": "qualify", "target": "agent:a", "name": "decide"}),
+            json!({"version": 1, "op": "qualify", "target": "agent:a", "on": true}),
+            json!({"version": 1, "op": "reserve", "target": "agent:a"}),
+            json!({"version": 1, "op": "profiles", "target": "agent:a"}),
+            json!({"version": 1, "op": "capability", "name": "decide", "on": true, "target": "agent:a"}),
+            json!({"version": 1, "op": "reserve", "name": "decide"}),
+        ] {
+            assert!(serde_json::from_value::<Opening>(bad.clone()).is_err(), "{bad}");
+        }
+
+        for bad_shape in [
+            json!({"version": 1, "op": "qualify"}),
+            json!({"version": 2, "op": "qualify", "target": "agent:a"}),
+            json!({"version": 1, "op": "qualify", "target": ""}),
+            json!({"version": 1, "op": "qualify", "target": "   "}),
+            json!({"version": 1, "op": "qualify", "target": "x".repeat(129)}),
+            json!({"version": 1, "op": "qualify", "target": "agent:a\nb"}),
+            json!({"version": 1, "op": "qualify", "target": "agent:a\u{0000}b"}),
+            json!({"version": 1, "op": "qualify", "target": "agent:a\u{007f}b"}),
+            json!({"version": 1, "op": "capability", "name": "decide"}),
+            json!({"version": 1, "op": "capability"}),
+            json!({"version": 1, "op": "unknown"}),
+        ] {
+            let parsed: Opening = serde_json::from_value(bad_shape.clone()).unwrap();
+            assert!(!parsed.shape_ok(), "{bad_shape}");
+        }
     }
 }

@@ -1,9 +1,11 @@
 //! One volatile Preview per host: a default-off, supervised driver. The only
 //! unconditional effect is a desktop reservation; the model, the cue and any
 //! act are each gated by a protected capability (see `decision.rs`).
+mod agents;
 mod decision;
 mod driver_rpc;
 mod protocol;
+mod qualify;
 mod session;
 
 use crate::helper_channel;
@@ -28,6 +30,7 @@ use tokio::time::{sleep, timeout};
 
 pub(crate) struct LiveSessionCoordinator {
     slot: Mutex<()>,
+    qualify_lock: Mutex<()>,
     enabled: watch::Sender<bool>,
     settings: PathBuf,
     data: PathBuf,
@@ -85,18 +88,29 @@ async fn reserve_helper(helper: &mut Channel, session: &str) -> Option<bool> {
 }
 
 impl LiveSessionCoordinator {
+    #[cfg(test)]
     pub(crate) fn new(data: &Path) -> Arc<Self> {
+        Self::new_with_agents(data, Arc::new(Vec::new))
+    }
+
+    pub(crate) fn new_with_agents(
+        data: &Path,
+        saved_agents: Arc<dyn Fn() -> Vec<apex_core::ParticipantConfig> + Send + Sync>,
+    ) -> Arc<Self> {
         let settings = data.join("driver-preview-enabled.json");
         let enabled = crate::authority_file::read(&settings)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
             .is_some_and(|doc| doc == json!({"enabled":true}));
+        let mut deps = Deps::production(data.to_path_buf());
+        deps.saved_agents = saved_agents;
         Arc::new(Self {
             settings,
             data: data.to_path_buf(),
-            deps: Deps::production(data.to_path_buf()),
+            deps,
             enabled: watch::channel(enabled).0,
             slot: Mutex::new(()),
+            qualify_lock: Mutex::new(()),
             writer: std::sync::Mutex::new(()),
         })
     }
@@ -166,11 +180,7 @@ impl LiveSessionCoordinator {
         let request: Opening = timeout(Duration::from_secs(2), read(&mut app))
             .await
             .ok()??;
-        if request.version != 1 || !app.buffer().is_empty() {
-            return None;
-        }
-        let named = request.name.is_some() || request.on.is_some();
-        if named != (request.op == "capability") {
+        if !request.shape_ok() || !app.buffer().is_empty() {
             return None;
         }
         let setting = match request.op.as_str() {
@@ -188,11 +198,57 @@ impl LiveSessionCoordinator {
             }
             "profiles" => {
                 let path = self.data.join("driver-qualifications.json");
-                let list = tokio::task::spawn_blocking(move || decision::list_profiles(&path))
+                let saved_agents = self.deps.saved_agents.clone();
+                let (list, agents, targets) = tokio::task::spawn_blocking(move || {
+                    let records = apex_adapters::live_qualify::load_records(&path);
+                    let list = decision::profiles_from_records(&records);
+                    let saved = (saved_agents)();
+                    let (agents, targets) = agents::load_driver_agents(
+                        &saved,
+                        &records,
+                        |k| apex_adapters::keys::lookup(k).is_some(),
+                    );
+                    (list, agents, targets)
+                })
+                .await
+                .ok()?;
+                let object = decision::profiles_reply_with_agents(
+                    list,
+                    &(self.deps.caps)(),
+                    agents,
+                    targets,
+                );
+                return write_line(app.get_mut(), &object).await;
+            }
+            "qualify" => {
+                let target = request.target?;
+                let Ok(_guard) = self.qualify_lock.try_lock() else {
+                    let busy = json!({"version":1,"state":"qualify","ok":false,"error":"busy"});
+                    return write_line(app.get_mut(), &busy).await;
+                };
+                let saved_agents = self.deps.saved_agents.clone();
+                let saved = tokio::task::spawn_blocking(move || (saved_agents)())
                     .await
                     .ok()?;
-                let object = decision::profiles_reply(list, &(self.deps.caps)());
-                return write_line(app.get_mut(), &object).await;
+                let qual_path = self.data.join("driver-qualifications.json");
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                let work = qualify::run_qualification(&target, &saved, &qual_path, cancel_rx);
+                tokio::pin!(work);
+                let result = tokio::select! {
+                    biased;
+                    _ = app.fill_buf() => {
+                        let _ = cancel_tx.send(true);
+                        return None;
+                    }
+                    res = timeout(Duration::from_secs(120), &mut work) => match res {
+                        Ok(val) => val,
+                        Err(_) => {
+                            let _ = cancel_tx.send(true);
+                            json!({"version":1,"state":"qualify","ok":false,"error":"timeout"})
+                        }
+                    }
+                };
+                return write_line(app.get_mut(), &result).await;
             }
             _ => return None,
         };

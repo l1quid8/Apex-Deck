@@ -424,7 +424,24 @@ impl Host {
             ship_relay: Default::default(),
             search: Default::default(),
             #[cfg(all(target_os = "macos", feature = "apexdriver-preview", not(feature = "dev-computer-use")))]
-            driver: crate::apex_driver::LiveSessionCoordinator::new(&paths.data),
+            driver: {
+                let store_dir = store.root().to_path_buf();
+                crate::apex_driver::LiveSessionCoordinator::new_with_agents(
+                    &paths.data,
+                    Arc::new(move || {
+                        Store::new(store_dir.clone())
+                            .session()
+                            .ok()
+                            .flatten()
+                            .and_then(|s| Session::from_value(s).ok())
+                            .and_then(|s| s.profiles)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|v| serde_json::from_value::<ParticipantConfig>(v).ok())
+                            .collect()
+                    }),
+                )
+            },
             paths,
             computer,
             _ownership: ownership,

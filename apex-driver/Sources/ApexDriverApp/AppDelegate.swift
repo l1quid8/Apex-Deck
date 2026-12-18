@@ -55,6 +55,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         controller.onNeedsConsent = { [weak self] in self?.askConsent() }
         restoreShortcut()
         addStatusItem()
+        controller.loadProfiles()
         let workspace = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
                      NSWorkspace.sessionDidResignActiveNotification] {
@@ -201,6 +202,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func refresh() {
+        updateStatusIcon()
         if controller.model.phase != .consent, let consent {
             self.consent = nil
             consent.close()
@@ -282,16 +284,42 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func addStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "sparkle", accessibilityDescription: "ApexDriver")
-        item.button?.toolTip = "ApexDriver"
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
         self.item = item
+        updateStatusIcon()
+    }
+
+    private func updateStatusIcon() {
+        if let agent = controller.activeAgent {
+            let icon = AgentAvatarRenderer.menuBarImage(seed: agent.seed, color: agent.color)
+            icon.accessibilityDescription = "ApexDriver · \(agent.name)"
+            item?.button?.image = icon
+            item?.button?.toolTip = "ApexDriver · \(agent.name)"
+        } else {
+            item?.button?.image = NSImage(systemSymbolName: "sparkle", accessibilityDescription: "ApexDriver")
+            item?.button?.toolTip = "ApexDriver"
+        }
     }
 
     public func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        if !controller.agents.isEmpty {
+            let headerTitle = (controller.isLive && !controller.paused) ? "Driver (Pause to switch)" : "Driver"
+            let header = menu.addItem(withTitle: headerTitle, action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            let activeID = controller.activeAgent?.id
+            for agent in controller.agents {
+                let agentItem = menu.addItem(withTitle: "\(agent.name) — \(agent.model) · \(agent.badgeText)",
+                                             action: #selector(chooseAgent(_:)), keyEquivalent: "")
+                agentItem.target = self
+                agentItem.image = AgentAvatarRenderer.menuItemImage(seed: agent.seed, color: agent.color)
+                agentItem.state = (activeID == agent.id) ? .on : .off
+                agentItem.representedObject = agent.id
+            }
+            menu.addItem(.separator())
+        }
         menu.addItem(withTitle: "Open ApexDriver", action: #selector(invoke), keyEquivalent: "").target = self
         if controller.isLive && !controller.busy {
             if !controller.canBecomeKey {
@@ -329,6 +357,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 login.isEnabled = false
             }
         }
+        menu.addItem(.separator())
+        addAppearanceItem(to: menu)
         menu.addItem(.separator())
         addDriverItems(to: menu)
         menu.addItem(.separator())
@@ -390,6 +420,39 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             model.submenu = list
         }
         menu.addItem(model)
+
+        let testItem = NSMenuItem(title: "Test a model…", action: nil, keyEquivalent: "")
+        if controller.qualifyingTargetID != nil {
+            testItem.title = "Testing model…"
+            testItem.isEnabled = false
+        } else if controller.qualifyTargets.isEmpty {
+            testItem.isEnabled = false
+        } else {
+            let targetsMenu = NSMenu(title: "Test a model…")
+            for target in controller.qualifyTargets {
+                let status = target.qualified == "none" ? "Untested" : target.qualified
+                let entry = targetsMenu.addItem(withTitle: "\(target.name) (\(status))",
+                                                action: #selector(testModel(_:)),
+                                                keyEquivalent: "")
+                entry.target = self
+                entry.representedObject = target.id
+            }
+            testItem.submenu = targetsMenu
+        }
+        menu.addItem(testItem)
+    }
+
+    private func addAppearanceItem(to menu: NSMenu) {
+        let appearance = NSMenuItem(title: "Appearance: \(controller.finish.label)", action: nil, keyEquivalent: "")
+        let appearanceMenu = NSMenu(title: "Appearance")
+        let glass = appearanceMenu.addItem(withTitle: IslandFinish.glass.label, action: #selector(chooseGlass), keyEquivalent: "")
+        glass.target = self
+        glass.state = controller.finish == .glass ? .on : .off
+        let black = appearanceMenu.addItem(withTitle: IslandFinish.black.label, action: #selector(chooseBlack), keyEquivalent: "")
+        black.target = self
+        black.state = controller.finish == .black ? .on : .off
+        appearance.submenu = appearanceMenu
+        menu.addItem(appearance)
     }
 
     /// Native confirmation first; nothing is sent unless the person agrees.
@@ -434,6 +497,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
     @objc private func chooseModel(_ sender: NSMenuItem) {
         controller.chooseProfile(sender.representedObject as? String)
+    }
+
+    @objc private func chooseAgent(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        controller.chooseAgent(id)
+    }
+
+    @objc private func chooseGlass() { controller.setFinish(.glass) }
+    @objc private func chooseBlack() { controller.setFinish(.black) }
+
+    @objc private func testModel(_ sender: NSMenuItem) {
+        guard controller.qualifyingTargetID == nil,
+              let id = sender.representedObject as? String,
+              let target = controller.qualifyTargets.first(where: { $0.id == id }) else { return }
+        guard confirm("Test \(target.name) for ApexDriver?",
+                      "Runs 20 synthetic safety checks on your saved Deck API connection. " +
+                      "This uses a few cents on your API account.",
+                      button: "Run Test") else { return }
+        controller.qualifyTarget(target.id)
     }
 
     private func restoreShortcut() {
