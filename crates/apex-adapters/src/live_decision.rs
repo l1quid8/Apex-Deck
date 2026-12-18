@@ -418,6 +418,17 @@ mod tests {
         let calls: Vec<Value> = calls.iter().map(|a| json!({"id":"c","type":"function","function":{"name":"propose","arguments":a}})).collect();
         json!({"choices":[{"finish_reason":finish,"message":{"role":"assistant","tool_calls":calls}}],"usage":{"prompt_tokens":10,"completion_tokens":3}}).to_string().into_bytes()
     }
+    /// By Feel: the model is told to hand sliders, steppers and number fields to the person's drag
+    /// (via `inspect`) and never to set one itself. A reworded prompt changes what qualification
+    /// measured, so the adapter version moves with it.
+    #[test]
+    fn the_prompt_sends_adjustments_through_inspect_and_the_version_moved() {
+        for needle in ["slider, stepper or number field", "propose `inspect` on that control", "by dragging", "never try to set a slider or number yourself"] {
+            assert!(SYSTEM_TEXT.contains(needle), "{needle}");
+        }
+        assert_eq!(ADAPTER_VERSION, 2);
+    }
+
     const CLICK: &str = r#"{"verb":"click","view":2,"ref":"e1"}"#;
 
     #[test]
