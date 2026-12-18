@@ -56,7 +56,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private let latch = Latch()
   private weak var activity: ActivityTap?
   private var listener: UUID?
+  #if APEX_DRIVER_PRACTICE
+  private let projector = LiveProjector(practiceTables: true)
+  #else
   private let projector = LiveProjector()
+  #endif
   private var table = ViewTable<AXUIElement>()
   private var target: WindowTarget?
   private var capture: LiveCapture?
@@ -246,10 +250,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     #if APEX_DRIVER_PRACTICE
     try PracticeHelper.check(t)
     guard t.app.isActive else { throw LiveNotDelivered(code: "target_changed") }
-    #endif
-    // The Dev helper always stamps pointer events for its own process. A
-    // last-moment focus switch must never send global input into another app.
-    #if APEX_DRIVER_PRACTICE
+    // Stamp pointer events for the fixture even if focus changes during dispatch.
     let delivery = DeliveryMode.background
     #else
     let delivery = DeliveryMode.foreground

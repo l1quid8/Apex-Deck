@@ -64,6 +64,17 @@ final class LiveFixtureTests: XCTestCase {
         let bounds = match.frame, frame.contains(bounds) else { throw Refusal("missing_control_\(label)") }
       return match.handle
     }
+    // The scroll view shows fewer than ten rows. Offscreen rows can still
+    // intersect the window frame and consume the deadline before Note.
+    let practice = LiveProjector(practiceTables: true)
+    for _ in 0..<3 {
+      let sample = practice.read(window: window, windowID: number, frame: frame)
+      XCTAssertFalse(sample.nodes.contains { $0.label == "Item 20" })
+      for (role, label) in [("AXStaticText", "Blue cable"), ("AXCell", "Item 1"),
+                            ("AXTextField", "Note"), ("AXSlider", "Warmth"), ("AXTextField", "Size")] {
+        XCTAssertEqual(sample.nodes.filter { $0.role == role && $0.label == label }.count, 1, label)
+      }
+    }
     let note = try control("AXTextField", "Note")
     XCTAssertEqual(attr(note, kAXEnabledAttribute) as? Bool, false)
     if noteOnly {

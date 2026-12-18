@@ -100,6 +100,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        #if APEX_DRIVER_PRACTICE
+        // Inspecting an app through Accessibility can also send reopen. After
+        // Stop, only the explicit Driver Dev menu command may start a new run.
+        guard controller.model.phase != .idle && controller.model.phase != .ended else { return false }
+        #endif
         invoke()
         return false
     }
@@ -396,7 +401,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                          action: #selector(toggleMute), keyEquivalent: "").target = self
         }
         if controller.model.isVisible {
-            menu.addItem(withTitle: "Stop Preview", action: #selector(stop), keyEquivalent: "").target = self
+            #if APEX_DRIVER_PRACTICE
+            let stopTitle = "Stop Practice"
+            #else
+            let stopTitle = "Stop Preview"
+            #endif
+            menu.addItem(withTitle: stopTitle, action: #selector(stop), keyEquivalent: "").target = self
         }
         #if APEX_DRIVER_PRACTICE
         menu.addItem(.separator())
@@ -716,7 +726,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let body = NSTextField(wrappingLabelWithString: """
             This session controls only its own practice window. No microphone or paid model is used.
 
-            Try “select Blue cable”, then “Type test into Note”. Each action needs ⌘↵. Esc declines.
+            Try “select Blue cable”, then “Type test into Note”. Approve clicks, typing and scrolling with ⌘↵. Esc declines.
 
             Saving code restarts practice and clears the window.
             """)
