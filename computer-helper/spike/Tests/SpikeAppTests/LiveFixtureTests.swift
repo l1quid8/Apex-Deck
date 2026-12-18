@@ -20,6 +20,7 @@ final class LiveFixtureTests: XCTestCase {
     guard let path = ProcessInfo.processInfo.environment["APEX_DRIVER_TEST_FIXTURE"] else {
       throw XCTSkip("LiveFixture/scripts/run.sh --check only")
     }
+    guard Server.sessionAvailable() else { throw Refusal("fixture_requires_unlocked_session") }
     let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
     let bundle = try XCTUnwrap(Bundle(url: url)?.bundleIdentifier)
     let prefix = "test.apexdriver.livefixture."
@@ -37,15 +38,19 @@ final class LiveFixtureTests: XCTestCase {
     defer { if child.isRunning { child.terminate() }; child.waitUntilExit() }
     let id = child.processIdentifier
     let root = AXUIElementCreateApplication(id)
-    let window: AXUIElement = try eventually {
+    // AX can publish the title before the window has an on-screen CG number.
+    let (window, number): (AXUIElement, CGWindowID) = try eventually {
       let windows = BackgroundSupport.allWindows(root: root)
-      return windows.count == 1 && string(windows[0], kAXTitleAttribute) == "Live Fixture" ? windows[0] : nil
+      guard child.isRunning, windows.count == 1, let window = windows.first,
+        string(window, kAXTitleAttribute) == "Live Fixture", pid(window) == id,
+        let number = windowNumber(window),
+        LiveHelperBackend.windowRows().contains(where: { $0.pid == id && $0.windowID == number })
+      else { return nil }
+      return (window, number)
     }
     let app = try XCTUnwrap(NSRunningApplication(processIdentifier: id))
-    let number = try XCTUnwrap(windowNumber(window))
     guard child.isRunning, app.bundleIdentifier == bundle,
-      app.executableURL?.resolvingSymlinksInPath() == child.executableURL,
-      pid(window) == id, LiveHelperBackend.windowRows().contains(where: { $0.pid == id && $0.windowID == number })
+      app.executableURL?.resolvingSymlinksInPath() == child.executableURL
     else { throw Refusal("wrong_fixture") }
 
     let frame = try XCTUnwrap(rect(window))
@@ -66,10 +71,12 @@ final class LiveFixtureTests: XCTestCase {
     XCTAssertTrue(try XCTUnwrap(rect(items)).contains(try XCTUnwrap(rect(control("AXCell", "Item 1")))))
 
     let (numeric, _) = try AXDial.begin(size)
-    _ = try numeric.set(37, live: size)
+    let requested = 43.199999999999996  // Third Size nudge from 24, serialized as "43.2" on macOS.
+    let displayed = try XCTUnwrap(Double(NSNumber(value: requested).stringValue))
+    _ = try numeric.set(requested, live: size)
     XCTAssertEqual(size.readNumber(), 24)
-    _ = try numeric.end(live: size)
-    XCTAssertEqual(size.readNumber(), 37)
+    XCTAssertEqual(try numeric.end(live: size).value, displayed)
+    XCTAssertEqual(size.readNumber(), displayed)
     let (dial, _) = try AXDial.begin(slider)
     _ = try dial.set(0.75, live: slider)
     XCTAssertEqual(slider.readNumber(), 0.75)
@@ -83,7 +90,7 @@ final class LiveFixtureTests: XCTestCase {
     let events = try recorded()
     XCTAssertEqual(events.compactMap { $0["event"] as? String }, ["start", "size", "warmth", "warmth"])
     XCTAssertEqual(events.compactMap { $0["seq"] as? Int }, [1, 2, 3, 4])
-    XCTAssertEqual(events.compactMap { $0["size"] as? Double }, [24, 37, 37, 37])
+    XCTAssertEqual(events.compactMap { $0["size"] as? Double }, [24, displayed, displayed, displayed])
     XCTAssertEqual(events.compactMap { $0["warmth"] as? Double }, [0.5, 0.5, 0.75, 0.5])
     XCTAssertTrue(events.allSatisfy { $0["delayed_count"] as? Int == 0 && $0["selected_row"] is NSNull })
     let times = events.compactMap { $0["uptime_ms"] as? Int }

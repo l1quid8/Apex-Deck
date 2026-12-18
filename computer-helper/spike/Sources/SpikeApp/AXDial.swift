@@ -9,7 +9,7 @@ protocol DialElement {
   var frame: DialFrame? { get }
   func isSame(_ other: DialElement) -> Bool
   func readNumber() -> Double?            // current value as a finite number
-  func bound(_ key: String) -> Double?    // kAXMinValueAttribute / kAXMaxValueAttribute
+  func bound(_ key: String) -> Double?    // AXMinValue / AXMaxValue / AXValueIncrement
   func valueSettable() -> Bool
   func write(_ v: Double) -> Bool         // AXValue write only; never input events
 }
@@ -55,6 +55,8 @@ final class AXDial {
   struct Reading: Equatable { let value: Double; let min: Double; let max: Double }
   private let element: DialElement
   private var policy: DialPolicy
+  private var lastObserved: Double
+  private let increment: Double?
   private var open = true
   private let clock: () -> TimeInterval
 
@@ -79,13 +81,18 @@ final class AXDial {
   /// The reading `begin` would return, with no dial opened and nothing written to the element.
   static func probe(_ element: DialElement) throws -> Reading { try start(element).1 }
 
-  private init(_ e: DialElement, _ p: DialPolicy, _ c: @escaping () -> TimeInterval) { element = e; policy = p; clock = c }
+  private init(_ e: DialElement, _ p: DialPolicy, _ c: @escaping () -> TimeInterval) {
+    element = e; policy = p; clock = c
+    lastObserved = p.original
+    increment = e.bound(kAXValueIncrementAttribute)
+  }
 
   private func check(_ current: DialElement) throws {
     guard open else { throw DialRefusal.notOpen }
     guard element.isSame(current), !policy.isStale(role: current.role, frame: current.frame),
       current.valueSettable(), current.bound(kAXMinValueAttribute) == policy.min,
-      current.bound(kAXMaxValueAttribute) == policy.max else {
+      current.bound(kAXMaxValueAttribute) == policy.max,
+      current.bound(kAXValueIncrementAttribute) == increment else {
       open = false
       throw DialRefusal.elementStale
     }
@@ -93,16 +100,35 @@ final class AXDial {
     _ = try reading()
   }
 
-  private func reading() throws -> Reading {
-    // Some AX sliders expose single-precision values. A successful setter alone
-    // is not evidence, and an ignored write must never be retried automatically.
+  // Only a post-write read can differ from the previous observation. Accept the
+  // actual wire representation, or the nearest tick of an advertised increment.
+  // Never infer precision from an arbitrary edit or retry an ignored setter.
+  private func confirms(_ value: Double, requested: Double) -> Bool {
+    if value == requested { return true }
+    guard (requested > lastObserved && value > lastObserved) ||
+      (requested < lastObserved && value < lastObserved) else { return false }
+    if policy.kind == .numericText, DialPolicy.parse(NSNumber(value: requested).stringValue) == value {
+      return true
+    }
+    if policy.kind == .slider, Float(value).isFinite, Float(value) == Float(requested) { return true }
+    guard let step = increment, step.isFinite, step > 0, step <= policy.max - policy.min else { return false }
+    let ticks = ((requested - policy.original) / step).rounded()
+    return value == policy.original + ticks * step
+  }
+
+  private func reading(afterWrite requested: Double? = nil) throws -> Reading {
     guard let value = element.readNumber(), value.isFinite, (policy.min...policy.max).contains(value),
-      value == policy.current || (policy.kind == .slider && Float(value).isFinite && Float(value) == Float(policy.current))
-    else {
+      requested.map({ confirms(value, requested: $0) }) ?? (value == lastObserved) else {
       open = false
       throw DialRefusal.elementStale
     }
+    lastObserved = value
     return Reading(value: value, min: policy.min, max: policy.max)
+  }
+
+  private func writeAndRead(_ value: Double?) throws -> Reading {
+    if let value, !element.write(value) { open = false; throw DialRefusal.notAllowed }
+    return try reading(afterWrite: value)
   }
 
   /// `live` is the element re-resolved by the caller from the same ref; it must still be the same one.
@@ -110,8 +136,7 @@ final class AXDial {
     try check(live)
     switch try policy.set(value, now: clock()) {
     case .write(let v):
-      guard element.write(v) else { open = false; throw DialRefusal.notAllowed }
-      return try reading()
+      return try writeAndRead(v)
     case .deferred(let v):
       return Reading(value: v, min: policy.min, max: policy.max)
     }
@@ -120,15 +145,13 @@ final class AXDial {
   func end(live: DialElement) throws -> Reading {
     try check(live)
     open = false
-    if let v = policy.end(now: clock()), !element.write(v) { throw DialRefusal.notAllowed }
-    return try reading()
+    return try writeAndRead(policy.end(now: clock()))
   }
 
   func revert(live: DialElement) throws -> Reading {
     try check(live)
     open = false
-    if let v = policy.revert(), !element.write(v) { throw DialRefusal.notAllowed }
-    return try reading()
+    return try writeAndRead(policy.revert())
   }
 
   /// Onset, takeover, stop: end with no further write.

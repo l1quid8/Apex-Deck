@@ -4,9 +4,9 @@ This disposable AppKit window records what the target app received during ApexDr
 
 ## Automated Mac check
 
-From this directory, run `scripts/run.sh --check` on a Mac with Accessibility and Screen Recording already granted to the test runner. It builds a separate ad-hoc signed app with a unique bundle ID, opens it in the background, checks the child process and window identity, and removes that copy after the run. It uses no provider, microphone, synthetic keys, or pointer events.
+From this directory, run `scripts/run.sh --check` on an unlocked Mac with Accessibility and Screen Recording already granted to the test runner. It builds a separate ad-hoc signed app with a unique bundle ID, opens it in the background, checks the child process and window identity, and removes that copy after the run. It uses no provider, microphone, synthetic keys, or pointer events.
 
-The check uses the Preview helper's real accessibility projector and dials. It verifies that Size stays at 24 until release, that one edit commits 37, and that Warmth changes and reverts. It compares the field readbacks to the app's own event stream. It then runs 20 no-input trials with a blinking patch and two positive controls using the slider and its color swatch. Each trial needs visible motion before the check and fresh frames during it. This exercises LiveCapture and ActionCheck independently of the installed session and human approval path.
+The check uses the Preview helper's real accessibility projector and dials. It verifies that Size stays at 24 until release, that one fractional edit commits the displayed decimal (43.2), and that Warmth changes and reverts. It compares the field readbacks to the app's own event stream. It then runs 20 no-input trials with a blinking patch and two positive controls using the slider and its color swatch. Each trial needs visible motion before the check and fresh frames during it. This exercises LiveCapture and ActionCheck independently of the installed session and human approval path.
 
 ## Hands-on check
 

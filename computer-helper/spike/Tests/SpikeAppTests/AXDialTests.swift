@@ -5,16 +5,22 @@ import SpikeCore
 
 final class AXDialTests: XCTestCase {
   final class Box { var value = 0.5; var writes: [Double] = []; var frame = DialFrame(0, 0, 100, 20); var settable = true
-    var lo: Double? = 0; var hi: Double? = 1; var role = "AXSlider"; var loseReadback = false; var ignore = false }
+    var lo: Double? = 0; var hi: Double? = 1; var role = "AXSlider"; var loseReadback = false; var ignore = false
+    var increment: Double?
+    var format: (Double) -> Double = { $0 }
+  }
   struct Fake: DialElement {
     let id: Int; let box: Box
     var role: String { box.role }
     var frame: DialFrame? { box.frame }
     func isSame(_ o: DialElement) -> Bool { (o as? Fake)?.id == id }
     func readNumber() -> Double? { box.loseReadback && !box.writes.isEmpty ? nil : box.value }
-    func bound(_ k: String) -> Double? { k == kAXMinValueAttribute ? box.lo : box.hi }
+    func bound(_ k: String) -> Double? {
+      if k == kAXValueIncrementAttribute { return box.increment }
+      return k == kAXMinValueAttribute ? box.lo : box.hi
+    }
     func valueSettable() -> Bool { box.settable }
-    func write(_ v: Double) -> Bool { box.writes.append(v); if !box.ignore { box.value = v }; return true }
+    func write(_ v: Double) -> Bool { box.writes.append(v); if !box.ignore { box.value = box.format(v) }; return true }
   }
   var t = 0.0
   func begin(_ b: Box) throws -> (AXDial, AXDial.Reading) { try AXDial.begin(Fake(id: 1, box: b), clock: { self.t }) }
@@ -62,6 +68,46 @@ final class AXDialTests: XCTestCase {
     XCTAssertEqual(try d.end(live: Fake(id: 1, box: b)).value, 50)
     XCTAssertEqual(b.writes, [50])
   }
+  func testFractionalSizeVerifiesTheDecimalActuallyWrittenOnce() throws {
+    let b = Box(); b.role = "AXTextField"; b.value = 24; b.lo = 8; b.hi = 72
+    b.format = { Double(NSNumber(value: $0).stringValue)! }
+    let live = Fake(id: 1, box: b)
+    let (dial, _) = try begin(b)
+    let target = 43.199999999999996
+    _ = try dial.set(target, live: live)
+    XCTAssertTrue(b.writes.isEmpty)
+    XCTAssertEqual(try dial.end(live: live).value, b.format(target))
+    XCTAssertEqual(b.writes, [target])
+  }
+
+  func testStepperTracksConfirmedTicksAndRefusesAnExternalEdit() throws {
+    let b = Box(); b.role = "AXIncrementor"; b.value = 24; b.hi = 72
+    b.increment = 1; b.format = { $0.rounded() }
+    let live = Fake(id: 1, box: b)
+    let (dial, _) = try begin(b)
+    XCTAssertEqual(try dial.set(25.7, live: live).value, 26)
+    t = 1
+    XCTAssertEqual(try dial.set(28.2, live: live).value, 28)
+    b.value = 28.2
+    XCTAssertThrowsError(try dial.revert(live: live))
+    XCTAssertEqual(b.writes, [25.7, 28.2])
+  }
+
+  func testUnverifiedRoundingAndIgnoredWritesFailClosed() throws {
+    for result in [24.0, 23, 25, 27, 26] {
+      let b = Box(); b.role = "AXIncrementor"; b.value = 24; b.hi = 72
+      b.increment = result == 26 ? nil : 1
+      b.format = { _ in result }
+      let (dial, _) = try begin(b)
+      XCTAssertThrowsError(try dial.set(25.7, live: Fake(id: 1, box: b)))
+      XCTAssertFalse(dial.isOpen)
+      XCTAssertEqual(b.writes.count, 1)
+    }
+    let b = Box(); b.ignore = true
+    let (dial, _) = try begin(b)
+    XCTAssertThrowsError(try dial.set(b.value.nextUp, live: Fake(id: 1, box: b)))
+  }
+
   func testMissingReadbackDoesNotEchoTheRequestedValue() throws {
     let b = Box()
     let (dial, _) = try begin(b)
