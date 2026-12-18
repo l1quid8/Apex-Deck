@@ -12,6 +12,16 @@
 
 ## 1 / How to use this packet
 
+### Local iteration on macOS
+
+Run `npm run driver:test -- --watch` from the task worktree. Keep it running while fixing a bug. Add a failing case with synthetic data, save the fix, and check the next result. A change during compilation queues a fresh run. Ctrl-C stops the watcher. Omit `--watch` for a single run with an exit code. Cargo uses cached dependencies offline.
+
+- The default checks exercise the Island controller, Rust Host and helper separately. Local test doubles supply model replies and approval events. They cannot authorize a desktop action.
+- Add `--fixture` on an unlocked Mac with Accessibility access to select a row and verify a Note write by accessibility readback in a temporary background Live Fixture. Only that child receives writes. This does not test foreground keystrokes.
+- Run `npm run driver:test -- --full --fixture` before packaging. This adds the full app tests, planner transport fixtures, broader helper checks and live-window capture with blink and positive controls. Capture requires Screen Recording access.
+
+The regression command is `Type test into Note without submitting`. It should produce a single “Type into ‘Note’?” cue after a row is selected. Pause and Resume must leave Note unchanged. Use double quotes around multiword values. Keep the installed Preview running throughout local iteration. Package the combined fixes for signed integration checks only when ready. The local loop does not install, contact Venice, operate a microphone or replace physical acceptance.
+
 For every case record **pass, fail, blocked, skipped or unrun**, exact build, route, input profile, test seed, observed event sequence, expected and actual counts, failure category and a reference to sanitized evidence. A blocked required test cannot pass a gate. Keep mock, developer-signed, packaged and provider-backed results separate.
 
 Run a deterministic, offline harness first. A simulated provider must be able to delay, reorder, duplicate, truncate or corrupt a proposal. A synthetic OS clock must reproduce races without real input. Then run an instrumented local fixture on a logged-in test Mac. Finally repeat the critical paths with the exact signed helper, configured model and approved disposable app. Synthetic results establish logic. Only real delivery tests establish Mac behavior.

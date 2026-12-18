@@ -8,7 +8,7 @@ swift build --package-path "$here" >&2
 bin="$(swift build --package-path "$here" --show-bin-path)/LiveFixture"
 app="$here/.build/LiveFixture.app"
 bundle=test.apexdriver.livefixture
-if [[ "${1:-}" == --check ]]; then
+if [[ "${1:-}" == --check || "${1:-}" == --check-note ]]; then
   work="$(mktemp -d "${TMPDIR:-/tmp}/live-fixture.XXXXXX")"
   trap 'rm -rf "$work"' EXIT
   app="$work/LiveFixture.app"
@@ -30,9 +30,11 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 codesign --force --sign - "$app" >&2
-if [[ "${1:-}" == --check ]]; then
+if [[ "${1:-}" == --check || "${1:-}" == --check-note ]]; then
+  filter=LiveFixtureTests
+  if [[ "$1" == --check-note ]]; then filter=LiveFixtureTests.testNoteField; fi
   APEX_DRIVER_TEST_FIXTURE="$app" swift test --package-path "$here/../../spike" \
-    -Xswiftc -DAPEXDRIVER_PREVIEW --filter LiveFixtureTests
+    -Xswiftc -DAPEXDRIVER_PREVIEW --filter "$filter"
   exit
 fi
 exec "$app/Contents/MacOS/LiveFixture" "$@"

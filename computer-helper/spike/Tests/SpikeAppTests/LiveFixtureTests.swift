@@ -16,7 +16,10 @@ final class LiveFixtureTests: XCTestCase {
     throw Refusal("fixture_timeout")
   }
 
-  func testLiveWindow() throws {
+  func testNoteField() throws { try withFixture(noteOnly: true) }
+  func testLiveWindow() throws { try withFixture(noteOnly: false) }
+
+  private func withFixture(noteOnly: Bool) throws {
     guard let path = ProcessInfo.processInfo.environment["APEX_DRIVER_TEST_FIXTURE"] else {
       throw XCTSkip("LiveFixture/scripts/run.sh --check only")
     }
@@ -25,11 +28,11 @@ final class LiveFixtureTests: XCTestCase {
     let bundle = try XCTUnwrap(Bundle(url: url)?.bundleIdentifier)
     let prefix = "test.apexdriver.livefixture."
     guard bundle.hasPrefix(prefix), UUID(uuidString: String(bundle.dropFirst(prefix.count))) != nil,
-      AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else { throw Refusal("fixture_preflight_failed") }
+      AXIsProcessTrusted(), noteOnly || CGPreflightScreenCaptureAccess() else { throw Refusal("fixture_preflight_failed") }
     let child = Process()
     child.executableURL = url.appendingPathComponent("Contents/MacOS/LiveFixture")
     child.arguments = ["--background", "--seed", "7"]
-    let log = url.deletingLastPathComponent().appendingPathComponent("events.jsonl")
+    let log = url.deletingLastPathComponent().appendingPathComponent("events-\(UUID()).jsonl")
     try Data().write(to: log, options: .withoutOverwriting)
     let output = try FileHandle(forWritingTo: log)
     defer { try? output.close() }
@@ -61,12 +64,35 @@ final class LiveFixtureTests: XCTestCase {
         let bounds = match.frame, frame.contains(bounds) else { throw Refusal("missing_control_\(label)") }
       return match.handle
     }
+    let note = try control("AXTextField", "Note")
+    XCTAssertEqual(attr(note, kAXEnabledAttribute) as? Bool, false)
+    if noteOnly {
+      // Check the real fixture's prerequisite and copy a disposable value via
+      // AX only. This never posts keystrokes or approves a driver action.
+      let table = try control("AXTable", "Inventory")
+      let rows = try XCTUnwrap(attr(table, kAXRowsAttribute) as? [AXUIElement])
+      let row = try XCTUnwrap(rows.first)
+      guard child.isRunning, pid(row) == id, pid(table) == id else { throw Refusal("wrong_fixture") }
+      XCTAssertEqual(AXUIElementSetAttributeValue(table, kAXSelectedRowsAttribute as CFString, [row] as CFArray), .success)
+      let enabled: Bool = try eventually {
+        guard attr(note, kAXEnabledAttribute) as? Bool == true else { return nil }
+        return true
+      }
+      XCTAssertTrue(enabled)
+      guard child.isRunning, pid(note) == id, same(element(note, kAXWindowAttribute), window),
+            string(note, kAXValueAttribute) == "" else { throw Refusal("wrong_fixture") }
+      XCTAssertEqual(AXUIElementSetAttributeValue(note, kAXValueAttribute as CFString, "test" as CFString), .success)
+      XCTAssertEqual(string(note, kAXValueAttribute), "test")
+      let last = try XCTUnwrap(recorded().last)
+      XCTAssertEqual(last["selected_row"] as? String, "Blue adapter")
+      XCTAssertEqual(last["delayed_count"] as? Int, 0)
+      return
+    }
     let slider = AXDialElement(ax: try control("AXSlider", "Warmth"))
     let size = AXDialElement(ax: try control("AXTextField", "Size"))
     XCTAssertEqual(try AXDial.probe(slider), .init(value: 0.5, min: 0, max: 1))
     XCTAssertEqual(try AXDial.probe(size), .init(value: 24, min: 8, max: 72))
     XCTAssertEqual(attr(try control("AXButton", "Archive"), kAXEnabledAttribute) as? Bool, false)
-    XCTAssertEqual(attr(try control("AXTextField", "Note"), kAXEnabledAttribute) as? Bool, false)
     let items = try control("AXScrollArea", "Items")
     XCTAssertTrue(try XCTUnwrap(rect(items)).contains(try XCTUnwrap(rect(control("AXCell", "Item 1")))))
 

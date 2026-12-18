@@ -42,10 +42,55 @@ pub(super) struct Cue {
     pub answer: Option<oneshot::Sender<bool>>,
 }
 
+#[derive(Clone)]
 pub(super) struct Goal {
-    /// Goal text with quoted literals already replaced by value handles.
+    /// Goal text with literals already replaced by value handles.
     pub text: String,
     pub handles: HashMap<String, String>,
+    /// A short unquoted typing command permits only one replacement in this field.
+    pub field: Option<String>,
+}
+
+impl Goal {
+    pub fn parse(text: &str) -> Option<Self> {
+        // Accept only a whole, unambiguous command. Never infer the end of a
+        // multi-word value, or mistake quotes around a destination for the value.
+        let text_body = text.trim();
+        if let Some((verb, rest)) = text_body.split_once(char::is_whitespace) {
+            let rest = rest.trim_start();
+            if verb.eq_ignore_ascii_case("type") && !rest.starts_with(['"', '“']) {
+                if text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}']) {
+                    return None;
+                }
+                let mut words = rest.strip_suffix('.').unwrap_or(rest).split_whitespace();
+                let value = words.next()?;
+                if !value.chars().all(char::is_alphanumeric)
+                    || !words.next()?.eq_ignore_ascii_case("into")
+                {
+                    return None;
+                }
+                let field = super::protocol::plain_label(words.next()?)?;
+                if !field.chars().all(char::is_alphabetic) {
+                    return None;
+                }
+                let suffix = match (words.next(), words.next(), words.next()) {
+                    (None, None, None) => "",
+                    (Some(a), Some(b), None)
+                        if a.eq_ignore_ascii_case("without") && b.eq_ignore_ascii_case("submitting") =>
+                        " without submitting",
+                    _ => return None,
+                };
+                return Some(Self {
+                    text: format!("Type v1 into {field}{suffix}"),
+                    handles: HashMap::from([("v1".into(), value.into())]),
+                    field: Some(field),
+                });
+            }
+        }
+        let (clean, values) = super::protocol::extract_literals(text);
+        let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
+        Some(Self { text: clean, handles, field: None })
+    }
 }
 
 /// State shared between the session loop and the decision task. Locked only
@@ -207,6 +252,24 @@ pub(super) fn random_hex(bytes: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_typing_commands_are_whole_commands_or_require_quotes() {
+        let goal = Goal::parse("TYPE  Café  INTO  Note WITHOUT SUBMITTING.").unwrap();
+        assert_eq!(goal.text, "Type v1 into Note without submitting");
+        assert_eq!(goal.handles["v1"], "Café");
+        assert_eq!(goal.field.as_deref(), Some("Note"));
+        for bad in [
+            "Type two words into Note", "Type this into", "Type this into Note and submit",
+            "Type this into “Note”", "Type this\ninto Note", "Type this\tinto Note",
+        ] {
+            assert!(Goal::parse(bad).is_none(), "{bad}");
+        }
+        let quoted = Goal::parse("Type “two words” into the note").unwrap();
+        assert_eq!(quoted.handles["v1"], "two words");
+        assert_eq!(quoted.text, "Type v1 into the note");
+        assert_eq!(Goal::parse("select Blue cable").unwrap().text, "select Blue cable");
+    }
 
     fn cmd(state: &Preview, op: &str) -> Command {
         Command {

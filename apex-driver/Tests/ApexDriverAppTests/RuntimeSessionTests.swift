@@ -527,8 +527,20 @@ struct IslandControllerTests {
         try daemon.answer("ready")
         try await waitUntil { ui.isLive && !ui.busy }
 
+        ui.handle(.phase(.listening))
+        ui.openText()
+        let command = "Type test into Note without submitting"
+        ui.updateDraft(command)
+        ui.submitDraft()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        let request = try daemon.request()
+        #expect(request["op"] as? String == "text" && request["text"] as? String == command)
+        try daemon.answer("ready")
         let id = String(repeating: "a", count: 32)
-        ui.handle(.confirm(actionID: id, message: .confirm("Type your note?")))
+        let cue = #"{"version":1,"event":"confirm","action_id":"\#(id)","message":{"kind":"confirm","spans":[{"text":"Type into “Note”?"}],"cue":"⌘↵ · Esc"}}"#
+        try daemon.server.sendLine(Data(cue.utf8) + [10])
+        try await waitUntil { !ui.busy && ui.model.pendingActionID == id }
+        #expect(ui.model.pendingConfirm?.words == "Type into “Note”?")
         ui.togglePause()
         try await waitUntil { daemon.server.hasPendingInput() }
         #expect(try daemon.request()["op"] as? String == "pause")

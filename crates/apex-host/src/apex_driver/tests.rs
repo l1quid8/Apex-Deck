@@ -787,6 +787,92 @@ mod live {
     }
 
     #[tokio::test]
+    async fn note_without_quotes_is_private_and_requires_one_approval() {
+        let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+        let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
+        r.app.send("text", json!({"text":"Type test into Note without submitting"})).await;
+        assert_eq!(r.app.next().await["state"], "ready");
+        let reply = r.app.until(|v| is_confirm(v) || v["event"] == "shelf").await;
+        assert_eq!(d.goals.lock().unwrap()[0], "Type v1 into Note without submitting");
+        let confirm = reply.last().unwrap();
+        assert!(is_confirm(confirm), "{reply:?}");
+        assert_eq!(confirm["message"]["spans"][0]["text"], "Type into “Note”?");
+        assert!(!confirm.to_string().contains("test"));
+        assert_eq!(r.count("driver/act"), 0);
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        let seen = r.app.goal_over().await;
+        assert!(!seen.iter().any(|v| v.to_string().contains("test")));
+        assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "Typed without submitting");
+        assert_eq!((r.count("driver/act"), r.count("driver/observe")), (1, 1));
+        let log = r.log.lock().unwrap();
+        let act = &log.iter().find(|(m, _)| m == "driver/act").unwrap().1;
+        assert_eq!(act["value"], "test");
+        assert_eq!(act["proposal"], json!({"verb":"replace_field","view":1,"ref":"e2","value":"v1"}));
+    }
+
+    #[tokio::test]
+    async fn note_uncertain_delivery_cannot_be_replayed() {
+        let reply = Arc::new(|method: &str, p: &serde_json::Value| {
+            let mut response = default_reply(method, p)?;
+            if method == "driver/act" { response["status"] = json!("uncertain"); }
+            Some(response)
+        });
+        let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+        let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+        goal(&mut r.app, "Type test into Note").await;
+        let confirm = r.app.event("confirm").await;
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        r.app.until(|v| v["phase"] == "held").await;
+        assert!(r.core.lock().unwrap().goal.is_none());
+        r.app.send("continue", json!({})).await;
+        r.app.until(|v| v["phase"] == "ready").await;
+        assert_eq!((r.count("driver/act"), r.count("driver/observe")), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn note_requires_an_unambiguous_enabled_field_and_literal_before_model_use() {
+        for mode in ["disabled", "duplicate", "missing", "unclear"] {
+            let reply = Arc::new(move |method: &str, p: &serde_json::Value| {
+                let mut response = default_reply(method, p)?;
+                if method == "driver/observe" {
+                    let fields = response["elements"].as_array_mut().unwrap();
+                    match mode {
+                        "disabled" => fields[1]["enabled"] = json!(false),
+                        "duplicate" => {
+                            let mut duplicate = fields[1].clone();
+                            duplicate["ref"] = json!("e3");
+                            fields.push(duplicate);
+                        }
+                        "missing" => fields[1]["label"] = json!("Other"),
+                        _ => {}
+                    }
+                }
+                Some(response)
+            });
+            let d = decider(click_then_finish, false);
+            let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+            let command = if mode == "unclear" { "Type two words into Note" } else { "Type Sample into Note" };
+            goal(&mut r.app, command).await;
+            let reply = r.app.until(|v| is_confirm(v) || v["event"] == "shelf").await;
+            assert_eq!(reply.last().unwrap()["message"]["kind"], "steer", "{mode}: {reply:?}");
+            assert_eq!(d.calls.load(Ordering::SeqCst), 0);
+            assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn note_refuses_unknown_handles_and_substitutes_before_a_cue() {
+        for proposal in [replace_field(1, "e2", "v2"), replace_field(1, "e1", "v1"), click(1, "e1")] {
+            let d = decider(move |_, _| Ok(proposal.clone()), false);
+            let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+            goal(&mut r.app, "type Sample into Note").await;
+            let reply = r.app.until(|v| is_confirm(v) || v["event"] == "shelf").await;
+            assert_eq!(reply.last().unwrap()["message"]["kind"], "steer", "{reply:?}");
+            assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
+        }
+    }
+
+    #[tokio::test]
     async fn typed_text_stays_in_the_host_and_is_resolved_locally() {
         let d = decider(|n, r| { let v = view_of(r); Ok(if n == 0 { replace_field(v, "e2", "v1") } else { finish(v) }) }, false);
         let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;

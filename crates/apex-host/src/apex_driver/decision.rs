@@ -317,13 +317,13 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
         let (profile, goal, rev) = {
             let core = run.core.lock().unwrap();
-            (core.profile.clone(), core.goal.as_ref().map(|g| (g.text.clone(), g.handles.clone())), core.intent_revision)
+            (core.profile.clone(), core.goal.clone(), core.intent_revision)
         };
         let Some((config, level)) = (run.deps.profile)(profile.as_deref()) else {
             return run.end(gen, "warn", "Choose a qualified model first");
         };
-        let Some((goal_text, handles)) = goal else {
-            return run.end(gen, "steer", "Tell me what you'd like done");
+        let Some(Goal { text: goal_text, handles, field }) = goal else {
+            return run.end(gen, "steer", "Put the text to type in double quotes and name the field");
         };
 
         let view = {
@@ -343,6 +343,27 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         if let Some(reason) = observation.withheld {
             return run.end(gen, "warn", withheld_sentence(reason));
         }
+
+        // Bind the direct command to one text control, never a nearby label or a
+        // second field. The helper revalidates the same ref after approval.
+        let direct_target = if let Some(name) = &field {
+            let mut matches = observation.elements.iter().filter(|e| {
+                matches!(e.role.as_str(), "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox")
+                    && e.label.trim().eq_ignore_ascii_case(name)
+            });
+            let Some(element) = matches.next() else {
+                return run.end(gen, "steer", "I couldn't find that text field");
+            };
+            if matches.next().is_some() {
+                return run.end(gen, "steer", "I found more than one field with that name");
+            }
+            if !element.enabled {
+                return run.end(gen, "steer", "That field is disabled");
+            }
+            Some(&element.element_ref)
+        } else {
+            None
+        };
 
         let decided = run
             .deps
@@ -371,6 +392,11 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         };
         if proposal.view != view {
             return run.end(gen, "warn", "The screen changed before I could act");
+        }
+        if let Some(expected) = direct_target {
+            if !matches!(&proposal.verb, Verb::ReplaceField { target, .. } if target == expected) {
+                return run.end(gen, "steer", "I couldn't confirm the requested field");
+            }
         }
 
         let (sentence, ask, value) = match &proposal.verb {
@@ -441,14 +467,16 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 let way = if *direction == Direction::Down { "down" } else { "up" };
                 (format!("Scrolling the list {way}"), format!("Scroll {way}?"), None)
             }
-            Verb::ReplaceField { value, .. } => {
+            Verb::ReplaceField { value, target } => {
                 let literal = handles.get(value).filter(|v| {
-                    !v.contains(['\n', '\r']) && v.encode_utf16().count() <= 512
+                    !v.chars().any(char::is_control) && !v.contains(['\u{2028}', '\u{2029}'])
+                        && v.encode_utf16().count() <= 512
                 });
                 let Some(literal) = literal else {
-                    return run.end(gen, "warn", "I can't type that into a field");
+                    return run.end(gen, "steer", "Put one line of text in double quotes and try again");
                 };
-                ("Typing your note".into(), "Type your note?".into(), Some(literal.clone()))
+                let ask = label(&observation, target).map_or("Type into this field?".into(), |l| format!("Type into “{l}”?"));
+                ("Typing into the field".into(), ask, Some(literal.clone()))
             }
         };
 
@@ -473,6 +501,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
 
         let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref()).await?;
         match receipt.status {
+            // A single-field command is complete. Don't send the edited field
+            // back to the provider or let it propose a follow-up submit.
+            ReceiptStatus::Verified if field.is_some() && receipt.effects == 1 =>
+                return run.end(gen, "status", "Typed without submitting"),
+            ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if field.is_some() =>
+                return run.end(gen, "warn", "I couldn't verify the edit — check the field"),
             ReceiptStatus::Verified | ReceiptStatus::NotChecked => {}
             ReceiptStatus::NoVisibleChange => {
                 run.emit(shelf_event("status", "That didn't seem to change anything"));
@@ -592,6 +626,11 @@ async fn confirm_and_act(
     }
     let (rev, session) = {
         let mut core = run.core.lock().unwrap();
+        // A timeout or takeover after dispatch must not make a single edit
+        // replayable via Continue, even if we never get its receipt.
+        if core.goal.as_ref().is_some_and(|goal| goal.field.is_some()) {
+            core.goal = None;
+        }
         core.acting = true;
         (core.intent_revision, core.session.clone())
     };
@@ -647,14 +686,9 @@ async fn confirm_and_act(
 }
 
 pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) {
-    let (clean, values) = super::protocol::extract_literals(text);
-    let handles = values
-        .into_iter()
-        .enumerate()
-        .map(|(i, v)| (format!("v{}", i + 1), v))
-        .collect();
+    let goal = Goal::parse(text);
     let mut core = core.lock().unwrap();
-    core.goal = Some(Goal { text: clean, handles });
+    core.goal = goal;
     core.intent_revision += 1;
     // The caller has already interrupted; this is the generation to run under.
     (core.planning_generation, watch::channel(false).0)
