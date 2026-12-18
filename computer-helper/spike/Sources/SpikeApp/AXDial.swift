@@ -83,14 +83,22 @@ final class AXDial {
 
   private func check(_ current: DialElement) throws {
     guard open else { throw DialRefusal.notOpen }
-    guard element.isSame(current), !policy.isStale(role: current.role, frame: current.frame) else {
+    guard element.isSame(current), !policy.isStale(role: current.role, frame: current.frame),
+      current.valueSettable(), current.bound(kAXMinValueAttribute) == policy.min,
+      current.bound(kAXMaxValueAttribute) == policy.max else {
       open = false
       throw DialRefusal.elementStale
     }
+    // Do not overwrite an edit that happened since begin or the last confirmed write.
+    _ = try reading()
   }
 
   private func reading() throws -> Reading {
-    guard let value = element.readNumber(), value.isFinite, (policy.min...policy.max).contains(value) else {
+    // Some AX sliders expose single-precision values. A successful setter alone
+    // is not evidence, and an ignored write must never be retried automatically.
+    guard let value = element.readNumber(), value.isFinite, (policy.min...policy.max).contains(value),
+      value == policy.current || (policy.kind == .slider && Float(value).isFinite && Float(value) == Float(policy.current))
+    else {
       open = false
       throw DialRefusal.elementStale
     }
@@ -112,12 +120,6 @@ final class AXDial {
   func end(live: DialElement) throws -> Reading {
     try check(live)
     open = false
-    if policy.kind == .numericText {
-      // No writes yet. Don't overwrite a concurrent edit or a now-protected field.
-      guard live.valueSettable(), live.readNumber() == policy.original,
-        live.bound(kAXMinValueAttribute) == policy.min, live.bound(kAXMaxValueAttribute) == policy.max
-      else { throw DialRefusal.elementStale }
-    }
     if let v = policy.end(now: clock()), !element.write(v) { throw DialRefusal.notAllowed }
     return try reading()
   }
