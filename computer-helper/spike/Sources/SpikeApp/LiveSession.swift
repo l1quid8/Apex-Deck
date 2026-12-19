@@ -156,6 +156,9 @@ final class LiveSession: @unchecked Sendable {
   private let ledger = LiveActionLedger()
   /// The one action ⌘↵ approved and no act has spent yet. Set only by the key capture.
   private var approvedAction: String?
+  /// Owner-enabled Autopilot: set only by a `driver/fence` open that says so, and cleared by everything that
+  /// clears `approvedAction` or closes the fence (takeover, onset, stop, cue change, act).
+  private var autopilotFence = false
   private var stopping = false
 
   init(session: String, backend: LiveBackend, capture: LiveCueCapturing, config: Config = Config(),
@@ -245,7 +248,7 @@ final class LiveSession: @unchecked Sendable {
   /// Called by the registry from `endLocked`. Never blocks.
   func shutdown() {
     lock.lock()
-    ended = true; stopping = true; fenceOpen = false; cueAction = nil; cueSerial += 1; approvedAction = nil
+    ended = true; stopping = true; fenceOpen = false; cueAction = nil; cueSerial += 1; approvedAction = nil; autopilotFence = false
     lock.unlock()
     capture.stop()
     backend.abortDial()
@@ -327,13 +330,14 @@ final class LiveSession: @unchecked Sendable {
     if let intent { fenceIntent = intent }
     if gen >= generation { generation = gen }
     if !open {
-      fenceOpen = false
+      fenceOpen = false; autopilotFence = false
       // Onset closes the fence first: whatever was approved is void, and an open dial stops writing.
-      approvedAction = nil
+      approvedAction = nil; autopilotFence = false
       backend.abortDial()
     } else {
       // Open only for the current generation, never while a takeover/cue/stop is in force.
       fenceOpen = bound && gen == generation && !takeoverLatched && cueAction == nil && !stopping
+      autopilotFence = fenceOpen && (p["autopilot"] as? Bool) == true
     }
     return .ok(["open": fenceOpen, "planning_generation": NSNumber(value: generation)])
   }
@@ -376,8 +380,8 @@ final class LiveSession: @unchecked Sendable {
     let intentStale = binding.intentRevision < maxIntent
     maxIntent = max(maxIntent, binding.intentRevision)
     // One approval covers exactly one action; any effect attempt spends it, whatever the outcome.
-    let approved = approvedAction == id
-    if Self.effectVerbs.contains(verb) { approvedAction = nil }
+    let approved = approvedAction == id || (autopilotFence && fenceOpen && !takeoverLatched && cueAction == nil)
+    if Self.effectVerbs.contains(verb) { approvedAction = nil; autopilotFence = false }
     let state = LiveHelperState(session: session, generation: generation, intent: fenceIntent ?? (intentStale ? maxIntent : binding.intentRevision),
       latestView: latestView, fenceOpen: fenceOpen, takeover: takeoverLatched)
     if cueAction != nil { lock.unlock(); return fail("refused", "cue_pending") }
@@ -395,20 +399,20 @@ final class LiveSession: @unchecked Sendable {
       }
     case .noEffect:
       // point/inspect never post input; the fence still closes after the call.
-      _ = ledger.record(id); fenceOpen = false
+      _ = ledger.record(id); fenceOpen = false; autopilotFence = false
       lock.unlock()
       return receipt(id, view, "verified", 0, "no_input")
     case .allow(let allowed): effect = allowed
     }
     guard let effect else { lock.unlock(); return fail("refused", "bad_proposal") }
-    // Speech, model output and screen text cannot approve: only the key capture's ⌘↵ for THIS action.
+    // Speech, model output and screen text cannot approve: only the key capture's ⌘↵ for THIS action (or the owner's Autopilot fence).
     guard approved else { lock.unlock(); return fail("refused", "not_approved") }
     guard ledger.record(id) else { lock.unlock(); return fail("refused", "action_replayed") }
     executing = true
     let exempt = islandRects
     lock.unlock()
     defer {
-      lock.lock(); executing = false; fenceOpen = false; lock.unlock()
+      lock.lock(); executing = false; fenceOpen = false; autopilotFence = false; lock.unlock()
     }
 
     // Second, independent check of the typed text: the same rules as the SpikeApp ApexDriver struct.
@@ -473,13 +477,13 @@ final class LiveSession: @unchecked Sendable {
     guard !stopping else { lock.unlock(); return .fail("not_allowed") }
     if !pending {
       let was = cueAction != nil
-      cueAction = nil; cueSerial += 1; releasing = false; approvedAction = nil
+      cueAction = nil; cueSerial += 1; releasing = false; approvedAction = nil; autopilotFence = false
       lock.unlock()
       if was { capture.stop() }
       return .ok(["pending": false])
     }
     guard bound, !takeoverLatched, cueAction == nil else { lock.unlock(); return .fail("not_allowed") }
-    cueAction = id; cueSerial += 1; releasing = false; approvedAction = nil
+    cueAction = id; cueSerial += 1; releasing = false; approvedAction = nil; autopilotFence = false
     let serial = cueSerial
     lock.unlock()
     let started = capture.start { [weak self] key in self?.captured(key, serial: serial) }
@@ -498,7 +502,7 @@ final class LiveSession: @unchecked Sendable {
   private func expireCue(serial: Int) {
     lock.lock()
     guard !ended, cueSerial == serial, cueAction != nil, !releasing else { lock.unlock(); return }
-    cueAction = nil; cueSerial += 1; approvedAction = nil
+    cueAction = nil; cueSerial += 1; approvedAction = nil; autopilotFence = false
     lock.unlock()
     capture.stop()
   }
@@ -509,7 +513,7 @@ final class LiveSession: @unchecked Sendable {
     guard !ended, cueSerial == serial, let action = cueAction, !releasing else { lock.unlock(); return }
     switch key {
     case .tapLost:
-      cueAction = nil; cueSerial += 1; fenceOpen = false; takeoverLatched = true; approvedAction = nil
+      cueAction = nil; cueSerial += 1; fenceOpen = false; takeoverLatched = true; approvedAction = nil; autopilotFence = false
       lock.unlock()
       capture.stop()
       backend.abortDial()
@@ -570,7 +574,7 @@ final class LiveSession: @unchecked Sendable {
     if e.kind != .key, e.kind != .flags, islandRects.contains(where: { $0.contains(e.location) }) { lock.unlock(); return }
     guard let reason = Self.takeoverReason(e, releasing: releasing, cuePending: cueAction != nil) else { lock.unlock(); return }
     let hadCue = cueAction != nil
-    fenceOpen = false; takeoverLatched = true; cueAction = nil; cueSerial += 1; releasing = false; approvedAction = nil
+    fenceOpen = false; takeoverLatched = true; cueAction = nil; cueSerial += 1; releasing = false; approvedAction = nil; autopilotFence = false
     lock.unlock()
     if hadCue { capture.stop() }
     backend.abortDial()

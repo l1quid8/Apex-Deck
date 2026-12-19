@@ -452,7 +452,7 @@ impl Drop for Closer {
 
 /// Ask the helper to bind the target window (once), when model decisions are allowed.
 fn caps_json(caps: &decision::Capabilities) -> Value {
-    json!({"decide":caps.decide,"supervised":caps.supervised,"voice_local":caps.voice_local,"voice_cloud":caps.voice_cloud})
+    json!({"decide":caps.decide,"supervised":caps.supervised,"autopilot":caps.autopilot,"voice_local":caps.voice_local,"voice_cloud":caps.voice_cloud})
 }
 
 fn bind_target(

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 pub(super) const MAX_EFFECTS: u32 = 20;
+pub(super) const MAX_EFFECTS_AUTOPILOT: u32 = 300;
 pub(super) const MAX_SESSION: Duration = Duration::from_secs(600);
 pub(super) const CUE_WINDOW: Duration = Duration::from_secs(30);
 
@@ -178,8 +179,12 @@ impl Core {
         Some(cue.action_id)
     }
 
-    pub(super) fn budget_left(&self) -> bool {
-        self.effects < MAX_EFFECTS && self.started.elapsed() < MAX_SESSION
+    #[cfg(test)]
+    pub(super) fn budget_left(&self) -> bool { self.budget_left_for(false) }
+
+    pub(super) fn budget_left_for(&self, autopilot: bool) -> bool {
+        let max = if autopilot { MAX_EFFECTS_AUTOPILOT } else { MAX_EFFECTS };
+        self.effects < max && self.started.elapsed() < MAX_SESSION
     }
 }
 
@@ -401,6 +406,10 @@ mod tests {
         assert!(core.budget_left());
         core.effects = MAX_EFFECTS;
         assert!(!core.budget_left());
+        core.effects = MAX_EFFECTS;
+        assert!(core.budget_left_for(true));
+        core.effects = MAX_EFFECTS_AUTOPILOT;
+        assert!(!core.budget_left_for(true));
         core.effects = 0;
         core.started = Instant::now() - MAX_SESSION - Duration::from_secs(1);
         assert!(!core.budget_left());

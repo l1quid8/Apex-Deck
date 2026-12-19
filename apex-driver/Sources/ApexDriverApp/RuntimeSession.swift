@@ -390,7 +390,7 @@ final class RuntimeSession: @unchecked Sendable {
 
     struct Profile: Equatable, Sendable { let id: String; let name: String; let level: String }
 
-    /// `capability` op. `decide|supervised|voice_local|voice_cloud`. Throws saveFailed.
+    /// `capability` op. `decide|supervised|autopilot|voice_local|voice_cloud`. Throws saveFailed.
     static func setCapability(_ name: String, on: Bool, connections: InstalledRuntime.Connections) async throws {
         try await Task.detached(priority: .userInitiated) {
             let client = RuntimeSession(connections: connections, onLoss: {})
@@ -411,6 +411,8 @@ final class RuntimeSession: @unchecked Sendable {
     /// The four protected flags as the host holds them (`profiles` reply).
     struct Capabilities: Sendable, Equatable {
         var decide = false, supervised = false, voiceLocal = false, voiceCloud = false
+        /// Act without a per-action ⌘↵. Requires `supervised`; the host clears it with either.
+        var autopilot = false
     }
 
     struct DriverSettings: Equatable, Sendable {
@@ -454,11 +456,13 @@ final class RuntimeSession: @unchecked Sendable {
     static func parseCapabilities(_ data: Data) throws -> Capabilities? {
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let raw = object["capabilities"] else { return nil }
-        guard let flags = raw as? [String: Any], Set(flags.keys) == ["decide", "supervised", "voice_local", "voice_cloud"],
+        let base: Set<String> = ["decide", "supervised", "voice_local", "voice_cloud"]
+        guard let flags = raw as? [String: Any], Set(flags.keys) == base || Set(flags.keys) == base.union(["autopilot"]),
               let decide = flags["decide"] as? Bool, let supervised = flags["supervised"] as? Bool,
               let local = flags["voice_local"] as? Bool, let cloud = flags["voice_cloud"] as? Bool
         else { throw Failure.invalidReply }
-        return Capabilities(decide: decide, supervised: supervised, voiceLocal: local, voiceCloud: cloud)
+        return Capabilities(decide: decide, supervised: supervised, voiceLocal: local, voiceCloud: cloud,
+                            autopilot: decide && supervised && (flags["autopilot"] as? Bool ?? false))
     }
 
     /// `profiles` op: qualified model profiles for the menu. Reply, then EOF.

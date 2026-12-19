@@ -19,6 +19,8 @@ use tokio::time::{timeout, timeout_at, Instant};
 /// a per-profile image allowance that §3.7 does not define). Fail closed.
 pub(super) const ALLOW_IMAGE: bool = false;
 const MAX_STEPS: usize = 12;
+/// Autopilot acts without a per-action OK, so a real task needs more room.
+const MAX_STEPS_AUTOPILOT: usize = 60;
 
 // The shared types, the adapter and the capability store are the real ones.
 pub(super) use apex_adapters::live_decision::{
@@ -201,7 +203,7 @@ pub(super) fn list_profiles(path: &std::path::Path) -> Vec<Value> {
 pub(super) fn profiles_reply(profiles: Vec<Value>, caps: &Capabilities) -> Value {
     let mut object = super::protocol::state_line("profiles", None, None);
     object["profiles"] = json!(profiles);
-    object["capabilities"] = json!({"decide":caps.decide,"supervised":caps.supervised,
+    object["capabilities"] = json!({"decide":caps.decide,"supervised":caps.supervised,"autopilot":caps.autopilot,
         "voice_local":caps.voice_local,"voice_cloud":caps.voice_cloud});
     object
 }
@@ -376,8 +378,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
     let mut last_receipt: Option<Receipt> = None;
     // Set once an act is sent; `last_receipt` can't tell, as each decision takes it.
     let mut acted = false;
-    for step in 0..MAX_STEPS {
+    for step in 0..MAX_STEPS_AUTOPILOT {
         run.alive(gen)?;
+        if step >= if (run.deps.caps)().autopilot { MAX_STEPS_AUTOPILOT } else { MAX_STEPS } { break; }
         run.emit(phase_event("thinking"));
 
         // Checked before the target wait: with decisions off no window is ever
@@ -617,7 +620,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             };
             return run.end(gen, "steer", "element_disabled", &disabled_sentence(plain_label(&element.label), what));
         }
-        if !run.core.lock().unwrap().budget_left() {
+        if !run.core.lock().unwrap().budget_left_for((run.deps.caps)().autopilot) {
             run.alive(gen)?;
             run.deps.activity.log("goal_end", json!({"kind":"status","code":"budget_limit"}));
             run.emit(shelf_event("status", "That's my limit for this session"));
@@ -686,66 +689,73 @@ async fn confirm_and_act(
     value: Option<&str>,
 ) -> Option<Receipt> {
     let action_id = random_hex(16)?;
-    let (answer, approval) = oneshot::channel();
-    let window = run.core.lock().unwrap().cue_window;
-    let deadline = Instant::now() + window;
-    {
-        let mut core = run.core.lock().unwrap();
-        if core.planning_generation != gen || core.cue.is_some() {
-            return None;
-        }
-        core.cue = Some(Cue {
-            action_id: action_id.clone(),
-            deadline: deadline.into_std(),
-            answer: Some(answer),
-        });
-        core.cue_off = Some(action_id.clone());
-    }
-    let on = run.rpc.cue(&action_id, true).await;
-    if on.is_err() {
-        // The helper may have armed its tap even though the reply failed: switch it off.
+    // Autopilot (owner-enabled): no cue and no ⌘↵ wait; the rest of admission is unchanged.
+    let autopilot = (run.deps.caps)().autopilot;
+    if autopilot {
+        run.alive(gen)?;
+        run.deps.activity.log("approval", json!({"outcome":"autopilot"}));
+    } else {
+        let (answer, approval) = oneshot::channel();
+        let window = run.core.lock().unwrap().cue_window;
+        let deadline = Instant::now() + window;
         {
             let mut core = run.core.lock().unwrap();
-            if core.planning_generation == gen && core.cue.as_ref().is_some_and(|c| c.action_id == action_id) {
-                core.cue = None;
+            if core.planning_generation != gen || core.cue.is_some() {
+                return None;
             }
+            core.cue = Some(Cue {
+                action_id: action_id.clone(),
+                deadline: deadline.into_std(),
+                answer: Some(answer),
+            });
+            core.cue_off = Some(action_id.clone());
         }
-        ensure_cue_clear(&run.rpc, &run.core).await;
-    }
-    run.alive(gen)?;
-    run.deps.activity.log("cue", json!({"shown":on.is_ok(),"rpc":match &on { Ok(_) => "ok".to_string(), Err(e) => rpc_code(e) }}));
-    if on.is_err() {
-        run.end(gen, "warn", "cue_failed", "I couldn't ask for your OK");
-        return None;
-    }
-    run.emit(confirm_event(&action_id, ask));
-
-    let waited = timeout_at(deadline, approval).await;
-    run.deps.activity.log("approval", json!({"outcome":match &waited {
-        Ok(Ok(true)) => "approved", Ok(Ok(false)) => "declined", Ok(Err(_)) => "invalidated", Err(_) => "timeout" }}));
-    match waited {
-        Ok(Ok(true)) => {}
-        Ok(Ok(false)) => {
-            run.end(gen, "status", "declined", "Okay, I won't do that");
-            return None;
-        }
-        Ok(Err(_)) => return None, // invalidated; whoever took the cue reported it
-        Err(_) => {
-            let expired = {
+        let on = run.rpc.cue(&action_id, true).await;
+        if on.is_err() {
+            // The helper may have armed its tap even though the reply failed: switch it off.
+            {
                 let mut core = run.core.lock().unwrap();
-                let ours = core.planning_generation == gen && core.cue.as_ref().is_some_and(|c| c.action_id == action_id);
-                if ours {
+                if core.planning_generation == gen && core.cue.as_ref().is_some_and(|c| c.action_id == action_id) {
                     core.cue = None;
                 }
-                ours
-            };
-            if expired {
-                // The helper's ⌘↵/Esc tap must not outlive the cue the person was shown.
-                ensure_cue_clear(&run.rpc, &run.core).await;
-                run.emit(super::protocol::confirm_cleared(&action_id, "expired"));
-                run.end(gen, "status", "approval_expired", "Nothing was changed — ask again whenever you're ready");
             }
+            ensure_cue_clear(&run.rpc, &run.core).await;
+        }
+        run.alive(gen)?;
+        run.deps.activity.log("cue", json!({"shown":on.is_ok(),"rpc":match &on { Ok(_) => "ok".to_string(), Err(e) => rpc_code(e) }}));
+        if on.is_err() {
+            run.end(gen, "warn", "cue_failed", "I couldn't ask for your OK");
             return None;
+        }
+        run.emit(confirm_event(&action_id, ask));
+
+        let waited = timeout_at(deadline, approval).await;
+        run.deps.activity.log("approval", json!({"outcome":match &waited {
+            Ok(Ok(true)) => "approved", Ok(Ok(false)) => "declined", Ok(Err(_)) => "invalidated", Err(_) => "timeout" }}));
+        match waited {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                run.end(gen, "status", "declined", "Okay, I won't do that");
+                return None;
+            }
+            Ok(Err(_)) => return None, // invalidated; whoever took the cue reported it
+            Err(_) => {
+                let expired = {
+                    let mut core = run.core.lock().unwrap();
+                    let ours = core.planning_generation == gen && core.cue.as_ref().is_some_and(|c| c.action_id == action_id);
+                    if ours {
+                        core.cue = None;
+                    }
+                    ours
+                };
+                if expired {
+                    // The helper's ⌘↵/Esc tap must not outlive the cue the person was shown.
+                    ensure_cue_clear(&run.rpc, &run.core).await;
+                    run.emit(super::protocol::confirm_cleared(&action_id, "expired"));
+                    run.end(gen, "status", "approval_expired", "Nothing was changed — ask again whenever you're ready");
+                }
+                return None;
+            }
         }
     }
     run.alive(gen)?;
@@ -755,6 +765,12 @@ async fn confirm_and_act(
         let rev = run.core.lock().unwrap().intent_revision;
         let _ = run.rpc.fence(false, gen, rev).await;
         run.end(gen, "warn", "supervised_revoked", "Supervised mode was switched off, so I didn't do it");
+        return None;
+    }
+    if autopilot && !caps.autopilot {
+        let rev = run.core.lock().unwrap().intent_revision;
+        let _ = run.rpc.fence(false, gen, rev).await;
+        run.end(gen, "warn", "autopilot_revoked", "Autopilot was switched off, so I didn't do it");
         return None;
     }
     let (rev, session) = {
@@ -773,7 +789,7 @@ async fn confirm_and_act(
     run.emit(phase_event("acting"));
     run.emit(shelf_event("status", doing));
 
-    let opened = run.rpc.fence(true, gen, rev).await;
+    let opened = if autopilot { run.rpc.fence_autopilot(gen, rev).await } else { run.rpc.fence(true, gen, rev).await };
     if run.alive(gen).is_none() {
         return None;
     }
@@ -856,6 +872,7 @@ mod tests {
         let caps = Capabilities {
             decide: true,
             supervised: false,
+            autopilot: false,
             voice_local: true,
             voice_cloud: false,
         };

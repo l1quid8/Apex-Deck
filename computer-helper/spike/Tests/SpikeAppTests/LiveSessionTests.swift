@@ -314,6 +314,48 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(backend.closes, 1)
   }
 
+  // MARK: Autopilot (owner-enabled): a flagged fence stands in for the key capture, nothing else
+  func testAutopilotFenceAdmitsAnActWithoutApproval() {
+    ready(); autoApprove = false
+    call("driver/fence", ["open": true, "planning_generation": 1, "intent_revision": 1, "autopilot": true])
+    XCTAssertEqual(act(click)["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered.count, 1)
+    // The act spent it: no second act without a fresh flagged open.
+    XCTAssertEqual(act(click, id: action2)["detail"] as? String, "fence_closed")
+  }
+
+  func testAutopilotIsClearedByTakeover() {
+    ready(); autoApprove = false
+    call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true])
+    live.human(LiveHumanEvent(kind: .pointerButton, location: CGPoint(x: 900, y: 900)))
+    XCTAssertNotEqual(act(click)["status"] as? String, "verified")
+    // Even after a fresh observation and an unflagged reopen, the takeover must not leave autopilot standing.
+    call("driver/observe", ["view": 2, "detail": "ax"])
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(["verb": "click", "view": 2, "ref": "e1"], view: 2)["detail"] as? String, "not_approved")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testAutopilotIsClearedByFenceCloseAndCue() {
+    ready(); autoApprove = false
+    call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true])
+    call("driver/fence", ["open": false, "planning_generation": 1])
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(click)["detail"] as? String, "not_approved")
+    call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true])
+    call("driver/cue", ["action_id": action1, "pending": true])
+    call("driver/cue", ["action_id": action1, "pending": false])
+    XCTAssertEqual(act(click, id: action2)["detail"] as? String, "not_approved")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testWithoutAutopilotStillRefusedWithoutApproval() {
+    ready(); autoApprove = false
+    call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": false])
+    XCTAssertEqual(act(click)["detail"] as? String, "not_approved")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
   func testIslandRectsReachRevalidate() {
     ready()
     call("driver/fence", ["open": true, "planning_generation": 1, "island_rects": [[0, 0, 300, 80]]])

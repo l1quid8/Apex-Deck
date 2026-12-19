@@ -195,6 +195,13 @@ impl DriverRpc {
         Self::wait(self.fence_start(open, planning_generation, intent_revision, None)).await
     }
 
+    /// Open the fence for an Autopilot act: the helper admits the act without a ⌘↵ capture
+    /// and clears that standing admission on any takeover, stop, cue-off or fence close.
+    pub(super) async fn fence_autopilot(&self, planning_generation: u64, intent_revision: u64) -> Reply {
+        Self::wait(self.send("driver/fence", json!({"open":true,"planning_generation":planning_generation,
+            "intent_revision":intent_revision,"autopilot":true}), None)).await
+    }
+
     pub(super) async fn stop(&self) -> Reply {
         Self::wait(self.send("driver/stop", json!({}), None)).await
     }

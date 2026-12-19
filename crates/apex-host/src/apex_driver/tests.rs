@@ -527,6 +527,7 @@ mod live {
         decider: Arc<FakeDecider>,
         /// Live switch for `supervised`, read by the capability closure.
         supervised: Arc<std::sync::atomic::AtomicBool>,
+        autopilot: Arc<std::sync::atomic::AtomicBool>,
         /// Live switch for `decide`, read by the capability closure.
         decide: Arc<std::sync::atomic::AtomicBool>,
         consent_reply: serde_json::Value,
@@ -553,6 +554,8 @@ mod live {
     async fn rig_caps(decider: Arc<FakeDecider>, level: Level, supervised: bool, decide: bool, reply: Arc<Reply>, prep: impl FnOnce(&Preview), voice: &str, voice_local: bool) -> Rig {
         let supervised_flag = Arc::new(std::sync::atomic::AtomicBool::new(supervised));
         let flag = supervised_flag.clone();
+        let autopilot_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let autopilot_read = autopilot_flag.clone();
         let decide_flag = Arc::new(std::sync::atomic::AtomicBool::new(decide));
         let decide_read = decide_flag.clone();
         let (server, app) = UnixStream::pair().unwrap();
@@ -562,7 +565,7 @@ mod live {
         let d = decider.clone();
         preview.deps = Deps {
             decider: d,
-            caps: Arc::new(move || Capabilities { decide: decide_read.load(Ordering::SeqCst), supervised: flag.load(Ordering::SeqCst), voice_cloud: true, voice_local, ..Default::default() }),
+            caps: Arc::new(move || Capabilities { decide: decide_read.load(Ordering::SeqCst), supervised: flag.load(Ordering::SeqCst), autopilot: autopilot_read.load(Ordering::SeqCst), voice_cloud: true, voice_local, ..Default::default() }),
             profile: Arc::new(move |_| Some((DecisionConfig { base_url: "http://x".into(), route: Route::ChatCompletions, model: "m".into(), key_name: None }, level))),
             mint: Arc::new(|route| Box::pin(async move {
                 if route == "openai" || route == "gemini" {
@@ -583,7 +586,7 @@ mod live {
         app.send("consent", json!({"profile":"p","voice":voice})).await;
         let ready = app.next().await;
         assert_eq!((ready["state"].clone(), ready["seq"].clone()), (json!("ready"), json!(1)));
-        Rig { app, log, raw, inject, task, core, decider, supervised: supervised_flag, decide: decide_flag, consent_reply: ready }
+        Rig { app, log, raw, inject, task, core, decider, supervised: supervised_flag, autopilot: autopilot_flag, decide: decide_flag, consent_reply: ready }
     }
     fn default() -> Arc<Reply> {
         Arc::new(default_reply)
@@ -1300,6 +1303,38 @@ mod live {
         assert!(!r.log.lock().unwrap().iter().any(|(m, p)| m == "driver/fence" && p["open"] == true));
     }
 
+    /// Autopilot: no cue, no confirm, no wait; the fence opens flagged and the act is still bound.
+    #[tokio::test]
+    async fn autopilot_acts_without_a_cue_and_flags_the_fence() {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
+        r.autopilot.store(true, std::sync::atomic::Ordering::SeqCst);
+        goal(&mut r.app, "press the blue adapter").await;
+        r.app.until(|v| v["message"]["spans"][0]["text"] == "All done").await;
+        assert_eq!(r.count("driver/cue"), 0);
+        assert_eq!(r.count("driver/act"), 1);
+        let log = r.log.lock().unwrap();
+        let open = log.iter().find(|(m, p)| m == "driver/fence" && p["open"] == true).unwrap().1.clone();
+        assert_eq!(open["autopilot"], true);
+        let act = log.iter().find(|(m, _)| m == "driver/act").unwrap().1.clone();
+        assert_eq!(open["planning_generation"], act["binding"]["planning_generation"]);
+        assert_eq!(open["intent_revision"], act["binding"]["intent_revision"]);
+        assert_eq!(act["binding"]["owner"]["session"], r.app.session);
+        drop(log);
+        assert_eq!(r.core.lock().unwrap().effects, 1);
+    }
+
+    /// Without autopilot the fence never carries the flag.
+    #[tokio::test]
+    async fn supervised_fence_is_not_flagged_autopilot() {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "press it").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        r.app.until(|v| v["message"]["spans"][0]["text"] == "All done").await;
+        let log = r.log.lock().unwrap();
+        assert!(log.iter().filter(|(m, p)| m == "driver/fence" && p["open"] == true).all(|(_, p)| p.get("autopilot").is_none()));
+    }
+
     /// A dial waiting on a slow helper must not stop the loop from fencing at onset.
     #[tokio::test]
     async fn a_pending_dial_does_not_block_the_onset_fence() {
@@ -1445,10 +1480,10 @@ mod live {
 
     #[test]
     fn the_profiles_reply_carries_the_protected_flags() {
-        let caps = Capabilities { decide: true, supervised: true, voice_local: false, voice_cloud: true };
+        let caps = Capabilities { decide: true, supervised: true, autopilot: false, voice_local: false, voice_cloud: true };
         let reply = crate::apex_driver::decision::profiles_reply(vec![json!({"id":"a","name":"m","level":"preview"})], &caps);
         assert_eq!(reply["state"], "profiles");
-        assert_eq!(reply["capabilities"], json!({"decide":true,"supervised":true,"voice_local":false,"voice_cloud":true}));
+        assert_eq!(reply["capabilities"], json!({"decide":true,"supervised":true,"autopilot":false,"voice_local":false,"voice_cloud":true}));
         assert_eq!(reply["profiles"].as_array().unwrap().len(), 1);
     }
 
