@@ -253,7 +253,10 @@ final class Input {
     return event
   }
 
-  func click(at point: CGPoint, button: String, count: Int, target: WindowTarget, id: String, mode: DeliveryMode) throws {
+  /// `beforePost` (ApexDriver Live) runs once, after the window is prepared and immediately before the first event;
+  /// it throws to send nothing.
+  func click(at point: CGPoint, button: String, count: Int, target: WindowTarget, id: String, mode: DeliveryMode,
+    beforePost: () throws -> Void = {}) throws {
     guard let (down, up, mouse, buttonNumber): (CGEventType, CGEventType, CGMouseButton, Int64) = [
       "left": (.leftMouseDown, .leftMouseUp, .left, 0),
       "right": (.rightMouseDown, .rightMouseUp, .right, 1),
@@ -265,6 +268,7 @@ final class Input {
     CursorOverlayIntegration.show(at: point, pid: target.app.processIdentifier, label: "Click", action: .point)
     latch.beginAction(id)
     defer { latch.endAction(id) }
+    try beforePost()
     if mode == .background {
       let pid = target.app.processIdentifier
       let gestureID = SkyLight.nextGestureID()
@@ -368,13 +372,17 @@ final class Input {
     try postGlobal(mouseEvent(.leftMouseUp, to, .left))
   }
 
-  func scroll(at point: CGPoint, direction: String, amount: Int, target: WindowTarget, id: String, mode: DeliveryMode) throws {
+  /// `beforePost` (ApexDriver Live) runs immediately before the pointer move and before every wheel event; it throws
+  /// to send nothing more.
+  func scroll(at point: CGPoint, direction: String, amount: Int, target: WindowTarget, id: String, mode: DeliveryMode,
+    beforePost: () throws -> Void = {}) throws {
     try InputRequest.scroll(direction: direction, amount: amount)
     try validPoint(point, target)
     try prepare(target, id: id, points: [point], mode: mode)
     CursorOverlayIntegration.show(at: point, pid: target.app.processIdentifier, label: "Scroll", action: .scroll)
     latch.beginAction(id)
     defer { latch.endAction(id) }
+    try beforePost()
     var dy: Int32 = 0, dx: Int32 = 0
     switch direction {
     case "up": dy = 3
@@ -393,6 +401,7 @@ final class Input {
       }
       for _ in 0..<amount {
         try latch.check(id)
+        try beforePost()
         guard let ev = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else {
           throw Refusal("event_creation_failed")
         }
@@ -407,6 +416,7 @@ final class Input {
     pause(0.02)
     for _ in 0..<amount {
       try latch.check(id)
+      try beforePost()
       try postGlobal(CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0))
       pause(0.015)
     }

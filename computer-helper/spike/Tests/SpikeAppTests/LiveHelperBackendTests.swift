@@ -271,5 +271,86 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertNil(go(.cursor(nil), 20))
     XCTAssertNil(go(.cursor(30), 30))
   }
+
+  /// Review of 5a770b59: reading focus and the front app can each take a busy app's whole AX timeout. Stop, a
+  /// takeover or another app coming forward in that time must still stop the key: what the reads approved goes out
+  /// only if the last check, right before the key, still passes.
+  func testNoKeyGoesOutAfterStopOrAnAppSwitchDuringTheFieldCheck() {
+    typealias Target = LiveHelperBackend.KeyTarget<Int>
+    var stopped = false, front = true, sent = 0, clock = 0.0, naps = 0
+    func reset() { stopped = false; front = true; sent = 0; clock = 0; naps = 0 }
+    func open() throws { if stopped { throw LiveNotDelivered(code: "fence_closed") } }
+    func run(_ target: Target, focused: () -> Int?, frontmost: (() -> Bool)? = nil) throws -> Target {
+      try LiveHelperBackend.awaitKeys(target, wait: 0.5, stillOpen: open, focused: focused,
+        frontmost: { frontmost?() ?? front },
+        go: { try open(); guard front else { throw LiveNotDelivered(code: "target_changed") }; sent += 1 },
+        same: { $0 == $1 }, within: { $0 == $1 }, protected: { _ in false },
+        now: { clock }, sleep: { clock += $0; naps += 1 })
+    }
+    func code(_ error: Error) -> String? { (error as? LiveNotDelivered)?.code }
+
+    // Nothing stops: the key may go, and the last check ran once.
+    reset()
+    XCTAssertEqual(try run(.named(10), focused: { 10 }).element, 10)
+    XCTAssertEqual(sent, 1)
+    // Stop lands while focus is read.
+    reset()
+    XCTAssertThrowsError(try run(.field(11), focused: { stopped = true; return 11 })) { XCTAssertEqual(code($0), "fence_closed") }
+    XCTAssertEqual(sent, 0)
+    // Another app comes forward while focus is read: the front app is read after focus.
+    reset()
+    XCTAssertThrowsError(try run(.field(11), focused: { front = false; return 11 })) {
+      XCTAssertEqual(code($0), "field_focus_changed")
+    }
+    XCTAssertEqual(sent, 0)
+    // Another app comes forward between the front-app read and the key.
+    reset()
+    XCTAssertThrowsError(try run(.field(11), focused: { 11 }, frontmost: { defer { front = false }; return front })) {
+      XCTAssertEqual(code($0), "target_changed")
+    }
+    XCTAssertEqual(sent, 0)
+    // Stop while waiting for focus to land ends the wait on the next pass, not at the deadline.
+    reset()
+    var reads = 0
+    XCTAssertThrowsError(try run(.named(10), focused: {
+      reads += 1
+      if reads == 1 { stopped = true }
+      return reads >= 3 ? 10 : 20
+    })) { XCTAssertEqual(code($0), "fence_closed") }
+    XCTAssertEqual(naps, 1)
+    XCTAssertEqual(sent, 0)
+  }
+
+  /// Review of 5a770b59: Stop between two batches of keys came back as "nothing sent". Once a key, click or text write
+  /// may have gone out, whatever is thrown is uncertain; before that it is a clean refusal.
+  func testStopAfterABatchWentOutIsUncertainNeverNothingSent() {
+    var stopped = false, sent = false, typed = [String]()
+    func open() throws { if stopped { throw LiveNotDelivered(code: "fence_closed") } }
+    do {
+      // As `typeText` does right before each batch `Input.type` posts.
+      for batch in ["the quick brown ", "fox jumps over"] {
+        _ = try LiveHelperBackend.awaitKeys(LiveHelperBackend.KeyTarget<Int>.field(11), wait: 0.2, stillOpen: open,
+          focused: { 11 }, frontmost: { true }, go: { try open(); sent = true },
+          same: { $0 == $1 }, within: { $0 == $1 }, protected: { _ in false }, now: { 0 }, sleep: { _ in })
+        typed.append(batch)
+        stopped = true  // Stop, right after the first batch went out
+      }
+      XCTFail("Stop must end the typing")
+    } catch {
+      XCTAssertEqual(typed, ["the quick brown "])
+      let settled = LiveHelperBackend.settled(error, sent: sent, acting: true)
+      XCTAssertFalse(settled is LiveNotDelivered, "a batch went out")
+      XCTAssertEqual((settled as? Refusal)?.code, "fence_closed; delivery_uncertain")
+    }
+    // The same Stop before anything went out is a clean refusal.
+    XCTAssertEqual((LiveHelperBackend.settled(LiveNotDelivered(code: "fence_closed"), sent: false, acting: true)
+      as? LiveNotDelivered)?.code, "fence_closed")
+    // Before the act phase with nothing sent, any refusal is clean; a focusing click that went out makes it uncertain.
+    XCTAssertEqual((LiveHelperBackend.settled(Refusal("moved"), sent: false, acting: false) as? LiveNotDelivered)?.code, "moved")
+    XCTAssertTrue(LiveHelperBackend.settled(Refusal("not_a_text_field"), sent: true, acting: false) is Refusal)
+    // In the act phase, only the codes proven to come before posting are clean (the caller turns those into
+    // LiveNotDelivered); anything else stays uncertain.
+    XCTAssertTrue(LiveHelperBackend.settled(Refusal("cancelled_or_stopped"), sent: false, acting: true) is Refusal)
+  }
 }
 #endif

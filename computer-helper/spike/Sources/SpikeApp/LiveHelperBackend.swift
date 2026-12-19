@@ -494,11 +494,26 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     var watch: AXChangeWatch?
     defer { watch?.stop(); CursorOverlayIntegration.hideAfterAction() }
     var acting = false
-    var posted = false
-    // A click made only to focus a field (type_text with a ref) is input too: after it, a failure is uncertain.
-    var prepPosted = false
+    // Set by `goingOut` right before the first click, wheel event, key or text write could reach the app, including
+    // a click made only to focus a field. From then on nothing thrown is "not delivered" (`settled`).
+    var sent = false
     // Where a type_text with a ref must type, fixed when its field took focus.
     var keyTarget: KeyTarget<AXUIElement>?
+    // Stop, a takeover or the input latch. Checked on every pass of a wait.
+    func stillOpen() throws {
+      try guardOpen()
+      try latch.check(id)
+    }
+    // The last check before input can reach the app, made after every slow read (review of 5a770b59: a focus check
+    // can take a busy app's whole AX timeout, and Stop or another app coming forward in that time must still stop
+    // the input). Sending in the foreground, the target must still be in front. Passing it marks the delivery begun.
+    func goingOut(_ mode: DeliveryMode) throws {
+      try stillOpen()
+      if mode == .foreground, NSWorkspace.shared.frontmostApplication?.processIdentifier != t.app.processIdentifier {
+        throw LiveNotDelivered(code: "target_changed")
+      }
+      sent = true
+    }
     do {
       let (before, after, _) = try ActionCheck.run(targetPID: t.app.processIdentifier, background: false,
         validate: {
@@ -521,7 +536,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           if case .replace = act, let entry { try self.focusField(entry.handle, window: t) }
           if case .typeText(let ref, _) = act {
             keyTarget = try self.prepareTyping(entry: ref == nil ? nil : entry, point: point, window: t, input: input, id: id,
-              mode: delivery, clicked: { prepPosted = true })
+              mode: delivery, goingOut: { try goingOut(delivery) })
           }
         },
         observe: { self.thumbnailView(t, id: id) },
@@ -535,22 +550,28 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           #endif
           switch act {
           case .click:
-            do { try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: delivery) }
-            catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
+            do {
+              try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: delivery,
+                beforePost: { try goingOut(delivery) })
+            } catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
               throw LiveNotDelivered(code: Self.shortCode(e))
             }
           case .scroll(_, let direction, let steps):
-            do { try input.scroll(at: point, direction: direction, amount: steps, target: t, id: id, mode: delivery) }
-            catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
+            do {
+              try input.scroll(at: point, direction: direction, amount: steps, target: t, id: id, mode: delivery,
+                beforePost: { try goingOut(delivery) })
+            } catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
               throw LiveNotDelivered(code: Self.shortCode(e))
             }
           case .replace(_, let text):
             guard let entry else { throw LiveNotDelivered(code: "stale") }
-            try self.replace(text, field: entry.handle, window: t, id: id, input: input, guardOpen: guardOpen, posted: &posted)
+            try self.replace(text, field: entry.handle, window: t, id: id, input: input, guardOpen: guardOpen,
+              goingOut: { try goingOut(delivery) })
           case .typeText(_, let text):
-            try self.typeText(text, into: keyTarget, window: t, id: id, input: input, mode: delivery, guardOpen: guardOpen)
+            try self.typeText(text, into: keyTarget, window: t, id: id, input: input, mode: delivery,
+              stillOpen: stillOpen, goingOut: goingOut)
           case .pressKey(let keys):
-            try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, guardOpen: guardOpen)
+            try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, goingOut: { try goingOut(delivery) })
           }
         },
         wait: { seconds in if let watch { watch.wait(seconds) } else { Thread.sleep(forTimeInterval: seconds) } },
@@ -560,27 +581,30 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         envelope: captureStarted ? { self.capture?.envelopeSnapshot() } : nil,
         streamAfter: captureStarted ? { time in self.capture?.latestFrame(after: time) } : nil)
       return ActionCheck.changed(before, after)
-    } catch let e as LiveNotDelivered {
-      if prepPosted { throw Refusal("\(e.code); delivery_uncertain") }
-      throw e
     } catch {
-      // Before the act phase nothing was posted, except a preparatory click. Inside it, only the cases proven
-      // pre-post stay refusals.
-      if !acting && !prepPosted { throw LiveNotDelivered(code: Self.shortCode(error)) }
-      throw error
+      throw Self.settled(error, sent: sent, acting: acting)
     }
+  }
+
+  /// What an error thrown while delivering means for the receipt. Once a click, wheel event, key or text write may
+  /// have gone out (`sent`), whatever threw is uncertain: Stop between two batches of keys is not "nothing sent"
+  /// (review of 5a770b59). Before that: before the act phase, a clean refusal; inside it, only the cases the caller
+  /// already proved come before posting (`LiveNotDelivered`) stay refusals.
+  static func settled(_ error: Error, sent: Bool, acting: Bool) -> Error {
+    if let e = error as? LiveNotDelivered { return sent ? Refusal("\(e.code); delivery_uncertain") : e }
+    return acting || sent ? error : LiveNotDelivered(code: shortCode(error))
   }
 
   // MARK: type_text / press_key
 
-  /// A named target gets keyboard focus first: AXFocused, else one click on the revalidated point (`clicked` is
-  /// called once that click may have gone out). A word read off the frame is only a place to click: it never
+  /// A named target gets keyboard focus first: AXFocused, else one click on the revalidated point (`goingOut` is the
+  /// last check before that click, and marks it sent). A word read off the frame is only a place to click: it never
   /// takes AXFocused (its backing element may be a whole page). After a click, the field it went into must hold
   /// focus — the named element itself or something in it, or an editable element of the bound window that holds
   /// the clicked point — or nothing is typed. A field elsewhere that merely kept focus (the address bar) never gets
   /// the text. Returns where the keys must land, which `typeText` checks again before every key. Nothing here types.
   private func prepareTyping(entry: LiveEntry<AXUIElement>?, point: CGPoint, window t: WindowTarget, input: Input,
-    id: String, mode: DeliveryMode, clicked: () -> Void) throws -> KeyTarget<AXUIElement>? {
+    id: String, mode: DeliveryMode, goingOut: () throws -> Void) throws -> KeyTarget<AXUIElement>? {
     guard let entry else { return nil }
     let role = string(entry.handle, kAXRoleAttribute) ?? ""
     let subrole = string(entry.handle, kAXSubroleAttribute) ?? ""
@@ -592,10 +616,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         return .named(entry.handle)
       }
     }
-    do { try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: mode) }
-    catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) { throw e }
-    catch { clicked(); throw error }
-    clicked()
+    try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: mode, beforePost: goingOut)
     Thread.sleep(forTimeInterval: 0.1)
     guard let focused = focusedElement(t) else { throw Refusal("not_a_text_field") }
     let named = entry.recognized == nil && within(focused, entry.handle)
@@ -658,23 +679,37 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     }
   }
 
-  /// `keysMayGo` against the live app, with no key going out while it waits. Before the first key it allows 0.5 s,
-  /// since a named element's AXFocused can land a moment later (Chromium moves focus asynchronously); later, 0.2 s
-  /// for a busy app's slow answer. Nothing typed yet: a clean refusal.
-  private func checkKeys(_ target: KeyTarget<AXUIElement>, window t: WindowTarget, mode: DeliveryMode, first: Bool) throws
-    -> KeyTarget<AXUIElement> {
-    let deadline = ProcessInfo.processInfo.systemUptime + (first ? 0.5 : 0.2)
+  /// Right before a batch of keys: `keysMayGo`, waiting up to `wait` seconds for focus to land with no key going out
+  /// meanwhile. Stop, a takeover or the latch (`stillOpen`) end the wait on the next pass. Focus is read before the
+  /// front app, and `go` — the last check before the key, which marks it sent — runs after both, since each read can
+  /// take a busy app's whole AX timeout (review of 5a770b59): what the reads approved is used only if nothing stopped
+  /// and no other app came forward in the meantime. Throws `field_focus_changed` if focus never comes right.
+  static func awaitKeys<E>(_ target: KeyTarget<E>, wait: Double, stillOpen: () throws -> Void, focused: () -> E?,
+    frontmost: () -> Bool, go: () throws -> Void, same: (E, E) -> Bool, within: (E, E) -> Bool, protected: (E) -> Bool,
+    now: () -> Double, sleep: (Double) -> Void) throws -> KeyTarget<E> {
+    let deadline = now() + wait
     while true {
-      let frontmost = mode == .background || NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
-      if let next = Self.keysMayGo(to: target, focused: focusedElement(t), frontmost: frontmost, same: { CFEqual($0, $1) },
-        within: within, protected: { Policy.protectedRole(string($0, kAXRoleAttribute) ?? "", string($0, kAXSubroleAttribute) ?? "") }) {
+      try stillOpen()
+      let focus = focused()
+      if let next = keysMayGo(to: target, focused: focus, frontmost: frontmost(), same: same, within: within,
+        protected: protected) {
+        try go()
         return next
       }
-      guard ProcessInfo.processInfo.systemUptime < deadline else { break }
-      Thread.sleep(forTimeInterval: 0.05)
+      guard now() < deadline else { throw LiveNotDelivered(code: "field_focus_changed") }
+      sleep(0.05)
     }
-    if first { throw LiveNotDelivered(code: "field_focus_changed") }
-    throw Refusal("field_focus_changed; delivery_uncertain")
+  }
+
+  /// `awaitKeys` against the live app. Before the first key it allows 0.5 s, since a named element's AXFocused can
+  /// land a moment later (Chromium moves focus asynchronously); later, 0.2 s for a busy app's slow answer.
+  private func checkKeys(_ target: KeyTarget<AXUIElement>, window t: WindowTarget, mode: DeliveryMode, first: Bool,
+    stillOpen: () throws -> Void, goingOut: (DeliveryMode) throws -> Void) throws -> KeyTarget<AXUIElement> {
+    try Self.awaitKeys(target, wait: first ? 0.5 : 0.2, stillOpen: stillOpen, focused: { focusedElement(t) },
+      frontmost: { mode == .background || NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier },
+      go: { try goingOut(mode) }, same: { CFEqual($0, $1) }, within: within,
+      protected: { Policy.protectedRole(string($0, kAXRoleAttribute) ?? "", string($0, kAXSubroleAttribute) ?? "") },
+      now: { ProcessInfo.processInfo.systemUptime }, sleep: { Thread.sleep(forTimeInterval: $0) })
   }
 
   /// After a click on a word read off the frame: focus went into the field under the click. The focused element
@@ -700,7 +735,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// Text is never replaced. Only if no event was posted and the keyboard route is unavailable does a
   /// text area take the text through AXSelectedText at the caret.
   private func typeText(_ text: String, into prepared: KeyTarget<AXUIElement>?, window t: WindowTarget, id: String,
-    input: Input, mode: DeliveryMode, guardOpen: () throws -> Void) throws {
+    input: Input, mode: DeliveryMode, stillOpen: () throws -> Void, goingOut: (DeliveryMode) throws -> Void) throws {
     let focused = focusedElement(t)
     if let focused {
       let role = string(focused, kAXRoleAttribute) ?? "", subrole = string(focused, kAXSubroleAttribute) ?? ""
@@ -710,18 +745,18 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     var attempted = 0
     do {
       try input.type(text, target: t, id: id, mode: mode, beforePost: {
-        try guardOpen()
-        keys = try self.checkKeys(keys, window: t, mode: mode, first: attempted == 0)
+        keys = try self.checkKeys(keys, window: t, mode: mode, first: attempted == 0, stillOpen: stillOpen, goingOut: goingOut)
         attempted += 1
       })
     } catch let e as Refusal where attempted == 0 && Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
-      // Nothing was sent. Fall back to the caret of a text area, which is an insert, not a replace, and only into
-      // the element the keys were fixed to. No key goes out, so the app need not be in front.
-      try guardOpen()
-      let checked = try checkKeys(keys, window: t, mode: .background, first: true)
+      // No key was sent. Fall back to the caret of a text area, which is an insert, not a replace, and only into
+      // the element the keys were fixed to. No key goes out, so the app need not be in front; Stop and a takeover
+      // are still checked last, right before the write.
+      let checked = try checkKeys(keys, window: t, mode: .background, first: true, stillOpen: stillOpen, goingOut: { _ in })
       guard let field = checked.element, ActionCheck.textRoles.contains(string(field, kAXRoleAttribute) ?? ""),
         selectedTextSettable(field)
       else { throw LiveNotDelivered(code: Self.shortCode(e)) }
+      try goingOut(.background)
       guard AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString) == .success
       else { throw LiveNotDelivered(code: "selected_text_failed") }
     }
@@ -733,9 +768,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   private func pressKey(_ keys: String, window t: WindowTarget, id: String, input: Input, mode: DeliveryMode,
-    guardOpen: () throws -> Void) throws {
+    goingOut: () throws -> Void) throws {
     guard let name = LiveKeys.ucuName(keys) else { throw LiveNotDelivered(code: "unsupported_key") }
-    do { try input.key(name, target: t, id: id, mode: mode, beforePost: guardOpen) }
+    do { try input.key(name, target: t, id: id, mode: mode, beforePost: goingOut) }
     catch let e as Refusal where e.code.hasPrefix("unsupported_key") || e.code.hasPrefix("shortcut_blocked") {
       throw LiveNotDelivered(code: Self.shortCode(e))
     }
@@ -760,7 +795,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   private func replace(_ text: String, field: AXUIElement, window t: WindowTarget, id: String, input: Input,
-    guardOpen: () throws -> Void, posted: inout Bool) throws {
+    guardOpen: () throws -> Void, goingOut: () throws -> Void) throws {
     // Second, independent check of the text (the helper's own ApexDriver rules); no Return is ever sent.
     let driver = try ApexDriver(["snapshot": "live", "element": 1, "text": text])
     guard let original = string(field, kAXValueAttribute) else { throw Refusal("field_not_readable") }
@@ -778,7 +813,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         guard same(element(root, kAXFocusedUIElementAttribute), field),
           NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
         else { throw Refusal("field_focus_changed") }
-        try guardOpen()
+        try goingOut()
         attempted = true
         #if APEX_DRIVER_PRACTICE
         try PracticeHelper.check(t)
@@ -788,13 +823,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         #endif
       })
     } catch let e as Refusal {
-      attempted = attempted || e.code.contains("delivery_uncertain")
-      posted = attempted
-      // `replace` already says "delivery_uncertain" once a key went out; before that it is a clean refusal.
-      if !attempted { throw LiveNotDelivered(code: Self.shortCode(e)) }
+      // `replace` already says "delivery_uncertain" once a key went out; before that it is a clean refusal. Stop
+      // after a key (`LiveNotDelivered` from `guardOpen`) passes through, and `deliver` makes it uncertain.
+      if !attempted && !e.code.contains("delivery_uncertain") { throw LiveNotDelivered(code: Self.shortCode(e)) }
       throw e
     }
-    posted = attempted
   }
 
   // MARK: dial (By Feel)

@@ -137,13 +137,27 @@ const LEADS: &[&str] = &[
     "please", "now", "also", "just", "can", "could", "would", "will", "you", "i", "want", "to", "let", "s", "me", "go", "ahead",
 ];
 
-/// Whether a follow-up names a browser as an app to use. Fails closed (review of a40dba3c): a clause that
-/// names a browser is one, unless the clause is a search, a song, a video or something to type — it starts with
-/// a verb in `CONTENT_VERBS` — and no verb or preposition right before the name, past filler words, makes the
-/// browser the app ("search for jazz in Chrome"). So "switch from Brave to Safari", "open a private Firefox
-/// window" and "..., then Safari" are refused, whatever new phrasing they come in. A clause ends at
-/// punctuation and at "and", "then", "but" and "or". Known false refusals: a name that is part of an
-/// ordinary step ("scroll to the edge", "open edge of tomorrow", "search for rock and roll safari").
+/// A place to do the task or a way to reach it. Anywhere before a browser's name in its clause, it makes that
+/// browser the app, whatever words sit in between ("in a private Safari window", "from Firefox").
+const PLACE_WORDS: &[&str] = &[
+    "open", "launch", "start", "use", "using", "in", "on", "into", "onto", "with", "via", "from", "through", "inside", "within",
+];
+
+/// Words about windows, tabs or private browsing. Anywhere in a clause that names a browser, they make it the app
+/// ("search for jazz Safari tab", "a new window of Safari", "incognito Chrome").
+const APP_WORDS: &[&str] = &[
+    "window", "windows", "tab", "tabs", "browser", "app", "application", "profile", "private", "incognito", "browsing",
+];
+
+/// Whether a follow-up names a browser as an app to use. Fails closed (reviews of a40dba3c and 5a770b59): a
+/// clause that names a browser is one, unless the clause is a search, a song, a video or something to type — it
+/// starts with a verb in `CONTENT_VERBS` — and nothing in it makes the browser the app: no place or way in
+/// anywhere before the name, no window, tab or private-browsing word anywhere in the clause, no "for" right after
+/// it and no "switch to"-style move right before it. So "switch from Brave to Safari", "open a private Firefox
+/// window", "search for jazz in a private Safari window" and "..., then Safari" are refused, whatever new
+/// phrasing they come in. A clause ends at punctuation and at "and", "then", "but" and "or". Known false
+/// refusals: a name that is part of an ordinary step ("scroll to the edge", "open edge of tomorrow", "search for
+/// rock and roll safari", "watch lions in a safari", "search for the safari app", "search for how to use Chrome").
 fn names_a_browser(text: &str) -> bool {
     fn end_word<'a>(clauses: &mut Vec<Vec<&'a str>>, word: &'a str) {
         if matches!(word, "and" | "then" | "but" | "or") {
@@ -190,6 +204,9 @@ fn clause_names_a_browser(words: &[&str]) -> bool {
     if !verb.is_some_and(|v| CONTENT_VERBS.contains(v)) {
         return true;
     }
+    if words.iter().any(|w| APP_WORDS.contains(w)) {
+        return true;
+    }
     // Index of the first word of the run of fillers ending just before `i`.
     let past_fillers = |mut i: usize| {
         while i > 0 && FILLERS.contains(&words[i - 1]) {
@@ -202,17 +219,18 @@ fn clause_names_a_browser(words: &[&str]) -> bool {
         if words.get(i + len) == Some(&"for") {
             return true;
         }
-        let Some(cue) = past_fillers(i).checked_sub(1) else {
-            return false;
-        };
-        match words[cue] {
-            "open" | "launch" | "start" | "use" | "using" | "in" | "on" | "into" | "with" | "via" => true,
-            // "switch to Safari", "go back to Chrome"; never "listen to Brave".
-            "to" => past_fillers(cue).checked_sub(1).is_some_and(|verb| {
-                matches!(words[verb], "switch" | "go" | "move" | "change" | "jump" | "head" | "get" | "swap" | "flip")
-            }),
-            _ => false,
+        // Not only right before the name: "in a private Safari window", "in another Safari".
+        if words[..i].iter().any(|w| PLACE_WORDS.contains(w)) {
+            return true;
         }
+        // "switch to Safari", "go back to Chrome"; never "listen to Brave".
+        past_fillers(i)
+            .checked_sub(1)
+            .filter(|&cue| words[cue] == "to")
+            .and_then(|cue| past_fillers(cue).checked_sub(1))
+            .is_some_and(|verb| {
+                matches!(words[verb], "switch" | "go" | "move" | "change" | "jump" | "head" | "get" | "swap" | "flip")
+            })
     })
 }
 
@@ -347,6 +365,17 @@ mod tests {
             "youtube and could you please launch Safari for me",
             "youtube and search Safari for jazz",
             "youtube and search the Brave browser for jazz",
+            // Review of 5a770b59: words between the place and the name, or after it, must not hide a second browser.
+            "youtube and search for jazz in a private Safari window",
+            "youtube and search for jazz in another Safari",
+            "youtube and search for jazz in a new window of Safari",
+            "youtube and play jazz from Firefox",
+            "youtube and search for jazz using the new Chrome",
+            "youtube and watch it inside Microsoft Edge",
+            "youtube and play jazz through the Brave app",
+            "youtube and play jazz, Safari private window",
+            "youtube and search for jazz Safari tab",
+            "youtube and look up jazz in incognito Chrome",
             "youtube in Chrome",
             "youtube and",
             "youtube, then",
@@ -405,6 +434,11 @@ mod tests {
             "could you watch the Safari Rally highlights");
         go("open brave and go to youtube and type brave new world into the search box", "Brave", "https://youtube.com/",
             "type brave new world into the search box");
+        // Other words before the name are still part of what to find, unless one of them is a place or a way in.
+        go("open brave and go to youtube and search for videos about brave dogs", "Brave", "https://youtube.com/",
+            "search for videos about brave dogs");
+        go("open brave and go to youtube and play the safari song on repeat", "Brave", "https://youtube.com/",
+            "play the safari song on repeat");
         // No follow-up: unchanged.
         for text in ["open brave and go to youtube", "go to youtube on brave.", "Open YouTube in Brave Browser."] {
             assert_eq!(parse(text).unwrap().unwrap().rest, None, "{text}");
