@@ -569,6 +569,13 @@ pub(super) fn asked_return(text: &str) -> AskedReturn {
 /// Only a piece that is one whole Return chord is put back, and only right after a press word or when it holds a
 /// modifier; any other quoted text stays opaque, so typed words never name or forbid a key.
 pub(super) fn asked_return_in(text: &str, handles: &HashMap<String, String>) -> AskedReturn {
+    asked_return(&keys_unquoted(text, handles))
+}
+
+/// `text` with each quoted piece that is one whole Return chord put back in place of its handle (see
+/// `asked_return_in`); every other handle stays as it is. `prior_step` reads the same words, so press “Shift+Enter”
+/// after typing finds its step (review of f2fa1fd7: it saw "press v2" and refused the right chord).
+fn keys_unquoted(text: &str, handles: &HashMap<String, String>) -> String {
     let mut words: Vec<String> = Vec::new();
     for raw in text.split_whitespace() {
         let core = raw.trim_matches(|c: char| !c.is_alphanumeric());
@@ -584,7 +591,7 @@ pub(super) fn asked_return_in(text: &str, handles: &HashMap<String, String>) -> 
             None => raw.to_string(),
         });
     }
-    asked_return(&words.join(" "))
+    words.join(" ")
 }
 
 /// The one step a Return named after it must follow ("type “hi” and press enter", "press - then enter"). Only
@@ -596,17 +603,52 @@ pub(super) enum Prior {
     Typed(String),
     /// Pressing exactly this key combo, in the shared grammar.
     Key(String),
-    /// Clicking a control whose name holds every one of these words.
+    /// Clicking the one control on screen whose name is exactly these words, no more and no fewer.
     Click(Vec<String>),
 }
 
 /// What was last delivered in this goal, for `Prior` to be checked against.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Done {
+    /// Typed this text at the cursor: an untargeted `type_text`, never a replacement or a box the model picked.
     Typed(String),
     Key(String),
-    Click(Option<String>),
+    /// Clicked a listed control: its name's words, and whether it was the only one on screen with that name.
+    Click(Option<(Vec<String>, bool)>),
+    /// Something that may have gone in but wasn't verified (not checked, no visible change, uncertain): never proof
+    /// for a Return, Continue included (review of f2fa1fd7).
+    Unverified,
     Other,
+}
+
+/// What a click on `target` proves: its name's words, and whether no other listed control shares them.
+fn clicked(o: &Observation, target: &str) -> Option<(Vec<String>, bool)> {
+    let have = label_words(&find_element(o, target)?.label);
+    if have.is_empty() { return None }
+    let unique = o.elements.iter().filter(|e| label_words(&e.label) == have).count() == 1;
+    Some((have, unique))
+}
+
+/// Before anything is sent: a step that stands where the step before a named Return goes, but isn't exactly it, is
+/// refused rather than done (review of f2fa1fd7). After "type “hello” and press Enter" the text goes in at the cursor
+/// only, never as a replacement or into a box the model picked; after "click Blue and press enter" a click on
+/// "Blue adapter", or on one of two "Blue" buttons, never goes. Other steps on the way are the model's to plan.
+pub(super) fn prior_mismatch(prior: &Prior, verb: &Verb, o: &Observation) -> Option<&'static str> {
+    match (prior, verb) {
+        (Prior::Typed(_), Verb::ReplaceField { .. } | Verb::TypeText { target: Some(_), .. } | Verb::TypeTextAt { .. }) =>
+            Some("edit_mismatch"),
+        (Prior::Click(words), Verb::Click { target }) => {
+            let (have, unique) = clicked(o, target)?;
+            let looks = words.iter().all(|w| have.contains(w));
+            (looks && !(unique && have == *words)).then_some("click_mismatch")
+        }
+        _ => None,
+    }
+}
+
+/// A control name's words, lowercase, as `prior_step` reads the person's words.
+pub(super) fn label_words(label: &str) -> Vec<String> {
+    label.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
 
 impl Prior {
@@ -614,11 +656,9 @@ impl Prior {
         match (self, done) {
             (Prior::Typed(h), Some(Done::Typed(t))) => handles.get(h).is_some_and(|v| v == t),
             (Prior::Key(k), Some(Done::Key(d))) => k == d,
-            (Prior::Click(words), Some(Done::Click(Some(label)))) => {
-                let have: Vec<String> = label.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
-                    .map(str::to_lowercase).collect();
-                words.iter().all(|w| have.contains(w))
-            }
+            // Exactly the named control and the only one with that name (review of f2fa1fd7: "click Blue" accepted
+            // "Blue adapter", and could accept "Delete Blue").
+            (Prior::Click(words), Some(Done::Click(Some((have, unique))))) => *unique && have == words,
             _ => false,
         }
     }
@@ -626,7 +666,8 @@ impl Prior {
 
 /// The step right before the first Return in `text` (handles still in place), or `None` when it isn't one of the
 /// forms `Prior` knows.
-pub(super) fn prior_step(text: &str) -> Option<Prior> {
+pub(super) fn prior_step(text: &str, handles: &HashMap<String, String>) -> Option<Prior> {
+    let text = keys_unquoted(text, handles);
     let raw: Vec<&str> = text.split_whitespace().collect();
     let clean = |w: &str| -> String {
         let lower = w.to_lowercase();
@@ -1061,7 +1102,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         // without a named edit (review of 0a6cd613: "press shift+return" at the cursor became plain Return).
         let asked_key = asked_return_in(&goal_text, &handles);
         // The one step a Return named after another must follow, from the goal's words (`None`: no Return at all).
-        let prior = prior_step(&goal_text);
+        let prior = prior_step(&goal_text, &handles);
 
         let view = {
             let mut core = run.core.lock().unwrap();
@@ -1188,6 +1229,17 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         if let Some(expected) = direct_target {
             if !matches!(&proposal.verb, Verb::ReplaceField { target, .. } if target == expected) {
                 return run.end(gen, "steer", "field_mismatch", "I couldn't confirm the requested field");
+            }
+        }
+        if let (AskedReturn::After(_), Some(p)) = (&asked_key, &prior) {
+            if let Some(code) = prior_mismatch(p, &proposal.verb, &observation) {
+                run.deps.activity.log("notice", json!({"code":code}));
+                let say = if code == "edit_mismatch" {
+                    "I'd have typed somewhere other than the cursor, so I didn't. Say which box, like type “hi” into Message"
+                } else {
+                    "I couldn't find exactly the one control you named, so I didn't click it"
+                };
+                return run.end(gen, "steer", code, say);
             }
         }
 
@@ -1339,9 +1391,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                             let done = if core.acts_since_edit == 0 { None } else { core.last_act.as_ref() };
                             let met = prior.as_ref().is_some_and(|p| p.met_by(done, &handles));
                             if !met {
-                                let code = match (&prior, core.acts_since_edit) {
-                                    (None, _) => "submit_unsupported",
-                                    (Some(_), 0) => "submit_early",
+                                let code = match (&prior, core.acts_since_edit, &core.last_act) {
+                                    (None, ..) => "submit_unsupported",
+                                    (Some(_), 0, _) => "submit_early",
+                                    (_, _, Some(Done::Unverified)) => "submit_unverified",
                                     _ => "submit_out_of_order",
                                 };
                                 drop(core);
@@ -1349,6 +1402,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                                 let say = match code {
                                     "submit_unsupported" => format!("{typed}I can't tell which step Return comes after, so I didn't press it. Ask for Return on its own"),
                                     "submit_early" => format!("{typed}Return comes after another step, so I didn't press it yet"),
+                                    "submit_unverified" => format!("{typed}I couldn't confirm the step before Return went in, so I didn't press it"),
                                     _ => format!("{typed}the step before Return wasn't the one you asked for, so I didn't press it"),
                                 };
                                 return run.end(gen, "steer", code, &capitalized(&say));
@@ -1408,12 +1462,14 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let arm = bound_field.is_some() && then.is_some();
         let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref(), None, arm).await?;
         acted = true;
-        if receipt.effects > 0 {
+        if receipt.effects > 0 || receipt.status == ReceiptStatus::Uncertain {
+            // Only a verified act is proof of the step a named Return follows; anything else that may have gone in
+            // replaces the proof, so neither a later proposal nor Continue can lean on it (review of f2fa1fd7).
             let done = match &proposal.verb {
-                Verb::TypeText { .. } | Verb::TypeTextAt { .. } | Verb::ReplaceField { .. } =>
-                    Done::Typed(value.clone().unwrap_or_default()),
+                _ if receipt.status != ReceiptStatus::Verified => Done::Unverified,
+                Verb::TypeText { target: None, .. } => Done::Typed(value.clone().unwrap_or_default()),
                 Verb::PressKey { keys } => Done::Key(keys.clone()),
-                Verb::Click { target } => Done::Click(label(&observation, target)),
+                Verb::Click { target } => Done::Click(clicked(&observation, target)),
                 Verb::ClickAt { .. } => Done::Click(None),
                 _ => Done::Other,
             };

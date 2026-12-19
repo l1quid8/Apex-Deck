@@ -2021,7 +2021,7 @@ mod live {
             ("click Note and press enter", Some(Click(vec!["note".into()]))), ("click the Save button then hit return", Some(Click(vec!["save".into()]))),
             ("press enter", None), ("scroll down and press enter", None), ("type hello world and press enter", None),
             ("press the weird key then enter", None)] {
-            assert_eq!(prior_step(said), want, "{said}");
+            assert_eq!(prior_step(said, &Default::default()), want, "{said}");
         }
     }
 
@@ -2093,6 +2093,97 @@ mod live {
         goal(&mut r.app, "scroll down and press enter").await;
         r.app.goal_over().await;
         assert_eq!(keys_sent(&r), Vec::<serde_json::Value>::new());
+    }
+
+    #[tokio::test]
+    async fn a_cursor_chain_never_replaces_a_box_before_its_return() {
+        // Review of f2fa1fd7: the model replaced Note instead of typing at the cursor, and Return followed.
+        for first in [replace_field(1, "e2", "v1"), type_text(1, Some("e2"), "v1")] {
+            let first = Arc::new(std::sync::Mutex::new(Some(first)));
+            let d = decider(move |n, r| Ok(match n {
+                0 => { let mut p = first.lock().unwrap().take().unwrap(); p.view = view_of(r); p }
+                1 | 2 => press_key(view_of(r), "return"),
+                _ => finish(view_of(r)),
+            }), false);
+            let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "type “hello” and press Enter").await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"), 0, "nothing at all goes");
+            assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"],
+                "I'd have typed somewhere other than the cursor, so I didn't. Say which box, like type “hi” into Message");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_verified_step_unlocks_the_return_after_it() {
+        // Review of f2fa1fd7: a not_checked or no_visible_change typing receipt unlocked Return.
+        for status in ["not_checked", "no_visible_change"] {
+            let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
+                let mut a = default_reply(m, p)?;
+                if m == "driver/act" && p["binding"]["view"] == 1 { a["status"] = json!(status); }
+                Some(a)
+            });
+            let d = decider(|n, r| Ok(match n { 0 => type_text(view_of(r), None, "v1"), 1 | 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
+            let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "type “hello” and press Enter").await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(keys_sent(&r), Vec::<serde_json::Value>::new(), "{status}");
+            assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"],
+                "I couldn't confirm the step before Return went in, so I didn't press it", "{status}");
+        }
+        // Uncertain, then Continue: still no Return.
+        let reply = Arc::new(|m: &str, p: &serde_json::Value| {
+            let mut a = default_reply(m, p)?;
+            if m == "driver/act" && p["binding"]["view"] == 1 { a["status"] = json!("uncertain"); }
+            Some(a)
+        });
+        let d = decider(|n, r| Ok(match n { 0 => type_text(view_of(r), None, "v1"), 1 | 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
+        let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "type “hello” and press Enter").await;
+        r.app.until(|v| v["phase"] == "held").await;
+        r.app.send("continue", json!({})).await;
+        r.app.goal_over().await;
+        assert_eq!(keys_sent(&r), Vec::<serde_json::Value>::new());
+    }
+
+    #[tokio::test]
+    async fn only_the_exact_named_control_unlocks_the_return_after_a_click() {
+        // Review of f2fa1fd7: "click Blue" accepted "Blue adapter". A partial or shared name is refused before the
+        // click; the one control named exactly "Blue" lets the Return follow, once.
+        let screen = |labels: &'static [&'static str]| Arc::new(move |m: &str, p: &serde_json::Value| {
+            let mut a = default_reply(m, p)?;
+            if m == "driver/observe" {
+                let els: Vec<_> = labels.iter().enumerate().map(|(i, l)| json!({"ref":format!("b{i}"),"role":"AXButton",
+                    "label":l,"enabled":true,"frame":[1, 1 + 8 * i as i64, 5, 5],"value":null,"actions":["press"]})).collect();
+                a["elements"] = json!(els);
+            }
+            Some(a)
+        });
+        for (labels, acts, keys) in [(&["Blue adapter"][..], 0, vec![]), (&["Delete Blue"][..], 0, vec![]),
+            (&["Blue", "Blue"][..], 0, vec![]), (&["Blue", "Red"][..], 2, vec![json!("return")])] {
+            let d = decider(|n, r| Ok(match n { 0 => click(view_of(r), "b0"), 1 | 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
+            let mut r = rig(d, Level::Supervised, true, screen(labels), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "click Blue and press enter").await;
+            r.app.goal_over().await;
+            assert_eq!((r.count("driver/act"), keys_sent(&r)), (acts, keys), "{labels:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_quoted_shift_enter_after_typing_goes_as_asked() {
+        // Review of f2fa1fd7: the right chord was refused because the step before it read as "press v2".
+        for (proposed, keys) in [("shift+return", vec![json!("shift+return")]), ("return", vec![])] {
+            let d = decider(move |n, r| Ok(match n { 0 => type_text(view_of(r), None, "v1"), 1 => press_key(view_of(r), proposed), _ => finish(view_of(r)) }), false);
+            let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "type “hello” and press “Shift+Enter”").await;
+            r.app.goal_over().await;
+            assert_eq!(keys_sent(&r), keys, "{proposed}");
+        }
     }
 
     /// The keys of every press the helper was asked for, in order.
