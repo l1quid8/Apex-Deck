@@ -558,6 +558,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
     let mut local_goal: Option<Goal> = None;
     let mut edited_search: Option<(progress::Form, String)> = None;
     let mut previous_results: Option<Vec<String>> = None;
+    let mut confirmation: Option<progress::Confirmation> = None;
+    let mut unchanged_scrolls = 0;
+    let mut retried_scroll = false;
     let mut last_receipt: Option<Receipt> = None;
     // Set once an act is sent; `last_receipt` can't tell, as each decision takes it.
     let mut acted = false;
@@ -608,6 +611,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             return run.end(gen, "warn", "no_profile", "Choose a qualified model first");
         };
         let goal = local_goal.clone().or(goal);
+        let scrolling = goal.as_ref().is_some_and(progress::latest_message);
         let cursor_only = goal.as_ref().is_some_and(Goal::cursor_only);
         let search_tail = goal.as_ref().and_then(progress::search_tail).map(str::to_owned);
         let Some(Goal { text: goal_text, handles, field, then }) = goal else {
@@ -640,6 +644,20 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             return run.end(gen, "warn", withheld_code(reason), withheld_sentence(reason));
         }
 
+        if let Some(check) = &confirmation {
+            return if check.changed(&observation) {
+                run.end(gen, "status", "navigation_changed", "The view changed")
+            } else {
+                run.end(gen, "warn", "navigation_unverified", "I couldn't confirm the switch, so I stopped")
+            };
+        }
+        let browser = run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle);
+        let selection = if field.is_some() || then.is_some() { None } else {
+            match progress::Selection::resolve(&goal_text, &handles, &observation, browser) {
+                Ok(step) => step,
+                Err(why) => return run.end(gen, "steer", "selection_missing", why),
+            }
+        };
         // Bind the direct command to one text control, never a nearby label or a
         // second field. The helper revalidates the same ref after approval.
         let no_return = goal_text.ends_with(" without pressing Return");
@@ -669,7 +687,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
 
         let asked = std::time::Instant::now();
         let search = if let Some((form, tail)) = &edited_search {
-            let submit = progress::Search::after_edit(local_goal.as_ref()?, &observation, form, tail);
+            let submit = local_goal.as_ref()
+                .and_then(|goal| progress::Search::after_edit(goal, &observation, form, tail));
             if submit.is_none() {
                 return run.end(gen, "warn", "search_changed", "I couldn't verify the search field, so I stopped");
             }
@@ -681,15 +700,25 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 None => None,
             }
         };
+        // The Mac projection trims field values and limits them to 120 characters.
+        // Never leave a partial edit behind if the full query cannot be checked.
+        if matches!(search, Some(progress::Search::Edit { .. }))
+            && !handles.get("v1").is_some_and(|v| v.trim() == v && v.chars().count() <= 120)
+        {
+            return run.end(gen, "steer", "query_unverifiable",
+                "Use up to 120 characters with no spaces at either end so I can check the search");
+        }
         let proposal = if let Some(progress::Search::Submit { button, .. }) = &search {
             // The explicit query has been verified. The only permitted action is
             // a click on this fresh ref, subject to the same approval as any click.
             run.deps.activity.log("search_submit", json!({"step":step}));
             Proposal { view, verb: Verb::Click { target: button.clone() }, note: None }
         } else {
-            let planner_goal = match &search {
-                Some(progress::Search::Edit { field, .. }) =>
+            let planner_goal = match (&search, &selection) {
+                (Some(progress::Search::Edit { field, .. }), _) =>
                     format!("{goal_text}. First use replace_field on the search field {field} with value v1. No other action yet."),
+                (_, Some(step)) => step.prompt(&goal_text),
+                _ if scrolling => format!("{goal_text}. Scroll down in the active conversation with steps 5 until the newest message is visible, then finish. Only use scroll or finish. Omit notes."),
                 _ => progress::draft_goal(goal_text, direct_target.map(String::as_str).filter(|_| then.is_none()), cursor_only),
             };
             let decided = run.deps.decider.decide(
@@ -697,7 +726,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 DecisionRequest {
                     goal: planner_goal,
                     intent_revision: rev,
-                    last_receipt: last_receipt.take(),
+                    last_receipt: last_receipt.clone(),
                     observation: observation.clone(),
                     allow_image: ALLOW_IMAGE,
                 },
@@ -708,7 +737,17 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             "model":code(&config.model),"latency_ms":asked.elapsed().as_millis() as u64,
             "outcome":outcome_code(&decided),"status":match &decided { Err(DecisionError::Http(n)) => Some(*n), _ => None }}));
             match decided {
-                Ok(decision) => decision.proposal,
+                Ok(decision) => {
+                    last_receipt = None;
+                    decision.proposal
+                }
+                Err(DecisionError::Proposal(apex_core::computer_live::ProposalError::Incomplete))
+                    if scrolling && !retried_scroll => {
+                    // No proposal was accepted. A new step must observe again;
+                    // keep the last actual receipt, never replay its input.
+                    retried_scroll = true;
+                    continue;
+                }
                 Err(error) => {
                     if let DecisionError::Proposal(code) = &error {
                         // Daemon log only: the reason code, never the model's words.
@@ -734,6 +773,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
         }
 
+        if selection.as_ref().is_some_and(|step| !step.permits(&observation, &proposal.verb)) {
+            return run.end(gen, "steer", "selection_mismatch", "I couldn't confirm that action");
+        }
+        if scrolling && !progress::scroll_step(&proposal) {
+            return run.end(gen, "steer", "scroll_mismatch", "I couldn't confirm where to scroll");
+        }
         if search.as_ref().is_some_and(|step| !step.permits(&proposal.verb))
             || previous_results.as_ref().is_some_and(|old| !progress::result_action(&observation, old, &proposal.verb)) {
             return run.end(gen, "steer", "search_mismatch", "I couldn't confirm the next search step");
@@ -863,7 +908,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 return run.end(gen, "steer", "element_disabled", &disabled_sentence(plain_label(&element.label), what));
             }
         }
-        if matches!(search, Some(progress::Search::Edit { .. })) {
+        if selection.is_some() || matches!(search, Some(progress::Search::Edit { .. })) {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation != gen { return None; }
             local_goal = core.goal.take();
@@ -901,6 +946,19 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
             ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if field.is_some() =>
                 return run.end(gen, "warn", "edit_unverified", "I couldn't verify the edit — check the field"),
+            ReceiptStatus::Verified if selection.is_some() && receipt.effects == 1 => {
+                if let Some(step) = selection {
+                    if matches!(step, progress::Selection::Draft { .. }) {
+                        return run.end(gen, "status", "typed", "Typed without submitting");
+                    }
+                    if matches!(step, progress::Selection::Play { .. } | progress::Selection::Ordinal) {
+                        return run.end(gen, "status", "item_clicked", "Clicked the item");
+                    }
+                    confirmation = Some(progress::Confirmation { selection: step, before: observation });
+                }
+            }
+            ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if selection.is_some() =>
+                return run.end(gen, "warn", "selection_unverified", "I couldn't verify that action, so I stopped"),
             ReceiptStatus::Verified if search.is_some() && receipt.effects == 1 => {
                 match search? {
                     progress::Search::Edit { form, tail, .. } => edited_search = Some((form, tail)),
@@ -909,7 +967,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     progress::Search::Submit { tail, .. } => {
                         edited_search = None;
                         previous_results = Some(progress::result_labels(&observation));
-                        local_goal = Some(Goal { text: format!("Search was submitted. Wait for the results, then {tail}"),
+                        local_goal = Some(Goal { text: format!("Search was submitted. Wait for the results, then {tail}. Use click with a new result ref. Omit pixel coordinates."),
                             handles: Default::default(), field: None, then: None });
                     }
                 }
@@ -925,8 +983,15 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange
                 if previous_results.is_some() && matches!(proposal.verb, Verb::Click { .. }) =>
                 return run.end(gen, "warn", "result_unverified", "I couldn't verify that click, so I stopped"),
-            ReceiptStatus::Verified | ReceiptStatus::NotChecked => {}
+            ReceiptStatus::Verified => unchanged_scrolls = 0,
+            ReceiptStatus::NotChecked => {}
             ReceiptStatus::NoVisibleChange => {
+                if scrolling {
+                    unchanged_scrolls += 1;
+                    if unchanged_scrolls >= 2 {
+                        return run.end(gen, "warn", "scroll_stalled", "The view stopped moving, so I stopped scrolling");
+                    }
+                }
                 run.deps.activity.log("notice", json!({"code":"no_visible_change"}));
                 run.emit(shelf_event("status", "That didn't seem to change anything"));
             }

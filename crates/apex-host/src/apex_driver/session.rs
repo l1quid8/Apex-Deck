@@ -91,6 +91,8 @@ impl Goal {
             let lower = lower.trim_end_matches(['.', '!', '?']);
             for suffix in ["without submitting", "without sending", "without pressing enter", "without pressing return",
                            "don't press enter", "don't press return", "don’t press enter", "don’t press return",
+                           "never press enter", "never press return", "never submit", "never send",
+                           "dont press enter", "dont press return", "don’t submit", "don’t send",
                            "do not press enter", "do not press return", "don't submit", "do not submit", "don't send", "do not send"] {
                 let Some(before) = lower.strip_suffix(suffix) else { continue };
                 if !before.ends_with([' ', ',']) { continue; }
@@ -105,6 +107,11 @@ impl Goal {
                     return Some(goal);
                 }
                 return goal.cursor_only().then_some(goal);
+            }
+            // A longer restriction must not disappear into an unquoted cursor
+            // literal. Quoted data is opaque, even when it contains a command.
+            if !body.contains(['"', '“', '”']) && Self::restricted_input(lower) {
+                return None;
             }
         }
         Self::parse_command(text)
@@ -188,7 +195,8 @@ impl Goal {
         }
         let (clean, values) = super::protocol::extract_literals(text);
         let lower = clean.trim().trim_end_matches('.').to_ascii_lowercase();
-        if (lower.starts_with("search ") || lower.starts_with("change the search ")) && Self::restricted_search(&lower) {
+        if (lower.starts_with("search ") || lower.starts_with("change the search ") || lower.starts_with("look up "))
+            && Self::restricted_search(&lower) {
             return None;
         }
         // Whole-field replacements have the same one-edit boundary as typing into a
@@ -209,11 +217,37 @@ impl Goal {
         Some(Self { text: clean, handles, field: None, then: None })
     }
 
+    fn restricted_input(command: &str) -> bool {
+        let mut negative = false;
+        for word in command.split(|c: char| !c.is_alphabetic() && !matches!(c, '\'' | '’')) {
+            if matches!(word, "don't" | "don’t" | "dont" | "not" | "never" | "without" | "avoid" | "no") {
+                negative = true;
+            }
+            if negative && matches!(word, "return" | "enter" | "send" | "sending" | "submit" | "submitting") {
+                return true;
+            }
+        }
+        false
+    }
+
     fn restricted_search(command: &str) -> bool {
         let words: Vec<_> = command.split(|c: char| !c.is_alphabetic() && !matches!(c, '\'' | '’'))
             .filter(|s| !s.is_empty()).collect();
-        words.iter().any(|w| matches!(*w, "don't" | "don’t" | "dont" | "never" | "without"))
-            || words.windows(2).any(|pair| pair == ["do", "not"])
+        // A voice query can itself be a title like "Don't Stop Believin".
+        // Keep a negative clause out of the query even with intervening words
+        // ("don't actually press the button", "without ever running it").
+        words.iter().enumerate().any(|(i, word)| {
+            if !matches!(*word, "don't" | "don’t" | "dont" | "never" | "without" | "not" | "no" | "avoid" | "skip") {
+                return false;
+            }
+            let tail = &words[i + 1..];
+            tail.is_empty() || tail.iter().any(|w| matches!(*w,
+                "press" | "pressing" | "hit" | "hitting" | "enter" | "return" | "submit" | "submitting" | "submission"
+                | "send" | "sending" | "click" | "clicking" | "tap" | "tapping" | "run" | "running"
+                | "search" | "searching" | "execute" | "executing" | "go" | "open" | "opening"
+                | "select" | "selecting" | "play" | "playing" | "post" | "posting" | "confirm" | "confirming"))
+                || matches!(words[..i].last(), Some(&"and" | &"but" | &"then" | &"please"))
+        })
     }
 
     /// Spoken search: "search for X", "search X", "look up X", "search <place> for X". Voice can't
@@ -687,6 +721,25 @@ mod tests {
     }
 
     #[test]
+    fn negative_words_in_spoken_titles_stay_in_the_query() {
+        for (command, expected) in [
+            ("search for never gonna give you up", "never gonna give you up"),
+            ("search youtube for without me eminem", "without me eminem"),
+            ("search for don't stop believin", "don't stop believin"),
+            ("search for songs without lyrics", "songs without lyrics"),
+        ] {
+            let goal = Goal::parse(command).unwrap();
+            assert_eq!(goal.handles["v1"], expected);
+            assert!(!goal.text.contains(expected));
+        }
+        for command in ["search for jazz and don't actually press Enter", "search for jazz without ever running it",
+                        "search for jazz, no submission", "look up “jazz” but never click go",
+                        "change the search to “jazz” but don't", "search for jazz but don't do it yet"] {
+            assert!(Goal::parse(command).is_none(), "{command}");
+        }
+    }
+
+    #[test]
     fn no_submission_clause_never_becomes_the_query_or_an_extra_action() {
         for command in ["Search for jazz and do not press Return", "Search for jazz without submitting",
                         "search for jazz and don’t click Search", "Search for jazz but don't run it",
@@ -705,6 +758,13 @@ mod tests {
             assert!(g.then.is_none());
         }
         assert!(Goal::parse("Type “Ready” and don't press Return").unwrap().cursor_only());
+        for suffix in ["and never press Enter", "but don’t send", "and dont press return"] {
+            let goal = Goal::parse(&format!("Type hello {suffix}")).unwrap();
+            assert!(goal.cursor_only());
+            assert_eq!(goal.handles["v1"], "hello");
+        }
+        assert!(Goal::parse("Type hello and do not under any circumstances press Enter").is_none());
+        assert_eq!(Goal::parse("Type “never press Enter”").unwrap().handles["v1"], "never press Enter");
     }
 
     #[test]

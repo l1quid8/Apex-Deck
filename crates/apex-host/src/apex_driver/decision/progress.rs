@@ -1,5 +1,4 @@
-//! A single explicit search is one checked edit, one checked click and, if
-//! requested, a separate result selection. Only use refs from the current view.
+//! Bind explicit actions to the current view. Reacquire refs after every effect.
 use super::{find_element, is_text_box, Goal, Observation, Verb};
 use apex_core::computer_live::{is_element_ref, Element};
 
@@ -12,6 +11,21 @@ pub(super) fn draft_goal(goal: String, direct: Option<&str>, cursor_only: bool) 
     } else {
         goal
     }
+}
+
+/// Scrolling a conversation cannot authorize typing, submitting or changing rooms.
+pub(super) fn latest_message(goal: &Goal) -> bool {
+    if goal.field.is_some() || goal.then.is_some() || !goal.handles.is_empty() { return false; }
+    let text = goal.text.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(text.split_whitespace().collect::<Vec<_>>().as_slice(),
+        ["scroll", "to", "the", "latest" | "newest" | "last", "message"])
+}
+
+pub(super) fn scroll_step(proposal: &super::Proposal) -> bool {
+    // The same wire verb covers both element and pixel scrolling.
+    matches!(proposal.verb, Verb::Ask { .. } | Verb::Stop { .. } | Verb::Finish { .. } | Verb::Wait { .. })
+        || super::act_json(proposal).is_some_and(|p| p["verb"] == "scroll" && p["direction"] == "down"
+            && matches!(p["steps"].as_u64(), Some(1..=5)))
 }
 
 fn search_box(e: &Element) -> bool {
@@ -148,5 +162,165 @@ pub(super) fn result_action(obs: &Observation, old: &[String], verb: &Verb) -> b
         | Verb::Wait { .. }
         | Verb::Scroll { .. } => true,
         _ => false,
+    }
+}
+
+/// Narrow one-action requests. The planner still decides and the helper still
+/// revalidates the click. Never put a quoted name or screen text in instructions.
+pub(super) enum Selection {
+    Back,
+    Switch { target: String, name: String },
+    Play { target: String },
+    Draft { target: String, value: String },
+    Ordinal,
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    a.split_whitespace().map(str::to_lowercase).eq(b.split_whitespace().map(str::to_lowercase))
+}
+
+fn action(e: &Element) -> bool {
+    matches!(e.role.as_str(), "AXButton" | "AXLink" | "AXCell" | "AXRow" | "AXTab" | "AXRadioButton" | "AXMenuItem")
+        && e.actions.iter().any(|a| a == "press")
+}
+
+/// A link can include metadata in its accessible name. Require the complete
+/// title as visible text *inside* the link, never a shared prefix alone.
+fn title_matches(obs: &Observation, link: &Element, title: &str) -> bool {
+    if same_name(&link.label, title) { return true; }
+    let [x, y, w, h] = link.frame.map(i128::from);
+    let prefix = link.label.split_whitespace().take(title.split_whitespace().count()).collect::<Vec<_>>().join(" ");
+    same_name(&prefix, title) && obs.elements.iter().any(|text| {
+        let [l, t, width, height] = text.frame.map(i128::from);
+        text.role == "AXStaticText" && same_name(&text.label, title)
+            && width > 0 && height > 0 && l >= x && t >= y && l + width <= x + w && t + height <= y + h
+    })
+}
+
+fn nearby_credit(link: &Element, credit: &Element, name: &str) -> bool {
+    let [x, y, w, h] = link.frame.map(i128::from);
+    let [l, t, width, height] = credit.frame.map(i128::from);
+    matches!(credit.role.as_str(), "AXLink" | "AXStaticText" | "AXButton")
+        && same_name(&credit.label, name) && credit.element_ref != link.element_ref
+        && width > 0 && height > 0 && l < x + w && x < l + width
+        && ((t >= y + h && t - (y + h) <= 2 * h) || (t + height <= y && y - (t + height) <= 2 * h))
+}
+
+fn selected(o: &Observation, name: &str) -> bool {
+    same_name(&o.window_title, name)
+        || o.elements.iter().any(|e| e.role == "AXHeading" && same_name(&e.label, name))
+}
+
+/// Recognize a destination outside the literal. A failed app lookup is never
+/// evidence that the visible editor belongs to the requested conversation.
+fn draft_parts(request: &str) -> Option<(&str, &str)> {
+    let request = request.trim_start_matches("please ");
+    let open = ["open ", "switch to ", "go to ", "in "].iter().find_map(|s| request.strip_prefix(s));
+    // "Write … in the document" and "type … in the field" are ordinary
+    // editing requests. Only "draft … in …" implies a message by itself.
+    if let Some((value, name)) = request.strip_prefix("draft ").and_then(|s| s.split_once(" in ")) {
+        if apex_core::computer_live::is_value_handle(value) { return Some((name, value)); }
+    }
+    for verb in ["draft", "write", "type"] {
+        if let Some((name, value)) = open.and_then(|s| s.rsplit_once(&format!(" {verb} "))) {
+            let name = name.trim_end_matches(" then").trim_end_matches(" and").trim_end_matches(',');
+            return Some((name, value));
+        }
+    }
+    None
+}
+
+impl Selection {
+    pub(super) fn resolve(text: &str, handles: &std::collections::HashMap<String, String>, obs: &Observation, browser: bool) -> Result<Option<Self>, &'static str> {
+        let request = text.trim().trim_end_matches('.').to_ascii_lowercase();
+        if handles.is_empty() {
+            if browser && matches!(request.as_str(), "go back" | "go back to the results" | "go back to the previous page") {
+                return Ok(Some(Self::Back));
+            }
+            let words: Vec<_> = request.split_whitespace().collect();
+            if browser && matches!(words.as_slice(), ["play", "the", "first" | "second" | "third" | "fourth" | "fifth", "video"]) {
+                return Ok(Some(Self::Ordinal));
+            }
+            return Ok(None);
+        }
+        if let Some((name, value)) = draft_parts(&request) {
+            let name = handles.get(name).map_or(name, String::as_str);
+            let reason = "I couldn't verify the destination for this draft";
+            if name.trim().is_empty() || !handles.contains_key(value) || !selected(obs, name) {
+                return Err(reason);
+            }
+            // A heading alone may be in another pane. Require the same
+            // destination on the empty field the helper will revalidate.
+            let mut fields = obs.elements.iter().filter(|e|
+                matches!(e.role.as_str(), "AXTextArea" | "AXTextField")
+                    && (same_name(&e.label, &format!("Message {name}")) || same_name(&e.label, &format!("Message to {name}"))));
+            let field = fields.next().ok_or(reason)?;
+            if fields.next().is_some() || !field.enabled || field.value.as_deref() != Some("")
+                || !is_element_ref(&field.element_ref)
+                || obs.elements.iter().filter(|e| e.element_ref == field.element_ref).count() != 1 {
+                return Err(reason);
+            }
+            return Ok(Some(Self::Draft { target: field.element_ref.clone(), value: value.into() }));
+        }
+        if handles.len() != 1 { return Ok(None); }
+        let Some(name) = handles.get("v1") else { return Ok(None) };
+        let author = request.strip_prefix("play v1 by ");
+        let switch = matches!(request.split_whitespace().collect::<Vec<_>>().as_slice(),
+            ["switch" | "go", "to", "the", "room" | "folder" | "tab" | "pane" | "channel", "named", "v1"]);
+        if !switch && author.is_none() { return Ok(None); }
+        let mut matches = obs.elements.iter().filter(|e| action(e) && if let Some(by) = author {
+            !by.trim().is_empty() && title_matches(obs, e, name)
+                && obs.elements.iter().any(|other| nearby_credit(e, other, by))
+        } else { same_name(&e.label, name) });
+        let Some(one) = matches.next() else { return Err("I couldn't verify that name on screen") };
+        if matches.next().is_some() { return Err("More than one control matches that name"); }
+        let target = one.element_ref.clone();
+        if name.trim().is_empty() || !one.enabled || !is_element_ref(&target)
+            || obs.elements.iter().filter(|e| e.element_ref == target).count() != 1 {
+            return Err("I couldn't verify that control");
+        }
+        Ok(Some(if switch { Self::Switch { target, name: name.clone() } } else { Self::Play { target } }))
+    }
+
+    pub(super) fn prompt(&self, goal: &str) -> String {
+        match self {
+            Self::Back => format!("{goal}. For browser Back use press_key with keys cmd+leftbracket once."),
+            Self::Draft { target, value } =>
+                format!("Draft in the verified message field. Use replace_field with ref {target} and value {value} once. Never submit."),
+            Self::Switch { target, .. } =>
+                format!("Switch to the destination at ref {target}. Its exact name was matched locally. Check context, then click ref {target} once. Omit coordinates. Otherwise ask."),
+            Self::Play { target } => {
+                let request = goal.replacen("v1", &format!("the item at ref {target}"), 1);
+                format!("{request}. Its exact title was matched locally. Verify the creator, then click ref {target} once. Omit coordinates. Otherwise ask.")
+            }
+            Self::Ordinal => format!("{goal}. Choose the matching video link by ref. Skip ads and playlists."),
+        }
+    }
+
+    pub(super) fn permits(&self, obs: &Observation, verb: &Verb) -> bool {
+        match (self, verb) {
+            (_, Verb::Ask { .. } | Verb::Stop { .. } | Verb::Wait { .. }) => true,
+            (Self::Back, Verb::PressKey { keys }) => keys == "cmd+leftbracket",
+            (Self::Draft { target, value }, Verb::ReplaceField { target: t, value: v }) => t == target && v == value,
+            (Self::Switch { target, .. } | Self::Play { target }, Verb::Click { target: proposed }) => target == proposed,
+            (Self::Ordinal, Verb::Click { target }) => find_element(obs, target)
+                .is_some_and(|e| e.enabled && e.role == "AXLink" && action(e) && !e.label.trim().is_empty()),
+            _ => false,
+        }
+    }
+}
+
+pub(super) struct Confirmation {
+    pub selection: Selection,
+    pub before: Observation,
+}
+
+impl Confirmation {
+    pub(super) fn changed(&self, now: &Observation) -> bool {
+        self.before.app == now.app && match &self.selection {
+            Selection::Back => !now.window_title.trim().is_empty() && self.before.window_title != now.window_title,
+            Selection::Switch { name, .. } => !selected(&self.before, name) && selected(now, name),
+            _ => false,
+        }
     }
 }
