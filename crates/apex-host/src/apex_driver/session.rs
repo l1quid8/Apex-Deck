@@ -311,7 +311,7 @@ impl Goal {
         const PLACES: [&str; 4] = [" into ", " in ", " on ", " inside "];
         // The box's name ends where a next step starts: one of these, then one of `NEXT`.
         const JOINERS: [&str; 7] = [", and then ", " and then ", ", then ", " then ", ", and ", " and ", ", "];
-        const NEXT: [&str; 7] = ["press", "hit", "send", "submit", "click", "tap", "search"];
+        const NEXT: [&str; 8] = ["press", "hit", "send", "submit", "click", "tap", "search", "please"];
         let body = rest.trim_end();
         let body = body.strip_suffix('.').unwrap_or(body).trim_end();
         // ASCII lowercasing keeps byte lengths, so offsets found in `lower` are valid in `body`.
@@ -405,6 +405,21 @@ pub(super) struct Core {
     pub target_failure: Option<String>,
     /// How long a cue waits for ⌘↵ (a field so tests can shorten it).
     pub cue_window: Duration,
+    /// The Return after this goal's named edit (`decision::submit`). Kept across Continue; only a new goal resets it.
+    pub submit: Submit,
+}
+
+/// Whether this goal may still send the Return into the box it just typed into.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(super) enum Submit {
+    /// No named edit yet in this goal.
+    #[default]
+    None,
+    /// A verified named edit of this box (label, role, the text typed): its one Return may go, through the
+    /// helper's own record of that edit.
+    Armed(String, String, String),
+    /// That Return has been tried (whatever came of it). No Return of any kind goes again in this goal.
+    Spent,
 }
 
 impl Core {
@@ -428,6 +443,7 @@ impl Core {
             voice: "off".into(),
             target_failure: None,
             cue_window: CUE_WINDOW,
+            submit: Submit::None,
         }
     }
 

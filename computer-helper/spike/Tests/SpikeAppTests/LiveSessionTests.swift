@@ -743,9 +743,102 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(act(key("return"), id: action2, into: "not a ref")["detail"] as? String, "bad_proposal")
     XCTAssertEqual(act(["verb": "click", "view": 1, "ref": "e1"], id: action2, into: "e2")["detail"] as? String, "bad_proposal")
     XCTAssertTrue(backend.delivered.isEmpty)
-    XCTAssertEqual(act(key("return"), id: action2, into: "e2")["status"] as? String, "verified")
-    XCTAssertEqual(backend.delivered, [.pressKeyIn(ref: "e2", keys: "return")])
-    XCTAssertEqual(backend.refChecks, 1); XCTAssertEqual(backend.windowChecks, 0)
+    // Only after a verified replacement in this session.
+    XCTAssertEqual(act(key("return"), id: action2, into: "e2")["detail"] as? String, "submit_unarmed")
+    XCTAssertTrue(backend.delivered.isEmpty)
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    edit(id: action3)
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(key("return"), id: action4, into: "e2")["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered.last, .pressKeyIn(ref: "e2", keys: "return"))
+    XCTAssertEqual(backend.refChecks, 2); XCTAssertEqual(backend.windowChecks, 0)
+  }
+
+  let action3 = String(repeating: "3", count: 32)
+  let action4 = String(repeating: "4", count: 32)
+  let action5 = String(repeating: "5", count: 32)
+  private let enter: [String: Any] = ["verb": "press_key", "view": 1, "keys": "return"]
+  /// A verified replace_field of e2 at view 1, which arms one Host Return.
+  private func edit(id: String) {
+    let replace: [String: Any] = ["verb": "replace_field", "view": 1, "ref": "e2", "value": "v1"]
+    XCTAssertEqual(act(replace, value: "hello", id: id)["status"] as? String, "verified")
+  }
+
+  func testTheEditsReturnGoesOnceEvenWhenItFailsOrIsUncertain() {
+    ready(); edit(id: action2)
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    backend.deliverError = NSError(domain: "x", code: 1)
+    XCTAssertEqual(act(enter, id: action3, into: "e2")["status"] as? String, "uncertain")
+    backend.deliverError = nil
+    // Continue: a new fence, a new action id; the arming is spent.
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(enter, id: action4, into: "e2")["detail"] as? String, "submit_unarmed")
+    XCTAssertEqual(backend.delivered, [.replace(ref: "e2", text: "hello")])
+  }
+
+  func testAnyOtherActVoidsTheEditsReturn() {
+    ready(); edit(id: action2)
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(click, id: action3)["status"] as? String, "verified")
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(enter, id: action4, into: "e2")["detail"] as? String, "submit_unarmed")
+  }
+
+  func testAnUnverifiedEditArmsNoReturn() {
+    ready(); backend.result = false
+    let replace: [String: Any] = ["verb": "replace_field", "view": 1, "ref": "e2", "value": "v1"]
+    XCTAssertEqual(act(replace, value: "hello", id: action2)["status"] as? String, "no_visible_change")
+    backend.result = true
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(enter, id: action3, into: "e2")["detail"] as? String, "submit_unarmed")
+  }
+
+  func testMovingTheMouseBetweenTheEditAndItsReturnVoidsIt() {
+    // Review of 69b7809d: the edit closes its fence; a move during the next observe used to go unnoticed.
+    ready(); edit(id: action2)
+    live.human(LiveHumanEvent(kind: .pointerMove, location: CGPoint(x: 900, y: 900)))
+    drain()
+    sink.lock(); let tookOver = sent.contains { ($0["method"] as? String) == "driver/takeover" }; sink.unlock()
+    XCTAssertTrue(tookOver)
+    // Even after a fresh observation and an Autopilot fence in the same generation.
+    call("driver/observe", ["view": 2, "detail": "ax"])
+    call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true])
+    autoApprove = false
+    XCTAssertEqual(act(["verb": "press_key", "view": 2, "keys": "return"], view: 2, id: action3, into: "e2")["detail"] as? String,
+      "submit_unarmed")
+    XCTAssertEqual(backend.delivered, [.replace(ref: "e2", text: "hello")])
+  }
+
+  func testLettingGoOfTheEditsApprovalKeysKeepsItsReturn() {
+    ready()
+    call("driver/fence", ["island_rects": [[0, 0, 10, 10]]])
+    edit(id: action2)
+    live.human(LiveHumanEvent(kind: .flags))
+    live.human(LiveHumanEvent(kind: .key, keyCode: 36, isKeyUp: true))
+    // Over the Island is not the person taking over either.
+    live.human(LiveHumanEvent(kind: .pointerMove, location: CGPoint(x: 5, y: 5)))
+    drain()
+    sink.lock(); let tookOver = sent.contains { ($0["method"] as? String) == "driver/takeover" }; sink.unlock()
+    XCTAssertFalse(tookOver)
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(enter, id: action3, into: "e2")["status"] as? String, "verified")
+  }
+
+  func testTypingOrAClosingFenceVoidsTheEditsReturn() {
+    ready(); edit(id: action2)
+    live.human(LiveHumanEvent(kind: .key, keyCode: 0))
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(enter, id: action3, into: "e2")["detail"] as? String, "submit_unarmed")
+    call("driver/observe", ["view": 2, "detail": "ax"])
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    do {
+      let replace: [String: Any] = ["verb": "replace_field", "view": 2, "ref": "e2", "value": "v1"]
+      XCTAssertEqual(act(replace, value: "hi", view: 2, id: action4)["status"] as? String, "verified")
+    }
+    call("driver/fence", ["open": false, "planning_generation": 1])
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(["verb": "press_key", "view": 2, "keys": "return"], view: 2, id: action5, into: "e2")["detail"] as? String,
+      "submit_unarmed")
   }
 
   func testKeyActsNeedTheSameApprovalAsAnyEffect() {

@@ -40,8 +40,9 @@ enum LiveAct: Equatable {
   case typeTextAt(at: [Int], text: String)
   /// A wire combo such as `cmd+t`, sent to the target app. No element involved.
   case pressKey(keys: String)
-  /// Return into `ref`: revalidated like a click target, then sent only while that field (or something in it) holds
-  /// keyboard focus, is not secure, and the app is in front. The helper never focuses or clicks it first.
+  /// Return into `ref`: revalidated like a click target, then sent only into the very field the session's last act
+  /// replaced (the backend's one-use edit record: same native element, same window, still holding exactly the typed
+  /// text), while it alone holds keyboard focus, is not secure, and the app is in front. Never focused or clicked first.
   case pressKeyIn(ref: String, keys: String)
   /// The element this act names, if any. Keyboard acts may name none.
   var ref: String? {
@@ -222,6 +223,10 @@ final class LiveSession: @unchecked Sendable {
   /// Owner-enabled Autopilot: set only by a `driver/fence` open that says so, and cleared by everything that
   /// clears `approvedAction` or closes the fence (takeover, onset, stop, cue change, act).
   private var autopilotFence = false
+  /// The planning generation of a verified `replace_field` whose Return the Host may still send (`into`). One use:
+  /// spent by the next act of any kind, and voided by real input outside the Island (even while no fence is open:
+  /// the person may move between the edit and the Return), stop, a rebind or a closing fence.
+  private var armedReturn: UInt64?
   // Navigation has a separate one-shot approval. It never authorizes driver/act,
   // opens an input fence, changes the bound window or uses a model proposal.
   private struct NavigationCue {
@@ -323,6 +328,7 @@ final class LiveSession: @unchecked Sendable {
   func shutdown() {
     lock.lock()
     ended = true; stopping = true; fenceOpen = false; cueAction = nil; cueSerial += 1; approvedAction = nil; autopilotFence = false
+    armedReturn = nil
     lock.unlock()
     capture.stop()
     backend.abortDial()
@@ -361,7 +367,7 @@ final class LiveSession: @unchecked Sendable {
     }
     lock.lock()
     bound = false; fenceOpen = false; approvedAction = nil; takeoverLatched = false
-    autopilotFence = false; navigation = nil; browserCue = false
+    autopilotFence = false; navigation = nil; browserCue = false; armedReturn = nil
     lock.unlock()
     backend.abortDial()
     do {
@@ -425,8 +431,10 @@ final class LiveSession: @unchecked Sendable {
     // Any non-rect fence invalidates a prepared browser action.
     navigation = nil
     if let intent { fenceIntent = intent }
+    if gen > generation { armedReturn = nil }
     if gen >= generation { generation = gen }
     if !open {
+      armedReturn = nil
       fenceOpen = false; autopilotFence = false
       // Onset closes the fence first: whatever was approved is void, and an open dial stops writing.
       approvedAction = nil; autopilotFence = false
@@ -486,6 +494,11 @@ final class LiveSession: @unchecked Sendable {
     // One approval covers exactly one action; any effect attempt spends it, whatever the outcome.
     let approved = approvedAction == id || (autopilotFence && fenceOpen && !takeoverLatched && cueAction == nil)
     if Self.effectVerbs.contains(verb) { approvedAction = nil; autopilotFence = false }
+    // The Host's Return spends the edit's arming; any other act voids it. Taken before any refusal below, so a
+    // refused or failed Return can never be tried again.
+    let armed = armedReturn == binding.planningGeneration
+    if Self.effectVerbs.contains(verb) || into != nil { armedReturn = nil }
+    if into != nil, !armed { lock.unlock(); return fail("refused", "submit_unarmed") }
     let state = LiveHelperState(session: session, generation: generation, intent: fenceIntent ?? (intentStale ? maxIntent : binding.intentRevision),
       latestView: latestView, fenceOpen: fenceOpen, takeover: takeoverLatched)
     if cueAction != nil { lock.unlock(); return fail("refused", "cue_pending") }
@@ -559,7 +572,14 @@ final class LiveSession: @unchecked Sendable {
       try guardOpen()
       let changed = try backend.deliver(act, view: view, id: id, guardOpen: guardOpen)
       switch changed {
-      case .some(true): return receipt(id, view, "verified", 1, "changed")
+      case .some(true):
+        // A verified replacement arms exactly one Host Return into it, unless anything interrupted meanwhile.
+        if case .replace = act {
+          lock.lock()
+          if generation == pg, !takeoverLatched, !stopping { armedReturn = pg }
+          lock.unlock()
+        }
+        return receipt(id, view, "verified", 1, "changed")
       case .some(false): return receipt(id, view, "no_visible_change", 1, "no_visible_change")
       case .none: return receipt(id, view, "not_checked", 1, "not_checked")
       }
@@ -800,9 +820,15 @@ final class LiveSession: @unchecked Sendable {
   /// synchronously (flag flip under a short lock); the notification is sent off-thread.
   func human(_ e: LiveHumanEvent) {
     lock.lock()
-    guard !ended, fenceOpen || executing || cueAction != nil || navigation != nil else { lock.unlock(); return }
+    let active = fenceOpen || executing || cueAction != nil || navigation != nil
+    // Between a verified edit and the Host's Return no fence is open, but real input still ends the goal and voids
+    // the Return. Letting go of the edit's ⌘↵ (⌘ alone, Return's key-up) is not input.
+    let armedOnly = !active && armedReturn != nil
+    guard !ended, active || armedOnly else { lock.unlock(); return }
     if e.kind != .key, e.kind != .flags, islandRects.contains(where: { $0.contains(e.location) }) { lock.unlock(); return }
-    guard let reason = Self.takeoverReason(e, releasing: releasing, cuePending: cueAction != nil) else { lock.unlock(); return }
+    guard let reason = Self.takeoverReason(e, releasing: releasing || armedOnly, cuePending: cueAction != nil || armedOnly)
+    else { lock.unlock(); return }
+    armedReturn = nil
     let hadCue = cueAction != nil
     navigation = nil
     fenceOpen = false; takeoverLatched = true; cueAction = nil; cueSerial += 1; releasing = false; approvedAction = nil; autopilotFence = false

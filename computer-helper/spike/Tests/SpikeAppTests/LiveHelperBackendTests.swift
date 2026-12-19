@@ -359,6 +359,15 @@ final class LiveHelperBackendTests: XCTestCase {
 
   /// Review of a40dba3c: focus can move between the field's check and the keys (the page, a pop-up, another app).
   /// Before every batch of keys, focus must still be where this type_text was fixed to type.
+  func testTheEditsReturnNeedsTheSameNativeFieldNotTheSameRef() {
+    // Review of 69b7809d: refs are renamed every view, so a fresh e1 with the same label, frame and text may be a
+    // different draft. Only the element the edit wrote to, in the same window, may take the Return.
+    let edit = LiveHelperBackend.SubmitRecord(field: 11, windowID: 7, text: "hello")
+    XCTAssertTrue(LiveHelperBackend.sameEdit(edit, field: 11, windowID: 7, same: ==))
+    XCTAssertFalse(LiveHelperBackend.sameEdit(edit, field: 99, windowID: 7, same: ==))
+    XCTAssertFalse(LiveHelperBackend.sameEdit(edit, field: 11, windowID: 8, same: ==))
+  }
+
   func testKeysGoOnlyWhereTheFieldWasFixed() {
     typealias Target = LiveHelperBackend.KeyTarget<Int>
     // 10 is the named search box and 11 the text field inside it; 20 is the address bar; 30 is a password field.

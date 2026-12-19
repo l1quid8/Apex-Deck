@@ -124,6 +124,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private var lastElementCount = -1
   /// Set by `revalidate`, used by `deliver` for the same ref in the same view.
   private var resolved: (view: UInt64, ref: String, point: CGPoint, entry: LiveEntry<AXUIElement>?)?
+  /// The field the last `deliver` replaced, in which window, and the text it was left holding. One use: every
+  /// `deliver` takes it, so only the act right after the edit can be the Host's Return into it (`pressKeyIn`).
+  private var lastEdit: SubmitRecord<AXUIElement>?
   /// The screenshot the model was shown for `view`, kept so a click on one of its pixels can be re-checked against
   /// the screen. Only set when the image was actually published; cleared by the next observe and `releaseTarget`.
   private var frozen: (view: UInt64, sample: FrozenSample)?
@@ -552,6 +555,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
+    let edit = lastEdit
+    lastEdit = nil
     guard let t = target else { throw LiveNotDelivered(code: "stale") }
     // Keyboard acts may name no element; everything else (and a targeted type_text) needs the
     // ref `revalidate` just resolved, in this view.
@@ -664,10 +669,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           case .pressKey(let keys):
             try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, goingOut: { try goingOut(delivery) })
           case .pressKeyIn(_, let keys):
-            // The edited field must still hold focus, unprotected, with the app in front, checked last before the key.
+            // Only into the field the previous act replaced: the same native element (a fresh view's ref is a new
+            // name, never proof of identity), in the same window, still holding exactly the typed text, and itself
+            // holding focus, unprotected, with the app in front. Checked last before the key.
             guard let entry else { throw LiveNotDelivered(code: "stale") }
+            guard let edit, Self.sameEdit(edit, field: entry.handle, windowID: t.windowID, same: { CFEqual($0, $1) })
+            else { throw LiveNotDelivered(code: "submit_unarmed") }
             try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, goingOut: {
-              _ = try self.checkKeys(.named(entry.handle), window: t, mode: delivery, first: true, stillOpen: stillOpen,
+              guard string(edit.field, kAXValueAttribute) == edit.text else { throw LiveNotDelivered(code: "field_value_changed") }
+              _ = try self.checkKeys(.named(edit.field), window: t, mode: delivery, first: true, stillOpen: stillOpen,
                 goingOut: goingOut)
             })
           }
@@ -678,6 +688,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         // (nil) the one-shot behaviour is unchanged.
         envelope: captureStarted ? { self.capture?.envelopeSnapshot() } : nil,
         streamAfter: captureStarted ? { time in self.capture?.latestFrame(after: time) } : nil)
+      if case .replace(_, let text) = act, let entry {
+        lastEdit = SubmitRecord(field: entry.handle, windowID: t.windowID, text: text)
+      }
       return ActionCheck.changed(before, after)
     } catch {
       throw Self.settled(error, sent: sent, acting: acting)
@@ -741,6 +754,18 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       current = element(c, kAXParentAttribute)
     }
     return false
+  }
+
+  /// A verified replacement the Host's Return may follow (`pressKeyIn`).
+  struct SubmitRecord<Element> {
+    let field: Element
+    let windowID: CGWindowID
+    let text: String
+  }
+
+  /// The Return's field is the one just edited: the same native element in the same window.
+  static func sameEdit<E>(_ edit: SubmitRecord<E>, field: E, windowID: CGWindowID, same: (E, E) -> Bool) -> Bool {
+    edit.windowID == windowID && same(edit.field, field)
   }
 
   /// Where a type_text's keys must land, fixed before the first key (review of a40dba3c).

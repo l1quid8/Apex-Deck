@@ -5,7 +5,7 @@
 use super::activity::{code, Activity};
 use super::driver_rpc::{DriverRpc, RpcError};
 use super::protocol::{adjust_event, adjust_message, confirm_event, ended_event, phase_event, plain_label, shelf_event};
-use super::session::{random_hex, Cue, Goal, Shared};
+use super::session::{random_hex, Cue, Goal, Shared, Submit};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::path::PathBuf;
@@ -420,14 +420,33 @@ fn named_fields<'a>(elements: &'a [Element], name: &str) -> Vec<&'a Element> {
     boxes.into_iter().filter(|e| hits(e) == wanted.len()).collect()
 }
 
-/// "…and press enter" / "hit return": the Return a direct typing command asks for next. It is sent by the
-/// Host itself into the field just edited (`submit`), never planned: no second model call sees the edit,
-/// and the field must still hold focus when the key goes. Anything else ("and send it") is a goal of its own.
-fn submit_key(then: &str) -> bool {
-    let words: Vec<String> = then.split(|c: char| c.is_whitespace() || matches!(c, '.' | '!' | ','))
+/// "…and press enter" / "hit return, please" / "and send it" / "and submit": the Return a direct typing command
+/// asks for next. It is sent by the Host itself into the field just edited (`submit`), never planned: no second
+/// model call sees the edit, and the field must still hold focus when the key goes. Polite and filler words don't
+/// change what is meant (review of 69b7809d: "press enter please" went to the model and could send Return twice).
+pub(super) fn submit_key(then: &str) -> bool {
+    const FILLER: &[&str] = &["the", "key", "button", "please", "now", "then", "it", "that", "this", "just", "also",
+        "and", "right", "away", "for", "me", "too", "message"];
+    let words: Vec<String> = then.split(|c: char| c.is_whitespace() || matches!(c, '.' | '!' | ',' | '?'))
         .filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
-    let words: Vec<&str> = words.iter().map(String::as_str).filter(|w| *w != "the" && *w != "key").collect();
-    matches!(words.as_slice(), ["press" | "hit", "enter" | "return"])
+    let words: Vec<&str> = words.iter().map(String::as_str).filter(|w| !FILLER.contains(w)).collect();
+    matches!(words.as_slice(), ["press" | "hit" | "tap" | "push", "enter" | "return"] | ["enter" | "return"] | ["send" | "submit"])
+}
+
+/// A key the model proposes that would submit the box: Return or Enter, with or without modifiers.
+fn submits(keys: &str) -> bool {
+    matches!(keys.rsplit('+').next(), Some("return" | "enter" | "kp_enter" | "keypad_enter"))
+}
+
+/// The box still shows what was typed into it (as the helper cleans a shown value: trimmed, at most 120
+/// characters). The helper checks the exact text again on the same native field before Return; this only keeps a
+/// box with the same name but another draft in it from ever being proposed. A box that shows no value passes here.
+fn shows_typed(shown: Option<&str>, typed: &str) -> bool {
+    let typed = typed.trim();
+    match shown {
+        None => true,
+        Some(v) => v == typed || (typed.chars().count() > 100 && !v.is_empty() && typed.starts_with(v)),
+    }
 }
 
 /// Box names the app can show (`plain_label`), each once, after `head`, within the 160 characters it shows.
@@ -864,6 +883,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 (format!("Typing “{preview}” there"), format!("Type “{preview}” there?"), Some(literal.clone()))
             }
             Verb::PressKey { keys } => {
+                // After a named edit in this goal, the model never sends Return or Enter itself: it goes through the
+                // Host's one-use `submit` into that box, and once tried never again, Continue included (review of
+                // 69b7809d: "…and press enter please" reached the model, which sent a bare Return twice).
+                if submits(keys) && run.core.lock().unwrap().submit != Submit::None {
+                    return submit(run, gen).await;
+                }
                 let label = key_label(keys);
                 (format!("Pressing {label}"), format!("Press {label}?"), None)
             }
@@ -918,13 +943,19 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             // A single-field command is complete. Don't send the edited field
             // back to the provider or let it propose a follow-up submit.
             ReceiptStatus::Verified if field.is_some() && receipt.effects == 1 => {
-                // "…and press enter": the next step is a goal of its own, in the person's words,
-                // planned from a fresh look at the window.
-                if then.as_deref().is_some_and(submit_key) {
-                    if let Some(field) = bound_field.take() {
-                        return submit(run, gen, &field).await;
+                // From here until a new goal, Return goes only through `submit`, once, into this box.
+                if let Some((label, role)) = bound_field.take() {
+                    let mut core = run.core.lock().unwrap();
+                    if core.planning_generation != gen {
+                        return None;
                     }
+                    core.submit = Submit::Armed(label, role, value.clone().unwrap_or_default());
                 }
+                // "…and press enter": sent by the Host, never planned.
+                if then.as_deref().is_some_and(submit_key) {
+                    return submit(run, gen).await;
+                }
+                // Anything else is a goal of its own, in the person's words, planned from a fresh look.
                 let Some(next) = then.as_deref().and_then(Goal::parse) else {
                     return run.end(gen, "status", "typed", "Typed without submitting");
                 };
@@ -959,16 +990,25 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
 /// cleared it before the edit), so Continue after an uncertain Return never sends a second one. A fresh look must
 /// still show exactly one enabled box with the same name and role; the helper then sends Return only while that
 /// box holds keyboard focus, unprotected, with its app in front. No model is asked.
-async fn submit(run: &Run, gen: u64, field: &(String, String)) -> Option<()> {
-    let view = {
+async fn submit(run: &Run, gen: u64) -> Option<()> {
+    let (view, field) = {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen {
             return None;
         }
+        // Spent before anything else: whatever happens next, this goal sends no second Return.
+        let field = match std::mem::replace(&mut core.submit, Submit::Spent) {
+            Submit::Armed(label, role, text) => Some((label, role, text)),
+            _ => None,
+        };
         core.goal = None;
+        let Some(field) = field else {
+            drop(core);
+            return run.end(gen, "status", "submit_spent", "I already pressed Return for that");
+        };
         let view = core.next_view;
         core.next_view += 1;
-        view
+        (view, field)
     };
     let observed = run.rpc.observe(view, false).await;
     run.alive(gen)?;
@@ -979,7 +1019,7 @@ async fn submit(run: &Run, gen: u64, field: &(String, String)) -> Option<()> {
         return run.end(gen, "warn", "submit_withheld", "Typed, but the window changed, so I didn't press Return");
     }
     let found: Vec<&Element> = observation.elements.iter()
-        .filter(|e| is_text_box(e) && e.role == field.1 && e.label == field.0)
+        .filter(|e| is_text_box(e) && e.role == field.1 && e.label == field.0 && shows_typed(e.value.as_deref(), &field.2))
         .collect();
     let target = match found.as_slice() {
         [one] if one.enabled => one.element_ref.clone(),
@@ -1005,6 +1045,12 @@ async fn submit(run: &Run, gen: u64, field: &(String, String)) -> Option<()> {
         ReceiptStatus::Uncertain => held(run, gen),
         ReceiptStatus::Refused if receipt.detail.starts_with("field_focus_changed") =>
             run.end(gen, "steer", "submit_unfocused", "Typed, but the box lost focus, so I didn't press Return"),
+        // The helper's own record of the edit is gone (you moved or typed, or something else acted) or no longer
+        // matches this box, or its text changed: never a Return into anything else.
+        ReceiptStatus::Refused if receipt.detail.starts_with("submit_unarmed") =>
+            run.end(gen, "steer", "submit_unarmed", "Typed, but something changed after typing, so I didn't press Return"),
+        ReceiptStatus::Refused if receipt.detail.starts_with("field_value_changed") =>
+            run.end(gen, "steer", "submit_changed", "Typed, but the text in the box changed, so I didn't press Return"),
         ReceiptStatus::Refused => run.end(gen, "warn", "act_refused", "Typed, but I couldn't press Return"),
         ReceiptStatus::Stale => run.end(gen, "warn", "act_stale", "Typed, but the screen moved on, so I didn't press Return"),
     }
@@ -1077,7 +1123,7 @@ async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str) -> O
         run.end(gen, "warn", "navigate_prepare_failed", "I couldn't prepare that request");
         return None;
     }
-    let (id, autopilot) = confirm_action(run, gen, ask, Some((fields, rev))).await?;
+    let (id, autopilot) = confirm_action(run, gen, ask, Some((fields, rev)), false).await?;
     if !allowed() || (autopilot && !(run.deps.caps)().autopilot) {
         let _ = run.rpc.fence(false, gen, rev).await;
         run.end(gen, "warn", "access_changed", "Access changed, so I stopped");
@@ -1286,8 +1332,9 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
     drive(run, gen, cancel).await
 }
 
+/// `typed`: this is the Return after a verified edit, so a declined or expired cue says the text stayed typed.
 async fn confirm_action(
-    run: &Run, gen: u64, ask: &str, navigation: Option<(Value, u64)>,
+    run: &Run, gen: u64, ask: &str, navigation: Option<(Value, u64)>, typed: bool,
 ) -> Option<(String, bool)> {
     let action_id = random_hex(16)?;
     // Autopilot (owner-enabled): no cue and no ⌘↵ wait; the rest of admission is unchanged.
@@ -1347,7 +1394,7 @@ async fn confirm_action(
         match waited {
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => {
-                run.end(gen, "status", "declined", "Okay, I won't do that");
+                run.end(gen, "status", "declined", if typed { "Typed, but I didn't press Return" } else { "Okay, I won't do that" });
                 return None;
             }
             Ok(Err(_)) => return None, // invalidated; whoever took the cue reported it
@@ -1364,7 +1411,9 @@ async fn confirm_action(
                     // The helper's ⌘↵/Esc tap must not outlive the cue the person was shown.
                     ensure_cue_clear(&run.rpc, &run.core).await;
                     run.emit(super::protocol::confirm_cleared(&action_id, "expired"));
-                    run.end(gen, "status", "approval_expired", "Nothing was changed — ask again whenever you're ready");
+                    // Only the Return expired: the edit before it was made and verified (review of 69b7809d).
+                    let note = if typed { "Typed, but I didn't press Return" } else { "Nothing was changed — ask again whenever you're ready" };
+                    run.end(gen, "status", "approval_expired", note);
                 }
                 return None;
             }
@@ -1406,7 +1455,7 @@ async fn confirm_and_act(
     if submit_into.is_some() && !matches!(&proposal.verb, Verb::PressKey { keys } if keys == "return") {
         return None;
     }
-    let (action_id, autopilot) = confirm_action(run, gen, ask, None).await?;
+    let (action_id, autopilot) = confirm_action(run, gen, ask, None, submit_into.is_some()).await?;
     let (rev, session) = {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen {
@@ -1493,6 +1542,7 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
     });
     let mut core = core.lock().unwrap();
     core.goal = goal;
+    core.submit = Submit::None;
     core.navigation = navigation;
     core.launch = launch;
     core.intent_revision += 1;
@@ -1555,11 +1605,11 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plain_enter_or_return_is_the_hosts_own_submit() {
-        for yes in ["press enter", "hit return", "press the Enter key", "press Return!", "hit enter."] {
+    fn only_a_plain_enter_return_send_or_submit_is_the_hosts_own_submit() {
+        for yes in ["press enter", "hit return", "press the Enter key", "press Return!", "hit enter.", "send it", "submit"] {
             assert!(submit_key(yes), "{yes}");
         }
-        for no in ["send it", "submit", "press enter twice", "press tab", "click send", "press cmd+enter"] {
+        for no in ["press enter twice", "press tab", "click send", "press cmd+enter", "send it to Bob"] {
             assert!(!submit_key(no), "{no}");
         }
     }

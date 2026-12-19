@@ -320,6 +320,7 @@ mod live {
         BoxFut, Capabilities, Decider, Decision, DecisionConfig, DecisionError, DecisionRequest,
         Level, Proposal, Route, Target, Verb, ADAPTER_VERSION, SCHEMA_VERSION,
     };
+    use crate::apex_driver::decision::submit_key;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
@@ -1612,6 +1613,124 @@ mod live {
         goal(&mut r.app, "type hello into Note and hit return").await;
         let seen = r.app.goal_over().await;
         assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "Typed, but the box lost focus, so I didn't press Return");
+    }
+
+    // Review of 69b7809d (Asstra): Return went into another draft in a box of the same name; "…press enter please"
+    // reached the model, and Continue after its uncertain Return sent a second; an expired Return cue said nothing
+    // had changed after a verified edit. (Mouse movement between the edit and the Return is the helper's: Swift.)
+
+    fn return_acts(r: &Rig) -> usize {
+        r.log.lock().unwrap().iter()
+            .filter(|(m, p)| m == "driver/act" && p["proposal"]["verb"] == "press_key")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn return_never_goes_into_a_box_holding_another_draft() {
+        let replaced = |a: &mut serde_json::Value| {
+            let mut other = a["elements"][1].clone();
+            other["ref"] = json!("e1");
+            other["value"] = json!("different draft");
+            other["frame"] = json!([55, 75, 40, 10]);
+            a["elements"] = json!([other]);
+            a["window_title"] = json!("New conversation");
+            a["scene"] = json!(2);
+        };
+        for whole_form in [false, true] {
+            let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
+                let mut a = default_reply(m, p)?;
+                if m == "driver/observe" && p["view"] == 2 {
+                    if whole_form { replaced(&mut a) } else { a["elements"][1]["value"] = json!("different draft"); }
+                }
+                Some(a)
+            });
+            let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+            let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "type hello into Note and press enter").await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "Typed, but the box changed, so I didn't press Return");
+            assert_eq!((r.count("driver/act"), return_acts(&r)), (1, 0), "{whole_form}");
+        }
+    }
+
+    #[test]
+    fn polite_and_short_submits_are_the_hosts_return() {
+        for then in ["press enter", "press enter please", "please press enter", "hit return now", "press the enter key.",
+            "send it", "send it please", "submit", "submit it", "and send", "tap Enter!"] {
+            assert!(submit_key(then), "{then}");
+        }
+        for then in ["click send", "press tab", "search for cats", "send it to Bob", "press enter twice", "type more"] {
+            assert!(!submit_key(then), "{then}");
+        }
+        for s in ["type hello in the message box and please press enter", "type hello into the message box and submit",
+            "type hello in the message box and press Enter!", "type hello into Note and send it please"] {
+            let g = crate::apex_driver::session::Goal::parse(s).unwrap();
+            assert!(g.then.as_deref().is_some_and(submit_key), "{s}: {:?}", g.then);
+        }
+    }
+
+    #[tokio::test]
+    async fn every_retry_of_a_submit_after_an_edit_sends_one_return_at_most() {
+        // The model's own Return in a follow-up goal goes through the Host's one-use Return too: an uncertain one is
+        // never sent again on Continue, and neither is a second the model asks for.
+        for (said, empty_second_view) in [("press enter please", false), ("press enter please", true), ("send it", false),
+            ("submit", false), ("then click Note and press enter", false)] {
+            let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
+                let mut a = default_reply(m, p)?;
+                if m == "driver/act" && p["binding"]["view"] != 1 && p["proposal"]["verb"] == "press_key" { a["status"] = json!("uncertain"); }
+                if empty_second_view && m == "driver/observe" && p["view"] == 2 { a["elements"] = json!([]); }
+                Some(a)
+            });
+            let d = decider(|n, r| Ok(match n { 0 => replace_field(view_of(r), "e2", "v1"), _ => press_key(view_of(r), "return") }), false);
+            let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, &format!("type hello into Note and {said}")).await;
+            r.app.until(|v| v["phase"] == "held" || v["phase"] == "ready").await;
+            r.app.send("continue", json!({})).await;
+            r.app.until(|v| v["phase"] == "ready").await;
+            r.app.send("continue", json!({})).await;
+            r.app.until(|v| v["phase"] == "ready").await;
+            assert!(return_acts(&r) <= 1, "{said}: {} returns", return_acts(&r));
+            assert_eq!(return_acts(&r), usize::from(!empty_second_view), "{said}");
+            let log = r.log.lock().unwrap();
+            assert!(log.iter().filter(|(m, p)| m == "driver/act" && p["proposal"]["verb"] == "press_key").all(|(_, p)| p["into"] == "e2"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_return_cue_says_the_text_was_typed() {
+        let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+        let mut r = rig(d, Level::Supervised, true, default(), |p| {
+            p.core.lock().unwrap().cue_window = Duration::from_millis(350);
+        }).await;
+        goal(&mut r.app, "type hello into Note and press enter").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        r.app.until(is_confirm).await;
+        let seen = r.app.goal_over().await;
+        assert_eq!(r.count("driver/act"), 1);
+        assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "Typed, but I didn't press Return", "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_return_the_helper_no_longer_holds_says_so() {
+        for (detail, said) in [("submit_unarmed", "Typed, but something changed after typing, so I didn't press Return"),
+            ("field_value_changed", "Typed, but the text in the box changed, so I didn't press Return")] {
+            let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
+                let mut a = default_reply(m, p)?;
+                if m == "driver/act" && p["binding"]["view"] == 2 {
+                    a["status"] = json!("refused"); a["effects"] = json!(0); a["detail"] = json!(detail);
+                }
+                Some(a)
+            });
+            let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+            let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "type hello into Note and press enter").await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], said);
+        }
     }
 
     #[tokio::test]
