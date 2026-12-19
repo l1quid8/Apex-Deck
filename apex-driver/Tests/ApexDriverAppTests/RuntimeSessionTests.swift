@@ -38,13 +38,13 @@ private struct Fixture: Sendable {
     let client: RuntimeSession
     let loss = DispatchSemaphore(value: 0)
 
-    init() throws {
+    init(hint: @escaping @Sendable () -> TargetMemory.Snapshot? = { nil }) throws {
         let daemon = try Pair(), helper = try Pair(), lost = loss
         self.daemon = daemon
         self.helper = helper
         client = RuntimeSession(connections: .init(
             service: { daemon.client }, activate: { Issue.record("unexpected launch") }, helper: { helper.client }
-        ), onLoss: { lost.signal() })
+        ), targetHint: hint, onLoss: { lost.signal() })
     }
 
     func waitForLoss(timeout: DispatchTime = .now() + 1) async -> Bool {
@@ -71,6 +71,48 @@ private struct Fixture: Sendable {
 }
 
 struct RuntimeSessionTests {
+    /// Every goal carries the app the person was in at Option+Space, read fresh at send time, so a
+    /// second goal after a new Option+Space targets the new app. No hint means no fields at all.
+    @Test func goalsCarryTheCurrentAppHintAndNothingElseDoes() async throws {
+        let box = OSAllocatedUnfairLock<TargetMemory.Snapshot?>(initialState: nil)
+        let f = try Fixture(hint: { box.withLock { $0 } })
+        try await f.step(.reserve, "reserve", "reserved")
+        try await f.step(.consent, "consent", "ready", seq: 1)
+        func goal(_ seq: Int) async throws -> [String: Any] {
+            let peer = Task.detached { () -> Data in
+                let data = try f.daemon.server.reply(timeout: .seconds(2))
+                try f.daemon.answer("ready")
+                return data
+            }
+            try await f.client.perform(.goal("press it", source: .typed, utterance: nil, epoch: nil))
+            return try #require(try JSONSerialization.jsonObject(with: try await peer.value) as? [String: Any])
+        }
+        let none = try await goal(2)
+        #expect(none["app_pid"] == nil && none["app_bundle"] == nil && none["app_window"] == nil)
+        box.withLock { $0 = .init(pid: 412, bundle: "com.apple.systempreferences", window: 77) }
+        let first = try await goal(3)
+        #expect(first["app_pid"] as? Int == 412)
+        #expect(first["app_bundle"] as? String == "com.apple.systempreferences")
+        #expect(first["app_window"] as? Int == 77)
+        box.withLock { $0 = .init(pid: 9, bundle: "com.apple.Safari", window: nil) }
+        let second = try await goal(4)
+        #expect(second["app_pid"] as? Int == 9 && second["app_bundle"] as? String == "com.apple.Safari")
+        #expect(second["app_window"] == nil)
+        f.client.stop()
+    }
+
+    @Test func rememberedAppIsTheFrontOneNeverTheDriverItself() {
+        let rows = [TargetMemory.WindowRow(pid: 7, number: 300, layer: 25), .init(pid: 7, number: 301, layer: 0), .init(pid: 8, number: 302, layer: 0)]
+        let ok = TargetMemory.snapshot(frontPID: 7, bundle: "com.apple.Safari", ownPID: 1, rows: rows)
+        #expect(ok == TargetMemory.Snapshot(pid: 7, bundle: "com.apple.Safari", window: 301))
+        #expect(TargetMemory.snapshot(frontPID: 1, bundle: "dev.apexdeck.driver", ownPID: 1, rows: rows) == nil)
+        #expect(TargetMemory.snapshot(frontPID: 7, bundle: "dev.apexdeck.driver", ownPID: 1, rows: rows) == nil)
+        #expect(TargetMemory.snapshot(frontPID: 7, bundle: nil, ownPID: 1, rows: rows) == nil)
+        // System Settings and Finder are apps like any other. A front app with no window still counts.
+        #expect(TargetMemory.snapshot(frontPID: 9, bundle: "com.apple.systempreferences", ownPID: 1, rows: rows)?.window == nil)
+        #expect(TargetMemory.snapshot(frontPID: 9, bundle: "com.apple.finder", ownPID: 1, rows: rows)?.bundle == "com.apple.finder")
+    }
+
     @Test func helperAlreadyClosedAtReserveDoesNotPublishAnIdleLoss() async throws {
         let f = try Fixture()
         f.helper.server.interrupt()

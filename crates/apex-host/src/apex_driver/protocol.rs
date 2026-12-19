@@ -114,6 +114,23 @@ pub(super) struct Command {
     pub rects: Option<Vec<[i64; 4]>>,
     #[serde(default, deserialize_with = "present")]
     pub route: Option<String>,
+    /// The app (pid, bundle id, optional window id) the person was in when they pressed Option+Space.
+    /// Only on `goal`; the helper re-checks all of it against the live window list.
+    #[serde(default, deserialize_with = "present")]
+    pub app_pid: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    pub app_bundle: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub app_window: Option<u64>,
+}
+
+/// Bundle ids are ASCII letters, digits, `.`, `-`, `_`, with at least one dot. Codes only: the id
+/// is never free text.
+pub(super) fn valid_bundle(text: &str) -> bool {
+    text.len() <= 255
+        && text.contains('.')
+        && !text.ends_with('.')
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 // Missing and null are distinct for every optional field: null is rejected.
@@ -149,11 +166,14 @@ impl Command {
             self.value.is_some(),
             self.rects.is_some(),
             self.route.is_some(),
+            self.app_pid.is_some(),
+            self.app_bundle.is_some(),
+            self.app_window.is_some(),
         ];
         // Order matches `has`: which fields an operation may carry.
         let allowed: &[usize] = match self.op.as_str() {
             "text" => &[0],
-            "goal" => &[0, 1, 2, 3],
+            "goal" => &[0, 1, 2, 3, 12, 13, 14],
             "consent" => &[4, 5],
             "onset" => &[2, 3],
             "dial" => &[6, 7, 8, 9],
@@ -181,8 +201,18 @@ impl Command {
                     Some("typed") => false,
                     _ => return false,
                 };
+                let app_ok = match (self.app_pid, self.app_bundle.as_deref()) {
+                    (None, None) => self.app_window.is_none(),
+                    (Some(pid), Some(bundle)) => {
+                        (1..=i32::MAX as u64).contains(&pid)
+                            && valid_bundle(bundle)
+                            && self.app_window.is_none_or(|w| w <= u32::MAX as u64)
+                    }
+                    _ => false,
+                };
                 goal_ok(&self.text) && (self.utterance.is_some() && self.epoch.is_some()) == speech
                     && (self.utterance.is_some() == self.epoch.is_some())
+                    && app_ok
             }
             "consent" => {
                 self.profile.as_ref().is_none_or(|p| p.len() <= 128)
@@ -386,6 +416,28 @@ mod tests {
 
     fn cmd(v: Value) -> Command {
         serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn goal_may_carry_the_app_the_person_was_in_and_nothing_else_may() {
+        let goal = |extra: Value| {
+            let mut v = json!({"version":1,"op":"goal","session":"s","seq":1,"text":"hi","source":"typed"});
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            cmd(v).shape_ok()
+        };
+        assert!(goal(json!({})));
+        assert!(goal(json!({"app_pid":412,"app_bundle":"com.apple.systempreferences"})));
+        assert!(goal(json!({"app_pid":412,"app_bundle":"com.apple.Safari","app_window":9001})));
+        assert!(!goal(json!({"app_pid":412})), "pid needs a bundle");
+        assert!(!goal(json!({"app_bundle":"com.apple.Safari"})), "bundle needs a pid");
+        assert!(!goal(json!({"app_window":9})), "window needs an app");
+        assert!(!goal(json!({"app_pid":0,"app_bundle":"com.apple.Safari"})));
+        assert!(!goal(json!({"app_pid":1,"app_bundle":"not a bundle"})));
+        assert!(!goal(json!({"app_pid":1,"app_bundle":"com.apple.Safari","app_window":4294967296u64})));
+        let consent = json!({"version":1,"op":"consent","session":"s","seq":1,"app_pid":1,"app_bundle":"com.a.b"});
+        assert!(!cmd(consent).shape_ok(), "only goals carry an app");
     }
 
     #[test]

@@ -138,8 +138,19 @@ impl DriverRpc {
         Self::wait(self.send(method, params, Some(gate))).await
     }
 
-    pub(super) async fn target(&self) -> Reply {
-        self.call("driver/target", json!({})).await
+    /// Binds the app the person was in (`hint`), or the front-most window when there is none.
+    pub(super) async fn target(&self, hint: Option<&super::session::TargetHint>) -> Reply {
+        let params = match hint {
+            Some(h) => {
+                let mut p = json!({"pid":h.pid,"bundle_id":h.bundle});
+                if let Some(w) = h.window {
+                    p["window"] = json!(w);
+                }
+                p
+            }
+            None => json!({}),
+        };
+        self.call("driver/target", params).await
     }
 
     pub(super) async fn observe(&self, view: u64, image: bool) -> Reply {

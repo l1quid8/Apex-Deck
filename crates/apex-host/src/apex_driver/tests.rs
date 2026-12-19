@@ -611,6 +611,31 @@ mod live {
         assert_eq!(r.decider.calls.load(Ordering::SeqCst), 0);
     }
 
+    /// Each goal binds the app the person was in at Option+Space: the hint rides `driver/target`, and
+    /// a second goal asks again instead of reusing the first goal's window.
+    #[tokio::test]
+    async fn every_goal_retargets_the_app_the_person_was_in() {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
+        r.app.send("goal", json!({"text":"press the blue adapter","source":"typed","app_pid":412,"app_bundle":"com.apple.systempreferences","app_window":77})).await;
+        assert_eq!(r.app.next().await["state"], "ready");
+        let _ = r.app.until(is_confirm).await;
+        r.app.send("goal", json!({"text":"press the blue adapter","source":"typed","app_pid":9,"app_bundle":"com.apple.Safari"})).await;
+        let _ = r.app.until(|v| v["state"] == "ready").await;
+        for _ in 0..100 {
+            if r.count("driver/target") >= 3 { break; }
+            sleep(Duration::from_millis(20)).await;
+        }
+        let log = r.log.lock().unwrap();
+        let targets: Vec<_> = log.iter().filter(|(m, _)| m == "driver/target").map(|(_, p)| p.clone()).collect();
+        // [0] is the hint-less bind at consent; then one bind per goal.
+        assert_eq!(targets.len(), 3, "{targets:?}");
+        assert!(targets[0].get("pid").is_none());
+        assert_eq!((targets[1]["pid"].clone(), targets[1]["bundle_id"].clone(), targets[1]["window"].clone()),
+            (json!(412), json!("com.apple.systempreferences"), json!(77)));
+        assert_eq!((targets[2]["pid"].clone(), targets[2]["bundle_id"].clone()), (json!(9), json!("com.apple.Safari")));
+        assert!(targets[2].get("window").is_none());
+    }
+
     #[tokio::test]
     async fn supervised_click_needs_the_helpers_approval_then_one_act_then_finishes() {
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
@@ -1177,7 +1202,7 @@ mod live {
         });
         let (sent, _) = c2_flow(reply, notification).await;
         // The scripted ids must line up with the fixture, or replies would have gone to the wrong calls.
-        assert_eq!(sent.len(), 13);
+        assert_eq!(sent.len(), 15);
         assert_eq!(sent.last().unwrap()["method"], "driver/stop");
         // The By Feel probe is on the wire as a read-only dial, and nothing in it carries a value.
         let probe = sent.iter().find(|v| v["method"] == "driver/dial" && v["params"]["op"] == "probe").expect("a probe request");

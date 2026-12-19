@@ -18,7 +18,7 @@ use protocol::{
     Command, Opening,
 };
 use serde_json::{json, Value};
-use session::{Effect, Phase, Preview, Shared};
+use session::{Effect, Phase, Preview, Shared, TargetHint};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -450,25 +450,35 @@ impl Drop for Closer {
     }
 }
 
-/// Ask the helper to bind the target window (once), when model decisions are allowed.
 fn caps_json(caps: &decision::Capabilities) -> Value {
     json!({"decide":caps.decide,"supervised":caps.supervised,"voice_local":caps.voice_local,"voice_cloud":caps.voice_cloud})
 }
 
+/// Ask the helper to bind the app the person was in (`hint`, from Option+Space), once per goal and
+/// when model decisions are allowed. Every goal re-picks; the previous binding is dropped first, and a
+/// bind that is superseded by a newer goal never publishes its result.
 fn bind_target(
     deps: &Deps,
+    core: &Arc<std::sync::Mutex<session::Core>>,
     rpc: &Arc<DriverRpc>,
     tx: &Arc<watch::Sender<Option<bool>>>,
-    once: &Arc<std::sync::atomic::AtomicBool>,
+    latest: &Arc<std::sync::atomic::AtomicU64>,
+    hint: Option<TargetHint>,
 ) {
     use std::sync::atomic::Ordering;
-    if !(deps.caps)().decide || once.swap(true, Ordering::SeqCst) {
+    if !(deps.caps)().decide {
         return;
     }
-    let (rpc, tx, activity) = (rpc.clone(), tx.clone(), deps.activity.clone());
+    let mine = latest.fetch_add(1, Ordering::SeqCst) + 1;
+    core.lock().unwrap().target_failure = None;
+    tx.send_replace(None);
+    let (rpc, tx, activity, latest, core) = (rpc.clone(), tx.clone(), deps.activity.clone(), latest.clone(), core.clone());
     tokio::spawn(async move {
-        let reply = rpc.target().await;
+        let reply = rpc.target(hint.as_ref()).await;
         let bound = reply.is_ok();
+        if let Err(driver_rpc::RpcError::Refused(c)) = &reply {
+            core.lock().unwrap().target_failure = Some(log_code(c));
+        }
         // App name, bundle id and pid only; never the window title.
         let pick = |key: &str| reply.as_ref().ok().and_then(|v| v[key].as_str()).map(|s| log_code(&s.replace(' ', "_")));
         activity.log("target", json!({"bound":bound,"code":match &reply {
@@ -478,8 +488,11 @@ fn bind_target(
                 Err(driver_rpc::RpcError::Closed) => "closed".into(),
             },
             "app":pick("app"),"bundle_id":pick("bundle_id"),
-            "pid":reply.as_ref().ok().and_then(|v| v["pid"].as_u64())}));
-        tx.send_replace(Some(bound));
+            "pid":reply.as_ref().ok().and_then(|v| v["pid"].as_u64()),
+            "hinted":hint.is_some()}));
+        if latest.load(Ordering::SeqCst) == mine {
+            tx.send_replace(Some(bound));
+        }
     });
 }
 
@@ -512,9 +525,9 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
     let _closer = Closer::new(app_fd, helper_fd, rpc.clone(), reader.abort_handle());
     let (target_tx, target_rx) = watch::channel(None::<bool>);
     let target_tx = Arc::new(target_tx);
-    // `driver/target` is the only place the helper chooses a window, and a second call ends the
-    // reservation, so it is asked for at most once per session.
-    let bound_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // `driver/target` is the only place the helper chooses a window. It is asked for once per goal
+    // (the helper drops the old binding first); this counts the asks so a stale one can't publish.
+    let bind_latest = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let deps = state.deps.clone();
     let mut ctx = Ctx {
         core: state.core.clone(),
@@ -616,13 +629,15 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                             "provider":resolved.as_ref().and_then(|(c, _)| c.key_name.as_deref().map(log_code)),
                             "model":resolved.as_ref().map(|(c, _)| log_code(&c.model)),
                             "level":resolved.as_ref().map_or("none", |(_, l)| if *l == decision::Level::Supervised { "supervised" } else { "preview" })}));
-                        bind_target(&deps, &rpc, &target_tx, &bound_once)
+                        // A first bind with no hint, so By Feel can work before any goal. Every goal
+                        // re-picks its own app below.
+                        bind_target(&deps, &ctx.core, &rpc, &target_tx, &bind_latest, None)
                     }
-                    Some(Effect::Goal { text }) => {
-                        // Decisions may have been allowed after consent: bind then (still exactly once).
-                        bind_target(&deps, &rpc, &target_tx, &bound_once);
+                    Some(Effect::Goal { text, app }) => {
                         ctx.fence_closed(true);
                         ctx.interrupt();
+                        // Every goal re-picks its app: the one the person was in at Option+Space.
+                        bind_target(&deps, &ctx.core, &rpc, &target_tx, &bind_latest, app);
                         let (gen, cancel) = new_goal(&ctx.core, &text);
                         {
                             let core = ctx.core.lock().unwrap();
