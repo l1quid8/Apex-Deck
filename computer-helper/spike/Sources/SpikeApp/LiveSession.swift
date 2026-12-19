@@ -12,8 +12,17 @@ enum LiveAct: Equatable {
   case click(ref: String)
   case scroll(ref: String, direction: String, steps: Int)
   case replace(ref: String, text: String)
-  var ref: String {
-    switch self { case .click(let r), .scroll(let r, _, _), .replace(let r, _): return r }
+  /// Insert at the caret; `ref` (optional) is focused first.
+  case typeText(ref: String?, text: String)
+  /// A wire combo such as `cmd+t`, sent to the target app. No element involved.
+  case pressKey(keys: String)
+  /// The element this act names, if any. Keyboard acts may name none.
+  var ref: String? {
+    switch self {
+    case .click(let r), .scroll(let r, _, _), .replace(let r, _): return r
+    case .typeText(let r, _): return r
+    case .pressKey: return nil
+    }
   }
 }
 
@@ -30,6 +39,9 @@ protocol LiveBackend: AnyObject {
   /// LiveVerifier.revalidate: the ref still names the same live element in the latest view,
   /// in the same place, and clear of the Island (`exempt`, global top-left points).
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws
+  /// For acts that name no element (`press_key`, an untargeted `type_text`): the bound window is
+  /// still the one observed, in place and clear of the Island. Fails closed by default.
+  func revalidateWindow(view: UInt64, exempt: [CGRect]) throws
   /// Posts exactly one effect and verifies it. `guardOpen` must be called immediately before every
   /// posted input event and throws when the fence has closed. Returns ActionCheck's `changed`.
   func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool?
@@ -42,6 +54,7 @@ protocol LiveBackend: AnyObject {
 }
 
 extension LiveBackend {
+  func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
   func abortDial() {}
   func close() {}
 }
@@ -350,8 +363,8 @@ final class LiveSession: @unchecked Sendable {
 
   /// Verbs `driver/act` accepts. point/inspect post nothing; the rest of the proposal verbs are
   /// host-side only (wait/ask/finish/stop never reach the helper).
-  private static let effectVerbs: Set<String> = ["click", "scroll", "replace_field"]
-  private static let actVerbs: Set<String> = ["click", "scroll", "replace_field", "point", "inspect"]
+  private static let effectVerbs: Set<String> = ["click", "scroll", "replace_field", "type_text", "press_key"]
+  private static let actVerbs: Set<String> = ["click", "scroll", "replace_field", "type_text", "press_key", "point", "inspect"]
 
   private func act(_ p: [String: Any]) -> Reply {
     guard let rawBinding = p["binding"] as? [String: Any], let rawProposal = p["proposal"] as? [String: Any],
@@ -368,7 +381,7 @@ final class LiveSession: @unchecked Sendable {
     // The strict §3.1 decoder (same documents as the host's), on exactly what the host forwarded.
     guard let proposalData = try? JSONSerialization.data(withJSONObject: rawProposal),
       let proposal = try? LiveProposal.decode(proposalData)
-    else { return fail("refused", verb == "replace_field" ? "bad_value" : "bad_proposal") }
+    else { return fail("refused", ["replace_field", "type_text"].contains(verb) ? "bad_value" : "bad_proposal") }
     guard proposal.view == view else { return fail("stale", "view_mismatch") }
     let text = value as? String
 
@@ -423,8 +436,18 @@ final class LiveSession: @unchecked Sendable {
     case .replaceField(let ref, let typed):
       guard (try? ApexDriver(["snapshot": "live", "element": 1, "text": typed])) != nil else { return fail("refused", "bad_value") }
       act = .replace(ref: ref, text: typed)
+    case .typeText(let ref, let typed):
+      // Second, independent check; the multi-line rule applies to this verb only.
+      guard LivePolicy.typeTextOK(typed) else { return fail("refused", "bad_value") }
+      act = .typeText(ref: ref, text: typed)
+    case .pressKey(let keys):
+      guard LiveKeys.isCombo(keys) else { return fail("refused", "bad_proposal") }
+      act = .pressKey(keys: keys)
     }
-    do { try backend.revalidate(view: view, ref: act.ref, exempt: exempt) } catch { return fail("stale", "revalidate_failed") }
+    do {
+      if let ref = act.ref { try backend.revalidate(view: view, ref: ref, exempt: exempt) }
+      else { try backend.revalidateWindow(view: view, exempt: exempt) }
+    } catch { return fail("stale", "revalidate_failed") }
     let pg = binding.planningGeneration
     let guardOpen: () throws -> Void = { [self] in
       lock.lock(); let open = fenceOpen && generation == pg && !takeoverLatched && !stopping; lock.unlock()

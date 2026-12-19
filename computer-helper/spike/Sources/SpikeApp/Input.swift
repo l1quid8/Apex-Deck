@@ -540,7 +540,9 @@ final class Input {
     }, wait: events.wait)
   }
 
-  func type(_ rawText: String, target: WindowTarget, id: String, mode: DeliveryMode) throws {
+  /// `beforePost` (ApexDriver Live) runs immediately before every key event pair; it throws to stop typing.
+  func type(_ rawText: String, target: WindowTarget, id: String, mode: DeliveryMode,
+    beforePost: () throws -> Void = {}) throws {
     // Treat CRLF and lone CR as one Return each.
     let text = rawText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
     try InputRequest.type(text)
@@ -555,6 +557,7 @@ final class Input {
     func flush() throws {
       guard !chunk.isEmpty else { return }
       try latch.check(id)
+      try beforePost()
       guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
         let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
       else { throw Refusal("event_creation_failed") }
@@ -577,6 +580,7 @@ final class Input {
       if unit == 10 || unit == 9 {
         try flush()
         try latch.check(id)
+        try beforePost()
         try press(code: unit == 10 ? 36 : 48, pid: pid, mode: mode)
         pause(0.008)
         continue
@@ -591,11 +595,12 @@ final class Input {
     try flush()
   }
 
-  func key(_ name: String, target: WindowTarget, id: String, mode: DeliveryMode) throws {
+  func key(_ name: String, target: WindowTarget, id: String, mode: DeliveryMode, beforePost: () throws -> Void = {}) throws {
     let (code, flags) = try InputRequest.key(name)
     try prepare(target, id: id, mode: mode)
     latch.beginAction(id)
     defer { latch.endAction(id) }
+    try beforePost()
     try press(code: code, flags: CGEventFlags(rawValue: flags), pid: target.app.processIdentifier, mode: mode)
   }
 

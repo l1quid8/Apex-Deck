@@ -74,7 +74,26 @@ impl Goal {
                 if text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}']) {
                     return None;
                 }
-                return Self::typing(rest.trim_start());
+                let rest = rest.trim_start();
+                if let Some(goal) = Self::typing(rest) {
+                    return Some(goal);
+                }
+                // Not a "into <Field>" command. Without the word `into` it is plain typing at the
+                // cursor, which the model does with `type_text`; with it, a malformed field command.
+                if rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("into")) {
+                    return None;
+                }
+                if rest.contains(['"', '“', '”']) {
+                    // Quoted pieces become handles; the other words stay as the goal's own words.
+                    let (clean, values) = super::protocol::extract_literals(command);
+                    let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
+                    return Some(Self { text: clean, handles, field: None });
+                }
+                let value = rest.trim_end();
+                if value.is_empty() || value.encode_utf16().count() > 4000 {
+                    return None;
+                }
+                return Some(Self { text: "Type v1".into(), handles: HashMap::from([("v1".into(), value.into())]), field: None });
             }
         }
         if wrapped.is_some() && !command.contains(['"', '“', '”']) {
@@ -324,6 +343,22 @@ mod tests {
         assert!(Goal::parse("\"type test into Note").is_none());
         assert!(Goal::parse("Type “unfinished into Note").is_none());
         assert_eq!(Goal::parse("select Blue cable").unwrap().text, "select Blue cable");
+    }
+
+    #[test]
+    fn plain_typing_with_no_field_goes_to_the_model_as_a_handle() {
+        let goal = Goal::parse("type hello world").unwrap();
+        assert_eq!(goal.text, "Type v1");
+        assert_eq!(goal.handles["v1"], "hello world");
+        assert_eq!(goal.field, None);
+        let quoted = Goal::parse(r#"Type "hello" and then press return"#).unwrap();
+        assert_eq!(quoted.text, "Type v1 and then press return");
+        assert_eq!(quoted.handles["v1"], "hello");
+        assert_eq!(quoted.field, None);
+        // The field shortcut is unchanged, and a malformed one is still refused.
+        assert_eq!(Goal::parse("Type hello into Note").unwrap().field.as_deref(), Some("Note"));
+        assert!(Goal::parse("Type two words into Note").is_none());
+        assert!(Goal::parse(&format!("type {}", "a".repeat(4001))).is_none());
     }
 
     fn cmd(state: &Preview, op: &str) -> Command {

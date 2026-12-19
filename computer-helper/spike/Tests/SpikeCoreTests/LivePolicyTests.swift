@@ -1,6 +1,41 @@
 import XCTest
 @testable import SpikeCore
 
+final class LiveKeysTests: XCTestCase {
+  func testComboAllowlistMatchesTheHost() {
+    for ok in ["return", "tab", "escape", "cmd+t", "cmd+shift+n", "down", "space", "delete", "cmd+a", "fn+f5", "ctrl+option+left", "a", "7", "f12"] {
+      XCTAssertTrue(LiveKeys.isCombo(ok), ok)
+    }
+    for bad in ["", "+", "cmd+", "cmd+rm -rf", "cmd+t; ls", "Cmd+T", "cmd+cmd+t", "t+cmd", "cmd+q", "shift+cmd+q",
+      "cmd+option+escape", "super+t", "cmd+tt", "cmd + t", "cmd+return+tab", "return\n", "f13", "cmd+shift+option+ctrl+fn+x+y"] {
+      XCTAssertFalse(LiveKeys.isCombo(bad), bad)
+    }
+  }
+
+  func testUcuNamesResolveToRealKeyCodes() {
+    XCTAssertEqual(LiveKeys.ucuName("cmd+shift+n"), "Cmd-Shift-N")
+    XCTAssertEqual(LiveKeys.ucuName("delete"), "Backspace")
+    for combo in ["return", "tab", "escape", "space", "delete", "forwarddelete", "up", "down", "left", "right", "home", "end", "pageup", "pagedown",
+      "minus", "equal", "leftbracket", "rightbracket", "backslash", "semicolon", "quote", "comma", "period", "slash", "grave", "f1", "f9", "f12",
+      "cmd+a", "cmd+0", "option+z", "ctrl+fn+left"] {
+      guard let name = LiveKeys.ucuName(combo) else { return XCTFail(combo) }
+      XCTAssertNotNil(Policy.key(name), "\(combo) -> \(name)")
+    }
+    for letter in "abcdefghijklmnopqrstuvwxyz0123456789" {
+      XCTAssertNotNil(LiveKeys.ucuName(String(letter)).flatMap { Policy.key($0) }, String(letter))
+    }
+  }
+
+  func testTypeTextRulesAllowNewlineAndTabOnly() {
+    XCTAssertTrue(LivePolicy.typeTextOK("a\nb\tc"))
+    XCTAssertTrue(LivePolicy.typeTextOK(String(repeating: "x", count: 4000)))
+    for bad in ["", String(repeating: "x", count: 4001), "a\rb", "a\u{1b}b", "a\u{2028}b", "a\u{0}b"] {
+      XCTAssertFalse(LivePolicy.typeTextOK(bad), bad)
+    }
+    XCTAssertFalse(LivePolicy.fieldValueOK("a\nb"))
+  }
+}
+
 final class LivePolicyTests: XCTestCase {
   let session = String(repeating: "ab", count: 32)
   func id(_ n: Int) -> String { String(format: "%032x", n) }

@@ -225,6 +225,14 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     }
   }
 
+  /// For acts that name no element: the bound window is alive, unmoved and the same one observed.
+  func revalidateWindow(view: UInt64, exempt: [CGRect]) throws {
+    guard let t = target, !t.app.isTerminated, windowNumber(t.window) == t.windowID, let windowFrame = rect(t.window)
+    else { throw Refusal("target_gone") }
+    guard Self.near(windowFrame, observedWindowFrame) else { throw Refusal("moved") }
+    resolved = nil
+  }
+
   // MARK: deliver
 
   /// Codes `Input` throws before posting anything. Everything else thrown inside an input call may
@@ -245,8 +253,18 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
-    guard let t = target, let point = resolved, point.view == view, point.ref == act.ref else { throw LiveNotDelivered(code: "stale") }
-    let entry = try table.resolve(ref: act.ref, view: view)
+    guard let t = target else { throw LiveNotDelivered(code: "stale") }
+    // Keyboard acts may name no element; everything else (and a targeted type_text) needs the
+    // ref `revalidate` just resolved, in this view.
+    var entry: LiveEntry<AXUIElement>?
+    var point = CGPoint.zero
+    if let ref = act.ref {
+      guard let r = resolved, r.view == view, r.ref == ref else { throw LiveNotDelivered(code: "stale") }
+      entry = try table.resolve(ref: ref, view: view)
+      point = r.point
+    } else if resolved != nil {
+      throw LiveNotDelivered(code: "stale")
+    }
     #if APEX_DRIVER_PRACTICE
     try PracticeHelper.check(t)
     guard t.app.isActive else { throw LiveNotDelivered(code: "target_changed") }
@@ -264,7 +282,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       let (before, after, _) = try ActionCheck.run(targetPID: t.app.processIdentifier, background: false,
         validate: {
           try guardOpen(); try self.latch.check(id); try self.ax.verify(t)
-          guard Self.near(rect(entry.handle) ?? .zero, entry.frame) else { throw Refusal("moved") }
+          if let entry { guard Self.near(rect(entry.handle) ?? .zero, entry.frame) else { throw Refusal("moved") } }
         },
         focus: {
           try guardOpen()
@@ -279,7 +297,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         },
         prepare: {
           try guardOpen()
-          if case .replace = act { try self.focusField(entry.handle, window: t) }
+          if case .replace = act, let entry { try self.focusField(entry.handle, window: t) }
+          if case .typeText(let ref, _) = act {
+            try self.prepareTyping(entry: ref == nil ? nil : entry, point: point, window: t, input: input, id: id, mode: delivery)
+          }
         },
         observe: { self.thumbnailView(t, id: id) },
         act: {
@@ -292,17 +313,22 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           #endif
           switch act {
           case .click:
-            do { try input.click(at: point.point, button: "left", count: 1, target: t, id: id, mode: delivery) }
+            do { try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: delivery) }
             catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
               throw LiveNotDelivered(code: Self.shortCode(e))
             }
           case .scroll(_, let direction, let steps):
-            do { try input.scroll(at: point.point, direction: direction, amount: steps, target: t, id: id, mode: delivery) }
+            do { try input.scroll(at: point, direction: direction, amount: steps, target: t, id: id, mode: delivery) }
             catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
               throw LiveNotDelivered(code: Self.shortCode(e))
             }
           case .replace(_, let text):
+            guard let entry else { throw LiveNotDelivered(code: "stale") }
             try self.replace(text, field: entry.handle, window: t, id: id, input: input, guardOpen: guardOpen, posted: &posted)
+          case .typeText(_, let text):
+            try self.typeText(text, window: t, id: id, input: input, mode: delivery, guardOpen: guardOpen)
+          case .pressKey(let keys):
+            try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, guardOpen: guardOpen)
           }
         },
         wait: { seconds in if let watch { watch.wait(seconds) } else { Thread.sleep(forTimeInterval: seconds) } },
@@ -318,6 +344,68 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       // Before the act phase nothing was posted. Inside it, only the cases proven pre-post stay refusals.
       if !acting { throw LiveNotDelivered(code: Self.shortCode(error)) }
       throw error
+    }
+  }
+
+  // MARK: type_text / press_key
+
+  /// A named target gets keyboard focus first: AXFocused, else one click on the revalidated point.
+  /// Nothing here types. Throws a plain refusal (zero text posted) when focus cannot be moved.
+  private func prepareTyping(entry: LiveEntry<AXUIElement>?, point: CGPoint, window t: WindowTarget, input: Input,
+    id: String, mode: DeliveryMode) throws {
+    guard let entry else { return }
+    let role = string(entry.handle, kAXRoleAttribute) ?? ""
+    let subrole = string(entry.handle, kAXSubroleAttribute) ?? ""
+    guard !Policy.protectedRole(role, subrole) else { throw Refusal("protected_field") }
+    var settable: DarwinBoolean = false
+    if AXUIElementIsAttributeSettable(entry.handle, kAXFocusedAttribute as CFString, &settable) == .success, settable.boolValue,
+      AXUIElementSetAttributeValue(entry.handle, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success {
+      return
+    }
+    try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: mode)
+    Thread.sleep(forTimeInterval: 0.1)
+  }
+
+  /// The element holding keyboard focus in the target app, if it can be read.
+  private func focusedElement(_ t: WindowTarget) -> AXUIElement? {
+    element(AXUIElementCreateApplication(t.app.processIdentifier), kAXFocusedUIElementAttribute)
+  }
+
+  /// UCU's own typing (Unicode key events to the target app; a newline is Return, a tab is Tab).
+  /// Text is never replaced. Only if no event was posted and the keyboard route is unavailable does a
+  /// text area take the text through AXSelectedText at the caret.
+  private func typeText(_ text: String, window t: WindowTarget, id: String, input: Input, mode: DeliveryMode,
+    guardOpen: () throws -> Void) throws {
+    let focused = focusedElement(t)
+    if let focused {
+      let role = string(focused, kAXRoleAttribute) ?? "", subrole = string(focused, kAXSubroleAttribute) ?? ""
+      guard !Policy.protectedRole(role, subrole) else { throw LiveNotDelivered(code: "protected_field") }
+    }
+    var attempted = 0
+    do {
+      try input.type(text, target: t, id: id, mode: mode, beforePost: { try guardOpen(); attempted += 1 })
+    } catch let e as Refusal where attempted == 0 && Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
+      // Nothing was sent. Fall back to the caret of a text area, which is an insert, not a replace.
+      guard let focused, ActionCheck.textRoles.contains(string(focused, kAXRoleAttribute) ?? ""),
+        selectedTextSettable(focused)
+      else { throw LiveNotDelivered(code: Self.shortCode(e)) }
+      try guardOpen()
+      guard AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFString) == .success
+      else { throw LiveNotDelivered(code: "selected_text_failed") }
+    }
+  }
+
+  private func selectedTextSettable(_ field: AXUIElement) -> Bool {
+    var settable: DarwinBoolean = false
+    return AXUIElementIsAttributeSettable(field, kAXSelectedTextAttribute as CFString, &settable) == .success && settable.boolValue
+  }
+
+  private func pressKey(_ keys: String, window t: WindowTarget, id: String, input: Input, mode: DeliveryMode,
+    guardOpen: () throws -> Void) throws {
+    guard let name = LiveKeys.ucuName(keys) else { throw LiveNotDelivered(code: "unsupported_key") }
+    do { try input.key(name, target: t, id: id, mode: mode, beforePost: guardOpen) }
+    catch let e as Refusal where e.code.hasPrefix("unsupported_key") || e.code.hasPrefix("shortcut_blocked") {
+      throw LiveNotDelivered(code: Self.shortCode(e))
     }
   }
 

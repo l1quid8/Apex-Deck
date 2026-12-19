@@ -23,7 +23,9 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   }
   var exempt = [CGRect]()
   var aborts = 0, closes = 0
-  func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws { self.exempt = exempt; if let revalidateError { throw revalidateError } }
+  var windowChecks = 0, refChecks = 0
+  func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { windowChecks += 1; if let revalidateError { throw revalidateError } }
+  func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws { refChecks += 1; self.exempt = exempt; if let revalidateError { throw revalidateError } }
   func abortDial() { aborts += 1 }
   func close() { closes += 1 }
   func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
@@ -105,7 +107,7 @@ final class LiveSessionTests: XCTestCase {
   }
   var autoApprove = true
   private func act(_ proposal: [String: Any], value: String? = nil, gen: Int = 1, intent: Int = 1, view: Int = 1, id: String? = nil) -> [String: Any] {
-    if autoApprove, ["click", "scroll", "replace_field"].contains(proposal["verb"] as? String) { approve(id ?? action1) }
+    if autoApprove, ["click", "scroll", "replace_field", "type_text", "press_key"].contains(proposal["verb"] as? String) { approve(id ?? action1) }
     var p: [String: Any] = ["binding": binding(gen: gen, intent: intent, view: view, id: id), "proposal": proposal]
     if let value { p["value"] = value }
     return result(call("driver/act", p))
@@ -404,6 +406,49 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(act(replace, value: String(repeating: "a", count: 513), id: action2)["detail"] as? String, "bad_value")
     XCTAssertEqual(act(replace, value: "hello", id: action2)["status"] as? String, "verified")
     XCTAssertEqual(backend.delivered, [.replace(ref: "e2", text: "hello")])
+  }
+
+  func testTypeTextTakesMultiLineWithoutATargetAndOnlyTypeTextDoes() {
+    ready()
+    let type: [String: Any] = ["verb": "type_text", "view": 1, "value": "v1"]
+    // Missing or unsafe text is refused before anything is delivered.
+    XCTAssertEqual(act(type, id: action2)["detail"] as? String, "bad_proposal")
+    XCTAssertEqual(act(type, value: "bad\u{1b}text", id: action2)["detail"] as? String, "bad_value")
+    XCTAssertEqual(act(type, value: String(repeating: "a", count: 4001), id: action2)["detail"] as? String, "bad_value")
+    XCTAssertTrue(backend.delivered.isEmpty)
+    // No ref: the window is checked, not an element, and \n and \t go through.
+    XCTAssertEqual(act(type, value: "one\n\ttwo", id: action2)["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered, [.typeText(ref: nil, text: "one\n\ttwo")])
+    XCTAssertEqual(backend.windowChecks, 1); XCTAssertEqual(backend.refChecks, 0)
+    // With a ref, the element is revalidated.
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    let named: [String: Any] = ["verb": "type_text", "view": 1, "ref": "e2", "value": "v1"]
+    XCTAssertEqual(act(named, value: String(repeating: "a", count: 4000), id: String(repeating: "3", count: 32))["status"] as? String, "verified")
+    XCTAssertEqual(backend.refChecks, 1)
+    // The same newline stays refused for replace_field.
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    let replace: [String: Any] = ["verb": "replace_field", "view": 1, "ref": "e2", "value": "v1"]
+    XCTAssertEqual(act(replace, value: "one\ntwo", id: String(repeating: "4", count: 32))["detail"] as? String, "bad_value")
+  }
+
+  func testPressKeyNeedsNoElementAndRefusesJunk() {
+    ready()
+    let key: (String) -> [String: Any] = { ["verb": "press_key", "view": 1, "keys": $0] }
+    XCTAssertEqual(act(key("cmd+rm -rf"), id: action2)["detail"] as? String, "bad_proposal")
+    XCTAssertEqual(act(key("cmd+q"), id: action2)["detail"] as? String, "bad_proposal")
+    XCTAssertEqual(act(key("return"), value: "x", id: action2)["detail"] as? String, "bad_proposal")
+    XCTAssertTrue(backend.delivered.isEmpty)
+    XCTAssertEqual(act(key("cmd+t"), id: action2)["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered, [.pressKey(keys: "cmd+t")])
+    XCTAssertEqual(backend.windowChecks, 1); XCTAssertEqual(backend.refChecks, 0)
+  }
+
+  func testKeyActsNeedTheSameApprovalAsAnyEffect() {
+    ready()
+    autoApprove = false
+    let r = act(["verb": "press_key", "view": 1, "keys": "tab"])
+    XCTAssertEqual(r["detail"] as? String, "not_approved")
+    XCTAssertTrue(backend.delivered.isEmpty)
   }
 
   func testPointAndInspectNeverPostAndOtherVerbsAreRefused() {
