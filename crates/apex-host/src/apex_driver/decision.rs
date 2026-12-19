@@ -15,9 +15,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{timeout, timeout_at, Instant};
 
-/// Images stay off until a profile can say it may receive them (§3.2 asks for
-/// a per-profile image allowance that §3.7 does not define). Fail closed.
-pub(super) const ALLOW_IMAGE: bool = false;
+use super::screenshots;
 const MAX_STEPS: usize = 12;
 /// Autopilot acts without a per-action OK, so a real task needs more room.
 const MAX_STEPS_AUTOPILOT: usize = 60;
@@ -128,7 +126,7 @@ pub(super) trait Decider: Send + Sync {
     ) -> BoxFut<'a, Result<Decision, DecisionError>>;
 }
 
-struct AdapterDecider;
+struct AdapterDecider(Option<screenshots::Gate>);
 impl Decider for AdapterDecider {
     fn decide<'a>(
         &'a self,
@@ -136,6 +134,12 @@ impl Decider for AdapterDecider {
         request: DecisionRequest,
         cancel: watch::Receiver<bool>,
     ) -> BoxFut<'a, Result<Decision, DecisionError>> {
+        if request.allow_image {
+            return match &self.0 {
+                Some(gate) => Box::pin(gate.decide(config, request, cancel)),
+                None => Box::pin(async { Err(DecisionError::Cancelled) }),
+            };
+        }
         Box::pin(adapter_decide(config, request, cancel))
     }
 }
@@ -165,7 +169,7 @@ impl Deps {
     /// Nothing allowed, nothing qualified: the PR 1 shell behaviour.
     pub(super) fn inert() -> Self {
         Self {
-            decider: Arc::new(AdapterDecider),
+            decider: Arc::new(AdapterDecider(None)),
             caps: Arc::new(Capabilities::default),
             profile: Arc::new(|_| None),
             mint: Arc::new(|_| Box::pin(async { Err("unavailable") })),
@@ -174,12 +178,12 @@ impl Deps {
         }
     }
 
-    pub(super) fn production(data: PathBuf) -> Self {
+    pub(super) fn production(data: PathBuf, images: screenshots::Gate) -> Self {
         let caps_dir = data.clone();
         let activity = Activity::new(&data);
         let profile_dir = data;
         Self {
-            decider: Arc::new(AdapterDecider),
+            decider: Arc::new(AdapterDecider(Some(images))),
             caps: Arc::new(move || super::capabilities::current(&caps_dir)),
             profile: Arc::new(move |id| {
                 let id = id?;
@@ -237,8 +241,13 @@ pub(super) fn profiles_from_records(records: &[QualRecord]) -> Vec<Value> {
         .take(32)
         .map(|r| {
             let name: String = r.model.chars().take(80).collect();
-            json!({"id":profile_id(&r.provider_id,&r.origin,&r.route,&r.model),
-                   "name":name,"level":r.level})
+            let id = profile_id(&r.provider_id,&r.origin,&r.route,&r.model);
+            let mut entry = json!({"id":id, "name":name,"level":r.level});
+            if id == screenshots::profile() && resolve_profile(records, &id)
+                .is_some_and(|(config, _)| screenshots::eligible(&config)) {
+                entry["venice_screenshots"] = json!(true);
+            }
+            entry
         })
         .collect()
 }
@@ -254,7 +263,7 @@ pub(super) fn list_profiles(path: &std::path::Path) -> Vec<Value> {
 pub(super) fn profiles_reply(profiles: Vec<Value>, caps: &Capabilities) -> Value {
     let mut object = super::protocol::state_line("profiles", None, None);
     object["profiles"] = json!(profiles);
-    object["capabilities"] = json!({"decide":caps.decide,"supervised":caps.supervised,"autopilot":caps.autopilot,
+    object["capabilities"] = json!({"decide":caps.decide,"supervised":caps.supervised,"autopilot":caps.autopilot,"venice_screenshots":caps.venice_screenshots,
         "voice_local":caps.voice_local,"voice_cloud":caps.voice_cloud});
     object
 }
@@ -602,7 +611,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             core.next_view += 1;
             view
         };
-        let observed = run.rpc.observe(view, ALLOW_IMAGE).await;
+        let allow_image = caps.venice_screenshots && screenshots::eligible(&config);
+        let observed = run.rpc.observe(view, allow_image).await;
         run.alive(gen)?;
         let observed_code = match &observed {
             Ok(_) => "ok".to_string(),
@@ -612,7 +622,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         run.deps.activity.log("observe", json!({"view":view,"rpc":observed_code,"parsed":observation.is_some(),
             "elements":observation.as_ref().map(|o| o.elements.len()),
             "withheld":observation.as_ref().and_then(|o| o.withheld).map(withheld_code)}));
-        let Some(observation) = observation else {
+        let Some(mut observation) = observation else {
             return run.end(gen, "warn", "observe_failed", "I lost sight of the window");
         };
         if let Some(reason) = observation.withheld {
@@ -645,6 +655,21 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             (None, goal_text)
         };
 
+        // Never forward unexpected pixels. Re-read protected settings and the
+        // qualified route after the potentially slow capture and OCR.
+        if !allow_image {
+            observation.image = None;
+        } else {
+            if !(run.deps.profile)(profile.as_deref()).is_some_and(|(current, current_level)|
+                current_level == level && screenshots::eligible(&current))
+                || !(run.deps.caps)().venice_screenshots {
+                return run.end(gen, "warn", "screenshots_off", "Window sharing changed. Please try again");
+            }
+            if !observation.image.as_ref().is_some_and(|i| i.format == "jpeg" && !i.base64.is_empty() && i.base64.len() <= 2_000_000) {
+                return run.end(gen, "warn", "screenshot_unavailable", "I couldn’t safely share this window. Turn off screenshots to use text only");
+            }
+        }
+        run.alive(gen)?;
         let asked = std::time::Instant::now();
         let decided = run
             .deps
@@ -656,14 +681,14 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     intent_revision: rev,
                     last_receipt: last_receipt.take(),
                     observation: observation.clone(),
-                    allow_image: ALLOW_IMAGE,
+                    allow_image,
                 },
                 cancel.clone(),
             )
             .await;
         run.alive(gen)?;
         run.deps.activity.log("model_request", json!({"step":step,"provider":config.key_name.as_deref().map(code),
-            "model":code(&config.model),"latency_ms":asked.elapsed().as_millis() as u64,
+            "model":code(&config.model),"screenshot":allow_image,"latency_ms":asked.elapsed().as_millis() as u64,
             "outcome":outcome_code(&decided),"status":match &decided { Err(DecisionError::Http(n)) => Some(*n), _ => None }}));
         let proposal = match decided {
             Ok(decision) => decision.proposal,
@@ -1439,7 +1464,7 @@ mod tests {
     fn default_deps_start_with_empty_saved_agents() {
         assert!((Deps::inert().saved_agents)().is_empty());
         let tmp = tempfile::tempdir().unwrap();
-        assert!((Deps::production(tmp.path().to_path_buf()).saved_agents)().is_empty());
+        assert!((Deps::production(tmp.path().to_path_buf(), screenshots::Gate::new(tmp.path().to_path_buf())).saved_agents)().is_empty());
     }
 
     #[test]
@@ -1448,6 +1473,7 @@ mod tests {
             decide: true,
             supervised: false,
             autopilot: false,
+            venice_screenshots: false,
             voice_local: true,
             voice_cloud: false,
         };

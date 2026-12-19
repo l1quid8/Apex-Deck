@@ -9,6 +9,7 @@ mod launch;
 mod navigation;
 mod protocol;
 mod qualify;
+mod screenshots;
 mod session;
 
 use crate::helper_channel;
@@ -39,7 +40,9 @@ pub(crate) struct LiveSessionCoordinator {
     settings: PathBuf,
     data: PathBuf,
     deps: Deps,
-    writer: std::sync::Mutex<()>,
+    // Revision invalidates a pending screenshot test on any settings change.
+    writer: std::sync::Mutex<u64>,
+    images: screenshots::Gate,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -118,7 +121,8 @@ impl LiveSessionCoordinator {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
             .is_some_and(|doc| doc == json!({"enabled":true}));
-        let mut deps = Deps::production(data.to_path_buf());
+        let images = screenshots::Gate::new(data.to_path_buf());
+        let mut deps = Deps::production(data.to_path_buf(), images.clone());
         deps.saved_agents = saved_agents;
         Arc::new(Self {
             settings,
@@ -127,7 +131,8 @@ impl LiveSessionCoordinator {
             enabled: watch::channel(enabled).0,
             slot: Mutex::new(()),
             qualify_lock: Mutex::new(()),
-            writer: std::sync::Mutex::new(()),
+            writer: std::sync::Mutex::new(0),
+            images,
         })
     }
 
@@ -141,9 +146,11 @@ impl LiveSessionCoordinator {
     }
 
     fn change_inner(&self, setting: Setting, cut_off_ucu: impl FnOnce() -> bool) -> &'static str {
-        let _writer = self.writer.lock().unwrap();
+        let mut revision = self.writer.lock().unwrap();
+        *revision += 1;
         let enable = setting == Setting::Enable;
         if !enable {
+            self.images.revoke();
             self.enabled.send_replace(false);
             // Wait for the cancelled attempt to drop both peer channels.
             // New reservations are already barred, even during a slow save.
@@ -177,13 +184,27 @@ impl LiveSessionCoordinator {
         }
     }
 
-    fn set_capability(&self, name: &str, on: bool) -> &'static str {
-        let _writer = self.writer.lock().unwrap();
+    fn screenshot_profile_ready(&self) -> bool {
+        (self.deps.caps)().decide && (self.deps.profile)(Some(&screenshots::profile()))
+            .is_some_and(|(config, _)| screenshots::eligible(&config))
+    }
+
+    fn set_capability(&self, name: &str, on: bool, tested: Option<u64>) -> &'static str {
+        let mut revision = self.writer.lock().unwrap();
+        // Consent and the selected model are already pinned for a reserved
+        // session. Never upgrade that session from text to screenshots.
+        let _idle = if name == screenshots::FLAG && on {
+            let Ok(slot) = self.slot.try_lock() else { return "vision_failed" };
+            if tested != Some(*revision) || !self.screenshot_profile_ready() { return "vision_failed" }
+            Some(slot)
+        } else { None };
+        *revision += 1;
         let result = if capabilities::set(&self.data, name, on) {
             if on { "enabled" } else { "disabled" }
         } else {
             "save_failed"
         };
+        if !on && matches!(name, "decide" | screenshots::FLAG) { self.images.revoke(); }
         self.deps.activity.log("capability_change", json!({"name":log_code(name),"on":on,"result":result}));
         result
     }
@@ -216,7 +237,34 @@ impl LiveSessionCoordinator {
             "capability" => {
                 let (name, on) = (request.name?, request.on?);
                 let this = self.clone();
-                let state = tokio::task::spawn_blocking(move || this.set_capability(&name, on))
+                // One explicit opt-in, one synthetic test. Never hold the settings
+                // lock during network I/O or revive a grant after emergency cutoff.
+                let tested = if name == screenshots::FLAG && on {
+                    let Ok(_guard) = self.qualify_lock.try_lock() else {
+                        return reply(&mut app, "vision_failed", None, None).await;
+                    };
+                    if self.slot.try_lock().is_err() {
+                        return reply(&mut app, "vision_failed", None, None).await;
+                    }
+                    let check = self.clone();
+                    let revision = tokio::task::spawn_blocking(move || {
+                        let revision = *check.writer.lock().unwrap();
+                        check.screenshot_profile_ready().then_some(revision)
+                    }).await.ok()?;
+                    let Some(revision) = revision else {
+                        return reply(&mut app, "vision_failed", None, None).await;
+                    };
+                    let transport = qualify::QualTransport::new();
+                    tokio::select! {
+                        biased;
+                        _ = app.fill_buf() => return None,
+                        passed = screenshots::probe(&transport) => if !passed {
+                            return reply(&mut app, "vision_failed", None, None).await;
+                        }
+                    }
+                    Some(revision)
+                } else { None };
+                let state = tokio::task::spawn_blocking(move || this.set_capability(&name, on, tested))
                     .await
                     .ok()?;
                 return reply(&mut app, state, None, None).await;
@@ -455,7 +503,7 @@ impl Drop for Closer {
 }
 
 fn caps_json(caps: &decision::Capabilities) -> Value {
-    json!({"decide":caps.decide,"supervised":caps.supervised,"autopilot":caps.autopilot,"voice_local":caps.voice_local,"voice_cloud":caps.voice_cloud})
+    json!({"decide":caps.decide,"supervised":caps.supervised,"autopilot":caps.autopilot,"venice_screenshots":caps.venice_screenshots,"voice_local":caps.voice_local,"voice_cloud":caps.voice_cloud})
 }
 
 /// Ask the helper to bind the app the person was in (`hint`, from Option+Space), once per goal and

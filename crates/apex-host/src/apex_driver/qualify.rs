@@ -27,12 +27,12 @@ static RESPONSES_CODEC: ResponsesCodec = ResponsesCodec;
 /// Local HTTP transport matching `apex_adapters::live_decision`'s private
 /// `ReqwestTransport`: redirects disabled (so Bearer credentials never follow
 /// a redirect to another origin), 20s timeout, and a 4 MiB response cap.
-struct QualTransport {
+pub(super) struct QualTransport {
     client: Option<reqwest::Client>,
 }
 
 impl QualTransport {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(TIMEOUT)

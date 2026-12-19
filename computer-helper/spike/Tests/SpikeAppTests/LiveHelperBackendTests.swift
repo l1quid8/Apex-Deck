@@ -5,6 +5,48 @@ import SpikeCore
 @testable import SpikeApp
 
 final class LiveHelperBackendTests: XCTestCase {
+  func testScreenshotScanRefusesSecureOrIncompleteTreesBeforeTheElementCap() {
+    for (role, subrole) in [("AXTextField", "AXSecureTextField"), ("AXSecureTextField", ""),
+      ("AXGroup", "AXPassword"), ("", "")] {
+      var scan = LiveProjector.ImageScan()
+      for _ in 0...LiveObservationBuilder.maxElements { scan.visit("AXButton", "") }
+      XCTAssertTrue(scan.safe)
+      scan.visit(role, subrole)
+      scan.visit("AXButton", "")
+      XCTAssertFalse(scan.safe)
+    }
+    var scan = LiveProjector.ImageScan()
+    scan.visit("AXToolbar", "")
+    XCTAssertTrue(scan.permitsImage(requireWebArea: false))
+    XCTAssertFalse(scan.permitsImage(requireWebArea: true))
+    scan.visit("AXWebArea", "")
+    XCTAssertTrue(scan.permitsImage(requireWebArea: true))
+    scan.incomplete()
+    XCTAssertFalse(scan.permitsImage(requireWebArea: true))
+    XCTAssertFalse(scan.safe)
+  }
+
+  func testOnlyAnApprovedReadCanProjectBoundWindowPixels() throws {
+    let context = try XCTUnwrap(CGContext(data: nil, width: 120, height: 80, bitsPerComponent: 8,
+      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+    let frame = CGRect(x: 10, y: 30, width: 120, height: 80)
+    let shot = FrozenSample(image: try XCTUnwrap(context.makeImage()), windowFrame: frame, scale: 1, sample: 1, scene: 1)
+    for (requested, safe, withheld, expected) in [(true, true, false, true), (false, true, false, false),
+      (true, false, false, false), (true, true, true, false)] {
+      var table = ViewTable<AXUIElement>()
+      let read = LiveProjector.Read(nodes: [], ax: LiveAXRead(windowID: 1, frame: frame, elements: [], childSurfaces: 0),
+        imageSafe: safe)
+      let obs = try LiveProjector().project(view: 1, scene: 1, app: "Sample", title: "Sample", read: read,
+        frozen: shot, wantImage: requested, withheld: withheld ? .occluded : nil, table: &table)
+      XCTAssertEqual(obs.image != nil, expected)
+      if let jpeg = obs.image {
+        XCTAssertEqual(jpeg.format, "jpeg")
+        let data = try XCTUnwrap(Data(base64Encoded: jpeg.base64))
+        XCTAssertNotNil(NSImage(data: data))
+      }
+    }
+  }
+
   private func row(_ pid: Int32, layer: Int = 0, alpha: Double = 1, frame: CGRect = CGRect(x: 0, y: 0, width: 400, height: 300)) -> LiveTargetChoice.Row {
     LiveTargetChoice.Row(pid: pid, windowID: UInt32(pid) + 100, layer: layer, alpha: alpha, frame: frame)
   }

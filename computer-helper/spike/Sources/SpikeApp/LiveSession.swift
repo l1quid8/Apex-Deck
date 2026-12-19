@@ -357,7 +357,7 @@ final class LiveSession: @unchecked Sendable {
 
   private func observe(_ p: [String: Any]) -> Reply {
     guard let view = Self.uint(p["view"]), view >= 1, let detail = p["detail"] as? String,
-      detail == "ax" || detail == "ax+image" else { return .end }
+      detail == "ax" || detail == "ax+safe-image-v1" else { return .end }
     var crop: [Int]?
     if let raw = p["crop"] {
       guard let a = raw as? [Int], a.count == 4, a[2] >= 1, a[3] >= 1, a.allSatisfy({ $0 >= 0 }) else { return .end }

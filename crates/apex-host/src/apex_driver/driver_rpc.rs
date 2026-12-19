@@ -154,7 +154,9 @@ impl DriverRpc {
     }
 
     pub(super) async fn observe(&self, view: u64, image: bool) -> Reply {
-        let detail = if image { "ax+image" } else { "ax" };
+        // A previous signed helper accepted ax+image without the two secure
+        // tree checks. Its strict parser rejects this new detail instead.
+        let detail = if image { "ax+safe-image-v1" } else { "ax" };
         self.call("driver/observe", json!({"view":view,"detail":detail})).await
     }
 

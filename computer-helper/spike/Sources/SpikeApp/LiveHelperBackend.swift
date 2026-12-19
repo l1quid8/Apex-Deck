@@ -268,7 +268,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     #if APEX_DRIVER_PRACTICE
     try PracticeHelper.check(t)
     #endif
-    let wantImage = detail == "ax+image"
+    let wantImage = detail == "ax+safe-image-v1"
     let state = windowState(t.windowID)
     let live = !t.app.isTerminated && windowNumber(t.window) == t.windowID && rect(t.window) != nil
     var withheld: LiveWithheld?
@@ -285,26 +285,51 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       if !Self.near(frame, observedWindowFrame) { capture.noteScene(.geometry) }
       if t.title != lastTitle { capture.noteScene(.identity); lastTitle = t.title }
       observedWindowFrame = frame
-      read = projector.read(window: t.window, windowID: t.windowID, frame: frame)
+      // ElectronAccess may have found a page in a different window of this app.
+      // A toolbar alone cannot rule out a password field on our page.
+      let needsPage = wantImage && ElectronAccess.bundled(t.app)
+      read = projector.read(window: t.window, windowID: t.windowID, frame: frame,
+        checkImage: wantImage, requireWebArea: needsPage)
       if read.ax.elements.count != lastElementCount, lastElementCount >= 0 { capture.noteScene(.axStructure) }
       lastElementCount = read.ax.elements.count
       if windowFullyCovered(t.windowID) {
         withheld = .occluded
-      } else if wantImage || (Self.readsText && captureStarted) {
+      } else if wantImage {
+        // Never publish the cached stream buffer. It may predate the first AX
+        // check or contain child windows. Capture only the bound window now.
+        if #available(macOS 14.0, *), read.imageSafe, captureStarted,
+          !BackgroundSupport.isMinimized(t.window),
+          let image = capture.captureRegion(CGRect(origin: .zero, size: frame.size),
+            windowSize: frame.size, timeout: 1, maxEdge: LiveProjector.longEdge) {
+          let after = projector.read(window: t.window, windowID: t.windowID, frame: frame,
+            checkImage: true, requireWebArea: needsPage)
+          withheld = LiveVerifier.coherence(before: read.ax, sampleWindowFrame: state.bounds ?? frame,
+            after: after.ax, same: Self.identical)
+          if withheld == nil, after.imageSafe, windowNumber(t.window) == t.windowID,
+            windowState(t.windowID).onScreen, !windowFullyCovered(t.windowID) {
+            let revisions = capture.revisions
+            frozen = FrozenSample(image: image, windowFrame: frame, scale: CGFloat(image.width) / frame.width,
+              sample: revisions.sample, scene: revisions.scene)
+            if Self.readsText {
+              read = withText(read, width: image.width, height: image.height, windowFrame: frame, window: t,
+                exempt: exempt) { LiveTextRecognizer.recognize(image, budget: 0.7) }
+            }
+          }
+        }
+      } else if Self.readsText && captureStarted {
         capture.noteWindow(frame: state.bounds ?? frame, visible: state.onScreen && !BackgroundSupport.isMinimized(t.window))
-        // One frame per step: the image for `ax+image`, and the words on it for every step.
-        if captureStarted, let shot = capture.freezeWithPixels() {
+        if let shot = capture.freezeWithPixels() {
           // Coherence: AX before capture, the frozen sample, and an AX re-read after it.
           let after = projector.read(window: t.window, windowID: t.windowID, frame: frame)
           let verdict = LiveVerifier.coherence(before: read.ax, sampleWindowFrame: shot.sample.windowFrame, after: after.ax,
             same: Self.identical)
-          if wantImage { frozen = shot.sample; withheld = verdict }
           // Words join only a coherent read; otherwise this step is the plain accessibility one.
-          if Self.readsText, verdict == nil {
-            read = withText(read, pixels: shot.pixels, windowFrame: shot.sample.windowFrame, window: t, exempt: exempt)
+          if verdict == nil {
+            read = withText(read, width: CVPixelBufferGetWidth(shot.pixels), height: CVPixelBufferGetHeight(shot.pixels),
+              windowFrame: shot.sample.windowFrame, window: t, exempt: exempt) {
+                LiveTextRecognizer.recognize(shot.pixels, budget: 0.7)
+              }
           }
-        } else if wantImage {
-          withheld = .captureUnavailable
         }
       }
     }
@@ -327,14 +352,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// Lines of text the frame shows and the accessibility tree leaves out, each backed by the element under it in
   /// the bound window. Never throws: on any trouble (recognition slow or failing, a buffer whose shape no longer
   /// matches the window) the read is returned unchanged.
-  private func withText(_ read: LiveProjector.Read, pixels: CVPixelBuffer, windowFrame: CGRect, window t: WindowTarget,
-    exempt: [CGRect]) -> LiveProjector.Read {
+  private func withText(_ read: LiveProjector.Read, width: Int, height: Int, windowFrame: CGRect, window t: WindowTarget,
+    exempt: [CGRect], recognize: () -> Result<[RecognizedLine], RecognizeError>) -> LiveProjector.Read {
     let room = LiveObservationBuilder.maxElements - read.nodes.count
-    let width = Double(CVPixelBufferGetWidth(pixels)), height = Double(CVPixelBufferGetHeight(pixels))
     guard room > 0, windowFrame.width >= 1, windowFrame.height >= 1, width >= 1, height >= 1 else { return read }
     let aspect = Double(windowFrame.width / windowFrame.height)
-    guard abs(width / height - aspect) <= 0.02 * aspect,
-      case .success(let found) = LiveTextRecognizer.recognize(pixels, budget: 0.7) else { return read }
+    guard abs(Double(width) / Double(height) - aspect) <= 0.02 * aspect,
+      case .success(let found) = recognize() else { return read }
     let lines = found.map { LiveTextLine(text: LiveText.clean($0.text), box: LiveTextMerge.globalBox($0.box, windowFrame: windowFrame)) }
     let chosen = LiveTextMerge.select(lines, nodes: read.nodes, windowFrame: windowFrame, exempt: exempt, room: room)
     guard !chosen.isEmpty else { return read }
@@ -351,7 +375,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         nodes.append(node)
       }
     }
-    return LiveProjector.Read(nodes: nodes, ax: read.ax)
+    return LiveProjector.Read(nodes: nodes, ax: read.ax, imageSafe: read.imageSafe)
   }
 
   /// The element under the line's centre, when it belongs to the bound window, holds that point, and is

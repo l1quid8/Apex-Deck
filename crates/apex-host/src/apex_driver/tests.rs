@@ -544,14 +544,14 @@ mod live {
         }
     }
 
-    async fn rig(decider: Arc<FakeDecider>, level: Level, supervised: bool, reply: Arc<Reply>, prep: impl FnOnce(&Preview)) -> Rig {
+    async fn rig(decider: Arc<FakeDecider>, level: Level, supervised: bool, reply: Arc<Reply>, prep: impl FnOnce(&mut Preview)) -> Rig {
         rig_voice(decider, level, supervised, reply, prep, "off", false).await
     }
-    async fn rig_voice(decider: Arc<FakeDecider>, level: Level, supervised: bool, reply: Arc<Reply>, prep: impl FnOnce(&Preview), voice: &str, voice_local: bool) -> Rig {
+    async fn rig_voice(decider: Arc<FakeDecider>, level: Level, supervised: bool, reply: Arc<Reply>, prep: impl FnOnce(&mut Preview), voice: &str, voice_local: bool) -> Rig {
         rig_caps(decider, level, supervised, true, reply, prep, voice, voice_local).await
     }
     #[allow(clippy::too_many_arguments)]
-    async fn rig_caps(decider: Arc<FakeDecider>, level: Level, supervised: bool, decide: bool, reply: Arc<Reply>, prep: impl FnOnce(&Preview), voice: &str, voice_local: bool) -> Rig {
+    async fn rig_caps(decider: Arc<FakeDecider>, level: Level, supervised: bool, decide: bool, reply: Arc<Reply>, prep: impl FnOnce(&mut Preview), voice: &str, voice_local: bool) -> Rig {
         let supervised_flag = Arc::new(std::sync::atomic::AtomicBool::new(supervised));
         let flag = supervised_flag.clone();
         let autopilot_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -575,7 +575,7 @@ mod live {
             saved_agents: Arc::new(Vec::new),
             activity: crate::apex_driver::activity::Activity::off(),
         };
-        prep(&preview);
+        prep(&mut preview);
         let core = preview.core.clone();
         let task = tokio::spawn(run(BufReader::new(server), BufReader::new(control), preview));
         let mut app = App { r: BufReader::new(app), session: String::new(), seq: 1, seen: VecDeque::new(), lines: Vec::new() };
@@ -612,6 +612,91 @@ mod live {
         assert_eq!(r.count("driver/target"), 0);
         assert_eq!(r.count("driver/observe"), 0);
         assert_eq!(r.decider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    fn venice() -> DecisionConfig {
+        DecisionConfig {
+            base_url: "https://api.venice.ai/api/v1".into(),
+            route: Route::ChatCompletions,
+            model: "deepseek-v4-1-flash-1214".into(),
+            key_name: Some("VENICE_API_KEY".into()),
+        }
+    }
+
+    #[test]
+    fn a_late_image_test_cannot_restore_revoked_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut driver = LiveSessionCoordinator::new(dir.path());
+        Arc::get_mut(&mut driver).unwrap().deps.profile =
+            Arc::new(|_| Some((venice(), Level::Supervised)));
+        assert_eq!(driver.set_capability("decide", true, None), "enabled");
+        let flag = screenshots::FLAG;
+        assert_eq!(driver.set_capability(flag, true, None), "vision_failed");
+        let revision = *driver.writer.lock().unwrap();
+        assert_eq!(driver.set_capability(flag, false, None), "disabled");
+        assert_eq!(driver.set_capability(flag, true, Some(revision)), "vision_failed");
+        assert!(!(driver.deps.caps)().venice_screenshots);
+        let current = *driver.writer.lock().unwrap();
+        let reserved = driver.slot.try_lock().unwrap();
+        assert_eq!(driver.set_capability(flag, true, Some(current)), "vision_failed");
+        drop(reserved);
+        assert_eq!(driver.set_capability(flag, true, Some(current)), "enabled");
+        assert!((driver.deps.caps)().venice_screenshots);
+        assert_eq!(driver.change(Setting::Emergency, || true), "disabled");
+        assert!(!(driver.deps.caps)().venice_screenshots);
+    }
+
+    #[tokio::test]
+    async fn screenshots_travel_only_on_the_consented_route_and_never_after_revocation() {
+        for mode in ["on", "off", "relay", "revoked", "missing", "withheld", "changed", "legacy"] {
+            let requested = !matches!(mode, "off" | "relay");
+            let captured = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = captured.clone();
+            let reply: Arc<Reply> = Arc::new(move |m, p| {
+                let mut result = default_reply(m, p)?;
+                if m == "driver/observe" {
+                    assert_eq!(p["detail"], if requested { "ax+safe-image-v1" } else { "ax" });
+                    if mode == "legacy" && p["detail"] != "ax+image" {
+                        return Some(json!({"__error":"unsupported_detail"}));
+                    }
+                    seen.store(true, Ordering::SeqCst);
+                    if mode != "missing" {
+                        result["image"] = json!({"format":"jpeg","base64":"AQID"});
+                    }
+                    if mode == "withheld" { result["withheld"] = json!("occluded"); }
+                }
+                Some(result)
+            });
+            let fake = decider(move |_, r| {
+                assert_eq!(r.allow_image, mode == "on");
+                let prompt = apex_adapters::live_decision::build_prompt(r).unwrap();
+                assert!(!prompt.user_text.contains("AQID"));
+                assert_eq!(prompt.image.is_some(), mode == "on");
+                assert_eq!(r.observation.image.is_some(), mode == "on");
+                Ok(finish(view_of(r)))
+            }, false);
+            let mut r = rig(fake, Level::Supervised, true, reply, |p| {
+                let done = captured.clone();
+                p.deps.caps = Arc::new(move || Capabilities {
+                    decide: true, supervised: true,
+                    venice_screenshots: mode != "off" && !(mode == "revoked" && done.load(Ordering::SeqCst)),
+                    ..Default::default()
+                });
+                p.deps.profile = Arc::new(move |_| {
+                    let mut config = venice();
+                    if mode == "relay" || mode == "changed" && captured.load(Ordering::SeqCst) {
+                        config.base_url = "https://relay.invalid".into();
+                    }
+                    Some((config, Level::Supervised))
+                });
+            }).await;
+            goal(&mut r.app, "find the blue adapter").await;
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/observe"), 1, "{mode}");
+            assert_eq!(r.decider.calls.load(Ordering::SeqCst),
+                usize::from(matches!(mode, "on" | "off" | "relay")), "{mode}");
+            assert!(!serde_json::to_string(&r.app.lines).unwrap().contains("AQID"));
+        }
     }
 
     /// Each goal binds the app the person was in at Option+Space: the hint rides `driver/target`, and
@@ -1972,10 +2057,10 @@ mod live {
 
     #[test]
     fn the_profiles_reply_carries_the_protected_flags() {
-        let caps = Capabilities { decide: true, supervised: true, autopilot: false, voice_local: false, voice_cloud: true };
+        let caps = Capabilities { decide: true, supervised: true, autopilot: false, venice_screenshots: false, voice_local: false, voice_cloud: true };
         let reply = crate::apex_driver::decision::profiles_reply(vec![json!({"id":"a","name":"m","level":"preview"})], &caps);
         assert_eq!(reply["state"], "profiles");
-        assert_eq!(reply["capabilities"], json!({"decide":true,"supervised":true,"autopilot":false,"voice_local":false,"voice_cloud":true}));
+        assert_eq!(reply["capabilities"], json!({"decide":true,"supervised":true,"autopilot":false,"venice_screenshots":false,"voice_local":false,"voice_cloud":true}));
         assert_eq!(reply["profiles"].as_array().unwrap().len(), 1);
     }
 

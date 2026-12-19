@@ -165,7 +165,7 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   /// A fresh one-shot capture of `rect` (points, relative to the top-left of a window of `windowSize`), taken
   /// now rather than read from the stream, at the stream's pixel scale. Nil when stopped, failed or over `timeout`.
   @available(macOS 14.0, *)
-  func captureRegion(_ rect: CGRect, windowSize: CGSize, timeout: Double) -> CGImage? {
+  func captureRegion(_ rect: CGRect, windowSize: CGSize, timeout: Double, maxEdge: CGFloat? = nil) -> CGImage? {
     lock.lock(); let filter = self.filter, factor = scale, done = stopped; lock.unlock()
     guard !done, let filter, rect.width >= 1, rect.height >= 1 else { return nil }
     // `sourceRect` is in the filter's own space, where `contentRect` lives (screen points, measured
@@ -176,7 +176,9 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                          y: content.minY + max(0, content.height - windowSize.height) / 2)
     let config = SCStreamConfiguration()
     config.sourceRect = rect.offsetBy(dx: corner.x, dy: corner.y)
-    config.width = max(1, Int(rect.width * factor)); config.height = max(1, Int(rect.height * factor))
+    let scale = maxEdge.map { min(factor, $0 / max(rect.width, rect.height)) } ?? factor
+    config.width = max(1, Int(rect.width * scale)); config.height = max(1, Int(rect.height * scale))
+    if #available(macOS 14.2, *) { config.includeChildWindows = false }
     config.showsCursor = false
     config.capturesAudio = false
     config.ignoreShadowsSingleWindow = true

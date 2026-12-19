@@ -181,6 +181,17 @@ struct DriverWireParserTests {
         }
         let four: [String: Any] = ["decide": true, "supervised": true, "voice_local": false, "voice_cloud": false]
         #expect(try parse(four)?.autopilot == false)
+        #expect(try parse(four)?.veniceScreenshots == false)
+        let enabled = four.merging(["venice_screenshots": true, "autopilot": false]) { $1 }
+        #expect(try parse(enabled)?.veniceScreenshots == true)
+        #expect(try parse(enabled.merging(["decide": false]) { $1 })?.veniceScreenshots == false)
+        #expect(throws: (any Error).self) { try parse(enabled.merging(["venice_screenshots": "true"]) { $1 }) }
+        let payload = try jsonData(["version": 1, "state": "profiles", "capabilities": enabled, "profiles": [
+            ["id": "direct", "name": "Flash", "level": "supervised", "venice_screenshots": true],
+            ["id": "relay", "name": "Flash", "level": "supervised"]
+        ]])
+        let settings = try RuntimeSession.parseDriverSettings(payload)
+        #expect(settings.profiles.map { $0.veniceScreenshots } == [true, false])
         #expect(try parse(four.merging(["autopilot": true]) { $1 })?.autopilot == true)
         // Autopilot never reads on without supervised.
         let off = ["decide": true, "supervised": false, "voice_local": false, "voice_cloud": false, "autopilot": true] as [String: Any]
@@ -793,6 +804,8 @@ struct AgentPickerControllerTests {
 
         try await waitUntil { ui.model.phase == .consent && prompts.withLock { $0 } == 1 }
         #expect(!daemon.server.hasPendingInput())
+        ui.chooseProfile("profile-full")
+        #expect(ui.selectedProfile == "profile-preset")
         ui.stop()
     }
 
@@ -934,6 +947,9 @@ struct AgentPickerControllerTests {
         try firstDaemon.answer("ready")
         try await waitUntil { ui.model.phase == .ready && !ui.busy }
 
+        // The raw Model submenu must also keep showing the consented profile.
+        ui.chooseProfile("profile-b")
+        #expect(ui.selectedProfile == "profile-a")
         // Mid-drive switch while ready must be blocked.
         ui.chooseAgent("driver-b")
         #expect(ui.activeAgent?.id == "driver-a")

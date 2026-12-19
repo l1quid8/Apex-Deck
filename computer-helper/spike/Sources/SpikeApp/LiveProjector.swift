@@ -19,16 +19,31 @@ final class LiveProjector {
   struct Read {
     let nodes: [LiveNode<AXUIElement>]
     let ax: LiveAXRead<AXUIElement>
+    var imageSafe = false
+  }
+
+  /// Check the unfiltered tree, including nodes that won't fit the 400-element projection.
+  struct ImageScan {
+    private(set) var safe = true
+    private var hasPage = false
+    func permitsImage(requireWebArea: Bool) -> Bool { safe && (!requireWebArea || hasPage) }
+    mutating func visit(_ role: String, _ subrole: String) {
+      if role == "AXWebArea" { hasPage = true }
+      if Policy.protectedRole(role, subrole) { safe = false }
+    }
+    mutating func incomplete() { safe = false }
   }
 
   /// Depth-first read of `window`. Elements appear only if on-screen within the window frame.
-  func read(window: AXUIElement, windowID: CGWindowID, frame: CGRect, budget: Double = 1.5) -> Read {
+  func read(window: AXUIElement, windowID: CGWindowID, frame: CGRect, budget: Double = 1.5, checkImage: Bool = false, requireWebArea: Bool = false) -> Read {
     var nodes: [LiveNode<AXUIElement>] = []
     var visited = 0
+    var scan = ImageScan()
     let key = "axDeadline"
     let dict = Thread.current.threadDictionary
     let previous = dict[key]
-    dict[key] = ProcessInfo.processInfo.systemUptime + budget
+    let deadline = ProcessInfo.processInfo.systemUptime + budget
+    dict[key] = deadline
     defer { if let previous { dict[key] = previous } else { dict.removeObject(forKey: key) } }
 
     // The app's focused element, so it survives the cap even if it sits deep in the tree.
@@ -36,23 +51,39 @@ final class LiveProjector {
     AXUIElementGetPid(window, &pid)
     let focusedElement = pid > 0 ? element(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) : nil
 
+    // Leaf nodes commonly lack these attributes. An AX timeout or failed read
+    // must not be mistaken for a leaf or a non-secure subrole.
+    func imageAttribute(_ e: AXUIElement, _ key: String) -> CFTypeRef? {
+      guard ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(); return nil }
+      var result: CFTypeRef?
+      switch AXUIElementCopyAttributeValue(e, key as CFString, &result) {
+      case .success: return result
+      case .attributeUnsupported, .noValue: return nil
+      default: scan.incomplete(); return nil
+      }
+    }
     func walk(_ e: AXUIElement, depth: Int, zone inherited: LiveZone) {
-      guard depth <= Self.maxDepth, visited < Self.maxNodes else { return }
+      guard depth <= (checkImage ? Policy.maxAncestry : Self.maxDepth), visited < Self.maxNodes,
+        ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(); return }
       visited += 1
       let role = string(e, kAXRoleAttribute) ?? ""
+      let subrole = checkImage ? imageAttribute(e, kAXSubroleAttribute) as? String : nil
+      if checkImage { scan.visit(role, subrole ?? "") }
       let zone = Self.zone(role: role, inherited: inherited, element: e)
       if depth > 0, LiveObservationBuilder.allowedRoles.contains(role) || role == "AXSecureTextField",
         let f = rect(e), f.intersects(frame) {
-        let value = Self.valueText(e)
+        let value = checkImage && Policy.protectedRole(role, subrole ?? "") ? nil : Self.valueText(e)
         let label = string(e, kAXTitleAttribute).flatMap { $0.isEmpty ? nil : $0 }
           ?? string(e, kAXDescriptionAttribute) ?? ""
         let enabled = (attr(e, kAXEnabledAttribute) as? Bool) ?? true
-        nodes.append(LiveNode(role: role, subrole: string(e, kAXSubroleAttribute) ?? "", label: label,
+        nodes.append(LiveNode(role: role, subrole: checkImage ? (subrole ?? "") : (string(e, kAXSubroleAttribute) ?? ""), label: label,
                               value: value, enabled: enabled, frame: f, actions: actions(e), handle: e,
                               zone: zone, focused: focusedElement.map { CFEqual($0, e) } ?? false))
       }
       let children = practiceTables && role == "AXTable" ? kAXVisibleRowsAttribute : kAXChildrenAttribute
-      for kid in (attr(e, children) as? [AXUIElement]) ?? [] { walk(kid, depth: depth + 1, zone: zone) }
+      let raw = checkImage ? imageAttribute(e, children) : attr(e, children)
+      if let raw, !(raw is [AXUIElement]) { scan.incomplete() }
+      for kid in (raw as? [AXUIElement]) ?? [] { walk(kid, depth: depth + 1, zone: zone) }
     }
     walk(window, depth: 0, zone: .body)
     // At most `maxElements`, most useful first (focus, sheets, toolbar, sidebar, enabled controls), in reading order.
@@ -62,7 +93,8 @@ final class LiveProjector {
       .map { (handle: $0.handle, role: $0.role == "AXSecureTextField" ? "AXTextField" : $0.role) }
     let ax = LiveAXRead(windowID: windowID, frame: rect(window) ?? frame, elements: Array(projected),
                         childSurfaces: Self.childSurfaces(window))
-    return Read(nodes: nodes, ax: ax)
+    return Read(nodes: nodes, ax: ax, imageSafe: checkImage && scan.permitsImage(requireWebArea: requireWebArea) && ax.childSurfaces == 0
+      && ProcessInfo.processInfo.systemUptime < deadline)
   }
 
   /// Which region of the window `e` starts, so its descendants rank accordingly. A sheet stays a sheet.
@@ -107,7 +139,7 @@ final class LiveProjector {
     } else {
       geometry = try LiveGeometry.virtual(windowFrame: frame, generation: view)
     }
-    let image = wantImage && withheld == nil ? frozen.flatMap { Self.jpeg($0.image) } : nil
+    let image = wantImage && read.imageSafe && withheld == nil ? frozen.flatMap { Self.jpeg($0.image) } : nil
     let (obs, entries) = LiveObservationBuilder.build(view: view, scene: scene, app: app, windowTitle: title,
                                                       geometry: geometry, nodes: read.nodes, image: image, withheld: withheld)
     try table.install(view: view, geometry: geometry, entries: entries)

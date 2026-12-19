@@ -400,6 +400,13 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(ended, 0)
   }
 
+  func testScreenshotRequestRequiresGuardedProtocol() {
+    call("driver/target")
+    XCTAssertNotNil(call("driver/observe", ["view": 1, "detail": "ax+safe-image-v1"])?["result"])
+    XCTAssertNil(call("driver/observe", ["view": 2, "detail": "ax+image"]))
+    XCTAssertEqual(ended, 1)
+  }
+
   func testObserveNeedsTargetAndStrictlyIncreasingViews() {
     XCTAssertEqual(error(call("driver/observe", ["view": 1, "detail": "ax"])), "target_unavailable")
     call("driver/target")
