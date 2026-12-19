@@ -24,26 +24,48 @@ enum LiveTargetChoice {
   /// the person's app sits behind them.
   static func isOwnSurface(_ bundle: String?, pid: Int32, ownPID: Int32) -> Bool {
     if pid == ownPID { return true }
-    guard let b = bundle?.lowercased() else { return false }
+    guard let b = bundle else { return false }
+    return isOwnBundle(b)
+  }
+
+  /// ApexDriver itself and the UCU helper: their Stop, consent and Autopilot switches are never targets.
+  static func isOwnBundle(_ bundle: String) -> Bool {
+    let b = bundle.lowercased()
     return b == "dev.apexdeck.driver" || b.hasPrefix("dev.apexdeck.unified-computer-use")
   }
 
-  /// Anything else at `dev.apexdeck.` (Apex Deck itself), a security surface, or a missing or
-  /// malformed bundle ID is refused.
+  /// Apex Deck is an app like any other (the owner asked for full control of it, 2026-12-18). Refused:
+  /// the Driver's own apps, a security surface, or a missing or malformed bundle ID.
   static func allowed(_ bundle: String?) -> Bool {
     guard let bundle, Policy.target(bundle) else { return false }
-    let lower = bundle.lowercased()
-    return !lower.hasPrefix("dev.apexdeck.") && !securityBundles.contains(lower)
+    return !isOwnBundle(bundle) && !securityBundles.contains(bundle.lowercased())
+  }
+
+  /// Smaller than this is a strip, not a window a person works in: full-screen Chromium keeps 40 px
+  /// toolbar strips in front of the page, and Apex Terminal a 32 px one.
+  static let minWorkSize = CGSize(width: 100, height: 60)
+
+  static func visible(_ row: Row) -> Bool {
+    row.layer == 0 && row.alpha > 0 && row.frame.width >= 1 && row.frame.height >= 1
+  }
+
+  /// A window someone can work in: big enough, and (`usable`) macOS has an accessibility window for it
+  /// with something inside. Full-screen Brave put two empty `AXUnknown` strips in front of the page;
+  /// binding one gave 0 elements on every YouTube step (2026-12-18).
+  static func workable(_ row: Row, usable: (Row) -> Bool) -> Bool {
+    row.frame.width >= minWorkSize.width && row.frame.height >= minWorkSize.height && usable(row)
   }
 
   /// The window of the app the person was in when they pressed Option+Space. `rows` are front to back.
   /// Fails closed: the live owner of `hint.pid` must still carry `hint.bundle` and be allowed, and the
-  /// window must still be a normal visible one. The remembered window wins; otherwise the app's front window.
-  /// Returns `target_refused` for a refused app and `target_gone` when it has no window.
-  static func chooseHinted(rows: [Row], hint: LiveTargetHint, bundle: (Int32) -> String?) -> Result<Row, Refusal> {
+  /// window must still be a normal visible one. The remembered window wins if it is workable; otherwise
+  /// the app's front-most workable window. Returns `target_refused` for a refused app and `target_gone`
+  /// when it has no workable window.
+  static func chooseHinted(rows: [Row], hint: LiveTargetHint, bundle: (Int32) -> String?,
+    usable: (Row) -> Bool = { _ in true }) -> Result<Row, Refusal> {
     guard let live = bundle(hint.pid), live.lowercased() == hint.bundle.lowercased() else { return .failure(Refusal("target_gone")) }
     guard allowed(live) else { return .failure(Refusal("target_refused")) }
-    let windows = rows.filter { $0.pid == hint.pid && $0.layer == 0 && $0.alpha > 0 && $0.frame.width >= 1 && $0.frame.height >= 1 }
+    let windows = rows.filter { $0.pid == hint.pid && visible($0) && workable($0, usable: usable) }
     if let id = hint.windowID, let exact = windows.first(where: { $0.windowID == id }) { return .success(exact) }
     guard let front = windows.first else { return .failure(Refusal("target_gone")) }
     return .success(front)
@@ -51,11 +73,13 @@ enum LiveTargetChoice {
 
   /// `rows` are front to back. The first visible layer-0 window that is not the Driver's own decides:
   /// if its owner is not allowed the answer is nil (fail closed) — never "keep looking behind it".
-  static func choose(rows: [Row], ownPID: Int32, bundle: (Int32) -> String?) -> Row? {
-    for row in rows where row.layer == 0 && row.alpha > 0 && row.frame.width >= 1 && row.frame.height >= 1 {
+  /// A strip or empty overlay of an allowed app is not a window anyone works in, so it is passed over.
+  static func choose(rows: [Row], ownPID: Int32, bundle: (Int32) -> String?, usable: (Row) -> Bool = { _ in true }) -> Row? {
+    for row in rows where visible(row) {
       let id = bundle(row.pid)
       if isOwnSurface(id, pid: row.pid, ownPID: ownPID) { continue }
-      return allowed(id) ? row : nil
+      guard allowed(id) else { return nil }
+      if workable(row, usable: usable) { return row }
     }
     return nil
   }
@@ -86,8 +110,47 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// Set by `revalidate`, used by `deliver` for the same ref in the same view.
   private var resolved: (view: UInt64, ref: String, point: CGPoint)?
   private let dials = DialSlot()
+  /// UCU's switch for Electron apps and Chromium browsers (Deck, Slack, VS Code, Brave...): their page
+  /// is invisible to accessibility until it is on. Shared with UCU so the two never fight over an app.
+  private let electron: ElectronAccess?
+  private let electronKey = "driver:" + UUID().uuidString
+  /// The app this session switched on, released when the session moves to another app or ends.
+  private var electronPID: pid_t?
 
-  init(activity: ActivityTap?) { self.activity = activity }
+  init(activity: ActivityTap?, electron: ElectronAccess? = nil) {
+    self.activity = activity
+    self.electron = electron
+  }
+
+  private func electronToken(_ pid: pid_t) -> String { "\(electronKey):\(pid)" }
+
+  /// Turns the bound app's page tree on (a no-op for other apps), and lets go of the previous app's.
+  private func readPages(of app: NSRunningApplication) {
+    guard let electron else { return }
+    let pid = app.processIdentifier
+    if let old = electronPID, old != pid { releasePages(old) }
+    let token = electronToken(pid)
+    electron.pin(token)
+    electron.ensure(app, token: token)
+    electronPID = pid
+  }
+
+  private func releasePages(_ pid: pid_t) {
+    guard let electron else { return }
+    let token = electronToken(pid)
+    electron.unpin(token)
+    electron.release(token)
+    if electronPID == pid { electronPID = nil }
+  }
+
+  /// The app has an accessibility window with this number that holds something (a strip holds nothing).
+  private func usableWindow(_ row: LiveTargetChoice.Row) -> Bool {
+    ax.withDeadline(1) {
+      guard let window = BackgroundSupport.allWindows(root: AXUIElementCreateApplication(row.pid))
+        .first(where: { windowNumber($0) == CGWindowID(row.windowID) }) else { return false }
+      return !((attr(window, kAXChildrenAttribute) as? [AXUIElement]) ?? []).isEmpty
+    }
+  }
 
   func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome {
     request.open(guardOpen: guardOpen)
@@ -131,17 +194,20 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let bundleOf: (Int32) -> String? = { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
     let rows = Self.windowRows()
     let chosen: LiveTargetChoice.Row?
+    let usable: (LiveTargetChoice.Row) -> Bool = { [unowned self] in self.usableWindow($0) }
     if let hint, !LiveTargetChoice.isOwnSurface(hint.bundle, pid: hint.pid, ownPID: ownPID) {
-      switch LiveTargetChoice.chooseHinted(rows: rows, hint: hint, bundle: bundleOf) {
+      switch LiveTargetChoice.chooseHinted(rows: rows, hint: hint, bundle: bundleOf, usable: usable) {
       case .success(let row): chosen = row
       case .failure(let refusal): throw refusal
       }
     } else {
       // No hint, or the Island itself was in front: the front-most window that is not the Driver's own.
-      chosen = LiveTargetChoice.choose(rows: rows, ownPID: ownPID, bundle: bundleOf)
+      chosen = LiveTargetChoice.choose(rows: rows, ownPID: ownPID, bundle: bundleOf, usable: usable)
     }
     guard let row = chosen, let app = NSRunningApplication(processIdentifier: row.pid), !app.isTerminated
     else { throw Refusal("target_unavailable") }
+    // Before the first read, so an Electron app or a browser page shows its contents, not just its frame.
+    readPages(of: app)
     #endif
     let root = AXUIElementCreateApplication(row.pid)
     let window = ax.withDeadline(1) { BackgroundSupport.allWindows(root: root).first { windowNumber($0) == CGWindowID(row.windowID) } }
@@ -529,6 +595,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     capture?.stop()
     if let listener { activity?.remove(listener) }
     latch.stop()
+    if let pid = electronPID { releasePages(pid) }
   }
 }
 #endif

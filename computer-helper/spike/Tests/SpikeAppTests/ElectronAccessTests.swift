@@ -57,6 +57,30 @@ final class ElectronAccessTests: XCTestCase {
     XCTAssertTrue(fake.writes.isEmpty)
   }
 
+  /// An ApexDriver session is not a UCU turn: `isLive` says no, so without the pin `ensure` undid itself.
+  func testADriverPinKeepsThePageOnUntilItIsReleased() {
+    let fake = Fake(); fake.live = false
+    fake.access.pin("driver:1")
+    fake.access.ensure(app, token: "driver:1")
+    XCTAssertEqual(fake.writes.map(\.1), [true], "a pinned holder counts as live")
+    XCTAssertEqual(fake.access.switchedOn, [pid])
+    fake.access.unpin("driver:1")
+    fake.access.release("driver:1")
+    XCTAssertEqual(fake.writes.map(\.1), [true, false])
+    XCTAssertTrue(fake.access.switchedOn.isEmpty)
+  }
+
+  func testStopAlsoDropsDriverPins() {
+    let fake = Fake(); fake.live = false
+    fake.access.pin("driver:1")
+    fake.access.ensure(app, token: "driver:1")
+    fake.access.releaseAll()
+    XCTAssertEqual(fake.writes.map(\.1), [true, false])
+    // After Stop the old pin is gone: the same token no longer counts as live.
+    fake.access.ensure(app, token: "driver:1")
+    XCTAssertEqual(fake.writes.map(\.1), [true, false, true, false])
+  }
+
   func testStopSwitchesEverythingOff() {
     let fake = Fake()
     fake.access.ensure(app, token: "a")

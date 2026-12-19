@@ -30,6 +30,15 @@ final class ElectronAccess {
   /// Whether the turn is still running. A turn can end while its action is on the way here.
   /// Set once by `Server.start`, before any connection.
   var isLive: (String) -> Bool
+  /// Holders that are not UCU turns (an ApexDriver session): live from `pin` until `unpin` or `releaseAll`.
+  private var pinned = Set<String>()
+
+  func pin(_ token: String) { lock.lock(); pinned.insert(token); lock.unlock() }
+  func unpin(_ token: String) { lock.lock(); pinned.remove(token); lock.unlock() }
+  private func alive(_ token: String) -> Bool {
+    lock.lock(); let held = pinned.contains(token); lock.unlock()
+    return held || isLive(token)
+  }
 
   init(isElectron: @escaping (NSRunningApplication) -> Bool = ElectronAccess.bundled,
     hasTree: @escaping (pid_t) -> Bool = ElectronAccess.webAreaPresent,
@@ -47,7 +56,7 @@ final class ElectronAccess {
     lock.lock()
     if holders[pid] != nil {
       holders[pid]?.insert(token); lock.unlock()
-      if !isLive(token) { release(token) }
+      if !alive(token) { release(token) }
       return
     }
     let skip = plain.contains(pid) || foreign[pid]?.contains(token) == true
@@ -58,7 +67,7 @@ final class ElectronAccess {
     guard set(pid, true) else { return }
     lock.lock(); holders[pid, default: []].insert(token); lock.unlock()
     // If the turn ended while switching on, its release found nothing to do; undo it now.
-    if !isLive(token) { release(token); return }
+    if !alive(token) { release(token); return }
     // Chromium builds the tree asynchronously after the switch.
     let deadline = ProcessInfo.processInfo.systemUptime + settle
     while !hasTree(pid), ProcessInfo.processInfo.systemUptime < deadline { Thread.sleep(forTimeInterval: 0.05) }
@@ -81,7 +90,7 @@ final class ElectronAccess {
 
   /// Stop, takeover, or the helper quitting.
   func releaseAll() {
-    lock.lock(); let off = Array(holders.keys); holders.removeAll(); foreign.removeAll(); lock.unlock()
+    lock.lock(); let off = Array(holders.keys); holders.removeAll(); foreign.removeAll(); pinned.removeAll(); lock.unlock()
     off.forEach { _ = set($0, false) }
   }
 

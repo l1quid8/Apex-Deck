@@ -166,10 +166,20 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(backend.navigated, ["com.apple.TextEdit launch"])
   }
 
-  func testAppLaunchRefusesDeckSecuritySurfacesAndMixedFields() {
+  /// "Switch to Apex Deck" brings Deck forward like any other app (it was refused until 2026-12-18).
+  func testAppLaunchCanOpenApexDeck() {
+    call("driver/fence", ["open": false, "planning_generation": 1, "intent_revision": 1])
+    let open: [String: Any] = ["app_bundle": "dev.apexdeck.app", "planning_generation": 1, "intent_revision": 1]
+    XCTAssertEqual(result(call("driver/cue", ["pending": true, "autopilot": true, "action_id": action1, "navigation": open]))["prepared"] as? Bool, true)
+    XCTAssertEqual(result(call("driver/navigate", navBinding))["accepted"] as? Bool, true)
+    XCTAssertEqual(backend.navigated, ["dev.apexdeck.app launch"])
+  }
+
+  func testAppLaunchRefusesTheDriverSecuritySurfacesAndMixedFields() {
     call("driver/fence", ["open": false, "planning_generation": 1, "intent_revision": 1])
     for fields: [String: Any] in [
-      ["app_bundle": "dev.apexdeck.app"], ["app_bundle": "com.apple.keychainaccess"], ["app_bundle": "com.apple.Passwords"],
+      ["app_bundle": "dev.apexdeck.driver"], ["app_bundle": "dev.apexdeck.unified-computer-use"],
+      ["app_bundle": "com.apple.keychainaccess"], ["app_bundle": "com.apple.Passwords"],
       ["app_bundle": "com.apple.TextEdit", "url": "https://youtube.com/"], ["app_bundle": ""],
     ] {
       var f = fields; f["planning_generation"] = 1; f["intent_revision"] = 1
