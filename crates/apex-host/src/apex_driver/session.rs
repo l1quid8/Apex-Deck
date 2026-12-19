@@ -69,6 +69,9 @@ pub(super) struct Goal {
     pub handles: HashMap<String, String>,
     /// A direct typing command permits only one replacement in this field.
     pub field: Option<String>,
+    /// "…in the message box and press enter": the next step, in the person's own words. It runs as a
+    /// goal of its own once the field edit is verified, so the edit itself stays one checked replacement.
+    pub then: Option<String>,
 }
 
 impl Goal {
@@ -97,6 +100,9 @@ impl Goal {
                 if let Some(goal) = Self::typing(rest) {
                     return Some(goal);
                 }
+                if let Some(goal) = Self::spoken_field(rest) {
+                    return Some(goal);
+                }
                 // Not a "into <Field>" command. Without the word `into` it is plain typing at the
                 // cursor, which the model does with `type_text`; with it, a malformed field command.
                 if rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("into")) {
@@ -106,7 +112,7 @@ impl Goal {
                     // Quoted pieces become handles; the other words stay as the goal's own words.
                     let (clean, values) = super::protocol::extract_literals(command);
                     let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
-                    return Some(Self { text: clean, handles, field: None });
+                    return Some(Self { text: clean, handles, field: None, then: None });
                 }
                 // "type hello and press enter": the text ends where a follow-up step begins,
                 // and that step stays in the goal's own words for the model.
@@ -134,7 +140,7 @@ impl Goal {
                     return None;
                 }
                 let text = if after.is_empty() { "Type v1".to_string() } else { format!("Type v1, then {after}") };
-                return Some(Self { text, handles: HashMap::from([("v1".into(), value.into())]), field: None });
+                return Some(Self { text, handles: HashMap::from([("v1".into(), value.into())]), field: None, then: None });
             }
         }
         if wrapped.is_none() && !command.contains(['"', '“', '”']) {
@@ -147,7 +153,7 @@ impl Goal {
         }
         let (clean, values) = super::protocol::extract_literals(text);
         let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
-        Some(Self { text: clean, handles, field: None })
+        Some(Self { text: clean, handles, field: None, then: None })
     }
 
     /// Spoken search: "search for X", "search X", "look up X", "search <place> for X". Voice can't
@@ -251,7 +257,7 @@ impl Goal {
         if !after.is_empty() {
             goal_text = format!("{goal_text}, then {after}");
         }
-        Some(Some(Self { text: goal_text, handles: HashMap::from([("v1".into(), value.into())]), field: None }))
+        Some(Some(Self { text: goal_text, handles: HashMap::from([("v1".into(), value.into())]), field: None, then: None }))
     }
 
     fn typing(rest: &str) -> Option<Self> {
@@ -293,6 +299,81 @@ impl Goal {
             text: format!("Type v1 into {article}{field}{suffix}"),
             handles: HashMap::from([("v1".into(), value.into())]),
             field: Some(field),
+            then: None,
+        })
+    }
+
+    /// Voice has no quotes: "type hello world in the message box". Every word before the last box
+    /// phrase is the text. "into <name>" names any box; "in", "on" or "inside" needs "the <words>
+    /// box|field|bar|area|input", so an ordinary sentence ("meet me in the lobby") stays plain typing.
+    /// A next step after the box ("and press enter") becomes `then`. Quotes may only wrap the whole text.
+    fn spoken_field(rest: &str) -> Option<Self> {
+        const PLACES: [&str; 4] = [" into ", " in ", " on ", " inside "];
+        // The box's name ends where a next step starts: one of these, then one of `NEXT`.
+        const JOINERS: [&str; 7] = [", and then ", " and then ", ", then ", " then ", ", and ", " and ", ", "];
+        const NEXT: [&str; 7] = ["press", "hit", "send", "submit", "click", "tap", "search"];
+        let body = rest.trim_end();
+        let body = body.strip_suffix('.').unwrap_or(body).trim_end();
+        // ASCII lowercasing keeps byte lengths, so offsets found in `lower` are valid in `body`.
+        let lower = body.to_ascii_lowercase();
+        let mut places: Vec<(usize, &str)> = PLACES.iter()
+            .flat_map(|p| lower.match_indices(p).map(|(i, _)| (i, *p)))
+            .collect();
+        // The last box phrase wins, so "in" and "into" inside the text stay text.
+        places.sort_by(|a, b| b.0.cmp(&a.0));
+        places.into_iter().find_map(|(at, place)| {
+            let start = at + place.len();
+            let next = JOINERS.iter()
+                .flat_map(|j| lower[start..].match_indices(j).map(|(i, _)| (start + i, j.len())))
+                .filter(|&(i, len)| lower[i + len..].split_whitespace().next().is_some_and(|w| NEXT.contains(&w)))
+                .min_by_key(|&(i, len)| (i, std::cmp::Reverse(len)));
+            let (name, then) = match next {
+                Some((i, len)) => (&body[start..i], body[i + len..].trim()),
+                None => (&body[start..], ""),
+            };
+            Self::spoken_goal(body[..at].trim(), place.trim(), name, then)
+        })
+    }
+
+    fn spoken_goal(value: &str, place: &str, name: &str, then: &str) -> Option<Self> {
+        const DETERMINERS: [&str; 4] = ["the", "this", "that", "my"];
+        const BOXES: [&str; 6] = ["box", "field", "bar", "area", "input", "textbox"];
+        let quotes = ['"', '“', '”'];
+        let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('“').and_then(|v| v.strip_suffix('”')))
+            .unwrap_or(value);
+        // A field edit is one replacement of at most 512 UTF-16 units, like a quoted one.
+        if value.trim().is_empty() || value.encode_utf16().count() > 512
+            || value.contains(quotes) || name.contains(quotes) || then.contains(quotes) {
+            return None;
+        }
+        let mut words: Vec<&str> = name.split_whitespace().collect();
+        let suffix = match words.as_slice() {
+            [.., a, b] if then.is_empty() && a.eq_ignore_ascii_case("without") && b.eq_ignore_ascii_case("submitting") => {
+                words.truncate(words.len() - 2);
+                " without submitting"
+            }
+            _ => "",
+        };
+        let the = words.first().is_some_and(|w| DETERMINERS.iter().any(|d| w.eq_ignore_ascii_case(d)));
+        if the {
+            words.remove(0);
+        }
+        if words.is_empty() || words.iter().any(|w| !w.chars().all(char::is_alphabetic)
+            || w.eq_ignore_ascii_case("and") || w.eq_ignore_ascii_case("then")) {
+            return None;
+        }
+        // "in the message box": which box (at least one word), then a box word.
+        if place != "into" && !(the && words.len() >= 2 && words.last().is_some_and(|w| BOXES.iter().any(|b| w.eq_ignore_ascii_case(b)))) {
+            return None;
+        }
+        let field = super::protocol::plain_label(&words.join(" "))?;
+        let article = if the { "the " } else { "" };
+        Some(Self {
+            text: format!("Type v1 into {article}{field}{suffix}"),
+            handles: HashMap::from([("v1".into(), value.into())]),
+            field: Some(field),
+            then: (!then.is_empty()).then(|| then.to_string()),
         })
     }
 }
@@ -488,8 +569,8 @@ mod tests {
         assert_eq!(goal.handles["v1"], "Café");
         assert_eq!(goal.field.as_deref(), Some("Note"));
         for bad in [
-            "Type two words into Note", "Type this into", "Type this into Note and submit",
-            "Type this into “Note”", "Type this\ninto Note", "Type this\tinto Note",
+            "Type this into", "Type this into “Note”", "Type this\ninto Note", "Type this\tinto Note",
+            "type hello into Note2", "Type “two” words into Note",
         ] {
             assert!(Goal::parse(bad).is_none(), "{bad}");
         }
@@ -533,8 +614,73 @@ mod tests {
         assert_eq!(quoted.field, None);
         // The field shortcut is unchanged, and a malformed one is still refused.
         assert_eq!(Goal::parse("Type hello into Note").unwrap().field.as_deref(), Some("Note"));
-        assert!(Goal::parse("Type two words into Note").is_none());
+        assert!(Goal::parse("Type this into “Note”").is_none());
         assert!(Goal::parse(&format!("type {}", "a".repeat(4001))).is_none());
+    }
+
+    fn typed(said: &str) -> (String, String, Option<String>) {
+        let goal = Goal::parse(said).unwrap_or_else(|| panic!("no goal: {said}"));
+        assert_eq!(goal.handles.len(), 1, "{said}");
+        (goal.text, goal.handles["v1"].clone(), goal.field)
+    }
+
+    #[test]
+    fn spoken_typing_names_the_box_with_in_on_or_into() {
+        // Voice has no quotes. "type hello in the message box" typed that whole sentence at the cursor,
+        // and more than one word before "into" was refused.
+        for (said, value, text, field) in [
+            ("type hello in the message box", "hello", "Type v1 into the message box", "message box"),
+            ("Type Hello World in the message box.", "Hello World", "Type v1 into the message box", "message box"),
+            ("type hello world into the message box", "hello world", "Type v1 into the message box", "message box"),
+            ("type lofi beats on the search bar", "lofi beats", "Type v1 into the search bar", "search bar"),
+            ("type lofi beats inside this search field", "lofi beats", "Type v1 into the search field", "search field"),
+            ("Type two words into Note", "two words", "Type v1 into Note", "Note"),
+            ("type see you at noon, Sam! into First Name without submitting", "see you at noon, Sam!",
+             "Type v1 into First Name without submitting", "First Name"),
+            ("type hello in the message box without submitting", "hello",
+             "Type v1 into the message box without submitting", "message box"),
+            // The last box phrase wins, so "in" and "into" inside the text stay text.
+            ("type I'm into jazz in the message box", "I'm into jazz", "Type v1 into the message box", "message box"),
+            ("type meet me in the lobby into the comment box", "meet me in the lobby", "Type v1 into the comment box", "comment box"),
+            ("type 日本語 in the message box", "日本語", "Type v1 into the message box", "message box"),
+        ] {
+            assert_eq!(typed(said), (text.into(), value.into(), Some(field.into())), "{said}");
+        }
+    }
+
+    #[test]
+    fn in_or_on_without_a_named_box_is_still_plain_typing() {
+        // Only "in/on the <words> box|field|bar|area|input" names a box: ordinary sentences keep their words.
+        for said in [
+            "type I'm in the car", "type meet me in the lobby", "type put it in the box", "type it's on the table",
+            "type hello in message box", "type see you in the morning", "type in the box",
+        ] {
+            assert_eq!(typed(said), ("Type v1".into(), said[5..].into(), None), "{said}");
+        }
+        assert_eq!(typed("type I'm in the mood and press enter"),
+                   ("Type v1, then press enter".into(), "I'm in the mood".into(), None));
+    }
+
+    #[test]
+    fn a_next_step_after_the_box_runs_once_the_box_is_filled() {
+        // Typing the whole sentence and then pressing Return would have sent it.
+        for (said, value, text, field, then) in [
+            ("type hello in the message box and press enter", "hello", "Type v1 into the message box", "message box", "press enter"),
+            ("type hello world in the message box and send it.", "hello world", "Type v1 into the message box", "message box", "send it"),
+            ("type jazz into the search bar then press return", "jazz", "Type v1 into the search bar", "search bar", "press return"),
+            ("Type this into Note and submit", "this", "Type v1 into Note", "Note", "submit"),
+            ("Type “two words” into Note and submit", "two words", "Type v1 into Note", "Note", "submit"),
+            ("type hi, there into the message box, and then press enter", "hi, there", "Type v1 into the message box",
+             "message box", "press enter"),
+        ] {
+            assert_eq!(typed(said), (text.into(), value.into(), Some(field.into())), "{said}");
+            assert_eq!(Goal::parse(said).unwrap().then.as_deref(), Some(then), "{said}");
+        }
+        assert_eq!(Goal::parse("type hello in the message box").unwrap().then, None);
+        // A following clause that isn't a next step doesn't end the box's name.
+        assert!(Goal::parse("type hello into the box and the bar").is_none());
+        // A field edit is one line of at most 512 UTF-16 units.
+        assert!(Goal::parse(&format!("type {} into the message box", "a ".repeat(300))).is_none());
     }
 
     #[test]

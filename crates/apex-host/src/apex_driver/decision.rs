@@ -29,7 +29,7 @@ pub(super) use apex_adapters::live_decision::{
 };
 pub(super) use apex_adapters::live_qualify::{load_records, QualRecord};
 pub(super) use apex_core::computer_live::{
-    profile_id, AskReason, Direction, Observation, Proposal, Receipt, ReceiptStatus, StopReason, Target, Verb,
+    profile_id, AskReason, Direction, Element, Observation, Proposal, Receipt, ReceiptStatus, StopReason, Target, Verb,
     Withheld,
 };
 pub(crate) use super::capabilities::Capabilities;
@@ -348,6 +348,103 @@ fn disabled_sentence(name: Option<String>, what: &str) -> String {
     }
 }
 
+fn is_text_box(e: &Element) -> bool {
+    matches!(e.role.as_str(), "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox")
+}
+
+/// A box's name as the model may be given it in the goal: one short line with no quotes.
+fn goal_label(label: &str) -> Option<&str> {
+    let label = label.trim();
+    let usable = !label.is_empty() && label.chars().count() <= 60
+        && !label.chars().any(|c| c.is_control() || matches!(c, '"' | '“' | '”' | '`' | '\u{2028}' | '\u{2029}'));
+    usable.then_some(label)
+}
+
+fn name_words(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// The text boxes a spoken name means, in the first of these that finds any: the exact name (as
+/// before); the name without its box words ("search box" is "Search"); the boxes whose names hold the
+/// most of those words ("message box" is "Message the room"). More than one is a question, never a guess.
+/// Only boxes whose names can be put in the goal count beyond the exact name: the model matches a box
+/// only by its exact name, so it is told that name.
+fn named_fields<'a>(elements: &'a [Element], name: &str) -> Vec<&'a Element> {
+    const BOX_WORDS: [&str; 11] = ["the", "this", "that", "my", "box", "field", "bar", "area", "input", "text", "textbox"];
+    let exact: Vec<&Element> = elements.iter()
+        .filter(|e| is_text_box(e) && e.label.trim().eq_ignore_ascii_case(name.trim()))
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let boxes: Vec<&Element> = elements.iter().filter(|e| is_text_box(e) && goal_label(&e.label).is_some()).collect();
+    let wanted: Vec<String> = name_words(name).into_iter().filter(|w| !BOX_WORDS.contains(&w.as_str())).collect();
+    if wanted.is_empty() {
+        // "the text box": the window's only box, when it has just one.
+        return boxes;
+    }
+    // A plural matches its singular: "messages field", "Comment".
+    let same = |a: &str, b: &str| a == b || a.strip_suffix('s') == Some(b) || b.strip_suffix('s') == Some(a);
+    let hits = |e: &Element| {
+        let have = name_words(&e.label);
+        wanted.iter().filter(|w| have.iter().any(|h| same(h, w))).count()
+    };
+    let named: Vec<&Element> = boxes.iter().copied()
+        .filter(|e| name_words(&e.label).len() == wanted.len() && hits(e) == wanted.len())
+        .collect();
+    if !named.is_empty() {
+        return named;
+    }
+    let best = boxes.iter().map(|e| hits(e)).max().unwrap_or(0);
+    if best == 0 {
+        return vec![];
+    }
+    boxes.into_iter().filter(|e| hits(e) == best).collect()
+}
+
+/// Box names the app can show (`plain_label`), each once, after `head`, within the 160 characters it shows.
+fn box_list(boxes: &[&Element], head: &str, tail: &str) -> (String, usize) {
+    let mut names: Vec<String> = Vec::new();
+    for e in boxes {
+        if let Some(label) = plain_label(&e.label) {
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(&label)) {
+                names.push(label);
+            }
+        }
+    }
+    let mut sentence = head.to_string();
+    let mut listed = 0;
+    for name in names {
+        let piece = if listed == 0 { name } else { format!(", {name}") };
+        if sentence.chars().count() + piece.chars().count() + tail.chars().count() > 160 {
+            break;
+        }
+        sentence.push_str(&piece);
+        listed += 1;
+    }
+    sentence.push_str(tail);
+    (sentence, listed)
+}
+
+/// "I couldn't find “chat box”. Boxes I can see: Message the room, Search threads"
+fn missing_field_sentence(elements: &[Element], name: &str) -> String {
+    let boxes: Vec<&Element> = elements.iter().filter(|e| is_text_box(e)).collect();
+    if boxes.is_empty() {
+        return "I couldn't find a box to type into here".into();
+    }
+    match box_list(&boxes, &format!("I couldn't find “{name}”. Boxes I can see: "), "") {
+        (sentence, 1..) => sentence,
+        _ => format!("I couldn't find “{name}” here"),
+    }
+}
+
+fn ambiguous_field_sentence(found: &[&Element], name: &str) -> String {
+    match box_list(found, &format!("More than one box fits “{name}”: "), ". Say its full name") {
+        (sentence, 2..) => sentence,
+        _ => "I found more than one field with that name".into(),
+    }
+}
+
 fn rpc_code(error: &RpcError) -> String {
     match error {
         RpcError::Timeout => "timeout".into(),
@@ -492,7 +589,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let Some((config, level)) = resolved else {
             return run.end(gen, "warn", "no_profile", "Choose a qualified model first");
         };
-        let Some(Goal { text: goal_text, handles, field }) = goal else {
+        let Some(Goal { text: goal_text, handles, field, then }) = goal else {
             return run.end(gen, "steer", "no_goal", "Try Type “your text” into Field Name");
         };
 
@@ -524,23 +621,28 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
 
         // Bind the direct command to one text control, never a nearby label or a
         // second field. The helper revalidates the same ref after approval.
-        let direct_target = if let Some(name) = &field {
-            let mut matches = observation.elements.iter().filter(|e| {
-                matches!(e.role.as_str(), "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox")
-                    && e.label.trim().eq_ignore_ascii_case(name)
-            });
-            let Some(element) = matches.next() else {
-                return run.end(gen, "steer", "field_not_found", "I couldn't find that field — use its exact name");
+        let (direct_target, goal_text) = if let Some(name) = &field {
+            let found = named_fields(&observation.elements, name);
+            let element = match found.as_slice() {
+                [] => return run.end(gen, "steer", "field_not_found", &missing_field_sentence(&observation.elements, name)),
+                [one] => *one,
+                several => return run.end(gen, "steer", "field_ambiguous", &ambiguous_field_sentence(several, name)),
             };
-            if matches.next().is_some() {
-                return run.end(gen, "steer", "field_ambiguous", "I found more than one field with that name");
-            }
             if !element.enabled {
                 return run.end(gen, "steer", "field_disabled", &disabled_sentence(plain_label(&element.label), "type into"));
             }
-            Some(&element.element_ref)
+            // The model matches a field only by its exact name, so a box found by its words ("the
+            // message box") is named to it as it is on screen ("Message the room").
+            let goal_text = match goal_label(&element.label) {
+                Some(label) if !label.eq_ignore_ascii_case(name.trim()) => {
+                    let rest = if goal_text.ends_with(" without submitting") { " without submitting" } else { "" };
+                    format!("Type v1 into {label}{rest}")
+                }
+                _ => goal_text,
+            };
+            (Some(&element.element_ref), goal_text)
         } else {
-            None
+            (None, goal_text)
         };
 
         let asked = std::time::Instant::now();
@@ -724,8 +826,23 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         match receipt.status {
             // A single-field command is complete. Don't send the edited field
             // back to the provider or let it propose a follow-up submit.
-            ReceiptStatus::Verified if field.is_some() && receipt.effects == 1 =>
-                return run.end(gen, "status", "typed", "Typed without submitting"),
+            ReceiptStatus::Verified if field.is_some() && receipt.effects == 1 => {
+                // "…and press enter": the next step is a goal of its own, in the person's words,
+                // planned from a fresh look at the window.
+                let Some(next) = then.as_deref().and_then(Goal::parse) else {
+                    return run.end(gen, "status", "typed", "Typed without submitting");
+                };
+                run.deps.activity.log("typed_then", json!({}));
+                {
+                    let mut core = run.core.lock().unwrap();
+                    if core.planning_generation != gen {
+                        return None;
+                    }
+                    core.goal = Some(next);
+                }
+                last_receipt = Some(receipt);
+                continue;
+            }
             ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if field.is_some() =>
                 return run.end(gen, "warn", "edit_unverified", "I couldn't verify the edit — check the field"),
             ReceiptStatus::Verified | ReceiptStatus::NotChecked => {}
@@ -1228,6 +1345,66 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn el(r: &str, role: &str, label: &str) -> Element {
+        Element { element_ref: r.into(), role: role.into(), label: label.into(), enabled: true, frame: [0, 0, 1, 1],
+                  value: None, actions: vec![] }
+    }
+    fn refs(elements: &[Element], name: &str) -> Vec<String> {
+        named_fields(elements, name).iter().map(|e| e.element_ref.clone()).collect()
+    }
+
+    #[test]
+    fn a_spoken_box_name_finds_the_one_box_it_means() {
+        // Deck's message box is called "Message the room": "the message box" failed with "use its exact name".
+        let deck = [el("e1", "AXButton", "Send"), el("e2", "AXTextArea", "Message the room"),
+                    el("e3", "AXTextField", "Search threads")];
+        assert_eq!(refs(&deck, "message box"), ["e2"]);
+        assert_eq!(refs(&deck, "Message the room"), ["e2"], "the exact name still works");
+        assert_eq!(refs(&deck, "messages field"), ["e2"]);
+        assert_eq!(refs(&deck, "chat message box"), ["e2"], "the one box with the most of the words");
+        assert_eq!(refs(&deck, "search bar"), ["e3"]);
+        assert!(refs(&deck, "chat box").is_empty(), "no word in common is no box");
+        // YouTube in Brave: the page's own "Search" before the browser's address bar.
+        let brave = [el("e1", "AXTextField", "Address and search bar"), el("e2", "AXComboBox", "Search")];
+        assert_eq!(refs(&brave, "search box"), ["e2"]);
+        assert_eq!(refs(&brave, "search bar"), ["e2"]);
+        assert_eq!(refs(&brave, "address bar"), ["e1"]);
+        // Two boxes that fit equally well both come back, so the caller asks instead of guessing.
+        let form = [el("e1", "AXTextField", "Email"), el("e2", "AXTextField", "Confirm email"),
+                    el("e3", "AXTextField", "Name"), el("e4", "AXTextField", "Recipient email")];
+        assert_eq!(refs(&form, "email field"), ["e1"]);
+        assert_eq!(refs(&form, "confirm box"), ["e2"]);
+        assert_eq!(refs(&form, "recipient name box"), ["e3", "e4"]);
+        assert_eq!(refs(&form, "text box").len(), 4);
+        // "the text box" is the window's only box, when it has one. A box with no name can't be named
+        // to the model, which matches a box only by its exact name.
+        assert_eq!(refs(&[el("e1", "AXButton", "OK"), el("e2", "AXTextField", "Notes")], "text box"), ["e2"]);
+        assert!(refs(&[el("e1", "AXButton", "OK"), el("e2", "AXTextField", "")], "text box").is_empty());
+        assert!(refs(&[el("e2", "AXTextField", "Say “hi” message")], "message box").is_empty());
+        // Only boxes count: never a button or visible words with the same name.
+        assert!(refs(&[el("e1", "AXStaticText", "Message"), el("e2", "AXButton", "Message")], "message box").is_empty());
+    }
+
+    #[test]
+    fn a_missing_or_doubled_box_names_the_boxes_in_one_short_sentence() {
+        let deck = [el("e1", "AXButton", "Send"), el("e2", "AXTextArea", "Message the room"),
+                    el("e3", "AXTextField", "Search threads"), el("e4", "AXTextField", "Draft 2")];
+        assert_eq!(missing_field_sentence(&deck, "chat box"),
+                   "I couldn't find “chat box”. Boxes I can see: Message the room, Search threads");
+        assert_eq!(missing_field_sentence(&[el("e1", "AXButton", "Send")], "chat box"),
+                   "I couldn't find a box to type into here");
+        let long = "Abcdefghij klmnopqrs tuvwxyzabc defghijkl";
+        let many: Vec<_> = (0..6).map(|i| el(&format!("e{i}"), "AXTextField", &long[..40 - i])).collect();
+        let sentence = missing_field_sentence(&many, "chat box");
+        assert!(sentence.chars().count() <= 160 && sentence.starts_with("I couldn't find “chat box”. Boxes I can see: "), "{sentence}");
+        let form = [el("e3", "AXTextField", "Name"), el("e4", "AXTextField", "Recipient email")];
+        assert_eq!(ambiguous_field_sentence(&form.iter().collect::<Vec<_>>(), "recipient name box"),
+                   "More than one box fits “recipient name box”: Name, Recipient email. Say its full name");
+        let twins = [el("e1", "AXTextField", "Note"), el("e2", "AXTextField", "Note")];
+        assert_eq!(ambiguous_field_sentence(&twins.iter().collect::<Vec<_>>(), "Note"),
+                   "I found more than one field with that name");
+    }
 
     #[test]
     fn a_page_shows_exactly_the_site_asked_for_and_never_while_loading() {

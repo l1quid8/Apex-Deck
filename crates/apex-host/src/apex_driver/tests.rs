@@ -1199,13 +1199,85 @@ mod live {
             });
             let d = decider(click_then_finish, false);
             let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
-            let command = if mode == "unclear" { "Type two words into Note" } else { "Type Sample into Note" };
+            let command = if mode == "unclear" { "Type this into “Note”" } else { "Type Sample into Note" };
             goal(&mut r.app, command).await;
             let reply = r.app.until(|v| is_confirm(v) || v["event"] == "shelf").await;
             assert_eq!(reply.last().unwrap()["message"]["kind"], "steer", "{mode}: {reply:?}");
             assert_eq!(d.calls.load(Ordering::SeqCst), 0);
             assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
         }
+    }
+
+    #[tokio::test]
+    async fn spoken_typing_finds_a_box_by_its_words_and_types_only_the_text() {
+        // Deck's message box is "Message the room": "type hello world in the message box" typed the
+        // whole sentence at the cursor, and "into the message box" was refused for not using that name.
+        let reply = Arc::new(|method: &str, p: &serde_json::Value| {
+            let mut response = default_reply(method, p)?;
+            if method == "driver/observe" {
+                response["elements"][1]["role"] = json!("AXTextArea");
+                response["elements"][1]["label"] = json!("Message the room");
+            }
+            Some(response)
+        });
+        let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+        let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+        goal(&mut r.app, "type hello world in the message box").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        // The model matches a box only by its exact name, so it is told the name on screen.
+        assert_eq!(d.goals.lock().unwrap()[0], "Type v1 into Message the room");
+        assert_eq!(confirm["message"]["spans"][0]["text"], "Type into “Message the room”?");
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        let seen = r.app.goal_over().await;
+        assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "Typed without submitting");
+        let log = r.log.lock().unwrap();
+        let act = &log.iter().find(|(m, _)| m == "driver/act").unwrap().1;
+        assert_eq!(act["value"], "hello world");
+        assert_eq!(act["proposal"], json!({"verb":"replace_field","view":1,"ref":"e2","value":"v1"}));
+    }
+
+    #[tokio::test]
+    async fn a_next_step_runs_as_its_own_goal_after_the_box_is_filled() {
+        // "…and press enter" used to type "hello in the message box" and then send that.
+        let reply = Arc::new(|method: &str, p: &serde_json::Value| {
+            let mut response = default_reply(method, p)?;
+            if method == "driver/observe" {
+                response["elements"][1]["role"] = json!("AXTextArea");
+                response["elements"][1]["label"] = json!("Message the room");
+            }
+            Some(response)
+        });
+        let d = decider(|n, r| {
+            let v = view_of(r);
+            Ok(match n { 0 => replace_field(v, "e2", "v1"), 1 => press_key(v, "return"), _ => finish(v) })
+        }, false);
+        let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+        goal(&mut r.app, "type hello in the message box and press enter").await;
+        for _ in 0..2 {
+            let confirm = r.app.until(is_confirm).await.pop().unwrap();
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        }
+        let seen = r.app.goal_over().await;
+        assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "All done", "{seen:?}");
+        assert_eq!(*d.goals.lock().unwrap(), ["Type v1 into Message the room", "press enter", "press enter"]);
+        let log = r.log.lock().unwrap();
+        let acts: Vec<_> = log.iter().filter(|(m, _)| m == "driver/act").map(|(_, p)| p.clone()).collect();
+        assert_eq!(acts.len(), 2);
+        assert_eq!(acts[0]["value"], "hello");
+        assert_eq!(acts[1]["proposal"]["verb"], "press_key");
+    }
+
+    #[tokio::test]
+    async fn a_box_that_isnt_there_is_named_before_any_model_call() {
+        let d = decider(click_then_finish, false);
+        let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "type hello in the chat box").await;
+        let reply = r.app.until(|v| is_confirm(v) || v["event"] == "shelf").await;
+        let last = reply.last().unwrap();
+        assert_eq!(last["message"]["kind"], "steer", "{reply:?}");
+        assert_eq!(last["message"]["spans"][0]["text"], "I couldn't find “chat box”. Boxes I can see: Note");
+        assert_eq!(d.calls.load(Ordering::SeqCst), 0);
+        assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
     }
 
     #[tokio::test]
