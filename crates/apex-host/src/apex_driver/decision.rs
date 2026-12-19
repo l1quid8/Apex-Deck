@@ -97,6 +97,11 @@ fn type_preview(v: &str) -> String {
 }
 
 /// `cmd+shift+n` → `⌘⇧N`; `return` → `Return`. Input already passed `is_key_combo`.
+#[cfg(test)]
+pub(super) fn key_label_for_test(keys: &str) -> String {
+    key_label(keys)
+}
+
 fn key_label(keys: &str) -> String {
     let mut out = String::new();
     for part in keys.split('+') {
@@ -338,6 +343,12 @@ impl Run {
                 return None;
             }
             core.goal = None;
+            // An edit's pending Return ends with the request (declined, expired, refused or finished): the helper
+            // stops listening for it, so moving the mouse afterwards is not a takeover (review of e3d9064b).
+            if matches!(core.submit, Submit::Armed(..)) {
+                core.submit = Submit::Spent;
+                let _ = self.rpc.fence_start(false, gen, core.intent_revision, None);
+            }
         }
         self.deps.activity.log("goal_end", json!({"kind":kind,"code":why}));
         // `ready` first: the app clears the shelf on `ready`, so the final sentence must land after it.
@@ -433,9 +444,21 @@ pub(super) fn submit_key(then: &str) -> bool {
     matches!(words.as_slice(), ["press" | "hit" | "tap" | "push", "enter" | "return"] | ["enter" | "return"] | ["send" | "submit"])
 }
 
-/// A key the model proposes that would submit the box: Return or Enter, with or without modifiers.
-fn submits(keys: &str) -> bool {
-    matches!(keys.rsplit('+').next(), Some("return" | "enter" | "kp_enter" | "keypad_enter"))
+/// A key the model proposes that would submit the box: Return or Enter, with or without modifiers. Returns the
+/// exact combo the Host's one-use Return sends, modifiers kept and Enter spelled as Return (review of e3d9064b:
+/// Shift+Return, a new line in many chats, went out as a plain Return that sends).
+fn submits(keys: &str) -> Option<String> {
+    let (mods, key) = match keys.rsplit_once('+') {
+        Some((mods, key)) => (Some(mods), key),
+        None => (None, keys),
+    };
+    matches!(key, "return" | "enter" | "kp_enter" | "keypad_enter")
+        .then(|| mods.map_or_else(|| "return".to_string(), |m| format!("{m}+return")))
+}
+
+/// A combo the Host may send `into` a field: Return, with or without modifiers.
+fn is_return(keys: &str) -> bool {
+    keys.rsplit('+').next() == Some("return")
 }
 
 /// The box still shows what was typed into it (as the helper cleans a shown value: trimmed, at most 120
@@ -886,8 +909,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 // After a named edit in this goal, the model never sends Return or Enter itself: it goes through the
                 // Host's one-use `submit` into that box, and once tried never again, Continue included (review of
                 // 69b7809d: "…and press enter please" reached the model, which sent a bare Return twice).
-                if submits(keys) && run.core.lock().unwrap().submit != Submit::None {
-                    return submit(run, gen).await;
+                if let Some(combo) = submits(keys).filter(|_| run.core.lock().unwrap().submit != Submit::None) {
+                    return submit(run, gen, &combo).await;
                 }
                 let label = key_label(keys);
                 (format!("Pressing {label}"), format!("Press {label}?"), None)
@@ -929,7 +952,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
 
         let at_act = at_of(&proposal.verb).is_some();
-        let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref(), None).await?;
+        // Only an edit the request goes on from arms the helper's one Return into it; with nothing after it, the
+        // edit is the end of the request and leaves nothing pending (review of e3d9064b).
+        let arm = bound_field.is_some() && then.is_some();
+        let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref(), None, arm).await?;
         acted = true;
         match receipt.status {
             // The helper re-checked the pixels at the spot right before pressing and they had
@@ -944,7 +970,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             // back to the provider or let it propose a follow-up submit.
             ReceiptStatus::Verified if field.is_some() && receipt.effects == 1 => {
                 // From here until a new goal, Return goes only through `submit`, once, into this box.
-                if let Some((label, role)) = bound_field.take() {
+                if let Some((label, role)) = bound_field.take().filter(|_| then.is_some()) {
                     let mut core = run.core.lock().unwrap();
                     if core.planning_generation != gen {
                         return None;
@@ -953,7 +979,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 }
                 // "…and press enter": sent by the Host, never planned.
                 if then.as_deref().is_some_and(submit_key) {
-                    return submit(run, gen).await;
+                    return submit(run, gen, "return").await;
                 }
                 // Anything else is a goal of its own, in the person's words, planned from a fresh look.
                 let Some(next) = then.as_deref().and_then(Goal::parse) else {
@@ -990,7 +1016,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
 /// cleared it before the edit), so Continue after an uncertain Return never sends a second one. A fresh look must
 /// still show exactly one enabled box with the same name and role; the helper then sends Return only while that
 /// box holds keyboard focus, unprotected, with its app in front. No model is asked.
-async fn submit(run: &Run, gen: u64) -> Option<()> {
+async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
     let (view, field) = {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen {
@@ -1031,13 +1057,15 @@ async fn submit(run: &Run, gen: u64) -> Option<()> {
     if !run.core.lock().unwrap().budget_left_for((run.deps.caps)().autopilot) {
         return run.end(gen, "status", "budget_limit", "That's my limit for this session");
     }
+    let key = key_label(keys);
     let ask = match plain_label(&field.0) {
-        Some(l) => format!("Press Return in “{l}”?"),
-        None => "Press Return in this field?".into(),
+        Some(l) => format!("Press {key} in “{l}”?"),
+        None => format!("Press {key} in this field?"),
     };
     run.deps.activity.log("submit", json!({}));
-    let proposal = Proposal { view, verb: Verb::PressKey { keys: "return".into() }, note: None };
-    let receipt = confirm_and_act(run, gen, view, &proposal, "Pressing Return", &ask, None, Some(&target)).await?;
+    let proposal = Proposal { view, verb: Verb::PressKey { keys: keys.into() }, note: None };
+    let doing = format!("Pressing {key}");
+    let receipt = confirm_and_act(run, gen, view, &proposal, &doing, &ask, None, Some(&target), false).await?;
     match receipt.status {
         ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange =>
             run.end(gen, "status", "submitted", "Typed and pressed Return"),
@@ -1448,11 +1476,15 @@ async fn confirm_and_act(
     ask: &str,
     value: Option<&str>,
     submit_into: Option<&str>,
+    arm: bool,
 ) -> Option<Receipt> {
     let wire = act_json(proposal)?;
     // Only the Host's own Return names a field (`into`, outside the model's proposal grammar): the helper sends it
     // only while that field holds focus.
-    if submit_into.is_some() && !matches!(&proposal.verb, Verb::PressKey { keys } if keys == "return") {
+    if submit_into.is_some() && !matches!(&proposal.verb, Verb::PressKey { keys } if is_return(keys)) {
+        return None;
+    }
+    if arm && !matches!(&proposal.verb, Verb::ReplaceField { .. }) {
         return None;
     }
     let (action_id, autopilot) = confirm_action(run, gen, ask, None, submit_into.is_some()).await?;
@@ -1485,7 +1517,7 @@ async fn confirm_and_act(
         "planning_generation":gen,"intent_revision":rev,"view":view,"action_id":action_id});
     let verb = verb_name(&proposal.verb);
     run.deps.activity.log("act_sent", json!({"verb":verb}));
-    let result = run.rpc.act(binding, wire, value, submit_into).await;
+    let result = run.rpc.act(binding, wire, value, submit_into, arm).await;
     let receipt = match &result {
         Ok(v) => serde_json::from_value::<Receipt>(v.clone())
             .ok()

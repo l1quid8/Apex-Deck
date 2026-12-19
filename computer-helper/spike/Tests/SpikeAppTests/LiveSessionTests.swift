@@ -125,11 +125,12 @@ final class LiveSessionTests: XCTestCase {
   }
   var autoApprove = true
   private func act(_ proposal: [String: Any], value: String? = nil, gen: Int = 1, intent: Int = 1, view: Int = 1, id: String? = nil,
-    into: String? = nil) -> [String: Any] {
+    into: String? = nil, arm: Bool = false) -> [String: Any] {
     if autoApprove, ["click", "scroll", "replace_field", "type_text", "press_key"].contains(proposal["verb"] as? String) { approve(id ?? action1) }
     var p: [String: Any] = ["binding": binding(gen: gen, intent: intent, view: view, id: id), "proposal": proposal]
     if let value { p["value"] = value }
     if let into { p["into"] = into }
+    if arm { p["arm"] = true }
     return result(call("driver/act", p))
   }
   private let click: [String: Any] = ["verb": "click", "view": 1, "ref": "e1"]
@@ -758,10 +759,56 @@ final class LiveSessionTests: XCTestCase {
   let action4 = String(repeating: "4", count: 32)
   let action5 = String(repeating: "5", count: 32)
   private let enter: [String: Any] = ["verb": "press_key", "view": 1, "keys": "return"]
-  /// A verified replace_field of e2 at view 1, which arms one Host Return.
-  private func edit(id: String) {
+  /// A verified replace_field of e2 at view 1 the Host asked to arm (the request goes on after it): one Return.
+  private func edit(id: String, arm: Bool = true) {
     let replace: [String: Any] = ["verb": "replace_field", "view": 1, "ref": "e2", "value": "v1"]
-    XCTAssertEqual(act(replace, value: "hello", id: id)["status"] as? String, "verified")
+    XCTAssertEqual(act(replace, value: "hello", id: id, arm: arm)["status"] as? String, "verified")
+  }
+
+  // Review of e3d9064b (Asstra): an edit that ended its request still armed a Return, so moving the mouse afterwards
+  // put the idle session on hold; a modified Return could only go as a plain one.
+
+  func testAnEditTheHostDidNotArmLeavesNoReturnAndNoTakeover() {
+    ready(); edit(id: action2, arm: false)
+    live.human(LiveHumanEvent(kind: .pointerMove, location: CGPoint(x: 900, y: 900)))
+    drain()
+    sink.lock(); let tookOver = sent.contains { ($0["method"] as? String) == "driver/takeover" }; sink.unlock()
+    XCTAssertFalse(tookOver)
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(enter, id: action3, into: "e2")["detail"] as? String, "submit_unarmed")
+  }
+
+  func testTheHostsDisarmAtTheEndOfARequestEndsTheListening() {
+    ready(); edit(id: action2)
+    call("driver/fence", ["open": false, "planning_generation": 1, "intent_revision": 1])
+    live.human(LiveHumanEvent(kind: .pointerMove, location: CGPoint(x: 900, y: 900)))
+    drain()
+    sink.lock(); let tookOver = sent.contains { ($0["method"] as? String) == "driver/takeover" }; sink.unlock()
+    XCTAssertFalse(tookOver)
+  }
+
+  func testArmIsABoolOnAnEditOnly() {
+    ready()
+    var p: [String: Any] = ["binding": binding(id: action2), "proposal": click, "arm": true]
+    approve(action2)
+    XCTAssertEqual(result(call("driver/act", p))["detail"] as? String, "bad_proposal")
+    p = ["binding": binding(id: action2), "proposal": ["verb": "replace_field", "view": 1, "ref": "e2", "value": "v1"],
+      "value": "hello", "arm": 1]
+    XCTAssertEqual(result(call("driver/act", p))["detail"] as? String, "bad_proposal")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testAModifiedReturnGoesIntoTheFieldExactlyAsApproved() {
+    for keys in ["shift+return", "cmd+return", "option+return", "ctrl+return"] {
+      setUp()
+      ready(); edit(id: action2)
+      call("driver/fence", ["open": true, "planning_generation": 1])
+      XCTAssertEqual(act(["verb": "press_key", "view": 1, "keys": keys], id: action3, into: "e2")["status"] as? String, "verified", keys)
+      XCTAssertEqual(backend.delivered.last, .pressKeyIn(ref: "e2", keys: keys), keys)
+    }
+    setUp(); ready(); edit(id: action2)
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(["verb": "press_key", "view": 1, "keys": "shift+tab"], id: action3, into: "e2")["detail"] as? String, "bad_proposal")
   }
 
   func testTheEditsReturnGoesOnceEvenWhenItFailsOrIsUncertain() {
@@ -833,7 +880,7 @@ final class LiveSessionTests: XCTestCase {
     call("driver/fence", ["open": true, "planning_generation": 1])
     do {
       let replace: [String: Any] = ["verb": "replace_field", "view": 2, "ref": "e2", "value": "v1"]
-      XCTAssertEqual(act(replace, value: "hi", view: 2, id: action4)["status"] as? String, "verified")
+      XCTAssertEqual(act(replace, value: "hi", view: 2, id: action4, arm: true)["status"] as? String, "verified")
     }
     call("driver/fence", ["open": false, "planning_generation": 1])
     call("driver/fence", ["open": true, "planning_generation": 1])

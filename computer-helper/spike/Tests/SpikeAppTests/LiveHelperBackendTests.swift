@@ -368,6 +368,38 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertFalse(LiveHelperBackend.sameEdit(edit, field: 11, windowID: 8, same: ==))
   }
 
+  /// Review of e3d9064b: during a 0.5 s focus wait the draft could change and focus come back, and a focused child of
+  /// the field could take the Return. Now the edited element itself must hold focus at once, and the text is read
+  /// last, after focus, right before the key's own final check.
+  func testTheEditsReturnNeedsExactFocusNowAndTheTextReadLast() {
+    let edit = LiveHelperBackend.SubmitRecord(field: 11, windowID: 7, text: "hello")
+    var value: String? = "hello", focused: Int? = 11, front = true, secure = false, stop = false
+    var order: [String] = [], went = 0
+    func attempt() -> String? {
+      order = []
+      do {
+        try LiveHelperBackend.returnMayGo(edit, value: { order.append("value"); return value },
+          stillOpen: { if stop { throw LiveNotDelivered(code: "stopped") } },
+          focused: { order.append("focus"); return focused }, frontmost: { front },
+          go: { went += 1 }, same: ==, protected: { _ in secure })
+        return nil
+      } catch let e as LiveNotDelivered { return e.code } catch { return "other" }
+    }
+    XCTAssertNil(attempt()); XCTAssertEqual(went, 1); XCTAssertEqual(order, ["focus", "value"])
+    focused = nil; XCTAssertEqual(attempt(), "field_focus_changed")  // no waiting for it to come back
+    focused = 12; XCTAssertEqual(attempt(), "field_focus_changed")   // a child or another control
+    focused = 11; value = "other draft"; XCTAssertEqual(attempt(), "field_value_changed")
+    value = "hello "; XCTAssertEqual(attempt(), "field_value_changed")
+    value = nil; XCTAssertEqual(attempt(), "field_value_changed")
+    value = "hello"; secure = true; XCTAssertEqual(attempt(), "field_focus_changed")
+    secure = false; front = false; XCTAssertEqual(attempt(), "field_focus_changed")
+    front = true; stop = true; XCTAssertEqual(attempt(), "stopped")
+    XCTAssertEqual(went, 1)
+    // Exact UTF-16: a precomposed é is not the same text as e + combining accent.
+    XCTAssertFalse(LiveHelperBackend.stillTyped("caf\u{E9}", "cafe\u{301}"))
+    XCTAssertTrue(LiveHelperBackend.stillTyped("caf\u{E9}", "caf\u{E9}"))
+  }
+
   func testKeysGoOnlyWhereTheFieldWasFixed() {
     typealias Target = LiveHelperBackend.KeyTarget<Int>
     // 10 is the named search box and 11 the text field inside it; 20 is the address bar; 30 is a password field.

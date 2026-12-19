@@ -1733,6 +1733,71 @@ mod live {
         }
     }
 
+    // Review of e3d9064b (Asstra): a modified Return the model asked for after an edit went out as a plain Return;
+    // an edit with nothing after it left the helper listening for a takeover after the request had ended.
+
+    #[tokio::test]
+    async fn a_modified_return_after_an_edit_goes_exactly_as_asked() {
+        for keys in ["shift+return", "cmd+return", "option+return", "ctrl+return", "shift+enter"] {
+            let d = decider(move |n, r| Ok(match n { 0 => replace_field(view_of(r), "e2", "v1"), 1 => press_key(view_of(r), keys), _ => finish(view_of(r)) }), false);
+            let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+            goal(&mut r.app, &format!("type hello into Note and then press {keys}")).await;
+            let confirm = r.app.until(is_confirm).await.pop().unwrap();
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+            let ask = r.app.until(is_confirm).await.pop().unwrap();
+            let want = keys.replace("enter", "return");
+            let label = super::super::decision::key_label_for_test(&want);
+            assert_eq!(ask["message"]["spans"][0]["text"], format!("Press {label} in “Note”?"), "{keys}");
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":ask["action_id"],"approved":true}}));
+            r.app.goal_over().await;
+            let log = r.log.lock().unwrap();
+            let sent: Vec<_> = log.iter().filter(|(m, p)| m == "driver/act" && p["proposal"]["verb"] == "press_key")
+                .map(|(_, p)| (p["proposal"]["keys"].clone(), p["into"].clone())).collect();
+            assert_eq!(sent, vec![(json!(want), json!("e2"))], "{keys}");
+        }
+    }
+
+    fn fence_closes_after_act(r: &Rig) -> usize {
+        let log = r.log.lock().unwrap();
+        let first_act = log.iter().position(|(m, _)| m == "driver/act").unwrap();
+        log[first_act..].iter().filter(|(m, p)| m == "driver/fence" && p["open"] == false).count()
+    }
+
+    #[tokio::test]
+    async fn an_edit_with_nothing_after_it_leaves_no_return_pending() {
+        let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+        let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "type hello into Note without submitting").await;
+        let seen = r.app.goal_over().await;
+        assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "Typed without submitting");
+        let log = r.log.lock().unwrap();
+        let act = log.iter().find(|(m, _)| m == "driver/act").unwrap();
+        assert!(act.1.get("arm").is_none(), "{:?}", act.1);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_ends_after_an_edit_disarms_its_return() {
+        // The follow-up is planned and the model finishes without a Return: the request is over, so the helper is
+        // told to stop holding the edit's Return (and stop treating movement as a takeover).
+        let d = decider(|n, r| Ok(if n == 0 { replace_field(view_of(r), "e2", "v1") } else { finish(view_of(r)) }), false);
+        let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "type hello into Note and then click Save").await;
+        r.app.goal_over().await;
+        {
+            let log = r.log.lock().unwrap();
+            let act = log.iter().find(|(m, _)| m == "driver/act").unwrap();
+            assert_eq!(act.1["arm"], true, "{:?}", act.1);
+        }
+        // The close is sent without waiting on its reply: give the fake helper a moment to log it.
+        for _ in 0..50 {
+            if fence_closes_after_act(&r) >= 1 { return; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no fence close after the request ended: {:?}", r.log.lock().unwrap());
+    }
+
     #[tokio::test]
     async fn a_box_that_isnt_there_is_named_before_any_model_call() {
         let d = decider(click_then_finish, false);

@@ -479,8 +479,17 @@ final class LiveSession: @unchecked Sendable {
     // `into`: the Host's own Return after a verified edit names the field it must land in. Host-built, outside the
     // model's proposal grammar; only Return, and only that field while it holds focus (`LiveAct.pressKeyIn`).
     let into = p["into"]
+    // `arm`: the Host asks for this edit to arm its one Return only when the request goes on after it. An edit with
+    // nothing after it arms nothing, so moving the mouse afterwards is not a takeover (review of e3d9064b).
+    if let raw = p["arm"] {
+      guard let flag = raw as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(), verb == "replace_field"
+      else { return fail("refused", "bad_proposal") }
+    }
+    let arm = p["arm"] as? Bool == true
     if let into {
-      guard let ref = into as? String, LiveProposal.isRef(ref), case .pressKey(keys: "return") = proposal.verb
+      // Return exactly as approved, modifiers included (Shift+Return is a new line, not Send: review of e3d9064b).
+      guard let ref = into as? String, LiveProposal.isRef(ref), case .pressKey(let keys) = proposal.verb,
+        Self.isReturn(keys)
       else { return fail("refused", "bad_proposal") }
     }
 
@@ -574,7 +583,7 @@ final class LiveSession: @unchecked Sendable {
       switch changed {
       case .some(true):
         // A verified replacement arms exactly one Host Return into it, unless anything interrupted meanwhile.
-        if case .replace = act {
+        if case .replace = act, arm {
           lock.lock()
           if generation == pg, !takeoverLatched, !stopping { armedReturn = pg }
           lock.unlock()
@@ -589,6 +598,11 @@ final class LiveSession: @unchecked Sendable {
       // Thrown after delivery may have started: never retry.
       return receipt(id, view, "uncertain", 1, "delivery_uncertain")
     }
+  }
+
+  /// A Return combo the Host may send `into` a field: Return, optionally held with modifiers.
+  static func isReturn(_ keys: String) -> Bool {
+    keys.split(separator: "+", omittingEmptySubsequences: false).last == "return" && LiveKeys.isCombo(keys)
   }
 
   /// The refusal code of a failed pixel-act revalidation, short and safe to put in a receipt.

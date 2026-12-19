@@ -675,10 +675,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             guard let entry else { throw LiveNotDelivered(code: "stale") }
             guard let edit, Self.sameEdit(edit, field: entry.handle, windowID: t.windowID, same: { CFEqual($0, $1) })
             else { throw LiveNotDelivered(code: "submit_unarmed") }
+            // Exactly that element must hold focus now: no wait for it to come back, and nothing inside it (review
+            // of e3d9064b: focus could leave and return during a 0.5 s wait while the draft changed underneath, and
+            // a focused child could take the key). The text is read again last, right before the key's own checks.
             try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, goingOut: {
-              guard string(edit.field, kAXValueAttribute) == edit.text else { throw LiveNotDelivered(code: "field_value_changed") }
-              _ = try self.checkKeys(.named(edit.field), window: t, mode: delivery, first: true, stillOpen: stillOpen,
-                goingOut: goingOut)
+              try Self.returnMayGo(edit, value: { string(edit.field, kAXValueAttribute) }, stillOpen: stillOpen,
+                focused: { focusedElement(t) },
+                frontmost: { delivery == .background || NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier },
+                go: { try goingOut(delivery) }, same: { CFEqual($0, $1) },
+                protected: { Policy.protectedRole(string($0, kAXRoleAttribute) ?? "", string($0, kAXSubroleAttribute) ?? "") })
             })
           }
         },
@@ -766,6 +771,25 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// The Return's field is the one just edited: the same native element in the same window.
   static func sameEdit<E>(_ edit: SubmitRecord<E>, field: E, windowID: CGWindowID, same: (E, E) -> Bool) -> Bool {
     edit.windowID == windowID && same(edit.field, field)
+  }
+
+  /// Right before the Host's Return (`pressKeyIn`): the edited element itself holds focus now (not something inside
+  /// it, and no waiting for focus to come back), unprotected, its app in front, nothing stopped; then, last, it still
+  /// holds exactly the typed text, and `go` (the key's own final check) runs after that read.
+  static func returnMayGo<E>(_ edit: SubmitRecord<E>, value: () -> String?, stillOpen: () throws -> Void,
+    focused: () -> E?, frontmost: () -> Bool, go: () throws -> Void, same: (E, E) -> Bool,
+    protected: (E) -> Bool) throws {
+    _ = try awaitKeys(.field(edit.field), wait: 0, stillOpen: stillOpen, focused: focused, frontmost: frontmost,
+      go: {
+        guard stillTyped(value(), edit.text) else { throw LiveNotDelivered(code: "field_value_changed") }
+        try go()
+      }, same: same, within: { _, _ in false }, protected: protected, now: { 0 }, sleep: { _ in })
+  }
+
+  /// The edited field still holds exactly the typed text, compared UTF-16 unit by unit (as `ApexDriver.State.matches`).
+  static func stillTyped(_ value: String?, _ typed: String) -> Bool {
+    guard let value else { return false }
+    return value.utf16.elementsEqual(typed.utf16)
   }
 
   /// Where a type_text's keys must land, fixed before the first key (review of a40dba3c).
