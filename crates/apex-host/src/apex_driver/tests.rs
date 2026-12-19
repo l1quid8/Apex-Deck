@@ -736,6 +736,40 @@ mod live {
     }
 
     #[tokio::test]
+    async fn navigate_with_a_rest_clause_rebinds_then_works_in_the_page() {
+        let reply = launch_reply(json!({"app":"Brave Browser","bundle_id":"com.brave.Browser"}), "com.brave.Browser");
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "open brave and go to youtube and search for jazz").await;
+        let _ = r.app.goal_over().await;
+        assert_eq!(r.count("driver/navigate"), 1);
+        assert!(r.decider.calls.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn navigate_with_a_rest_clause_stops_when_another_window_is_in_front() {
+        let reply = launch_reply(json!({"app":"Brave Browser","bundle_id":"com.brave.Browser"}), "com.apple.Notes");
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "go to youtube on brave and search for jazz").await;
+        let done = r.app.goal_over().await;
+        assert_eq!(last_text(&done), "Opened youtube.com in Brave, but I couldn't work in its window");
+        assert_eq!(r.decider.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(r.count("driver/act"), 0);
+    }
+
+    #[tokio::test]
+    async fn navigate_without_a_rest_clause_is_unchanged() {
+        let reply = launch_reply(json!({"app":"Brave Browser","bundle_id":"com.brave.Browser"}), "com.brave.Browser");
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "open brave and go to youtube").await;
+        let done = r.app.goal_over().await;
+        assert_eq!(last_text(&done), "Sent the address to Brave");
+        assert_eq!(r.decider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn open_app_autopilot_without_rest_just_opens_it() {
         let reply = launch_reply(json!({"app":"Brave Browser","bundle_id":"com.brave.Browser"}), "com.brave.Browser");
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;

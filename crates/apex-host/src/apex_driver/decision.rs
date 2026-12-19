@@ -434,7 +434,7 @@ pub(super) async fn run_goal(run: Run, gen: u64, cancel: watch::Receiver<bool>) 
         (core.navigation.take(), core.launch.take())
     };
     if let Some(request) = navigation {
-        let _ = navigate(&run, gen, request).await;
+        let _ = navigate(&run, gen, cancel, request).await;
     } else if let Some(plan) = launch {
         let _ = launch_app(&run, gen, cancel, plan).await;
     } else {
@@ -850,22 +850,64 @@ async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str) -> O
     })
 }
 
-async fn navigate(run: &Run, gen: u64, request: Result<super::navigation::Navigation, ()>) -> Option<()> {
+async fn navigate(run: &Run, gen: u64, cancel: watch::Receiver<bool>, request: Result<super::navigation::Navigation, ()>) -> Option<()> {
     let Ok(nav) = request else {
         return run.end(gen, "steer", "bad_navigation", "Use one website name or HTTPS address and one browser");
     };
     let Some(domain) = nav.url.domain() else {
         return run.end(gen, "warn", "bad_navigation", "I couldn't verify the website address");
     };
+    // "go to youtube and search for jazz": the rest becomes the goal once the page is open.
+    // Check it before anything is opened, so a request we can't carry out never starts.
+    let rest_goal = match nav.rest.as_deref() {
+        None => None,
+        Some(text) => {
+            if !(run.deps.caps)().decide {
+                return run.end(gen, "warn", "decisions_off", "Model decisions are switched off");
+            }
+            match Goal::parse(text) {
+                Some(goal) => Some(goal),
+                None => return run.end(gen, "steer", "no_goal", &format!("I can open {domain}, but I couldn't tell what to do there")),
+            }
+        }
+    };
     let ask = format!("Open {domain} in {}?", nav.browser);
     let fields = json!({"browser":nav.browser, "url":nav.url.as_str()});
     match handoff(run, gen, fields, &ask, "navigate").await? {
-        Handoff::Front => run.end(gen, "status", "navigate_sent", &format!("Sent the address to {}", nav.browser)),
-        Handoff::Behind => run.end(gen, "warn", "navigate_background", &format!("Opened in {}, but it's behind other windows", nav.browser)),
-        Handoff::FocusUnknown => run.end(gen, "warn", "navigate_focus_unknown", &format!("I couldn't verify that {} came forward", nav.browser)),
-        Handoff::Refused => run.end(gen, "warn", "navigate_refused", &format!("I couldn't open the address in {}", nav.browser)),
-        Handoff::Unverified => run.end(gen, "warn", "navigate_unverified", "I couldn't verify the browser handoff"),
+        Handoff::Front => {}
+        Handoff::Behind => return run.end(gen, "warn", "navigate_background", &format!("Opened in {}, but it's behind other windows", nav.browser)),
+        Handoff::FocusUnknown => return run.end(gen, "warn", "navigate_focus_unknown", &format!("I couldn't verify that {} came forward", nav.browser)),
+        Handoff::Refused => return run.end(gen, "warn", "navigate_refused", &format!("I couldn't open the address in {}", nav.browser)),
+        Handoff::Unverified => return run.end(gen, "warn", "navigate_unverified", "I couldn't verify the browser handoff"),
     }
+    let Some(goal) = rest_goal else {
+        return run.end(gen, "status", "navigate_sent", &format!("Sent the address to {}", nav.browser));
+    };
+    run.deps.activity.log("navigate_rest", json!({"browser":code(nav.browser)}));
+    // Bind the window now in front and check it really is the browser just opened.
+    (run.rebind)();
+    let mut target = run.target.clone();
+    let bound = timeout(Duration::from_secs(10), target.wait_for(|t| t.is_some()))
+        .await.ok().and_then(|r| r.ok().map(|v| *v == Some(true))).unwrap_or(false);
+    run.alive(gen)?;
+    let same = super::navigation::bundle_id(nav.browser).is_some_and(|want| {
+        run.core.lock().unwrap().target_bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(want))
+    });
+    if !bound || !same {
+        return run.end(gen, "warn", "navigate_target_mismatch", &format!("Opened {domain} in {}, but I couldn't work in its window", nav.browser));
+    }
+    // Give the page a moment to load, but stop at once if this goal is no longer the current one.
+    let until = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < until {
+        run.alive(gen)?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen { return None; }
+        core.goal = Some(goal);
+    }
+    drive(run, gen, cancel).await
 }
 
 /// "open <app> [and …]": find the installed app, bring it forward (⌘↵ or Autopilot), bind its

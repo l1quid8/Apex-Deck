@@ -5,6 +5,8 @@ use reqwest::Url;
 pub(super) struct Navigation {
     pub browser: &'static str,
     pub url: Url,
+    /// What to do in the page once it is open ("search for jazz"), in the person's own words.
+    pub rest: Option<String>,
 }
 
 const BROWSERS: &[(&str, &str)] = &[
@@ -18,6 +20,46 @@ const BROWSERS: &[(&str, &str)] = &[
     ("edge", "Edge"),
 ];
 
+/// The browser's bundle ID, to check the window the helper binds after a handoff. Must match
+/// computer-helper/spike/Sources/SpikeApp/BrowserNavigation.swift.
+pub(super) fn bundle_id(browser: &str) -> Option<&'static str> {
+    Some(match browser {
+        "Brave" => "com.brave.Browser",
+        "Chrome" => "com.google.Chrome",
+        "Safari" => "com.apple.Safari",
+        "Firefox" => "org.mozilla.firefox",
+        "Edge" => "com.microsoft.edgemac",
+        _ => return None,
+    })
+}
+
+/// Where a follow-up step begins. A destination never contains a space, so the first
+/// " and ", " then " or ", " ends it. `lower` is ASCII-lowercased, so offsets match the original.
+fn follow_up_at(lower: &str) -> Option<usize> {
+    [" and ", " then ", ", "].iter().filter_map(|m| lower.find(m)).min()
+}
+
+/// The follow-up text from `at`, joiners ("and", "then", ",") dropped, in the person's casing.
+fn follow_up(original: &str, at: usize) -> Option<String> {
+    let mut after = original.get(at..)?.trim_start_matches([',', ' ']);
+    loop {
+        let mut stripped = false;
+        for joiner in ["and", "then"] {
+            // `get` and not `[..n]`: the text after the joiner may start mid-character.
+            if after.get(..joiner.len()).is_some_and(|w| w.eq_ignore_ascii_case(joiner)) {
+                let tail = &after[joiner.len()..];
+                if tail.is_empty() || tail.starts_with(char::is_whitespace) {
+                    after = tail.trim_start_matches([',', ' ']);
+                    stripped = true;
+                }
+            }
+        }
+        if !stripped { break; }
+    }
+    let after = after.trim();
+    (!after.is_empty()).then(|| after.to_string())
+}
+
 /// None means an ordinary goal. Never fall through to the model for a rejected destination.
 pub(super) fn parse(input: &str) -> Option<Result<Navigation, ()>> {
     let body = input.trim();
@@ -26,6 +68,7 @@ pub(super) fn parse(input: &str) -> Option<Result<Navigation, ()>> {
     let start = ["open ", "launch ", "start ", "switch to "]
         .iter()
         .find_map(|verb| rest.strip_prefix(verb));
+    let mut follow = None;
     let (browser, destination) = if let Some((browser, tail)) = start.and_then(|s| {
         BROWSERS.iter().find_map(|(name, browser)| {
             let tail = s.strip_prefix(name)?;
@@ -36,14 +79,28 @@ pub(super) fn parse(input: &str) -> Option<Result<Navigation, ()>> {
         let tail = tail.strip_prefix("and ").unwrap_or(tail);
         let tail = tail.strip_prefix("then ").unwrap_or(tail);
         let site = site_after_verb(tail)?;
-        (browser, &body[body.len() - site.len()..])
+        let base = body.len() - site.len();
+        let end = match follow_up_at(site) {
+            Some(i) => {
+                follow = Some(follow_up(body, base + i));
+                i
+            }
+            None => site.len(),
+        };
+        (browser, &body[base..base + end])
     } else {
-        let request = site_after_verb(rest)?;
-        let request = request.strip_suffix('.').unwrap_or(request);
-        let (site, name) = request.rsplit_once(" in ").or_else(|| request.rsplit_once(" on "))?;
+        let full = site_after_verb(rest)?;
+        let base = body.len() - full.len();
+        let (head, rest_at) = match follow_up_at(full) {
+            Some(i) => (&full[..i], Some(i)),
+            None => (full.strip_suffix('.').unwrap_or(full), None),
+        };
+        let (site, name) = head.rsplit_once(" in ").or_else(|| head.rsplit_once(" on "))?;
         let browser = BROWSERS.iter().find(|(alias, _)| *alias == name)?.1;
-        let offset = body.len() - rest.len() + rest.find(request)?;
-        (browser, &body[offset..offset + site.len()])
+        if let Some(i) = rest_at {
+            follow = Some(follow_up(body, base + i));
+        }
+        (browser, &body[base..base + site.len()])
     };
     if input
         .chars()
@@ -51,11 +108,34 @@ pub(super) fn parse(input: &str) -> Option<Result<Navigation, ()>> {
     {
         return Some(Err(()));
     }
+    // A follow-up clause with nothing in it is a malformed request.
+    let rest = match follow {
+        Some(Some(text)) => Some(text),
+        Some(None) => return Some(Err(())),
+        None => None,
+    };
+    // One browser per request: a follow-up that opens a browser ("... and open Safari") is ambiguous.
+    if rest.as_deref().is_some_and(opens_a_browser) {
+        return Some(Err(()));
+    }
     Some(
         address(destination)
-            .map(|url| Navigation { browser, url })
+            .map(|url| Navigation { browser, url, rest })
             .ok_or(()),
     )
+}
+
+fn opens_a_browser(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["open ", "launch ", "start ", "switch to ", "use "]
+        .iter()
+        .filter_map(|verb| lower.strip_prefix(verb))
+        .any(|s| {
+            let s = s.strip_prefix("the ").unwrap_or(s);
+            BROWSERS.iter().any(|(name, _)| {
+                s.strip_prefix(name).is_some_and(|t| t.is_empty() || t.starts_with([' ', ',', '.']))
+            })
+        })
 }
 
 fn site_after_verb(text: &str) -> Option<&str> {
@@ -148,7 +228,6 @@ mod tests {
     fn browser_request_rejects_ambiguous_or_unsafe_destinations() {
         for text in [
             "unknown",
-            "youtube and click sign in",
             "http://example.org",
             "file:///etc",
             "javascript:alert(1)",
@@ -163,7 +242,13 @@ mod tests {
             "example.org\u{2028}and click",
             "https://%65xample.org",
             "example.org and open Safari",
+            "youtube and then switch to Google Chrome.",
+            "youtube, launch the Brave browser",
             "youtube in Chrome",
+            "youtube and",
+            "youtube, then",
+            "youtube and then ",
+            "youtube, and\u{7}x",
         ] {
             assert_eq!(
                 parse(&format!("open brave and go to {text}")),
@@ -181,5 +266,48 @@ mod tests {
         ] {
             assert_eq!(parse(text), None);
         }
+    }
+
+    #[test]
+    fn a_follow_up_clause_is_split_off_the_destination() {
+        let go = |text: &str, browser: &str, url: &str, rest: &str| {
+            let nav = parse(text).unwrap_or_else(|| panic!("ordinary goal: {text}")).unwrap_or_else(|_| panic!("refused: {text}"));
+            assert_eq!((nav.browser, nav.url.as_str(), nav.rest.as_deref()), (browser, url, Some(rest)), "{text}");
+        };
+        go("open brave and go to youtube and search for jazz", "Brave", "https://youtube.com/", "search for jazz");
+        go("go to youtube on brave and search for jazz", "Brave", "https://youtube.com/", "search for jazz");
+        go("Open YouTube in Brave and then search for Lofi Beats", "Brave", "https://youtube.com/", "search for Lofi Beats");
+        go("switch to brave, go to youtube, then search for jazz and play the first video", "Brave", "https://youtube.com/",
+            "search for jazz and play the first video");
+        go("Open Brave and go to YouTube, and search for AC/DC.", "Brave", "https://youtube.com/", "search for AC/DC.");
+        go("open brave and go to youtube then search for 東京", "Brave", "https://youtube.com/", "search for 東京");
+        go("go to youtube in Chrome, search for café crème", "Chrome", "https://youtube.com/", "search for café crème");
+        go("open brave and go to example.org/AbC?ID=Case#X and click Login", "Brave", "https://example.org/AbC?ID=Case#X", "click Login");
+        go("open brave and go to youtube and 日本語", "Brave", "https://youtube.com/", "日本語");
+        go("open brave and go to youtube and é", "Brave", "https://youtube.com/", "é");
+        // Opening something that is not a browser stays a follow-up in the page.
+        go("open brave and go to youtube and open the first video", "Brave", "https://youtube.com/", "open the first video");
+        go("open brave and go to youtube and search for brave new world", "Brave", "https://youtube.com/",
+            "search for brave new world");
+        // No follow-up: unchanged.
+        for text in ["open brave and go to youtube", "go to youtube on brave.", "Open YouTube in Brave Browser."] {
+            assert_eq!(parse(text).unwrap().unwrap().rest, None, "{text}");
+        }
+        // A request that reached no browser is still an ordinary goal.
+        assert_eq!(parse("go to youtube and search for jazz"), None);
+        for joiner in [" and then ", ", then ", " then ", ", and ", " and ", ", "] {
+            for tail in ["é", "日本", "and 日", "then ü", "👍🏽", "and"] {
+                let _ = parse(&format!("open brave and go to youtube{joiner}{tail}"));
+                let _ = parse(&format!("go to youtube on brave{joiner}{tail}"));
+            }
+        }
+    }
+
+    #[test]
+    fn bundle_ids_cover_every_browser() {
+        for (_, browser) in BROWSERS {
+            assert!(bundle_id(browser).is_some(), "{browser}");
+        }
+        assert_eq!(bundle_id("Brave"), Some("com.brave.Browser"));
     }
 }

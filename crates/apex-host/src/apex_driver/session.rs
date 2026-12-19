@@ -137,12 +137,121 @@ impl Goal {
                 return Some(Self { text, handles: HashMap::from([("v1".into(), value.into())]), field: None });
             }
         }
+        if wrapped.is_none() && !command.contains(['"', '“', '”']) {
+            if let Some(found) = Self::searching(text, command) {
+                return found;
+            }
+        }
         if wrapped.is_some() && !command.contains(['"', '“', '”']) {
             return None;
         }
         let (clean, values) = super::protocol::extract_literals(text);
         let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
         Some(Self { text: clean, handles, field: None })
+    }
+
+    /// Spoken search: "search for X", "search X", "look up X", "search <place> for X". Voice can't
+    /// produce quotes, so X becomes value handle v1 the way an unquoted `type` command's text does.
+    /// `None`: not a search command. `Some(None)`: a search command that is refused.
+    fn searching(text: &str, command: &str) -> Option<Option<Self>> {
+        const LEADS: [&str; 4] = ["please ", "can you ", "could you ", "hey "];
+        // A follow-up step after the value, as for `type`, plus " and <verb> ".
+        const CUTS: [&str; 5] = [" and then ", ", then ", " then ", ", press ", ", and "];
+        const FOLLOW_VERBS: [&str; 10] = ["play", "open", "click", "select", "pick", "choose", "watch", "press", "hit", "tap"];
+        // Places a search can be pointed at. Anything else after " on "/" in " stays in the value.
+        const PLACES: [&str; 20] = [
+            "youtube", "google", "bing", "duckduckgo", "amazon", "ebay", "wikipedia", "reddit", "spotify", "netflix",
+            "github", "google maps", "apple music", "app store", "finder", "this page", "this site", "the web",
+            "the internet", "system settings",
+        ];
+        // ASCII lowercasing keeps byte lengths, so offsets found in a lowered copy are valid in the original.
+        let lower = command.to_ascii_lowercase();
+        let mut at = 0;
+        while let Some(lead) = LEADS.iter().find(|l| lower[at..].starts_with(**l)) {
+            at += lead.len();
+        }
+        let (verb, start) = if lower[at..].starts_with("search ") {
+            ("Search", at + 7)
+        } else if lower[at..].starts_with("look up ") {
+            ("Look up", at + 8)
+        } else {
+            return None;
+        };
+        if text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}']) {
+            return Some(None);
+        }
+        let rest = command[start..].trim_start();
+        let lrest = rest.to_ascii_lowercase();
+        let mut place = None;
+        let mut source = rest;
+        if verb == "Search" {
+            let is_place = |p: &str| {
+                let words = p.split_whitespace().count();
+                (1..=2).contains(&words)
+                    && p.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '\''))
+            };
+            if lrest == "for" {
+                return Some(None);
+            } else if lrest.starts_with("for ") {
+                source = &rest[4..];
+            } else if let Some(i) = lrest.find(" for ") {
+                if is_place(&rest[..i]) {
+                    place = Some(&rest[..i]);
+                    source = &rest[i + 5..];
+                }
+            } else if lrest.strip_suffix(" for").is_some_and(is_place) {
+                return Some(None);
+            }
+        }
+        let source = source.trim_start();
+        let lsource = source.to_ascii_lowercase();
+        let cut = CUTS.iter().map(|m| m.to_string())
+            .chain(FOLLOW_VERBS.iter().map(|v| format!(" and {v} ")))
+            .filter_map(|m| lsource.find(&m).map(|i| (i, m.len())))
+            .min_by_key(|(i, _)| *i);
+        let (value, after) = match cut {
+            Some((i, _)) => {
+                let mut after = source[i..].trim_start_matches([',', ' ']);
+                for joiner in ["and ", "then "] {
+                    // `get` and not `[..n]`: the text after the joiner may start mid-character.
+                    if after.get(..joiner.len()).is_some_and(|w| w.eq_ignore_ascii_case(joiner)) {
+                        after = after[joiner.len()..].trim_start();
+                    }
+                }
+                (source[..i].trim_end(), after.trim())
+            }
+            // A sentence-ending period from dictation is not part of the search.
+            None => {
+                let v = source.trim_end();
+                (v.strip_suffix('.').unwrap_or(v).trim_end(), "")
+            }
+        };
+        // A trailing " on youtube" says where to search, not what: it stays in the goal's words.
+        let lvalue = value.to_ascii_lowercase();
+        let (value, qualifier) = [" on ", " in "].iter()
+            .filter_map(|sep| lvalue.rfind(sep).map(|i| (i, sep.len())))
+            .max_by_key(|(i, _)| *i)
+            .filter(|&(i, len)| {
+                let tail = lvalue[i + len..].trim();
+                let known = PLACES.contains(&tail) || tail.strip_prefix("the ").is_some_and(|t| PLACES.contains(&t))
+                    || (!tail.contains(' ') && tail.trim_matches('.').contains('.')
+                        && tail.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')));
+                known && !lvalue[..i].trim().is_empty()
+            })
+            .map_or((value, ""), |(i, _)| (value[..i].trim_end(), value[i..].trim_end()));
+        if value.is_empty() || value.encode_utf16().count() > 4000 {
+            return Some(None);
+        }
+        let prefix = match (verb, place) {
+            ("Search", Some(p)) => format!("Search {p} for"),
+            ("Search", None) => "Search for".to_string(),
+            _ => "Look up".to_string(),
+        };
+        let mut goal_text = format!("{prefix} v1{}", if qualifier.is_empty() { String::new() } else { format!(" {}", qualifier.trim_start()) });
+        if !after.is_empty() {
+            goal_text = format!("{goal_text}, then {after}");
+        }
+        Some(Some(Self { text: goal_text, handles: HashMap::from([("v1".into(), value.into())]), field: None }))
     }
 
     fn typing(rest: &str) -> Option<Self> {
@@ -439,6 +548,111 @@ mod tests {
                 let _ = Goal::parse(&format!("type hello{joiner}{tail}"));
             }
         }
+    }
+
+    fn searched(text: &str) -> (String, String) {
+        let goal = Goal::parse(text).unwrap_or_else(|| panic!("no goal: {text}"));
+        assert_eq!(goal.handles.len(), 1, "{text}");
+        assert_eq!(goal.field, None);
+        (goal.text, goal.handles["v1"].clone())
+    }
+
+    #[test]
+    fn spoken_search_makes_a_value_handle() {
+        let s = |t: &str, text: &str, v: &str| assert_eq!(searched(t), (text.to_string(), v.to_string()), "{t}");
+        s("search for jazz", "Search for v1", "jazz");
+        s("Search for Miles Davis.", "Search for v1", "Miles Davis");
+        s("search jazz", "Search for v1", "jazz");
+        s("look up Kind of Blue", "Look up v1", "Kind of Blue");
+        s("please search for lofi beats", "Search for v1", "lofi beats");
+        s("search youtube for jazz", "Search youtube for v1", "jazz");
+        s("Search the web for Jazz Piano", "Search the web for v1", "Jazz Piano");
+        s("search for AC/DC", "Search for v1", "AC/DC");
+        s("search for rock and roll", "Search for v1", "rock and roll");
+        s("search for Panic! at the Disco", "Search for v1", "Panic! at the Disco");
+    }
+
+    #[test]
+    fn spoken_search_place_qualifier_and_follow_ups_stay_in_the_goal() {
+        let s = |t: &str, text: &str, v: &str| assert_eq!(searched(t), (text.to_string(), v.to_string()), "{t}");
+        s("search for jazz on youtube", "Search for v1 on youtube", "jazz");
+        s("search for jazz on YouTube.", "Search for v1 on YouTube", "jazz");
+        s("search for jazz and play the first video", "Search for v1, then play the first video", "jazz");
+        s("search for jazz, then press enter", "Search for v1, then press enter", "jazz");
+        s("search for jazz and then click the second result", "Search for v1, then click the second result", "jazz");
+        s("search for jazz on youtube and play the first video", "Search for v1 on youtube, then play the first video", "jazz");
+        s("Search for jazz AND Watch the first one.", "Search for v1, then Watch the first one.", "jazz");
+        // Unsure: a place we don't know, or too long, stays in the value.
+        s("search for restaurants in paris", "Search for v1", "restaurants in paris");
+        s("search for hotels on the north shore of oahu", "Search for v1", "hotels on the north shore of oahu");
+        s("search for cats and dogs", "Search for v1", "cats and dogs");
+    }
+
+    #[test]
+    fn spoken_search_keeps_non_ascii_values() {
+        for (t, text, v) in [
+            ("search for café crème", "Search for v1", "café crème"),
+            ("search for 東京", "Search for v1", "東京"),
+            ("search for 🎷 jazz and play the first video", "Search for v1, then play the first video", "🎷 jazz"),
+            ("search for 東京 on youtube", "Search for v1 on youtube", "東京"),
+            ("search for jazz and 日本語", "Search for v1", "jazz and 日本語"),
+            ("search for jazz, and 日本語", "Search for v1, then 日本語", "jazz"),
+        ] {
+            assert_eq!(searched(t), (text.to_string(), v.to_string()), "{t}");
+        }
+        for tail in ["é", "日本", "and 日", "then ü", "👍🏽 ok", "and then 語", "and p", "and 🎷"] {
+            for joiner in [" and then ", ", then ", " then ", ", and ", " and ", " on ", " in ", ", "] {
+                let _ = Goal::parse(&format!("search for hello{joiner}{tail}"));
+                let _ = Goal::parse(&format!("search youtube for hello{joiner}{tail}"));
+            }
+        }
+    }
+
+    #[test]
+    fn spoken_search_refusals_and_non_searches() {
+        for bad in ["search for", "search for ", "search youtube for", "search for \u{7}x", "search for a\nb",
+            "search for a\u{2028}b", "search for a\u{2029}b", "search for .", "search for jazz\tand more"] {
+            assert!(Goal::parse(bad).is_none(), "{bad:?}");
+        }
+        // Not a search command at all: ordinary goals with no value.
+        for t in ["search", "look up"] {
+            assert!(Goal::parse(t).is_some_and(|g| g.handles.is_empty()), "{t}");
+        }
+        assert!(Goal::parse(&format!("search for {}", "a".repeat(4001))).is_none());
+        assert!(Goal::parse(&format!("search for {}", "a".repeat(4000))).is_some_and(|g| g.handles.len() == 1));
+        assert!(Goal::parse(&format!("search for {}", "🎷".repeat(2001))).is_none());
+        // Ambiguous verbs are ordinary goals.
+        for t in ["find the save button", "look for the save button", "find jazz", "click the search field", "research jazz"] {
+            let g = Goal::parse(t).unwrap();
+            assert!(g.handles.is_empty() && g.text == t, "{t}");
+        }
+        // A request wrapped whole in quotes never types the instruction.
+        assert!(Goal::parse("\"search for jazz\"").is_none());
+        assert!(Goal::parse("“search for jazz”").is_none());
+        assert!(Goal::parse("\"search for jazz\".").is_none());
+    }
+
+    #[test]
+    fn spoken_search_quoted_value_still_works() {
+        let g = Goal::parse(r#"search for "rock and roll" and play it"#).unwrap();
+        assert_eq!(g.text, "search for v1 and play it");
+        assert_eq!(g.handles["v1"], "rock and roll");
+        let g = Goal::parse("Search youtube for “Miles Davis”").unwrap();
+        assert_eq!(g.handles["v1"], "Miles Davis");
+        assert_eq!(g.handles.len(), 1);
+    }
+
+    #[test]
+    fn open_app_then_search_reaches_the_goal_parser() {
+        let launch = super::super::launch::parse("open brave and search for jazz").unwrap();
+        assert_eq!(launch.app, "brave");
+        let goal = Goal::parse(launch.rest.as_deref().unwrap()).unwrap();
+        assert_eq!((goal.text.as_str(), goal.handles["v1"].as_str()), ("Search for v1", "jazz"));
+        let launch = super::super::launch::parse("open brave and search for lofi beats and play the first video").unwrap();
+        let goal = Goal::parse(launch.rest.as_deref().unwrap()).unwrap();
+        assert_eq!(goal.text, "Search for v1, then play the first video");
+        assert_eq!(goal.handles["v1"], "lofi beats");
+        assert!(super::super::navigation::parse("open brave and search for jazz").is_none());
     }
 
     fn cmd(state: &Preview, op: &str) -> Command {
