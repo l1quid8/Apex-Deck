@@ -260,7 +260,7 @@ final class ActionCheckEnvelopeTests: XCTestCase {
       let o = try run(envelope: flipEnvelope(phase: phase), stream: { self.flip($0, phase: phase) })
       XCTAssertEqual(o.changed, false)
       XCTAssertEqual(o.confirmed, false)
-      XCTAssertFalse(o.waits.contains(0.12), "no second quiet sample")
+      XCTAssertEqual(o.waits.first, 0.25, "no quiet samples")
     }
   }
 
@@ -317,22 +317,24 @@ final class ActionCheckEnvelopeTests: XCTestCase {
     XCTAssertTrue(ActionCheck.note(action: "click", target: "App", targetPID: 7, before: bare, after: after).contains("change_not_checked"))
   }
 
-  func testNilEnvelopeBehavesAsBefore() throws {
-    // Same scenario as ChangeEvidenceTests.testAXChangeIsImmediate, plus the probe wait.
+  func testNilEnvelopeUsesOnlyOneShotSamples() throws {
     let o = try run(envelope: nil, stream: nil, oneShot: { _ in self.flat })
-    XCTAssertEqual(Array(o.waits.prefix(2)), [0.12, 0.25], "ambient probe then the first post-action wait")
+    XCTAssertEqual(o.waits.prefix(3).reduce(0, +), 0.25, accuracy: 0.001)
     XCTAssertEqual(o.changed, false)
-    // An envelope source that has nothing yet is the same as none.
-    var t = 0.0, waits = [Double]()
-    _ = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {}, observe: { self.view(self.flat) }, act: {},
-      wait: { waits.append($0); t += $0 }, now: { t }, envelope: { nil }, streamAfter: { _ in nil })
-    XCTAssertEqual(waits.first, 0.12)
+    // An empty stream must not replace the one-shot samples after the input.
+    var t = 0.0, acted = false
+    let r = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+      observe: { self.view(acted ? self.lit : self.flat) }, act: { acted = true },
+      wait: { t += $0 }, now: { t }, envelope: { nil },
+      streamAfter: { _ in XCTFail("no usable stream reference"); return nil })
+    XCTAssertEqual(ActionCheck.changed(r.before, r.after), true)
   }
 
   func testEnvelopeOfAnotherSizeFallsBack() throws {
     var other = Envelope(); other.add([UInt8](repeating: 40, count: 96 * 80), at: -0.1)
-    let o = try run(envelope: other, stream: { _ in nil }, oneShot: { _ in self.flat })
-    XCTAssertEqual(o.waits.first, 0.12, "one-shot probe as today")
+    let o = try run(envelope: other, stream: { _ in XCTFail("mismatched stream"); return nil },
+      oneShot: { self.flip($0, phase: 0.09) })
+    XCTAssertEqual(o.waits.prefix(3).reduce(0, +), 0.25, accuracy: 0.001)
     XCTAssertEqual(o.changed, false)
   }
 }

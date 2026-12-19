@@ -499,11 +499,23 @@ final class Server {
     CursorOverlayIntegration.hideAfterAction()
     return ["content": [["type": "text", "text": text + extra + "\nTake a screenshot or read_screen before acting on anything that may have changed."]]]
   }
-  private func observe(_ target: WindowTarget, id: String) -> ActionView {
-    ActionCheck.observe(ax.view(target.app), targetWindowID: target.windowID) { windowID in
+  private func observe(_ target: WindowTarget, id: String, background: Bool) -> ActionView {
+    var view = ActionCheck.observe(ax.view(target.app), targetWindowID: target.windowID) { windowID in
       guard #available(macOS 14.2, *) else { return nil }
       return WindowScreenshot(latch: latch).thumbnail(id: id, app: target.app, windowID: windowID)
     }
+    // AppKit can dim the title on the first background click. Only identify the
+    // target's static title label, never an entire strip of toolbar or content.
+    if background, view.pixels != nil {
+      ax.withDeadline(0.05) {
+        guard let label = element(target.window, kAXTitleUIElementAttribute),
+          string(label, kAXRoleAttribute) == kAXStaticTextRole,
+          let text = string(label, kAXValueAttribute), !text.isEmpty,
+          let frame = rect(label), let window = rect(target.window), window == target.frame else { return }
+        view.titleLabel = ActionView.TitleLabel(text: text, frame: frame, window: window)
+      }
+    }
+    return view
   }
   /// Runs one action and says in its reply when nothing visibly changed or another app took the front,
   /// so "clicked" never stands for a click that landed nowhere.
@@ -519,6 +531,9 @@ final class Server {
     let latch = self.latch
     let hands = latch.handsMark()
     let tookOver = { latch.handsMoved(since: hands) }
+    // One lookup of this exact window for the short pre-input burst. The
+    // baseline and all post-input observations still get fresh lookups.
+    var quietCapture: (() -> [UInt8]?)?
     // Created when the action starts, so waits after it wake on the app's own change reports.
     var watch: AXChangeWatch?
     defer { watch?.stop() }
@@ -535,7 +550,14 @@ final class Server {
       let app = NSWorkspace.shared.frontmostApplication
       return (app?.processIdentifier, app?.localizedName ?? "")
     }, prepare: { try ActionTrace.span(trace, .prepare) { try prepare(mode) } },
-      observe: { ActionTrace.span(trace, .observe, n: observations.next()) { observe(target, id: id) } },
+      observe: { ActionTrace.span(trace, .observe, n: observations.next()) { observe(target, id: id, background: mode == .background) } },
+      quietThumbnail: {
+        guard #available(macOS 14.2, *) else { return nil }
+        if quietCapture == nil {
+          quietCapture = WindowScreenshot(latch: latch).thumbnailSource(id: id, app: app, windowID: target.windowID)
+        }
+        return quietCapture?()
+      },
       act: { try ActionTrace.span(trace, .act) { watch = AXChangeWatch(pid: app.processIdentifier); try body(mode) } },
       wait: { seconds in ActionTrace.span(trace, .wait, n: waits.next(), ms: Int((seconds * 1000).rounded())) { if let watch { watch.wait(seconds) } else { Thread.sleep(forTimeInterval: seconds) } } },
       now: { ProcessInfo.processInfo.systemUptime },
