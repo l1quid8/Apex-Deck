@@ -253,8 +253,8 @@ final class Input {
     return event
   }
 
-  /// `beforePost` (ApexDriver Live) runs once, after the window is prepared and immediately before the first event;
-  /// it throws to send nothing.
+  /// `beforePost` (ApexDriver Live) runs after the window is prepared and immediately before the first event, and
+  /// with the real pointer again right before every press; it throws to send nothing more.
   func click(at point: CGPoint, button: String, count: Int, target: WindowTarget, id: String, mode: DeliveryMode,
     beforePost: () throws -> Void = {}) throws {
     guard let (down, up, mouse, buttonNumber): (CGEventType, CGEventType, CGMouseButton, Int64) = [
@@ -303,19 +303,43 @@ final class Input {
       }
       return
     }
-    try postGlobal(mouseEvent(.mouseMoved, point, .left))
-    trace?.mark(.move)
+    try Self.pointerClick(count: count,
+      move: {
+        try postGlobal(mouseEvent(.mouseMoved, point, .left))
+        trace?.mark(.move)
+      },
+      beforePress: {
+        try latch.check(id)
+        try beforePost()
+      },
+      press: { i in
+        let d = mouseEvent(down, point, mouse)
+        d?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+        try postGlobal(d)
+        trace?.mark(.pointerDown, n: i)
+      },
+      release: { i in
+        let u = mouseEvent(up, point, mouse)
+        u?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+        try postGlobal(u)
+        trace?.mark(.pointerUp, n: i)
+      },
+      pause: pause)
+  }
+
+  /// The real-pointer half of `click`: move, let the pointer settle, then press and release `count` times.
+  /// `beforePress` runs right before every press, after the pause in front of it: a global press goes to whatever
+  /// is under the pointer, and another app coming forward in those 20 ms would take the click (review of 86083a27).
+  /// Nothing runs between a press and its release, so a button is never left held down.
+  static func pointerClick(count: Int, move: () throws -> Void, beforePress: () throws -> Void,
+    press: (Int) throws -> Void, release: (Int) throws -> Void, pause: (Double) -> Void) throws {
+    try move()
     pause(0.02)
     for i in 1...count {
-      try latch.check(id)
-      let d = mouseEvent(down, point, mouse), u = mouseEvent(up, point, mouse)
-      d?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-      u?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-      try postGlobal(d)
-      trace?.mark(.pointerDown, n: i)
+      try beforePress()
+      try press(i)
       pause(0.03)
-      try postGlobal(u)
-      trace?.mark(.pointerUp, n: i)
+      try release(i)
       if i < count { pause(0.06) }
     }
   }

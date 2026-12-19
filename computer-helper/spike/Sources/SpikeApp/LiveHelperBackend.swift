@@ -506,12 +506,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     }
     // The last check before input can reach the app, made after every slow read (review of 5a770b59: a focus check
     // can take a busy app's whole AX timeout, and Stop or another app coming forward in that time must still stop
-    // the input). Sending in the foreground, the target must still be in front. Passing it marks the delivery begun.
+    // the input). Passing it marks the delivery begun.
     func goingOut(_ mode: DeliveryMode) throws {
-      try stillOpen()
-      if mode == .foreground, NSWorkspace.shared.frontmostApplication?.processIdentifier != t.app.processIdentifier {
-        throw LiveNotDelivered(code: "target_changed")
-      }
+      try Self.lastCheck(mode, stillOpen: stillOpen,
+        targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
       sent = true
     }
     do {
@@ -593,6 +591,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   static func settled(_ error: Error, sent: Bool, acting: Bool) -> Error {
     if let e = error as? LiveNotDelivered { return sent ? Refusal("\(e.code); delivery_uncertain") : e }
     return acting || sent ? error : LiveNotDelivered(code: shortCode(error))
+  }
+
+  /// `goingOut`'s check, the last before input can reach the app: nothing has stopped (`stillOpen`: Stop, a takeover
+  /// or the latch) and, sending in the foreground, the target is still in front. `stillOpen` runs again after the
+  /// front read (review of 86083a27), so a Stop landing during that read still stops the input.
+  static func lastCheck(_ mode: DeliveryMode, stillOpen: () throws -> Void, targetInFront: () -> Bool) throws {
+    try stillOpen()
+    if mode == .foreground, !targetInFront() { throw LiveNotDelivered(code: "target_changed") }
+    try stillOpen()
   }
 
   // MARK: type_text / press_key

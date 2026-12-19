@@ -283,7 +283,7 @@ final class LiveHelperBackendTests: XCTestCase {
     func run(_ target: Target, focused: () -> Int?, frontmost: (() -> Bool)? = nil) throws -> Target {
       try LiveHelperBackend.awaitKeys(target, wait: 0.5, stillOpen: open, focused: focused,
         frontmost: { frontmost?() ?? front },
-        go: { try open(); guard front else { throw LiveNotDelivered(code: "target_changed") }; sent += 1 },
+        go: { try LiveHelperBackend.lastCheck(.foreground, stillOpen: open, targetInFront: { front }); sent += 1 },
         same: { $0 == $1 }, within: { $0 == $1 }, protected: { _ in false },
         now: { clock }, sleep: { clock += $0; naps += 1 })
     }
@@ -351,6 +351,84 @@ final class LiveHelperBackendTests: XCTestCase {
     // In the act phase, only the codes proven to come before posting are clean (the caller turns those into
     // LiveNotDelivered); anything else stays uncertain.
     XCTAssertTrue(LiveHelperBackend.settled(Refusal("cancelled_or_stopped"), sent: false, acting: true) is Refusal)
+  }
+
+  /// Review of 86083a27: `goingOut` read the front app after its last Stop check, so a Stop landing during that read
+  /// let the input through. Nothing goes out unless Stop is checked again after the front read.
+  func testAStopDuringTheFrontAppReadStillStopsTheInput() {
+    var stopped = false, opens = 0, frontReads = 0
+    func reset() { stopped = false; opens = 0; frontReads = 0 }
+    func open() throws { opens += 1; if stopped { throw LiveNotDelivered(code: "fence_closed") } }
+    func code(_ error: Error) -> String? { (error as? LiveNotDelivered)?.code }
+
+    // Stop lands while the front app is read.
+    reset()
+    XCTAssertThrowsError(try LiveHelperBackend.lastCheck(.foreground, stillOpen: open,
+      targetInFront: { frontReads += 1; stopped = true; return true })) { XCTAssertEqual(code($0), "fence_closed") }
+    XCTAssertEqual(frontReads, 1)
+    // Another app in front.
+    reset()
+    XCTAssertThrowsError(try LiveHelperBackend.lastCheck(.foreground, stillOpen: open,
+      targetInFront: { frontReads += 1; return false })) { XCTAssertEqual(code($0), "target_changed") }
+    // Nothing stops: Stop is checked on both sides of the one front read.
+    reset()
+    XCTAssertNoThrow(try LiveHelperBackend.lastCheck(.foreground, stillOpen: open, targetInFront: { frontReads += 1; return true }))
+    XCTAssertEqual(opens, 2)
+    XCTAssertEqual(frontReads, 1)
+    // Background input goes to the process, not to the front app: the front app isn't read, Stop still is, twice.
+    reset()
+    XCTAssertNoThrow(try LiveHelperBackend.lastCheck(.background, stillOpen: open, targetInFront: { frontReads += 1; return false }))
+    XCTAssertEqual(frontReads, 0)
+    XCTAssertEqual(opens, 2)
+    stopped = true
+    XCTAssertThrowsError(try LiveHelperBackend.lastCheck(.background, stillOpen: open, targetInFront: { true })) {
+      XCTAssertEqual(code($0), "fence_closed")
+    }
+  }
+
+  /// Review of 86083a27: a click made its last check before moving the pointer, then pressed 20 ms later. A press
+  /// with the real pointer goes to whatever is under it, so another app coming forward in between took the click.
+  /// The last check now runs right before every press, and nothing runs between a press and its release.
+  func testNoClickGoesToAnAppThatCameForwardAfterThePointerMoved() {
+    var front = true, stopped = false, events = [String]()
+    func reset() { front = true; stopped = false; events = [] }
+    func open() throws { if stopped { throw LiveNotDelivered(code: "fence_closed") } }
+    func code(_ error: Error) -> String? { (error as? LiveNotDelivered)?.code }
+    // `beforePress` as `deliver` passes it: `goingOut`'s check.
+    func click(count: Int = 1, during pause: (Double) -> Void) throws {
+      try Input.pointerClick(count: count,
+        move: { events.append("move") },
+        beforePress: {
+          try LiveHelperBackend.lastCheck(.foreground, stillOpen: open, targetInFront: { front })
+          events.append("checked")
+        },
+        press: { events.append("down\($0)") },
+        release: { events.append("up\($0)") },
+        pause: { events.append("pause"); pause($0) })
+    }
+
+    // Nothing changes: the check comes after the pointer settles, right before the press.
+    reset()
+    XCTAssertNoThrow(try click(during: { _ in }))
+    XCTAssertEqual(events, ["move", "pause", "checked", "down1", "pause", "up1"])
+    // Another app comes forward while the pointer settles: no press.
+    reset()
+    XCTAssertThrowsError(try click(during: { if $0 == 0.02 { front = false } })) { XCTAssertEqual(code($0), "target_changed") }
+    XCTAssertEqual(events, ["move", "pause"])
+    // Stop while the pointer settles: no press.
+    reset()
+    XCTAssertThrowsError(try click(during: { if $0 == 0.02 { stopped = true } })) { XCTAssertEqual(code($0), "fence_closed") }
+    XCTAssertEqual(events, ["move", "pause"])
+    // A double click: another app coming forward between the clicks stops the second press; the first was released.
+    reset()
+    XCTAssertThrowsError(try click(count: 2, during: { if $0 == 0.06 { front = false } })) {
+      XCTAssertEqual(code($0), "target_changed")
+    }
+    XCTAssertEqual(events, ["move", "pause", "checked", "down1", "pause", "up1", "pause"])
+    // Stop between a press and its release: the button is still released, never left held down.
+    reset()
+    XCTAssertNoThrow(try click(during: { if $0 == 0.03 { stopped = true } }))
+    XCTAssertEqual(events, ["move", "pause", "checked", "down1", "pause", "up1"])
   }
 }
 #endif
