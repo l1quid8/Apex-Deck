@@ -591,7 +591,7 @@ mod live {
     async fn browser_navigation_after_target_refusal_uses_no_model_window_or_input() {
         let reply: Arc<Reply> = Arc::new(|m, p| match m {
             "driver/target" => Some(json!({"__error":"target_unavailable"})),
-            "driver/navigate" => Some(json!({"action_id":p["action_id"],"accepted":true})),
+            "driver/navigate" => Some(json!({"action_id":p["action_id"],"accepted":true,"frontmost":true})),
             _ => default_reply(m, p),
         });
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
@@ -618,6 +618,32 @@ mod live {
         let core = r.core.lock().unwrap();
         assert!(core.navigation.is_none() && core.goal.is_none() && !core.acting);
         assert_eq!(core.effects, 1);
+    }
+
+    #[tokio::test]
+    async fn browser_navigation_warns_without_verified_focus_and_never_retries() {
+        for (frontmost, warning) in [
+            (Some(false), "Opened in Brave, but it's behind other windows"),
+            (None, "I couldn't verify that Brave came forward"),
+        ] {
+            let reply: Arc<Reply> = Arc::new(move |m, p| match m {
+                "driver/navigate" => {
+                    let mut v = json!({"action_id":p["action_id"],"accepted":true});
+                    if let Some(front) = frontmost { v["frontmost"] = json!(front); }
+                    Some(v)
+                }
+                _ => default_reply(m, p),
+            });
+            let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+            goal(&mut r.app, "open brave and go to youtube").await;
+            let confirm = r.app.until(is_confirm).await.pop().unwrap();
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                "session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+            let done = r.app.goal_over().await;
+            assert_eq!(done.last().unwrap()["message"]["spans"][0]["text"], warning);
+            assert_eq!(r.count("driver/navigate"), 1);
+            assert_eq!(r.count("driver/act"), 0);
+        }
     }
 
     #[tokio::test]

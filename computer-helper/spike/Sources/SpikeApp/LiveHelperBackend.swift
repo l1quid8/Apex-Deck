@@ -75,7 +75,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   init(activity: ActivityTap?) { self.activity = activity }
 
-  func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> Bool? {
+  func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome {
     request.open(guardOpen: guardOpen)
   }
 

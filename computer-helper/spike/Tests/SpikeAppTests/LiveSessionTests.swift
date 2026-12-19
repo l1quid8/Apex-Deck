@@ -7,12 +7,13 @@ import XCTest
 final class FakeBackend: LiveBackend, @unchecked Sendable {
   var delivered = [LiveAct]()
   var navigated = [String]()
+  var navigationOutcome = BrowserNavigation.Outcome.accepted(frontmost: true)
   var beforeNavigation: (() -> Void)?
-  func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> Bool? {
+  func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome {
     beforeNavigation?()
-    guard guardOpen() else { return false }
+    guard guardOpen() else { return .refused }
     navigated.append(request.bundle + " " + request.url.absoluteString)
-    return true
+    return navigationOutcome
   }
   var result: Bool? = true
   var deliverError: Error?
@@ -143,11 +144,47 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertFalse(live.isFenceOpen)
     XCTAssertTrue(backend.navigated.isEmpty)
     capture.handler?(.approve); drain()
-    XCTAssertEqual(result(call("driver/navigate", navBinding))["accepted"] as? Bool, true)
+    let reply = result(call("driver/navigate", navBinding))
+    XCTAssertEqual(reply["accepted"] as? Bool, true)
+    XCTAssertEqual(reply["frontmost"] as? Bool, true)
     XCTAssertEqual(error(call("driver/navigate", navBinding)), "not_allowed")
     XCTAssertEqual(backend.navigated, ["com.brave.Browser https://youtube.com/"])
     XCTAssertTrue(backend.delivered.isEmpty)
     XCTAssertFalse(live.isFenceOpen)
+  }
+
+  func testBackgroundHandoffIsReportedAndConsumesApproval() {
+    backend.navigationOutcome = .accepted(frontmost: false)
+    browserCue()
+    capture.handler?(.approve); drain()
+    let reply = result(call("driver/navigate", navBinding))
+    XCTAssertEqual(reply["accepted"] as? Bool, true)
+    XCTAssertEqual(reply["frontmost"] as? Bool, false)
+    XCTAssertEqual(error(call("driver/navigate", navBinding)), "not_allowed")
+    XCTAssertFalse(live.isFenceOpen)
+  }
+
+  func testBrowserFocusRequiresLiveApprovalAndObservedForeground() {
+    var attempts = 0
+    var allowed = false
+    func focus() -> BrowserNavigation.Outcome {
+      BrowserNavigation.focus(guardOpen: { allowed }, isFront: { false }, requestFocus: {
+        attempts += 1
+        allowed = false
+      })
+    }
+    XCTAssertEqual(focus(), .uncertain)
+    XCTAssertEqual(attempts, 0)
+    allowed = true
+    XCTAssertEqual(focus(), .uncertain)
+    XCTAssertEqual(attempts, 1)
+    var front = false
+    XCTAssertEqual(BrowserNavigation.focus(guardOpen: { true }, isFront: { front }, requestFocus: {
+      front = true
+    }), .accepted(frontmost: true))
+    XCTAssertEqual(BrowserNavigation.focus(guardOpen: { true }, isFront: { true }, requestFocus: {
+      XCTFail("Already in front")
+    }), .accepted(frontmost: true))
   }
 
   func testBrowserHandoffCannotSpendAnotherApprovalOrSurviveInterruption() {

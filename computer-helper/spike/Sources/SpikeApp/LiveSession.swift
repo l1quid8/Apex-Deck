@@ -25,7 +25,7 @@ struct LiveNotDelivered: Error { let code: String }
 /// must be cheap, lock-protected and free of AX/IO (they run on tap callbacks and the registry).
 protocol LiveBackend: AnyObject {
   func bindTarget() throws -> LiveTargetInfo
-  func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> Bool?
+  func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome
   /// §3.2 projection as a JSON object.
   func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any]
   /// LiveVerifier.revalidate: the ref still names the same live element in the latest view,
@@ -43,7 +43,7 @@ protocol LiveBackend: AnyObject {
 }
 
 extension LiveBackend {
-  func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> Bool? { false }
+  func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome { .refused }
   func abortDial() {}
   func close() {}
 }
@@ -494,13 +494,17 @@ final class LiveSession: @unchecked Sendable {
     executing = true
     lock.unlock()
     defer { lock.lock(); navigation = nil; executing = false; lock.unlock() }
-    let accepted = backend.navigate(nav.request) { [self] in
+    let outcome = backend.navigate(nav.request) { [self] in
       lock.lock(); defer { lock.unlock() }
       return navigation?.id == nav.id && generation == nav.generation && fenceIntent == nav.intent
         && !takeoverLatched && !stopping && !fenceOpen && config.uptime() < nav.expires
     }
-    guard let accepted else { return .ok(["action_id": nav.id, "uncertain": true]) }
-    return accepted ? .ok(["action_id": nav.id, "accepted": true]) : .fail("browser_unavailable")
+    switch outcome {
+    case .refused: return .fail("browser_unavailable")
+    case .uncertain: return .ok(["action_id": nav.id, "uncertain": true])
+    case .accepted(let frontmost):
+      return .ok(["action_id": nav.id, "accepted": true, "frontmost": frontmost])
+    }
   }
 
   // MARK: driver/cue

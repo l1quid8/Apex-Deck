@@ -50,27 +50,55 @@ struct BrowserNavigation {
     return app
   }
 
-  /// Called on the action queue, never on the main thread. Success means macOS accepted the
-  /// URL for this app. It says nothing about the network response or the loaded page.
-  func open(guardOpen: () -> Bool) -> Bool? {
+  enum Outcome: Equatable {
+    case refused, uncertain
+    case accepted(frontmost: Bool)
+  }
+
+  /// Called on the action queue, never on the main thread. Acceptance does not verify page load.
+  func open(guardOpen: () -> Bool) -> Outcome {
     #if APEX_DRIVER_PRACTICE
-    return false
+    return .refused
     #else
-    guard let app = application() else { return false }
+    guard let app = application() else { return .refused }
     let done = DispatchSemaphore(value: 0)
-    final class Result: @unchecked Sendable { var accepted = false }
+    final class Result: @unchecked Sendable { var browser: NSRunningApplication? }
     let result = Result()
     let config = NSWorkspace.OpenConfiguration()
     config.activates = true
     config.promptsUserIfNeeded = false
-    guard guardOpen() else { return false }
+    guard guardOpen() else { return .refused }
     NSWorkspace.shared.open([url], withApplicationAt: app, configuration: config) { running, error in
-      result.accepted = error == nil && running?.bundleIdentifier == bundle
+      if error == nil, running?.bundleIdentifier == bundle { result.browser = running }
       done.signal()
     }
-    guard done.wait(timeout: .now() + 12) == .success else { return nil }
-    return result.accepted
+    guard done.wait(timeout: .now() + 12) == .success else { return .uncertain }
+    guard let browser = result.browser else { return .refused }
+    let pid = browser.processIdentifier
+    guard pid > 0, !browser.isTerminated else { return .uncertain }
+    let root = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(root, 0.5)
+    return Self.focus(guardOpen: { !browser.isTerminated && guardOpen() }, isFront: {
+      NSWorkspace.shared.frontmostApplication == browser
+    }, requestFocus: {
+      AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+    })
     #endif
+  }
+
+  /// macOS can ignore a background helper's activation request. Ask once, then only observe.
+  static func focus(guardOpen: () -> Bool, isFront: () -> Bool, requestFocus: () -> Void) -> Outcome {
+    guard guardOpen() else { return .uncertain }
+    if isFront() { return .accepted(frontmost: true) }
+    guard guardOpen() else { return .uncertain }
+    requestFocus()
+    let deadline = ProcessInfo.processInfo.systemUptime + 1.5
+    while guardOpen() {
+      if isFront() { return .accepted(frontmost: true) }
+      if ProcessInfo.processInfo.systemUptime >= deadline { return .accepted(frontmost: false) }
+      Thread.sleep(forTimeInterval: 0.03)
+    }
+    return .uncertain
   }
 }
 #endif

@@ -583,7 +583,10 @@ async fn navigate(run: &Run, gen: u64, request: Result<super::navigation::Naviga
     if !matches!(closed, Ok(ref reply) if reply["open"] == false && reply["planning_generation"] == gen) {
         return run.end(gen, "warn", "I couldn't prepare the browser request");
     }
-    let ask = format!("Open {} in {}?", nav.url.domain()?, nav.browser);
+    let Some(domain) = nav.url.domain() else {
+        return run.end(gen, "warn", "I couldn't verify the website address");
+    };
+    let ask = format!("Open {domain} in {}?", nav.browser);
     let id = confirm_action(run, gen, &ask, Some((&nav, rev))).await?;
     if !allowed() {
         let _ = run.rpc.fence(false, gen, rev).await;
@@ -610,8 +613,11 @@ async fn navigate(run: &Run, gen: u64, request: Result<super::navigation::Naviga
         core.acting = false;
     }
     match result {
-        Ok(v) if v["action_id"] == id && v["accepted"] == true =>
-            run.end(gen, "status", &format!("Sent the address to {}", nav.browser)),
+        Ok(v) if v["action_id"] == id && v["accepted"] == true => match v["frontmost"].as_bool() {
+            Some(true) => run.end(gen, "status", &format!("Sent the address to {}", nav.browser)),
+            Some(false) => run.end(gen, "warn", &format!("Opened in {}, but it's behind other windows", nav.browser)),
+            None => run.end(gen, "warn", &format!("I couldn't verify that {} came forward", nav.browser)),
+        },
         Err(RpcError::Refused(_)) => run.end(gen, "warn", &format!("I couldn't open the address in {}", nav.browser)),
         _ => run.end(gen, "warn", "I couldn't verify the browser handoff"),
     }
