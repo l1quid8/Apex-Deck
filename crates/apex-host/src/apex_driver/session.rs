@@ -89,11 +89,32 @@ impl Goal {
                     let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
                     return Some(Self { text: clean, handles, field: None });
                 }
-                let value = rest.trim_end();
+                // "type hello and press enter": the text ends where a follow-up step begins,
+                // and that step stays in the goal's own words for the model.
+                let lower = rest.to_ascii_lowercase();
+                let cut = [" and then ", ", then ", " then ", " and press ", " and hit ", ", press ", ", and "]
+                    .iter()
+                    .filter_map(|m| lower.find(m).map(|i| (i, m.len())))
+                    .min_by_key(|(i, _)| *i);
+                let (value, after) = match cut {
+                    // Keep the follow-up's own verb ("press enter"), drop only the joining words.
+                    Some((i, _)) => {
+                        let mut after = rest[i..].trim_start_matches([',', ' ']);
+                        for joiner in ["and ", "then "] {
+                            if after.len() >= joiner.len() && after[..joiner.len()].eq_ignore_ascii_case(joiner) {
+                                after = after[joiner.len()..].trim_start();
+                            }
+                        }
+                        (&rest[..i], after.trim())
+                    }
+                    None => (rest, ""),
+                };
+                let value = value.trim_end();
                 if value.is_empty() || value.encode_utf16().count() > 4000 {
                     return None;
                 }
-                return Some(Self { text: "Type v1".into(), handles: HashMap::from([("v1".into(), value.into())]), field: None });
+                let text = if after.is_empty() { "Type v1".to_string() } else { format!("Type v1, then {after}") };
+                return Some(Self { text, handles: HashMap::from([("v1".into(), value.into())]), field: None });
             }
         }
         if wrapped.is_some() && !command.contains(['"', '“', '”']) {
@@ -351,6 +372,12 @@ mod tests {
         assert_eq!(goal.text, "Type v1");
         assert_eq!(goal.handles["v1"], "hello world");
         assert_eq!(goal.field, None);
+        let chained = Goal::parse("type hello world and press enter").unwrap();
+        assert_eq!(chained.text, "Type v1, then press enter");
+        assert_eq!(chained.handles["v1"], "hello world");
+        let then = Goal::parse("type Dear Sam, then press return").unwrap();
+        assert_eq!(then.handles["v1"], "Dear Sam");
+        assert_eq!(then.text, "Type v1, then press return");
         let quoted = Goal::parse(r#"Type "hello" and then press return"#).unwrap();
         assert_eq!(quoted.text, "Type v1 and then press return");
         assert_eq!(quoted.handles["v1"], "hello");
