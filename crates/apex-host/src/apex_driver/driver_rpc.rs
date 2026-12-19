@@ -162,6 +162,16 @@ impl DriverRpc {
         self.call("driver/cue", json!({"action_id":action_id,"pending":pending})).await
     }
 
+    pub(super) async fn navigation_cue(&self, id: &str, gen: u64, rev: u64, nav: &super::navigation::Navigation) -> Reply {
+        self.call("driver/cue", json!({"action_id":id, "pending":true, "navigation":{
+            "browser":nav.browser, "url":nav.url.as_str(), "planning_generation":gen, "intent_revision":rev
+        }})).await
+    }
+
+    pub(super) async fn navigate(&self, id: &str, gen: u64, rev: u64) -> Reply {
+        self.call("driver/navigate", json!({"action_id":id,"planning_generation":gen,"intent_revision":rev})).await
+    }
+
     pub(super) async fn act(&self, binding: Value, proposal: Value, value: Option<&str>) -> Reply {
         let mut params = json!({"binding":binding,"proposal":proposal});
         if let Some(value) = value {
