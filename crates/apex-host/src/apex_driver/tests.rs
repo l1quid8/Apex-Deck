@@ -1798,6 +1798,83 @@ mod live {
         panic!("no fence close after the request ended: {:?}", r.log.lock().unwrap());
     }
 
+    // Review of ca416569 (Asstra): a Return that never reached the helper (declined, unobserved, box gone) left it
+    // listening, so moving the mouse afterwards paused a finished request; and a planner answering plain Return to
+    // "press shift+return" was admitted under Autopilot.
+
+    #[tokio::test]
+    async fn a_return_that_never_goes_still_disarms_the_helper() {
+        for case in ["declined", "observe_failed", "box_gone", "withheld"] {
+            let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
+                if m == "driver/observe" && p["view"] == 2 && case == "observe_failed" { return Some(json!({"__error":"observe_failed"})); }
+                let mut a = default_reply(m, p)?;
+                if m == "driver/observe" && p["view"] == 2 && case == "box_gone" { a["elements"] = json!([]); }
+                if m == "driver/observe" && p["view"] == 2 && case == "withheld" { a["withheld"] = json!("target_gone"); }
+                Some(a)
+            });
+            let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+            let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+            goal(&mut r.app, "type hello into Note and press enter").await;
+            let confirm = r.app.until(is_confirm).await.pop().unwrap();
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+            if case == "declined" {
+                let ask = r.app.until(is_confirm).await.pop().unwrap();
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":ask["action_id"],"approved":false}}));
+            }
+            r.app.goal_over().await;
+            assert_eq!(return_acts(&r), 0, "{case}");
+            let mut closed = false;
+            for _ in 0..50 {
+                if fence_closes_after_act(&r) >= 1 { closed = true; break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(closed, "{case}: no fence close after the request ended: {:?}", r.log.lock().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_spoken_modified_return_is_bound_by_the_host() {
+        use crate::apex_driver::decision::submit_combo;
+        for (said, combo) in [("press shift+return", "shift+return"), ("press shift return", "shift+return"),
+            ("hit Shift-Enter please", "shift+return"), ("press ⇧↩", ""), ("press ⇧ return", "shift+return"),
+            ("press cmd+shift+enter", "cmd+shift+return"), ("press command return", "cmd+return"),
+            ("press option+enter", "option+return"), ("press ctrl return", "ctrl+return"), ("press enter", "return"),
+            ("send it", "return")] {
+            assert_eq!(submit_combo(said).as_deref(), (!combo.is_empty()).then_some(combo), "{said}");
+        }
+        for no in ["press shift+tab", "press shift+return twice", "press cmd+enter in Mail", "click send"] {
+            assert_eq!(submit_combo(no), None, "{no}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_planner_answering_plain_return_to_a_spoken_shift_return_is_refused() {
+        // "…then press shift+return twice" isn't a bare key command, so it is planned. The model answers
+        // plain Return: under Autopilot the Host still refuses, since the person's words name ⇧Return.
+        let d = decider(|n, r| Ok(match n { 0 => replace_field(view_of(r), "e2", "v1"), 1 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
+        let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "type hello into Note and then press shift+return twice").await;
+        let seen = r.app.goal_over().await;
+        assert_eq!(return_acts(&r), 0);
+        assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "Typed, but that wasn't the key you asked for, so I didn't press it");
+    }
+
+    #[tokio::test]
+    async fn a_spoken_shift_return_goes_as_shift_return_without_the_planner() {
+        let d = decider(|n, r| Ok(match n { 0 => replace_field(view_of(r), "e2", "v1"), _ => press_key(view_of(r), "return") }), false);
+        let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "type hello into Note and press shift+return").await;
+        let seen = r.app.goal_over().await;
+        assert_eq!(d.calls.load(Ordering::SeqCst), 1, "only the edit is planned");
+        assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "Typed and pressed ⇧Return");
+        let log = r.log.lock().unwrap();
+        let sent: Vec<_> = log.iter().filter(|(m, p)| m == "driver/act" && p["proposal"]["verb"] == "press_key")
+            .map(|(_, p)| (p["proposal"]["keys"].clone(), p["into"].clone())).collect();
+        assert_eq!(sent, vec![(json!("shift+return"), json!("e2"))]);
+    }
+
     #[tokio::test]
     async fn a_box_that_isnt_there_is_named_before_any_model_call() {
         let d = decider(click_then_finish, false);

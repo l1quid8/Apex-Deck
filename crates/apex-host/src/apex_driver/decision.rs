@@ -345,7 +345,10 @@ impl Run {
             core.goal = None;
             // An edit's pending Return ends with the request (declined, expired, refused or finished): the helper
             // stops listening for it, so moving the mouse afterwards is not a takeover (review of e3d9064b).
-            if matches!(core.submit, Submit::Armed(..)) {
+            // Spent too (review of ca416569): `submit` spends the Return before it observes or asks, so a declined,
+            // expired, refused or unobserved Return ends here with the helper still listening. Closing an idle
+            // helper's fence for this same generation changes nothing else.
+            if core.submit != Submit::None {
                 core.submit = Submit::Spent;
                 let _ = self.rpc.fence_start(false, gen, core.intent_revision, None);
             }
@@ -435,13 +438,67 @@ fn named_fields<'a>(elements: &'a [Element], name: &str) -> Vec<&'a Element> {
 /// asks for next. It is sent by the Host itself into the field just edited (`submit`), never planned: no second
 /// model call sees the edit, and the field must still hold focus when the key goes. Polite and filler words don't
 /// change what is meant (review of 69b7809d: "press enter please" went to the model and could send Return twice).
+#[cfg(test)]
 pub(super) fn submit_key(then: &str) -> bool {
+    submit_combo(then).is_some()
+}
+
+/// The exact Return `submit_key` names, modifiers bound by the Host: "press shift+return" is ⇧Return and nothing
+/// else, never left to the model (review of ca416569: a planner answering plain Return for it was admitted).
+pub(super) fn submit_combo(then: &str) -> Option<String> {
     const FILLER: &[&str] = &["the", "key", "button", "please", "now", "then", "it", "that", "this", "just", "also",
         "and", "right", "away", "for", "me", "too", "message"];
-    let words: Vec<String> = then.split(|c: char| c.is_whitespace() || matches!(c, '.' | '!' | ',' | '?'))
-        .filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+    let words = key_words(then);
     let words: Vec<&str> = words.iter().map(String::as_str).filter(|w| !FILLER.contains(w)).collect();
-    matches!(words.as_slice(), ["press" | "hit" | "tap" | "push", "enter" | "return"] | ["enter" | "return"] | ["send" | "submit"])
+    if matches!(words.as_slice(), ["send" | "submit"]) {
+        return Some("return".into());
+    }
+    let rest = match words.as_slice() {
+        ["press" | "hit" | "tap" | "push", rest @ ..] => rest,
+        rest => rest,
+    };
+    let (key, mods) = rest.split_last()?;
+    if !matches!(*key, "enter" | "return") || mods.iter().any(|m| modifier(m).is_none()) {
+        return None;
+    }
+    Some(return_combo(mods.iter().filter_map(|m| modifier(m))))
+}
+
+/// The modified Return the person's own words name, if any ("…and press ⇧ enter" → "shift+return"): the first
+/// Return or Enter with one or more modifier words right before it. A plain Return gives `None`.
+fn spoken_modified_return(text: &str) -> Option<String> {
+    let words = key_words(text);
+    let at = words.iter().position(|w| w == "enter" || w == "return")?;
+    let mods: Vec<&str> = words[..at].iter().rev().map_while(|w| modifier(w)).collect();
+    (!mods.is_empty()).then(|| return_combo(mods.into_iter().rev()))
+}
+
+/// Lowercase words, split on spaces, punctuation and `+`/`-`, with ⌘⇧⌥⌃ standing alone.
+fn key_words(text: &str) -> Vec<String> {
+    let spaced: String = text.chars().flat_map(|c| match c {
+        '⌘' | '⇧' | '⌥' | '⌃' => vec![' ', c, ' '],
+        c => vec![c],
+    }).collect();
+    spaced.split(|c: char| c.is_whitespace() || matches!(c, '.' | '!' | ',' | '?' | '+' | '-'))
+        .filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+fn modifier(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "shift" | "⇧" => "shift",
+        "cmd" | "command" | "⌘" => "cmd",
+        "option" | "opt" | "alt" | "⌥" => "option",
+        "ctrl" | "control" | "⌃" => "ctrl",
+        _ => return None,
+    })
+}
+
+/// "cmd+shift+return" in a fixed order, each modifier once.
+fn return_combo<'a>(mods: impl Iterator<Item = &'a str>) -> String {
+    let mods: Vec<&str> = mods.collect();
+    let mut out: Vec<&str> = ["cmd", "ctrl", "option", "shift"].into_iter().filter(|m| mods.contains(m)).collect();
+    out.push("return");
+    out.join("+")
 }
 
 /// A key the model proposes that would submit the box: Return or Enter, with or without modifiers. Returns the
@@ -672,6 +729,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let Some(Goal { text: goal_text, handles, field, then }) = goal else {
             return run.end(gen, "steer", "no_goal", "Try Type “your text” into Field Name");
         };
+        // A modified Return the person's own words name binds any Return the model proposes for this goal.
+        let spoken_return = spoken_modified_return(&goal_text);
 
         let view = {
             let mut core = run.core.lock().unwrap();
@@ -910,6 +969,13 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 // Host's one-use `submit` into that box, and once tried never again, Continue included (review of
                 // 69b7809d: "…and press enter please" reached the model, which sent a bare Return twice).
                 if let Some(combo) = submits(keys).filter(|_| run.core.lock().unwrap().submit != Submit::None) {
+                    // Words that name a modified Return bind it: the model's answer can't turn "shift+return" (a new
+                    // line in many chats) into a plain Return that sends, Autopilot included (review of ca416569).
+                    if spoken_return.as_ref().is_some_and(|asked| *asked != combo) {
+                        run.deps.activity.log("notice", json!({"code":"submit_key_mismatch"}));
+                        return run.end(gen, "steer", "submit_key_mismatch",
+                            "Typed, but that wasn't the key you asked for, so I didn't press it");
+                    }
                     return submit(run, gen, &combo).await;
                 }
                 let label = key_label(keys);
@@ -978,8 +1044,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     core.submit = Submit::Armed(label, role, value.clone().unwrap_or_default());
                 }
                 // "…and press enter": sent by the Host, never planned.
-                if then.as_deref().is_some_and(submit_key) {
-                    return submit(run, gen, "return").await;
+                if let Some(combo) = then.as_deref().and_then(submit_combo) {
+                    return submit(run, gen, &combo).await;
                 }
                 // Anything else is a goal of its own, in the person's words, planned from a fresh look.
                 let Some(next) = then.as_deref().and_then(Goal::parse) else {
@@ -1068,7 +1134,7 @@ async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
     let receipt = confirm_and_act(run, gen, view, &proposal, &doing, &ask, None, Some(&target), false).await?;
     match receipt.status {
         ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange =>
-            run.end(gen, "status", "submitted", "Typed and pressed Return"),
+            run.end(gen, "status", "submitted", &format!("Typed and pressed {key}")),
         // Never retried: the goal is spent, so Continue only says so.
         ReceiptStatus::Uncertain => held(run, gen),
         ReceiptStatus::Refused if receipt.detail.starts_with("field_focus_changed") =>
@@ -1637,11 +1703,11 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plain_enter_return_send_or_submit_is_the_hosts_own_submit() {
+    fn only_a_bare_return_enter_send_or_submit_is_the_hosts_own_submit() {
         for yes in ["press enter", "hit return", "press the Enter key", "press Return!", "hit enter.", "send it", "submit"] {
             assert!(submit_key(yes), "{yes}");
         }
-        for no in ["press enter twice", "press tab", "click send", "press cmd+enter", "send it to Bob"] {
+        for no in ["press enter twice", "press tab", "click send", "press cmd+tab", "send it to Bob"] {
             assert!(!submit_key(no), "{no}");
         }
     }

@@ -385,7 +385,7 @@ final class LiveHelperBackendTests: XCTestCase {
         return nil
       } catch let e as LiveNotDelivered { return e.code } catch { return "other" }
     }
-    XCTAssertNil(attempt()); XCTAssertEqual(went, 1); XCTAssertEqual(order, ["focus", "value"])
+    XCTAssertNil(attempt()); XCTAssertEqual(went, 1); XCTAssertEqual(order, ["focus", "value", "focus", "focus"])
     focused = nil; XCTAssertEqual(attempt(), "field_focus_changed")  // no waiting for it to come back
     focused = 12; XCTAssertEqual(attempt(), "field_focus_changed")   // a child or another control
     focused = 11; value = "other draft"; XCTAssertEqual(attempt(), "field_value_changed")
@@ -398,6 +398,37 @@ final class LiveHelperBackendTests: XCTestCase {
     // Exact UTF-16: a precomposed é is not the same text as e + combining accent.
     XCTAssertFalse(LiveHelperBackend.stillTyped("caf\u{E9}", "cafe\u{301}"))
     XCTAssertTrue(LiveHelperBackend.stillTyped("caf\u{E9}", "caf\u{E9}"))
+  }
+
+  /// Review of ca416569: the value read can take 100 ms, and focus can move inside the app meanwhile (to another
+  /// field or a password field) while the edited element still answers "hello". Focus is read again after the value
+  /// and after the role check; any move, a protected element or no answer sends nothing.
+  func testFocusMovingDuringTheFinalValueReadSendsNoReturn() {
+    let edit = LiveHelperBackend.SubmitRecord(field: 11, windowID: 7, text: "hello")
+    var reads = 0, went = 0
+    func attempt(value: @escaping () -> String?, focused: @escaping (Int) -> Int?) -> String? {
+      reads = 0
+      do {
+        try LiveHelperBackend.returnMayGo(edit, value: value, stillOpen: {},
+          focused: { reads += 1; return focused(reads) }, frontmost: { true },
+          go: { went += 1 }, same: ==, protected: { $0 == 13 })
+        return nil
+      } catch let e as LiveNotDelivered { return e.code } catch { return "other" }
+    }
+    var current: Int? = 11
+    // Moved to field 12, or protected field 13, during the value read.
+    for moved in [12, 13] {
+      current = 11
+      XCTAssertEqual(attempt(value: { current = moved; return "hello" }, focused: { _ in current }), "field_focus_changed")
+    }
+    // Moved to 13 between the second and third focus reads (during the role check).
+    XCTAssertEqual(attempt(value: { "hello" }, focused: { $0 >= 3 ? 13 : 11 }), "field_focus_changed")
+    // Focus can't be read after the value.
+    XCTAssertEqual(attempt(value: { "hello" }, focused: { $0 >= 2 ? nil : 11 }), "field_focus_changed")
+    XCTAssertEqual(went, 0)
+    // Unchanged: exactly one key.
+    XCTAssertNil(attempt(value: { "hello" }, focused: { _ in 11 }))
+    XCTAssertEqual(went, 1)
   }
 
   func testKeysGoOnlyWhereTheFieldWasFixed() {

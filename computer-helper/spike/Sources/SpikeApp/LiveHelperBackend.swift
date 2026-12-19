@@ -774,14 +774,21 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   /// Right before the Host's Return (`pressKeyIn`): the edited element itself holds focus now (not something inside
-  /// it, and no waiting for focus to come back), unprotected, its app in front, nothing stopped; then, last, it still
-  /// holds exactly the typed text, and `go` (the key's own final check) runs after that read.
+  /// it, and no waiting for focus to come back), unprotected, its app in front, nothing stopped; then it still holds
+  /// exactly the typed text; then focus is read again (still that element, unprotected); and `go` (the key's own
+  /// final check: Stop, takeover, app in front) runs last.
   static func returnMayGo<E>(_ edit: SubmitRecord<E>, value: () -> String?, stillOpen: () throws -> Void,
     focused: () -> E?, frontmost: () -> Bool, go: () throws -> Void, same: (E, E) -> Bool,
     protected: (E) -> Bool) throws {
     _ = try awaitKeys(.field(edit.field), wait: 0, stillOpen: stillOpen, focused: focused, frontmost: frontmost,
       go: {
         guard stillTyped(value(), edit.text) else { throw LiveNotDelivered(code: "field_value_changed") }
+        // The value read can take up to 100 ms, and focus can move inside the app meanwhile (to a password field,
+        // say) while the old element still answers with the typed text (review of ca416569). Focus is read again
+        // after it: the same element, unprotected, and the same element once more after the role reads. Separate
+        // AX calls can't be atomic; this narrows the gap to the key's own last check.
+        guard let now = focused(), same(now, edit.field), !protected(now), let again = focused(), same(again, edit.field)
+        else { throw LiveNotDelivered(code: "field_focus_changed") }
         try go()
       }, same: same, within: { _, _ in false }, protected: protected, now: { 0 }, sleep: { _ in })
   }
