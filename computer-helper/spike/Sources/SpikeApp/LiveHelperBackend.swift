@@ -100,11 +100,69 @@ enum LiveTargetChoice {
   }
 }
 
+/// Per binding, not per site. A failed read must not create an apparent page change.
+/// Only the sequence number goes on the wire. A hash collision means no confirmation.
+final class LivePageTracker {
+  private let lock = NSLock()
+  private var closed = false
+  private var last: Int?
+  private var counter: UInt32 = 0
+
+  func reset(closing: Bool = false) {
+    lock.lock(); defer { lock.unlock() }
+    last = nil
+    counter = 0
+    if closing { closed = true }
+  }
+
+  func revision(_ url: URL?) -> UInt32? {
+    guard let url, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+      let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
+      let host = parts.host, LiveSession.hostName(host.lowercased()) != nil,
+      parts.user == nil, parts.password == nil else { return nil }
+    parts.fragment = nil
+    guard let hash = parts.string?.hashValue else { return nil }
+    lock.lock(); defer { lock.unlock() }
+    guard !closed else { return nil }
+    if last != hash {
+      last = hash
+      if counter < UInt32.max { counter += 1 }
+    }
+    return counter
+  }
+
+  /// Keep the existing first-document handoff check. A revision additionally
+  /// requires one top-level web area. Never descend into its embedded frames.
+  static func document<Node: Hashable>(_ root: Node, isWebArea: (Node) -> Bool?,
+    onFirst: (Node) -> Void = { _ in }, children: (Node) -> [Node]?) -> (first: Node?, unique: Bool) {
+    var queue = [root], seen = Set<Node>()
+    var first: Node?
+    var complete = true
+    var index = 0
+    while index < queue.count && seen.count < 400 {
+      let node = queue[index]
+      index += 1
+      guard seen.insert(node).inserted else { continue }
+      guard let isPage = isWebArea(node) else { complete = false; continue }
+      if isPage {
+        guard first == nil else { return (first, false) }
+        first = node
+        onFirst(node)
+      } else {
+        guard let next = children(node) else { complete = false; continue }
+        queue += next
+      }
+    }
+    return (first, first != nil && complete && index == queue.count)
+  }
+}
+
 /// The real `LiveBackend`: binds the front-most allowed window, projects it, revalidates a ref
 /// right before input, and delivers one foreground effect verified by `ActionCheck`.
 /// Everything except `abortDial`/`close` runs on the session's serial action queue.
 final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private let ax = Accessibility()
+  private let pageTracker = LivePageTracker()
   /// The reservation's own latch: real input in the target during an act refuses it.
   private let latch = Latch()
   private weak var activity: ActivityTap?
@@ -165,18 +223,25 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   func page() throws -> LivePage {
     guard let t = target, !t.app.isTerminated, windowNumber(t.window) == t.windowID else { throw Refusal("target_gone") }
     return ax.withDeadline(0.5) {
-      var queue = [t.window]
-      var seen = Set<AXUIElement>()
-      while !queue.isEmpty, seen.count < 400 {
-        let next = queue.removeFirst()
-        guard seen.insert(next).inserted else { continue }
-        if string(next, kAXRoleAttribute) == "AXWebArea" {
-          let url = attr(next, kAXURLAttribute).flatMap { CFGetTypeID($0) == CFURLGetTypeID() ? ($0 as! URL) : nil }
-          return LivePage(host: url?.host, loaded: attr(next, "AXLoaded") as? Bool)
+      var url: URL?, loaded: Bool?
+      let result = LivePageTracker.document(t.window, isWebArea: { node in
+        string(node, kAXRoleAttribute).map { $0 == "AXWebArea" }
+      }, onFirst: { node in
+        // Preserve the first page's handoff result even when checking the
+        // rest of the window for a second top-level document exhausts the budget.
+        url = attr(node, kAXURLAttribute).flatMap { CFGetTypeID($0) == CFURLGetTypeID() ? ($0 as! URL) : nil }
+        loaded = attr(node, "AXLoaded") as? Bool
+      }, children: { node in
+        // The preceding role read sets a bounded timeout. Missing children
+        // are normal for a leaf. A timeout is not proof of an empty subtree.
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &value) {
+        case .success: return value as? [AXUIElement]
+        case .attributeUnsupported, .noValue: return []
+        default: return nil
         }
-        queue += attr(next, kAXChildrenAttribute) as? [AXUIElement] ?? []
-      }
-      return LivePage(host: nil, loaded: nil)
+      })
+      return LivePage(host: url?.host, loaded: loaded, revision: result.unique ? pageTracker.revision(url) : nil)
     }
   }
 
@@ -197,6 +262,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   /// Drops the previous binding (capture, input latch, tap listener) before a new goal binds its own.
   private func releaseTarget() {
+    pageTracker.reset()
     searchBinding = nil
     capture?.stop(); capture = nil; captureStarted = false
     if let listener { activity?.remove(listener); self.listener = nil }
@@ -881,6 +947,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   func abortDial() { dials.abort() }
 
   func close() {
+    pageTracker.reset(closing: true)
     guard dials.shutdown() else { return }
     capture?.stop()
     if let listener { activity?.remove(listener) }

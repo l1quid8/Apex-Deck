@@ -169,10 +169,11 @@ pub(super) fn result_action(obs: &Observation, old: &[String], verb: &Verb) -> b
 /// revalidates the click. Never put a quoted name or screen text in instructions.
 pub(super) enum Selection {
     Back,
+    Playback { target: String, pause: bool },
     Switch { target: String, name: String },
     Play { target: String },
     Draft { target: String, value: String },
-    Ordinal,
+    Ordinal { position: usize },
 }
 
 fn same_name(a: &str, b: &str) -> bool {
@@ -182,6 +183,27 @@ fn same_name(a: &str, b: &str) -> bool {
 fn action(e: &Element) -> bool {
     matches!(e.role.as_str(), "AXButton" | "AXLink" | "AXCell" | "AXRow" | "AXTab" | "AXRadioButton" | "AXMenuItem")
         && e.actions.iter().any(|a| a == "press")
+}
+
+/// Match the whole button name, allowing a single keyboard shortcut as metadata.
+/// Never turn "Play next", "Pause ad" or "Play (2)" into a player toggle.
+fn player_label(label: &str) -> Option<bool> {
+    let label = label.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    let (name, suffix) = label.split_once(' ').unwrap_or((&label, ""));
+    if !suffix.is_empty() {
+        let shortcut = suffix.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+            .or_else(|| suffix.strip_prefix("keyboard shortcut "))?;
+        if shortcut.len() != 1 || !shortcut.as_bytes()[0].is_ascii_alphabetic() { return None; }
+    }
+    match name { "pause" => Some(true), "play" => Some(false), _ => None }
+}
+
+fn player_button(obs: &Observation, pause: bool) -> Option<&Element> {
+    // Count disabled and conflicting matches too. The button only has meaning
+    // when the observation identifies one player in one unambiguous state.
+    let e = unique(obs, |e| player_label(&e.label).is_some())?;
+    (player_label(&e.label) == Some(pause) && e.role == "AXButton" && e.enabled
+        && action(e) && e.frame[2] > 0 && e.frame[3] > 0).then_some(e)
 }
 
 /// A link can include metadata in its accessible name. Require the complete
@@ -195,6 +217,43 @@ fn title_matches(obs: &Observation, link: &Element, title: &str) -> bool {
         text.role == "AXStaticText" && same_name(&text.label, title)
             && width > 0 && height > 0 && l >= x && t >= y && l + width <= x + w && t + height <= y + h
     })
+}
+
+/// A list of linked titles often exposes the title as a child and additional
+/// metadata in the link's accessible name. Use the visible rows to check an
+/// ordinal, without interpreting the site's metadata or navigation labels.
+fn ordered_link(obs: &Observation, target: &str, position: usize) -> bool {
+    let Some(chosen) = find_element(obs, target) else { return false };
+    if !chosen.enabled || chosen.role != "AXLink" || !action(chosen) || chosen.label.trim().is_empty()
+        || !is_element_ref(target) || obs.elements.iter().filter(|e| e.element_ref == target).count() != 1 {
+        return false;
+    }
+    let header = unique(obs, search_box).map_or(0, |e| e.frame[1].saturating_add(e.frame[3]));
+    let mut rows = obs.elements.iter().filter(|link| {
+        let [x, y, w, h] = link.frame.map(i128::from);
+        link.role == "AXLink" && w > 0 && h > 0 && y >= i128::from(header)
+            && obs.elements.iter().any(|child| {
+                let [l, t, width, height] = child.frame.map(i128::from);
+                matches!(child.role.as_str(), "AXHeading" | "AXStaticText")
+                    && width > 0 && height > 0 && l >= x && t >= y && l + width <= x + w && t + height <= y + h
+                    && !child.label.trim().is_empty()
+                    && (child.role == "AXHeading" || link.label.strip_prefix(&child.label)
+                        .is_some_and(|suffix| suffix.starts_with(' ') && !suffix.trim().is_empty()))
+            })
+    }).collect::<Vec<_>>();
+    if rows.is_empty() {
+        // Some helpers expose no child text. Leave the visual choice to the
+        // planner, but don't allow a link in the page header.
+        return chosen.frame[1] >= header && chosen.frame[2] > 0 && chosen.frame[3] > 0;
+    }
+    rows.sort_by_key(|e| e.frame[1]);
+    // Overlapping rows and multiple columns don't establish reading order.
+    if rows.windows(2).any(|r| {
+        let [x, y, w, h] = r[0].frame.map(i128::from);
+        let [l, t, width, _] = r[1].frame.map(i128::from);
+        y + h > t || l + width <= x || x + w <= l
+    }) { return false; }
+    rows.get(position).is_some_and(|row| row.element_ref == target)
 }
 
 fn nearby_credit(link: &Element, credit: &Element, name: &str) -> bool {
@@ -234,16 +293,37 @@ impl Selection {
     pub(super) fn resolve(text: &str, handles: &std::collections::HashMap<String, String>, obs: &Observation, browser: bool) -> Result<Option<Self>, &'static str> {
         let request = text.trim().trim_end_matches('.').to_ascii_lowercase();
         if handles.is_empty() {
+            let pause = match request.as_str() {
+                "pause playback" | "pause the video" | "pause this video" | "pause the audio" => Some(true),
+                "resume playback" | "resume the video" | "resume this video" | "resume the audio" => Some(false),
+                _ => None,
+            };
+            if let Some(pause) = pause {
+                let button = player_button(obs, pause).ok_or("I couldn't identify a single playback control")?;
+                return Ok(Some(Self::Playback { target: button.element_ref.clone(), pause }));
+            }
             if browser && matches!(request.as_str(), "go back" | "go back to the results" | "go back to the previous page") {
                 return Ok(Some(Self::Back));
             }
             let words: Vec<_> = request.split_whitespace().collect();
-            if browser && matches!(words.as_slice(), ["play", "the", "first" | "second" | "third" | "fourth" | "fifth", "video"]) {
-                return Ok(Some(Self::Ordinal));
+            if let ["play", "the", ordinal, "video"] = words.as_slice() {
+                if browser {
+                    if let Some(position) = ["first", "second", "third", "fourth", "fifth"].iter().position(|v| v == ordinal) {
+                        return Ok(Some(Self::Ordinal { position }));
+                    }
+                }
             }
             return Ok(None);
         }
         if let Some((name, value)) = draft_parts(&request) {
+            // Ordinary document instructions also say "in … type …". Route them
+            // to the planner unless the user or a visible editor indicates chat.
+            let message = request.split(|c: char| !c.is_alphanumeric())
+                .any(|w| matches!(w, "draft" | "message" | "reply" | "dm" | "room" | "chat" | "channel"));
+            if !message && !obs.elements.iter().any(|e| is_text_box(e)
+                && e.label.split_whitespace().next().is_some_and(|s| s.eq_ignore_ascii_case("message"))) {
+                return Ok(None);
+            }
             let name = handles.get(name).map_or(name, String::as_str);
             let reason = "I couldn't verify the destination for this draft";
             if name.trim().is_empty() || !handles.contains_key(value) || !selected(obs, name) {
@@ -285,6 +365,8 @@ impl Selection {
     pub(super) fn prompt(&self, goal: &str) -> String {
         match self {
             Self::Back => format!("{goal}. For browser Back use press_key with keys cmd+leftbracket once."),
+            Self::Playback { target, .. } =>
+                format!("{goal}. Verify the player and click its control at ref {target} once. Omit coordinates. Otherwise ask."),
             Self::Draft { target, value } =>
                 format!("Draft in the verified message field. Use replace_field with ref {target} and value {value} once. Never submit."),
             Self::Switch { target, .. } =>
@@ -293,7 +375,7 @@ impl Selection {
                 let request = goal.replacen("v1", &format!("the item at ref {target}"), 1);
                 format!("{request}. Its exact title was matched locally. Verify the creator, then click ref {target} once. Omit coordinates. Otherwise ask.")
             }
-            Self::Ordinal => format!("{goal}. Choose the matching video link by ref. Skip ads and playlists."),
+            Self::Ordinal { .. } => format!("{goal}. Choose the matching video link by ref. Skip ads and playlists."),
         }
     }
 
@@ -302,9 +384,9 @@ impl Selection {
             (_, Verb::Ask { .. } | Verb::Stop { .. } | Verb::Wait { .. }) => true,
             (Self::Back, Verb::PressKey { keys }) => keys == "cmd+leftbracket",
             (Self::Draft { target, value }, Verb::ReplaceField { target: t, value: v }) => t == target && v == value,
-            (Self::Switch { target, .. } | Self::Play { target }, Verb::Click { target: proposed }) => target == proposed,
-            (Self::Ordinal, Verb::Click { target }) => find_element(obs, target)
-                .is_some_and(|e| e.enabled && e.role == "AXLink" && action(e) && !e.label.trim().is_empty()),
+            (Self::Switch { target, .. } | Self::Play { target } | Self::Playback { target, .. },
+                Verb::Click { target: proposed }) => target == proposed,
+            (Self::Ordinal { position }, Verb::Click { target }) => ordered_link(obs, target, *position),
             _ => false,
         }
     }
@@ -316,9 +398,16 @@ pub(super) struct Confirmation {
 }
 
 impl Confirmation {
+    pub(super) fn same_player(&self, now: &Observation, expected_pause: bool) -> bool {
+        let Selection::Playback { target, .. } = &self.selection else { return false };
+        self.before.app == now.app && self.before.window_title == now.window_title
+            && self.before.image_size == now.image_size
+            && find_element(&self.before, target).zip(player_button(now, expected_pause))
+                .is_some_and(|(old, new)| old.frame == new.frame)
+    }
+
     pub(super) fn changed(&self, now: &Observation) -> bool {
         self.before.app == now.app && match &self.selection {
-            Selection::Back => !now.window_title.trim().is_empty() && self.before.window_title != now.window_title,
             Selection::Switch { name, .. } => !selected(&self.before, name) && selected(now, name),
             _ => false,
         }

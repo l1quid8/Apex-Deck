@@ -400,6 +400,7 @@ impl Ctx {
             deps: deps.clone(),
             target: target.clone(),
             rebind: self.rebind.clone(),
+            back: Default::default(),
         };
         let receiver = cancel.subscribe();
         self.cancel = Some(cancel);

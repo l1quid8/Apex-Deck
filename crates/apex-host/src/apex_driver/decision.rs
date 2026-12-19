@@ -292,6 +292,11 @@ pub(super) async fn ensure_cue_clear(rpc: &DriverRpc, core: &Shared) {
     }
 }
 
+pub(super) struct BackRequest {
+    app: String,
+    bundle: String,
+}
+
 pub(super) struct Run {
     pub rpc: Arc<DriverRpc>,
     pub core: Shared,
@@ -301,6 +306,9 @@ pub(super) struct Run {
     pub target: watch::Receiver<Option<bool>>,
     /// Re-binds the front-most window (after an app was opened); publishes through `target`.
     pub rebind: Arc<dyn Fn() + Send + Sync>,
+    /// Set once for an explicit Back in this generation. An ordinary shortcut
+    /// in an editor must never trigger a page read.
+    pub back: std::sync::OnceLock<BackRequest>,
 }
 
 impl Run {
@@ -559,6 +567,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
     let mut edited_search: Option<(progress::Form, String)> = None;
     let mut previous_results: Option<Vec<String>> = None;
     let mut confirmation: Option<progress::Confirmation> = None;
+    let mut waited_for_player = false;
     let mut unchanged_scrolls = 0;
     let mut retried_scroll = false;
     let mut last_receipt: Option<Receipt> = None;
@@ -645,6 +654,22 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
 
         if let Some(check) = &confirmation {
+            if let progress::Selection::Playback { pause, .. } = &check.selection {
+                if check.same_player(&observation, !pause) {
+                    let message = if *pause { "Clicked Pause and the button now says Play" }
+                        else { "Clicked Play and the button now says Pause" };
+                    return run.end(gen, "status", "playback_changed", message);
+                }
+                if !waited_for_player && check.same_player(&observation, *pause) {
+                    // An unchanged control can lag. Observe once more without
+                    // another proposal, approval or input.
+                    waited_for_player = true;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    run.alive(gen)?;
+                    continue;
+                }
+                return run.end(gen, "warn", "playback_unverified", "I couldn't confirm the playback control changed");
+            }
             return if check.changed(&observation) {
                 run.end(gen, "status", "navigation_changed", "The view changed")
             } else {
@@ -912,6 +937,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             let mut core = run.core.lock().unwrap();
             if core.planning_generation != gen { return None; }
             local_goal = core.goal.take();
+            if matches!(selection, Some(progress::Selection::Back)) {
+                let request = BackRequest { app: observation.app.clone(), bundle: core.target_bundle.clone()? };
+                run.back.set(request).ok()?;
+            }
         }
         if !run.core.lock().unwrap().budget_left_for((run.deps.caps)().autopilot) {
             run.alive(gen)?;
@@ -951,7 +980,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     if matches!(step, progress::Selection::Draft { .. }) {
                         return run.end(gen, "status", "typed", "Typed without submitting");
                     }
-                    if matches!(step, progress::Selection::Play { .. } | progress::Selection::Ordinal) {
+                    if matches!(step, progress::Selection::Ordinal { .. }) {
+                        return run.end(gen, "status", "link_clicked", "Clicked a link");
+                    }
+                    if matches!(step, progress::Selection::Play { .. }) {
                         return run.end(gen, "status", "item_clicked", "Clicked the item");
                     }
                     confirmation = Some(progress::Confirmation { selection: step, before: observation });
@@ -974,8 +1006,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
             ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if search.is_some() =>
                 return run.end(gen, "warn", "search_unverified", "I couldn't verify the search step, so I stopped"),
-            ReceiptStatus::Verified if cursor_only && receipt.effects == 1 =>
-                return run.end(gen, "status", "typed", "Typed at the cursor"),
+            ReceiptStatus::Verified if cursor_only && receipt.effects == 1 => {
+                let message = if no_return { "You said not to press Return, so I didn't" } else { "Typed at the cursor" };
+                return run.end(gen, "status", "typed", message);
+            }
             ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if cursor_only =>
                 return run.end(gen, "warn", "edit_unverified", "I couldn't verify the edit — check the text"),
             ReceiptStatus::Verified if previous_results.is_some() && matches!(proposal.verb, Verb::Click { .. }) && receipt.effects == 1 =>
@@ -1208,6 +1242,50 @@ fn page_shows(page: &Value, domain: &str) -> bool {
     site(&host) == site(&domain.to_ascii_lowercase()) && page["loaded"].as_bool() != Some(false)
 }
 
+fn page_revision(page: &Value) -> Option<u32> {
+    let host = page["host"].as_str()?;
+    if host.is_empty() || host.len() > 253 || !host.split('.').all(|part| {
+        !part.is_empty() && part.len() <= 63 && !part.starts_with('-') && !part.ends_with('-')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) { return None; }
+    u32::try_from(page["revision"].as_u64()?).ok().filter(|v| *v > 0)
+}
+
+/// A changed title can be an unread count. Read the bound page after one
+/// verified Back and report only a loaded address change. No second key.
+async fn finish_back(run: &Run, gen: u64, request: &BackRequest, baseline: u32) -> Option<()> {
+    let unverified = || run.end(gen, "warn", "back_unverified", "I pressed Back but couldn't confirm the page changed");
+    let view = {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen { return None; }
+        let view = core.next_view;
+        core.next_view += 1;
+        view
+    };
+    let fresh = run.rpc.observe(view, false).await;
+    run.alive(gen)?;
+    if !fresh.ok().and_then(|v| parse_observation(v, view))
+        .is_some_and(|o| o.app == request.app && o.withheld.is_none()) {
+        return unverified();
+    }
+    let deadline = Instant::now() + PAGE_WAIT.min(Duration::from_secs(3));
+    loop {
+        run.alive(gen)?;
+        if Instant::now() >= deadline { return unverified(); }
+        let result = timeout_at(deadline, run.rpc.page()).await;
+        run.alive(gen)?;
+        let Ok(Ok(page)) = result else { return unverified() };
+        if run.core.lock().unwrap().target_bundle.as_ref() != Some(&request.bundle) { return unverified(); }
+        if let Some(revision) = page_revision(&page) {
+            if revision < baseline { return unverified(); }
+            if revision > baseline && page["loaded"] == true {
+                return run.end(gen, "status", "back_changed", "The page changed");
+            }
+        }
+        tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(200))).await;
+    }
+}
+
 /// "open <app> [and …]": find the installed app, bring it forward (⌘↵ or Autopilot), bind its
 /// window, then hand the rest of the goal to the planner in that app. A name that isn't an
 /// installed app is an ordinary goal ("open the second message").
@@ -1419,6 +1497,26 @@ async fn confirm_and_act(
         run.end(gen, "warn", "fence_failed", "I couldn't start that");
         return None;
     }
+    let back = if let Some(request) = run.back.get() {
+        // The approval wait may have outlasted the page. Read the baseline
+        // after approval and recheck generation and permissions before input.
+        let page = run.rpc.page().await;
+        run.alive(gen)?;
+        let caps = (run.deps.caps)();
+        let baseline = page.ok().as_ref().and_then(page_revision).filter(|_| {
+            matches!(&proposal.verb, Verb::PressKey { keys } if keys == "cmd+leftbracket")
+                && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
+                && run.core.lock().unwrap().target_bundle.as_ref() == Some(&request.bundle)
+        });
+        let Some(revision) = baseline else {
+            let _ = run.rpc.fence(false, gen, rev).await;
+            run.alive(gen)?;
+            run.core.lock().unwrap().acting = false;
+            run.end(gen, "warn", "back_unavailable", "I couldn't verify the page, so I didn't press Back");
+            return None;
+        };
+        Some((request, revision))
+    } else { None };
     let binding = json!({"owner":{"kind":"driver_session","session":session},
         "planning_generation":gen,"intent_revision":rev,"view":view,"action_id":action_id});
     let verb = verb_name(&proposal.verb);
@@ -1450,6 +1548,11 @@ async fn confirm_and_act(
     }
     run.alive(gen)?;
     match (result, receipt) {
+        (_, Some(r)) if back.is_some() && r.status == ReceiptStatus::Verified && r.effects == 1 => {
+            let (request, baseline) = back?;
+            finish_back(run, gen, request, baseline).await;
+            None
+        }
         (_, Some(receipt)) => Some(receipt),
         // A reply that is not ours (stale / foreign receipt) must never lead to another act.
         (Ok(_), None) => {

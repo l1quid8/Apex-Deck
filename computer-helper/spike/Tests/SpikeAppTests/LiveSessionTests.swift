@@ -241,16 +241,62 @@ final class LiveSessionTests: XCTestCase {
     let reply = result(call("driver/page"))
     XCTAssertEqual(reply["host"] as? String, "www.youtube.com")
     XCTAssertEqual(reply["loaded"] as? Bool, true)
+    XCTAssertTrue(reply["revision"] is NSNull)
+    backend.shownPage = LivePage(host: "example.org", loaded: true, revision: 2)
+    let updated = result(call("driver/page"))
+    XCTAssertEqual(Set(updated.keys), ["host", "loaded", "revision"])
+    let wire = try? JSONSerialization.data(withJSONObject: updated)
+    let decoded = wire.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    XCTAssertEqual(decoded?["revision"] as? Int, 2)
+    backend.shownPage = LivePage(host: "example.org", loaded: true, revision: 0)
+    XCTAssertTrue(result(call("driver/page"))["revision"] is NSNull)
     backend.shownPage = LivePage(host: "WWW.Example.ORG", loaded: nil)
     let unsure = result(call("driver/page"))
     XCTAssertEqual(unsure["host"] as? String, "www.example.org")
     XCTAssertTrue(unsure["loaded"] is NSNull)
     backend.shownPage = LivePage(host: nil, loaded: false)
     XCTAssertTrue(result(call("driver/page"))["host"] is NSNull)
-    backend.shownPage = LivePage(host: "evil.example/path?q=secret", loaded: true)
-    XCTAssertTrue(result(call("driver/page"))["host"] is NSNull, "anything but a host name is dropped")
+    backend.shownPage = LivePage(host: "evil.example/path?q=secret", loaded: true, revision: 3)
+    let invalid = result(call("driver/page"))
+    XCTAssertTrue(invalid["host"] is NSNull, "anything but a host name is dropped")
+    XCTAssertTrue(invalid["revision"] is NSNull)
     XCTAssertTrue(backend.delivered.isEmpty)
     XCTAssertEqual(ended, 0)
+  }
+
+  func testPageRevisionIgnoresFragmentsAndInvalidReadsAndResetsOnRebind() {
+    let tracker = LivePageTracker()
+    let first = URL(string: "https://example.org/path?q=first")
+    XCTAssertEqual(tracker.revision(first), 1)
+    XCTAssertEqual(tracker.revision(URL(string: "https://example.org/path?q=first#section")), 1)
+    XCTAssertNil(tracker.revision(nil))
+    for url in ["file:///tmp/example", "brave://settings", "about:blank", "data:text/plain,example",
+                "javascript:void(0)", "https://user@example.org/", "https://:word@example.org/", "https:///a"] {
+      XCTAssertNil(tracker.revision(URL(string: url)), url)
+    }
+    XCTAssertEqual(tracker.revision(first), 1)
+    XCTAssertEqual(tracker.revision(URL(string: "https://example.org/path?q=second")), 2)
+    XCTAssertEqual(tracker.revision(URL(string: "https://example.org/another")), 3)
+    XCTAssertEqual(tracker.revision(first), 4)
+    tracker.reset()
+    XCTAssertEqual(tracker.revision(first), 1)
+    tracker.reset(closing: true)
+    XCTAssertNil(tracker.revision(first))
+  }
+
+  func testPageRevisionRequiresOneTopLevelWebAreaAndIgnoresEmbeddedFrames() {
+    let web: Set = [2, 3, 4]
+    let page = LivePageTracker.document(0, isWebArea: web.contains) { node in
+      XCTAssertNotEqual(node, 2, "a page's own frames are never traversed")
+      return [0: [1], 1: [0, 2], 2: [3]][node] ?? []
+    }
+    XCTAssertEqual(page.first, 2)
+    XCTAssertTrue(page.unique)
+    XCTAssertFalse(LivePageTracker.document(0, isWebArea: web.contains) { _ in [2, 4] }.unique)
+    XCTAssertFalse(LivePageTracker.document(0, isWebArea: web.contains) { _ in [] }.unique)
+    XCTAssertFalse(LivePageTracker.document(0, isWebArea: web.contains) { $0 == 0 ? [2, 5] : [$0 + 1] }.unique)
+    XCTAssertFalse(LivePageTracker.document(0, isWebArea: web.contains) { $0 == 0 ? [2, 5] : nil }.unique)
+    XCTAssertFalse(LivePageTracker.document(0, isWebArea: { $0 == 5 ? nil : web.contains($0) }) { _ in [2, 5] }.unique)
   }
 
   func testBrowserHandoffRequiresOneMatchingApprovalWithoutAWindow() {
