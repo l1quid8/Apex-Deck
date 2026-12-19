@@ -291,6 +291,7 @@ export function App() {
     backendOf: (id) => { if (!backend) return null; try { return hostBackend(id); } catch { return null; } },
     connectionOf: (id) => { try { return backend?.machines?.connection(id) ?? null; } catch { return null; } },
     onError: (text) => toast(text),
+    newThread: settings.newThread,
   });
   const [records, setRecords] = useState<{ workspaces: Workspace[]; panes: Pane[]; importedHostSessions: string[] }>({workspaces: loadWorkspaces(), panes: [], importedHostSessions: []});
   const { workspaces: savedWorkspaces, panes: savedPanesForSession, importedHostSessions } = records;

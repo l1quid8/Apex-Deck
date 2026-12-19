@@ -110,7 +110,7 @@ fn second_writer_is_told_why_it_is_read_only() {
 
         let room = Room::new(
             vec![bot_a.clone(), bot_b.clone()],
-            RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0) },
+            RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0), ..Default::default() },
         );
         let concurrent = ConcurrentRoom::new(room).with_turn_start(Arc::new(HoldFirstUntilSecondStarts {
             tx: Mutex::new(Some(tx)),
@@ -179,6 +179,7 @@ fn read_only_turn_keeps_journal_lookup_or_unavailability_guidance() {
             let b = make_writer("B");
             let mut snapshot = Room::new(vec![a.clone(), b.clone()], RoomOptions {
                 policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0),
+                ..Default::default()
             }).snapshot();
             snapshot.transcript = (0..30).map(|seq| serde_json::from_value(serde_json::json!({
                 "seq":seq, "speaker":{"kind":"human"}, "text":format!("message {seq}"),
@@ -259,7 +260,7 @@ fn second_writer_gets_copy_and_keeps_write_access() {
 
         let room = Room::new(
             vec![bot_a.clone(), bot_b.clone()],
-            RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0) },
+            RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0), ..Default::default() },
         );
         let finished = Arc::new(Mutex::new(Vec::new()));
         let copy_path = PathBuf::from("/tmp/fake-copy-b");
@@ -341,6 +342,7 @@ fn mentioned_copy_writers_run_together_behind_the_checkout_gate() {
         let room = Room::new(vec![orchestrator, bot_b.clone(), bot_c.clone()], RoomOptions {
             policy: apex_core::TurnPolicy::Everyone,
             max_bot_hops: Some(1),
+            ..Default::default()
         });
         let mut senders = Vec::new();
         let mut receivers = std::collections::HashMap::new();
@@ -383,7 +385,7 @@ fn provider_error_keeps_all_shared_folder_writers_full_access_sequentially() {
 
         let room = Room::new(
             vec![bot_a.clone(), bot_b.clone()],
-            RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0) },
+            RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0), ..Default::default() },
         );
         let concurrent = ConcurrentRoom::new(room).with_copies(Arc::new(FailProvider));
 
@@ -462,7 +464,7 @@ fn plan_turn_never_asks_for_copy() {
 
         let room = Room::new(
             vec![bot_a.clone(), bot_b.clone()],
-            RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0) },
+            RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0), ..Default::default() },
         );
         let plan_flag = room.plan_handle();
         plan_flag.store(true, Ordering::SeqCst);
@@ -517,7 +519,7 @@ fn reconcile_turn_uses_copy_when_main_is_free() {
         // Only Bot B runs, so main folder is completely free (no one holds editor)
         let room = Room::new(
             vec![bot_b.clone()],
-            RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0) },
+            RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0), ..Default::default() },
         );
         let finished = Arc::new(Mutex::new(Vec::new()));
         let copy_path = PathBuf::from("/tmp/fake-reconcile-copy-b");
@@ -1011,6 +1013,7 @@ fn round_robin_requests_see_the_prior_reply_and_hops_keep_their_limit() {
             RoomOptions {
                 policy: apex_core::TurnPolicy::RoundRobin,
                 max_bot_hops: Some(1),
+                ..Default::default()
             },
         ));
         let events = Mutex::new(Vec::new());
@@ -1148,7 +1151,7 @@ fn without_a_budget_a_turn_keeps_the_rooms_round_limit() {
         let jigga = Arc::new(ScriptedParticipant::new("jigga", &["@null two"]));
         let runtime = ConcurrentRoom::new(Room::new(
             vec![null.clone(), jigga.clone()],
-            RoomOptions { policy: apex_core::TurnPolicy::Mention, max_bot_hops: Some(1) },
+            RoomOptions { policy: apex_core::TurnPolicy::Mention, max_bot_hops: Some(1), ..Default::default() },
         ));
         let events = Mutex::new(Vec::new());
         let sink = |event| events.lock().unwrap().push(event);
@@ -1454,7 +1457,7 @@ fn a_reader_raised_then_lowered_while_its_batch_waits_to_write_runs_at_read() {
         let reader = access_worker(&reader_config, apex_core::Access::Read, &reader_log, None);
         let gate = apex_core::CheckoutWriteGate::new();
         let held = gate.acquire("another task", Arc::default()).await.unwrap();
-        let room = Room::new(vec![writer, reader.clone()], RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0) });
+        let room = Room::new(vec![writer, reader.clone()], RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0), ..Default::default() });
         let runtime = ConcurrentRoom::new(room).with_write_gate(gate.clone(), None);
         let sink = |_| {};
         let id = ParticipantId::new("reader");
@@ -1611,7 +1614,7 @@ fn a_task_room_runs_readers_while_its_writers_wait_for_the_checkout() {
             participant("reader", apex_core::Access::Read),
             participant("writer2", apex_core::Access::Full),
         ];
-        let options = RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0) };
+        let options = RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0), ..Default::default() };
         let runtime = ConcurrentRoom::new(Room::new(roster, options)).with_write_gate(gate.clone(), Some("task-42".into()));
         gate.restore_hold("other-task").unwrap();
         let events = Mutex::new(Vec::new());
@@ -1920,7 +1923,7 @@ fn shared_folder_notice_is_said_once_per_agent_in_a_thread() {
         };
         let room = Room::new(
             vec![make_writer("A"), make_writer("B")],
-            RoomOptions { policy: apex_core::TurnPolicy::Mention, max_bot_hops: Some(0) },
+            RoomOptions { policy: apex_core::TurnPolicy::Mention, max_bot_hops: Some(0), ..Default::default() },
         );
         let concurrent = ConcurrentRoom::new(room).with_copies(Arc::new(NotGit));
 
@@ -2004,7 +2007,7 @@ fn editors_taken(events: &[RoomEvent]) -> Vec<ParticipantId> {
 fn a_turn_in_a_task_folder_folds_nothing_back() {
     block_on(async {
         let (a, b) = (full_writer("A"), full_writer("B"));
-        let room = Room::new(vec![a.clone(), b.clone()], RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0) });
+        let room = Room::new(vec![a.clone(), b.clone()], RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0), ..Default::default() });
         let provider = task_folder_provider();
         let concurrent = ConcurrentRoom::new(room).with_copies(provider.clone());
         let batch = concurrent.begin_post("hello", None, &|_| {}).await.unwrap();
@@ -2025,7 +2028,7 @@ fn a_turn_in_a_task_folder_folds_nothing_back() {
 fn a_lone_agent_turn_runs_in_its_task_folder() {
     block_on(async {
         let b = full_writer("B");
-        let room = Room::new(vec![b.clone()], RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0) });
+        let room = Room::new(vec![b.clone()], RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0), ..Default::default() });
         let provider = task_folder_provider();
         let concurrent = ConcurrentRoom::new(room).with_copies(provider.clone());
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -2044,7 +2047,7 @@ fn a_lone_agent_turn_runs_in_its_task_folder() {
 fn a_lone_agent_without_a_task_folder_works_in_the_shared_folder_as_today() {
     block_on(async {
         let a = full_writer("A");
-        let room = Room::new(vec![a.clone()], RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0) });
+        let room = Room::new(vec![a.clone()], RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0), ..Default::default() });
         let provider = task_folder_provider();
         let concurrent = ConcurrentRoom::new(room).with_copies(provider.clone());
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -2079,7 +2082,7 @@ fn only_agents_with_the_deck_cli_at_full_are_told_about_task_start_in_their_copy
             config.access = apex_core::Access::Full;
             Arc::new(ScriptedParticipant::from_config(config))
         };
-        let room = Room::new(vec![claude.clone(), gemini.clone(), codex.clone(), scripted.clone()], RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0) });
+        let room = Room::new(vec![claude.clone(), gemini.clone(), codex.clone(), scripted.clone()], RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0), ..Default::default() });
         let provider = task_folder_provider();
         let concurrent = ConcurrentRoom::new(room).with_copies(provider.clone());
         let batch = concurrent.begin_post("hello", None, &|_| {}).await.unwrap();

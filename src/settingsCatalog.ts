@@ -116,6 +116,7 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
   { id: 'rounds', section: 'threads', label: 'Model-to-model rounds', keywords: ['rounds','model','unlimited','hops','agent'], scope: 'new-thread', scopeLabel: SCOPE_LABEL['new-thread'], anchorId: 'rounds' },
   { id: 'access', section: 'threads', label: 'Access for new agents Read/Ask/Edits/Full', keywords: ['access','read','ask','edits','full','permissions'], scope: 'new-thread', scopeLabel: SCOPE_LABEL['new-thread'], anchorId: 'access' },
   { id: 'steer', section: 'threads', label: 'Confirm before steering', keywords: ['steer','confirm','interrupting'], scope: 'new-thread', scopeLabel: SCOPE_LABEL['new-thread'], anchorId: 'steer' },
+  { id: 'status-emojis', section: 'threads', label: 'Status emojis in replies', keywords: ['emoji','status','formatting','prettier','readable'], scope: 'new-thread', scopeLabel: SCOPE_LABEL['new-thread'], anchorId: 'status-emojis' },
 
   // Terminal
   { id: 'print-grants', section: 'terminal', label: 'Print grants', keywords: ['cli','apex -p','permissions','expiry','unlimited','revoke'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'print-grants' },

@@ -9,7 +9,7 @@ test("no settings file gives the defaults", () => {
 });
 
 test("saved values are kept", () => {
-  const saved = { version: 1, disabledProviders: ["grok"], newThread: { policy: "round_robin", max_bot_hops: 5 }, newBotAccess: "ask", userName: "Tyler", userNickname: "Ty", terminal: { fontSize: 15, scrollback: 10000 }, preview: { openExternally: ["github.com"] }, confirmSteer: false, codeRunButtons: false, botChips: { tool: false, effort: true, usage: false } };
+  const saved = { version: 1, disabledProviders: ["grok"], newThread: { policy: "round_robin", max_bot_hops: 5, status_emojis: true }, newBotAccess: "ask", userName: "Tyler", userNickname: "Ty", terminal: { fontSize: 15, scrollback: 10000 }, preview: { openExternally: ["github.com"] }, confirmSteer: false, statusEmojis: true, codeRunButtons: false, botChips: { tool: false, effort: true, usage: false } };
   assert.deepEqual(readSettings(saved), { ...saved, apexCodeMode: "auto" });
 });
 
@@ -65,6 +65,20 @@ test("run buttons on code blocks are on until turned off", () => {
   assert.equal(readSettings({}).codeRunButtons, true, "an older file without the key keeps them on");
   assert.equal(readSettings({ codeRunButtons: false }).codeRunButtons, false);
   assert.equal(readSettings({ codeRunButtons: "no" }).codeRunButtons, true, "only true or false count");
+});
+
+test("status emojis are off by default and survive a read", () => {
+  assert.equal(DEFAULT_SETTINGS.statusEmojis, false);
+  assert.equal(DEFAULT_SETTINGS.newThread.status_emojis, false);
+  assert.equal(readSettings({}).statusEmojis, false, "an older file without the key keeps emojis off");
+  assert.equal(readSettings({}).newThread.status_emojis, false);
+  const on = readSettings({ statusEmojis: true, newThread: { policy: "mention", max_bot_hops: null, status_emojis: true } });
+  assert.equal(on.statusEmojis, true);
+  assert.equal(on.newThread.status_emojis, true);
+  assert.equal(readSettings({ statusEmojis: true }).newThread.status_emojis, true, "the default copies into new threads");
+  assert.equal(readSettings({ newThread: { status_emojis: true } }).statusEmojis, true, "an older per-thread copy is read");
+  assert.equal(readSettings({ statusEmojis: "yes", newThread: { status_emojis: "yes" } }).statusEmojis, false, "junk falls back to off");
+  assert.equal(readSettings({ statusEmojis: true, confirmSteer: false }).confirmSteer, false, "other settings are untouched");
 });
 
 test("a provider's key name comes from its address", () => {

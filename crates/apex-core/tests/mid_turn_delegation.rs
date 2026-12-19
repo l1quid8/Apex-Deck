@@ -98,7 +98,7 @@ impl CopyProvider for SeparateCopies {
 }
 
 fn room(roster: Vec<Arc<dyn Participant>>, policy: TurnPolicy, gate: &CheckoutWriteGate) -> ConcurrentRoom {
-    ConcurrentRoom::new(Room::new(roster, RoomOptions { policy, max_bot_hops: Some(1) }))
+    ConcurrentRoom::new(Room::new(roster, RoomOptions { policy, max_bot_hops: Some(1), ..Default::default() }))
         .with_write_gate(gate.clone(), None)
         .with_copies(Arc::new(SeparateCopies::default()))
 }

@@ -93,3 +93,14 @@ test('new Studio words can be searched, and skin still finds it', () => {
   const visible = new Set(['appearance']);
   for (const word of ['preset', 'reply', 'panel edges', 'skin']) assert.ok(searchSettings(word, CATALOG_ENTRIES, visible).some(r => r.section === 'appearance'), word);
 });
+
+test('status emojis is searchable under New threads', () => {
+  const visible = new Set(['threads']);
+  for (const word of ['emoji', 'status', 'formatting', 'prettier']) {
+    const result = searchSettings(word, CATALOG_ENTRIES, visible).find(r => r.id === 'status-emojis');
+    assert.ok(result, word);
+    assert.equal(result.section, 'threads');
+    assert.equal(result.scope, 'new-thread');
+    assert.equal(result.anchorId, 'status-emojis');
+  }
+});

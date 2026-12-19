@@ -601,6 +601,7 @@ impl Host {
                     apex_core::RoomOptions {
                         policy: apex_core::TurnPolicy::RoundRobin,
                         max_bot_hops: Some(0),
+                        ..Default::default()
                     }
                 } else {
                     request
@@ -851,6 +852,7 @@ impl Host {
             let options = apex_core::RoomOptions {
                 policy: apex_core::TurnPolicy::RoundRobin,
                 max_bot_hops: Some(0),
+                ..Default::default()
             };
             (None, Some((profiles, options)))
         } else if already_bound {
@@ -889,6 +891,7 @@ impl Host {
             let options = apex_core::RoomOptions {
                 policy: apex_core::TurnPolicy::RoundRobin,
                 max_bot_hops: Some(0),
+                ..Default::default()
             };
             (None, Some((profiles, options)))
         };
@@ -1101,6 +1104,7 @@ impl Host {
             let options = apex_core::RoomOptions {
                 policy: apex_core::TurnPolicy::RoundRobin,
                 max_bot_hops: Some(0),
+                ..Default::default()
             };
             (selected_profiles, options)
         };

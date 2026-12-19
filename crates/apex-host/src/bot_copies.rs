@@ -2858,7 +2858,7 @@ mod tests {
 
         let room = apex_core::Room::new(
             vec![bot_a, bot_b],
-            apex_core::RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0) },
+            apex_core::RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0), ..Default::default() },
         );
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink_events = events.clone();
@@ -2986,7 +2986,7 @@ mod tests {
 
         let room = apex_core::Room::new(
             vec![bot_a, bot_b],
-            apex_core::RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0) },
+            apex_core::RoomOptions { policy: apex_core::TurnPolicy::Everyone, max_bot_hops: Some(0), ..Default::default() },
         );
         let sink = Arc::new(|_| {});
         let mut concurrent = apex_core::ConcurrentRoom::new(room);

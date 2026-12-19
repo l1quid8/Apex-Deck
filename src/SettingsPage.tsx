@@ -858,6 +858,16 @@ export function PlaidSettingsCard({ backend, highlight }: { backend: Backend; hi
 
 function ThreadsSection({ settings, onChange, highlightId }: { settings: AppSettings; onChange: (s:AppSettings)=>void; highlightId: string | null }) {
   const thread=settings.newThread;
+  // Keep the saved default and the per-thread copy in step. New threads take
+  // the copy; threads already open keep what they were made with.
+  const setStatusEmojis=(enabled:boolean)=>onChange({ ...settings, statusEmojis: enabled, newThread: { ...thread, status_emojis: enabled } });
+  const preview=(emoji:boolean)=><div className={`status-emoji-card${settings.statusEmojis===emoji ? ' active' : ''}`} aria-current={settings.statusEmojis===emoji ? 'true' : undefined}>
+    <span className="status-emoji-card-title">{emoji ? 'On' : 'Off'}</span>
+    <p><strong>{emoji ? '🔴 ' : ''}Windows app check failed · PR #315</strong></p>
+    <p>The test-windows-app check failed.</p>
+    <p>{emoji ? '👉 ' : ''}<span className="status-emoji-link">View the failed run</span></p>
+    <p>{emoji ? '🛠️ ' : ''}Fix the failure and push a new commit.</p>
+  </div>;
   return <div className="settings-card">
     <Row id="answers" label="Who answers" note="Who replies to your message." highlight={highlightId==='answers'}>
       <select aria-label="Who answers" value={thread.policy} onChange={e=>onChange({ ...settings, newThread: { ...thread, policy: e.target.value as TurnPolicy } })}>
@@ -884,7 +894,14 @@ function ThreadsSection({ settings, onChange, highlightId }: { settings: AppSett
     <Row id="steer" label="Confirm before steering" note="Steering stops an agent mid-turn. Threads can override this in Thread details." highlight={highlightId==='steer'}>
       <input type="checkbox" aria-label="Confirm before steering" checked={settings.confirmSteer} onChange={e=>onChange({ ...settings, confirmSteer: e.target.checked })} />
     </Row>
-    <p className="settings-note">Existing threads keep their own settings. Agent chip styling moved to Appearance since it affects current chats too.</p>
+    <Row id="status-emojis" label="Status emojis" note="Adds one emoji to the front of each status line in new threads. Ordinary replies and the details stay plain." highlight={highlightId==='status-emojis'}>
+      <input type="checkbox" aria-label="Status emojis" checked={settings.statusEmojis} onChange={e=>setStatusEmojis(e.target.checked)} />
+    </Row>
+    <div className="status-emoji-preview" aria-label="Status emoji preview" aria-live="polite">
+      {preview(false)}
+      {preview(true)}
+    </div>
+    <p className="settings-note">Both previews say the same thing; only the emojis change. Existing threads keep their own settings. Agent chip styling moved to Appearance since it affects current chats too.</p>
   </div>;
 }
 
