@@ -774,6 +774,23 @@ mod live {
     }
 
     #[tokio::test]
+    async fn open_ambiguous_or_unexpected_refusal_stops_without_acting() {
+        for (code, text) in [
+            ("app_ambiguous", "More than one app has that name. Say its full name"),
+            ("not_allowed", "I couldn't look up that app"),
+        ] {
+            let reply = launch_reply(json!({"__error":code}), "com.apple.TextEdit");
+            let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "open textedit and type hello").await;
+            let done = r.app.goal_over().await;
+            assert_eq!(last_text(&done), text);
+            assert_eq!(r.decider.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(r.count("driver/navigate") + r.count("driver/act"), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn open_unknown_name_is_an_ordinary_goal() {
         let reply = launch_reply(json!({"__error":"app_not_found"}), "com.apple.calculator");
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;

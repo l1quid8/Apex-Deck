@@ -120,7 +120,8 @@ impl Goal {
                     Some((i, _)) => {
                         let mut after = rest[i..].trim_start_matches([',', ' ']);
                         for joiner in ["and ", "then "] {
-                            if after.len() >= joiner.len() && after[..joiner.len()].eq_ignore_ascii_case(joiner) {
+                            // `get` and not `[..n]`: the text after the joiner may start mid-character.
+                            if after.get(..joiner.len()).is_some_and(|w| w.eq_ignore_ascii_case(joiner)) {
                                 after = after[joiner.len()..].trim_start();
                             }
                         }
@@ -425,6 +426,19 @@ mod tests {
         assert_eq!(Goal::parse("Type hello into Note").unwrap().field.as_deref(), Some("Note"));
         assert!(Goal::parse("Type two words into Note").is_none());
         assert!(Goal::parse(&format!("type {}", "a".repeat(4001))).is_none());
+    }
+
+    #[test]
+    fn typing_follow_up_with_non_ascii_text_does_not_panic() {
+        // The joiner check used to slice 5 bytes into "日本語" and panic.
+        let goal = Goal::parse("type hi, and 日本語").unwrap();
+        assert_eq!(goal.handles["v1"], "hi");
+        assert_eq!(goal.text, "Type v1, then 日本語");
+        for tail in ["é", "日本", "and 日", "then ü", "👍🏽 ok", "and then 語"] {
+            for joiner in [" and then ", ", then ", " then ", ", and "] {
+                let _ = Goal::parse(&format!("type hello{joiner}{tail}"));
+            }
+        }
     }
 
     fn cmd(state: &Preview, op: &str) -> Command {

@@ -178,6 +178,11 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertTrue(backend.navigated.isEmpty)
   }
 
+  private func refusal(_ r: Result<AppDirectory.App, Refusal>) -> String? {
+    if case .failure(let e) = r { return e.code }
+    return nil
+  }
+
   func testAppDirectoryMatchesSpokenNames() {
     let apps = [
       AppDirectory.App(name: "Brave Browser", bundle: "com.brave.Browser"),
@@ -199,6 +204,9 @@ final class LiveSessionTests: XCTestCase {
     let twins = apps + [AppDirectory.App(name: "TextEdit", bundle: "com.example.FakeTextEdit"),
       AppDirectory.App(name: "Brave Browser", bundle: "com.brave.Browser")]
     XCTAssertNil(AppDirectory.choose("textedit", apps: twins))
+    XCTAssertEqual(refusal(AppDirectory.pick("textedit", apps: twins)), "app_ambiguous")
+    XCTAssertEqual(refusal(AppDirectory.pick("microsoft", apps: apps)), "app_ambiguous")
+    XCTAssertEqual(refusal(AppDirectory.pick("the file menu", apps: apps)), "app_not_found")
     XCTAssertEqual(AppDirectory.choose("brave", apps: twins)?.bundle, "com.brave.Browser")
   }
 

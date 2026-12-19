@@ -891,11 +891,15 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
         Err(RpcError::Refused(c)) if c == "target_refused" => {
             return run.end(gen, "warn", "no_target", "I can't work in that app");
         }
-        Err(RpcError::Refused(_)) => {
+        Err(RpcError::Refused(c)) if c == "app_ambiguous" => {
+            return run.end(gen, "warn", "launch_ambiguous", "More than one app has that name. Say its full name");
+        }
+        Err(RpcError::Refused(c)) if c == "app_not_found" => {
             // Not an installed app: the whole request is an ordinary goal in the current app.
             run.core.lock().unwrap().goal = plan.full;
             return drive(run, gen, cancel).await;
         }
+        // Any other refusal stops: a request meant for another app never runs in this one.
         Err(_) => return run.end(gen, "warn", "launch_unverified", "I couldn't look up that app"),
     };
     let already = run.core.lock().unwrap().target_bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(&bundle))

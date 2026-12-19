@@ -24,22 +24,25 @@ enum AppDirectory {
   }
 
   /// Exact name (after alias), then the name plus " browser", then a single app whose name has the
-  /// spoken words as a whole-word prefix or suffix. Two different apps behind the chosen name → nil,
-  /// so a second copy or a look-alike never wins by list order.
-  static func choose(_ spoken: String, apps: [App]) -> App? {
+  /// spoken words as a whole-word prefix or suffix. Two different apps behind the chosen name are
+  /// `app_ambiguous`, so a second copy or a look-alike never wins by list order and the request stops.
+  static func pick(_ spoken: String, apps: [App]) -> Result<App, Refusal> {
     let said = normalize(spoken)
-    guard !said.isEmpty else { return nil }
+    guard !said.isEmpty else { return .failure(Refusal("app_not_found")) }
     let wanted = aliases[said] ?? said
     var byName = [String: [App]]()
     for app in apps { byName[normalize(app.name), default: []].append(app) }
-    func one(_ list: [App]) -> App? {
-      Set(list.map { $0.bundle.lowercased() }).count == 1 ? list.first : nil
+    func one(_ list: [App]) -> Result<App, Refusal> {
+      guard let first = list.first else { return .failure(Refusal("app_not_found")) }
+      return Set(list.map { $0.bundle.lowercased() }).count == 1 ? .success(first) : .failure(Refusal("app_ambiguous"))
     }
     for key in [wanted, said, said + " browser"] {
       if let list = byName[key] { return one(list) }
     }
     return one(byName.filter { key, _ in key.hasPrefix(said + " ") || key.hasSuffix(" " + said) }.values.flatMap { $0 })
   }
+
+  static func choose(_ spoken: String, apps: [App]) -> App? { try? pick(spoken, apps: apps).get() }
 
   static let folders: [URL] = {
     let fm = FileManager.default
@@ -66,12 +69,18 @@ enum AppDirectory {
     return out
   }
 
-  /// `app_not_found` when nothing matches; `target_refused` for Apex Deck or a security surface.
+  /// `app_not_found` when nothing matches; `app_ambiguous` for two different apps; `target_refused`
+  /// for Apex Deck or a security surface.
   static func resolve(_ spoken: String) -> Result<App, Refusal> {
     #if APEX_DRIVER_PRACTICE
     return .failure(Refusal("app_not_found"))
     #else
-    guard spoken.utf8.count <= 64, let app = choose(spoken, apps: installed()) else { return .failure(Refusal("app_not_found")) }
+    guard spoken.utf8.count <= 64 else { return .failure(Refusal("app_not_found")) }
+    let app: App
+    switch pick(spoken, apps: installed()) {
+    case .success(let found): app = found
+    case .failure(let refusal): return .failure(refusal)
+    }
     guard LiveTargetChoice.allowed(app.bundle),
       !LiveTargetChoice.isOwnSurface(app.bundle, pid: -1, ownPID: ProcessInfo.processInfo.processIdentifier)
     else { return .failure(Refusal("target_refused")) }
