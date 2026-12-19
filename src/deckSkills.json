@@ -1,0 +1,77 @@
+[
+  {
+    "id": "advanced-ui",
+    "title": "Advanced UI",
+    "description": "Surface elevation, theme parity, density tuning, visual restraint, and polish for complex interfaces"
+  },
+  {
+    "id": "animation",
+    "title": "Animation",
+    "description": "UI transitions, microinteractions, timing curves, interruptibility, compositor performance, and reduced motion support"
+  },
+  {
+    "id": "architecture",
+    "title": "Architecture",
+    "description": "Use when deciding where new state or a new responsibility lives, which module owns it, and what may depend on what"
+  },
+  {
+    "id": "backend-engineering",
+    "title": "Backend Engineering",
+    "description": "Use when writing or changing code that saves data, runs concurrently, retries, or crosses a process or network boundary"
+  },
+  {
+    "id": "code-review",
+    "title": "Code Review",
+    "description": "Review a proposed change or pull request for concrete regressions, broken contracts and missing failure coverage."
+  },
+  {
+    "id": "deep-debugging",
+    "title": "Deep Debugging",
+    "description": "Diagnose unexplained failures, intermittent regressions, races and lost state by isolating the first incorrect transition."
+  },
+  {
+    "id": "feature-development",
+    "title": "Feature Development",
+    "description": "Use when turning a request into a finished feature that people can find, use, recover from errors in, and that fits the existing product"
+  },
+  {
+    "id": "mobile-design",
+    "title": "Mobile Design",
+    "description": "Touch targets, thumb reach, safe areas, software keyboard handling, and compact viewport reflow for phones"
+  },
+  {
+    "id": "performance",
+    "title": "Performance",
+    "description": "Use when something is measurably slow, janky, or heavy on memory, battery or network, or when a change risks making it so"
+  },
+  {
+    "id": "qa-testing",
+    "title": "QA & Testing",
+    "description": "Design test coverage for acceptance criteria, boundary cases, recovery paths and regressions across supported configurations."
+  },
+  {
+    "id": "refactoring",
+    "title": "Refactoring",
+    "description": "Use when restructuring existing code whose behaviour must stay exactly the same, such as extracting, renaming, moving, splitting or removing duplication"
+  },
+  {
+    "id": "security-review",
+    "title": "Security Review",
+    "description": "Check defensive authorization, data exposure and permission boundaries in proposed changes using local fixtures."
+  },
+  {
+    "id": "ui-101",
+    "title": "UI 101",
+    "description": "Foundational screen layout, hierarchy, typography, spacing, contrast, and core component states"
+  },
+  {
+    "id": "ux-design",
+    "title": "UX Design",
+    "description": "User flows, information architecture, progressive disclosure, form friction, and error recovery across screens"
+  },
+  {
+    "id": "visual-inspection",
+    "title": "Visual Inspection",
+    "description": "Inspect rendered screens for clipping, hierarchy, contrast, focus and responsive regressions using captures and interaction checks."
+  }
+]
