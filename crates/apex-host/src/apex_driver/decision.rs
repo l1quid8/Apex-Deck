@@ -938,8 +938,14 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             if core.planning_generation != gen { return None; }
             local_goal = core.goal.take();
             if matches!(selection, Some(progress::Selection::Back)) {
-                let request = BackRequest { app: observation.app.clone(), bundle: core.target_bundle.clone()? };
-                run.back.set(request).ok()?;
+                let armed = core.target_bundle.as_ref().is_some_and(|bundle| {
+                    super::navigation::browser_bundle(bundle)
+                        && run.back.set(BackRequest { app: observation.app.clone(), bundle: bundle.clone() }).is_ok()
+                });
+                if !armed {
+                    drop(core);
+                    return run.end(gen, "warn", "back_unavailable", "I couldn't verify the browser, so I didn't press Back");
+                }
             }
         }
         if !run.core.lock().unwrap().budget_left_for((run.deps.caps)().autopilot) {
