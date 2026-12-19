@@ -378,7 +378,7 @@ impl Host {
         }
         let cwd = Path::new(&project.cwd)
             .canonicalize()
-            .map_err(|_| "The project folder is unavailable on its owning host.")?;
+            .map_err(|_| format!("The project folder {} no longer exists on its owning host.", project.cwd))?;
         if !cwd.is_dir() {
             return Err("The project must name an existing folder.".into());
         }
@@ -434,6 +434,14 @@ impl Host {
         let local = self.local_host_id()?;
         let mut canonical = Vec::new();
         for binding in projects {
+            // A saved assignment whose folder was deleted can't be re-validated.
+            // Drop it instead of blocking every later save; it is checked for
+            // active work below like any other removal.
+            if assistant.projects.iter().any(|old| old.project == binding.project)
+                && Path::new(&binding.project.cwd).canonicalize().is_err()
+            {
+                continue;
+            }
             let binding = self.validate_project_binding(assistant, binding)?;
             let project = &binding.project;
             if canonical
@@ -451,6 +459,10 @@ impl Host {
             {
                 continue;
             }
+            // A folder that can no longer be resolved may have been saved under another
+            // spelling (a symlink, say), so the paths can't be compared. Fall back to the
+            // recorded project identity: unfinished work on this host blocks the removal.
+            let gone = Path::new(&old.project.cwd).canonicalize().is_err();
             let personal_active = assistant.tasks.iter().any(|task| {
                 !matches!(
                     task.status,
@@ -460,7 +472,7 @@ impl Host {
                 ) && task
                     .operation
                     .as_ref()
-                    .is_some_and(|op| op.host == old.project.host_id && op.cwd == old.project.cwd)
+                    .is_some_and(|op| op.host == old.project.host_id && (gone || same_folder(&op.cwd, &old.project.cwd)))
             });
             let project_active = self
                 .assistant_tasks
@@ -470,8 +482,7 @@ impl Host {
                 .any(|task| {
                     (task.owner.host_id == old.project.host_id
                         || (task.owner.host_id == "local" && old.project.host_id == local))
-                        && Path::new(&task.owner.cwd).canonicalize().ok()
-                            == Path::new(&old.project.cwd).canonicalize().ok()
+                        && (gone || same_folder(&task.owner.cwd, &old.project.cwd))
                         && (!matches!(
                             task.status,
                             crate::assistant_tasks::TaskStatus::Done
@@ -630,9 +641,51 @@ mod tests {
         drop(host);let _=std::fs::remove_dir_all(root);
     }
 
+    #[tokio::test]
+    async fn saved_projects_with_deleted_folders_are_dropped_not_blocking() {
+        use crate::{Host,HostPaths};
+        let root=std::env::temp_dir().join(format!("assistant-missing-project-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let host=Host::new(HostPaths{data:root.join("data"),downloads:None},tokio::runtime::Handle::current());std::fs::write(root.join("data/host-id"),"qa").unwrap();
+        let profile:apex_core::ParticipantConfig=serde_json::from_value(serde_json::json!({"id":"a","display_name":"Assistant","backend":{"kind":"agent","tool":"claude_code"}})).unwrap();
+        let mut assistant=host.personal_create(serde_json::from_value(serde_json::json!({"name":"QA","style":"","folder":root.join("project"),"profile":profile})).unwrap()).unwrap();
+        let gone=root.join("deleted-project").to_string_lossy().into_owned();
+        let stale:super::AssistantProjectBinding=serde_json::from_value(serde_json::json!({"project":{"hostId":"qa","workspaceId":"old","cwd":gone},"tools":"full"})).unwrap();
+        assistant.projects=vec![stale.clone()];
+        // Keeping or removing a saved project whose folder is gone both succeed, and it is dropped.
+        assert!(host.workspace_projects(&assistant,vec![stale.clone()]).unwrap().is_empty());
+        assert!(host.workspace_projects(&assistant,vec![]).unwrap().is_empty());
+        // A new assignment to a missing folder is still refused, and the error names it.
+        assistant.projects.clear();
+        let error=host.workspace_projects(&assistant,vec![stale.clone()]).unwrap_err();
+        assert!(error.contains(&gone),"{error}");
+        // Unfinished personal work on the same host blocks removal even when the task
+        // saved the folder under another spelling (a symlink) that can no longer be compared.
+        assistant.projects=vec![stale.clone()];
+        let link=root.join("link-to-deleted").to_string_lossy().into_owned();
+        assistant.tasks=vec![serde_json::from_value(serde_json::json!({"id":"t","goal":"g","completionCriteria":[],"targetHost":"qa","status":"running","operation":{"tool":"host.command","host":"qa","cwd":link,"argv":[]},"fromEvent":"e","maxAttempts":1,"createdAt":0,"updatedAt":0})).unwrap()];
+        let error=host.workspace_projects(&assistant,vec![]).unwrap_err();
+        assert!(error.contains("active project work"),"{error}");
+        // Finished work no longer blocks, so the stale assignment is dropped.
+        assistant.tasks[0].status=crate::personal::TaskStatus::Done;
+        assert!(host.workspace_projects(&assistant,vec![]).unwrap().is_empty());
+        // Work on a different host does not block either.
+        assistant.tasks[0].status=crate::personal::TaskStatus::Running;
+        assistant.tasks[0].operation.as_mut().unwrap().host="other".into();
+        assert!(host.workspace_projects(&assistant,vec![]).unwrap().is_empty());
+        drop(host);let _=std::fs::remove_dir_all(root);
+    }
     #[test]
     fn personal_workspace_accepts_existing_mixed_case_credential_references() {
         let profile = serde_json::json!({"id":"profile","display_name":"Profile","backend":{"kind":"open_ai_compatible","base_url":"https://api.example.com/v1","model":"text","api_key_env":"Venice_api_key"}});
         assert!(super::parse_profile(profile).is_ok());
+    }
+}
+
+/// Two folders match when both resolve to the same place, or, when either
+/// one no longer exists, when their saved paths are identical.
+fn same_folder(a: &str, b: &str) -> bool {
+    match (Path::new(a).canonicalize(), Path::new(b).canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
     }
 }
