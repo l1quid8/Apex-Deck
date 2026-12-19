@@ -100,7 +100,7 @@ import {
   addMachine, editMachine, approvalWhere, botMeters, crewOpen, downLine, draftVisible, forkLine, loadMachines, machinesKey, mentionPicks, newThreadGate,
   apiModelChoices, apiProviderName, modelChoices, pickMention, pillMeter, pressNewThread, reasoningLevels, refusalLine, removeMachine, saveMachines, settingsLine, tagFromBar, threadCount,
   pillDrag, pillPullReveal, threadSend, threadTitleFromMessage, tokenWords, toolLine, toolRows, toolSearch, withPhoneChange, phoneSpeed,
-  connectionKey, isPaired, withHints, readHostIds, withMacHostIds,
+  connectionKey, isPaired, withHints, readHostIds, withMacHostIds, savedStatusEmojis,
   type DirectMachine, type Machine, type PairedMachine, type MeterRow, type TurnChange, type LinkStatus, type LinkView, type MachineKind,
 } from "../phoneRules";
 import { asksOnlyNewCopyOf, mentionTarget, recipientName } from "../recipients";
@@ -219,7 +219,16 @@ function useShortScreen(): boolean {
 }
 /** The threads open on this phone, in the order they were opened: swiping moves through these and no others. */
 const OPEN_KEY = "apex-deck.phone.openThreads.v1";
-const NEW_THREAD: RoomOptions = { policy: "mention", max_bot_hops: null };
+const NEW_THREAD: RoomOptions = { policy: "mention", max_bot_hops: null, status_emojis: false };
+/** A machine's saved Status emojis choice for new threads; older machines fall back to off. */
+async function hostStatusEmojis(backend: PhoneHost["backend"]): Promise<boolean> {
+  try { return savedStatusEmojis(await backend.call<unknown>("settings_load")); }
+  catch { return false; }
+}
+/** A new thread on a machine takes its saved Status emojis choice; older machines fall back to off. */
+async function machineNewThread(backend: PhoneHost["backend"]): Promise<RoomOptions> {
+  return { ...NEW_THREAD, status_emojis: await hostStatusEmojis(backend) };
+}
 
 type Tab = "alfred" | "more" | "review" | "tasks" | "threads" | "agents" | "code" | "library" | "usage" | "finance" | "machines" | "machine" | "computer" | "app-permissions" | "settings" | "appearance" | "log";
 type Draft = { text: string; files: ComposerAttachment[] };
@@ -1575,7 +1584,7 @@ export function PhoneApp() {
     const host = phoneHost(hostId);
     if (!host) throw new Error("That machine isn't paired with this phone.");
     const id = `chat-${crypto.randomUUID()}`;
-    const snapshot = await host.backend.call<RoomSnapshot>("chat_create", { id, title: "New chat", participants: profiles.map((profile) => ({ profile })), options: { policy: "everyone", max_bot_hops: 3 } });
+    const snapshot = await host.backend.call<RoomSnapshot>("chat_create", { id, title: "New chat", participants: profiles.map((profile) => ({ profile })), options: { policy: "everyone", max_bot_hops: 3, status_emojis: await hostStatusEmojis(host.backend) } });
     const row = parseChatEntry(hostId, { id, kind: "chat", title: "New chat", participants: snapshot.participants, updatedAt: Date.now(), archived: false, profiles: Object.fromEntries(snapshot.participants.map((bot, index) => [bot.id, profiles[index] ?? bot.id])) });
     setCatalog((current) => rememberLast(row ? withRoom(current, hostId, host.machine.name, row) : current, hostId, profiles));
     delivery.cacheChat({ id: chatIdFor(hostId, id), title: "New chat", machine: { id: hostId, name: host.machine.name }, room: id, profiles: row?.profiles ?? {}, snapshot: { ...snapshot, kind: "chat" } });
@@ -1597,7 +1606,7 @@ export function PhoneApp() {
       id,
       title: "New chat",
       participants: profiles.map((profile: string) => ({ profile })),
-      options: { policy: "everyone", max_bot_hops: 3 },
+      options: { policy: "everyone", max_bot_hops: 3, status_emojis: await hostStatusEmojis(host.backend) },
     });
     const row = parseChatEntry(hostId, {
       id,
@@ -1943,7 +1952,7 @@ export function PhoneApp() {
       const route = source && phoneTaskBackend({verifiedHostId:assistant.hostId,routeHostId:source.routeHostId ?? assistant.hostId,offline:source.offline}, taskHosts);
       if (!route || project.hostId !== assistant.hostId) throw new Error('Reconnect the owning machine before choosing a worker.');
       const threadId = `pane-${crypto.randomUUID()}`;
-      await route.roomCreate(threadId, [profile], NEW_THREAD, project.cwd);
+      await route.roomCreate(threadId, [profile], await machineNewThread(route), project.cwd);
       const fresh = await route.sessionLoad();
       if (!fresh) throw new Error('The owning machine has no saved workspace.');
       await route.sessionSave({ ...fresh, panes: [...fresh.panes, { id: threadId, workspaceId: project.workspaceId, kind: 'chat', assistantDraftFor: assistant, title: `${profile.display_name} · Task worker` }] });
@@ -2435,11 +2444,12 @@ export function PhoneApp() {
         if (profileHostId && !useHostProfiles && pendingAgents.some(agent => agent.backend.kind === "open_ai_compatible")) {
           throw new Error("Update the VPS helper to start a Work thread with a saved API agent. Your draft is still here.");
         }
+        const newThread = await machineNewThread(host.backend);
         const snapshot = useHostProfiles
           ? await host.backend.call<RoomSnapshot>("room_create", {
-              id: made.id, participants: { profiles: pendingAgents.map(agent => agent.id) }, options: NEW_THREAD, cwd: openPath,
+              id: made.id, participants: { profiles: pendingAgents.map(agent => agent.id) }, options: newThread, cwd: openPath,
             })
-          : (await loadRoomState(host.backend, made.id, pendingAgents, NEW_THREAD, openPath)).snapshot;
+          : (await loadRoomState(host.backend, made.id, pendingAgents, newThread, openPath)).snapshot;
         await setPlanBeforeContinuation(
           made.id,
           pendingDraftPlans[pending.id] ?? false,
@@ -2642,12 +2652,12 @@ export function PhoneApp() {
         const host = phoneHost(hostId);
         const link = linkOf(hostId);
         if (!host || !link || link.status !== "online") throw new Error(link ? `${downLine(link)}. Nothing changed.` : "That machine isn't paired with this phone.");
-        const now = await host.backend.roomCreate(paneId, [], { policy: "mention", max_bot_hops: 0 }, "");
+        const now = await host.backend.roomCreate(paneId, [], { policy: "mention", max_bot_hops: 0, status_emojis: false }, "");
         const saved = now.participants.find((config) => config.id === botId);
         if (!saved) throw new Error("This agent is no longer in the thread.");
         const next = withPhoneChange(saved, change, reported, apiModels);
         const result = await host.backend.roomUpdateParticipant(paneId, next, saved);
-        const actual = result || (await host.backend.roomCreate(paneId, [], { policy: "mention", max_bot_hops: 0 }, "")).participants.find(config => config.id === botId) || next;
+        const actual = result || (await host.backend.roomCreate(paneId, [], { policy: "mention", max_bot_hops: 0, status_emojis: false }, "")).participants.find(config => config.id === botId) || next;
         if (!result) setRoom((current) => current && current.id === paneId ? { ...current, configs: current.configs.map((config) => config.id === botId ? actual : config) } : current);
       });
       turnSaves.current.set(key, save);

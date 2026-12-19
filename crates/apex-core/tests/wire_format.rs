@@ -116,10 +116,14 @@ fn new_threads_have_no_round_limit() {
 
 #[test]
 fn room_options_shape() {
-    let options = RoomOptions { policy: TurnPolicy::RoundRobin, max_bot_hops: Some(2) };
-    assert_eq!(to_value(options).unwrap(), json!({ "policy": "round_robin", "max_bot_hops": 2 }));
+    let options = RoomOptions { policy: TurnPolicy::RoundRobin, max_bot_hops: Some(2), status_emojis: true };
+    assert_eq!(to_value(options).unwrap(), json!({ "policy": "round_robin", "max_bot_hops": 2, "status_emojis": true }));
+    assert!(!RoomOptions::default().status_emojis, "status emojis are off by default");
+    // An older thread without the key keeps status emojis off.
+    let old: RoomOptions = serde_json::from_value(json!({ "policy": "mention", "max_bot_hops": 3 })).unwrap();
+    assert!(!old.status_emojis);
     // Unlimited travels as null, and old snapshots without the field keep the default of 3.
-    let unlimited = RoomOptions { policy: TurnPolicy::Mention, max_bot_hops: None };
+    let unlimited = RoomOptions { policy: TurnPolicy::Mention, max_bot_hops: None, status_emojis: false };
     assert_eq!(to_value(unlimited).unwrap(), json!({ "policy": "mention", "max_bot_hops": null }));
     let parsed: RoomOptions = serde_json::from_value(json!({ "policy": "mention", "max_bot_hops": null })).unwrap();
     assert_eq!(parsed.max_bot_hops, None);

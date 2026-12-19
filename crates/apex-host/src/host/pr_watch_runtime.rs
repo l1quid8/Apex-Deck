@@ -117,7 +117,7 @@ impl Host {
                 .iter()
                 .any(|m| m.seq > seq && m.speaker == Speaker::Human)
         });
-        let act = pr_watch::next(w, &seen, now, owner, person_wrote);
+        let act = pr_watch::next(w, &seen, now, owner, person_wrote, snapshot.options.status_emojis);
         match &act {
             Act::Nothing => return Ok(()),
             Act::Wake { note, .. } => {

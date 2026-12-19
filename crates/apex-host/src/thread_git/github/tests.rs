@@ -142,7 +142,7 @@ async fn a_conflict_during_a_ship_merge_reaches_the_watcher() {
         .await
         .unwrap();
     assert!(matches!(
-        next(&failed, &Seen::default(), &now, OwnerState::Ready, false),
+        next(&failed, &Seen::default(), &now, OwnerState::Ready, false, false),
         Act::Wake { key, .. } if key == "reviewed:conflict"
     ));
 }
@@ -239,7 +239,7 @@ async fn externally_finished_prs_reconcile_during_pending_ci_even_at_a_newer_hea
                 };
                 let observed = observe_pr_with(&merged, data.path(), &saved).await.unwrap();
                 assert!(
-                    matches!(next(&saved, &Seen::default(), &observed, OwnerState::Ready, false),
+                    matches!(next(&saved, &Seen::default(), &observed, OwnerState::Ready, false, false),
                     Act::Sync { head, .. } if head == "new-head")
                 );
             }

@@ -177,6 +177,7 @@ function assertState(value: unknown): asserts value is ChatDeliveryState {
 }
 function assertChatSnapshot(snapshot: ChatDeliverySnapshot): void {
   if (!snapshot || snapshot.kind !== 'chat' || !Array.isArray(snapshot.transcript) || !Array.isArray(snapshot.participants) || !snapshot.options) throw new Error('Only chat rooms can use phone chat delivery');
+  if (snapshot.options.status_emojis !== undefined && typeof snapshot.options.status_emojis !== 'boolean') throw new Error('Invalid saved chat options');
   if (snapshot.importProfiles !== undefined && (!snapshot.importProfiles || typeof snapshot.importProfiles !== 'object' || Array.isArray(snapshot.importProfiles)
     || Object.entries(snapshot.importProfiles).some(([alias, profile]) => !alias.trim() || typeof profile !== 'string' || !profile.trim()))) throw new Error('Invalid saved chat profile mapping');
   for (const entry of snapshot.transcript) assertHistoryEntry(entry);

@@ -76,6 +76,8 @@ export interface AppSettings {
   preview: { openExternally: string[] };
   /** Ask before a steer interrupts a bot mid-turn. A thread can override it. */
   confirmSteer: boolean;
+  /** Put one emoji at the front of status lines in new threads. Off by default. */
+  statusEmojis: boolean;
   /** Show a Run button on shell code blocks in a bot's reply. */
   codeRunButtons: boolean;
   /** What the bot chips under the message box show. */
@@ -90,13 +92,14 @@ export const DEFAULT_SETTINGS: AppSettings = {
   apexCodeMode: "auto",
   version: 1,
   disabledProviders: [],
-  newThread: { policy: "mention", max_bot_hops: null },
+  newThread: { policy: "mention", max_bot_hops: null, status_emojis: false },
   newBotAccess: "read",
   userName: "",
   userNickname: "",
   terminal: { fontSize: 13, scrollback: 5000 },
   preview: { openExternally: [] },
   confirmSteer: true,
+  statusEmojis: false,
   codeRunButtons: true,
   botChips: { tool: true, effort: true, usage: true },
 };
@@ -133,6 +136,11 @@ export function readSettings(raw: unknown, legacyDisabled?: unknown): AppSetting
   const d = DEFAULT_SETTINGS;
   const appearance = saved.appearance !== null && typeof saved.appearance === "object" && !Array.isArray(saved.appearance) ? readAppearance(saved.appearance) : undefined;
   const appearanceDraft = readAppearanceDraft(saved.appearanceDraft, appearance?.saved ?? []);
+  // The top-level switch is the default for new threads. Older files may only
+  // carry the per-thread copy; accept either and keep the two in step.
+  const statusEmojis = typeof saved.statusEmojis === "boolean"
+    ? saved.statusEmojis
+    : typeof thread.status_emojis === "boolean" ? thread.status_emojis : d.statusEmojis;
   return {
     ...(saved.voice ? {voice: readVoiceSettings(saved.voice)} : {}),
     apexCodeMode: saved.apexCodeMode === "off" ? "off" : "auto",
@@ -141,6 +149,7 @@ export function readSettings(raw: unknown, legacyDisabled?: unknown): AppSetting
     newThread: {
       policy: POLICIES.includes(thread.policy as TurnPolicy) ? thread.policy as TurnPolicy : d.newThread.policy,
       max_bot_hops: hops(thread.max_bot_hops),
+      status_emojis: statusEmojis,
     },
     newBotAccess: ACCESS.includes(saved.newBotAccess as Access) ? saved.newBotAccess as Access : d.newBotAccess,
     userName: typeof saved.userName === "string" ? saved.userName : d.userName,
@@ -153,6 +162,7 @@ export function readSettings(raw: unknown, legacyDisabled?: unknown): AppSetting
       openExternally: [...new Set((strings(record(saved.preview).openExternally) ?? []).map((host) => host.trim().toLowerCase()).filter(Boolean))],
     },
     confirmSteer: typeof saved.confirmSteer === "boolean" ? saved.confirmSteer : d.confirmSteer,
+    statusEmojis,
     codeRunButtons: typeof saved.codeRunButtons === "boolean" ? saved.codeRunButtons : d.codeRunButtons,
     botChips: readBotChips(saved.botChips),
     ...(appearance ? { appearance } : {}),

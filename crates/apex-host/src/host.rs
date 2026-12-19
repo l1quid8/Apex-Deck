@@ -6804,7 +6804,7 @@ mod tests {
                 config.backend = Backend::Scripted { lines: vec!["finished".into()] };
                 config
             }).collect();
-        host.room_create("chat".into(), configs, RoomOptions { policy: TurnPolicy::Everyone, max_bot_hops: Some(0) }, Some(cwd.to_string_lossy().into_owned())).unwrap();
+        host.room_create("chat".into(), configs, RoomOptions { policy: TurnPolicy::Everyone, max_bot_hops: Some(0), ..Default::default() }, Some(cwd.to_string_lossy().into_owned())).unwrap();
         // An ApexAgent task owns the checkout; a gated writer would wait on it forever.
         let gate = host.checkout_gate(&cwd);
         gate.restore_hold("task-reservation").unwrap();
@@ -6851,7 +6851,7 @@ mod tests {
                 config.backend = Backend::Scripted { lines: vec!["finished".into()] };
                 config
             }).collect();
-        host.room_create("chat".into(), configs, RoomOptions { policy: TurnPolicy::Everyone, max_bot_hops: Some(0) }, Some(cwd.to_string_lossy().into_owned())).unwrap();
+        host.room_create("chat".into(), configs, RoomOptions { policy: TurnPolicy::Everyone, max_bot_hops: Some(0), ..Default::default() }, Some(cwd.to_string_lossy().into_owned())).unwrap();
         host.shutdown();
         drop(host);
         assert!(weak_host.upgrade().is_none(), "Host leaked after opening room with folder");

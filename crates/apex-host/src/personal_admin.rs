@@ -631,12 +631,14 @@ impl Host {
                 self.change_room_options(id, |current| {
                     let policy_changed = options.policy != applied.policy;
                     let hops_changed = options.max_bot_hops != applied.max_bot_hops;
-                    if (policy_changed && current.policy != applied.policy) || (hops_changed && current.max_bot_hops != applied.max_bot_hops) {
+                    let emojis_changed = options.status_emojis != applied.status_emojis;
+                    if (policy_changed && current.policy != applied.policy) || (hops_changed && current.max_bot_hops != applied.max_bot_hops) || (emojis_changed && current.status_emojis != applied.status_emojis) {
                         return Err("Thread options changed after this action".into());
                     }
                     Ok(apex_core::RoomOptions {
                         policy: if policy_changed { options.policy } else { current.policy },
                         max_bot_hops: if hops_changed { options.max_bot_hops } else { current.max_bot_hops },
+                        status_emojis: if emojis_changed { options.status_emojis } else { current.status_emojis },
                     })
                 }).await?;
             }
@@ -822,10 +824,10 @@ mod tests {
         let options = configure().await;
         assert!(options.ok, "{:?}", options.receipt.error);
         assert!(host.personal_admin_undo("a", &used.receipt.id).await.is_err(), "the empty room has been reconfigured");
-        host.room_set_options("used".into(), RoomOptions { policy: TurnPolicy::Everyone, max_bot_hops: Some(3) }).await.unwrap();
+        host.room_set_options("used".into(), RoomOptions { policy: TurnPolicy::Everyone, max_bot_hops: Some(3), ..Default::default() }).await.unwrap();
         host.personal_admin_undo("a", &options.receipt.id).await.unwrap();
         let latest = host.store().room("used").unwrap().unwrap().snapshot.options;
-        assert_eq!(latest, RoomOptions { policy: TurnPolicy::Mention, max_bot_hops: Some(3) });
+        assert_eq!(latest, RoomOptions { policy: TurnPolicy::Mention, max_bot_hops: Some(3), ..Default::default() });
         let again = configure().await;
         host.room_set_options("used".into(), latest).await.unwrap();
         assert!(host.personal_admin_undo("a", &again.receipt.id).await.is_err());
