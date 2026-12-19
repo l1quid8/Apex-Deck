@@ -64,7 +64,8 @@ function chatSnapshot(value: unknown): ChatDeliverySnapshot {
     && (item.replyToClientMessageId === undefined || typeof item.replyToClientMessageId === "string"));
   const options = value.options;
   if (!validMessages || !record(options) || !["everyone", "mention", "round_robin"].includes(String(options.policy))
-    || !(options.max_bot_hops === null || integer(options.max_bot_hops))) {
+    || !(options.max_bot_hops === null || integer(options.max_bot_hops))
+    || (options.status_emojis !== undefined && typeof options.status_emojis !== "boolean")) {
     throw new Error("The machine returned an invalid chat snapshot. The saved transcript is kept.");
   }
   if (value.clientMessages !== undefined) {

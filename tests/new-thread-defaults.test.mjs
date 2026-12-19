@@ -12,13 +12,13 @@ test("new threads default to unlimited bot rounds and preserve saved limits", ()
 });
 
 test("desktop, popout, and phone thread defaults allow unlimited rounds", () => {
-  assert.match(source("../src/ChatPane.tsx"), /newThread = \{ policy: "mention", max_bot_hops: null \}/);
-  assert.match(source("../src/PopoutApp.tsx"), /newThread: \{ policy: "mention", max_bot_hops: null \}/);
-  assert.match(source("../src/phone/PhoneApp.tsx"), /const NEW_THREAD: RoomOptions = \{ policy: "mention", max_bot_hops: null \}/);
+  assert.match(source("../src/ChatPane.tsx"), /newThread = \{ policy: "mention", max_bot_hops: null, status_emojis: false \}/);
+  assert.match(source("../src/PopoutApp.tsx"), /newThread: \{ policy: "mention", max_bot_hops: null, status_emojis: false \}/);
+  assert.match(source("../src/phone/PhoneApp.tsx"), /const NEW_THREAD: RoomOptions = \{ policy: "mention", max_bot_hops: null, status_emojis: false \}/);
 });
 
 test("new local chats still default to three rounds", () => {
   for (const path of ["../src/desktopChats.ts", "../src/phone/PhoneApp.tsx"]) {
-    assert.match(source(path), /"chat_create", [^\n]+options: \{ policy: "everyone", max_bot_hops: 3 \}/);
+    assert.match(source(path), /"chat_create", [^\n]+options: \{ policy: "everyone", max_bot_hops: 3, status_emojis: false \}/);
   }
 });

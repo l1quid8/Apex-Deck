@@ -312,7 +312,7 @@ export function useDesktopChats({ machines, backendOf, connectionOf, onError, st
     async create(hostId, profiles) {
       const backend = need(hostId);
       const id = `chat-${crypto.randomUUID()}`;
-      const snapshot = await backend.call<RoomSnapshot>("chat_create", { id, title: "New chat", participants: profiles.map((profile) => ({ profile })), options: { policy: "everyone", max_bot_hops: 3 } });
+      const snapshot = await backend.call<RoomSnapshot>("chat_create", { id, title: "New chat", participants: profiles.map((profile) => ({ profile })), options: { policy: "everyone", max_bot_hops: 3, status_emojis: false } });
       const row = parseChatEntry(hostId, { id, kind: "chat", title: "New chat", participants: snapshot.participants, updatedAt: Date.now(), archived: false, profiles: Object.fromEntries(snapshot.participants.map((bot, index) => [bot.id, profiles[index] ?? bot.id])) });
       if (!row) throw new Error(`${machineName(hostId)} didn't confirm the new chat.`);
       setCatalog((current) => withRoom(current, hostId, machineName(hostId), row));

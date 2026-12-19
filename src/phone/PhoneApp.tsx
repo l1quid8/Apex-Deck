@@ -219,7 +219,7 @@ function useShortScreen(): boolean {
 }
 /** The threads open on this phone, in the order they were opened: swiping moves through these and no others. */
 const OPEN_KEY = "apex-deck.phone.openThreads.v1";
-const NEW_THREAD: RoomOptions = { policy: "mention", max_bot_hops: null };
+const NEW_THREAD: RoomOptions = { policy: "mention", max_bot_hops: null, status_emojis: false };
 
 type Tab = "alfred" | "more" | "review" | "tasks" | "threads" | "agents" | "code" | "library" | "usage" | "finance" | "machines" | "machine" | "computer" | "app-permissions" | "settings" | "appearance" | "log";
 type Draft = { text: string; files: ComposerAttachment[] };
@@ -1575,7 +1575,7 @@ export function PhoneApp() {
     const host = phoneHost(hostId);
     if (!host) throw new Error("That machine isn't paired with this phone.");
     const id = `chat-${crypto.randomUUID()}`;
-    const snapshot = await host.backend.call<RoomSnapshot>("chat_create", { id, title: "New chat", participants: profiles.map((profile) => ({ profile })), options: { policy: "everyone", max_bot_hops: 3 } });
+    const snapshot = await host.backend.call<RoomSnapshot>("chat_create", { id, title: "New chat", participants: profiles.map((profile) => ({ profile })), options: { policy: "everyone", max_bot_hops: 3, status_emojis: false } });
     const row = parseChatEntry(hostId, { id, kind: "chat", title: "New chat", participants: snapshot.participants, updatedAt: Date.now(), archived: false, profiles: Object.fromEntries(snapshot.participants.map((bot, index) => [bot.id, profiles[index] ?? bot.id])) });
     setCatalog((current) => rememberLast(row ? withRoom(current, hostId, host.machine.name, row) : current, hostId, profiles));
     delivery.cacheChat({ id: chatIdFor(hostId, id), title: "New chat", machine: { id: hostId, name: host.machine.name }, room: id, profiles: row?.profiles ?? {}, snapshot: { ...snapshot, kind: "chat" } });
@@ -1597,7 +1597,7 @@ export function PhoneApp() {
       id,
       title: "New chat",
       participants: profiles.map((profile: string) => ({ profile })),
-      options: { policy: "everyone", max_bot_hops: 3 },
+      options: { policy: "everyone", max_bot_hops: 3, status_emojis: false },
     });
     const row = parseChatEntry(hostId, {
       id,
@@ -2642,12 +2642,12 @@ export function PhoneApp() {
         const host = phoneHost(hostId);
         const link = linkOf(hostId);
         if (!host || !link || link.status !== "online") throw new Error(link ? `${downLine(link)}. Nothing changed.` : "That machine isn't paired with this phone.");
-        const now = await host.backend.roomCreate(paneId, [], { policy: "mention", max_bot_hops: 0 }, "");
+        const now = await host.backend.roomCreate(paneId, [], { policy: "mention", max_bot_hops: 0, status_emojis: false }, "");
         const saved = now.participants.find((config) => config.id === botId);
         if (!saved) throw new Error("This agent is no longer in the thread.");
         const next = withPhoneChange(saved, change, reported, apiModels);
         const result = await host.backend.roomUpdateParticipant(paneId, next, saved);
-        const actual = result || (await host.backend.roomCreate(paneId, [], { policy: "mention", max_bot_hops: 0 }, "")).participants.find(config => config.id === botId) || next;
+        const actual = result || (await host.backend.roomCreate(paneId, [], { policy: "mention", max_bot_hops: 0, status_emojis: false }, "")).participants.find(config => config.id === botId) || next;
         if (!result) setRoom((current) => current && current.id === paneId ? { ...current, configs: current.configs.map((config) => config.id === botId ? actual : config) } : current);
       });
       turnSaves.current.set(key, save);

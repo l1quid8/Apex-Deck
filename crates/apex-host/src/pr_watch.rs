@@ -61,12 +61,15 @@ pub enum Act {
 }
 
 /// Decide what to do about one thread's PR, using its actual head from GitHub.
+/// `status_emojis` is the thread's saved preference. Formatting is always the
+/// cleaner one; only the emojis are optional, and every other fact is identical.
 pub fn next(
     w: &Workflow,
     seen: &Seen,
     now: &Observation,
     owner: OwnerState,
     person_wrote_since: bool,
+    status_emojis: bool,
 ) -> Act {
     match now {
         Observation::Merged { oid, head } => {
@@ -83,38 +86,49 @@ pub fn next(
         return Act::Nothing;
     }
 
-    let (key, note, failure, instruction) = match now {
+    let (key, headline, body, link, details, failure, action) = match now {
         Observation::LocalCheckFailed { head, detail } => (
             format!("{head}:local_check"),
+            "Local type check failed".to_owned(),
             format!(
-                "Automatic check: local type check failed on {} ({}).\n{detail}",
+                "The local type check failed on branch `{}`.\n\n{}",
                 w.branch,
-                short(head)
+                detail.trim()
             ),
+            None,
+            format!("Head {}", short(head)),
             "local type check".to_owned(),
-            format!("\n@{}, fix it and push", w.builder),
+            format!("@{}, fix the failure and push a new commit", w.builder),
         ),
         Observation::Failed { head, names, url } => {
             let Some(pr) = w.pr else { return Act::Nothing };
             let names = names.join(", ");
+            let body = if names.contains(", ") {
+                format!("These checks failed on PR #{pr}: {names}.")
+            } else {
+                format!("The {names} check failed on PR #{pr}.")
+            };
             (
                 format!("{head}:failed"),
-                format!(
-                    "Automatic check: {names} failed on PR #{pr} ({}). {url}",
-                    short(head)
-                ),
+                format!("Check failed: {names}"),
+                body,
+                (!url.trim().is_empty()).then(|| format!("[View the failed run]({url})")),
+                format!("PR #{pr} · head {}", short(head)),
                 names,
-                format!("\n@{}, fix it and push", w.builder),
+                format!("@{}, fix the failure and push a new commit", w.builder),
             )
         }
         Observation::Conflict { head } => {
             let Some(pr) = w.pr else { return Act::Nothing };
             (
                 format!("{head}:conflict"),
-                format!("Automatic check: PR #{pr} now conflicts with main."),
+                format!("PR #{pr} conflicts with main"),
+                format!("PR #{pr} now conflicts with main."),
+                None,
+                format!("PR #{pr} · head {}", short(head)),
                 "conflicts with main".to_owned(),
                 format!(
-                    " @{}, merge main into {}, fix the conflicts and push",
+                    "@{}, merge main into `{}`, fix the conflicts and push a new commit",
                     w.builder, w.branch
                 ),
             )
@@ -125,7 +139,10 @@ pub fn next(
         return Act::Nothing;
     }
     if owner == OwnerState::CannotTurn {
-        return Act::NoteOnly { key, note };
+        return Act::NoteOnly {
+            key,
+            note: status_block(&headline, &body, link.as_deref(), None, Some(&details), status_emojis),
+        };
     }
     if seen.gave_up_at.is_some() {
         if !person_wrote_since {
@@ -134,19 +151,57 @@ pub fn next(
     } else if seen.wakes >= MAX_WAKES {
         let target =
             w.pr.map_or_else(|| w.branch.clone(), |pr| format!("PR #{pr}"));
+        let headline = format!("Stopped fixing {target} automatically");
+        let body = format!(
+            "Stopped fixing {target} automatically after {MAX_WAKES} tries. The last failure: {failure}. Over to you."
+        );
         return Act::GiveUp {
-            note: format!(
-                "Stopped fixing {target} automatically after {MAX_WAKES} tries. The last failure: {failure}. Over to you."
-            ),
+            note: status_block(&headline, &body, None, None, None, status_emojis),
         };
     }
 
+    let action = format!(
+        "{action}. Then end your reply with your Deck built or Deck ship line for the new commit, as before"
+    );
     Act::Wake {
         key,
-        note: format!(
-            "{note}{instruction}, then end your reply with your Deck ship or Deck built line for the new commit, as before."
-        ),
+        note: status_block(&headline, &body, link.as_deref(), Some(&action), Some(&details), status_emojis),
     }
+}
+
+/// One status block: headline, plain explanation, labelled link, one action,
+/// and plain details last. `status_emojis` only adds one emoji at the front of
+/// the status, link and action lines; it never changes the words or facts.
+fn status_block(
+    headline: &str,
+    body: &str,
+    link: Option<&str>,
+    action: Option<&str>,
+    details: Option<&str>,
+    status_emojis: bool,
+) -> String {
+    let mut out = format!(
+        "{}**{}**\n\n{}",
+        if status_emojis { "🔴 " } else { "" },
+        headline,
+        body.trim()
+    );
+    if let Some(link) = link {
+        out.push_str(&format!(
+            "\n\n{}",
+            if status_emojis { format!("👉 {link}") } else { link.to_owned() }
+        ));
+    }
+    if let Some(action) = action {
+        out.push_str(&format!(
+            "\n\n{}",
+            if status_emojis { format!("🛠️ {action}") } else { action.to_owned() }
+        ));
+    }
+    if let Some(details) = details {
+        out.push_str(&format!("\n\n_{details}_"));
+    }
+    out
 }
 
 fn short(head: &str) -> String {
@@ -289,9 +344,13 @@ mod tests {
         let dir = TestDataDir::new();
         let state = PrWatch::load(dir.path());
         let seen = state.seen("room", &w).unwrap();
-        let act = next(&w, &seen, &failure("new-head"), OwnerState::Ready, false);
+        let act = next(&w, &seen, &failure("new-head"), OwnerState::Ready, false, false);
         assert!(matches!(&act, Act::Wake { key, note }
-            if key == "new-head:failed" && note.contains("linux, windows failed")));
+            if key == "new-head:failed"
+                && note.starts_with("**Check failed: linux, windows**")
+                && note.contains("[View the failed run](https://github.com/org/project/pull/7/checks)")
+                && note.contains("@builder, fix the failure and push a new commit")
+                && note.contains("Deck built or Deck ship line")));
         state.record("room", seen, &act, false, 1).unwrap();
         let seen = PrWatch::load(dir.path()).seen("room", &w).unwrap();
         let another_shard = Observation::Failed {
@@ -300,11 +359,11 @@ mod tests {
             url: String::new(),
         };
         assert_eq!(
-            next(&w, &seen, &another_shard, OwnerState::Ready, false),
+            next(&w, &seen, &another_shard, OwnerState::Ready, false, false),
             Act::Nothing
         );
         assert!(
-            matches!(next(&w, &seen, &failure("second-head"), OwnerState::Ready, false),
+            matches!(next(&w, &seen, &failure("second-head"), OwnerState::Ready, false, false),
             Act::Wake { key, .. } if key == "second-head:failed")
         );
     }
@@ -316,22 +375,22 @@ mod tests {
         let state = PrWatch::load(dir.path());
         for head in ["first", "second", "third"] {
             let seen = state.seen("room", &w).unwrap();
-            let act = next(&w, &seen, &failure(head), OwnerState::Ready, false);
+            let act = next(&w, &seen, &failure(head), OwnerState::Ready, false, false);
             assert!(matches!(act, Act::Wake { .. }));
             state.record("room", seen, &act, false, 1).unwrap();
         }
         let seen = state.seen("room", &w).unwrap();
         let fourth = failure("fourth");
-        let act = next(&w, &seen, &fourth, OwnerState::Ready, false);
+        let act = next(&w, &seen, &fourth, OwnerState::Ready, false, false);
         assert!(matches!(act, Act::GiveUp { .. }));
         state.record("room", seen, &act, false, 4).unwrap();
         let seen = state.seen("room", &w).unwrap();
         assert_eq!(seen.gave_up_at, Some(4));
         assert_eq!(
-            next(&w, &seen, &fourth, OwnerState::Ready, false),
+            next(&w, &seen, &fourth, OwnerState::Ready, false, false),
             Act::Nothing
         );
-        let act = next(&w, &seen, &fourth, OwnerState::Ready, true);
+        let act = next(&w, &seen, &fourth, OwnerState::Ready, true, false);
         assert!(matches!(act, Act::Wake { .. }));
         state.record("room", seen, &act, true, 6).unwrap();
         let seen = state.seen("room", &w).unwrap();
@@ -350,7 +409,7 @@ mod tests {
             head: w.head.clone(),
             detail: "tsc failed".into(),
         };
-        let act = next(&w, &seen, &failure, OwnerState::Ready, false);
+        let act = next(&w, &seen, &failure, OwnerState::Ready, false, false);
         assert!(matches!(&act, Act::Wake { key, note }
             if key == "receipt-head:local_check" && note.contains("tsc failed")));
         state.record("room", seen, &act, false, 1).unwrap();
@@ -361,7 +420,7 @@ mod tests {
         let conflict = Observation::Conflict {
             head: w.head.clone(),
         };
-        let act = next(&w, &seen, &conflict, OwnerState::Ready, false);
+        let act = next(&w, &seen, &conflict, OwnerState::Ready, false, false);
         assert!(matches!(&act, Act::Wake { key, .. } if key == "receipt-head:conflict"));
         state.record("room", seen, &act, false, 2).unwrap();
         w.pr = Some(8);
@@ -374,7 +433,7 @@ mod tests {
         let dir = TestDataDir::new();
         let state = PrWatch::load(dir.path());
         let seen = state.seen("room", &w).unwrap();
-        let act = next(&w, &seen, &failure("head"), OwnerState::Ready, false);
+        let act = next(&w, &seen, &failure("head"), OwnerState::Ready, false, false);
         state.record("room", seen, &act, false, 1).unwrap();
 
         w.branch = "fix/another-task".into();
@@ -391,7 +450,7 @@ mod tests {
         let state = PrWatch::load(dir.path());
         let seen = state.seen("room", &w).unwrap();
         let now = failure("head");
-        let act = next(&w, &seen, &now, OwnerState::Ready, false);
+        let act = next(&w, &seen, &now, OwnerState::Ready, false, false);
 
         let fixture = crate::authority_file::fixture_path(&state.path);
         std::fs::create_dir(&fixture).unwrap();
@@ -401,7 +460,7 @@ mod tests {
         std::fs::remove_dir(&fixture).unwrap();
         let seen = state.seen("room", &w).unwrap();
         assert_eq!(
-            next(&w, &seen, &now, OwnerState::Ready, false),
+            next(&w, &seen, &now, OwnerState::Ready, false, false),
             Act::Nothing
         );
         assert_eq!(PrWatch::load(dir.path()).seen("room", &w).unwrap(), seen);
@@ -431,7 +490,7 @@ mod tests {
             head: w.head.clone(),
             detail: "tsc".into(),
         };
-        let act = next(&w, &seen, &observation, OwnerState::Ready, false);
+        let act = next(&w, &seen, &observation, OwnerState::Ready, false, false);
         state.record("r", seen, &act, false, 0).unwrap();
         w.pr = Some(42);
         assert_eq!(state.seen("r", &w).unwrap().wakes, 1);
@@ -446,17 +505,59 @@ mod tests {
         let state = PrWatch::load(dir.path());
         let seen = state.seen("room", &w).unwrap();
         let now = failure("head");
-        assert_eq!(next(&w, &seen, &now, OwnerState::Busy, false), Act::Nothing);
-        let act = next(&w, &seen, &now, OwnerState::CannotTurn, false);
+        assert_eq!(next(&w, &seen, &now, OwnerState::Busy, false, false), Act::Nothing);
+        let act = next(&w, &seen, &now, OwnerState::CannotTurn, false, false);
         assert!(matches!(&act, Act::NoteOnly { key, note }
             if key == "head:failed" && !note.contains("@builder")));
         state.record("room", seen, &act, false, 1).unwrap();
         let seen = state.seen("room", &w).unwrap();
         assert_eq!(seen.wakes, 0);
         assert_eq!(
-            next(&w, &seen, &now, OwnerState::CannotTurn, false),
+            next(&w, &seen, &now, OwnerState::CannotTurn, false, false),
             Act::Nothing
         );
+    }
+
+    #[test]
+    fn status_emojis_only_add_one_leading_symbol_and_keep_every_fact() {
+        let w = workflow();
+        let seen = Seen::default();
+        let plain = match next(&w, &seen, &failure("new-head"), OwnerState::Ready, false, false) {
+            Act::Wake { note, .. } => note,
+            other => panic!("expected wake, got {other:?}"),
+        };
+        let emoji = match next(&w, &seen, &failure("new-head"), OwnerState::Ready, false, true) {
+            Act::Wake { note, .. } => note,
+            other => panic!("expected wake, got {other:?}"),
+        };
+        let prefixes = ["🔴 ", "👉 ", "🛠️ "];
+        let stripped = emoji.lines().map(|line| {
+            assert!(prefixes.iter().filter(|prefix| line.starts_with(**prefix)).count() <= 1, "two emojis on one line: {line}");
+            prefixes.iter().find_map(|prefix| line.strip_prefix(prefix)).unwrap_or(line)
+        }).collect::<Vec<_>>().join("\n");
+        assert_eq!(stripped, plain, "only the leading emojis may differ");
+        for fact in [
+            "PR #7",
+            "head new-hea",
+            "linux, windows",
+            "[View the failed run](https://github.com/org/project/pull/7/checks)",
+            "@builder, fix the failure and push a new commit",
+            "Deck built or Deck ship line",
+        ] {
+            assert!(plain.contains(fact), "plain lost {fact}: {plain}");
+            assert!(emoji.contains(fact), "emoji lost {fact}: {emoji}");
+        }
+        assert!(plain.lines().all(|line| !line.contains("Automatic check:")));
+        assert!(plain.lines().last().is_some_and(|line| line.starts_with('_') && line.ends_with('_')), "plain details stay last: {plain}");
+        assert!(plain.lines().all(|line| !line.contains("🔴") && !line.contains("👉") && !line.contains("🛠️")));
+        assert!(emoji.lines().all(|line| !line.starts_with('_') || !prefixes.iter().any(|prefix| line.contains(prefix.trim()))));
+        assert!(!plain.contains("Nothing else"), "never invent reassurance");
+        let note_only = match next(&w, &seen, &failure("new-head"), OwnerState::CannotTurn, false, true) {
+            Act::NoteOnly { note, .. } => note,
+            other => panic!("expected note, got {other:?}"),
+        };
+        assert!(!note_only.contains("@builder"), "a note cannot turn does not ask an agent to act");
+        assert!(note_only.contains("PR #7 · head new-hea"));
     }
 
     #[test]
@@ -468,18 +569,18 @@ mod tests {
             head: "new".into(),
         };
         assert_eq!(
-            next(&w, &seen, &merged, OwnerState::Busy, false),
+            next(&w, &seen, &merged, OwnerState::Busy, false, false),
             Act::Sync {
                 oid: "merge".into(),
                 head: "new".into()
             }
         );
         assert_eq!(
-            next(&w, &seen, &Observation::Closed, OwnerState::Busy, false),
+            next(&w, &seen, &Observation::Closed, OwnerState::Busy, false, false),
             Act::Close
         );
         assert_eq!(
-            next(&w, &seen, &Observation::Passed, OwnerState::Ready, false),
+            next(&w, &seen, &Observation::Passed, OwnerState::Ready, false, false),
             Act::Nothing
         );
     }
