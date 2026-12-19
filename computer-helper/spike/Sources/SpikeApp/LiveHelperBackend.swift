@@ -75,6 +75,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   init(activity: ActivityTap?) { self.activity = activity }
 
+  func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> Bool? {
+    request.open(guardOpen: guardOpen)
+  }
+
   // MARK: target
 
   static func windowRows() -> [LiveTargetChoice.Row] {

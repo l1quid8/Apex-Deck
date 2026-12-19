@@ -4,6 +4,7 @@
 mod agents;
 mod decision;
 mod driver_rpc;
+mod navigation;
 mod protocol;
 mod qualify;
 mod session;

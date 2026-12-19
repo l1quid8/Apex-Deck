@@ -588,6 +588,64 @@ mod live {
     }
 
     #[tokio::test]
+    async fn browser_navigation_after_target_refusal_uses_no_model_window_or_input() {
+        let reply: Arc<Reply> = Arc::new(|m, p| match m {
+            "driver/target" => Some(json!({"__error":"target_unavailable"})),
+            "driver/navigate" => Some(json!({"action_id":p["action_id"],"accepted":true})),
+            _ => default_reply(m, p),
+        });
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        goal(&mut r.app, "open brave browser and go to youtube").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        assert_eq!(confirm["message"]["spans"][0]["text"], "Open youtube.com in Brave?");
+        assert_eq!(r.count("driver/navigate"), 0);
+        let id = confirm["action_id"].clone();
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":id,"approved":true}}));
+        let done = r.app.goal_over().await;
+        assert_eq!(done.last().unwrap()["message"]["spans"][0]["text"], "Sent the address to Brave");
+        assert_eq!(r.count("driver/navigate"), 1);
+        assert_eq!(r.count("driver/observe") + r.count("driver/act") + r.decider.calls.load(Ordering::SeqCst), 0);
+        let log = r.log.lock().unwrap();
+        let cue = &log.iter().find(|(m, _)| m == "driver/cue").unwrap().1;
+        let dispatch = &log.iter().find(|(m, _)| m == "driver/navigate").unwrap().1;
+        assert_eq!(cue["navigation"]["url"], "https://youtube.com/");
+        assert_eq!(cue["navigation"]["browser"], "Brave");
+        assert_eq!(dispatch["action_id"], id);
+        for key in ["planning_generation", "intent_revision"] {
+            assert_eq!(cue["navigation"][key], dispatch[key]);
+        }
+        assert!(log.iter().all(|(m,p)| m != "driver/fence" || p["open"] != true));
+        let core = r.core.lock().unwrap();
+        assert!(core.navigation.is_none() && core.goal.is_none() && !core.acting);
+        assert_eq!(core.effects, 1);
+    }
+
+    #[tokio::test]
+    async fn browser_navigation_is_blocked_on_decline_or_revocation() {
+        for revoked in [false, true] {
+            let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
+            goal(&mut r.app, "open Youtube in Brave").await;
+            let confirm = r.app.until(is_confirm).await.pop().unwrap();
+            if revoked { r.supervised.store(false, Ordering::SeqCst); }
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                "session":r.app.session,"action_id":confirm["action_id"],"approved":revoked}}));
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/navigate"), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_navigation_requires_valid_address_access_and_budget() {
+        for (site, allowed, exhausted) in [("file:///etc", true, false), ("youtube", false, false), ("youtube", true, true)] {
+            let mut r = rig(decider(click_then_finish, false), Level::Supervised, allowed, default(), |_| {}).await;
+            if exhausted { r.core.lock().unwrap().effects = u32::MAX; }
+            goal(&mut r.app, &format!("Open Brave and visit {site}")).await;
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/cue") + r.count("driver/navigate") + r.decider.calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn supervised_click_needs_the_helpers_approval_then_one_act_then_finishes() {
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
         goal(&mut r.app, "press the blue adapter").await;
