@@ -125,6 +125,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// Set by `revalidate`, used by `deliver` for the same ref in the same view.
   private var resolved: (view: UInt64, ref: String, point: CGPoint)?
   private let dials = DialSlot()
+  private var searchBinding: LiveSearchBinding?
   /// UCU's switch for Electron apps and Chromium browsers (Deck, Slack, VS Code, Brave...): their page
   /// is invisible to accessibility until it is on. Shared with UCU so the two never fight over an app.
   private let pages: DriverPageAccess?
@@ -196,6 +197,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   /// Drops the previous binding (capture, input latch, tap listener) before a new goal binds its own.
   private func releaseTarget() {
+    searchBinding = nil
     capture?.stop(); capture = nil; captureStarted = false
     if let listener { activity?.remove(listener); self.listener = nil }
     latch.stop()
@@ -311,6 +313,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let scene = capture.revisions.scene
     let observation = try projector.project(view: view, scene: scene, app: appName, title: LiveText.clean(t.title), read: read,
       frozen: frozen, wantImage: wantImage, withheld: withheld, table: &table)
+    searchBinding = LiveSearchBinding(observation)
     resolved = nil
     guard let data = try? JSONEncoder().encode(observation),
       let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw Refusal("capture_unavailable") }
@@ -501,6 +504,28 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     var keyTarget: KeyTarget<AXUIElement>?
     // Stop, a takeover or the input latch. Checked on every pass of a wait.
     func stillOpen() throws {
+      try guardOpen()
+      try latch.check(id)
+      // Input calls this again after the hover delay, immediately before each
+      // down event. A hover may have changed the query or covered the button.
+      guard let pair = searchBinding, case .click(let ref) = act, pair.button == ref else { return }
+      try pair.check(act, view: view) { fieldRef in
+        guard let button = entry, let field = try? self.table.resolve(ref: fieldRef, view: view),
+              field.recognized == nil, button.recognized == nil,
+              self.belongs(field.handle, to: t.window), let frame = rect(field.handle),
+              Self.near(frame, field.frame), self.hit(point, is: button.handle, pid: t.app.processIdentifier)
+        else { return nil }
+        let control = Self.liveRead(button.handle)
+        let live = Self.liveRead(field.handle)
+        guard control.enabled, control.role == button.role, control.signature == button.signature,
+              !live.secure, !Policy.protectedRole(live.rawRole, live.subrole), live.enabled,
+              live.role == field.role, live.signature == field.signature else { return nil }
+        // The projection may be cleaned or truncated. Compare the entire raw value.
+        return LiveProjector.valueText(field.handle)
+      }
+      if delivery == .foreground, NSWorkspace.shared.frontmostApplication?.processIdentifier != t.app.processIdentifier {
+        throw LiveNotDelivered(code: "target_changed")
+      }
       try guardOpen()
       try latch.check(id)
     }

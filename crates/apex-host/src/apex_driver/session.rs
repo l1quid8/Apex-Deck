@@ -75,7 +75,42 @@ pub(super) struct Goal {
 }
 
 impl Goal {
+    pub(super) fn cursor_only(&self) -> bool {
+        let mut words = self.text.strip_suffix('.').unwrap_or(&self.text).split_whitespace();
+        self.field.is_none() && self.then.is_none() && self.handles.len() == 1
+            && self.handles.contains_key("v1") && words.next().is_some_and(|w| w.eq_ignore_ascii_case("type"))
+            && words.next() == Some("v1") && words.next().is_none()
+    }
+
     pub(super) fn parse(text: &str) -> Option<Self> {
+        // Parse explicit no-send instructions outside both forms of a draft edit.
+        // If the remaining words do not describe a single edit, decline to plan.
+        let body = text.trim();
+        let lower = body.to_ascii_lowercase();
+        if lower.split_whitespace().next().is_some_and(|verb| matches!(verb, "type" | "replace")) {
+            let lower = lower.trim_end_matches(['.', '!', '?']);
+            for suffix in ["without submitting", "without sending", "without pressing enter", "without pressing return",
+                           "don't press enter", "don't press return", "don’t press enter", "don’t press return",
+                           "do not press enter", "do not press return", "don't submit", "do not submit", "don't send", "do not send"] {
+                let Some(before) = lower.strip_suffix(suffix) else { continue };
+                if !before.ends_with([' ', ',']) { continue; }
+                let before = before.trim_end_matches([',', ' ']);
+                let before = before.strip_suffix(" please").unwrap_or(before);
+                let before = before.strip_suffix(" and").or_else(|| before.strip_suffix(" but")).unwrap_or(before);
+                let prefix = body[..before.len()].trim_end_matches([',', ' ']);
+                let mut goal = Self::parse_command(prefix)?;
+                if goal.field.is_some() && goal.then.is_none() {
+                    let no_return = suffix.ends_with("enter") || suffix.ends_with("return");
+                    goal.text.push_str(if no_return { " without pressing Return" } else { " without submitting" });
+                    return Some(goal);
+                }
+                return goal.cursor_only().then_some(goal);
+            }
+        }
+        Self::parse_command(text)
+    }
+
+    fn parse_command(text: &str) -> Option<Self> {
         // Pasting the whole example in quotes must never authorize typing
         // the instruction itself. Only unwrap a complete typing command.
         let body = text.trim();
@@ -152,8 +187,33 @@ impl Goal {
             return None;
         }
         let (clean, values) = super::protocol::extract_literals(text);
+        let lower = clean.trim().trim_end_matches('.').to_ascii_lowercase();
+        if (lower.starts_with("search ") || lower.starts_with("change the search ")) && Self::restricted_search(&lower) {
+            return None;
+        }
+        // Whole-field replacements have the same one-edit boundary as typing into a
+        // named box. Never treat a selection or a quoted find/replace as a box name.
+        if let [value] = values.as_slice() {
+            if let Some(name) = lower.strip_prefix("replace the ").and_then(|s| s.strip_suffix(" with v1")) {
+                let named_box = name.split_whitespace().count() > 1
+                    && matches!(name.split_whitespace().last(), Some("box" | "field" | "input" | "textbox"));
+                if named_box || matches!(name, "message" | "subject") {
+                    if text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}']) {
+                        return None;
+                    }
+                    return Self::spoken_goal(&format!("“{value}”"), "into", &format!("the {name}"), "");
+                }
+            }
+        }
         let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
         Some(Self { text: clean, handles, field: None, then: None })
+    }
+
+    fn restricted_search(command: &str) -> bool {
+        let words: Vec<_> = command.split(|c: char| !c.is_alphabetic() && !matches!(c, '\'' | '’'))
+            .filter(|s| !s.is_empty()).collect();
+        words.iter().any(|w| matches!(*w, "don't" | "don’t" | "dont" | "never" | "without"))
+            || words.windows(2).any(|pair| pair == ["do", "not"])
     }
 
     /// Spoken search: "search for X", "search X", "look up X", "search <place> for X". Voice can't
@@ -211,6 +271,8 @@ impl Goal {
         }
         let source = source.trim_start();
         let lsource = source.to_ascii_lowercase();
+        // A spoken restriction cannot be hidden in v1 and submitted as a query.
+        if Self::restricted_search(&lsource) { return Some(None); }
         let cut = CUTS.iter().map(|m| m.to_string())
             .chain(FOLLOW_VERBS.iter().map(|v| format!(" and {v} ")))
             .filter_map(|m| lsource.find(&m).map(|i| (i, m.len())))
@@ -622,6 +684,42 @@ mod tests {
         let goal = Goal::parse(said).unwrap_or_else(|| panic!("no goal: {said}"));
         assert_eq!(goal.handles.len(), 1, "{said}");
         (goal.text, goal.handles["v1"].clone(), goal.field)
+    }
+
+    #[test]
+    fn no_submission_clause_never_becomes_the_query_or_an_extra_action() {
+        for command in ["Search for jazz and do not press Return", "Search for jazz without submitting",
+                        "search for jazz and don’t click Search", "Search for jazz but don't run it",
+                        "Search for “jazz” but do not run it"] {
+            assert!(Goal::parse(command).is_none(), "{command}");
+        }
+        let quoted = Goal::parse("Search for “without submitting”").unwrap();
+        assert_eq!(quoted.handles["v1"], "without submitting");
+        let draft = Goal::parse("Replace the message with “Ready”, and don't press Return").unwrap();
+        assert_eq!(draft.field.as_deref(), Some("message"));
+        assert_eq!(draft.handles["v1"], "Ready");
+        assert!(draft.then.is_none());
+        for suffix in [" without submitting", ", don’t press Return", " but don't send", " and do not submit"] {
+            let g = Goal::parse(&format!("Replace the message with “Ready”{suffix}")).unwrap();
+            assert_eq!(g.field.as_deref(), Some("message"));
+            assert!(g.then.is_none());
+        }
+        assert!(Goal::parse("Type “Ready” and don't press Return").unwrap().cursor_only());
+    }
+
+    #[test]
+    fn replacing_a_field_is_distinct_from_replacing_document_text() {
+        for input in ["Replace the message with “Meet at 4”", "Replace the subject with \"Revised\".",
+                      "replace the billing address field with “21 West St”"] {
+            let parsed = Goal::parse(input).unwrap();
+            assert!(parsed.field.is_some() && parsed.then.is_none());
+            assert!(!parsed.text.contains(parsed.handles.get("v1").unwrap().as_str()));
+        }
+        for input in ["Replace the selection with “hello”", "Replace “Monday” with “Thursday”",
+                      "Replace the message with “Meet” and send it", "Replace the word with “green”"] {
+            assert!(Goal::parse(input).unwrap().field.is_none());
+        }
+        assert!(Goal::parse("Replace the message with “a\nb”").is_none());
     }
 
     #[test]

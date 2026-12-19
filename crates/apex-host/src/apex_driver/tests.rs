@@ -1141,7 +1141,7 @@ mod live {
         r.app.send("text", json!({"text":"Type test into Note without submitting"})).await;
         assert_eq!(r.app.next().await["state"], "ready");
         let reply = r.app.until(|v| is_confirm(v) || v["event"] == "shelf").await;
-        assert_eq!(d.goals.lock().unwrap()[0], "Type v1 into Note without submitting");
+        assert_eq!(d.goals.lock().unwrap()[0], "Type v1 into Note without submitting. One step only: use replace_field with ref e2 and value v1. No click or submit.");
         let confirm = reply.last().unwrap();
         assert!(is_confirm(confirm), "{reply:?}");
         assert_eq!(confirm["message"]["spans"][0]["text"], "Type into “Note”?");
@@ -1156,6 +1156,217 @@ mod live {
         let act = &log.iter().find(|(m, _)| m == "driver/act").unwrap().1;
         assert_eq!(act["value"], "test");
         assert_eq!(act["proposal"], json!({"verb":"replace_field","view":1,"ref":"e2","value":"v1"}));
+    }
+
+    #[tokio::test]
+    async fn cursor_edit_is_one_insertion_and_never_replans_after_delivery() {
+        for status in ["verified", "no_visible_change", "not_checked", "uncertain"] {
+            let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
+                let mut result = default_reply(m, p)?;
+                if m == "driver/act" { result["status"] = json!(status); }
+                Some(result)
+            });
+            let d = decider(|_, r| Ok(type_text(view_of(r), None, "v1")), false);
+            let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "Type   “private note”").await;
+            if status == "uncertain" {
+                r.app.until(|v| v["phase"] == "held").await;
+                assert!(r.core.lock().unwrap().goal.is_none());
+                r.app.send("continue", json!({})).await;
+                r.app.until(|v| v["phase"] == "ready").await;
+            } else {
+                let seen = r.app.goal_over().await;
+                assert_eq!(last_text(&seen) == "Typed at the cursor", status == "verified");
+            }
+            assert_eq!((r.count("driver/act"), r.count("driver/observe")), (1, 1), "{status}");
+            assert!(!d.goals.lock().unwrap()[0].contains("private note"));
+        }
+    }
+
+    #[tokio::test]
+    async fn cursor_edit_never_allows_the_planner_to_move_or_replace_it() {
+        for action in [click(1, "e2"), type_text(1, Some("e2"), "v1"), replace_field(1, "e2", "v1"),
+                       press_key(1, "return"), type_text(1, None, "v2")] {
+            let d = decider(move |_, _| Ok(action.clone()), false);
+            let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "type update").await;
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn replacing_a_draft_cannot_repeat_or_send() {
+        let reply = Arc::new(|m: &str, p: &serde_json::Value| {
+            let mut result = default_reply(m, p)?;
+            if m == "driver/observe" {
+                result["elements"][1]["label"] = json!("Message the room");
+                result["elements"][1]["value"] = json!("old draft");
+            }
+            Some(result)
+        });
+        let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+        let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "Replace the message with “Meet at 4”").await;
+        assert_eq!(last_text(&r.app.goal_over().await), "Typed without submitting");
+        assert_eq!((r.count("driver/act"), r.count("driver/observe")), (1, 1));
+        let log = r.log.lock().unwrap();
+        assert_eq!(log.iter().find(|(m,_)|m=="driver/act").unwrap().1["value"], "Meet at 4");
+        assert!(!d.goals.lock().unwrap()[0].contains("Meet at 4"));
+    }
+
+    #[tokio::test]
+    async fn explicit_no_return_is_a_single_bound_edit_even_with_autopilot() {
+        for suffix in ["don't press Enter", "don’t press return", "do not press enter", "do not press Return.", "please don't press Enter"] {
+            let d = decider(|n, r| Ok(if n == 0 { replace_field(view_of(r), "e2", "v1") }
+                                       else { press_key(view_of(r), "return") }), false);
+            let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, &format!("Type “Ready to review” in the Note box, and {suffix}")).await;
+            let done = r.app.goal_over().await;
+            assert_eq!(last_text(&done), "Typed, but you said not to press Return, so I didn't", "{suffix}");
+            assert_eq!((r.count("driver/act"), r.count("driver/observe")), (1, 1));
+            assert_eq!(r.log.lock().unwrap().iter().find(|(m,_)|m=="driver/act").unwrap().1["value"], "Ready to review");
+            assert!(!d.goals.lock().unwrap()[0].contains("Ready to review"));
+        }
+    }
+
+    fn search_reply(mode: &'static str) -> Arc<Reply> {
+        Arc::new(move |m: &str, p: &serde_json::Value| {
+            let mut result = default_reply(m, p)?;
+            if m == "driver/observe" {
+                result["elements"][0]["label"] = json!("Search");
+                result["elements"][1]["label"] = json!("Search");
+                if mode == "becomes_enabled" && p["view"] == 1 {
+                    result["elements"][0]["enabled"] = json!(false);
+                }
+                if mode == "ambiguous" && p["view"] == 1 {
+                    let mut other = result["elements"][1].clone();
+                    other["ref"] = json!("e3");
+                    result["elements"].as_array_mut().unwrap().push(other);
+                }
+                if p["view"] != 1 {
+                    result["elements"][1]["value"] = json!("jazz trio");
+                    result["elements"][1]["ref"] = json!("e7");
+                    result["elements"][0]["ref"] = json!("e8");
+                    match mode {
+                        "wrong" => result["elements"][1]["value"] = json!("jazz trios"),
+                        "other_app" => result["app"] = json!("Another app"),
+                        "other_window" => result["window_title"] = json!("Another window"),
+                        "moved" => result["elements"][0]["frame"][0] = json!(25),
+                        "same_ref" => result["elements"][1]["ref"] = json!("e8"),
+                        "result" | "old" | "send" => {
+                            let mut link = result["elements"][0].clone();
+                            link["ref"] = json!("e9");
+                            link["role"] = if mode == "send" { json!("AXButton") } else { json!("AXLink") };
+                            link["label"] = if mode == "send" { json!("Send") }
+                                else if mode == "old" || p["view"] == 2 { json!("Old") } else { json!("New song") };
+                            result["elements"].as_array_mut().unwrap().push(link);
+                        }
+                        "role" => result["elements"][1]["role"] = json!("AXSearchField"),
+                        "disabled" => result["elements"][0]["enabled"] = json!(false),
+                        "duplicate" => {
+                            let mut other = result["elements"][0].clone();
+                            other["ref"] = json!("e9");
+                            result["elements"].as_array_mut().unwrap().push(other);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if m == "driver/act" && p["binding"]["view"] == 2 && matches!(mode, "not_checked" | "uncertain" | "no_visible_change") {
+                result["status"] = json!(mode);
+            }
+            Some(result)
+        })
+    }
+
+    #[tokio::test]
+    async fn search_follows_a_verified_value_across_ref_changes_without_repeating_the_submit() {
+        for mode in ["ok", "becomes_enabled"] {
+            let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+            let mut r = rig(d.clone(), Level::Supervised, true, search_reply(mode), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "Search for “jazz trio”").await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(last_text(&seen), "Clicked Search");
+            let prompts = d.goals.lock().unwrap();
+            assert_eq!((prompts.len(), r.count("driver/act")), (1, 2));
+            assert!(prompts[0].contains("search field e2") && !prompts[0].contains("jazz trio"));
+            let log = r.log.lock().unwrap();
+            let submit = &log.iter().filter(|(m,_)|m=="driver/act").nth(1).unwrap().1;
+            assert_eq!(submit["proposal"], json!({"verb":"click","ref":"e8","view":2}));
+        }
+    }
+
+    #[tokio::test]
+    async fn search_still_needs_its_own_click_approval() {
+        let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+        let mut r = rig(d, Level::Supervised, true, search_reply("ok"), |_| {}).await;
+        goal(&mut r.app, "Change the search to “jazz trio”").await;
+        let edit = r.app.until(is_confirm).await.pop().unwrap();
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":edit["action_id"],"approved":true}}));
+        let submit = r.app.until(is_confirm).await.pop().unwrap();
+        assert_ne!(edit["action_id"], submit["action_id"]);
+        assert_eq!(submit["message"]["spans"][0]["text"], "Click “Search”?");
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":submit["action_id"],"approved":false}}));
+        r.app.goal_over().await;
+        assert_eq!(r.count("driver/act"), 1);
+    }
+
+    #[tokio::test]
+    async fn changed_query_or_wrong_proposal_cannot_submit() {
+        for mode in ["wrong", "role", "disabled", "duplicate", "same_ref", "moved", "other_window", "other_app",
+                     "ambiguous", "finish", "return", "wrong_field"] {
+            let d = decider(move |_, r| {
+                let v = view_of(r);
+                Ok(match mode {
+                    "wrong_field" => replace_field(v, "e1", "v1"),
+                    "finish" => finish(v),
+                    "return" => press_key(v, "return"),
+                    _ => replace_field(v, "e2", "v1"),
+                })
+            }, false);
+            let mut r = rig(d, Level::Supervised, true, search_reply(mode), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "Search for jazz trio").await;
+            let seen = r.app.goal_over().await;
+            assert_ne!(last_text(&seen), "All done");
+            assert_eq!(r.count("driver/act"), usize::from(!matches!(mode, "ambiguous" | "wrong_field" | "return" | "finish")), "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn search_follow_up_and_continue_never_replay_a_search() {
+        for mode in ["ok", "uncertain", "not_checked", "no_visible_change", "follow", "result", "old", "send"] {
+            let d = decider(move |n, r| {
+                let v = view_of(r);
+                Ok(match n {
+                    0 => replace_field(v, "e2", "v1"),
+                    1 if mode == "follow" => press_key(v, "return"),
+                    1 if matches!(mode, "result" | "old" | "send") => click(v, "e9"),
+                    1 => click(v, "e8"),
+                    _ => finish(v),
+                })
+            }, false);
+            let mut r = rig(d.clone(), Level::Supervised, true, search_reply(mode), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "Search for jazz trio and play the first result").await;
+            if mode == "uncertain" {
+                r.app.until(|v| v["phase"] == "held").await;
+                assert!(r.core.lock().unwrap().goal.is_none());
+                r.app.send("continue", json!({})).await;
+                r.app.until(|v| v["phase"] == "ready").await;
+            } else {
+                r.app.goal_over().await;
+            }
+            assert_eq!(r.count("driver/act"), if mode == "result" { 3 } else { 2 }, "{mode}");
+            let expected = if matches!(mode, "uncertain" | "not_checked" | "no_visible_change") { 1 } else { 2 };
+            assert_eq!(d.goals.lock().unwrap().len(), expected, "{mode}");
+        }
     }
 
     #[tokio::test]
@@ -1225,7 +1436,7 @@ mod live {
         goal(&mut r.app, "type hello world in the message box").await;
         let confirm = r.app.until(is_confirm).await.pop().unwrap();
         // The model matches a box only by its exact name, so it is told the name on screen.
-        assert_eq!(d.goals.lock().unwrap()[0], "Type v1 into Message the room");
+        assert_eq!(d.goals.lock().unwrap()[0], "Type v1 into Message the room. One step only: use replace_field with ref e2 and value v1. No click or submit.");
         assert_eq!(confirm["message"]["spans"][0]["text"], "Type into “Message the room”?");
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
         let seen = r.app.goal_over().await;
@@ -1397,7 +1608,7 @@ mod live {
         let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
         goal(&mut r.app, "Type \"secret words\" into the note").await;
         let confirm = r.app.until(is_confirm).await.pop().unwrap();
-        assert_eq!(d.goals.lock().unwrap()[0], "Type v1 into the note");
+        assert_eq!(d.goals.lock().unwrap()[0], "Type v1 into the note. One step only: use replace_field with ref e2 and value v1. No click or submit.");
         assert!(!confirm.to_string().contains("secret"));
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
         let seen = r.app.goal_over().await;
