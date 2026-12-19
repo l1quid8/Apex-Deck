@@ -807,7 +807,7 @@ async fn one_room_can_mix_an_api_bot_a_cli_bot_and_a_scripted_bot() {
         build(config("cli", sh("printf 'cli says hi'")), &BuildContext::default()),
         build(config("fake", Backend::Scripted { lines: vec!["fake says hi".into()] }), &BuildContext::default()),
     ];
-    let mut room = Room::new(roster, RoomOptions { policy: TurnPolicy::Everyone, max_bot_hops: Some(0) });
+    let mut room = Room::new(roster, RoomOptions { policy: TurnPolicy::Everyone, max_bot_hops: Some(0), ..Default::default() });
     room.post_human("roll call", &|_| {}).await;
 
     let said: Vec<(String, String)> = room
@@ -3217,7 +3217,7 @@ async fn exercise_room_session(tool: apex_core::AgentTool, name: &str, with_hook
     apex_adapters::set_code_mode_enabled(&dir, code_mode);
     let fresh = with_hook && tool == apex_core::AgentTool::Codex;
     let bot = build(config("bot", Backend::Agent {tool, model:None}), &context);
-    let mut room = Room::new(vec![bot.clone()], RoomOptions {policy:TurnPolicy::Everyone,max_bot_hops:Some(0)});
+    let mut room = Room::new(vec![bot.clone()], RoomOptions {policy:TurnPolicy::Everyone,max_bot_hops:Some(0), ..Default::default() });
     for (index, message) in ["first message","second message","third message"].into_iter().enumerate() {
         if index == 2 { bot.cancel_active_turn().await.unwrap(); }
         tokio::time::timeout(Duration::from_secs(15), room.post_human(message, &|_| {})).await.unwrap();

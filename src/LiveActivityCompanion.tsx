@@ -23,6 +23,8 @@ interface Props {
   mode: CompanionMode;
   /** Truthful status label shown in `gentle` and `waiting` modes. */
   status?: string;
+  /** Keep the truthful status label in `full` mode too (used by the phone working line). */
+  showStatus?: boolean;
 }
 
 const PHRASE_FADE_MS = 140;
@@ -47,10 +49,11 @@ function cancelElementAnimations(el: Element | null) {
  * `.lc-mover` container so transformations inherit identical velocity, center, scale,
  * and rotation on a single timeline.
  */
-export function LiveActivityCompanion({ mode, status }: Props) {
+export function LiveActivityCompanion({ mode, status, showStatus = false }: Props) {
   const [phrase, setPhrase] = useState("");
   const [shape, setShape] = useState("");
   const [reduced, setReduced] = useState(() => motionQuery()?.matches === true);
+  const novelty = mode === "full" && !showStatus;
 
   const moverRef = useRef<HTMLSpanElement | null>(null);
   const rotorRef = useRef<HTMLSpanElement | null>(null);
@@ -96,7 +99,7 @@ export function LiveActivityCompanion({ mode, status }: Props) {
       back.style.opacity = "0";
       setShape(shapeIdRef.current);
     }
-    if (!phraseTextRef.current) {
+    if (novelty && !phraseTextRef.current) {
       phraseTextRef.current = director.nextPhrase();
       setPhrase(phraseTextRef.current);
     }
@@ -322,7 +325,7 @@ export function LiveActivityCompanion({ mode, status }: Props) {
       const launchAt = performance.now();
       const prevShape = shapeIdRef.current;
       const nextShape = director.nextShape();
-      const nextPhrase = director.nextPhrase();
+      const nextPhrase = novelty ? director.nextPhrase() : "";
 
       const outgoing = layerOf(frontRef.current);
       const back = frontRef.current === "a" ? "b" : "a";
@@ -364,7 +367,7 @@ export function LiveActivityCompanion({ mode, status }: Props) {
       );
       startPixelMorph(prevShape, nextShape, duration);
 
-      scheduleLandingPhrase(mine, nextPhrase, landOffset);
+      if (novelty) scheduleLandingPhrase(mine, nextPhrase, landOffset);
 
       run(action, () => {
         if (mine !== epoch || stopped) return;
@@ -408,9 +411,8 @@ export function LiveActivityCompanion({ mode, status }: Props) {
       document.removeEventListener("visibilitychange", onVisibility);
       cancelActive();
     };
-  }, [mode, reduced]);
+  }, [mode, reduced, showStatus]);
 
-  const novelty = mode === "full";
   const text = novelty ? phrase : status ?? "";
 
   return (
@@ -424,7 +426,7 @@ export function LiveActivityCompanion({ mode, status }: Props) {
           </span>
         </span>
       </span>
-      <span className="lc-phrase" ref={phraseRef} aria-hidden={novelty ? "true" : undefined}>{text}</span>
+      <span className="lc-phrase" ref={phraseRef} aria-hidden={novelty ? "true" : undefined} role={showStatus && mode === "full" ? "status" : undefined}>{text}</span>
       {novelty && <span className="lc-sr" role="status">Working</span>}
     </span>
   );

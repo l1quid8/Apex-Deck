@@ -62,7 +62,7 @@ export function createAttachRetry(retry: () => void, delays: readonly number[] =
 
 /** Old helpers have no event boundary: reread durable totals instead of adding replayed deltas. The room is already open. */
 export async function loadRoomTotals(backend: Backend, id: string): Promise<Pick<RoomSnapshot, "usage" | "changes">> {
-  const snapshot = await backend.roomCreate(id, [], { policy: "mention", max_bot_hops: 0 }, "");
+  const snapshot = await backend.roomCreate(id, [], { policy: "mention", max_bot_hops: 0, status_emojis: false }, "");
   return { usage: snapshot.usage ?? {}, changes: snapshot.changes ?? [] };
 }
 

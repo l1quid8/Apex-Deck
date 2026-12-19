@@ -880,6 +880,11 @@ export type RoomOptions = {
    */
   max_bot_hops?: number | null;
   policy: TurnPolicy;
+  /**
+   * Put at most one emoji at the front of status lines in this thread.
+   * New threads take it from Settings; older threads default to off.
+   */
+  status_emojis?: boolean;
 };
 
 export type RoomSnapshot = {

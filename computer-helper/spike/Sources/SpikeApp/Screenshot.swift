@@ -53,6 +53,12 @@ final class WindowScreenshot {
   /// A small greyscale thumbnail of one on-screen window of the app, for telling whether
   /// an action changed anything. Nil when it can't be taken; never prompts for permission.
   func thumbnail(id: String, app: NSRunningApplication, windowID: UInt32) -> [UInt8]? {
+    thumbnailSource(id: id, app: app, windowID: windowID)?()
+  }
+
+  /// Reuse the single-window filter only within a short burst. The original
+  /// one-second deadline and Stop latch apply to the entire sequence.
+  func thumbnailSource(id: String, app: NSRunningApplication, windowID: UInt32) -> (() -> [UInt8]?)? {
     guard CGPreflightScreenCaptureAccess(), !app.isHidden else { return nil }
     let deadline = ProcessInfo.processInfo.systemUptime + 1
     let pid = app.processIdentifier
@@ -72,12 +78,16 @@ final class WindowScreenshot {
     configuration.showsCursor = false
     configuration.capturesAudio = false
     configuration.ignoreShadowsSingleWindow = true
-    guard let image: CGImage = try? wait(id, deadline: deadline, start: { done in
-      SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { image, error in
-        if let image = image, error == nil { done(.success(image)) } else { done(.failure(Refusal("unavailable"))) }
-      }
-    }) else { return nil }
-    return ThumbnailGrid.greyscale(image, width: width, height: height)
+    return { [self] in
+      guard ProcessInfo.processInfo.systemUptime < deadline, !app.isHidden, !app.isTerminated,
+        CGPreflightScreenCaptureAccess() else { return nil }
+      guard let image: CGImage = try? wait(id, deadline: deadline, start: { done in
+        SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { image, error in
+          if let image = image, error == nil { done(.success(image)) } else { done(.failure(Refusal("unavailable"))) }
+        }
+      }) else { return nil }
+      return ThumbnailGrid.greyscale(image, width: width, height: height)
+    }
   }
 
   /// One window lookup and one capture. No accessibility reads happen here.

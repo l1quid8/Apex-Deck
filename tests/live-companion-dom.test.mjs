@@ -528,7 +528,7 @@ test('live activity companion: full Chromium physics, real transcript stability,
             width: document.querySelector('#primary-row .lc-art').getBoundingClientRect().width,
           }));
           assert.equal(reducedState.animations, 0, 'reduced motion stops animation loop');
-          assert.ok(reducedState.width >= 17, 'static 18px artwork remains clearly visible');
+          assert.ok(reducedState.width >= 13 && reducedState.width <= 15, 'static artwork renders at the 14px scaled size, not the old oversized 18px (got ' + reducedState.width.toFixed(2) + 'px)');
           await win.webContents.debugger.sendCommand('Emulation.setEmulatedMedia', {
             features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
           });
