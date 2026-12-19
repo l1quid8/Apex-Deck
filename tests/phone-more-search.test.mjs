@@ -189,5 +189,5 @@ test('More searches paired machines, opens the matching host, and stops its micr
     await writeFile(main, `(${scenario.toString()})(${JSON.stringify(url)}).then(() => require('electron').app.exit(0), error => { console.error(error); require('electron').app.exit(1); });`);
     const result = await runElectronScenario(electron, main, temp, { timeoutMs: 45000 });
     assert.equal(result.code, 0, result.output);
-  } finally { await server.close(); await rm(temp, { recursive: true, force: true }); }
+  } finally { await server.close(); await rm(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });

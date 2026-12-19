@@ -1,0 +1,185 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import electron from 'electron';
+import { createServer } from 'vite';
+import { runElectronScenario } from './helpers/electron-test.mjs';
+
+/**
+ * Real Chromium geometry of the phone working line with the live activity
+ * companion: the icon stays tied to the 13px wording at 1.08em (about 14px)
+ * inside a 1.54em slot across phone widths (320-430px) and a desktop width
+ * (900px), long status words ellipsize, and the time, chevron and Stop never
+ * get squeezed out.
+ */
+test('phone working-line companion scales to its wording on mobile and desktop widths', { timeout: 180000 }, async () => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'apex-phone-companion-'));
+  const fixture = `<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="margin:0"><div id="root"></div>
+    <script type="module">
+    import React from 'react';
+    import { createRoot } from 'react-dom/client';
+    import '/src/styles.css';
+    import '/src/phone/phone.css';
+    import { LiveActivityCompanion } from '/src/LiveActivityCompanion.tsx';
+
+    const WIDTHS = [320, 360, 390, 430, 900];
+    const LONG = 'Null is reading a very long file name that never ends…';
+
+    function Line({ width, mode, status, tag }) {
+      return React.createElement('div', { className: 'ph-msg ph-live', id: 'row-' + tag, style: { width: width + 'px' } },
+        React.createElement('div', { className: 'ph-working' + (mode === 'waiting' ? ' asking' : '') },
+          React.createElement('button', { type: 'button', className: 'ph-working-toggle', 'aria-expanded': 'false' },
+            React.createElement(LiveActivityCompanion, { mode, status, showStatus: true }),
+            React.createElement('span', { className: 'ph-time' }, '12s'),
+            React.createElement('span', { className: 'ph-working-chevron', 'aria-hidden': 'true', style: { width: 16, height: 16 } }, ''),
+          ),
+          React.createElement('button', { type: 'button', className: 'ph-stop' }, 'Stop'),
+        ),
+      );
+    }
+
+    function Harness() {
+      return React.createElement('div', { className: 'ph-app', style: { display: 'block', height: 'auto', overflow: 'visible' } },
+        WIDTHS.flatMap((width) => [
+          React.createElement(Line, { key: 'full-' + width, width, mode: 'full', status: 'Working', tag: 'full-' + width }),
+          React.createElement(Line, { key: 'long-' + width, width, mode: 'gentle', status: LONG, tag: 'long-' + width }),
+          React.createElement(Line, { key: 'wait-' + width, width, mode: 'waiting', status: 'Waiting for you', tag: 'wait-' + width }),
+        ]),
+      );
+    }
+
+    window.__LONG = LONG;
+    createRoot(document.getElementById('root')).render(React.createElement(Harness));
+    </script></body></html>`;
+
+  const server = await createServer({
+    cacheDir: path.join(temp, 'cache'),
+    logLevel: 'error',
+    server: { port: 0 },
+    plugins: [{
+      name: 'phone-companion-fixture',
+      configureServer(vite) {
+        vite.middlewares.use('/__phone-companion', async (_req, res) => {
+          res.setHeader('Content-Type', 'text/html');
+          res.end(await vite.transformIndexHtml('/__phone-companion', fixture));
+        });
+      },
+    }],
+  });
+
+  try {
+    await server.listen();
+    const { port } = server.httpServer.address();
+    const main = path.join(temp, 'main.mjs');
+    await fs.writeFile(main, `
+      import assert from 'node:assert/strict';
+      import { app, BrowserWindow } from 'electron';
+
+      app.whenReady().then(async () => {
+        const LONG = 'Null is reading a very long file name that never ends…';
+        const win = new BrowserWindow({
+          width: 1000, height: 900, show: false,
+          webPreferences: { contextIsolation: true, offscreen: true, backgroundThrottling: false },
+        });
+        const run = (fn, ...args) => win.webContents.executeJavaScript('(' + fn.toString() + ')(' + args.map((a) => JSON.stringify(a)).join(',') + ')');
+        const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+        try {
+          await win.loadURL('http://127.0.0.1:${port}/__phone-companion');
+          await tick(400);
+
+          const WIDTHS = [320, 360, 390, 430, 900];
+          for (const width of WIDTHS) {
+            const geometry = await run((width) => {
+              const read = (tag) => {
+                const row = document.getElementById('row-' + tag);
+                const working = row.querySelector('.ph-working');
+                const button = row.querySelector('.ph-working-toggle');
+                const lc = row.querySelector('.lc');
+                const lcStyle = getComputedStyle(lc);
+                const phrase = row.querySelector('.lc-phrase');
+                const moverStyle = getComputedStyle(row.querySelector('.lc-mover'));
+                const slotStyle = getComputedStyle(row.querySelector('.lc-slot'));
+                const art = row.querySelector('.lc-art');
+                const phraseStyle = getComputedStyle(phrase);
+                const time = row.querySelector('.ph-time').getBoundingClientRect();
+                const chevron = row.querySelector('.ph-working-chevron').getBoundingClientRect();
+                const stop = row.querySelector('.ph-stop').getBoundingClientRect();
+                const btn = button.getBoundingClientRect();
+                const rowRect = row.getBoundingClientRect();
+                const workingRect = working.getBoundingClientRect();
+                return {
+                  mode: lc.dataset.mode,
+                  shape: lc.dataset.shape || '',
+                  font: Number.parseFloat(lcStyle.fontSize),
+                  art: Number.parseFloat(moverStyle.height),
+                  artW: Number.parseFloat(moverStyle.width),
+                  slot: Number.parseFloat(slotStyle.height),
+                  phraseText: phrase.textContent,
+                  phraseColor: phraseStyle.color,
+                  phraseClientWidth: phrase.clientWidth,
+                  phraseScrollWidth: phrase.scrollWidth,
+                  phraseHeight: phrase.getBoundingClientRect().height,
+                  hasSvg: Boolean(art && art.querySelector('rect')),
+                  btnLeft: btn.left, btnRight: btn.right,
+                  timeRight: time.right,
+                  chevronRight: chevron.right,
+                  chevronLeft: chevron.left,
+                  stopLeft: stop.left, stopRight: stop.right,
+                  rowLeft: rowRect.left,
+                  rowRight: rowRect.right,
+                  workingRight: workingRect.right,
+                  pageWidth: document.documentElement.scrollWidth,
+                  viewportWidth: window.innerWidth,
+                };
+              };
+              return { full: read('full-' + width), long: read('long-' + width), waiting: read('wait-' + width) };
+            }, width);
+
+            for (const kind of ['full', 'long', 'waiting']) {
+              const g = geometry[kind];
+              const label = kind + ' at ' + width + 'px';
+              assert.ok(Math.abs(g.font - 13) < 0.1, label + ': companion inherits 13px working-line text (got ' + g.font + ')');
+              assert.ok(Math.abs(g.art / g.font - 1.08) < 0.03, label + ': icon is 1.08em of the wording (got ' + (g.art / g.font).toFixed(3) + 'em)');
+              assert.ok(Math.abs(g.artW / g.font - 1.08) < 0.03, label + ': icon width matches height');
+              assert.ok(Math.abs(g.slot / g.font - 1.54) < 0.03, label + ': slot is 1.54em (got ' + (g.slot / g.font).toFixed(3) + 'em)');
+              assert.ok(g.art <= 15, label + ': icon stays under 15px (got ' + g.art.toFixed(2) + 'px)');
+              assert.ok(g.phraseHeight <= 24, label + ': phrase stays on one line (height=' + g.phraseHeight.toFixed(1) + ')');
+              assert.ok(g.timeRight <= g.btnRight + 0.5 && g.timeRight <= g.chevronLeft + 0.5, label + ': time stays visible before the chevron');
+              assert.ok(g.chevronRight <= g.btnRight + 0.5 && g.chevronRight - g.chevronLeft > 8, label + ': chevron stays inside the button');
+              assert.ok(g.stopLeft >= g.rowLeft - 0.5 && g.stopRight <= g.rowRight + 0.5, label + ': Stop stays inside the row (left=' + g.stopLeft.toFixed(1) + ', right=' + g.stopRight.toFixed(1) + ')');
+              assert.ok(g.rowRight - g.rowLeft <= width + 0.5, label + ': working row does not overflow ' + width + 'px (width=' + (g.rowRight - g.rowLeft).toFixed(1) + ')');
+              assert.ok(g.workingRight <= g.rowRight + 0.5, label + ': working line fits its row');
+              assert.ok(g.pageWidth <= g.viewportWidth + 1, label + ': page has no horizontal overflow (' + g.pageWidth + ' vs ' + g.viewportWidth + ')');
+            }
+
+            assert.equal(geometry.full.mode, 'full', 'full width ' + width + ': full data-mode');
+            assert.ok(geometry.full.shape.length > 0, 'full width ' + width + ': shape chosen');
+            assert.ok(geometry.full.hasSvg, 'full width ' + width + ': shape artwork rendered');
+            assert.equal(geometry.full.phraseText, 'Working', 'full width ' + width + ': truthful status stays beside the icon');
+            assert.equal(geometry.long.mode, 'gentle', 'width ' + width + ': gentle data-mode');
+            assert.equal(geometry.long.phraseText, LONG, 'width ' + width + ': gentle keeps the truthful status');
+            assert.equal(geometry.waiting.mode, 'waiting', 'width ' + width + ': waiting data-mode');
+            assert.equal(geometry.waiting.phraseText, 'Waiting for you', 'width ' + width + ': waiting wording');
+            if (width <= 430) {
+              assert.ok(geometry.long.phraseScrollWidth > geometry.long.phraseClientWidth, 'width ' + width + ': long status ellipsizes instead of wrapping');
+            }
+          }
+          console.log('phone companion geometry: 320/360/390/430/900px all passed');
+        } catch (error) {
+          console.error(error);
+          app.exit(1);
+          return;
+        }
+        app.exit(0);
+      });
+    `);
+
+    const result = await runElectronScenario(electron, main, temp, { timeoutMs: 90000 });
+    assert.match(result.output, /phone companion geometry: 320\/360\/390\/430\/900px all passed/, result.output);
+    assert.equal(result.code, 0, result.output);
+  } finally {
+    await server.close();
+  }
+});
