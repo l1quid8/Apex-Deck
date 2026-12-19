@@ -214,7 +214,7 @@ final class LiveHelperBackendTests: XCTestCase {
 
   func testTargetErrorsAndDialAreRefusedBeforeBinding() {
     let backend = LiveHelperBackend(activity: nil)
-    XCTAssertThrowsError(try backend.observe(view: 1, detail: "ax", crop: nil))
+    XCTAssertThrowsError(try backend.observe(view: 1, detail: "ax", crop: nil, exempt: []))
     XCTAssertThrowsError(try backend.dial(view: 1, ref: "e1", op: "begin", value: nil))
     XCTAssertThrowsError(try backend.deliver(.click(ref: "e1"), view: 1, id: String(repeating: "1", count: 32), guardOpen: {}))
     backend.abortDial(); backend.close(); backend.close()

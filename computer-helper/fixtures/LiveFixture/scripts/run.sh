@@ -33,6 +33,7 @@ codesign --force --sign - "$app" >&2
 if [[ "${1:-}" == --check || "${1:-}" == --check-note ]]; then
   filter=LiveFixtureTests
   if [[ "$1" == --check-note ]]; then filter=LiveFixtureTests.testNoteField; fi
+  if [[ -n "${APEX_DRIVER_TEST_FILTER:-}" ]]; then filter="$APEX_DRIVER_TEST_FILTER"; fi
   APEX_DRIVER_TEST_FIXTURE="$app" swift test --package-path "$here/../../spike" \
     -Xswiftc -DAPEXDRIVER_PREVIEW --filter "$filter"
   exit

@@ -52,7 +52,8 @@ protocol LiveBackend: AnyObject {
   /// Read-only: which installed app a spoken name means.
   func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal>
   /// §3.2 projection as a JSON object.
-  func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any]
+  /// `exempt`: the Island's rects (global top-left points); nothing under them is published.
+  func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any]
   /// LiveVerifier.revalidate: the ref still names the same live element in the latest view,
   /// in the same place, and clear of the Island (`exempt`, global top-left points).
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws
@@ -82,7 +83,7 @@ extension LiveBackend {
 /// Fails closed. Only the default for a bare `DriverRegistry` (tests); `Server` installs the real backend.
 final class LiveUnwiredBackend: LiveBackend {
   func bindTarget() throws -> LiveTargetInfo { throw Refusal("target_unavailable") }
-  func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any] { throw Refusal("target_unavailable") }
+  func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any] { throw Refusal("target_unavailable") }
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws { throw Refusal("stale") }
   func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
     throw LiveNotDelivered(code: "target_unavailable")
@@ -360,9 +361,10 @@ final class LiveSession: @unchecked Sendable {
     latestView = view
     // A fresh observation is how the host resumes after `continue`.
     takeoverLatched = false
+    let exempt = islandRects
     lock.unlock()
     do {
-      let projection = try backend.observe(view: view, detail: detail, crop: crop)
+      let projection = try backend.observe(view: view, detail: detail, crop: crop, exempt: exempt)
       guard let data = try? JSONSerialization.data(withJSONObject: projection), data.count <= Self.maxResponseLine
       else { return .fail("too_large") }
       return .ok(projection)

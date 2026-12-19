@@ -132,7 +132,16 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   init(activity: ActivityTap?, electron: ElectronAccess? = nil) {
     self.activity = activity
     self.pages = electron.map { DriverPageAccess($0) }
+    if Self.readsText { LiveTextRecognizer.warmUp() }
   }
+
+  /// Words read off the frame become items (docs/apexdriver/visible-text-targets.md). Practice keeps its
+  /// exact accessibility projection.
+  #if APEX_DRIVER_PRACTICE
+  static let readsText = false
+  #else
+  static let readsText = true
+  #endif
 
   /// The app has an accessibility window with this number that holds something (a strip holds nothing).
   /// `seconds` is what is left of the bind's shared probe budget.
@@ -234,7 +243,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   private static func identical(_ a: AXUIElement, _ b: AXUIElement) -> Bool { CFEqual(a, b) }
 
-  func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any] {
+  func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any] {
     guard var t = target, let capture else { throw Refusal("target_unavailable") }
     #if APEX_DRIVER_PRACTICE
     try PracticeHelper.check(t)
@@ -261,14 +270,20 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       lastElementCount = read.ax.elements.count
       if windowFullyCovered(t.windowID) {
         withheld = .occluded
-      } else if wantImage {
+      } else if wantImage || (Self.readsText && captureStarted) {
         capture.noteWindow(frame: state.bounds ?? frame, visible: state.onScreen && !BackgroundSupport.isMinimized(t.window))
-        if captureStarted, let sample = capture.freeze() {
-          frozen = sample
+        // One frame per step: the image for `ax+image`, and the words on it for every step.
+        if captureStarted, let shot = capture.freezeWithPixels() {
           // Coherence: AX before capture, the frozen sample, and an AX re-read after it.
           let after = projector.read(window: t.window, windowID: t.windowID, frame: frame)
-          withheld = LiveVerifier.coherence(before: read.ax, sampleWindowFrame: sample.windowFrame, after: after.ax, same: Self.identical)
-        } else {
+          let verdict = LiveVerifier.coherence(before: read.ax, sampleWindowFrame: shot.sample.windowFrame, after: after.ax,
+            same: Self.identical)
+          if wantImage { frozen = shot.sample; withheld = verdict }
+          // Words join only a coherent read; otherwise this step is the plain accessibility one.
+          if Self.readsText, verdict == nil {
+            read = withText(read, pixels: shot.pixels, windowFrame: shot.sample.windowFrame, window: t, exempt: exempt)
+          }
+        } else if wantImage {
           withheld = .captureUnavailable
         }
       }
@@ -285,6 +300,92 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private static func near(_ a: CGRect, _ b: CGRect, _ tolerance: CGFloat = LiveVerifier.frameTolerance) -> Bool {
     abs(a.minX - b.minX) <= tolerance && abs(a.minY - b.minY) <= tolerance
       && abs(a.width - b.width) <= tolerance && abs(a.height - b.height) <= tolerance
+  }
+
+  // MARK: words on the frame
+
+  /// Lines of text the frame shows and the accessibility tree leaves out, each backed by the element under it in
+  /// the bound window. Never throws: on any trouble (recognition slow or failing, a buffer whose shape no longer
+  /// matches the window) the read is returned unchanged.
+  private func withText(_ read: LiveProjector.Read, pixels: CVPixelBuffer, windowFrame: CGRect, window t: WindowTarget,
+    exempt: [CGRect]) -> LiveProjector.Read {
+    let room = LiveObservationBuilder.maxElements - read.nodes.count
+    let width = Double(CVPixelBufferGetWidth(pixels)), height = Double(CVPixelBufferGetHeight(pixels))
+    guard room > 0, windowFrame.width >= 1, windowFrame.height >= 1, width >= 1, height >= 1 else { return read }
+    let aspect = Double(windowFrame.width / windowFrame.height)
+    guard abs(width / height - aspect) <= 0.02 * aspect,
+      case .success(let found) = LiveTextRecognizer.recognize(pixels, budget: 0.7) else { return read }
+    let lines = found.map { LiveTextLine(text: LiveText.clean($0.text), box: LiveTextMerge.globalBox($0.box, windowFrame: windowFrame)) }
+    let chosen = LiveTextMerge.select(lines, nodes: read.nodes, windowFrame: windowFrame, exempt: exempt, room: room)
+    guard !chosen.isEmpty else { return read }
+    var nodes = read.nodes
+    let root = AXUIElementCreateApplication(t.app.processIdentifier)
+    // One budget for every lookup; lines past it are dropped.
+    let deadline = ProcessInfo.processInfo.systemUptime + 0.3
+    ax.withDeadline(0.3) {
+      for line in chosen where ProcessInfo.processInfo.systemUptime < deadline {
+        guard let backed = backing(line, root: root, window: t.window) else { continue }
+        var node = LiveNode(role: "AXStaticText", label: line.text, frame: line.box, actions: ["AXPress"], handle: backed.element)
+        node.recognized = LiveRecognized(point: CGPoint(x: line.box.midX, y: line.box.midY), box: line.box,
+          text: LiveTextMerge.key(line.text), backingRole: backed.role, backingFrame: backed.frame, backingSignature: backed.signature)
+        nodes.append(node)
+      }
+    }
+    return LiveProjector.Read(nodes: nodes, ax: read.ax)
+  }
+
+  /// The element under the line's centre, when it belongs to the bound window, holds that point, and is
+  /// neither protected nor secure.
+  private func backing(_ line: LiveTextLine, root: AXUIElement, window: AXUIElement)
+    -> (element: AXUIElement, role: String, frame: CGRect, signature: String)? {
+    let centre = CGPoint(x: line.box.midX, y: line.box.midY)
+    var found: AXUIElement?
+    AXUIElementSetMessagingTimeout(root, 0.1)
+    guard AXUIElementCopyElementAtPosition(root, Float(centre.x), Float(centre.y), &found) == .success, let e = found,
+      let frame = rect(e), frame.insetBy(dx: -1, dy: -1).contains(centre) else { return nil }
+    let live = Self.liveRead(e)
+    guard !Policy.protectedRole(live.rawRole, live.subrole), !live.secure, belongs(e, to: window) else { return nil }
+    return (e, live.role, frame, live.signature)
+  }
+
+  /// `e` sits in `window` itself: its AXWindow, or else an ancestor within 64 levels (web pages run deep).
+  private func belongs(_ e: AXUIElement, to window: AXUIElement) -> Bool {
+    if let owner = element(e, kAXWindowAttribute) { return CFEqual(owner, window) }
+    var current = e
+    for _ in 0..<64 {
+      if CFEqual(current, window) { return true }
+      guard let parent = element(current, kAXParentAttribute) else { return false }
+      current = parent
+    }
+    return false
+  }
+
+  /// Role, enabled state and signature of a live element, exactly as `revalidate` compares them.
+  static func liveRead(_ e: AXUIElement) -> (role: String, rawRole: String, subrole: String, enabled: Bool, secure: Bool, signature: String) {
+    let subrole = string(e, kAXSubroleAttribute) ?? ""
+    let rawRole = string(e, kAXRoleAttribute) ?? ""
+    let enabled = (attr(e, kAXEnabledAttribute) as? Bool) ?? true
+    let secure = subrole == "AXSecureTextField" || rawRole == "AXSecureTextField"
+    let label = string(e, kAXTitleAttribute).flatMap { $0.isEmpty ? nil : $0 } ?? string(e, kAXDescriptionAttribute) ?? ""
+    let signature = LiveEntry<AXUIElement>.signature(label: label, value: secure ? nil : LiveProjector.valueText(e),
+                                                    enabled: enabled, secure: secure)
+    return (rawRole == "AXSecureTextField" ? "AXTextField" : rawRole, rawRole, subrole, enabled, secure, signature)
+  }
+
+  /// Right before a click on a word read off the frame: the same words must still be at that spot in a capture
+  /// taken now. A scroll can swap a title under an unchanged container, which no accessibility check sees.
+  private func recheck(_ rec: LiveRecognized, windowFrame: CGRect) throws {
+    guard #available(macOS 14.0, *), let capture else { throw Refusal("capture_unavailable") }
+    let bounds = CGRect(origin: .zero, size: windowFrame.size)
+    let local = rec.box.offsetBy(dx: -windowFrame.minX, dy: -windowFrame.minY).insetBy(dx: -6, dy: -4).intersection(bounds)
+    guard !local.isNull, local.width >= 4, local.height >= 4, let image = capture.captureRegion(local, windowSize: windowFrame.size, timeout: 0.5),
+      case .success(let lines) = LiveTextRecognizer.recognize(image, budget: 0.5) else { throw Refusal("capture_unavailable") }
+    let centreY = rec.point.y - windowFrame.minY
+    let same = lines.contains { line in
+      abs(local.minY + (1 - line.box.midY) * local.height - centreY) <= max(4, rec.box.height / 2)
+        && LiveTextMerge.sameText(line.text, rec.text)
+    }
+    guard same else { throw Refusal("content_changed") }
   }
 
   // MARK: revalidate
@@ -307,22 +408,16 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     else { throw Refusal("target_gone") }
     guard Self.near(windowFrame, observedWindowFrame) else { throw Refusal("moved") }
     let entry = try table.resolve(ref: ref, view: view)
-    let subrole = string(entry.handle, kAXSubroleAttribute) ?? ""
-    let role = string(entry.handle, kAXRoleAttribute) ?? ""
-    guard !Policy.protectedRole(role, subrole) else { throw Refusal("protected_field") }
-    let enabled = (attr(entry.handle, kAXEnabledAttribute) as? Bool) ?? true
-    let secure = subrole == "AXSecureTextField" || role == "AXSecureTextField"
-    let label = string(entry.handle, kAXTitleAttribute).flatMap { $0.isEmpty ? nil : $0 }
-      ?? string(entry.handle, kAXDescriptionAttribute) ?? ""
-    let signature = LiveEntry<AXUIElement>.signature(label: label, value: secure ? nil : LiveProjector.valueText(entry.handle),
-                                                    enabled: enabled, secure: secure)
-    let read = LiveElementRead(handle: entry.handle, role: role == "AXSecureTextField" ? "AXTextField" : role,
-      enabled: enabled, frame: rect(entry.handle), windowFrame: windowFrame, signature: signature)
+    let live = Self.liveRead(entry.handle)
+    guard !Policy.protectedRole(live.rawRole, live.subrole) else { throw Refusal("protected_field") }
+    let read = LiveElementRead(handle: entry.handle, role: live.role, enabled: live.enabled, frame: rect(entry.handle),
+      windowFrame: windowFrame, signature: live.signature)
     switch LiveVerifier.revalidate(entry, live: read, exempt: exempt, same: Self.identical) {
     case .failure(let refusal): throw refusal
     case .success(let ok):
       // Hit-test: the point we would click must still land on this element, not on something over it.
       guard hit(ok.point, is: entry.handle, pid: t.app.processIdentifier) else { throw Refusal("occluded") }
+      if let rec = entry.recognized { try recheck(rec, windowFrame: windowFrame) }
       resolved = (view, ref, ok.point)
     }
   }
@@ -380,6 +475,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     defer { watch?.stop(); CursorOverlayIntegration.hideAfterAction() }
     var acting = false
     var posted = false
+    // A click made only to focus a field (type_text with a ref) is input too: after it, a failure is uncertain.
+    var prepPosted = false
     do {
       let (before, after, _) = try ActionCheck.run(targetPID: t.app.processIdentifier, background: false,
         validate: {
@@ -401,7 +498,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           try guardOpen()
           if case .replace = act, let entry { try self.focusField(entry.handle, window: t) }
           if case .typeText(let ref, _) = act {
-            try self.prepareTyping(entry: ref == nil ? nil : entry, point: point, window: t, input: input, id: id, mode: delivery)
+            try self.prepareTyping(entry: ref == nil ? nil : entry, point: point, window: t, input: input, id: id, mode: delivery,
+              clicked: { prepPosted = true })
           }
         },
         observe: { self.thumbnailView(t, id: id) },
@@ -441,31 +539,50 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         streamAfter: captureStarted ? { time in self.capture?.latestFrame(after: time) } : nil)
       return ActionCheck.changed(before, after)
     } catch let e as LiveNotDelivered {
+      if prepPosted { throw Refusal("\(e.code); delivery_uncertain") }
       throw e
     } catch {
-      // Before the act phase nothing was posted. Inside it, only the cases proven pre-post stay refusals.
-      if !acting { throw LiveNotDelivered(code: Self.shortCode(error)) }
+      // Before the act phase nothing was posted, except a preparatory click. Inside it, only the cases proven
+      // pre-post stay refusals.
+      if !acting && !prepPosted { throw LiveNotDelivered(code: Self.shortCode(error)) }
       throw error
     }
   }
 
   // MARK: type_text / press_key
 
-  /// A named target gets keyboard focus first: AXFocused, else one click on the revalidated point.
-  /// Nothing here types. Throws a plain refusal (zero text posted) when focus cannot be moved.
+  /// A named target gets keyboard focus first: AXFocused, else one click on the revalidated point (`clicked` is
+  /// called once that click may have gone out). A word read off the frame is only a place to click: it never
+  /// takes AXFocused (its backing element may be a whole page), and after the click an editable element must
+  /// hold focus, or nothing is typed. Nothing here types.
   private func prepareTyping(entry: LiveEntry<AXUIElement>?, point: CGPoint, window t: WindowTarget, input: Input,
-    id: String, mode: DeliveryMode) throws {
+    id: String, mode: DeliveryMode, clicked: () -> Void) throws {
     guard let entry else { return }
     let role = string(entry.handle, kAXRoleAttribute) ?? ""
     let subrole = string(entry.handle, kAXSubroleAttribute) ?? ""
     guard !Policy.protectedRole(role, subrole) else { throw Refusal("protected_field") }
-    var settable: DarwinBoolean = false
-    if AXUIElementIsAttributeSettable(entry.handle, kAXFocusedAttribute as CFString, &settable) == .success, settable.boolValue,
-      AXUIElementSetAttributeValue(entry.handle, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success {
-      return
+    if entry.recognized == nil {
+      var settable: DarwinBoolean = false
+      if AXUIElementIsAttributeSettable(entry.handle, kAXFocusedAttribute as CFString, &settable) == .success, settable.boolValue,
+        AXUIElementSetAttributeValue(entry.handle, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success {
+        return
+      }
     }
-    try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: mode)
+    do { try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: mode) }
+    catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) { throw e }
+    catch { clicked(); throw error }
+    clicked()
     Thread.sleep(forTimeInterval: 0.1)
+    if entry.recognized != nil {
+      guard let focused = focusedElement(t), editable(focused) else { throw Refusal("not_a_text_field") }
+    }
+  }
+
+  /// Keyboard input lands as text here: a text role, or an element that takes text at its caret.
+  private func editable(_ e: AXUIElement) -> Bool {
+    let role = string(e, kAXRoleAttribute) ?? "", subrole = string(e, kAXSubroleAttribute) ?? ""
+    guard !Policy.protectedRole(role, subrole), role != "AXSecureTextField", subrole != "AXSecureTextField" else { return false }
+    return ActionCheck.textRoles.contains(role) || selectedTextSettable(e)
   }
 
   /// The element holding keyboard focus in the target app, if it can be read.
@@ -577,6 +694,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     guard target != nil else { throw Refusal("not_allowed") }
     #endif
     let entry = try table.resolve(ref: ref, view: view)
+    // A word read off the frame is backed by whatever is under it, never a dial.
+    guard entry.recognized == nil else { throw Refusal("not_allowed") }
     let r = try dials.run(view: view, ref: ref, op: op, value: value, live: AXDialElement(ax: entry.handle))
     return (r.value, r.min, r.max)
   }

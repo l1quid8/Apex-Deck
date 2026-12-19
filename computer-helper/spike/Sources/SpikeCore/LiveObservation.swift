@@ -80,6 +80,8 @@ public struct LiveNode<H> {
   public var frame: CGRect?
   public var actions: [String]
   public var handle: H
+  /// Set for a line of text read off the frame (`handle` is then the element under it). Never on the wire.
+  public var recognized: LiveRecognized?
   public init(role: String, subrole: String = "", label: String, value: String? = nil, enabled: Bool = true,
               frame: CGRect?, actions: [String] = [], handle: H, zone: LiveZone = .body, focused: Bool = false) {
     self.zone = zone; self.focused = focused
@@ -97,8 +99,10 @@ public struct LiveEntry<H> {
   /// What the person was shown about this element (label, value, enabled), compared again right
   /// before an effect: the same node whose meaning changed under an open cue must not be acted on.
   public let signature: String
-  public init(handle: H, role: String, frame: CGRect, signature: String = "") {
-    self.handle = handle; self.role = role; self.frame = frame; self.signature = signature
+  /// A line of text read off the frame: `handle`, `role`, `frame` and `signature` are its backing element's.
+  public let recognized: LiveRecognized?
+  public init(handle: H, role: String, frame: CGRect, signature: String = "", recognized: LiveRecognized? = nil) {
+    self.handle = handle; self.role = role; self.frame = frame; self.signature = signature; self.recognized = recognized
   }
 
   /// Secure fields contribute no value. Text is cleaned exactly as the projection cleans it.
@@ -195,8 +199,10 @@ public enum LiveObservationBuilder {
       out.append(LiveElement(ref: ref, role: role, label: secure ? "secure field" : LiveText.clean(n.label),
                              enabled: n.enabled, frame: [r.x, r.y, r.w, r.h],
                              value: secure ? nil : n.value.map { LiveText.clean($0) }, actions: actions))
-      table[ref] = LiveEntry(handle: n.handle, role: role, frame: f,
-                             signature: LiveEntry<H>.signature(label: n.label, value: n.value, enabled: n.enabled, secure: secure))
+      table[ref] = n.recognized.map {
+        LiveEntry(handle: n.handle, role: $0.backingRole, frame: $0.backingFrame, signature: $0.backingSignature, recognized: $0)
+      } ?? LiveEntry(handle: n.handle, role: role, frame: f,
+                     signature: LiveEntry<H>.signature(label: n.label, value: n.value, enabled: n.enabled, secure: secure))
     }
     return (LiveObservation(view: view, scene: scene, app: app, windowTitle: title, imageSize: size,
                             elements: out, image: image, withheld: nil), table)

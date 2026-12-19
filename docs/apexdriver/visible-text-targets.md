@@ -1,4 +1,4 @@
-# ApexDriver: every visible word is a target (plan, 2026-12-18, revised after review)
+# ApexDriver: every visible word is a target (2026-12-18, revised after review, built)
 
 ## Problem
 
@@ -30,7 +30,10 @@ The activity log records counts and timings only, never recognized text.
    today's AX-only one: an incoherent frame never withholds the AX elements in `ax` mode.
 2. **Recognize.** `LiveTextRecognizer` (SpikeApp): Vision `VNRecognizeTextRequest`, `.accurate`,
    `usesLanguageCorrection = false`, automatic language detection, candidates with confidence ≥ 0.5.
-   Budget 700 ms; on timeout or error, no text items and a trace code.
+   Budget 700 ms; on timeout or error, no text items. Vision's first call in a process loads its
+   models (once measured at over 10 s), so each session warms it up off its own queue. Measured on a
+   fixture: about 70–80 ms for a whole 1920×1080 or 3840×2160 frame, about 25 ms for one line.
+   Practice builds keep their exact accessibility projection (no text items).
 3. **Map (pure, SpikeCore).** Vision boxes (normalized, origin bottom-left) become global top-left
    points through the frozen sample's own window frame.
 4. **Filter (pure, SpikeCore `LiveTextMerge`), before anything is published.** Drop a line when:
@@ -74,8 +77,9 @@ The activity log records counts and timings only, never recognized text.
    protected or secure before any key is posted; otherwise refuse `not_a_text_field`. That click is
    input: from then on a failure is reported as delivered/uncertain, never as `not_delivered`
    (applies to the existing AX click-to-focus path too).
-10. **Refused for recognized items:** `replace_field` (needs a real text field, already refused by
-    role) and dials (`not_allowed`).
+10. **Recognized items and the other acts:** `replace_field` works only when the backing element is
+    itself an editable text field (the existing role check; for example the placeholder "Search"
+    backed by its own search field). Dials are refused (`not_allowed`).
 
 ## Why not screenshots plus click-anywhere first
 
@@ -92,9 +96,11 @@ for the re-qualification spend.
   (wire shows `AXStaticText`/`press`/line box and nothing private; entry has the backing role, frame,
   signature and `recognized`); `revalidateRecognized` (same, moved, element changed, role/signature
   changed, point left the backing frame, Island over the box, point outside the window).
-- SpikeApp: recognizer on a fixture image (a rendered list of titles) within budget; crop re-check
-  accepts the same title and refuses a swapped one; typing into a recognized item refuses when focus
-  is not editable and reports the click as delivered; dial on a recognized ref is refused.
+- SpikeApp: recognizer on rendered titles (light, dark, region of interest, pixel buffer, timeout,
+  timing). Real window (`LiveFixtureTests.testDrawnWordsBecomeItems`, run by Preview's window step):
+  words drawn with nothing in the accessibility tree become a pressable `AXStaticText`, pass the
+  fresh re-check, and are refused under the Island and as a dial. Typing into a recognized item and
+  real clicks are checked in the installed Preview (no pointer or key input in tests).
 - Existing Live/Electron/backend/session tests stay green; practice projections unchanged.
 
 ## Risks

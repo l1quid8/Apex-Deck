@@ -32,7 +32,7 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   }
   /// When set, `observe` returns the real §3.2 projection (built and encoded like `LiveHelperBackend` does).
   var projection: ((UInt64) -> [String: Any])?
-  func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any] {
+  func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any] {
     projection?(view) ?? ["view": view, "withheld": NSNull()]
   }
   var exempt = [CGRect]()
@@ -742,7 +742,7 @@ final class LiveSessionTests: XCTestCase {
       var posted = false
       init(_ s: DispatchSemaphore, _ g: DispatchSemaphore) { started = s; gate = g }
       func bindTarget() throws -> LiveTargetInfo { LiveTargetInfo(app: "A", windowTitle: "A") }
-      func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any] { [:] }
+      func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any] { [:] }
       func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws {}
       func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
         started.signal(); gate.wait()

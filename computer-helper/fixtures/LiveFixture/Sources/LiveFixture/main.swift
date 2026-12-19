@@ -31,12 +31,26 @@ final class Blinker: NSView {
   }
 }
 
+/// Words drawn straight onto the window, with nothing in the accessibility tree: what ApexDriver reads off the
+/// frame (docs/apexdriver/visible-text-targets.md).
+final class DrawnWords: NSView {
+  /// Swapped for "Blue Train" in the same place once the file after `--swap-words-when` exists: a title
+  /// changing under an unchanged container, which only the pre-click re-check can see.
+  var text = "Kind of Blue"
+  override func isAccessibilityElement() -> Bool { false }
+  override func draw(_ r: NSRect) {
+    (text as NSString).draw(at: NSPoint(x: 4, y: 4),
+      withAttributes: [.font: NSFont.systemFont(ofSize: 16, weight: .medium), .foregroundColor: NSColor.labelColor])
+  }
+}
+
 final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
   let rows: [String]
   let rowTable = NSTableView()
   let listTable = NSTableView()
   let note = NSTextField()
   private var noteObservation: NSKeyValueObservation?
+  private var swapTimer: Timer?
   let size = SizeField()
   let slider = NSSlider(value: 0.5, minValue: 0, maxValue: 1, target: nil, action: nil)
   let status = NSTextField(wrappingLabelWithString: "")
@@ -179,6 +193,17 @@ final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NS
     let delayed = NSButton(title: "Apply", target: self, action: #selector(delayedPressed))
     delayed.frame = NSRect(x: 16, y: 330, width: 120, height: 30); v.addSubview(delayed)
 
+    let drawn = DrawnWords(frame: NSRect(x: 150, y: 380, width: 170, height: 28))
+    v.addSubview(drawn)
+    let args = CommandLine.arguments
+    if let i = args.firstIndex(of: "--swap-words-when"), i + 1 < args.count {
+      let trigger = args[i + 1]
+      swapTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { timer in
+        guard FileManager.default.fileExists(atPath: trigger) else { return }
+        drawn.text = "Blue Train"; drawn.needsDisplay = true; timer.invalidate()
+      }
+    }
+
     let sample = NSView(frame: NSRect(x: 466, y: 306, width: 120, height: 115))
     sample.wantsLayer = true
     v.addSubview(sample)
@@ -220,6 +245,8 @@ let controller = Controller()
 let window = controller.build()
 if background {
   window.orderBack(nil)
+  // In front of other windows without taking focus or keystrokes (the drawn-words check needs it uncovered).
+  if CommandLine.arguments.contains("--front") { window.orderFrontRegardless() }
 } else {
   window.makeKeyAndOrderFront(nil)
   app.activate(ignoringOtherApps: true)
