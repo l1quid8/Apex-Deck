@@ -178,8 +178,8 @@ final class LiveSessionTests: XCTestCase {
   func testAppLaunchRefusesTheDriverSecuritySurfacesAndMixedFields() {
     call("driver/fence", ["open": false, "planning_generation": 1, "intent_revision": 1])
     for fields: [String: Any] in [
-      ["app_bundle": "dev.apexdeck.driver"], ["app_bundle": "dev.apexdeck.unified-computer-use"],
-      ["app_bundle": "com.apple.keychainaccess"], ["app_bundle": "com.apple.Passwords"],
+      ["app_bundle": "dev.apexdeck.driver"], ["app_bundle": "dev.apexdeck.driver.practice"],
+      ["app_bundle": "dev.apexdeck.unified-computer-use"], ["app_bundle": "com.apple.keychainaccess"], ["app_bundle": "com.apple.Passwords"],
       ["app_bundle": "com.apple.TextEdit", "url": "https://youtube.com/"], ["app_bundle": ""],
     ] {
       var f = fields; f["planning_generation"] = 1; f["intent_revision"] = 1

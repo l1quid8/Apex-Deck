@@ -11,7 +11,8 @@ struct BrowserNavigation {
   let url: URL?
 
   /// Bring an installed app forward. The bundle came from `AppDirectory.resolve`; it is checked
-  /// again here against the same target policy (never Apex Deck, never a security surface).
+  /// again here against the same target policy (never any build of ApexDriver or the UCU helper, never a
+  /// security surface).
   init?(launch bundle: String) {
     guard bundle.utf8.count <= 255, LiveTargetChoice.allowed(bundle) else { return nil }
     self.bundle = bundle; self.team = nil; self.url = nil

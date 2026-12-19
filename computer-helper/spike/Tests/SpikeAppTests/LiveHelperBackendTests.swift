@@ -94,10 +94,77 @@ final class LiveHelperBackendTests: XCTestCase {
     func code(_ r: Result<LiveTargetChoice.Row, Refusal>) -> String? { if case .failure(let e) = r { return e.code }; return nil }
     XCTAssertEqual(code(LiveTargetChoice.chooseHinted(rows: [strip], hint: LiveTargetHint(pid: 10, bundle: "com.example.term", windowID: nil),
       bundle: { _ in "com.example.term" })), "target_gone")
-    // An empty overlay of an allowed app is passed over for the window behind it.
-    let empty = row(10)
-    XCTAssertEqual(LiveTargetChoice.choose(rows: [empty, row(20)], ownPID: 1, bundle: { [10: "com.example.term", 20: "com.apple.notes"][$0] },
-      usable: { $0.pid != 10 })?.pid, 20)
+    // A strip of another app in front does not decide the app: the person's window behind it does.
+    let otherStrip = LiveTargetChoice.Row(pid: 10, windowID: 1, layer: 0, alpha: 1, frame: CGRect(x: 0, y: 0, width: 900, height: 32))
+    XCTAssertEqual(LiveTargetChoice.choose(rows: [otherStrip, row(20)], ownPID: 1,
+      bundle: { [10: "com.example.term", 20: "com.apple.notes"][$0] })?.pid, 20)
+    // A full-size window the Mac can't read is still the app in front: no other app's window is bound instead.
+    XCTAssertNil(LiveTargetChoice.choose(rows: [row(10), row(20)], ownPID: 1, bundle: { [10: "com.example.term", 20: "com.apple.notes"][$0] },
+      usable: { $0.pid != 10 }))
+  }
+
+  /// Review of d135ef84 (2026-12-18): when Brave's accessibility read failed, `choose` passed over every
+  /// Brave window and bound the next app behind it (Deck here, TextEdit in the review). The app in front
+  /// decides; only its own windows can be bound.
+  func testAnUnreadableFrontAppNeverHandsTheTargetToTheAppBehindIt() {
+    let (rows, _) = fullScreenBrave
+    let textEdit = LiveTargetChoice.Row(pid: 55, windowID: 700, layer: 0, alpha: 1, frame: CGRect(x: 0, y: 29, width: 900, height: 700))
+    let bundles: [Int32: String] = [44: "com.brave.Browser", 88: "dev.apexdeck.app", 55: "com.apple.TextEdit"]
+    XCTAssertNil(LiveTargetChoice.choose(rows: rows + [textEdit], ownPID: 1, bundle: { bundles[$0] }, usable: { $0.pid != 44 }))
+    // Brave's other real window (behind Deck) is still Brave, so it may be bound when the full-screen one can't be read.
+    XCTAssertEqual(LiveTargetChoice.choose(rows: rows + [textEdit], ownPID: 1, bundle: { bundles[$0] },
+      usable: { $0.windowID == 10433 || $0.pid != 44 })?.windowID, 10433)
+  }
+
+  /// Review of d135ef84: every window got its own one-second probe. The remembered window is probed first
+  /// (one probe in the usual case), strips are ruled out by size without a probe, and probing stops at the
+  /// first window that works.
+  func testProbesTheRememberedWindowFirstAndStopsAtTheFirstWorkableOne() throws {
+    let (rows, usable) = fullScreenBrave
+    let bundles: [Int32: String] = [44: "com.brave.Browser", 88: "dev.apexdeck.app"]
+    var probed = [UInt32]()
+    let probe: (LiveTargetChoice.Row) -> Bool = { probed.append($0.windowID); return usable.contains($0.windowID) }
+    let remembered = LiveTargetHint(pid: 44, bundle: "com.brave.Browser", windowID: 10433)
+    XCTAssertEqual(try LiveTargetChoice.chooseHinted(rows: rows, hint: remembered, bundle: { bundles[$0] }, usable: probe).get().windowID, 10433)
+    XCTAssertEqual(probed, [10433])
+    probed = []
+    let noWindow = LiveTargetHint(pid: 44, bundle: "com.brave.Browser", windowID: nil)
+    XCTAssertEqual(try LiveTargetChoice.chooseHinted(rows: rows, hint: noWindow, bundle: { bundles[$0] }, usable: probe).get().windowID, 19182)
+    XCTAssertEqual(probed, [19479, 19182], "strips are never probed; nothing after the page is")
+    probed = []
+    XCTAssertEqual(LiveTargetChoice.choose(rows: rows, ownPID: 1, bundle: { bundles[$0] }, usable: probe)?.windowID, 19182)
+    XCTAssertEqual(probed, [19479, 19182])
+    // A remembered window that stopped working is probed once, then the others front to back.
+    probed = []
+    let stale = LiveTargetHint(pid: 44, bundle: "com.brave.Browser", windowID: 19479)
+    XCTAssertEqual(try LiveTargetChoice.chooseHinted(rows: rows, hint: stale, bundle: { bundles[$0] }, usable: probe).get().windowID, 19182)
+    XCTAssertEqual(probed, [19479, 19182])
+  }
+
+  /// All the probes of one bind share one budget, so a hung app costs at most that budget, not a second per window.
+  func testAllProbesOfOneBindShareOneDeadline() {
+    var clock = 10.0
+    var given = [Double]()
+    let probe = LiveTargetChoice.budgeted(1.0, now: { clock }) { _, left in given.append(left); clock += 0.6; return false }
+    let window = row(10)
+    XCTAssertFalse(probe(window)); XCTAssertFalse(probe(window)); XCTAssertFalse(probe(window))
+    XCTAssertEqual(given.count, 2, "the third probe would start after the budget is spent")
+    XCTAssertEqual(given[0], 1.0, accuracy: 1e-9)
+    XCTAssertEqual(given[1], 0.4, accuracy: 1e-9)
+  }
+
+  /// Review of d135ef84: the practice build of the Driver (dev.apexdeck.driver.practice) passed `allowed`,
+  /// so a request could open or click that build's own Stop and Autopilot switches.
+  func testEveryBuildOfTheDriverAndTheHelperIsItsOwnSurface() {
+    for bundle in ["dev.apexdeck.driver", "dev.apexdeck.driver.practice", "DEV.APEXDECK.DRIVER.PRACTICE", "dev.apexdeck.driver.nightly",
+      "dev.apexdeck.unified-computer-use", "dev.apexdeck.unified-computer-use.nightly", "dev.apexdeck.unified-computer-use.dev"] {
+      XCTAssertFalse(LiveTargetChoice.allowed(bundle), bundle)
+      XCTAssertTrue(LiveTargetChoice.isOwnSurface(bundle, pid: 9, ownPID: 1), bundle)
+      XCTAssertNil(BrowserNavigation(launch: bundle), bundle)
+    }
+    XCTAssertEqual(choose([row(2), row(3)], [2: "dev.apexdeck.driver.practice", 3: "com.apple.notes"])?.pid, 3)
+    XCTAssertTrue(LiveTargetChoice.allowed("dev.apexdeck.app"))
+    XCTAssertTrue(LiveTargetChoice.allowed("dev.apexdeck.app.nightly"))
   }
 
   func testARefusedAppInFrontStillFailsClosedWhateverItsShape() {

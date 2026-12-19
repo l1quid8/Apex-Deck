@@ -70,7 +70,7 @@ enum AppDirectory {
   }
 
   /// `app_not_found` when nothing matches; `app_ambiguous` for two different apps; `target_refused`
-  /// for Apex Deck or a security surface.
+  /// for any build of ApexDriver or the UCU helper, or a security surface.
   static func resolve(_ spoken: String) -> Result<App, Refusal> {
     #if APEX_DRIVER_PRACTICE
     return .failure(Refusal("app_not_found"))
