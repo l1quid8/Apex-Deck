@@ -444,43 +444,156 @@ pub(super) fn submit_key(then: &str) -> bool {
 }
 
 /// The exact Return `submit_key` names, modifiers bound by the Host: "press shift+return" is ⇧Return and nothing
-/// else, never left to the model (review of ca416569: a planner answering plain Return for it was admitted).
+/// else, never left to the model (review of ca416569). Only when the whole clause is that one chord: filler words
+/// may lead or trail it, but a literal key, another action or a second key before it makes it a plan of its own
+/// ("press - then enter" must press minus first, review of 0a6cd613).
 pub(super) fn submit_combo(then: &str) -> Option<String> {
-    const FILLER: &[&str] = &["the", "key", "button", "please", "now", "then", "it", "that", "this", "just", "also",
-        "and", "right", "away", "for", "me", "too", "message"];
-    let words = key_words(then);
-    let words: Vec<&str> = words.iter().map(String::as_str).filter(|w| !FILLER.contains(w)).collect();
-    if matches!(words.as_slice(), ["send" | "submit"]) {
-        return Some("return".into());
+    const LEAD: &[&str] = &["and", "then", "also", "just", "now", "please", "so"];
+    const TAIL: &[&str] = &["please", "now", "too", "also", "for", "me", "right", "away", "thanks"];
+    let tokens = key_tokens(then);
+    let mut words: &[Tok] = &tokens;
+    while let [Tok::Word(w), rest @ ..] = words {
+        if !LEAD.contains(&w.as_str()) { break }
+        words = rest;
     }
-    let rest = match words.as_slice() {
-        ["press" | "hit" | "tap" | "push", rest @ ..] => rest,
-        rest => rest,
-    };
-    let (key, mods) = rest.split_last()?;
-    if !matches!(*key, "enter" | "return") || mods.iter().any(|m| modifier(m).is_none()) {
-        return None;
+    while let [rest @ .., Tok::Word(w)] = words {
+        if !TAIL.contains(&w.as_str()) { break }
+        words = rest;
     }
-    Some(return_combo(mods.iter().filter_map(|m| modifier(m))))
+    let plain: Option<Vec<&str>> = words.iter().map(|t| match t { Tok::Word(w) => Some(w.as_str()), Tok::Sep => None }).collect();
+    if let Some(plain) = &plain {
+        if matches!(plain.as_slice(), ["send" | "submit"] | ["send" | "submit", "it" | "that" | "this" | "message"]
+            | ["send", "the", "message"]) {
+            return Some("return".into());
+        }
+    }
+    if let [Tok::Word(w), rest @ ..] = words {
+        if matches!(w.as_str(), "press" | "hit" | "tap" | "push") { words = rest }
+    }
+    if let [Tok::Word(w), rest @ ..] = words {
+        if w == "the" { words = rest }
+    }
+    if let [rest @ .., Tok::Word(w)] = words {
+        if matches!(w.as_str(), "key" | "keys" | "button") { words = rest }
+    }
+    chord(words)
 }
 
-/// The modified Return the person's own words name, if any ("…and press ⇧ enter" → "shift+return"): the first
-/// Return or Enter with one or more modifier words right before it. A plain Return gives `None`.
-fn spoken_modified_return(text: &str) -> Option<String> {
-    let words = key_words(text);
-    let at = words.iter().position(|w| w == "enter" || w == "return")?;
-    let mods: Vec<&str> = words[..at].iter().rev().map_while(|w| modifier(w)).collect();
-    (!mods.is_empty()).then(|| return_combo(mods.into_iter().rev()))
+/// Which Return the person's own words ask for, binding any Return the model proposes for the goal.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum AskedReturn {
+    /// No Return or Enter named: the model's own choice (a search box's Return).
+    Unnamed,
+    /// Exactly this combo, modifiers in the Host's order ("return", "shift+return", "fn+shift+return").
+    Chord(String),
+    /// A Return named alongside modifier words that aren't one clear chord ("return while holding shift"):
+    /// no Return at all, never a guess that could send a draft.
+    Unclear,
 }
 
-/// Lowercase words, split on spaces, punctuation and `+`/`-`, with ⌘⇧⌥⌃ standing alone.
-fn key_words(text: &str) -> Vec<String> {
+/// Every Return or Enter in `text` with the modifiers joined right before it, and every modifier word anywhere.
+/// One clear chord only when all Returns name the same one and no modifier word is left over (review of 0a6cd613:
+/// "shift plus return", "return while holding shift", "⇧↩" and "shift+fn+return" all became plain Return).
+pub(super) fn asked_return(text: &str) -> AskedReturn {
+    let tokens = key_tokens(text);
+    let mut chords: Vec<String> = Vec::new();
+    let mut bound = 0;
+    for (i, t) in tokens.iter().enumerate() {
+        if !matches!(t, Tok::Word(w) if is_return_word(w)) { continue }
+        // Walk back over modifiers and the separators between them.
+        let mut start = i;
+        while start > 0 {
+            match &tokens[start - 1] {
+                Tok::Sep if start >= 2 && matches!(&tokens[start - 2], Tok::Word(w) if modifier(w).is_some()) => start -= 2,
+                Tok::Word(w) if modifier(w).is_some() => start -= 1,
+                _ => break,
+            }
+        }
+        let Some(c) = chord(&tokens[start..=i]) else { return AskedReturn::Unclear };
+        bound += c.matches('+').count();
+        chords.push(c);
+    }
+    let Some(first) = chords.first() else { return AskedReturn::Unnamed };
+    // Modifier words anywhere, "shift-click" included: any not part of a chord makes the ask unclear.
+    let mentioned = modifier_mentions(text);
+    if chords.iter().any(|c| c != first) || mentioned != bound {
+        return AskedReturn::Unclear;
+    }
+    AskedReturn::Chord(first.clone())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Word(String),
+    /// `+`, `-` or "plus", standing between key names.
+    Sep,
+}
+
+/// Lowercase words split on spaces, with ⌘⇧⌥⌃ and ↩⏎⌤ standing alone and end punctuation trimmed. `+` and `-`
+/// separate only key names ("shift+return", "shift - enter", "shift plus return"); anywhere else they are a literal
+/// key or part of a word and stay one token ("-", "e-mail"), so they never vanish.
+fn key_tokens(text: &str) -> Vec<Tok> {
     let spaced: String = text.chars().flat_map(|c| match c {
-        '⌘' | '⇧' | '⌥' | '⌃' => vec![' ', c, ' '],
+        '⌘' | '⇧' | '⌥' | '⌃' | '↩' | '⏎' | '⌤' => vec![' ', c, ' '],
         c => vec![c],
     }).collect();
-    spaced.split(|c: char| c.is_whitespace() || matches!(c, '.' | '!' | ',' | '?' | '+' | '-'))
-        .filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+    let mut out = Vec::new();
+    for raw in spaced.split_whitespace() {
+        let word = raw.to_lowercase();
+        if matches!(word.as_str(), "+" | "-" | "plus") {
+            out.push(Tok::Sep);
+            continue;
+        }
+        let trimmed = word.trim_end_matches(['.', ',', '!', '?', ';', ':']);
+        // Only punctuation: a literal key ("press , then enter"), kept whole.
+        let word = if trimmed.is_empty() { word.as_str() } else { trimmed };
+        let parts: Vec<&str> = word.split(['+', '-']).collect();
+        if parts.len() > 1 && parts.iter().all(|p| modifier(p).is_some() || is_return_word(p)) {
+            for (n, p) in parts.iter().enumerate() {
+                if n > 0 { out.push(Tok::Sep) }
+                out.push(Tok::Word((*p).to_string()));
+            }
+        } else {
+            out.push(Tok::Word(word.to_string()));
+        }
+    }
+    out
+}
+
+/// Modifier words in `text`, counting each part of "shift-click" or "cmd+k" too.
+fn modifier_mentions(text: &str) -> usize {
+    key_tokens(text).iter().map(|t| match t {
+        Tok::Word(w) => w.split(['+', '-']).filter(|p| modifier(p).is_some()).count(),
+        Tok::Sep => 0,
+    }).sum()
+}
+
+fn is_return_word(w: &str) -> bool {
+    matches!(w, "return" | "enter" | "↩" | "⏎" | "⌤")
+}
+
+/// Exactly one chord: modifiers, each once, joined by separators or spaces, ending in Return or Enter.
+fn chord(tokens: &[Tok]) -> Option<String> {
+    let (Tok::Word(key), body) = tokens.split_last()? else { return None };
+    if !is_return_word(key) {
+        return None;
+    }
+    let mut mods: Vec<&'static str> = Vec::new();
+    let mut after_sep = false;
+    for t in body {
+        match t {
+            Tok::Sep if !mods.is_empty() && !after_sep => after_sep = true,
+            Tok::Word(w) => {
+                let m = modifier(w)?;
+                if mods.contains(&m) { return None }
+                mods.push(m);
+                after_sep = false;
+            }
+            Tok::Sep => return None,
+        }
+    }
+    if after_sep && mods.is_empty() { return None }
+    Some(return_combo(&mods))
 }
 
 fn modifier(word: &str) -> Option<&'static str> {
@@ -489,28 +602,34 @@ fn modifier(word: &str) -> Option<&'static str> {
         "cmd" | "command" | "⌘" => "cmd",
         "option" | "opt" | "alt" | "⌥" => "option",
         "ctrl" | "control" | "⌃" => "ctrl",
+        "fn" | "function" | "globe" => "fn",
         _ => return None,
     })
 }
 
-/// "cmd+shift+return" in a fixed order, each modifier once.
-fn return_combo<'a>(mods: impl Iterator<Item = &'a str>) -> String {
-    let mods: Vec<&str> = mods.collect();
-    let mut out: Vec<&str> = ["cmd", "ctrl", "option", "shift"].into_iter().filter(|m| mods.contains(m)).collect();
+/// "cmd+shift+return" in the shared grammar's modifier order (`KEY_MODIFIERS`), each modifier once, fn kept.
+fn return_combo(mods: &[&str]) -> String {
+    let mut out: Vec<&str> = apex_core::computer_live::KEY_MODIFIERS.into_iter().filter(|m| mods.contains(m)).collect();
     out.push("return");
     out.join("+")
 }
 
 /// A key the model proposes that would submit the box: Return or Enter, with or without modifiers. Returns the
-/// exact combo the Host's one-use Return sends, modifiers kept and Enter spelled as Return (review of e3d9064b:
-/// Shift+Return, a new line in many chats, went out as a plain Return that sends).
+/// exact combo, every modifier kept in the Host's order and Enter spelled as Return, so the same set of modifiers
+/// always compares equal however it was written (review of 0a6cd613: "shift+cmd+return" and "fn+shift+return"
+/// were refused against the same request).
 fn submits(keys: &str) -> Option<String> {
-    let (mods, key) = match keys.rsplit_once('+') {
-        Some((mods, key)) => (Some(mods), key),
-        None => (None, keys),
-    };
-    matches!(key, "return" | "enter" | "kp_enter" | "keypad_enter")
-        .then(|| mods.map_or_else(|| "return".to_string(), |m| format!("{m}+return")))
+    let mut parts: Vec<&str> = keys.split('+').collect();
+    let key = parts.pop()?;
+    if !matches!(key, "return" | "enter" | "kp_enter" | "keypad_enter") {
+        return None;
+    }
+    Some(return_combo(&parts))
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
 }
 
 /// A combo the Host may send `into` a field: Return, with or without modifiers.
@@ -729,8 +848,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let Some(Goal { text: goal_text, handles, field, then }) = goal else {
             return run.end(gen, "steer", "no_goal", "Try Type “your text” into Field Name");
         };
-        // A modified Return the person's own words name binds any Return the model proposes for this goal.
-        let spoken_return = spoken_modified_return(&goal_text);
+        // The Return the person's own words name binds any Return the model proposes for this goal, with or
+        // without a named edit (review of 0a6cd613: "press shift+return" at the cursor became plain Return).
+        let asked_key = asked_return(&goal_text);
 
         let view = {
             let mut core = run.core.lock().unwrap();
@@ -965,18 +1085,31 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 (format!("Typing “{preview}” there"), format!("Type “{preview}” there?"), Some(literal.clone()))
             }
             Verb::PressKey { keys } => {
-                // After a named edit in this goal, the model never sends Return or Enter itself: it goes through the
-                // Host's one-use `submit` into that box, and once tried never again, Continue included (review of
-                // 69b7809d: "…and press enter please" reached the model, which sent a bare Return twice).
-                if let Some(combo) = submits(keys).filter(|_| run.core.lock().unwrap().submit != Submit::None) {
-                    // Words that name a modified Return bind it: the model's answer can't turn "shift+return" (a new
-                    // line in many chats) into a plain Return that sends, Autopilot included (review of ca416569).
-                    if spoken_return.as_ref().is_some_and(|asked| *asked != combo) {
-                        run.deps.activity.log("notice", json!({"code":"submit_key_mismatch"}));
-                        return run.end(gen, "steer", "submit_key_mismatch",
-                            "Typed, but that wasn't the key you asked for, so I didn't press it");
+                if let Some(combo) = submits(keys) {
+                    let armed = run.core.lock().unwrap().submit != Submit::None;
+                    let typed = if armed { "Typed, but " } else { "" };
+                    // Words that name a Return bind it: the model's answer can't turn "shift+return" (a new line in
+                    // many chats) into a plain Return that sends, Autopilot included. Words that name one unclearly
+                    // allow none (review of 0a6cd613).
+                    match &asked_key {
+                        AskedReturn::Chord(want) if *want != combo => {
+                            run.deps.activity.log("notice", json!({"code":"submit_key_mismatch"}));
+                            let say = format!("{typed}that wasn't the key you asked for, so I didn't press it");
+                            return run.end(gen, "steer", "submit_key_mismatch", &capitalized(&say));
+                        }
+                        AskedReturn::Unclear => {
+                            run.deps.activity.log("notice", json!({"code":"submit_key_unclear"}));
+                            let say = format!("{typed}I couldn't tell which Return you meant. Say it like shift+return");
+                            return run.end(gen, "steer", "submit_key_unclear", &capitalized(&say));
+                        }
+                        _ => {}
                     }
-                    return submit(run, gen, &combo).await;
+                    // After a named edit in this goal, the model never sends Return or Enter itself: it goes through
+                    // the Host's one-use `submit` into that box, and once tried never again, Continue included
+                    // (review of 69b7809d).
+                    if armed {
+                        return submit(run, gen, &combo).await;
+                    }
                 }
                 let label = key_label(keys);
                 (format!("Pressing {label}"), format!("Press {label}?"), None)

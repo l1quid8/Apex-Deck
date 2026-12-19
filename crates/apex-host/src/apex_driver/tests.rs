@@ -1836,7 +1836,7 @@ mod live {
     fn a_spoken_modified_return_is_bound_by_the_host() {
         use crate::apex_driver::decision::submit_combo;
         for (said, combo) in [("press shift+return", "shift+return"), ("press shift return", "shift+return"),
-            ("hit Shift-Enter please", "shift+return"), ("press ⇧↩", ""), ("press ⇧ return", "shift+return"),
+            ("hit Shift-Enter please", "shift+return"), ("press ⇧↩", "shift+return"), ("press ⇧ return", "shift+return"),
             ("press cmd+shift+enter", "cmd+shift+return"), ("press command return", "cmd+return"),
             ("press option+enter", "option+return"), ("press ctrl return", "ctrl+return"), ("press enter", "return"),
             ("send it", "return")] {
@@ -1844,6 +1844,91 @@ mod live {
         }
         for no in ["press shift+tab", "press shift+return twice", "press cmd+enter in Mail", "click send"] {
             assert_eq!(submit_combo(no), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn only_a_whole_clause_naming_one_chord_is_sent_without_the_planner() {
+        // Review of 0a6cd613: "press - then enter" lost the minus and submitted at once.
+        use crate::apex_driver::decision::submit_combo;
+        for (said, combo) in [("please press Shift-Enter", "shift+return"), ("press shift plus return", "shift+return"),
+            ("press shift + return", "shift+return"), ("press shift+fn+return", "shift+fn+return"),
+            ("press fn+shift+return", "shift+fn+return"), ("press shift+cmd+return", "cmd+shift+return"),
+            ("then hit return, please", "return"), ("and press the enter key", "return"), ("send the message", "return")] {
+            assert_eq!(submit_combo(said).as_deref(), Some(combo), "{said}");
+        }
+        for no in ["press - then enter", "press + then enter", "press , then enter", "press minus then enter",
+            "press tab then enter", "press - enter", "press + return", "press shift then return", "press enter -",
+            "press shift shift return", "click the box then press enter"] {
+            assert_eq!(submit_combo(no), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn the_return_a_request_names_is_one_clear_chord_or_none() {
+        use crate::apex_driver::decision::{asked_return, AskedReturn::*};
+        let chord = |c: &str| Chord(c.into());
+        for (said, want) in [("press shift+return", chord("shift+return")), ("type v1 and press shift+return", chord("shift+return")),
+            ("press shift plus return", chord("shift+return")), ("press ⇧↩", chord("shift+return")),
+            ("press shift+fn+return", chord("shift+fn+return")), ("press shift+cmd+return twice", chord("cmd+shift+return")),
+            ("press - then enter", chord("return")), ("press enter", chord("return")), ("search for cats", Unnamed),
+            ("press return while holding shift", Unclear), ("hold shift and press return", Unclear),
+            ("press shift+return then cmd+return", Unclear), ("shift-click the row and press return", Unclear)] {
+            assert_eq!(asked_return(said), want, "{said}");
+        }
+    }
+
+    /// The keys of every press the helper was asked for, in order.
+    fn keys_sent(r: &Rig) -> Vec<serde_json::Value> {
+        r.log.lock().unwrap().iter().filter(|(m, p)| m == "driver/act" && p["proposal"]["verb"] == "press_key")
+            .map(|(_, p)| p["proposal"]["keys"].clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_named_modified_return_binds_the_planner_with_or_without_a_named_box() {
+        // Review of 0a6cd613: with no named box, or with spoken spellings, a planner's plain Return was admitted.
+        for said in ["press shift+return", "type hello and press shift+return",
+            "type hello into Note and press shift plus return twice", "type hello into Note and press return while holding shift",
+            "type hello into Note and press ⇧↩ twice", "type hello into Note and press shift+fn+return twice"] {
+            let d = decider(|n, r| Ok(match n {
+                0 if r.goal.contains("Note") => replace_field(view_of(r), "e2", "v1"),
+                0 if r.goal.to_lowercase().starts_with("type") => type_text(view_of(r), None, "v1"),
+                0 | 1 => press_key(view_of(r), "return"),
+                _ => finish(view_of(r)),
+            }), false);
+            let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, said).await;
+            r.app.goal_over().await;
+            assert_eq!(keys_sent(&r), Vec::<serde_json::Value>::new(), "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_same_modifiers_in_any_order_are_the_same_chord_and_still_go_once() {
+        for (said, planned, sent) in [("press shift+cmd+return twice", "cmd+shift+return", "cmd+shift+return"),
+            ("press cmd+shift+return twice", "shift+cmd+return", "cmd+shift+return"),
+            ("press fn+shift+return twice", "fn+shift+return", "shift+fn+return")] {
+            let d = decider(move |n, r| Ok(match n { 0 => replace_field(view_of(r), "e2", "v1"), 1 | 2 => press_key(view_of(r), planned), _ => finish(view_of(r)) }), false);
+            let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, &format!("type hello into Note and {said}")).await;
+            r.app.goal_over().await;
+            assert_eq!(keys_sent(&r), vec![json!(sent)], "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_literal_key_before_enter_is_planned_and_pressed_first() {
+        for (said, key) in [("press - then Enter", "minus"), ("press + then Enter", "shift+equal")] {
+            let d = decider(move |n, r| Ok(match n { 0 => replace_field(view_of(r), "e2", "v1"), 1 => press_key(view_of(r), key), 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
+            let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, &format!("type hello into Note and {said}")).await;
+            r.app.goal_over().await;
+            assert!(d.calls.load(Ordering::SeqCst) >= 2, "{said}: the key is planned, not skipped");
+            let sent = keys_sent(&r);
+            assert_eq!(sent.first(), Some(&json!(key)), "{said}: {sent:?}");
         }
     }
 
