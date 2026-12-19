@@ -450,4 +450,10 @@ test('component separates bottom-origin mover from center-origin rotor, uses lin
   assert.match(source, /if \(!document\.hidden\) startLoop\(\)/);
   assert.match(css, /\.lc-mover\s*\{[^}]*transform-origin:\s*50% 100%/);
   assert.match(css, /\.lc-rotor\s*\{[^}]*transform-origin:\s*50% 50%/);
+  // The artwork is sized in em against the phrase's text size (14px at 13px
+  // wording) so it stays proportionate across platforms, zoom and phone widths.
+  assert.match(css, /\.lc\s*\{[^}]*--lc-art:\s*1\.08em;[^}]*--lc-slot:\s*1\.54em;[^}]*font-size:\s*13px;/);
+  assert.match(css, /\.lc-slot\s*\{[^}]*width:\s*var\(--lc-slot\);\s*height:\s*var\(--lc-slot\)/);
+  assert.match(css, /\.lc-mover\s*\{[^}]*width:\s*var\(--lc-art\);\s*height:\s*var\(--lc-art\)/);
+  assert.match(css, /\.lc-phrase\s*\{[^}]*font-size:\s*1em/);
 });
