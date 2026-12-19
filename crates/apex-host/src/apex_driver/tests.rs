@@ -780,8 +780,10 @@ mod live {
 
     #[tokio::test]
     async fn navigate_with_a_rest_clause_stops_when_the_page_never_shows() {
-        // Another site (a search page instead of YouTube), a page that never finishes, or no page at all.
-        for page in [json!({"host":"search.brave.com","loaded":true}), json!({"host":"www.youtube.com","loaded":false}), json!({})] {
+        // Another site (a search page, or YouTube Studio, instead of YouTube), a page that never finishes, or no
+        // page at all.
+        for page in [json!({"host":"search.brave.com","loaded":true}), json!({"host":"studio.youtube.com","loaded":true}),
+            json!({"host":"www.youtube.com","loaded":false}), json!({})] {
             let reply = brave_with_page(move |_| page.clone());
             let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
             r.autopilot.store(true, Ordering::SeqCst);

@@ -934,16 +934,16 @@ async fn navigate(run: &Run, gen: u64, cancel: watch::Receiver<bool>, request: R
 /// How long a browser handoff with more to do waits for the requested page.
 const PAGE_WAIT: Duration = if cfg!(test) { Duration::from_millis(800) } else { Duration::from_secs(15) };
 
-/// The bound window shows `domain`'s site and the browser doesn't say it is still loading. The page may sit
-/// on a subdomain (youtube.com shows www.youtube.com) or on the parent (www.example.org shows example.org);
-/// "notyoutube.com" or "youtube.com.example.org" is another site. A browser that doesn't report loading is
-/// taken at its address.
+/// The bound window shows the site asked for, and the browser doesn't say it is still loading. Only a "www."
+/// in front may differ (youtube.com shows www.youtube.com; www.example.org shows example.org). Any other
+/// subdomain or parent is another site, so the rest of the goal never runs there (review of a40dba3c): Gmail
+/// (mail.google.com) is not Google, YouTube Studio (studio.youtube.com) is not YouTube. A site that sends you
+/// somewhere else (twitter.com to x.com) stops the goal. A browser that doesn't report loading is taken at
+/// its address.
 fn page_shows(page: &Value, domain: &str) -> bool {
     let Some(host) = page["host"].as_str().map(str::to_ascii_lowercase) else { return false };
-    let domain = domain.to_ascii_lowercase();
-    let related = host == domain
-        || (host.contains('.') && (host.ends_with(&format!(".{domain}")) || domain.ends_with(&format!(".{host}"))));
-    related && page["loaded"].as_bool() != Some(false)
+    let site = |name: &str| name.strip_prefix("www.").filter(|rest| rest.contains('.')).unwrap_or(name).to_string();
+    site(&host) == site(&domain.to_ascii_lowercase()) && page["loaded"].as_bool() != Some(false)
 }
 
 /// "open <app> [and …]": find the installed app, bring it forward (⌘↵ or Autopilot), bind its
@@ -1230,12 +1230,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_page_shows_its_site_or_a_subdomain_and_never_while_loading() {
+    fn a_page_shows_exactly_the_site_asked_for_and_never_while_loading() {
         let shows = |host: Value, loaded: Value, domain: &str| page_shows(&json!({"host":host,"loaded":loaded}), domain);
         assert!(shows(json!("youtube.com"), json!(true), "youtube.com"));
         assert!(shows(json!("www.youtube.com"), json!(true), "youtube.com"));
-        assert!(shows(json!("M.YouTube.com"), json!(null), "youtube.com"), "a browser that doesn't say is taken at its address");
+        assert!(shows(json!("WWW.YouTube.com"), json!(null), "youtube.com"), "a browser that doesn't say is taken at its address");
         assert!(shows(json!("example.org"), json!(true), "www.example.org"));
+        assert!(shows(json!("www.google.com"), json!(true), "google.com"));
+        // Review of a40dba3c: another subdomain, or the parent, is another site.
+        for (host, asked) in [
+            ("mail.google.com", "google.com"),
+            ("studio.youtube.com", "youtube.com"),
+            ("music.youtube.com", "www.youtube.com"),
+            ("www2.youtube.com", "youtube.com"),
+            ("google.com", "mail.google.com"),
+            ("www.youtube.com", "studio.youtube.com"),
+            ("x.com", "twitter.com"),
+        ] {
+            assert!(!shows(json!(host), json!(true), asked), "{host} for {asked}");
+        }
         assert!(!shows(json!("notyoutube.com"), json!(true), "youtube.com"));
         assert!(!shows(json!("youtube.com.example.org"), json!(true), "youtube.com"));
         assert!(!shows(json!("search.brave.com"), json!(true), "youtube.com"));

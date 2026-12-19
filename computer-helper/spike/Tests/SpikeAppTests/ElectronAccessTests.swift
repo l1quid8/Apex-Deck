@@ -45,9 +45,20 @@ final class ElectronAccessTests: XCTestCase {
   }
 
   func testATurnThatEndedMidSwitchLeavesNothingOn() {
+    var live = true
+    var writes = [Bool]()
+    let access = ElectronAccess(isElectron: { _ in true }, hasTree: { _ in false },
+      set: { _, on in writes.append(on); if on { live = false }; return true }, settle: 0, isLive: { _ in live })
+    access.ensure(app, token: "a")
+    XCTAssertEqual(writes, [true, false])
+    XCTAssertTrue(access.switchedOn.isEmpty)
+  }
+
+  /// Stop ends turns before it lets go of their apps: a turn already over when its action arrives writes nothing.
+  func testATurnAlreadyOverSwitchesNothing() {
     let fake = Fake(); fake.live = false
     fake.access.ensure(app, token: "a")
-    XCTAssertEqual(fake.writes.map(\.1), [true, false])
+    XCTAssertTrue(fake.writes.isEmpty)
     XCTAssertTrue(fake.access.switchedOn.isEmpty)
   }
 
@@ -76,9 +87,10 @@ final class ElectronAccessTests: XCTestCase {
     fake.access.ensure(app, token: "driver:1")
     fake.access.releaseAll()
     XCTAssertEqual(fake.writes.map(\.1), [true, false])
-    // After Stop the old pin is gone: the same token no longer counts as live.
+    // After Stop the old pin is gone: the same token no longer counts as live, and switches nothing.
     fake.access.ensure(app, token: "driver:1")
-    XCTAssertEqual(fake.writes.map(\.1), [true, false, true, false])
+    XCTAssertEqual(fake.writes.map(\.1), [true, false])
+    XCTAssertTrue(fake.access.switchedOn.isEmpty)
   }
 
   func testStopSwitchesEverythingOff() {
@@ -149,28 +161,95 @@ final class ElectronAccessTests: XCTestCase {
     XCTAssertEqual(fake.writes.map(\.1), [true, false])
   }
 
-  /// Right after this helper switched an app off, its tree can still be there for a moment: that is ours fading,
-  /// not another tool's, so the next session switches it on and holds it.
-  func testATreeStillFadingFromOurOwnSwitchOffIsNotAnotherTools() {
+  /// Right after this helper switched an app off, its tree can still be there for a moment. The next session
+  /// watches it go (Brave and Chrome take 5–13 ms), then switches the app on and holds it.
+  func testATreeStillGoingFromOurOwnSwitchOffIsNotAnotherTools() {
     var clock = 100.0
     var tree = false
+    var readsLeft = 0
     var writes = [Bool]()
-    let access = ElectronAccess(isElectron: { _ in true }, hasTree: { _ in tree },
-      set: { _, on in writes.append(on); if on { tree = true }; return true }, settle: 0, isLive: { _ in true },
-      now: { clock })
+    let access = ElectronAccess(isElectron: { _ in true },
+      hasTree: { _ in
+        guard readsLeft > 0 else { return tree }
+        readsLeft -= 1
+        if readsLeft == 0 { tree = false }
+        return true
+      },
+      set: { _, on in writes.append(on); if on { tree = true } else { readsLeft = 3 }; return true }, settle: 0, fadeWait: 5,
+      isLive: { _ in true }, now: { clock })
     access.ensure(app, token: "a")
     access.release("a")
     XCTAssertTrue(tree, "the app has not torn its tree down yet")
     clock += 1
+    let started = ProcessInfo.processInfo.systemUptime
     access.ensure(app, token: "b")
+    XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - started, 1, "it waits for the tree to go, not the whole fadeWait")
     XCTAssertEqual(writes, [true, false, true])
     XCTAssertEqual(access.switchedOn, [pid])
     access.release("b")
-    // Long after our switch-off, a tree that is still there belongs to someone else: left alone.
+    XCTAssertEqual(writes, [true, false, true, false])
+  }
+
+  /// Review of a40dba3c: within ten seconds of our switch-off, a tree was always taken for ours. Another tool that
+  /// had just switched the app on lost its tree when the next session ended. A tree that stays is that tool's:
+  /// never written, never switched off.
+  func testATreeAnotherToolSwitchedOnRightAfterOurSwitchOffIsLeftToIt() {
+    var clock = 100.0
+    var tree = false
+    var writes = [Bool]()
+    let access = ElectronAccess(isElectron: { _ in true }, hasTree: { _ in tree },
+      set: { _, on in writes.append(on); tree = on; return true }, settle: 0, fadeWait: 0.2, isLive: { _ in true },
+      now: { clock })
+    access.ensure(app, token: "a")
+    access.release("a")
+    XCTAssertEqual(writes, [true, false])
+    // Another tool (VoiceOver, an automation app) switches the app on.
+    tree = true
+    clock += 1
+    access.ensure(app, token: "b")
+    access.release("b")
+    access.releaseAll()
+    XCTAssertEqual(writes, [true, false], "the other tool's switch is never written")
+    XCTAssertTrue(tree, "the other tool keeps its tree")
+    // Long after our switch-off, a tree that is there is someone else's at once: no wait.
     clock += ElectronAccess.fade + 1
+    let started = ProcessInfo.processInfo.systemUptime
     access.ensure(app, token: "c")
     access.release("c")
-    XCTAssertEqual(writes, [true, false, true, false])
+    XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - started, 0.15)
+    XCTAssertEqual(writes, [true, false])
+  }
+
+  /// Review of a40dba3c: Stop let go of the apps' page switches before it ended the turns. An action already past
+  /// its turn check could then switch another app on as a live turn, and nothing ever switched that app off.
+  func testStopEndsTurnsBeforeItLetsGoOfTheirApps() throws {
+    let turns = TurnRegistry()
+    let token = try turns.register(["threadId": "t", "participantId": "p", "turnToken": String(repeating: "a", count: 64),
+      "effectiveAccess": "full", "enabled": true, "promptFree": true, "grantScope": "s"], control: -1)
+    let other = try XCTUnwrap(NSWorkspace.shared.runningApplications.first { $0.processIdentifier != pid && !$0.isTerminated })
+    let books = NSLock()
+    var trees = Set<pid_t>()
+    var access: ElectronAccess!
+    let me = pid
+    access = ElectronAccess(isElectron: { _ in true },
+      hasTree: { p in books.lock(); defer { books.unlock() }; return trees.contains(p) },
+      set: { p, on in
+        books.lock(); if on { trees.insert(p) } else { trees.remove(p) }; books.unlock()
+        // While Stop switches the first app off, the turn's next action reaches the other app.
+        if !on, p == me {
+          let landed = DispatchSemaphore(value: 0)
+          DispatchQueue.global().async { access.ensure(other, token: token); landed.signal() }
+          XCTAssertEqual(landed.wait(timeout: .now() + 5), .success)
+        }
+        return true
+      }, settle: 0, isLive: { (try? turns.check($0)) != nil })
+    let server = Server(turns: turns, electron: access)
+    access.ensure(app, token: token)
+    XCTAssertEqual(access.switchedOn, [pid])
+    server.stopIsolatedRun()
+    XCTAssertTrue(access.switchedOn.isEmpty, "nothing stays switched on after Stop")
+    books.lock(); defer { books.unlock() }
+    XCTAssertTrue(trees.isEmpty)
   }
 
   func testDetectsElectronByItsFramework() {

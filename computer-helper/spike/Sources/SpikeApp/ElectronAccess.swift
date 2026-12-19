@@ -13,10 +13,16 @@ import ApplicationServices
 /// can never land after (and undo) a newer turn's switch-on (review of d4c0365a). The books are kept under `lock`,
 /// which never spans a call into an app; a gate does, so only the switch writes and the "already on" check wait
 /// on it, and never for longer than one app's AX timeouts.
+///
+/// A tree that is already there when a turn arrives is another tool's, and is never switched or held. The one
+/// exception is our own switch-off still taking effect, told apart by watching it go: Brave and Chrome drop their
+/// tree 5–13 ms after the switch-off (measured 2026-12-18), so a tree that outlasts `fadeWait` belongs to another
+/// tool, even moments after our switch-off (review of a40dba3c). Both take about 2 s to build it after a
+/// switch-on, hence `settle`.
 final class ElectronAccess {
   static let attribute = "AXManualAccessibility"
   static let enhancedAttribute = "AXEnhancedUserInterface"
-  /// For this long after this helper switched an app off, a tree still there is ours fading, not another tool's.
+  /// For this long after this helper switched an app off, a tree still there may be ours, still going.
   static let fade = 10.0
   private static let enhancedLock = NSLock()
   /// PIDs where this helper itself turned `AXEnhancedUserInterface` on, so we never disable
@@ -41,6 +47,8 @@ final class ElectronAccess {
   private let hasTree: (pid_t) -> Bool
   private let set: (pid_t, Bool) -> Bool
   private let settle: Double
+  /// How long a tree seen right after our own switch-off may take to go before it counts as another tool's.
+  private let fadeWait: Double
   private let now: () -> Double
   /// Whether the turn is still running. A turn can end while its action is on the way here.
   /// Set once by `Server.start`, before any connection.
@@ -57,11 +65,11 @@ final class ElectronAccess {
 
   init(isElectron: @escaping (NSRunningApplication) -> Bool = ElectronAccess.bundled,
     hasTree: @escaping (pid_t) -> Bool = ElectronAccess.webAreaPresent,
-    set: @escaping (pid_t, Bool) -> Bool = ElectronAccess.write, settle: Double = 1.0,
+    set: @escaping (pid_t, Bool) -> Bool = ElectronAccess.write, settle: Double = 3.0, fadeWait: Double = 0.5,
     isLive: @escaping (String) -> Bool = { _ in true },
     now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }) {
-    self.isElectron = isElectron; self.hasTree = hasTree; self.set = set; self.settle = settle; self.isLive = isLive
-    self.now = now
+    self.isElectron = isElectron; self.hasTree = hasTree; self.set = set; self.settle = settle; self.fadeWait = fadeWait
+    self.isLive = isLive; self.now = now
   }
 
   private func gate(_ pid: pid_t) -> NSLock {
@@ -95,19 +103,35 @@ final class ElectronAccess {
     }
     guard isElectron(app) else { lock.lock(); plain.insert(pid); lock.unlock(); return }
     let gate = gate(pid)
+    // Under the gate: a turn that can join, or needs nothing, is settled here and lets go of the gate.
+    func settled() -> Bool {
+      switch join(pid, token) {
+      case .joined: gate.unlock(); if !alive(token) { release(token) }; return true
+      case .skip: gate.unlock(); return true
+      case .decide: return false
+      }
+    }
+    func leaveToItsOwner() { lock.lock(); foreign[pid, default: []].insert(token); lock.unlock(); gate.unlock() }
     gate.lock()
     // Another turn may have switched the app on, or a switch-off may have finished, while this one waited.
-    switch join(pid, token) {
-    case .joined: gate.unlock(); if !alive(token) { release(token) }; return
-    case .skip: gate.unlock(); return
-    case .decide: break
+    if settled() { return }
+    if hasTree(pid) {
+      lock.lock(); let ourOffJustNow = offAt[pid].map { now() - $0 < Self.fade } ?? false; lock.unlock()
+      guard ourOffJustNow else { return leaveToItsOwner() }
+      // Watch it go, off the gate (Stop may be waiting on it): ours is gone in milliseconds.
+      gate.unlock()
+      let deadline = ProcessInfo.processInfo.systemUptime + fadeWait
+      var gone = !hasTree(pid)
+      while !gone, ProcessInfo.processInfo.systemUptime < deadline {
+        Thread.sleep(forTimeInterval: 0.05)
+        gone = !hasTree(pid)
+      }
+      gate.lock()
+      if settled() { return }
+      guard gone, !hasTree(pid) else { return leaveToItsOwner() }
     }
-    lock.lock(); let fading = offAt[pid].map { now() - $0 < Self.fade } ?? false; lock.unlock()
-    if !fading, hasTree(pid) {
-      lock.lock(); foreign[pid, default: []].insert(token); lock.unlock()
-      gate.unlock(); return
-    }
-    guard set(pid, true) else { gate.unlock(); return }
+    // A turn that has already ended takes nothing (Stop ends turns before it lets go of their apps).
+    guard alive(token), set(pid, true) else { gate.unlock(); return }
     lock.lock(); holders[pid, default: []].insert(token); offAt.removeValue(forKey: pid); lock.unlock()
     gate.unlock()
     // If the turn ended while switching on, its release found nothing to do; undo it now.

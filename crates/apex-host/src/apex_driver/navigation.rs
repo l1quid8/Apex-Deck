@@ -114,8 +114,8 @@ pub(super) fn parse(input: &str) -> Option<Result<Navigation, ()>> {
         Some(None) => return Some(Err(())),
         None => None,
     };
-    // One browser per request: a follow-up that opens a browser ("... and open Safari") is ambiguous.
-    if rest.as_deref().is_some_and(opens_a_browser) {
+    // One browser per request: a follow-up that names a browser to use ("... and open Safari") is ambiguous.
+    if rest.as_deref().is_some_and(names_a_browser) {
         return Some(Err(()));
     }
     Some(
@@ -128,14 +128,68 @@ pub(super) fn parse(input: &str) -> Option<Result<Navigation, ()>> {
 /// Words that can sit between a verb and the browser it names ("open up the Safari", "go back to Chrome").
 const FILLERS: &[&str] = &["the", "a", "an", "up", "my", "over", "back", "new"];
 
-/// Whether a follow-up names a browser as the app to use, anywhere in it and whatever surrounds it
-/// ("please open Safari", "open Safari!", "search for jazz in Chrome", "go back to Google Chrome").
-/// A browser's name that is only part of the task ("search for brave new world", "listen to Brave",
-/// "look up safari animals") is not one: only a verb or preposition right before it, past filler
-/// words, makes it the app.
-fn opens_a_browser(text: &str) -> bool {
+/// Verbs whose object is something to find, play or write: a browser's name in their clause can be part of
+/// the task ("search for brave new world", "listen to Brave", "look up safari animals").
+const CONTENT_VERBS: &[&str] = &["search", "find", "look", "play", "watch", "listen", "type", "write", "enter"];
+
+/// Words that can come before a clause's verb ("please", "now", "could you", "I want to", "let's").
+const LEADS: &[&str] = &[
+    "please", "now", "also", "just", "can", "could", "would", "will", "you", "i", "want", "to", "let", "s", "me", "go", "ahead",
+];
+
+/// Whether a follow-up names a browser as an app to use. Fails closed (review of a40dba3c): a clause that
+/// names a browser is one, unless the clause is a search, a song, a video or something to type — it starts with
+/// a verb in `CONTENT_VERBS` — and no verb or preposition right before the name, past filler words, makes the
+/// browser the app ("search for jazz in Chrome"). So "switch from Brave to Safari", "open a private Firefox
+/// window" and "..., then Safari" are refused, whatever new phrasing they come in. A clause ends at
+/// punctuation and at "and", "then", "but" and "or". Known false refusals: a name that is part of an
+/// ordinary step ("scroll to the edge", "open edge of tomorrow", "search for rock and roll safari").
+fn names_a_browser(text: &str) -> bool {
+    fn end_word<'a>(clauses: &mut Vec<Vec<&'a str>>, word: &'a str) {
+        if matches!(word, "and" | "then" | "but" | "or") {
+            clauses.push(Vec::new());
+        } else if let Some(clause) = clauses.last_mut() {
+            clause.push(word);
+        }
+    }
     let lower = text.to_ascii_lowercase();
-    let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let mut clauses: Vec<Vec<&str>> = vec![Vec::new()];
+    let mut start = None;
+    for (i, c) in lower.char_indices() {
+        if c.is_ascii_alphanumeric() {
+            start.get_or_insert(i);
+            continue;
+        }
+        if let Some(s) = start.take() {
+            end_word(&mut clauses, &lower[s..i]);
+        }
+        if matches!(c, ',' | ';' | '.' | '!' | '?' | ':') {
+            clauses.push(Vec::new());
+        }
+    }
+    if let Some(s) = start {
+        end_word(&mut clauses, &lower[s..]);
+    }
+    clauses.iter().any(|words| clause_names_a_browser(words))
+}
+
+fn clause_names_a_browser(words: &[&str]) -> bool {
+    // Where each browser name starts, and how many words it has ("google chrome" is two).
+    let mentions: Vec<(usize, usize)> = (0..words.len())
+        .filter_map(|i| {
+            BROWSERS.iter().find_map(|(alias, _)| {
+                let alias: Vec<&str> = alias.split(' ').collect();
+                (words.get(i..i + alias.len()) == Some(&alias[..])).then_some((i, alias.len()))
+            })
+        })
+        .collect();
+    if mentions.is_empty() {
+        return false;
+    }
+    let verb = words.iter().find(|w| !LEADS.contains(w));
+    if !verb.is_some_and(|v| CONTENT_VERBS.contains(v)) {
+        return true;
+    }
     // Index of the first word of the run of fillers ending just before `i`.
     let past_fillers = |mut i: usize| {
         while i > 0 && FILLERS.contains(&words[i - 1]) {
@@ -143,12 +197,12 @@ fn opens_a_browser(text: &str) -> bool {
         }
         i
     };
-    (0..words.len()).any(|i| {
-        let named = BROWSERS.iter().any(|(alias, _)| {
-            let alias: Vec<&str> = alias.split(' ').collect();
-            words.get(i..i + alias.len()) == Some(&alias[..])
-        });
-        let Some(cue) = named.then(|| past_fillers(i)).and_then(|j| j.checked_sub(1)) else {
+    mentions.into_iter().any(|(i, len)| {
+        // "search Safari for jazz": the browser is where to search.
+        if words.get(i + len) == Some(&"for") {
+            return true;
+        }
+        let Some(cue) = past_fillers(i).checked_sub(1) else {
             return false;
         };
         match words[cue] {
@@ -277,6 +331,22 @@ mod tests {
             "youtube and use the Safari browser",
             "youtube and open a new Firefox window",
             "youtube and then, please, launch Microsoft Edge.",
+            // Review of a40dba3c: any clause that names a browser, unless it is a search, a song or a video.
+            "youtube and switch from Brave to Safari",
+            "youtube and open a private Firefox window",
+            "youtube and open an incognito Chrome window",
+            "youtube, then switch over from Brave to Google Chrome",
+            "youtube and move this tab to Safari",
+            "youtube and make Safari the default",
+            "youtube and do the rest in Firefox",
+            "youtube and try it with Edge",
+            "youtube, then Safari",
+            "youtube and Safari too",
+            "youtube and search for jazz, in Chrome",
+            "youtube and search for jazz and then switch to Safari",
+            "youtube and could you please launch Safari for me",
+            "youtube and search Safari for jazz",
+            "youtube and search the Brave browser for jazz",
             "youtube in Chrome",
             "youtube and",
             "youtube, then",
@@ -331,6 +401,10 @@ mod tests {
             "look up safari animals");
         go("open brave and go to youtube and play the edge of tomorrow trailer", "Brave", "https://youtube.com/",
             "play the edge of tomorrow trailer");
+        go("open brave and go to youtube, then could you watch the Safari Rally highlights", "Brave", "https://youtube.com/",
+            "could you watch the Safari Rally highlights");
+        go("open brave and go to youtube and type brave new world into the search box", "Brave", "https://youtube.com/",
+            "type brave new world into the search box");
         // No follow-up: unchanged.
         for text in ["open brave and go to youtube", "go to youtube on brave.", "Open YouTube in Brave Browser."] {
             assert_eq!(parse(text).unwrap().unwrap().rest, None, "{text}");

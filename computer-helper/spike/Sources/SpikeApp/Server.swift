@@ -34,13 +34,15 @@ final class Server {
   let turns: TurnRegistry
   /// Where finished action traces go; nil (no tracing) unless the Dev-channel switch is on.
   let traceSink: ActionTraceSink?
-  init(turns: TurnRegistry = TurnRegistry(sessionAvailable: Server.sessionAvailable), traceSink: ActionTraceSink? = nil) {
+  init(turns: TurnRegistry = TurnRegistry(sessionAvailable: Server.sessionAvailable), traceSink: ActionTraceSink? = nil,
+    electron: ElectronAccess = ElectronAccess()) {
     self.turns = turns
     self.traceSink = traceSink
+    self.electron = electron
   }
   let promptsDisplay = AppPromptsDisplay()
   let browser = BrowserBroker()
-  let electron = ElectronAccess()
+  let electron: ElectronAccess
   lazy var activity = ActivityTap(latch)
   var input: Input { Input(ax: ax, latch: latch, fullAccess: turns.isFullAccess(activeState.token), trace: activeTrace) }
   let queue = DispatchQueue(label: "unified-computer.actions")
@@ -74,11 +76,15 @@ final class Server {
     #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
     driver.stop()
     #endif
+    // End the turns before letting go of anything they hold (review of a40dba3c). An action already past its
+    // turn check then finds its token dead when it reaches an app's page switch or the lease, and gives back
+    // what it takes. Let go of first, the switch could be turned back on for a turn about to end, and stay on.
+    let stopped = takeover ? turns.takeover() : turns.stopAll()
     CursorOverlayIntegration.cleanupOnStop()
     activity.stopAll()
     lease.releaseAll()
     electron.releaseAll()
-    for turn in takeover ? turns.takeover() : turns.stopAll() {
+    for turn in stopped {
       guard let fd = turn["control"] as? Int32, fd >= 0, let params = turn["params"] as? [String: Any] else { continue }
       DispatchQueue.global().async { self.send(["jsonrpc": "2.0", "method": "unified/stop", "params": params], fd); close(fd) }
     }

@@ -497,6 +497,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     var posted = false
     // A click made only to focus a field (type_text with a ref) is input too: after it, a failure is uncertain.
     var prepPosted = false
+    // Where a type_text with a ref must type, fixed when its field took focus.
+    var keyTarget: KeyTarget<AXUIElement>?
     do {
       let (before, after, _) = try ActionCheck.run(targetPID: t.app.processIdentifier, background: false,
         validate: {
@@ -518,8 +520,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           try guardOpen()
           if case .replace = act, let entry { try self.focusField(entry.handle, window: t) }
           if case .typeText(let ref, _) = act {
-            try self.prepareTyping(entry: ref == nil ? nil : entry, point: point, window: t, input: input, id: id, mode: delivery,
-              clicked: { prepPosted = true })
+            keyTarget = try self.prepareTyping(entry: ref == nil ? nil : entry, point: point, window: t, input: input, id: id,
+              mode: delivery, clicked: { prepPosted = true })
           }
         },
         observe: { self.thumbnailView(t, id: id) },
@@ -546,7 +548,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             guard let entry else { throw LiveNotDelivered(code: "stale") }
             try self.replace(text, field: entry.handle, window: t, id: id, input: input, guardOpen: guardOpen, posted: &posted)
           case .typeText(_, let text):
-            try self.typeText(text, window: t, id: id, input: input, mode: delivery, guardOpen: guardOpen)
+            try self.typeText(text, into: keyTarget, window: t, id: id, input: input, mode: delivery, guardOpen: guardOpen)
           case .pressKey(let keys):
             try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, guardOpen: guardOpen)
           }
@@ -573,12 +575,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   /// A named target gets keyboard focus first: AXFocused, else one click on the revalidated point (`clicked` is
   /// called once that click may have gone out). A word read off the frame is only a place to click: it never
-  /// takes AXFocused (its backing element may be a whole page), and after the click the field it went into must
-  /// hold focus — an editable element of the bound window that holds the clicked point — or nothing is typed. A
-  /// field elsewhere that merely kept focus (the address bar) never gets the text. Nothing here types.
+  /// takes AXFocused (its backing element may be a whole page). After a click, the field it went into must hold
+  /// focus — the named element itself or something in it, or an editable element of the bound window that holds
+  /// the clicked point — or nothing is typed. A field elsewhere that merely kept focus (the address bar) never gets
+  /// the text. Returns where the keys must land, which `typeText` checks again before every key. Nothing here types.
   private func prepareTyping(entry: LiveEntry<AXUIElement>?, point: CGPoint, window t: WindowTarget, input: Input,
-    id: String, mode: DeliveryMode, clicked: () -> Void) throws {
-    guard let entry else { return }
+    id: String, mode: DeliveryMode, clicked: () -> Void) throws -> KeyTarget<AXUIElement>? {
+    guard let entry else { return nil }
     let role = string(entry.handle, kAXRoleAttribute) ?? ""
     let subrole = string(entry.handle, kAXSubroleAttribute) ?? ""
     guard !Policy.protectedRole(role, subrole) else { throw Refusal("protected_field") }
@@ -586,7 +589,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       var settable: DarwinBoolean = false
       if AXUIElementIsAttributeSettable(entry.handle, kAXFocusedAttribute as CFString, &settable) == .success, settable.boolValue,
         AXUIElementSetAttributeValue(entry.handle, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success {
-        return
+        return .named(entry.handle)
       }
     }
     do { try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: mode) }
@@ -594,10 +597,84 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     catch { clicked(); throw error }
     clicked()
     Thread.sleep(forTimeInterval: 0.1)
-    if entry.recognized != nil {
-      guard let focused = focusedElement(t), Self.clickedInto(point, focused: rect(focused), editable: editable(focused),
-        inWindow: belongs(focused, to: t.window)) else { throw Refusal("not_a_text_field") }
+    guard let focused = focusedElement(t) else { throw Refusal("not_a_text_field") }
+    let named = entry.recognized == nil && within(focused, entry.handle)
+    guard named || Self.clickedInto(point, focused: rect(focused), editable: editable(focused),
+      inWindow: belongs(focused, to: t.window)) else { throw Refusal("not_a_text_field") }
+    return .field(focused)
+  }
+
+  /// `e` is `container`, or sits inside it.
+  private func within(_ e: AXUIElement, _ container: AXUIElement) -> Bool {
+    var current: AXUIElement? = e
+    for _ in 0..<16 {
+      guard let c = current else { return false }
+      if CFEqual(c, container) { return true }
+      current = element(c, kAXParentAttribute)
     }
+    return false
+  }
+
+  /// Where a type_text's keys must land, fixed before the first key (review of a40dba3c).
+  enum KeyTarget<Element> {
+    /// The named element took AXFocused: focus on it or anything inside it. The first key pins the exact element.
+    case named(Element)
+    /// Focus went in with a click and was checked: this element exactly.
+    case field(Element)
+    /// No field named: whatever held focus when typing began (nil when the app doesn't say).
+    case cursor(Element?)
+
+    /// The element the keys were checked against; nil until a named element's focus is seen, or if the app doesn't say.
+    var element: Element? {
+      switch self {
+      case .named: return nil
+      case .field(let e): return e
+      case .cursor(let e): return e
+      }
+    }
+  }
+
+  /// Right before keys go out: focus is still where this type_text was fixed to type, it is not a password
+  /// field, and (typing in the foreground) its app is still in front. Returns what the next keys check against,
+  /// or nil to type nothing more. Focus moved by the page, a pop-up or another app between the field's check and
+  /// the keys (review of a40dba3c) stops the typing instead of sending the rest somewhere else.
+  static func keysMayGo<E>(to target: KeyTarget<E>, focused: E?, frontmost: Bool, same: (E, E) -> Bool,
+    within: (E, E) -> Bool, protected: (E) -> Bool) -> KeyTarget<E>? {
+    guard frontmost else { return nil }
+    if let focused, protected(focused) { return nil }
+    switch target {
+    case .named(let e):
+      guard let focused, within(focused, e) else { return nil }
+      return .field(focused)
+    case .field(let e):
+      guard let focused, same(focused, e) else { return nil }
+      return target
+    case .cursor(let e):
+      switch (focused, e) {
+      case (nil, nil): return target
+      case (let f?, let c?) where same(f, c): return target
+      default: return nil
+      }
+    }
+  }
+
+  /// `keysMayGo` against the live app, with no key going out while it waits. Before the first key it allows 0.5 s,
+  /// since a named element's AXFocused can land a moment later (Chromium moves focus asynchronously); later, 0.2 s
+  /// for a busy app's slow answer. Nothing typed yet: a clean refusal.
+  private func checkKeys(_ target: KeyTarget<AXUIElement>, window t: WindowTarget, mode: DeliveryMode, first: Bool) throws
+    -> KeyTarget<AXUIElement> {
+    let deadline = ProcessInfo.processInfo.systemUptime + (first ? 0.5 : 0.2)
+    while true {
+      let frontmost = mode == .background || NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
+      if let next = Self.keysMayGo(to: target, focused: focusedElement(t), frontmost: frontmost, same: { CFEqual($0, $1) },
+        within: within, protected: { Policy.protectedRole(string($0, kAXRoleAttribute) ?? "", string($0, kAXSubroleAttribute) ?? "") }) {
+        return next
+      }
+      guard ProcessInfo.processInfo.systemUptime < deadline else { break }
+      Thread.sleep(forTimeInterval: 0.05)
+    }
+    if first { throw LiveNotDelivered(code: "field_focus_changed") }
+    throw Refusal("field_focus_changed; delivery_uncertain")
   }
 
   /// After a click on a word read off the frame: focus went into the field under the click. The focused element
@@ -622,23 +699,30 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// UCU's own typing (Unicode key events to the target app; a newline is Return, a tab is Tab).
   /// Text is never replaced. Only if no event was posted and the keyboard route is unavailable does a
   /// text area take the text through AXSelectedText at the caret.
-  private func typeText(_ text: String, window t: WindowTarget, id: String, input: Input, mode: DeliveryMode,
-    guardOpen: () throws -> Void) throws {
+  private func typeText(_ text: String, into prepared: KeyTarget<AXUIElement>?, window t: WindowTarget, id: String,
+    input: Input, mode: DeliveryMode, guardOpen: () throws -> Void) throws {
     let focused = focusedElement(t)
     if let focused {
       let role = string(focused, kAXRoleAttribute) ?? "", subrole = string(focused, kAXSubroleAttribute) ?? ""
       guard !Policy.protectedRole(role, subrole) else { throw LiveNotDelivered(code: "protected_field") }
     }
+    var keys = prepared ?? .cursor(focused)
     var attempted = 0
     do {
-      try input.type(text, target: t, id: id, mode: mode, beforePost: { try guardOpen(); attempted += 1 })
+      try input.type(text, target: t, id: id, mode: mode, beforePost: {
+        try guardOpen()
+        keys = try self.checkKeys(keys, window: t, mode: mode, first: attempted == 0)
+        attempted += 1
+      })
     } catch let e as Refusal where attempted == 0 && Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
-      // Nothing was sent. Fall back to the caret of a text area, which is an insert, not a replace.
-      guard let focused, ActionCheck.textRoles.contains(string(focused, kAXRoleAttribute) ?? ""),
-        selectedTextSettable(focused)
-      else { throw LiveNotDelivered(code: Self.shortCode(e)) }
+      // Nothing was sent. Fall back to the caret of a text area, which is an insert, not a replace, and only into
+      // the element the keys were fixed to. No key goes out, so the app need not be in front.
       try guardOpen()
-      guard AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFString) == .success
+      let checked = try checkKeys(keys, window: t, mode: .background, first: true)
+      guard let field = checked.element, ActionCheck.textRoles.contains(string(field, kAXRoleAttribute) ?? ""),
+        selectedTextSettable(field)
+      else { throw LiveNotDelivered(code: Self.shortCode(e)) }
+      guard AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString) == .success
       else { throw LiveNotDelivered(code: "selected_text_failed") }
     }
   }

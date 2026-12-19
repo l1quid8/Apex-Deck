@@ -241,5 +241,35 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertFalse(LiveHelperBackend.clickedInto(click, focused: searchBox, editable: true, inWindow: false))
     XCTAssertFalse(LiveHelperBackend.clickedInto(click, focused: nil, editable: true, inWindow: true))
   }
+
+  /// Review of a40dba3c: focus can move between the field's check and the keys (the page, a pop-up, another app).
+  /// Before every batch of keys, focus must still be where this type_text was fixed to type.
+  func testKeysGoOnlyWhereTheFieldWasFixed() {
+    typealias Target = LiveHelperBackend.KeyTarget<Int>
+    // 10 is the named search box and 11 the text field inside it; 20 is the address bar; 30 is a password field.
+    func go(_ target: Target, _ focused: Int?, front: Bool = true) -> Target? {
+      LiveHelperBackend.keysMayGo(to: target, focused: focused, frontmost: front, same: { $0 == $1 },
+        within: { $0 == $1 || ($0 == 11 && $1 == 10) }, protected: { $0 == 30 })
+    }
+    // The named box, or the field inside it, took focus: the first keys pin exactly that element.
+    XCTAssertEqual(go(.named(10), 11)?.element, 11)
+    XCTAssertEqual(go(.named(10), 10)?.element, 10)
+    XCTAssertNil(go(.named(10), nil)?.element, "focus not seen yet")
+    XCTAssertEqual(go(.field(11), 11)?.element, 11)
+    // Focus went to the address bar, a password field or nowhere, or the app went behind: nothing more is typed.
+    XCTAssertNil(go(.named(10), 20))
+    XCTAssertNil(go(.field(11), 20))
+    XCTAssertNil(go(.field(11), 10), "exactly the element pinned, not the box around it")
+    XCTAssertNil(go(.field(11), nil))
+    XCTAssertNil(go(.field(11), 11, front: false))
+    XCTAssertNil(go(.field(30), 30), "never a password field")
+    // Typing at the cursor: whatever held focus when typing began, and only that.
+    XCTAssertEqual(go(.cursor(20), 20)?.element, 20)
+    XCTAssertNil(go(.cursor(20), 10))
+    XCTAssertNil(go(.cursor(20), nil))
+    XCTAssertNotNil(go(.cursor(nil), nil), "an app that never says where focus is")
+    XCTAssertNil(go(.cursor(nil), 20))
+    XCTAssertNil(go(.cursor(30), 30))
+  }
 }
 #endif
