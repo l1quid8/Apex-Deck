@@ -1,0 +1,109 @@
+#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+import CoreGraphics
+import CoreVideo
+import Foundation
+import Vision
+
+/// One recognized line. `box` is Vision's normalized rect (0...1, origin bottom-left) of the WHOLE image,
+/// even when a `region` was given.
+struct RecognizedLine: Equatable {
+  let text: String
+  let box: CGRect
+  let confidence: Float
+}
+
+enum RecognizeError: Error, Equatable { case timedOut, failed }
+
+enum LiveTextRecognizer {
+  /// Minimum text height as a fraction of image height. 0.008 = ~9 px on a 1080 px tall image,
+  /// ~17 px on 2160. UI text (13 pt at 2x = 26 px glyph, cap height ~19 px) is well above it, while
+  /// it skips sub-pixel noise and hairline artifacts that only cost time.
+  static let minimumTextHeight: Float = 0.008
+
+  private static let queue = DispatchQueue(label: "dev.apexdeck.driver.text", qos: .userInitiated, attributes: .concurrent)
+
+  /// Result slot shared with the worker block. Only ever touched under the lock; the worker keeps it
+  /// alive, so a late completion after a timeout writes to live memory and is simply ignored.
+  private final class Slot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Result<[RecognizedLine], RecognizeError>?
+    func set(_ v: Result<[RecognizedLine], RecognizeError>) { lock.lock(); value = v; lock.unlock() }
+    func get() -> Result<[RecognizedLine], RecognizeError>? { lock.lock(); defer { lock.unlock() }; return value }
+  }
+
+  static func recognize(_ buffer: CVPixelBuffer, region: CGRect? = nil, budget: Double, minConfidence: Float = 0.5)
+    -> Result<[RecognizedLine], RecognizeError>
+  {
+    run(region: region, budget: budget, minConfidence: minConfidence) { VNImageRequestHandler(cvPixelBuffer: buffer, options: [:]) }
+  }
+
+  static func recognize(_ image: CGImage, region: CGRect? = nil, budget: Double, minConfidence: Float = 0.5)
+    -> Result<[RecognizedLine], RecognizeError>
+  {
+    run(region: region, budget: budget, minConfidence: minConfidence) { VNImageRequestHandler(cgImage: image, options: [:]) }
+  }
+
+  private static func run(
+    region: CGRect?, budget: Double, minConfidence: Float,
+    makeHandler: @escaping () -> VNImageRequestHandler
+  ) -> Result<[RecognizedLine], RecognizeError> {
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .accurate
+    request.usesLanguageCorrection = false
+    request.automaticallyDetectsLanguage = true
+    request.minimumTextHeight = minimumTextHeight
+    var roi: CGRect?
+    if let region {
+      let clipped = region.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+      if clipped.isNull || clipped.width <= 0 || clipped.height <= 0 { return .success([]) }
+      request.regionOfInterest = clipped
+      roi = clipped
+    }
+    let slot = Slot()
+    let done = DispatchSemaphore(value: 0)
+    queue.async {
+      let handler = makeHandler()
+      do {
+        try handler.perform([request])
+        let lines: [RecognizedLine] = (request.results ?? []).compactMap { obs in
+          guard let top = obs.topCandidates(1).first, top.confidence >= minConfidence else { return nil }
+          return RecognizedLine(text: top.string, box: wholeImageBox(obs.boundingBox, roi: roi), confidence: top.confidence)
+        }
+        slot.set(.success(lines))
+      } catch {
+        slot.set(.failure(.failed))
+      }
+      done.signal()
+    }
+    if done.wait(timeout: .now() + max(budget, 0)) == .timedOut {
+      request.cancel()
+      return .failure(.timedOut)
+    }
+    return slot.get() ?? .failure(.failed)
+  }
+
+  /// Vision returns boundingBox relative to the region of interest (verified by test); map back to the whole image.
+  /// The first recognition in a process loads Vision's models (once measured at over 10 s). A session
+  /// starts this off its own queue so its first observation is not the one that pays for it.
+  static func warmUp() {
+    warm.sync {
+      guard !warmed else { return }
+      warmed = true
+      DispatchQueue.global(qos: .utility).async {
+        guard let context = CGContext(data: nil, width: 64, height: 16, bitsPerComponent: 8, bytesPerRow: 0,
+          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue), let image = context.makeImage()
+        else { return }
+        _ = recognize(image, budget: 30)
+      }
+    }
+  }
+  private static let warm = DispatchQueue(label: "dev.apexdeck.driver.text-warm")
+  private static var warmed = false
+
+  static func wholeImageBox(_ b: CGRect, roi: CGRect?) -> CGRect {
+    guard let roi else { return b }
+    return CGRect(x: roi.minX + b.minX * roi.width, y: roi.minY + b.minY * roi.height,
+                  width: b.width * roi.width, height: b.height * roi.height)
+  }
+}
+#endif

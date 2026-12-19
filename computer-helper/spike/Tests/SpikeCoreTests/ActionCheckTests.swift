@@ -22,6 +22,28 @@ final class ActionCheckTests: XCTestCase {
     XCTAssertTrue(text.hasPrefix("\nno_visible_change: TextEdit's window"), text)
     XCTAssertFalse(text.contains("No text field"))
   }
+  func testPartialAccessibilityReadCannotProveAnEffectInEitherDirection() {
+    var full = view()
+    full.selection = [1, 0]
+    let missing: [(inout ActionView) -> Void] = [
+      { $0.windowID = nil }, { $0.windowTitle = "" }, { $0.windowCount = 0 },
+      { $0.focusedElement = nil }, { $0.focusedRole = "" }, { $0.focusedValue = nil },
+      { $0.selection = nil }, { $0 = ActionView() }
+    ]
+    for omit in missing {
+      var partial = full
+      omit(&partial)
+      XCTAssertNil(ActionCheck.changed(full, partial))
+      XCTAssertNil(ActionCheck.changed(partial, full))
+    }
+    var changed = full
+    changed.windowID = nil
+    changed.selection = [2, 0]
+    XCTAssertEqual(ActionCheck.changed(full, changed), true)
+    changed = full
+    changed.windowCount = 2
+    XCTAssertEqual(ActionCheck.changed(full, changed), true)
+  }
   func testCaretBlinkIsNotAChange() {
     var blink = flat; for i in 0..<10 { blink[i * 96] = 255 }  // 10 of 5,760 pixels
     XCTAssertFalse(ActionCheck.pixelsDiffer(flat, blink))

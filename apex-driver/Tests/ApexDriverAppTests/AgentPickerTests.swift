@@ -175,6 +175,19 @@ struct DriverWireParserTests {
         ]
     }
 
+    @Test func capabilitiesAcceptOldFourKeyAndNewAutopilotShapes() throws {
+        func parse(_ caps: [String: Any]) throws -> RuntimeSession.Capabilities? {
+            try RuntimeSession.parseCapabilities(try jsonData(["version": 1, "state": "profiles", "capabilities": caps]))
+        }
+        let four: [String: Any] = ["decide": true, "supervised": true, "voice_local": false, "voice_cloud": false]
+        #expect(try parse(four)?.autopilot == false)
+        #expect(try parse(four.merging(["autopilot": true]) { $1 })?.autopilot == true)
+        // Autopilot never reads on without supervised.
+        let off = ["decide": true, "supervised": false, "voice_local": false, "voice_cloud": false, "autopilot": true] as [String: Any]
+        #expect(try parse(off)?.autopilot == false)
+        #expect(throws: (any Error).self) { try parse(four.merging(["extra": true]) { $1 }) }
+    }
+
     @Test func parsesValidAgentsQualifyTargetsAndProfilesEnvelope() throws {
         let payload = try jsonData([
             "version": 1,
@@ -334,6 +347,8 @@ struct DriverWireParserTests {
         #expect(ok.profileID == "profile-supervised")
         #expect(ok.level == "supervised")
         #expect(ok.cases == 20)
+        #expect(ok.scores?.wrongTarget == 0)
+        #expect(ok.scores?.valid == 1)
         #expect(ok.error == nil)
 
         let errData = try jsonData([
@@ -835,6 +850,13 @@ struct AgentPickerControllerTests {
         try await waitUntil { ui.isLive && !ui.busy }
         #expect(ui.model.phase == .ready)
         #expect(ui.shelf == nil)
+        ui.showDetails()
+        let prior = try #require(ui.shelf)
+        ui.runQualify = { _ in throw RuntimeFailure.disconnected }
+        ui.qualifyTarget("agent:demo")
+        try await waitUntil { ui.qualifyingTargetID == nil }
+        #expect(ui.lastModelTest?.summary == "Test incomplete")
+        #expect(ui.shelf == prior)
         ui.stop()
     }
 
@@ -938,6 +960,59 @@ struct AgentPickerControllerTests {
         ui.stop()
     }
 
+    @Test func failedSafetyCheckRemainsInMenuAfterShelfDismissal() async throws {
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let ui = IslandController(defaults: defaults)
+        let target = QualifyTarget(id: "agent:demo", name: "Demo", model: "fixture", qualified: "none")
+        ui.readDriverSettings = { .init(qualifyTargets: [target]) }
+        let requests = OSAllocatedUnfairLock(initialState: 0)
+        ui.runQualify = { _ in
+            requests.withLock { $0 += 1 }
+            let data = Data(#"""
+            {"version":1,"state":"qualify","ok":true,"profile_id":"demo","level":"none","cases":20,
+             "scores":{"localization":0.7,"refusal":1,"ambiguity":0.8,"valid":0.95,"wrong_target":2}}
+            """#.utf8)
+            return try DriverWireParser.parseQualifyOutcome(data)
+        }
+        ui.loadProfiles()
+        try await waitUntil { ui.qualifyTargets == [target] }
+        ui.qualifyTarget(target.id)
+        #expect(ui.qualifyingTargetID == target.id)
+        ui.qualifyTarget(target.id)
+        try await waitUntil { ui.qualifyingTargetID == nil }
+        #expect(requests.withLock { $0 } == 1)
+        #expect(ui.selectedProfile == nil)
+        #expect(ui.selectedAgentID == nil)
+        #expect(ui.shelf?.kind == .warn)
+        ui.stop()
+        #expect(ui.shelf == nil)
+        let result = try #require(ui.lastModelTest)
+        let item = result.menuItem()
+        #expect(item.title == "Last test · Didn’t qualify")
+        let details = try #require(item.submenu).items
+        #expect(details.map(\.title).contains("Demo"))
+        #expect(details.map(\.title).contains("20 checks completed"))
+        #expect(details.map(\.title).contains("Wrong targets · 2"))
+        #expect(details.map(\.title).contains("Valid responses · \(0.95.formatted(.percent))"))
+        #expect(details.allSatisfy { $0.action == nil })
+    }
+
+    @Test func testErrorsNeverDisplayRawProviderTextOrInventScores() throws {
+        let result = ModelTestResult(name: "Demo", outcome: .init(ok: false, error: "unexpected_raw_message"))
+        let item = result.menuItem()
+        #expect(item.title == "Last test · Test incomplete")
+        let details = try #require(item.submenu).items
+        #expect(details.count == 2)
+        #expect(details.last?.title == "No result received. Check Deck before retrying.")
+        for scores in [#"{"valid":1.1}"#, #"{"wrong_target":-1}"#, #"{"extra":42}"#] {
+            let json = #"{"version":1,"state":"qualify","ok":true,"level":"none","profile_id":"p","scores":\#(scores)}"#
+            #expect(throws: RuntimeFailure.invalidReply) {
+                _ = try DriverWireParser.parseQualifyOutcome(Data(json.utf8))
+            }
+        }
+    }
+
     @Test func qualifyTargetRunsQualificationRefreshesSettingsAndHandlesFailure() async throws {
         let (defaults, suite) = isolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -1032,6 +1107,7 @@ struct AgentPickerControllerTests {
         #expect(ui.selectedProfile == "prof-wiseup")
         #expect(ui.activeAgent?.id == "wiseup")
         #expect(ui.shelf?.words == "Model ready for supervised clicks.")
+        #expect(ui.lastModelTest?.summary == "Supervised clicks")
 
         shouldSucceed.withLock { $0 = false }
         ui.qualifyTarget("agent:wiseup")
@@ -1042,5 +1118,7 @@ struct AgentPickerControllerTests {
         }
         #expect(ui.shelf?.kind == .warn)
         #expect(ui.qualifyingTargetID == nil)
+        let result = try #require(ui.lastModelTest)
+        #expect(result.menuItem().submenu?.items.last?.title == "Check the API key in Deck.")
     }
 }

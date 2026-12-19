@@ -9,7 +9,7 @@ protocol DialElement {
   var frame: DialFrame? { get }
   func isSame(_ other: DialElement) -> Bool
   func readNumber() -> Double?            // current value as a finite number
-  func bound(_ key: String) -> Double?    // kAXMinValueAttribute / kAXMaxValueAttribute
+  func bound(_ key: String) -> Double?    // AXMinValue / AXMaxValue / AXValueIncrement
   func valueSettable() -> Bool
   func write(_ v: Double) -> Bool         // AXValue write only; never input events
 }
@@ -30,11 +30,21 @@ struct AXDialElement: DialElement {
     return n.doubleValue
   }
   func valueSettable() -> Bool {
+    guard attr(ax, kAXEnabledAttribute) as? Bool != false, safe(ax) else { return false }
     var settable: DarwinBoolean = false
     return AXUIElementIsAttributeSettable(ax, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
   }
   func write(_ v: Double) -> Bool {
-    AXUIElementSetAttributeValue(ax, kAXValueAttribute as CFString, NSNumber(value: v)) == .success
+    // A numeric NSTextField publishes a string even when its bounds are numbers.
+    // Match the control's AXValue type on the first write. Never retry a write.
+    guard v.isFinite, let current = attr(ax, kAXValueAttribute) else { return false }
+    let value: CFTypeRef
+    if role == kAXTextFieldRole, let text = current as? String, DialPolicy.parse(text) != nil {
+      value = NSNumber(value: v).stringValue as CFString
+    } else if let number = current as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite {
+      value = NSNumber(value: v)
+    } else { return false }
+    return AXUIElementSetAttributeValue(ax, kAXValueAttribute as CFString, value) == .success
   }
 }
 
@@ -45,6 +55,8 @@ final class AXDial {
   struct Reading: Equatable { let value: Double; let min: Double; let max: Double }
   private let element: DialElement
   private var policy: DialPolicy
+  private var lastObserved: Double
+  private let increment: Double?
   private var open = true
   private let clock: () -> TimeInterval
 
@@ -69,18 +81,54 @@ final class AXDial {
   /// The reading `begin` would return, with no dial opened and nothing written to the element.
   static func probe(_ element: DialElement) throws -> Reading { try start(element).1 }
 
-  private init(_ e: DialElement, _ p: DialPolicy, _ c: @escaping () -> TimeInterval) { element = e; policy = p; clock = c }
+  private init(_ e: DialElement, _ p: DialPolicy, _ c: @escaping () -> TimeInterval) {
+    element = e; policy = p; clock = c
+    lastObserved = p.original
+    increment = e.bound(kAXValueIncrementAttribute)
+  }
 
   private func check(_ current: DialElement) throws {
     guard open else { throw DialRefusal.notOpen }
-    guard element.isSame(current), !policy.isStale(role: current.role, frame: current.frame) else {
+    guard element.isSame(current), !policy.isStale(role: current.role, frame: current.frame),
+      current.valueSettable(), current.bound(kAXMinValueAttribute) == policy.min,
+      current.bound(kAXMaxValueAttribute) == policy.max,
+      current.bound(kAXValueIncrementAttribute) == increment else {
       open = false
       throw DialRefusal.elementStale
     }
+    // Do not overwrite an edit that happened since begin or the last confirmed write.
+    _ = try reading()
   }
 
-  private func reading(_ fallback: Double) -> Reading {
-    Reading(value: element.readNumber() ?? fallback, min: policy.min, max: policy.max)
+  // Only a post-write read can differ from the previous observation. Accept the
+  // actual wire representation, or the nearest tick of an advertised increment.
+  // Never infer precision from an arbitrary edit or retry an ignored setter.
+  private func confirms(_ value: Double, requested: Double) -> Bool {
+    if value == requested { return true }
+    guard (requested > lastObserved && value > lastObserved) ||
+      (requested < lastObserved && value < lastObserved) else { return false }
+    if policy.kind == .numericText, DialPolicy.parse(NSNumber(value: requested).stringValue) == value {
+      return true
+    }
+    if policy.kind == .slider, Float(value).isFinite, Float(value) == Float(requested) { return true }
+    guard let step = increment, step.isFinite, step > 0, step <= policy.max - policy.min else { return false }
+    let ticks = ((requested - policy.original) / step).rounded()
+    return value == policy.original + ticks * step
+  }
+
+  private func reading(afterWrite requested: Double? = nil) throws -> Reading {
+    guard let value = element.readNumber(), value.isFinite, (policy.min...policy.max).contains(value),
+      requested.map({ confirms(value, requested: $0) }) ?? (value == lastObserved) else {
+      open = false
+      throw DialRefusal.elementStale
+    }
+    lastObserved = value
+    return Reading(value: value, min: policy.min, max: policy.max)
+  }
+
+  private func writeAndRead(_ value: Double?) throws -> Reading {
+    if let value, !element.write(value) { open = false; throw DialRefusal.notAllowed }
+    return try reading(afterWrite: value)
   }
 
   /// `live` is the element re-resolved by the caller from the same ref; it must still be the same one.
@@ -88,8 +136,7 @@ final class AXDial {
     try check(live)
     switch try policy.set(value, now: clock()) {
     case .write(let v):
-      guard element.write(v) else { open = false; throw DialRefusal.notAllowed }
-      return reading(v)             // read back immediately; caller reports what the app holds
+      return try writeAndRead(v)
     case .deferred(let v):
       return Reading(value: v, min: policy.min, max: policy.max)
     }
@@ -98,15 +145,13 @@ final class AXDial {
   func end(live: DialElement) throws -> Reading {
     try check(live)
     open = false
-    if let v = policy.end(now: clock()), !element.write(v) { throw DialRefusal.notAllowed }
-    return reading(policy.current)
+    return try writeAndRead(policy.end(now: clock()))
   }
 
   func revert(live: DialElement) throws -> Reading {
     try check(live)
     open = false
-    if let v = policy.revert(), !element.write(v) { throw DialRefusal.notAllowed }
-    return reading(policy.original)
+    return try writeAndRead(policy.revert())
   }
 
   /// Onset, takeover, stop: end with no further write.

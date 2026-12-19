@@ -56,15 +56,16 @@ struct IslandModel: Sendable {
     var canSubmitDraft: Bool {
         phase == .typing && !draftTooLong && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+    var canOpenText: Bool { phase == .ready || phase == .listening || phase == .held }
     var acceptsTextRequest: Bool {
-        switch phase {
-        case .reserving, .consent, .consenting, .ready: return true
-        case .idle, .typing, .reviewing, .paused, .ended, .listening, .thinking, .acting, .held: return false
-        }
+        canOpenText || phase == .reserving || phase == .consent || phase == .consenting
     }
     private(set) var shelf: ShelfMessage?
     private(set) var pendingConfirm: ShelfMessage?
     private(set) var pendingActionID: String?
+    /// Speech onset and takeover can still arrive while the host is paused.
+    /// Once Pause is acknowledged, only a Resume reply can release it.
+    private var pauseAcknowledged = false
     /// What `typing` returns to when the field closes.
     private var resumePhase: IslandPhase = .ready
 
@@ -169,7 +170,7 @@ struct IslandModel: Sendable {
 
     func togglePause() -> [IslandEffect] {
         switch phase {
-        case .ready: return [.pause]
+        case .ready, .reviewing, .thinking, .acting, .listening, .held: return [.pause]
         case .paused: return [.resume]
         default: return []
         }
@@ -182,6 +183,9 @@ struct IslandModel: Sendable {
         switch effect {
         case .mute:
             muted = true
+            // Mute interrupts the host task. There is no final transcript or
+            // completion event to move the Island out of the cancelled phase.
+            if phase == .listening || phase == .thinking || phase == .acting { phase = .ready }
             if phase == .typing { shelf = draftMessage(); return }
             if phase == .reviewing { return }
             if phase == .ready || phase == .paused {
@@ -197,9 +201,13 @@ struct IslandModel: Sendable {
                 shelf = ShelfMessage(.status, "Paused")
             }
         case .pause:
+            pauseAcknowledged = true
+            pendingConfirm = nil
+            pendingActionID = nil
             phase = .paused
             shelf = ShelfMessage(.status, "Paused")
         case .resume:
+            pauseAcknowledged = false
             phase = .ready
             shelf = nil
         case .text:
@@ -211,16 +219,12 @@ struct IslandModel: Sendable {
 
     /// Open text entry. Suspends dispatch and takes key focus.
     mutating func openText() -> [IslandEffect] {
-        switch phase {
-        case .ready, .held:
-            resumePhase = phase
-            phase = .typing
-            shelf = draftMessage()
-            return []
-        case .idle, .reserving, .consent, .consenting, .paused, .typing, .reviewing, .ended,
-             .listening, .thinking, .acting:
-            return []
-        }
+        guard canOpenText else { return [] }
+        // Text entry closes the utterance. Esc must not revive it or undo a takeover.
+        resumePhase = phase == .held ? .held : .ready
+        phase = .typing
+        shelf = draftMessage()
+        return []
     }
 
     mutating func updateDraft(_ value: String) {
@@ -243,7 +247,7 @@ struct IslandModel: Sendable {
     mutating func dismissText() -> [IslandEffect] {
         guard phase == .typing else { return [] }
         phase = resumePhase
-        shelf = resumePhase == .held ? Self.heldMessage : nil
+        shelf = resumePhase == .held ? heldMessage : nil
         return []
     }
 
@@ -256,13 +260,15 @@ struct IslandModel: Sendable {
         return []
     }
 
-    static let heldMessage = ShelfMessage(.status, "You took over · Say or type to continue")
+    // The host also holds after uncertain delivery, without a takeover event.
+    private static let unverified = ShelfMessage(.warn, "Check the result before trying again.")
+    private var heldMessage = IslandModel.unverified
 
     /// A host `confirm` event. The cue can arrive while the Island shows any
     /// driving phase; an open text field is closed (draft kept) because the
     /// helper is now capturing ⌘↵/Esc. Fails closed on an invalid message.
     mutating func confirmRequested(actionID: String, message: ShelfMessage) {
-        guard isLive, message.kind == .confirm, message.isValid, !message.hasCodeyText else { return }
+        guard isLive, !pauseAcknowledged, message.kind == .confirm, message.isValid, !message.hasCodeyText else { return }
         if phase == .typing { resumePhase = .ready }
         phase = .reviewing
         pendingConfirm = message
@@ -287,12 +293,26 @@ struct IslandModel: Sendable {
     /// A host `phase`. Typing and review own the shelf and keep their phase;
     /// the host reports `held` through `takeover`, which does close them.
     mutating func driverPhase(_ next: DriverPhase) {
-        guard isLive, phase != .typing, phase != .reviewing else { return }
+        guard isLive, !pauseAcknowledged, phase != .typing, phase != .reviewing else { return }
         switch next {
-        case .listening: phase = .listening; shelf = ShelfMessage(.status, "Listening · Actions paused")
+        case .listening:
+            guard !muted else { return }
+            phase = .listening
+            shelf = ShelfMessage(.status, "Listening · Actions paused")
         case .thinking: phase = .thinking; shelf = ShelfMessage(.status, "Thinking…")
         case .acting: phase = .acting; shelf = ShelfMessage(.status, "Working on it…")
-        case .held: phase = .held; shelf = Self.heldMessage
+        case .held:
+            // A takeover already set the reason. Otherwise the host sends
+            // its delivery warning first, then this phase.
+            if phase != .held {
+                if let shelf, shelf.kind == .warn {
+                    heldMessage = shelf
+                } else {
+                    heldMessage = Self.unverified
+                }
+            }
+            phase = .held
+            shelf = heldMessage
         case .ready: phase = .ready; shelf = nil
         case .paused: phase = .paused; shelf = ShelfMessage(.status, "Paused")
         }
@@ -300,18 +320,25 @@ struct IslandModel: Sendable {
 
     /// A host `shelf` replaces the sentence unless text or review owns it.
     mutating func hostShelf(_ message: ShelfMessage) {
-        guard isLive, phase != .typing, phase != .reviewing, message.kind != .confirm, message.isValid,
+        guard isLive, !pauseAcknowledged, phase != .typing, phase != .reviewing, message.kind != .confirm, message.isValid,
               !message.hasCodeyText else { return }
         shelf = message
     }
 
     /// A host `takeover`: the person is driving now. Drops any cue and waits.
     mutating func tookOver(_ reason: TakeoverReason) {
-        guard isLive else { return }
+        guard isLive, !pauseAcknowledged else { return }
         pendingConfirm = nil
         pendingActionID = nil
         phase = .held
-        shelf = Self.heldMessage
+        heldMessage = switch reason {
+        case .pointer: ShelfMessage(.status, "Pointer input · Type to continue")
+        case .keyboard: ShelfMessage(.status, "Keyboard input · Type to continue")
+        case .escape: ShelfMessage(.status, "Esc pressed · Type to continue")
+        case .tapLost: ShelfMessage(.warn, "Input monitoring lost · Restart session")
+        case .locked: ShelfMessage(.warn, "Mac locked · Restart session")
+        }
+        shelf = heldMessage
     }
 
     /// Say or type to continue. Only meaningful from `held`.
@@ -379,7 +406,7 @@ struct IslandModel: Sendable {
     }
 
     mutating func showSteer(_ words: String) {
-        guard phase == .ready || phase == .paused else { return }
+        guard !muted, phase == .ready || phase == .listening || phase == .paused else { return }
         shelf = ShelfMessage(.steer, words)
     }
 

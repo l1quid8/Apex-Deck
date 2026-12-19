@@ -69,7 +69,7 @@ struct DialGesture {
         started = false
         guard insidePanel else { return [.revert] }
         var out: [Output] = []
-        if current != lastSent, current != state.value { out.append(.set(current)) }
+        if current != (lastSent ?? state.value) { out.append(.set(current)) }
         out.append(.end)
         return out
     }

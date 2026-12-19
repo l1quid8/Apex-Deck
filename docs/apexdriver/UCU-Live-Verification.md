@@ -12,6 +12,27 @@
 
 ## 1 / How to use this packet
 
+### Interactive Dev HMR on macOS
+
+Double-click `scripts/ApexDriver Dev.command` in the checkout you are editing or run `npm run driver:dev`. This launches the native companion alone and works alongside an open Deck. To run it with the isolated Dev-HMR desktop instead, set `APEX_DRIVER_HMR=1` in the Dev-HMR launch environment. The desktop integration requires the local debug daemon and the verified Dev-HMR data directory. Leave the installed Preview session stopped so there is only one active approval cue. Use one launcher at a time.
+
+1. On an unlocked Mac, wait five seconds before choosing **Start Practice**. Both windows must stay open, including after a reload with a crowded Dock. Neither practice app should add a Dock icon. Look for **Driver Dev** in the menu bar. Use sample text only. The debug helper needs Accessibility and Input Monitoring. Screen Recording enables live visual checks. If startup fails, check the launching terminal for the missing permission.
+2. Click the keyboard on the **Dev** Island. It should bring **Driver Dev Practice** forward. Type `select Blue cable` and press Return. Release it and wait for the cue. No row should be selected yet. If you switch away while typing, sending should preserve your draft and show a warning. Reopen the keyboard and send again with the practice window in front. Save a Swift source file during the cue. The old window should close immediately, and the rebuilt app should ask for consent again with nothing selected.
+3. Repeat the goal. At the cue, keep the pointer still and physically press ⌘↵ once. Check that Blue cable is selected and Note is enabled. Try `Type test into Note without submitting`, then Pause and Resume at the cue. Note must stay empty. Esc declines. Double Esc stops. Use **Driver Dev → Open ApexDriver** for a new window.
+4. Other offline examples include `select Blue adapter`, `select Red cable` (missing), `click Archive` (disabled), `scroll Items down`, `click Apply`, `adjust Warmth` and `adjust Size`. Practice checks the selected row and the Apply count through the next accessibility reading. A missed check never triggers a second click. The local planner handles a small vocabulary. It never calls a provider, uses a microphone or reads installed qualifications.
+
+Dock height changes alone leave practice open. A display layout change ends the session. Native Swift and Rust saves restart practice with fresh processes and private socket pairs. Vite continues to handle renderer edits. A failed build leaves practice closed until the next save. Ctrl-C in the launcher terminal or quitting the accompanying Dev desktop stops the watcher. Reacquire the apps by bundle ID (`dev.apexdeck.driver.practice` and `test.apexdriver.practice`) after each restart. Practice input is directed to its own child process. Verify real foreground delivery, voice and provider behavior separately in the signed Preview.
+
+### Local iteration on macOS
+
+Run `npm run driver:test -- --watch` from the task worktree. Keep it running while fixing a bug. Add a failing case with synthetic data, save the fix, and check the next result. A change during compilation queues a fresh run. Ctrl-C stops the watcher. Omit `--watch` for a single run with an exit code. Cargo uses cached dependencies offline.
+
+- The default checks exercise the Island controller, Rust Host and helper separately. Local test doubles supply model replies and approval events. They cannot authorize a desktop action.
+- Add `--fixture` on an unlocked Mac with Accessibility access to select a row and verify a Note write by accessibility readback in a temporary background Live Fixture. Only that child receives writes. This does not test foreground keystrokes.
+- Run `npm run driver:test -- --full --fixture` before packaging. This adds the full app tests, planner transport fixtures, broader helper checks and live-window capture with blink and positive controls. Capture requires Screen Recording access.
+
+The regression command is `Type test into Note without submitting`. It should produce a single “Type into ‘Note’?” cue after a row is selected. Pause and Resume must leave Note unchanged. Use double quotes around multiword values. Keep the installed Preview running throughout local iteration. Package the combined fixes for signed integration checks only when ready. The local loop does not install, contact Venice, operate a microphone or replace physical acceptance.
+
 For every case record **pass, fail, blocked, skipped or unrun**, exact build, route, input profile, test seed, observed event sequence, expected and actual counts, failure category and a reference to sanitized evidence. A blocked required test cannot pass a gate. Keep mock, developer-signed, packaged and provider-backed results separate.
 
 Run a deterministic, offline harness first. A simulated provider must be able to delay, reorder, duplicate, truncate or corrupt a proposal. A synthetic OS clock must reproduce races without real input. Then run an instrumented local fixture on a logged-in test Mac. Finally repeat the critical paths with the exact signed helper, configured model and approved disposable app. Synthetic results establish logic. Only real delivery tests establish Mac behavior.

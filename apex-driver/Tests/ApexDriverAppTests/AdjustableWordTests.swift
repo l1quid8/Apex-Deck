@@ -30,6 +30,14 @@ struct AdjustableWordTests {
         #expect(!g.isActive)
     }
 
+    @Test func releaseAtTheStartingPositionFlushesAPendingReturn() {
+        var g = DialGesture(state: dial, wordWidth: 100)
+        _ = g.start()
+        #expect(g.move(translation: 20, at: 0) == [.set(0.7)])
+        #expect(g.move(translation: 0, at: 0.01).isEmpty)
+        #expect(g.finish(insidePanel: true) == [.set(0.5), .end])
+    }
+
     @Test func releaseOutsideThePanelReverts() {
         var g = DialGesture(state: dial, wordWidth: 100)
         _ = g.start()

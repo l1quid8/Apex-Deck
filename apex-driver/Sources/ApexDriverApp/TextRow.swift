@@ -28,7 +28,9 @@ struct TextRow: View {
                     .foregroundStyle(controller.finish.cloudWaveColor)
                     .fixedSize()
                     .accessibilityLabel("Instruction too long. Shorten it to send.")
-            } else if controller.model.canSubmitDraft {
+            } else {
+                // Keep the editor's accessibility frame stable as typing enables Send.
+                let canSend = controller.model.canSubmitDraft
                 Button(action: controller.submitDraft) {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 10, weight: .bold))
@@ -37,7 +39,9 @@ struct TextRow: View {
                         .background(.white, in: .circle)
                 }
                 .buttonStyle(.plain)
-                .disabled(controller.busy)
+                .disabled(!canSend || controller.busy)
+                .opacity(canSend ? 1 : 0)
+                .accessibilityHidden(!canSend)
                 .accessibilityLabel("Send correction")
             }
         }
@@ -45,7 +49,16 @@ struct TextRow: View {
         .frame(height: IslandLayout.shelfHeight)
         .background(controller.finish == .glass ? Color.clear : IslandView.ink)
         .overlay(alignment: .top) { Rectangle().fill(.white.opacity(controller.finish.shelfDividerOpacity)).frame(height: 1) }
+        #if APEX_DRIVER_PRACTICE
+        .task {
+            // Reopening over an existing shelf can mount the field before
+            // the nonactivating panel is key. Let AppKit finish that handoff.
+            await Task.yield()
+            if !Task.isCancelled && controller.canBecomeKey { focused = true }
+        }
+        #else
         .onAppear { focused = true }
+        #endif
         .onChange(of: controller.model.phase) { _, phase in
             focused = phase == .typing
         }
