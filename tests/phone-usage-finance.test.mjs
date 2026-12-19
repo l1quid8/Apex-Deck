@@ -1140,7 +1140,7 @@ test('PhoneMore, PhoneUsage, and PhoneFinance UI flows enforce privacy masking, 
     assert.equal(result.code, 0, result.output);
   } finally {
     await server.close();
-    await rm(temp, { recursive: true, force: true });
+    await rm(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -1236,6 +1236,6 @@ test('PhoneApp remembers the Finance eye toggle across navigation and reload', {
     assert.equal(result.code, 0, result.output);
   } finally {
     await server.close();
-    await rm(temp, { recursive: true, force: true });
+    await rm(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
