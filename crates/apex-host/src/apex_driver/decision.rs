@@ -23,7 +23,7 @@ const MAX_STEPS_AUTOPILOT: usize = 60;
 // The shared types, the adapter and the capability store are the real ones.
 pub(super) use apex_adapters::live_decision::{
     decide as adapter_decide, Decision, DecisionConfig, DecisionError, DecisionRequest, Route, ADAPTER_VERSION,
-    SCHEMA_VERSION,
+    ProposalError, SCHEMA_VERSION,
 };
 pub(super) use apex_adapters::live_qualify::{load_records, QualRecord};
 pub(super) use apex_core::computer_live::{
@@ -56,6 +56,10 @@ fn act_json(p: &Proposal) -> Option<Value> {
     let view = p.view;
     Some(match &p.verb {
         Verb::Click { target } => json!({"verb":"click","view":view,"ref":target}),
+        Verb::ClickAt { at } => json!({"verb":"click","view":view,"at":at}),
+        Verb::ScrollAt { at, direction, steps } => json!({"verb":"scroll","view":view,"at":at,
+            "direction":match direction { Direction::Up => "up", Direction::Down => "down" },"steps":steps}),
+        Verb::TypeTextAt { at, value } => json!({"verb":"type_text","view":view,"at":at,"value":value}),
         Verb::Scroll { target, direction, steps } => json!({"verb":"scroll","view":view,"ref":target,
             "direction":match direction { Direction::Up => "up", Direction::Down => "down" },"steps":steps}),
         Verb::ReplaceField { target, value } => json!({"verb":"replace_field","view":view,"ref":target,"value":value}),
@@ -64,6 +68,14 @@ fn act_json(p: &Proposal) -> Option<Value> {
         Verb::PressKey { keys } => json!({"verb":"press_key","view":view,"keys":keys}),
         _ => return None,
     })
+}
+
+/// The screenshot pixel a verb targets, if it targets one.
+fn at_of(verb: &Verb) -> Option<[u32; 2]> {
+    match verb {
+        Verb::ClickAt { at } | Verb::ScrollAt { at, .. } | Verb::TypeTextAt { at, .. } => Some(*at),
+        _ => None,
+    }
 }
 
 /// `type_text` may carry `\n` and `\t` but no other control character, within 4,000 UTF-16 units.
@@ -126,6 +138,8 @@ pub(super) trait Decider: Send + Sync {
     ) -> BoxFut<'a, Result<Decision, DecisionError>>;
 }
 
+/// Every real model request goes through the gate (it cancels on revocation and never sends an
+/// image for a profile without `vision`). Without one (inert deps) nothing is sent.
 struct AdapterDecider(Option<screenshots::Gate>);
 impl Decider for AdapterDecider {
     fn decide<'a>(
@@ -134,13 +148,11 @@ impl Decider for AdapterDecider {
         request: DecisionRequest,
         cancel: watch::Receiver<bool>,
     ) -> BoxFut<'a, Result<Decision, DecisionError>> {
-        if request.allow_image {
-            return match &self.0 {
-                Some(gate) => Box::pin(gate.decide(config, request, cancel)),
-                None => Box::pin(async { Err(DecisionError::Cancelled) }),
-            };
+        match &self.0 {
+            Some(gate) => Box::pin(gate.decide(config, request, cancel)),
+            None if request.allow_image => Box::pin(async { Err(DecisionError::Cancelled) }),
+            None => Box::pin(adapter_decide(config, request, cancel)),
         }
-        Box::pin(adapter_decide(config, request, cancel))
     }
 }
 
@@ -151,7 +163,10 @@ pub(super) enum Level {
 }
 
 type CapsFn = Arc<dyn Fn() -> Capabilities + Send + Sync>;
-type ProfileFn = Arc<dyn Fn(Option<&str>) -> Option<(DecisionConfig, Level)> + Send + Sync>;
+/// A qualified profile: how to call it, how far it may act, and whether its steps may carry a
+/// screenshot (it passed the click-by-pixel test at qualification).
+pub(super) type Resolved = (DecisionConfig, Level, bool);
+type ProfileFn = Arc<dyn Fn(Option<&str>) -> Option<Resolved> + Send + Sync>;
 type MintFn = Arc<dyn Fn(String) -> BoxFut<'static, Result<Minted, &'static str>> + Send + Sync>;
 
 /// Everything the loop consults outside the session: all injectable.
@@ -198,7 +213,7 @@ impl Deps {
 
 /// A profile must be recorded as `preview` or `supervised`; anything else
 /// (including no record at all) refuses with `unqualified`.
-pub(super) fn resolve_profile(records: &[QualRecord], id: &str) -> Option<(DecisionConfig, Level)> {
+pub(super) fn resolve_profile(records: &[QualRecord], id: &str) -> Option<Resolved> {
     // Profile IDs span versions, and older records can precede a fresh qualification.
     let record = records.iter().find(|r| {
         r.adapter_version == ADAPTER_VERSION
@@ -228,6 +243,7 @@ pub(super) fn resolve_profile(records: &[QualRecord], id: &str) -> Option<(Decis
             key_name: (!record.provider_id.is_empty()).then(|| record.provider_id.clone()),
         },
         level,
+        record.vision,
     ))
 }
 
@@ -242,12 +258,7 @@ pub(super) fn profiles_from_records(records: &[QualRecord]) -> Vec<Value> {
         .map(|r| {
             let name: String = r.model.chars().take(80).collect();
             let id = profile_id(&r.provider_id,&r.origin,&r.route,&r.model);
-            let mut entry = json!({"id":id, "name":name,"level":r.level});
-            if id == screenshots::profile() && resolve_profile(records, &id)
-                .is_some_and(|(config, _)| screenshots::eligible(&config)) {
-                entry["venice_screenshots"] = json!(true);
-            }
-            entry
+            json!({"id":id, "name":name,"level":r.level,"vision":r.vision})
         })
         .collect()
 }
@@ -263,7 +274,7 @@ pub(super) fn list_profiles(path: &std::path::Path) -> Vec<Value> {
 pub(super) fn profiles_reply(profiles: Vec<Value>, caps: &Capabilities) -> Value {
     let mut object = super::protocol::state_line("profiles", None, None);
     object["profiles"] = json!(profiles);
-    object["capabilities"] = json!({"decide":caps.decide,"supervised":caps.supervised,"autopilot":caps.autopilot,"venice_screenshots":caps.venice_screenshots,
+    object["capabilities"] = json!({"decide":caps.decide,"supervised":caps.supervised,"autopilot":caps.autopilot,
         "voice_local":caps.voice_local,"voice_cloud":caps.voice_cloud});
     object
 }
@@ -479,9 +490,12 @@ fn verb_name(verb: &Verb) -> &'static str {
         Verb::Inspect { .. } => "inspect",
         Verb::Point { .. } => "point",
         Verb::Click { .. } => "click",
+        Verb::ClickAt { .. } => "click_at",
         Verb::Scroll { .. } => "scroll",
+        Verb::ScrollAt { .. } => "scroll_at",
         Verb::ReplaceField { .. } => "replace_field",
         Verb::TypeText { .. } => "type_text",
+        Verb::TypeTextAt { .. } => "type_text_at",
         Verb::PressKey { .. } => "press_key",
         Verb::Wait { .. } => "wait",
         Verb::Ask { .. } => "ask",
@@ -498,7 +512,10 @@ fn verb_facts(verb: &Verb, o: &Observation) -> (&'static str, Option<String>, Op
         Verb::Point { target: Target::Ref(t) } => ("point", Some(t)),
         Verb::Point { .. } => ("point", None),
         Verb::Click { target } => ("click", Some(target)),
+        Verb::ClickAt { .. } => ("click_at", None),
         Verb::Scroll { target, .. } => ("scroll", Some(target)),
+        Verb::ScrollAt { .. } => ("scroll_at", None),
+        Verb::TypeTextAt { .. } => ("type_text_at", None),
         Verb::ReplaceField { target, .. } => ("replace_field", Some(target)),
         Verb::TypeText { target, .. } => ("type_text", target.as_ref()),
         Verb::PressKey { .. } => ("press_key", None),
@@ -552,6 +569,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
     let mut last_receipt: Option<Receipt> = None;
     // Set once an act is sent; `last_receipt` can't tell, as each decision takes it.
     let mut acted = false;
+    // `at` acts whose pixels changed before the press, re-planned from a fresh look (twice at most).
+    let mut replans = 0u8;
     for step in 0..MAX_STEPS_AUTOPILOT {
         run.alive(gen)?;
         if step >= if (run.deps.caps)().autopilot { MAX_STEPS_AUTOPILOT } else { MAX_STEPS } { break; }
@@ -591,11 +610,11 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         };
         let resolved = (run.deps.profile)(profile.as_deref());
         run.deps.activity.log("profile", match &resolved {
-            Some((c, level)) => json!({"found":true,"level":format!("{level:?}").to_lowercase(),"provider":c.key_name.as_deref().map(code),
+            Some((c, level, vision)) => json!({"found":true,"vision":vision,"level":format!("{level:?}").to_lowercase(),"provider":c.key_name.as_deref().map(code),
                 "model":code(&c.model),"route":format!("{:?}",c.route).to_lowercase()}),
             None => json!({"found":false,"level":"none","why":if profile.is_none() {"none_selected"} else {"unqualified_or_stale"}}),
         });
-        let Some((config, level)) = resolved else {
+        let Some((config, level, vision)) = resolved else {
             return run.end(gen, "warn", "no_profile", "Choose a qualified model first");
         };
         let Some(Goal { text: goal_text, handles, field, then }) = goal else {
@@ -611,7 +630,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             core.next_view += 1;
             view
         };
-        let allow_image = caps.venice_screenshots && screenshots::eligible(&config);
+        // Only a model that passed the click-by-pixel test at qualification is sent a screenshot.
+        let mut allow_image = vision;
         let observed = run.rpc.observe(view, allow_image).await;
         run.alive(gen)?;
         let observed_code = match &observed {
@@ -655,18 +675,21 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             (None, goal_text)
         };
 
-        // Never forward unexpected pixels. Re-read protected settings and the
-        // qualified route after the potentially slow capture and OCR.
+        // Never forward unexpected pixels. Re-read the protected profile after the potentially
+        // slow capture and OCR: the image goes only while the same profile still has vision.
         if !allow_image {
             observation.image = None;
         } else {
-            if !(run.deps.profile)(profile.as_deref()).is_some_and(|(current, current_level)|
-                current_level == level && screenshots::eligible(&current))
-                || !(run.deps.caps)().venice_screenshots {
+            if !(run.deps.profile)(profile.as_deref())
+                .is_some_and(|(_, current_level, current_vision)| current_level == level && current_vision) {
                 return run.end(gen, "warn", "screenshots_off", "Window sharing changed. Please try again");
             }
             if !observation.image.as_ref().is_some_and(|i| i.format == "jpeg" && !i.base64.is_empty() && i.base64.len() <= 2_000_000) {
-                return run.end(gen, "warn", "screenshot_unavailable", "I couldn’t safely share this window. Turn off screenshots to use text only");
+                // The helper withheld the picture (a password field, a sheet, anything unsafe): this
+                // step is planned from the text list alone, and `at` is not allowed in it.
+                run.deps.activity.log("screenshot_withheld", json!({"step":step}));
+                observation.image = None;
+                allow_image = false;
             }
         }
         run.alive(gen)?;
@@ -709,6 +732,15 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
         if proposal.view != view {
             return run.end(gen, "warn", "view_changed", "The screen changed before I could act");
+        }
+        // A pixel is meaningful only in the picture this step actually sent, and only inside it.
+        if let Some(at) = at_of(&proposal.verb) {
+            let inside = at[0] < observation.image_size[0] && at[1] < observation.image_size[1];
+            if !(allow_image && observation.image.is_some() && inside) {
+                run.deps.activity.log("notice", json!({"code":if inside { "at_without_screenshot" } else { "at_outside_image" }}));
+                let text = error_sentence(&DecisionError::Proposal(ProposalError::BadValue), acted).unwrap_or("The model gave an answer I can't use");
+                return run.end(gen, "warn", "model_error", text);
+            }
         }
         if let Some(expected) = direct_target {
             if !matches!(&proposal.verb, Verb::ReplaceField { target, .. } if target == expected) {
@@ -780,6 +812,11 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 let doing = who.map_or("Clicking that".into(), |l| format!("Clicking “{l}”"));
                 (doing, ask, None)
             }
+            Verb::ClickAt { .. } => ("Clicking there".into(), "Click here?".into(), None),
+            Verb::ScrollAt { direction, .. } => {
+                let way = if *direction == Direction::Down { "down" } else { "up" };
+                (format!("Scrolling {way} there"), format!("Scroll {way} here?"), None)
+            }
             Verb::Scroll { direction, target, .. } => {
                 let way = if *direction == Direction::Down { "down" } else { "up" };
                 match label(&observation, target) {
@@ -807,6 +844,14 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 let preview = type_preview(literal);
                 (format!("Typing “{preview}”"), format!("Type “{preview}”?"), Some(literal.clone()))
             }
+            Verb::TypeTextAt { value, .. } => {
+                let literal = handles.get(value).filter(|v| type_text_literal_ok(v));
+                let Some(literal) = literal else {
+                    return run.end(gen, "steer", "bad_literal", "That text can't be typed — keep it to plain text under 4,000 characters");
+                };
+                let preview = type_preview(literal);
+                (format!("Typing “{preview}” there"), format!("Type “{preview}” there?"), Some(literal.clone()))
+            }
             Verb::PressKey { keys } => {
                 let label = key_label(keys);
                 (format!("Pressing {label}"), format!("Press {label}?"), None)
@@ -818,7 +863,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let target: Option<&String> = match &proposal.verb {
             Verb::Click { target } | Verb::Scroll { target, .. } | Verb::ReplaceField { target, .. } => Some(target),
             Verb::TypeText { target, .. } => target.as_ref(),
-            Verb::PressKey { .. } => None,
+            // A pixel has no listed element: the helper checks the spot itself.
+            Verb::PressKey { .. } | Verb::ClickAt { .. } | Verb::ScrollAt { .. } | Verb::TypeTextAt { .. } => None,
             _ => return None,
         };
         let supervised = (run.deps.caps)().supervised && level == Level::Supervised;
@@ -846,9 +892,18 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             return None;
         }
 
+        let at_act = at_of(&proposal.verb).is_some();
         let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref()).await?;
         acted = true;
         match receipt.status {
+            // The helper re-checked the pixels at the spot right before pressing and they had
+            // changed (a page loaded, a list moved): nothing was done. Look again and re-plan.
+            ReceiptStatus::Stale if at_act && receipt.detail == "content_changed" && replans < 2 => {
+                replans += 1;
+                run.deps.activity.log("notice", json!({"code":"content_changed","replan":replans}));
+                last_receipt = Some(receipt);
+                continue;
+            }
             // A single-field command is complete. Don't send the edited field
             // back to the provider or let it propose a follow-up submit.
             ReceiptStatus::Verified if field.is_some() && receipt.effects == 1 => {
@@ -930,7 +985,7 @@ async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str) -> O
     };
     let allowed = || {
         let caps = (run.deps.caps)();
-        caps.decide && caps.supervised && matches!((run.deps.profile)(profile.as_deref()), Some((_, Level::Supervised)))
+        caps.decide && caps.supervised && matches!((run.deps.profile)(profile.as_deref()), Some((_, Level::Supervised, _)))
     };
     if !allowed() {
         let text = if verb == "launch" { "Opening an app needs supervised access" } else { "Opening a website needs supervised access" };
@@ -1473,7 +1528,6 @@ mod tests {
             decide: true,
             supervised: false,
             autopilot: false,
-            venice_screenshots: false,
             voice_local: true,
             voice_cloud: false,
         };

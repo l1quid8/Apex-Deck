@@ -42,6 +42,8 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   var windowChecks = 0, refChecks = 0
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { windowChecks += 1; if let revalidateError { throw revalidateError } }
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws { refChecks += 1; self.exempt = exempt; if let revalidateError { throw revalidateError } }
+  var atChecks = [[Int]]()
+  func revalidateAt(view: UInt64, at: [Int], exempt: [CGRect]) throws { atChecks.append(at); if let revalidateError { throw revalidateError } }
   func abortDial() { aborts += 1 }
   func close() { closes += 1 }
   func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
@@ -486,6 +488,41 @@ final class LiveSessionTests: XCTestCase {
     let r = act(click)
     XCTAssertEqual(r["status"] as? String, "stale"); XCTAssertEqual(r["effects"] as? Int, 0)
     XCTAssertTrue(backend.delivered.isEmpty); XCTAssertFalse(live.isFenceOpen)
+  }
+
+  // MARK: click anywhere: acts on a screenshot pixel
+  func testPixelActsAreRevalidatedByPixelAndDeliveredWithIt() {
+    ready()
+    let r = act(["verb": "click", "view": 1, "at": [40, 50]])
+    XCTAssertEqual(r["status"] as? String, "verified")
+    XCTAssertEqual(backend.atChecks, [[40, 50]]); XCTAssertEqual(backend.refChecks, 0); XCTAssertEqual(backend.windowChecks, 0)
+    XCTAssertEqual(backend.delivered, [.clickAt(at: [40, 50])])
+  }
+
+  func testPixelScrollAndTypeTextCarryTheirPixel() {
+    ready()
+    XCTAssertEqual(act(["verb": "scroll", "view": 1, "at": [3, 4], "direction": "down", "steps": 2])["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered, [.scrollAt(at: [3, 4], direction: "down", steps: 2)])
+  }
+
+  func testChangedPixelsAreStaleWithTheReasonAndZeroEffects() {
+    ready(); backend.revalidateError = Refusal("content_changed")
+    let r = act(["verb": "click", "view": 1, "at": [40, 50]])
+    XCTAssertEqual(r["status"] as? String, "stale"); XCTAssertEqual(r["detail"] as? String, "content_changed")
+    XCTAssertEqual(r["effects"] as? Int, 0); XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testAnyOtherPixelRefusalIsRefusedWithItsCode() {
+    ready(); backend.revalidateError = Refusal("window_covered")
+    let r = act(["verb": "click", "view": 1, "at": [40, 50]])
+    XCTAssertEqual(r["status"] as? String, "refused"); XCTAssertEqual(r["detail"] as? String, "window_covered")
+    XCTAssertEqual(r["effects"] as? Int, 0); XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testRefActsKeepTheOldStaleReceipt() {
+    ready(); backend.revalidateError = Refusal("content_changed")
+    let r = act(click)
+    XCTAssertEqual(r["status"] as? String, "stale"); XCTAssertEqual(r["detail"] as? String, "revalidate_failed")
   }
 
   func testEveryBindingFieldIsRechecked() {

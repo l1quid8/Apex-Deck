@@ -4,12 +4,17 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub(crate) struct Capabilities { pub decide: bool, pub supervised: bool, pub autopilot: bool, pub venice_screenshots: bool, pub voice_local: bool, pub voice_cloud: bool }
+pub(crate) struct Capabilities { pub decide: bool, pub supervised: bool, pub autopilot: bool, pub voice_local: bool, pub voice_cloud: bool }
 
 // deny_unknown_fields: a document with extra keys is malformed ⇒ all false.
 #[derive(Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-struct Doc { decide: bool, supervised: bool, #[serde(default)] autopilot: bool, #[serde(default)] venice_screenshots: Option<[u32; 3]>, voice_local: bool, voice_cloud: bool }
+struct Doc { decide: bool, supervised: bool, #[serde(default)] autopilot: bool, 
+    // The retired Venice-only screenshot switch. Still read (and ignored) so an older file is not
+    // "malformed"; never written back.
+    #[allow(dead_code)]
+    #[serde(default, skip_serializing)] venice_screenshots: Option<serde_json::Value>,
+    voice_local: bool, voice_cloud: bool }
 
 fn path(data: &Path) -> PathBuf { data.join("driver-capabilities.json") }
 
@@ -31,7 +36,6 @@ pub(crate) fn current(data: &Path) -> Capabilities {
         decide: doc.decide,
         supervised: doc.decide && doc.supervised,
         autopilot: doc.decide && doc.supervised && doc.autopilot,
-        venice_screenshots: doc.decide && doc.venice_screenshots == Some(super::screenshots::VERSION),
         voice_local: doc.voice_local,
         voice_cloud: doc.voice_cloud,
     }
@@ -44,7 +48,7 @@ pub(crate) fn set(data: &Path, name: &str, on: bool) -> bool {
         "decide" => {
             doc.decide = on;
             // Turning decisions off must also drop the stronger level.
-            if !on { doc.venice_screenshots = None; doc.supervised = false; doc.autopilot = false; }
+            if !on { doc.supervised = false; doc.autopilot = false; }
         }
         // Supervised needs decide; refuse rather than store a dead flag.
         "supervised" if on && !doc.decide => return false,
@@ -52,9 +56,6 @@ pub(crate) fn set(data: &Path, name: &str, on: bool) -> bool {
         // Autopilot needs supervised (and so decide).
         "autopilot" if on && !(doc.decide && doc.supervised) => return false,
         "autopilot" => doc.autopilot = on,
-        super::screenshots::FLAG if !on || doc.decide => {
-            doc.venice_screenshots = on.then_some(super::screenshots::VERSION);
-        }
         "voice_local" => doc.voice_local = on,
         "voice_cloud" => doc.voice_cloud = on,
         _ => return false,
@@ -76,28 +77,21 @@ mod tests {
 
     fn on(c: Capabilities) -> [bool; 4] { [c.decide, c.supervised, c.voice_local, c.voice_cloud] }
 
+    /// The old Venice-only switch is gone: a file that still carries it reads as before (not
+    /// malformed), the key grants nothing, and it is dropped on the next write.
     #[test]
-    fn screenshot_grant_requires_decisions_and_is_never_inherited() {
+    fn the_retired_screenshot_switch_is_ignored_and_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path();
-        let flag = super::super::screenshots::FLAG;
-        assert!(!set(data, flag, true));
-        assert!(set(data, "decide", true));
-        assert!(set(data, "supervised", true));
-        assert!(set(data, "autopilot", true));
-        assert!(!current(data).venice_screenshots);
-        assert!(set(data, flag, true));
-        assert!(current(data).venice_screenshots);
-        assert!(set(data, "decide", false));
-        assert!(set(data, "decide", true));
-        assert!(!current(data).venice_screenshots);
-        assert!(set(data, flag, true));
-        let mut doc = read(data).unwrap();
-        doc.venice_screenshots = Some([0,0,0]);
-        assert!(write(data, &doc));
-        assert!(!current(data).venice_screenshots);
-        assert!(clear_all(data));
-        assert_eq!(current(data), Capabilities::default());
+        crate::authority_file::write(&path(data),
+            br#"{"decide":true,"supervised":true,"autopilot":false,"venice_screenshots":[1,6,3],"voice_local":false,"voice_cloud":false}"#).unwrap();
+        let c = current(data);
+        assert!(c.decide && c.supervised);
+        assert!(!set(data, "venice_screenshots", true), "no such capability any more");
+        assert!(set(data, "voice_cloud", true));
+        let text = String::from_utf8(crate::authority_file::read(&path(data)).unwrap()).unwrap();
+        assert!(!text.contains("venice_screenshots"), "{text}");
+        assert!(current(data).voice_cloud);
     }
 
     #[test]

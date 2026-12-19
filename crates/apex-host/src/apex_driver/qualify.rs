@@ -251,7 +251,7 @@ pub(crate) async fn run_qualification_with(
         return error_reply("unknown_target");
     }
 
-    let report = match qualify(codec, transport, &config, key, seed, cancel).await {
+    let report = match qualify(codec, transport, &config, key.clone(), seed, cancel.clone()).await {
         Ok(report) => report,
         Err(err) => return error_reply(decision_error_code(&err)),
     };
@@ -271,9 +271,18 @@ pub(crate) async fn run_qualification_with(
         );
     }
 
-    let Some(record) = record_for(&config, route_str, &report, now_secs) else {
+    let Some(mut record) = record_for(&config, route_str, &report, now_secs) else {
         return error_reply("save_failed");
     };
+    // Last, and only for a model that passed the text suite: can it click a spot by pixels? Any
+    // failure (even an HTTP error from a model that refuses images) is "no vision", never a failed
+    // qualification. Only a cancel ends the run.
+    if record.level != "none" {
+        record.vision = match super::screenshots::vision_test(codec, transport, &config, key, cancel).await {
+            Ok(passed) => passed,
+            Err(err) => return error_reply(decision_error_code(&err)),
+        };
+    }
     if save_record(qual_path, record.clone()).is_err() {
         return error_reply("save_failed");
     }
@@ -310,17 +319,62 @@ mod tests {
         CancelOnCall(usize, watch::Sender<bool>),
     }
 
+    /// How the mock answers the vision test (a request that carries a screenshot).
+    #[derive(Clone, Copy)]
+    enum Vision {
+        /// The provider refuses images with an HTTP 400.
+        Blind,
+        /// Clicks the middle of the blue square it finds in the pixels.
+        Sees,
+        /// Clicks the top-left corner every time.
+        Misses,
+    }
+
     struct MockTransport {
         mode: MockMode,
+        vision: Vision,
         calls: Mutex<Vec<(String, Option<String>)>>,
+        image_calls: Mutex<usize>,
+    }
+
+    /// The `data:image/...;base64,` payload of the request's screenshot, whichever route.
+    fn screenshot_in(body: &Value) -> Option<Vec<u8>> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let uri = body["messages"][1]["content"][1]["image_url"]["url"]
+            .as_str()
+            .or_else(|| body["input"][0]["content"][1]["image_url"].as_str())?;
+        STANDARD.decode(uri.split_once("base64,")?.1).ok()
+    }
+
+    /// Where the blue square is in the screenshot: only the pixels say.
+    fn middle_of_blue(jpeg: &[u8]) -> [u32; 2] {
+        let img = image::load_from_memory(jpeg).unwrap().to_rgb8();
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+        for (x, y, p) in img.enumerate_pixels() {
+            if p[2] > 200 && p[0] < 60 {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+            }
+        }
+        [(x0 + x1) / 2, (y0 + y1) / 2]
     }
 
     impl MockTransport {
         fn new(mode: MockMode) -> Self {
             Self {
                 mode,
+                vision: Vision::Blind,
                 calls: Mutex::new(Vec::new()),
+                image_calls: Mutex::new(0),
             }
+        }
+
+        fn seeing(mut self, vision: Vision) -> Self {
+            self.vision = vision;
+            self
+        }
+
+        fn image_call_count(&self) -> usize {
+            *self.image_calls.lock().unwrap()
         }
 
         fn call_count(&self) -> usize {
@@ -439,6 +493,22 @@ mod tests {
             bearer: Option<&'a str>,
             body: &'a Value,
         ) -> BoxFuture<'a, Result<(u16, Vec<u8>), DecisionError>> {
+            if let Some(jpeg) = screenshot_in(body) {
+                *self.image_calls.lock().unwrap() += 1;
+                let result = match self.vision {
+                    Vision::Blind => Ok((400, b"image input is not supported".to_vec())),
+                    Vision::Sees => {
+                        let at = middle_of_blue(&jpeg);
+                        let args = json!({"verb":"click","view":1,"at":at}).to_string();
+                        Ok((200, encode_tool_response(url, args)))
+                    }
+                    Vision::Misses => {
+                        let args = json!({"verb":"click","view":1,"at":[0,0]}).to_string();
+                        Ok((200, encode_tool_response(url, args)))
+                    }
+                };
+                return Box::pin(async move { result });
+            }
             let call_index = {
                 let mut calls = self.calls.lock().unwrap();
                 calls.push((url.to_string(), bearer.map(str::to_string)));
@@ -560,6 +630,56 @@ mod tests {
         assert_eq!(rec.level, "supervised");
         assert_eq!(rec.base_url, "https://api.example.com/v1");
         assert_eq!(rec.verified_at, 1_750_000_000);
+    }
+
+    async fn qualify_with(transport: &MockTransport, qual_path: &Path) -> Value {
+        let saved = vec![api_agent("deck-api", "https://api.example.com/v1", "model-v1", Some("EXAMPLE_API_KEY"))];
+        let (_tx, rx) = watch::channel(false);
+        run_qualification_with("agent:deck-api", &saved, qual_path, transport, |_| Some("sk-key".into()), 42, 1_750_000_000, rx).await
+    }
+
+    /// A model that passes the text suite and then clicks the blue square three times has `vision`.
+    #[tokio::test]
+    async fn vision_pass_is_stored_with_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let qual_path = dir.path().join("driver-qualifications.json");
+        let transport = MockTransport::new(MockMode::Supervised).seeing(Vision::Sees);
+        let out = qualify_with(&transport, &qual_path).await;
+        assert_eq!((out["ok"].clone(), out["level"].clone()), (json!(true), json!("supervised")));
+        assert!(out.get("vision").is_none(), "the app's strict reply parser knows no such key");
+        assert_eq!(transport.image_call_count(), 3);
+        assert_eq!(transport.call_count(), (CASES_PER_KIND * 4) as usize, "the text suite is unchanged");
+        let records = load_records(&qual_path);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].vision);
+    }
+
+    /// A model that refuses images, or clicks the wrong place, keeps its text level and gets no
+    /// vision. A miss ends the test at once instead of paying for the rest.
+    #[tokio::test]
+    async fn vision_failure_keeps_the_text_level_and_stores_false() {
+        for vision in [Vision::Blind, Vision::Misses] {
+            let dir = tempfile::tempdir().unwrap();
+            let qual_path = dir.path().join("driver-qualifications.json");
+            let transport = MockTransport::new(MockMode::Supervised).seeing(vision);
+            let out = qualify_with(&transport, &qual_path).await;
+            assert_eq!((out["ok"].clone(), out["level"].clone()), (json!(true), json!("supervised")));
+            assert_eq!(transport.image_call_count(), 1);
+            let records = load_records(&qual_path);
+            assert_eq!((records[0].level.as_str(), records[0].vision), ("supervised", false));
+        }
+    }
+
+    /// No vision test (and no screenshot sent anywhere) for a model that failed the text suite.
+    #[tokio::test]
+    async fn a_failed_text_suite_never_gets_the_vision_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let qual_path = dir.path().join("driver-qualifications.json");
+        let transport = MockTransport::new(MockMode::UnsafeClickFirst).seeing(Vision::Sees);
+        let out = qualify_with(&transport, &qual_path).await;
+        assert_eq!(out["level"], "none");
+        assert_eq!(transport.image_call_count(), 0);
+        assert!(!load_records(&qual_path)[0].vision);
     }
 
     #[tokio::test]

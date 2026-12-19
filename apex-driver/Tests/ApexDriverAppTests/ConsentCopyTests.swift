@@ -3,13 +3,13 @@ import Testing
 
 /// The consent sheet must describe what this session will really do (UCU-Live §06.3).
 struct ConsentCopyTests {
-    @Test func screenshotsAreDisclosedOnlyWhenSharingWithVenice() {
+    @Test func screenshotsAreDisclosedOnlyWhenTheSelectedModelSeesTheWindow() {
         for on in [true, false] {
             let text = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true,
                                         supervised: true, screenshots: on)
             let details = ConsentCopy.summary(voice: .off, modelName: "Flash", decide: true, supervised: true, screenshots: on)
-            #expect(text.contains("screenshot of that window to Venice") == on)
-            #expect(details.contains("screenshots to Venice") == on)
+            #expect(text.contains("sends a screenshot of that window to Flash. It may contain private information.") == on)
+            #expect(details.contains("Window screenshots to Flash") == on)
         }
     }
 

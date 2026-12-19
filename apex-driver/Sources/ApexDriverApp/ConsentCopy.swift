@@ -17,7 +17,7 @@ enum ConsentCopy {
         }
         if decide, let modelName, !modelName.isEmpty {
             lines.append("The words in the window you are using, and what you ask, are sent to \(modelName) to decide each step.")
-            if screenshots { lines.append("Each step also sends a screenshot of that window to Venice. It may contain private information.") }
+            if screenshots { lines.append("Each step also sends a screenshot of that window to \(modelName). It may contain private information.") }
         } else {
             lines.append("No model is used, and no window text leaves this Mac.")
         }
@@ -36,7 +36,7 @@ enum ConsentCopy {
         case .cloud: mic = "Microphone to the cloud"
         }
         let model = decide && modelName?.isEmpty == false
-            ? (screenshots ? "Window screenshots to Venice" : "Model decides") : "No model"
+            ? (screenshots ? "Window screenshots to \(modelName ?? "the model")" : "Model decides") : "No model"
         return [mic, model, decide && supervised ? "Clicks need ⌘↵" : "Points only"].joined(separator: " · ")
     }
 }

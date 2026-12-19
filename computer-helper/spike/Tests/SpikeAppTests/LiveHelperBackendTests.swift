@@ -26,6 +26,79 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertFalse(scan.safe)
   }
 
+  func testCaptureSizeRoundsSoItNeverFallsShortOfTheGeometry() throws {
+    var checked = 0
+    for w in stride(from: 301.0, through: 977.0, by: 23.7) {
+      for h in stride(from: 211.0, through: 903.0, by: 29.1) {
+        for scale in [1.0, 2.0, 1280.0 / max(w, h), 0.64] {
+          let size = LiveCapture.pixelSize(CGSize(width: w, height: h), scale: scale)
+          XCTAssertEqual(size.width, Int((w * scale).rounded()))
+          XCTAssertEqual(size.height, Int((h * scale).rounded()))
+          let s = min(Double(size.width) / w, Double(size.height) / h)
+          XCTAssertNoThrow(try LiveGeometry(windowFrame: CGRect(x: 0, y: 0, width: w, height: h), scale: s,
+            imageSize: IntSize(size.width, size.height), generation: 1), "\(w)x\(h)@\(scale)")
+          checked += 1
+        }
+      }
+    }
+    XCTAssertGreaterThan(checked, 800)
+    XCTAssertEqual(LiveCapture.pixelSize(CGSize(width: 0.2, height: 0.2), scale: 1).width, 1)
+  }
+
+  /// The crop is cut here from a whole-window capture, so it can't depend on what space `sourceRect` uses.
+  func testCropCutsTheWindowSpotOutOfTheWholeCapture() throws {
+    // A 2x capture of a 100 x 60 pt content: each pixel's red channel is its x, green its y.
+    let w = 200, h = 120
+    var bytes = [UInt8](repeating: 255, count: w * h * 4)
+    for y in 0..<h { for x in 0..<w { let i = (y * w + x) * 4; bytes[i] = UInt8(x); bytes[i + 1] = UInt8(y) } }
+    let provider = CGDataProvider(data: Data(bytes) as CFData)!
+    let image = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+      provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+    let cut = try XCTUnwrap(LiveCapture.crop(image, rect: CGRect(x: 10, y: 20, width: 16, height: 8), scale: 2))
+    XCTAssertEqual(cut.width, 32); XCTAssertEqual(cut.height, 16)
+    let data = try XCTUnwrap(cut.dataProvider?.data) as Data
+    XCTAssertEqual(data[0], 20); XCTAssertEqual(data[1], 40)   // top-left of the cut is (20, 40) in pixels
+    // The whole window fits exactly; a cut past the edge (the window grew) is refused, one rounding pixel is not.
+    XCTAssertNotNil(LiveCapture.crop(image, rect: CGRect(x: 0, y: 0, width: 100, height: 60), scale: 2))
+    XCTAssertNotNil(LiveCapture.crop(image, rect: CGRect(x: 0.4, y: 0, width: 100, height: 60), scale: 2))
+    XCTAssertNil(LiveCapture.crop(image, rect: CGRect(x: 10, y: 0, width: 100, height: 60), scale: 2))
+  }
+
+  func testAPixelActDeliversTheSyntheticEntryNeverATableLookup() throws {
+    let handle = AXUIElementCreateSystemWide()
+    let entry = LiveEntry(handle: handle, role: "AXGroup", frame: CGRect(x: 0, y: 0, width: 50, height: 50), signature: "s",
+      recognized: LiveRecognized(point: CGPoint(x: 7, y: 8), box: .zero, text: "", backingRole: "AXGroup", backingFrame: .zero,
+        backingSignature: "s"))
+    let ref = LiveClickAt.pseudoRef([30, 40])
+    let resolved: (view: UInt64, ref: String, point: CGPoint, entry: LiveEntry<AXUIElement>?)? = (4, ref, CGPoint(x: 7, y: 8), entry)
+    let none: (String) throws -> LiveEntry<AXUIElement> = { _ in XCTFail("table lookup"); throw Refusal("unknown_ref") }
+    for act in [LiveAct.clickAt(at: [30, 40]), .scrollAt(at: [30, 40], direction: "down", steps: 1), .typeTextAt(at: [30, 40], text: "x")] {
+      let spot = try LiveHelperBackend.spot(for: act, view: 4, resolved: resolved, lookup: none)
+      XCTAssertEqual(spot.point, CGPoint(x: 7, y: 8)); XCTAssertNotNil(spot.entry?.recognized)
+    }
+    // Another pixel, another view, nothing resolved, or a ref act answered by a pixel entry: stale.
+    for (act, view, r) in [(LiveAct.clickAt(at: [31, 40]), UInt64(4), resolved), (.clickAt(at: [30, 40]), 5, resolved),
+      (.clickAt(at: [30, 40]), 4, nil), (.click(ref: "e1"), 4, resolved)] {
+      XCTAssertThrowsError(try LiveHelperBackend.spot(for: act, view: view, resolved: r, lookup: none)) {
+        XCTAssertEqual(($0 as? LiveNotDelivered)?.code, "stale")
+      }
+    }
+    // Keyboard acts name nothing and refuse a leftover resolution.
+    XCTAssertNil(try LiveHelperBackend.spot(for: .pressKey(keys: "cmd+t"), view: 4, resolved: nil, lookup: none).entry)
+    XCTAssertThrowsError(try LiveHelperBackend.spot(for: .pressKey(keys: "cmd+t"), view: 4, resolved: resolved, lookup: none))
+  }
+
+  /// typeTextAt clicks first and types only when focus went into an editable field that holds the click.
+  func testTypeTextAtRefusesWhenTheClickDidNotLandInAnEditableField() {
+    let spot = CGPoint(x: 100, y: 100), field = CGRect(x: 80, y: 90, width: 120, height: 24)
+    XCTAssertTrue(LiveHelperBackend.clickedInto(spot, focused: field, editable: true, inWindow: true))
+    XCTAssertFalse(LiveHelperBackend.clickedInto(spot, focused: field, editable: false, inWindow: true))           // a button kept focus
+    XCTAssertFalse(LiveHelperBackend.clickedInto(spot, focused: field, editable: true, inWindow: false))           // another window
+    XCTAssertFalse(LiveHelperBackend.clickedInto(CGPoint(x: 400, y: 100), focused: field, editable: true, inWindow: true))  // the address bar kept focus
+    XCTAssertFalse(LiveHelperBackend.clickedInto(spot, focused: nil, editable: true, inWindow: true))
+  }
+
   func testOnlyAnApprovedReadCanProjectBoundWindowPixels() throws {
     let context = try XCTUnwrap(CGContext(data: nil, width: 120, height: 80, bitsPerComponent: 8,
       bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))

@@ -123,7 +123,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private var lastTitle = ""
   private var lastElementCount = -1
   /// Set by `revalidate`, used by `deliver` for the same ref in the same view.
-  private var resolved: (view: UInt64, ref: String, point: CGPoint)?
+  private var resolved: (view: UInt64, ref: String, point: CGPoint, entry: LiveEntry<AXUIElement>?)?
+  /// The screenshot the model was shown for `view`, kept so a click on one of its pixels can be re-checked against
+  /// the screen. Only set when the image was actually published; cleared by the next observe and `releaseTarget`.
+  private var frozen: (view: UInt64, sample: FrozenSample)?
   private let dials = DialSlot()
   /// UCU's switch for Electron apps and Chromium browsers (Deck, Slack, VS Code, Brave...): their page
   /// is invisible to accessibility until it is on. Shared with UCU so the two never fight over an app.
@@ -199,7 +202,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     capture?.stop(); capture = nil; captureStarted = false
     if let listener { activity?.remove(listener); self.listener = nil }
     latch.stop()
-    target = nil; resolved = nil; lastElementCount = -1
+    target = nil; resolved = nil; frozen = nil; lastElementCount = -1
     table = ViewTable<AXUIElement>()
   }
 
@@ -268,6 +271,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     #if APEX_DRIVER_PRACTICE
     try PracticeHelper.check(t)
     #endif
+    self.frozen = nil
     let wantImage = detail == "ax+safe-image-v1"
     let state = windowState(t.windowID)
     let live = !t.app.isTerminated && windowNumber(t.window) == t.windowID && rect(t.window) != nil
@@ -316,7 +320,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             }
           }
         }
-      } else if Self.readsText && captureStarted {
+      }
+      // Words come off the stream frame whenever no image was published (a plain step, or an image withheld as unsafe).
+      if frozen == nil, withheld != .occluded, Self.readsText && captureStarted {
         capture.noteWindow(frame: state.bounds ?? frame, visible: state.onScreen && !BackgroundSupport.isMinimized(t.window))
         if let shot = capture.freezeWithPixels() {
           // Coherence: AX before capture, the frozen sample, and an AX re-read after it.
@@ -337,6 +343,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let observation = try projector.project(view: view, scene: scene, app: appName, title: LiveText.clean(t.title), read: read,
       frozen: frozen, wantImage: wantImage, withheld: withheld, table: &table)
     resolved = nil
+    if let frozen, observation.image != nil { self.frozen = (view, frozen) }
     guard let data = try? JSONEncoder().encode(observation),
       let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw Refusal("capture_unavailable") }
     return object
@@ -382,13 +389,20 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// neither protected nor secure.
   private func backing(_ line: LiveTextLine, root: AXUIElement, window: AXUIElement)
     -> (element: AXUIElement, role: String, frame: CGRect, signature: String)? {
-    let centre = CGPoint(x: line.box.midX, y: line.box.midY)
+    try? elementUnder(CGPoint(x: line.box.midX, y: line.box.midY), root: root, window: window)
+  }
+
+  /// Pid-rooted hit test (the root is the app, so our own cursor overlay can never be what is found). The element
+  /// must belong to `window`, hold the point, and be neither protected nor secure. Fails closed on an AX timeout.
+  private func elementUnder(_ point: CGPoint, root: AXUIElement, window: AXUIElement) throws
+    -> (element: AXUIElement, role: String, frame: CGRect, signature: String) {
     var found: AXUIElement?
     AXUIElementSetMessagingTimeout(root, 0.1)
-    guard AXUIElementCopyElementAtPosition(root, Float(centre.x), Float(centre.y), &found) == .success, let e = found,
-      let frame = rect(e), frame.insetBy(dx: -1, dy: -1).contains(centre) else { return nil }
+    guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &found) == .success, let e = found,
+      let frame = rect(e), frame.insetBy(dx: -1, dy: -1).contains(point) else { throw Refusal("hit_test_failed") }
     let live = Self.liveRead(e)
-    guard !Policy.protectedRole(live.rawRole, live.subrole), !live.secure, belongs(e, to: window) else { return nil }
+    try LiveClickAt.admit(LiveClickAt.Hit(inBoundWindow: belongs(e, to: window), role: live.rawRole, subrole: live.subrole,
+      secure: live.secure))
     return (e, live.role, frame, live.signature)
   }
 
@@ -462,7 +476,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       // Hit-test: the point we would click must still land on this element, not on something over it.
       guard hit(ok.point, is: entry.handle, pid: t.app.processIdentifier) else { throw Refusal("occluded") }
       if let rec = entry.recognized { try recheck(rec, windowFrame: windowFrame) }
-      resolved = (view, ref, ok.point)
+      resolved = (view, ref, ok.point, nil)
     }
   }
 
@@ -472,6 +486,50 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     else { throw Refusal("target_gone") }
     guard Self.near(windowFrame, observedWindowFrame) else { throw Refusal("moved") }
     resolved = nil
+  }
+
+  /// A click, scroll or type_text on a pixel of the screenshot the model was shown (docs/apexdriver/click-anywhere.md).
+  /// Refuses unless the window is alive and unmoved, `view` is the last one observed with a published screenshot,
+  /// the pixel maps inside the window and clear of the Island, the element under it is the bound window's and not
+  /// protected, and the pixels around it still match that screenshot. On success `resolved` holds a synthetic entry
+  /// backed by that element, with the spot as `recognized`, so `deliver` runs the same paths as a word on the frame.
+  func revalidateAt(view: UInt64, at: [Int], exempt: [CGRect]) throws {
+    resolved = nil
+    guard let t = target, !t.app.isTerminated, windowNumber(t.window) == t.windowID, let windowFrame = rect(t.window)
+    else { throw Refusal("target_gone") }
+    guard Self.near(windowFrame, observedWindowFrame) else { throw Refusal("moved") }
+    guard let shot = frozen else { throw Refusal("no_screenshot") }
+    guard shot.view == view, table.view == view, let geometry = table.geometry else { throw Refusal("stale") }
+    let point = try LiveClickAt.map(at, geometry: geometry, view: view, window: windowFrame, exempt: exempt)
+    let hit = try elementUnder(point, root: AXUIElementCreateApplication(t.app.processIdentifier), window: t.window)
+    guard #available(macOS 14.0, *), let capture else { throw Refusal("capture_unavailable") }
+    try LiveClickAt.recheck(frozen: shot.sample.image, geometry: geometry, point: point, view: view,
+      capture: { global in
+        capture.captureRegion(global.offsetBy(dx: -geometry.windowFrame.minX, dy: -geometry.windowFrame.minY),
+          windowSize: geometry.windowFrame.size, timeout: 0.5)
+      },
+      pause: { Thread.sleep(forTimeInterval: $0) })
+    let spot = LiveRecognized(point: point, box: CGRect(x: point.x - 1, y: point.y - 1, width: 2, height: 2), text: "",
+      backingRole: hit.role, backingFrame: hit.frame, backingSignature: hit.signature)
+    let entry = LiveEntry(handle: hit.element, role: hit.role, frame: hit.frame, signature: hit.signature, recognized: spot)
+    resolved = (view, LiveClickAt.pseudoRef(at), point, entry)
+  }
+
+  /// What `deliver` acts on: the table's entry for a ref, the synthetic entry `revalidateAt` stored for a pixel
+  /// (never a table lookup), nothing for a keyboard act. A mismatch with what was just revalidated is `stale`.
+  static func spot(for act: LiveAct, view: UInt64, resolved: (view: UInt64, ref: String, point: CGPoint, entry: LiveEntry<AXUIElement>?)?,
+    lookup: (String) throws -> LiveEntry<AXUIElement>) throws -> (entry: LiveEntry<AXUIElement>?, point: CGPoint) {
+    if let ref = act.ref {
+      guard let r = resolved, r.view == view, r.ref == ref else { throw LiveNotDelivered(code: "stale") }
+      return (try lookup(ref), r.point)
+    }
+    if let at = act.at {
+      guard let r = resolved, r.view == view, r.ref == LiveClickAt.pseudoRef(at), let entry = r.entry
+      else { throw LiveNotDelivered(code: "stale") }
+      return (entry, r.point)
+    }
+    guard resolved == nil else { throw LiveNotDelivered(code: "stale") }
+    return (nil, .zero)
   }
 
   // MARK: deliver
@@ -497,15 +555,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     guard let t = target else { throw LiveNotDelivered(code: "stale") }
     // Keyboard acts may name no element; everything else (and a targeted type_text) needs the
     // ref `revalidate` just resolved, in this view.
-    var entry: LiveEntry<AXUIElement>?
-    var point = CGPoint.zero
-    if let ref = act.ref {
-      guard let r = resolved, r.view == view, r.ref == ref else { throw LiveNotDelivered(code: "stale") }
-      entry = try table.resolve(ref: ref, view: view)
-      point = r.point
-    } else if resolved != nil {
-      throw LiveNotDelivered(code: "stale")
-    }
+    let (entry, point) = try Self.spot(for: act, view: view, resolved: resolved) { try self.table.resolve(ref: $0, view: view) }
+    // A screenshot pixel: window z-order must hand the point to the bound window before every press.
+    let pixel: CGPoint? = act.at == nil ? nil : point
     #if APEX_DRIVER_PRACTICE
     try PracticeHelper.check(t)
     guard t.app.isActive else { throw LiveNotDelivered(code: "target_changed") }
@@ -536,6 +588,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
       sent = true
     }
+    // `goingOut` for a click or wheel event: on a screenshot pixel the first window at the point (past our cursor
+    // overlay) must also be the bound window. Refusing here, before `sent`, posts nothing.
+    func goingPress(_ mode: DeliveryMode) throws {
+      guard let pixel else { return try goingOut(mode) }
+      try Self.lastCheck(mode, stillOpen: stillOpen,
+        targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
+      do { try Input.requireTopWindow(at: pixel, windowID: t.windowID) } catch { throw LiveNotDelivered(code: Self.shortCode(error)) }
+      sent = true
+    }
     do {
       let (before, after, _) = try ActionCheck.run(targetPID: t.app.processIdentifier, background: false,
         validate: {
@@ -560,6 +621,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             keyTarget = try self.prepareTyping(entry: ref == nil ? nil : entry, point: point, window: t, input: input, id: id,
               mode: delivery, goingOut: { try goingOut(delivery) })
           }
+          if case .typeTextAt = act {
+            keyTarget = try self.prepareTyping(entry: entry, point: point, window: t, input: input, id: id,
+              mode: delivery, goingOut: { try goingPress(delivery) })
+          }
         },
         observe: { self.thumbnailView(t, id: id) },
         act: {
@@ -571,17 +636,17 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           guard t.app.isActive else { throw LiveNotDelivered(code: "target_changed") }
           #endif
           switch act {
-          case .click:
+          case .click, .clickAt:
             do {
               try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: delivery,
-                beforePost: { try goingOut(delivery) })
+                beforePost: { try goingPress(delivery) })
             } catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
               throw LiveNotDelivered(code: Self.shortCode(e))
             }
-          case .scroll(_, let direction, let steps):
+          case .scroll(_, let direction, let steps), .scrollAt(_, let direction, let steps):
             do {
               try input.scroll(at: point, direction: direction, amount: steps, target: t, id: id, mode: delivery,
-                beforePost: { try goingOut(delivery) })
+                beforePost: { try goingPress(delivery) })
             } catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
               throw LiveNotDelivered(code: Self.shortCode(e))
             }
@@ -589,7 +654,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             guard let entry else { throw LiveNotDelivered(code: "stale") }
             try self.replace(text, field: entry.handle, window: t, id: id, input: input, guardOpen: guardOpen,
               goingOut: { try goingOut(delivery) })
-          case .typeText(_, let text):
+          case .typeText(_, let text), .typeTextAt(_, let text):
             try self.typeText(text, into: keyTarget, window: t, id: id, input: input, mode: delivery,
               stillOpen: stillOpen, goingOut: goingOut)
           case .pressKey(let keys):

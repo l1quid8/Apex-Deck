@@ -40,8 +40,8 @@ pub(crate) struct LiveSessionCoordinator {
     settings: PathBuf,
     data: PathBuf,
     deps: Deps,
-    // Revision invalidates a pending screenshot test on any settings change.
-    writer: std::sync::Mutex<u64>,
+    writer: std::sync::Mutex<()>,
+    // Cancels an in-flight model request when decisions or the driver are switched off.
     images: screenshots::Gate,
 }
 
@@ -131,7 +131,7 @@ impl LiveSessionCoordinator {
             enabled: watch::channel(enabled).0,
             slot: Mutex::new(()),
             qualify_lock: Mutex::new(()),
-            writer: std::sync::Mutex::new(0),
+            writer: std::sync::Mutex::new(()),
             images,
         })
     }
@@ -146,8 +146,7 @@ impl LiveSessionCoordinator {
     }
 
     fn change_inner(&self, setting: Setting, cut_off_ucu: impl FnOnce() -> bool) -> &'static str {
-        let mut revision = self.writer.lock().unwrap();
-        *revision += 1;
+        let _writer = self.writer.lock().unwrap();
         let enable = setting == Setting::Enable;
         if !enable {
             self.images.revoke();
@@ -184,27 +183,14 @@ impl LiveSessionCoordinator {
         }
     }
 
-    fn screenshot_profile_ready(&self) -> bool {
-        (self.deps.caps)().decide && (self.deps.profile)(Some(&screenshots::profile()))
-            .is_some_and(|(config, _)| screenshots::eligible(&config))
-    }
-
-    fn set_capability(&self, name: &str, on: bool, tested: Option<u64>) -> &'static str {
-        let mut revision = self.writer.lock().unwrap();
-        // Consent and the selected model are already pinned for a reserved
-        // session. Never upgrade that session from text to screenshots.
-        let _idle = if name == screenshots::FLAG && on {
-            let Ok(slot) = self.slot.try_lock() else { return "vision_failed" };
-            if tested != Some(*revision) || !self.screenshot_profile_ready() { return "vision_failed" }
-            Some(slot)
-        } else { None };
-        *revision += 1;
+    fn set_capability(&self, name: &str, on: bool) -> &'static str {
+        let _writer = self.writer.lock().unwrap();
         let result = if capabilities::set(&self.data, name, on) {
             if on { "enabled" } else { "disabled" }
         } else {
             "save_failed"
         };
-        if !on && matches!(name, "decide" | screenshots::FLAG) { self.images.revoke(); }
+        if !on && name == "decide" { self.images.revoke(); }
         self.deps.activity.log("capability_change", json!({"name":log_code(name),"on":on,"result":result}));
         result
     }
@@ -237,34 +223,7 @@ impl LiveSessionCoordinator {
             "capability" => {
                 let (name, on) = (request.name?, request.on?);
                 let this = self.clone();
-                // One explicit opt-in, one synthetic test. Never hold the settings
-                // lock during network I/O or revive a grant after emergency cutoff.
-                let tested = if name == screenshots::FLAG && on {
-                    let Ok(_guard) = self.qualify_lock.try_lock() else {
-                        return reply(&mut app, "vision_failed", None, None).await;
-                    };
-                    if self.slot.try_lock().is_err() {
-                        return reply(&mut app, "vision_failed", None, None).await;
-                    }
-                    let check = self.clone();
-                    let revision = tokio::task::spawn_blocking(move || {
-                        let revision = *check.writer.lock().unwrap();
-                        check.screenshot_profile_ready().then_some(revision)
-                    }).await.ok()?;
-                    let Some(revision) = revision else {
-                        return reply(&mut app, "vision_failed", None, None).await;
-                    };
-                    let transport = qualify::QualTransport::new();
-                    tokio::select! {
-                        biased;
-                        _ = app.fill_buf() => return None,
-                        passed = screenshots::probe(&transport) => if !passed {
-                            return reply(&mut app, "vision_failed", None, None).await;
-                        }
-                    }
-                    Some(revision)
-                } else { None };
-                let state = tokio::task::spawn_blocking(move || this.set_capability(&name, on, tested))
+                let state = tokio::task::spawn_blocking(move || this.set_capability(&name, on))
                     .await
                     .ok()?;
                 return reply(&mut app, state, None, None).await;
@@ -503,7 +462,7 @@ impl Drop for Closer {
 }
 
 fn caps_json(caps: &decision::Capabilities) -> Value {
-    json!({"decide":caps.decide,"supervised":caps.supervised,"autopilot":caps.autopilot,"venice_screenshots":caps.venice_screenshots,"voice_local":caps.voice_local,"voice_cloud":caps.voice_cloud})
+    json!({"decide":caps.decide,"supervised":caps.supervised,"autopilot":caps.autopilot,"voice_local":caps.voice_local,"voice_cloud":caps.voice_cloud})
 }
 
 /// Ask the helper to bind the app the person was in (`hint`, from Option+Space), once per goal and
@@ -688,9 +647,10 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                         let resolved = (deps.profile)(profile.as_deref());
                         activity.log("consent", json!({"voice":log_code(&voice),"caps":caps_json(&(deps.caps)()),
                             "profile_selected":profile.is_some(),"qualified":resolved.is_some(),
-                            "provider":resolved.as_ref().and_then(|(c, _)| c.key_name.as_deref().map(log_code)),
-                            "model":resolved.as_ref().map(|(c, _)| log_code(&c.model)),
-                            "level":resolved.as_ref().map_or("none", |(_, l)| if *l == decision::Level::Supervised { "supervised" } else { "preview" })}));
+                            "provider":resolved.as_ref().and_then(|(c, _, _)| c.key_name.as_deref().map(log_code)),
+                            "model":resolved.as_ref().map(|(c, _, _)| log_code(&c.model)),
+                            "vision":resolved.as_ref().is_some_and(|(_, _, v)| *v),
+                            "level":resolved.as_ref().map_or("none", |(_, l, _)| if *l == decision::Level::Supervised { "supervised" } else { "preview" })}));
                         // A first bind with no hint, so By Feel can work before any goal. Every goal
                         // re-picks its own app below.
                         bind_target(&deps, &ctx.core, &rpc, &target_tx, &bind_latest, None)
@@ -751,7 +711,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                             (core.cue.is_some() || core.acting, core.profile.clone())
                         };
                         let blocked = busy || !(deps.caps)().supervised
-                            || !matches!((deps.profile)(profile.as_deref()), Some((_, decision::Level::Supervised)));
+                            || !matches!((deps.profile)(profile.as_deref()), Some((_, decision::Level::Supervised, _)));
                         if blocked && !busy {
                             // Closing the helper fence aborts the open dial without a write.
                             // A stale dial request must never disturb a separate cue or act.

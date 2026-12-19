@@ -566,7 +566,7 @@ mod live {
         preview.deps = Deps {
             decider: d,
             caps: Arc::new(move || Capabilities { decide: decide_read.load(Ordering::SeqCst), supervised: flag.load(Ordering::SeqCst), autopilot: autopilot_read.load(Ordering::SeqCst), voice_cloud: true, voice_local, ..Default::default() }),
-            profile: Arc::new(move |_| Some((DecisionConfig { base_url: "http://x".into(), route: Route::ChatCompletions, model: "m".into(), key_name: None }, level))),
+            profile: Arc::new(move |_| Some((DecisionConfig { base_url: "http://x".into(), route: Route::ChatCompletions, model: "m".into(), key_name: None }, level, false))),
             mint: Arc::new(|route| Box::pin(async move {
                 if route == "openai" || route == "gemini" {
                     Ok(crate::apex_driver::voice_token::Minted { token: "ek_test_token".into(), expires_at: 1_800_000_000, model: "gpt-4o-transcribe".into() })
@@ -614,89 +614,261 @@ mod live {
         assert_eq!(r.decider.calls.load(Ordering::SeqCst), 0);
     }
 
-    fn venice() -> DecisionConfig {
-        DecisionConfig {
-            base_url: "https://api.venice.ai/api/v1".into(),
-            route: Route::ChatCompletions,
-            model: "deepseek-v4-1-flash-1214".into(),
-            key_name: Some("VENICE_API_KEY".into()),
-        }
+    fn model() -> DecisionConfig {
+        DecisionConfig { base_url: "https://a.example/v1".into(), route: Route::ChatCompletions, model: "m".into(), key_name: Some("KEY".into()) }
+    }
+    /// The profile the rig talks to, with or without a recorded vision pass.
+    fn with_vision(vision: bool) -> impl FnOnce(&mut Preview) {
+        move |p| p.deps.profile = Arc::new(move |_| Some((model(), Level::Supervised, vision)))
+    }
+    /// A helper that attaches a picture whenever the host asked for one (`ax+safe-image-v1`).
+    fn picture_when_asked() -> Arc<Reply> {
+        Arc::new(|m, p| {
+            let mut result = default_reply(m, p)?;
+            if m == "driver/observe" && p["detail"] == "ax+safe-image-v1" {
+                result["image"] = json!({"format":"jpeg","base64":"AQID"});
+            }
+            Some(result)
+        })
+    }
+    async fn approve(r: &mut Rig) -> serde_json::Value {
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        confirm
+    }
+    fn click_at(view: u64, at: [u32; 2]) -> Proposal {
+        prop(view, Verb::ClickAt { at })
+    }
+    fn last_shelf(seen: &[serde_json::Value]) -> String {
+        seen.iter().rev().find(|v| v["event"] == "shelf").unwrap()["message"]["spans"][0]["text"].as_str().unwrap().to_string()
     }
 
-    #[test]
-    fn a_late_image_test_cannot_restore_revoked_permission() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut driver = LiveSessionCoordinator::new(dir.path());
-        Arc::get_mut(&mut driver).unwrap().deps.profile =
-            Arc::new(|_| Some((venice(), Level::Supervised)));
-        assert_eq!(driver.set_capability("decide", true, None), "enabled");
-        let flag = screenshots::FLAG;
-        assert_eq!(driver.set_capability(flag, true, None), "vision_failed");
-        let revision = *driver.writer.lock().unwrap();
-        assert_eq!(driver.set_capability(flag, false, None), "disabled");
-        assert_eq!(driver.set_capability(flag, true, Some(revision)), "vision_failed");
-        assert!(!(driver.deps.caps)().venice_screenshots);
-        let current = *driver.writer.lock().unwrap();
-        let reserved = driver.slot.try_lock().unwrap();
-        assert_eq!(driver.set_capability(flag, true, Some(current)), "vision_failed");
-        drop(reserved);
-        assert_eq!(driver.set_capability(flag, true, Some(current)), "enabled");
-        assert!((driver.deps.caps)().venice_screenshots);
-        assert_eq!(driver.change(Setting::Emergency, || true), "disabled");
-        assert!(!(driver.deps.caps)().venice_screenshots);
+    /// The image is the profile's own record, nothing else: a profile without `vision` is never
+    /// asked for a picture, and a helper that sends one anyway has it dropped before the model.
+    #[tokio::test]
+    async fn images_are_never_sent_for_a_profile_without_vision() {
+        let reply: Arc<Reply> = Arc::new(|m, p| {
+            let mut result = default_reply(m, p)?;
+            if m == "driver/observe" {
+                assert_eq!(p["detail"], "ax");
+                result["image"] = json!({"format":"jpeg","base64":"AQID"});
+            }
+            Some(result)
+        });
+        let fake = decider(|_, r| {
+            assert!(!r.allow_image);
+            assert!(r.observation.image.is_none());
+            assert!(apex_adapters::live_decision::build_prompt(r).unwrap().image.is_none());
+            Ok(finish(view_of(r)))
+        }, false);
+        let mut r = rig(fake, Level::Supervised, true, reply, with_vision(false)).await;
+        goal(&mut r.app, "find the blue adapter").await;
+        let seen = r.app.goal_over().await;
+        assert_eq!(last_shelf(&seen), "All done");
+        assert_eq!(r.decider.calls.load(Ordering::SeqCst), 1);
+        assert!(!serde_json::to_string(&r.app.lines).unwrap().contains("AQID"));
+    }
+
+    /// A vision profile gets the picture (and only through the image side of the prompt).
+    #[tokio::test]
+    async fn a_vision_profile_gets_the_picture_beside_the_text() {
+        let fake = decider(|_, r| {
+            assert!(r.allow_image && r.observation.image.is_some());
+            let prompt = apex_adapters::live_decision::build_prompt(r).unwrap();
+            assert!(prompt.image.is_some() && !prompt.user_text.contains("AQID"));
+            Ok(finish(view_of(r)))
+        }, false);
+        let mut r = rig(fake, Level::Supervised, true, picture_when_asked(), with_vision(true)).await;
+        goal(&mut r.app, "find the blue adapter").await;
+        assert_eq!(last_shelf(&r.app.goal_over().await), "All done");
+        assert!(!serde_json::to_string(&r.app.lines).unwrap().contains("AQID"));
+    }
+
+    /// A picture the helper held back (a password field, a sheet): this step is planned from the
+    /// text alone, and the goal goes on instead of ending. `at` is not allowed in that step.
+    #[tokio::test]
+    async fn a_withheld_image_falls_back_to_a_text_only_step() {
+        let reply: Arc<Reply> = Arc::new(|m, p| {
+            let result = default_reply(m, p)?;
+            if m == "driver/observe" { assert_eq!(p["detail"], "ax+safe-image-v1"); }
+            Some(result)
+        });
+        let fake = decider(|n, r| {
+            assert!(!r.allow_image && r.observation.image.is_none());
+            Ok(if n == 0 { click_at(view_of(r), [10, 10]) } else { finish(view_of(r)) })
+        }, false);
+        let mut r = rig(fake, Level::Supervised, true, reply, with_vision(true)).await;
+        goal(&mut r.app, "find the blue adapter").await;
+        let seen = r.app.goal_over().await;
+        assert_ne!(last_shelf(&seen), "I couldn’t safely share this window. Turn off screenshots to use text only");
+        assert_eq!(r.decider.calls.load(Ordering::SeqCst), 1, "it asked the model, text only");
+        assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0), "an `at` without a picture acts on nothing");
+        // And a plain text answer in the same situation completes the goal.
+        let fake = decider(|_, r| { assert!(!r.allow_image); Ok(finish(view_of(r))) }, false);
+        let mut r = rig(fake, Level::Supervised, true, default(), with_vision(true)).await;
+        goal(&mut r.app, "find the blue adapter").await;
+        assert_eq!(last_shelf(&r.app.goal_over().await), "All done");
+    }
+
+    /// Qualification can be redone while a goal runs. The picture goes only if the same profile
+    /// still has vision after the capture.
+    #[tokio::test]
+    async fn vision_lost_after_the_capture_stops_the_picture_going_out() {
+        let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = observed.clone();
+        let reply: Arc<Reply> = Arc::new(move |m, p| {
+            let mut result = default_reply(m, p)?;
+            if m == "driver/observe" {
+                seen.store(true, Ordering::SeqCst);
+                result["image"] = json!({"format":"jpeg","base64":"AQID"});
+            }
+            Some(result)
+        });
+        let fake = decider(|_, _| unreachable!("no request may be made"), false);
+        let mut r = rig(fake, Level::Supervised, true, reply, move |p| {
+            p.deps.profile = Arc::new(move |_| Some((model(), Level::Supervised, !observed.load(Ordering::SeqCst))));
+        }).await;
+        goal(&mut r.app, "find the blue adapter").await;
+        assert_eq!(last_shelf(&r.app.goal_over().await), "Window sharing changed. Please try again");
+        assert_eq!(r.decider.calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
-    async fn screenshots_travel_only_on_the_consented_route_and_never_after_revocation() {
-        for mode in ["on", "off", "relay", "revoked", "missing", "withheld", "changed", "legacy"] {
-            let requested = !matches!(mode, "off" | "relay");
-            let captured = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let seen = captured.clone();
-            let reply: Arc<Reply> = Arc::new(move |m, p| {
-                let mut result = default_reply(m, p)?;
-                if m == "driver/observe" {
-                    assert_eq!(p["detail"], if requested { "ax+safe-image-v1" } else { "ax" });
-                    if mode == "legacy" && p["detail"] != "ax+image" {
-                        return Some(json!({"__error":"unsupported_detail"}));
-                    }
-                    seen.store(true, Ordering::SeqCst);
-                    if mode != "missing" {
-                        result["image"] = json!({"format":"jpeg","base64":"AQID"});
-                    }
-                    if mode == "withheld" { result["withheld"] = json!("occluded"); }
-                }
-                Some(result)
-            });
-            let fake = decider(move |_, r| {
-                assert_eq!(r.allow_image, mode == "on");
-                let prompt = apex_adapters::live_decision::build_prompt(r).unwrap();
-                assert!(!prompt.user_text.contains("AQID"));
-                assert_eq!(prompt.image.is_some(), mode == "on");
-                assert_eq!(r.observation.image.is_some(), mode == "on");
-                Ok(finish(view_of(r)))
-            }, false);
-            let mut r = rig(fake, Level::Supervised, true, reply, |p| {
-                let done = captured.clone();
-                p.deps.caps = Arc::new(move || Capabilities {
-                    decide: true, supervised: true,
-                    venice_screenshots: mode != "off" && !(mode == "revoked" && done.load(Ordering::SeqCst)),
-                    ..Default::default()
-                });
-                p.deps.profile = Arc::new(move |_| {
-                    let mut config = venice();
-                    if mode == "relay" || mode == "changed" && captured.load(Ordering::SeqCst) {
-                        config.base_url = "https://relay.invalid".into();
-                    }
-                    Some((config, Level::Supervised))
-                });
-            }).await;
-            goal(&mut r.app, "find the blue adapter").await;
-            r.app.goal_over().await;
-            assert_eq!(r.count("driver/observe"), 1, "{mode}");
-            assert_eq!(r.decider.calls.load(Ordering::SeqCst),
-                usize::from(matches!(mode, "on" | "off" | "relay")), "{mode}");
-            assert!(!serde_json::to_string(&r.app.lines).unwrap().contains("AQID"));
+    async fn at_without_a_screenshot_in_this_step_is_refused() {
+        let fake = decider(|_, r| Ok(click_at(view_of(r), [10, 10])), false);
+        let mut r = rig(fake, Level::Supervised, true, default(), with_vision(false)).await;
+        goal(&mut r.app, "click the thumbnail").await;
+        let seen = r.app.goal_over().await;
+        assert_eq!(last_shelf(&seen), "The model gave an answer I can't use, so nothing changed — try again");
+        assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn at_outside_the_screenshot_is_refused() {
+        // `image_size` in the rig's observation is 100 x 100.
+        for at in [[100, 5], [5, 100], [4000, 4000]] {
+            let fake = decider(move |_, r| Ok(click_at(view_of(r), at)), false);
+            let mut r = rig(fake, Level::Supervised, true, picture_when_asked(), with_vision(true)).await;
+            goal(&mut r.app, "click the thumbnail").await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(last_shelf(&seen), "The model gave an answer I can't use, so nothing changed — try again", "{at:?}");
+            assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0), "{at:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn click_at_asks_in_words_and_forwards_the_pixel() {
+        let fake = decider(|n, r| Ok(if n == 0 { click_at(view_of(r), [99, 40]) } else { finish(view_of(r)) }), false);
+        let mut r = rig(fake, Level::Supervised, true, picture_when_asked(), with_vision(true)).await;
+        goal(&mut r.app, "click the thumbnail").await;
+        let confirm = approve(&mut r).await;
+        assert_eq!(confirm["message"]["spans"][0]["text"], "Click here?");
+        let seen = r.app.goal_over().await;
+        assert!(seen.iter().any(|v| v["message"]["spans"][0]["text"] == "Clicking there"), "{seen:?}");
+        let log = r.log.lock().unwrap();
+        let act = &log.iter().find(|(m, _)| m == "driver/act").unwrap().1;
+        assert_eq!(act["proposal"], json!({"verb":"click","view":1,"at":[99,40]}));
+        assert_eq!(r.core.lock().unwrap().effects, 1);
+    }
+
+    #[tokio::test]
+    async fn scroll_and_type_at_use_their_own_words_and_forward_the_pixel() {
+        use crate::apex_driver::decision::Direction;
+        let fake = decider(|n, r| {
+            let v = view_of(r);
+            Ok(match n {
+                0 => prop(v, Verb::ScrollAt { at: [20, 30], direction: Direction::Down, steps: 2 }),
+                1 => prop(v, Verb::TypeTextAt { at: [50, 60], value: "v1".into() }),
+                _ => finish(v),
+            })
+        }, false);
+        let mut r = rig(fake, Level::Supervised, true, picture_when_asked(), with_vision(true)).await;
+        goal(&mut r.app, "scroll the video list and then type “preview” in the comment box").await;
+        assert_eq!(approve(&mut r).await["message"]["spans"][0]["text"], "Scroll down here?");
+        assert_eq!(approve(&mut r).await["message"]["spans"][0]["text"], "Type “preview” there?");
+        r.app.goal_over().await;
+        let log = r.log.lock().unwrap();
+        let acts: Vec<_> = log.iter().filter(|(m, _)| m == "driver/act").map(|(_, p)| p.clone()).collect();
+        assert_eq!(acts[0]["proposal"], json!({"verb":"scroll","view":1,"at":[20,30],"direction":"down","steps":2}));
+        assert_eq!(acts[1]["proposal"], json!({"verb":"type_text","view":2,"at":[50,60],"value":"v1"}));
+        assert_eq!(acts[1]["value"], "preview");
+    }
+
+    /// Preview level (or supervised off) shows where but never acts, `at` included.
+    #[tokio::test]
+    async fn an_at_verb_needs_supervised_like_any_click() {
+        let fake = decider(|_, r| Ok(click_at(view_of(r), [10, 10])), false);
+        let mut r = rig(fake, Level::Preview, false, picture_when_asked(), |p| {
+            p.deps.profile = Arc::new(|_| Some((model(), Level::Preview, true)));
+        }).await;
+        goal(&mut r.app, "click the thumbnail").await;
+        let seen = r.app.goal_over().await;
+        assert_eq!(last_shelf(&seen), "I can show you where, but clicking needs supervised mode");
+        assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
+    }
+
+    fn stale_reply(detail: &'static str, status: &'static str) -> Arc<Reply> {
+        Arc::new(move |m, p| {
+            if m == "driver/act" {
+                return Some(json!({"action_id":p["binding"]["action_id"],"view":p["binding"]["view"],
+                    "status":status,"effects":0,"detail":detail,"next_view":null}));
+            }
+            let mut result = default_reply(m, p)?;
+            if m == "driver/observe" && p["detail"] == "ax+safe-image-v1" {
+                result["image"] = json!({"format":"jpeg","base64":"AQID"});
+            }
+            Some(result)
+        })
+    }
+
+    /// The pixels moved under an `at` click, so nothing was pressed: look again and re-plan, but
+    /// at most twice, so a page that keeps moving can't loop forever.
+    #[tokio::test]
+    async fn changed_pixels_re_plan_at_most_twice() {
+        let receipts = Arc::new(StdMutex::new(Vec::new()));
+        let seen = receipts.clone();
+        let fake = decider(move |_, r| {
+            seen.lock().unwrap().push(r.last_receipt.as_ref().map(|x| x.detail.clone()));
+            Ok(click_at(view_of(r), [10, 10]))
+        }, false);
+        let mut r = rig(fake, Level::Supervised, true, stale_reply("content_changed", "stale"), with_vision(true)).await;
+        goal(&mut r.app, "click the thumbnail").await;
+        for _ in 0..3 { approve(&mut r).await; }
+        let seen = r.app.goal_over().await;
+        assert_eq!(last_shelf(&seen), "The screen moved on, so I didn't do it");
+        assert_eq!((r.count("driver/act"), r.count("driver/observe"), r.decider.calls.load(Ordering::SeqCst)), (3, 3, 3));
+        assert_eq!(*receipts.lock().unwrap(), [None, Some("content_changed".to_string()), Some("content_changed".to_string())],
+            "each re-plan sees the stale receipt");
+        assert_eq!(r.core.lock().unwrap().effects, 0);
+    }
+
+    /// Only `content_changed` on an `at` act re-plans. A moved window, or any refusal, ends the goal.
+    #[tokio::test]
+    async fn other_refusals_and_stale_reasons_still_end_the_goal() {
+        for (detail, status, sentence) in [
+            ("window_moved", "stale", "The screen moved on, so I didn't do it"),
+            ("spot_covered", "refused", "I wasn't able to do that"),
+            ("content_changed", "refused", "I wasn't able to do that"),
+        ] {
+            let fake = decider(|_, r| Ok(click_at(view_of(r), [10, 10])), false);
+            let mut r = rig(fake, Level::Supervised, true, stale_reply(detail, status), with_vision(true)).await;
+            goal(&mut r.app, "click the thumbnail").await;
+            approve(&mut r).await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(last_shelf(&seen), sentence, "{detail} {status}");
+            assert_eq!((r.count("driver/act"), r.decider.calls.load(Ordering::SeqCst)), (1, 1), "{detail} {status}");
+        }
+    }
+
+    /// A ref click that goes stale keeps ending the goal, whatever the detail says.
+    #[tokio::test]
+    async fn a_stale_ref_click_never_re_plans() {
+        let fake = decider(click_then_finish, false);
+        let mut r = rig(fake, Level::Supervised, true, stale_reply("content_changed", "stale"), with_vision(true)).await;
+        goal(&mut r.app, "press the blue adapter").await;
+        approve(&mut r).await;
+        assert_eq!(last_shelf(&r.app.goal_over().await), "The screen moved on, so I didn't do it");
+        assert_eq!(r.decider.calls.load(Ordering::SeqCst), 1);
     }
 
     /// Each goal binds the app the person was in at Option+Space: the hint rides `driver/target`, and
@@ -2055,22 +2227,42 @@ mod live {
         assert!(!methods.iter().any(|m| m == "driver/act"));
     }
 
+    /// Vision comes from the qualification record alone: old records have none, and the profiles
+    /// reply and the resolved profile both say so.
+    #[test]
+    fn a_profiles_vision_is_the_records_vision() {
+        use crate::apex_driver::decision::{profile_id, profiles_from_records, resolve_profile, QualRecord};
+        let rec = |model: &str, vision: bool| QualRecord { provider_id: "KEY".into(), origin: "https://a.example".into(), route: "responses".into(),
+            model: model.into(), level: "supervised".into(), base_url: "https://a.example/v1".into(), adapter_version: ADAPTER_VERSION,
+            schema_version: SCHEMA_VERSION, verified_at: 0, vision };
+        let records = [rec("sees", true), rec("text", false)];
+        let id = |m: &str| profile_id("KEY", "https://a.example", "responses", m);
+        assert!(resolve_profile(&records, &id("sees")).is_some_and(|(_, _, v)| v));
+        assert!(resolve_profile(&records, &id("text")).is_some_and(|(_, _, v)| !v));
+        let list = profiles_from_records(&records);
+        assert_eq!((list[0]["vision"].clone(), list[1]["vision"].clone()), (json!(true), json!(false)));
+        // A record written before vision existed reads as no vision.
+        let old: QualRecord = serde_json::from_value(json!({"provider_id":"KEY","origin":"https://a.example","route":"responses","model":"m",
+            "adapter_version":ADAPTER_VERSION,"schema_version":SCHEMA_VERSION,"level":"supervised","base_url":"https://a.example/v1","verified_at":0})).unwrap();
+        assert!(!old.vision);
+    }
+
     #[test]
     fn the_profiles_reply_carries_the_protected_flags() {
-        let caps = Capabilities { decide: true, supervised: true, autopilot: false, venice_screenshots: false, voice_local: false, voice_cloud: true };
+        let caps = Capabilities { decide: true, supervised: true, autopilot: false, voice_local: false, voice_cloud: true };
         let reply = crate::apex_driver::decision::profiles_reply(vec![json!({"id":"a","name":"m","level":"preview"})], &caps);
         assert_eq!(reply["state"], "profiles");
-        assert_eq!(reply["capabilities"], json!({"decide":true,"supervised":true,"autopilot":false,"venice_screenshots":false,"voice_local":false,"voice_cloud":true}));
+        assert_eq!(reply["capabilities"], json!({"decide":true,"supervised":true,"autopilot":false,"voice_local":false,"voice_cloud":true}));
         assert_eq!(reply["profiles"].as_array().unwrap().len(), 1);
     }
 
     #[test]
     fn profiles_resolve_only_when_recorded_as_preview_or_supervised() {
         use crate::apex_driver::decision::{profile_id, resolve_profile, QualRecord};
-        let rec = |level: &str| QualRecord { provider_id: "KEY".into(), origin: "https://a.example".into(), route: "responses".into(), model: "m".into(), level: level.into(), base_url: "https://a.example/v1".into(), adapter_version: ADAPTER_VERSION, schema_version: SCHEMA_VERSION, verified_at: 0 };
+        let rec = |level: &str| QualRecord { provider_id: "KEY".into(), origin: "https://a.example".into(), route: "responses".into(), model: "m".into(), level: level.into(), base_url: "https://a.example/v1".into(), adapter_version: ADAPTER_VERSION, schema_version: SCHEMA_VERSION, verified_at: 0, vision: false };
         let id = profile_id("KEY", "https://a.example", "responses", "m");
         assert_eq!(id.len(), 32);
-        assert!(resolve_profile(&[rec("supervised")], &id).is_some_and(|(c, l)| l == Level::Supervised && c.key_name.as_deref() == Some("KEY")));
+        assert!(resolve_profile(&[rec("supervised")], &id).is_some_and(|(c, l, _)| l == Level::Supervised && c.key_name.as_deref() == Some("KEY")));
         assert!(resolve_profile(&[rec("preview")], &id).is_some());
         assert!(resolve_profile(&[rec("none")], &id).is_none());
         assert!(resolve_profile(&[rec("preview")], &"0".repeat(32)).is_none());
@@ -2084,7 +2276,7 @@ mod live {
         let stale_schema = QualRecord { schema_version: SCHEMA_VERSION - 1, ..rec("none") };
         assert!(matches!(
             resolve_profile(&[stale_adapter, stale_schema, rec("supervised")], &id),
-            Some((_, Level::Supervised))
+            Some((_, Level::Supervised, _))
         ));
         let stale_pass = QualRecord { adapter_version: ADAPTER_VERSION - 1, ..rec("supervised") };
         assert!(resolve_profile(&[stale_pass, rec("none")], &id).is_none());

@@ -44,7 +44,7 @@ final class RuntimeSession: @unchecked Sendable {
     }
 
     enum State: String, Decodable {
-        case enabled, disabled, saveFailed = "save_failed", visionFailed = "vision_failed"
+        case enabled, disabled, saveFailed = "save_failed"
         case reserved, ready, paused, busy, unavailable, ended
     }
     struct Reply: Decodable {
@@ -407,22 +407,21 @@ final class RuntimeSession: @unchecked Sendable {
         let id: String
         let name: String
         let level: String
-        var veniceScreenshots = false
+        /// The model passed the click-by-pixel image test when it was tested, so each step may carry
+        /// a screenshot of the window. Decided by the host, never by a switch.
+        var vision = false
     }
-    struct VisionTestFailed: Error {}
 
-    /// `capability` op. `decide|supervised|autopilot|venice_screenshots|voice_local|voice_cloud`. Throws saveFailed.
+    /// `capability` op. `decide|supervised|autopilot|voice_local|voice_cloud`. Throws saveFailed.
     static func setCapability(_ name: String, on: Bool, connections: InstalledRuntime.Connections) async throws {
         try await Task.detached(priority: .userInitiated) {
             let client = RuntimeSession(connections: connections, onLoss: {})
             let socket = try client.connectService()
             let request: [String: Any] = ["version": 1, "op": "capability", "name": name, "on": on]
             try socket.sendLine(JSONSerialization.data(withJSONObject: request) + [10])
-            let testing = name == "venice_screenshots" && on
-            let data = try socket.reply(timeout: .seconds(testing ? 30 : 5))
+            let data = try socket.reply(timeout: .seconds(5))
             guard let reply = try? JSONDecoder().decode(Reply.self, from: data),
                   reply.version == 1, reply.session == nil else { throw Failure.invalidReply }
-            if reply.state == .visionFailed { throw VisionTestFailed() }
             if reply.state == .saveFailed { throw Failure.saveFailed }
             guard reply.state == (on ? .enabled : .disabled) else { throw Failure.invalidReply }
         }.value
@@ -436,7 +435,6 @@ final class RuntimeSession: @unchecked Sendable {
         var decide = false, supervised = false, voiceLocal = false, voiceCloud = false
         /// Act without a per-action ⌘↵. Requires `supervised`; the host clears it with either.
         var autopilot = false
-        var veniceScreenshots = false
     }
 
     struct DriverSettings: Equatable, Sendable {
@@ -482,14 +480,12 @@ final class RuntimeSession: @unchecked Sendable {
               let raw = object["capabilities"] else { return nil }
         let base: Set<String> = ["decide", "supervised", "voice_local", "voice_cloud"]
         guard let flags = raw as? [String: Any], base.isSubset(of: flags.keys),
-              Set(flags.keys).isSubset(of: base.union(["autopilot", "venice_screenshots"])),
-              flags["venice_screenshots"] == nil || flags["venice_screenshots"] is Bool,
+              Set(flags.keys).isSubset(of: base.union(["autopilot"])),
               let decide = flags["decide"] as? Bool, let supervised = flags["supervised"] as? Bool,
               let local = flags["voice_local"] as? Bool, let cloud = flags["voice_cloud"] as? Bool
         else { throw Failure.invalidReply }
         return Capabilities(decide: decide, supervised: supervised, voiceLocal: local, voiceCloud: cloud,
-                            autopilot: decide && supervised && (flags["autopilot"] as? Bool ?? false),
-                            veniceScreenshots: decide && (flags["venice_screenshots"] as? Bool ?? false))
+                            autopilot: decide && supervised && (flags["autopilot"] as? Bool ?? false))
     }
 
     /// `profiles` op: qualified model profiles for the menu. Reply, then EOF.
@@ -518,13 +514,13 @@ final class RuntimeSession: @unchecked Sendable {
               object["version"] as? Int == 1, object["state"] as? String == "profiles",
               let list = object["profiles"] as? [[String: Any]], list.count <= 32 else { throw Failure.invalidReply }
         return try list.map { item in
-            guard Set(item.keys).isSubset(of: ["id", "name", "level", "venice_screenshots"]),
-                  item["venice_screenshots"] == nil || item["venice_screenshots"] is Bool,
+            guard Set(item.keys).isSubset(of: ["id", "name", "level", "vision"]),
+                  item["vision"] == nil || item["vision"] is Bool,
                   let id = item["id"] as? String, !id.isEmpty, id.utf8.count <= 128,
                   let name = item["name"] as? String, !name.isEmpty, name.count <= 80,
                   let level = item["level"] as? String, ["preview", "supervised"].contains(level)
             else { throw Failure.invalidReply }
-            return Profile(id: id, name: name, level: level, veniceScreenshots: item["venice_screenshots"] as? Bool ?? false)
+            return Profile(id: id, name: name, level: level, vision: item["vision"] as? Bool ?? false)
         }
     }
 

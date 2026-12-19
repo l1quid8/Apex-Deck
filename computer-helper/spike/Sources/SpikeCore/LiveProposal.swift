@@ -22,10 +22,15 @@ public struct LiveProposal: Equatable {
     case inspect(Target)
     case point(Target)
     case click(ref: String)
+    /// A click on a pixel of the screenshot the model was shown (x, y in image pixels).
+    case clickAt([Int])
     case scroll(ref: String, direction: String, steps: Int)
+    case scrollAt([Int], direction: String, steps: Int)
     case replaceField(ref: String, value: String)
     /// Insert text at the caret without replacing anything. `ref` (optional) is focused first.
     case typeText(ref: String?, value: String)
+    /// type_text that first clicks a screenshot pixel, which must land in an editable field.
+    case typeTextAt([Int], value: String)
     /// A key or shortcut; `keys` always passes `LiveKeys.isCombo`.
     case pressKey(keys: String)
     case wait(predicate: String, ref: String?, seconds: Int)
@@ -73,10 +78,10 @@ public struct LiveProposal: Equatable {
     switch verb {
     case "inspect": (required, optional) = ([], ["ref", "crop"])
     case "point": (required, optional) = ([], ["ref", "at"])
-    case "click": (required, optional) = (["ref"], [])
-    case "scroll": (required, optional) = (["ref", "direction", "steps"], [])
+    case "click": (required, optional) = ([], ["ref", "at"])
+    case "scroll": (required, optional) = (["direction", "steps"], ["ref", "at"])
     case "replace_field": (required, optional) = (["ref", "value"], [])
-    case "type_text": (required, optional) = (["value"], ["ref"])
+    case "type_text": (required, optional) = (["value"], ["ref", "at"])
     case "press_key": (required, optional) = (["keys"], [])
     case "wait": (required, optional) = (["predicate", "seconds"], ["ref"])
     case "ask": (required, optional) = (["reason", "candidates"], [])
@@ -136,15 +141,31 @@ public struct LiveProposal: Equatable {
     switch verb {
     case "inspect": v = .inspect(try target("crop"))
     case "point": v = .point(try target("at"))
-    case "click": v = .click(ref: try ref("ref"))
+    case "click":
+      switch try target("at") {
+      case .ref(let r): v = .click(ref: r)
+      case .at(let a): v = .clickAt(a)
+      case .crop: throw LiveProposalError("bad_value")
+      }
     case "scroll":
-      v = .scroll(ref: try ref("ref"), direction: try oneOf("direction", ["up", "down"]), steps: try bounded("steps", 1...5))
+      let spot = try target("at")
+      let direction = try oneOf("direction", ["up", "down"]), steps = try bounded("steps", 1...5)
+      switch spot {
+      case .ref(let r): v = .scroll(ref: r, direction: direction, steps: steps)
+      case .at(let a): v = .scrollAt(a, direction: direction, steps: steps)
+      case .crop: throw LiveProposalError("bad_value")
+      }
     case "replace_field":
       guard case .string(let h) = dict["value"]!, isValueHandle(h) else { throw LiveProposalError("bad_value") }
       v = .replaceField(ref: try ref("ref"), value: h)
     case "type_text":
       guard case .string(let h) = dict["value"]!, isValueHandle(h) else { throw LiveProposalError("bad_value") }
-      v = .typeText(ref: dict["ref"] == nil ? nil : try ref("ref"), value: h)
+      if dict["ref"] != nil && dict["at"] != nil { throw LiveProposalError("bad_value") }
+      if dict["at"] != nil {
+        v = .typeTextAt(try ints("at", count: 2), value: h)
+      } else {
+        v = .typeText(ref: dict["ref"] == nil ? nil : try ref("ref"), value: h)
+      }
     case "press_key":
       guard case .string(let k) = dict["keys"]!, LiveKeys.isCombo(k) else { throw LiveProposalError("bad_value") }
       v = .pressKey(keys: k)

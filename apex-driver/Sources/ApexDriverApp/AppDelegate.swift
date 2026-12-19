@@ -490,16 +490,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let decide = menu.addItem(withTitle: "Allow model decisions", action: #selector(toggleDecide), keyEquivalent: "")
         decide.target = self
         decide.state = controller.capabilities["decide"] == true ? .on : .off
-        let sharing = controller.capabilities["venice_screenshots"] == true
-        let canEnable = controller.canChooseProfile && controller.supportsScreenshots && controller.capabilities["decide"] == true
-        let title = controller.testingScreenshots ? "Testing Venice screenshots…" : "Send window screenshots to Venice…"
-        let action: Selector? = controller.testingScreenshots ? nil :
-            (sharing ? #selector(disableScreenshots) : (canEnable ? #selector(enableScreenshots) : nil))
-        let screenshots = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
-        screenshots.target = self
-        screenshots.state = sharing ? .on : .off
-        screenshots.toolTip = sharing ? "Turn off window screenshots for Venice." :
-            "End the session, select DeepSeek V4.1 Flash 1214 · Venice direct under Model, and allow model decisions."
         let supervised = menu.addItem(withTitle: "Allow supervised clicks…", action: #selector(toggleSupervised), keyEquivalent: "")
         supervised.target = self
         supervised.state = controller.capabilities["supervised"] == true ? .on : .off
@@ -532,8 +522,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         } else {
             let list = NSMenu(title: "Model")
             for profile in controller.profiles {
-                let label = profile.veniceScreenshots ? profile.name + " · Venice direct" : profile.name
-                let item = list.addItem(withTitle: label, action: controller.canChooseProfile ? #selector(chooseModel(_:)) : nil,
+                let item = list.addItem(withTitle: profile.name, action: controller.canChooseProfile ? #selector(chooseModel(_:)) : nil,
                                         keyEquivalent: "")
                 item.target = self
                 item.representedObject = profile.id
@@ -592,21 +581,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func toggleDecide() {
         controller.setCapability("decide", on: controller.capabilities["decide"] != true)
-    }
-
-    @objc private func disableScreenshots() {
-        controller.setCapability("venice_screenshots", on: false)
-    }
-
-    @objc private func enableScreenshots() {
-        guard controller.canChooseProfile, controller.supportsScreenshots, controller.capabilities["decide"] == true else { return }
-        if confirm("Send window screenshots to Venice?",
-                   "ApexDriver will make one paid test with a generated picture. If it passes, each step with " +
-                   "DeepSeek V4.1 Flash 1214 on Venice can send a picture of the window being controlled. " +
-                   "Pictures can include private information and cost extra. This stays on across sessions until " +
-                   "you turn it off in this menu.", button: "Test and Enable") {
-            controller.setCapability("venice_screenshots", on: true)
-        }
     }
 
     @objc private func toggleSupervised() {

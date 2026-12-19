@@ -181,17 +181,24 @@ struct DriverWireParserTests {
         }
         let four: [String: Any] = ["decide": true, "supervised": true, "voice_local": false, "voice_cloud": false]
         #expect(try parse(four)?.autopilot == false)
-        #expect(try parse(four)?.veniceScreenshots == false)
-        let enabled = four.merging(["venice_screenshots": true, "autopilot": false]) { $1 }
-        #expect(try parse(enabled)?.veniceScreenshots == true)
-        #expect(try parse(enabled.merging(["decide": false]) { $1 })?.veniceScreenshots == false)
-        #expect(throws: (any Error).self) { try parse(enabled.merging(["venice_screenshots": "true"]) { $1 }) }
-        let payload = try jsonData(["version": 1, "state": "profiles", "capabilities": enabled, "profiles": [
-            ["id": "direct", "name": "Flash", "level": "supervised", "venice_screenshots": true],
-            ["id": "relay", "name": "Flash", "level": "supervised"]
+        // The old Venice-only switch is gone: the host no longer sends it, and the app refuses it.
+        #expect(throws: (any Error).self) { try parse(four.merging(["venice_screenshots": true]) { $1 }) }
+        // Vision is a property of the profile, recorded by the host's image test.
+        let payload = try jsonData(["version": 1, "state": "profiles", "capabilities": four, "profiles": [
+            ["id": "sees", "name": "Flash", "level": "supervised", "vision": true],
+            ["id": "text", "name": "Flash", "level": "supervised", "vision": false],
+            ["id": "old", "name": "Flash", "level": "supervised"]
         ]])
         let settings = try RuntimeSession.parseDriverSettings(payload)
-        #expect(settings.profiles.map { $0.veniceScreenshots } == [true, false])
+        #expect(settings.profiles.map { $0.vision } == [true, false, false])
+        #expect(throws: (any Error).self) {
+            try RuntimeSession.parseProfiles(try jsonData(["version": 1, "state": "profiles", "profiles": [
+                ["id": "x", "name": "Flash", "level": "supervised", "vision": "yes"]]]))
+        }
+        #expect(throws: (any Error).self) {
+            try RuntimeSession.parseProfiles(try jsonData(["version": 1, "state": "profiles", "profiles": [
+                ["id": "x", "name": "Flash", "level": "supervised", "venice_screenshots": true]]]))
+        }
         #expect(try parse(four.merging(["autopilot": true]) { $1 })?.autopilot == true)
         // Autopilot never reads on without supervised.
         let off = ["decide": true, "supervised": false, "voice_local": false, "voice_cloud": false, "autopilot": true] as [String: Any]

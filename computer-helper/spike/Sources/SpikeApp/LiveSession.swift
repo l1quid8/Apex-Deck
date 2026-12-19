@@ -29,10 +29,15 @@ struct LiveTargetHint: Equatable {
 /// One effect the helper may deliver. Refs are scoped to a view.
 enum LiveAct: Equatable {
   case click(ref: String)
+  /// A pixel of the screenshot the model was shown; resolved by `revalidateAt`, not by a ref.
+  case clickAt(at: [Int])
   case scroll(ref: String, direction: String, steps: Int)
+  case scrollAt(at: [Int], direction: String, steps: Int)
   case replace(ref: String, text: String)
   /// Insert at the caret; `ref` (optional) is focused first.
   case typeText(ref: String?, text: String)
+  /// Clicks the pixel first; the click must land in an editable field.
+  case typeTextAt(at: [Int], text: String)
   /// A wire combo such as `cmd+t`, sent to the target app. No element involved.
   case pressKey(keys: String)
   /// The element this act names, if any. Keyboard acts may name none.
@@ -40,7 +45,14 @@ enum LiveAct: Equatable {
     switch self {
     case .click(let r), .scroll(let r, _, _), .replace(let r, _): return r
     case .typeText(let r, _): return r
-    case .pressKey: return nil
+    case .clickAt, .scrollAt, .typeTextAt, .pressKey: return nil
+    }
+  }
+  /// The screenshot pixel this act names, if it names one instead of a ref.
+  var at: [Int]? {
+    switch self {
+    case .clickAt(let at), .scrollAt(let at, _, _), .typeTextAt(let at, _): return at
+    default: return nil
     }
   }
 }
@@ -69,6 +81,10 @@ protocol LiveBackend: AnyObject {
   /// For acts that name no element (`press_key`, an untargeted `type_text`): the bound window is
   /// still the one observed, in place and clear of the Island. Fails closed by default.
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws
+  /// For acts that name a screenshot pixel: window alive and unmoved, the view is the last one observed and
+  /// had a screenshot, the pixel is inside the window and clear of the Island, the element under it belongs to
+  /// the window and is not protected, and the pixels there still match the screenshot. Fails closed by default.
+  func revalidateAt(view: UInt64, at: [Int], exempt: [CGRect]) throws
   /// Posts exactly one effect and verifies it. `guardOpen` must be called immediately before every
   /// posted input event and throws when the fence has closed. Returns ActionCheck's `changed`.
   func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool?
@@ -82,6 +98,7 @@ protocol LiveBackend: AnyObject {
 
 extension LiveBackend {
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
+  func revalidateAt(view: UInt64, at: [Int], exempt: [CGRect]) throws { throw Refusal("stale") }
   func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo { try bindTarget() }
   func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome { .refused }
   func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal> { .failure(Refusal("app_not_found")) }
@@ -495,7 +512,9 @@ final class LiveSession: @unchecked Sendable {
     let act: LiveAct
     switch effect {
     case .click(let ref): act = .click(ref: ref)
+    case .clickAt(let at): act = .clickAt(at: at)
     case .scroll(let ref, let direction, let steps): act = .scroll(ref: ref, direction: direction, steps: steps)
+    case .scrollAt(let at, let direction, let steps): act = .scrollAt(at: at, direction: direction, steps: steps)
     case .replaceField(let ref, let typed):
       guard (try? ApexDriver(["snapshot": "live", "element": 1, "text": typed])) != nil else { return fail("refused", "bad_value") }
       act = .replace(ref: ref, text: typed)
@@ -503,14 +522,23 @@ final class LiveSession: @unchecked Sendable {
       // Second, independent check; the multi-line rule applies to this verb only.
       guard LivePolicy.typeTextOK(typed) else { return fail("refused", "bad_value") }
       act = .typeText(ref: ref, text: typed)
+    case .typeTextAt(let at, let typed):
+      guard LivePolicy.typeTextOK(typed) else { return fail("refused", "bad_value") }
+      act = .typeTextAt(at: at, text: typed)
     case .pressKey(let keys):
       guard LiveKeys.isCombo(keys) else { return fail("refused", "bad_proposal") }
       act = .pressKey(keys: keys)
     }
     do {
       if let ref = act.ref { try backend.revalidate(view: view, ref: ref, exempt: exempt) }
+      else if let at = act.at { try backend.revalidateAt(view: view, at: at, exempt: exempt) }
       else { try backend.revalidateWindow(view: view, exempt: exempt) }
-    } catch { return fail("stale", "revalidate_failed") }
+    } catch {
+      guard act.at != nil else { return fail("stale", "revalidate_failed") }
+      // A pixel act: the pixels changing is stale (the host re-plans); any other refusal ends the goal.
+      let code = Self.revalidateCode(error)
+      return code == "content_changed" ? fail("stale", "content_changed") : fail("refused", code)
+    }
     let pg = binding.planningGeneration
     let guardOpen: () throws -> Void = { [self] in
       lock.lock(); let open = fenceOpen && generation == pg && !takeoverLatched && !stopping; lock.unlock()
@@ -530,6 +558,12 @@ final class LiveSession: @unchecked Sendable {
       // Thrown after delivery may have started: never retry.
       return receipt(id, view, "uncertain", 1, "delivery_uncertain")
     }
+  }
+
+  /// The refusal code of a failed pixel-act revalidation, short and safe to put in a receipt.
+  static func revalidateCode(_ error: Error) -> String {
+    guard let refusal = error as? Refusal else { return "revalidate_failed" }
+    return LiveHelperBackend.shortCode(refusal)
   }
 
   // MARK: driver/dial

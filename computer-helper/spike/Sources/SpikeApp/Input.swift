@@ -206,23 +206,36 @@ final class Input {
   private func validPoint(_ point: CGPoint, _ target: WindowTarget) throws {
     try InputRequest.point(point, in: target.frame)
   }
+  /// On-screen windows front to back, with our own click-through cursor overlay marked so the walk looks past it.
+  static func windowRows() -> [LiveClickAt.WindowRow] {
+    let own = ProcessInfo.processInfo.processIdentifier
+    let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    var count: UInt32 = 0
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+    CGGetActiveDisplayList(16, &ids, &count)
+    let displays = ids.prefix(Int(count)).map { CGDisplayBounds($0) }
+    return rows.compactMap { row in
+      guard let bounds = row[kCGWindowBounds as String] as? NSDictionary, let frame = CGRect(dictionaryRepresentation: bounds)
+      else { return nil }
+      let number = row[kCGWindowNumber as String] as? Int ?? -1
+      let pid = row[kCGWindowOwnerPID as String] as? Int32 ?? -1
+      return LiveClickAt.WindowRow(number: number, pid: pid, layer: row[kCGWindowLayer as String] as? Int ?? 0,
+        alpha: row[kCGWindowAlpha as String] as? Double ?? 1, frame: frame,
+        isOverlay: pid == own && CursorOverlay.isOverlayWindow(number),
+        passesThrough: row[kCGWindowOwnerName as String] as? String == "Dock" && (row[kCGWindowLayer as String] as? Int) == 20
+          && displays.contains(frame))
+    }
+  }
   /// Front-most visible window at the point; refuse if it belongs to this helper (its own prompts).
   private func guardSelfApproval(_ point: CGPoint) throws {
     guard !fullAccess else { return }
-    let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-    for row in rows {
-      guard (row[kCGWindowLayer as String] as? Int ?? 0) >= 0,
-        (row[kCGWindowAlpha as String] as? Double ?? 1) > 0,
-        let bounds = row[kCGWindowBounds as String] as? NSDictionary,
-        let frame = CGRect(dictionaryRepresentation: bounds), frame.contains(point)
-      else { continue }
-      if let owner = row[kCGWindowOwnerPID as String] as? Int32, owner == ProcessInfo.processInfo.processIdentifier {
-        // The pointer overlay is ours too, but it ignores mouse events; look past it.
-        if let number = row[kCGWindowNumber as String] as? Int, CursorOverlay.isOverlayWindow(number) { continue }
-        throw Refusal("point_on_computer_use_prompt")
-      }
-      return
-    }
+    if let front = LiveClickAt.frontWindow(at: point, rows: Self.windowRows()),
+      front.pid == ProcessInfo.processInfo.processIdentifier { throw Refusal("point_on_computer_use_prompt") }
+  }
+  /// Pixel ownership for a click or wheel event on a screenshot pixel: the first window at the point (front to
+  /// back, past our cursor overlay) must be the bound window. Run right before every press.
+  static func requireTopWindow(at point: CGPoint, windowID: CGWindowID) throws {
+    try LiveClickAt.requireOwner(point, windowID: Int(windowID), rows: windowRows())
   }
   /// Common prologue. Background: verify, then make the window key for input without raising it.
   /// Foreground: bring the window in front, verify, and guard this helper's own prompts.

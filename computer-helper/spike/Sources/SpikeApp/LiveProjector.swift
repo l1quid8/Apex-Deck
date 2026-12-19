@@ -133,7 +133,8 @@ final class LiveProjector {
     let frame = frozen?.windowFrame ?? read.ax.frame
     let geometry: LiveGeometry
     if let frozen {
-      let s = Double(frozen.image.width) / Double(frame.width)
+      // The smaller of the two axes, so the rounded content size can never exceed the image on either one.
+      let s = min(Double(frozen.image.width) / Double(frame.width), Double(frozen.image.height) / Double(frame.height))
       geometry = try LiveGeometry(windowFrame: frame, scale: s,
                                   imageSize: IntSize(frozen.image.width, frozen.image.height), generation: view)
     } else {

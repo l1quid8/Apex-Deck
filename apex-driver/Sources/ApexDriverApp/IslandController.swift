@@ -34,13 +34,11 @@ final class IslandController {
     private(set) var selectedAgentID: String?
     private(set) var finish: IslandFinish
     private(set) var qualifyingTargetID: String?
-    private(set) var testingScreenshots = false
-    var canChooseProfile: Bool { runtime == nil && !testingScreenshots }
-    var supportsScreenshots: Bool {
-        profiles.contains { $0.id == selectedProfile && $0.veniceScreenshots }
-    }
+    var canChooseProfile: Bool { runtime == nil }
+    /// Each step also sends a window screenshot: the selected model passed the image test when it
+    /// was tested (the host records that), and model decisions are on. No switch.
     var sharingScreenshots: Bool {
-        supportsScreenshots && capabilities["venice_screenshots"] == true
+        capabilities["decide"] == true && profiles.contains { $0.id == selectedProfile && $0.vision }
     }
     private(set) var lastModelTest: ModelTestResult?
     @ObservationIgnored private let defaults: UserDefaults
@@ -89,7 +87,7 @@ final class IslandController {
 
     func chooseAgent(_ id: String) {
         guard !id.isEmpty else { return }
-        guard !testingScreenshots, AgentSelectionPolicy.canSwitch(in: model.phase) else {
+        guard AgentSelectionPolicy.canSwitch(in: model.phase) else {
             model.showNotice("Pause to switch drivers.")
             refresh()
             return
@@ -210,28 +208,13 @@ final class IslandController {
     /// Settings-opening `capability` op. The caller has already shown any
     /// native confirmation (supervised, cloud voice).
     func setCapability(_ name: String, on: Bool) {
-        let testing = name == "venice_screenshots" && on
-        if testing {
-            guard canChooseProfile, supportsScreenshots, capabilities["decide"] == true else { return }
-            testingScreenshots = true
-            refresh()
-        }
         Task {
-            defer {
-                if testing { testingScreenshots = false }
-                refresh()
-            }
+            defer { refresh() }
             do {
                 try await RuntimeSession.setCapability(name, on: on, connections: connections)
                 capabilities[name] = on
                 if (name == "decide" || name == "supervised"), !on { capabilities["autopilot"] = false }
-                if name == "decide", !on {
-                    capabilities["supervised"] = false
-                    capabilities["venice_screenshots"] = false
-                }
-                if testing { showShortcutNote("Venice passed. Window screenshots are on.", kind: .status) }
-            } catch is RuntimeSession.VisionTestFailed {
-                showShortcutNote("Venice image test failed. Check the model and try again.")
+                if name == "decide", !on { capabilities["supervised"] = false }
             } catch InstalledRuntime.Failure.saveFailed {
                 model.showNotice("Couldn’t save. Check Apex Deck.")
             } catch {
@@ -277,7 +260,6 @@ final class IslandController {
         // The host is the authority; the mirror follows what it says.
         if let caps = settings.capabilities {
             capabilities = ["decide": caps.decide, "supervised": caps.supervised, "autopilot": caps.autopilot,
-                            "venice_screenshots": caps.veniceScreenshots,
                             "voice_local": caps.voiceLocal, "voice_cloud": caps.voiceCloud]
         } else {
             capabilities = [:]
@@ -317,10 +299,6 @@ final class IslandController {
 
     func reveal() {
         guard runtime == nil, setting == nil else { return }
-        if testingScreenshots {
-            showShortcutNote("Testing Venice screenshots. Try again when the test finishes.", kind: .status)
-            return
-        }
         let id = UUID()
         attempt = id
         runtime = RuntimeSession(connections: connections, onEvent: { [weak self] event in
