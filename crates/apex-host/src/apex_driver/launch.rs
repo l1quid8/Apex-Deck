@@ -20,11 +20,8 @@ pub(super) fn parse(input: &str) -> Option<Launch> {
         return None;
     }
     let body = input.trim();
-    let body = body.strip_suffix(['.', '!']).unwrap_or(body).trim_end();
+    // ASCII lowercasing never changes byte lengths, so offsets in `lower` are valid in `body`.
     let lower = body.to_ascii_lowercase();
-    if lower.len() != body.len() {
-        return None; // keep byte offsets aligned; non-ASCII names go to the planner
-    }
     let mut at = 0;
     loop {
         let Some(lead) = LEADS.iter().find(|l| lower[at..].starts_with(**l)) else { break };
@@ -37,7 +34,8 @@ pub(super) fn parse(input: &str) -> Option<Launch> {
         Some((i, len)) => (&tail[..i], Some(body[at + i + len..].trim())),
         None => (tail, None),
     };
-    let mut name = name.trim();
+    // Trailing punctuation belongs to the name only when nothing follows; the rest keeps the person's words as typed.
+    let mut name = name.trim().trim_end_matches(['.', '!', '?']).trim_end();
     for article in ["the ", "my ", "a "] {
         name = name.strip_prefix(article).unwrap_or(name);
     }
@@ -64,7 +62,7 @@ pub(super) fn parse(input: &str) -> Option<Launch> {
     let rest = rest.map(|r| {
         let mut r = r;
         for j in ["and ", "then "] {
-            if r.len() >= j.len() && r[..j.len()].eq_ignore_ascii_case(j) {
+            if r.get(..j.len()).is_some_and(|head| head.eq_ignore_ascii_case(j)) {
                 r = r[j.len()..].trim_start();
             }
         }
@@ -92,6 +90,22 @@ mod tests {
         assert_eq!(parse("open brave and search cats"), l("brave", Some("search cats")));
         assert_eq!(parse("can you open up Visual Studio Code"), l("visual studio code", None));
         assert_eq!(parse("go to Notes and then make a new note"), l("notes", Some("make a new note")));
+        assert_eq!(parse("open textedit and type hello!"), l("textedit", Some("type hello!")));
+        assert_eq!(parse("open notes and type \"done.\"."), l("notes", Some("type \"done.\".")));
+        assert_eq!(parse("Open Safari!"), l("safari", None));
+    }
+
+    #[test]
+    fn non_ascii_rest_does_not_panic() {
+        assert_eq!(parse("open notes and écrire bonjour"), l("notes", Some("écrire bonjour")));
+        assert_eq!(parse("open notes, and 日本語"), l("notes", Some("日本語")));
+        assert_eq!(parse("open notes and 日"), l("notes", Some("日")));
+        assert_eq!(parse("open notes and then ü"), l("notes", Some("ü")));
+        assert_eq!(parse("open café and type hi"), None);
+        for c in ["é", "日本", "🙂", "ünd x"] {
+            let _ = parse(&format!("open notes, {c}"));
+            let _ = parse(&format!("open notes and {c}"));
+        }
     }
 
     #[test]

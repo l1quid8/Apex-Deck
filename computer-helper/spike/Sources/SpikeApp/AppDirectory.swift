@@ -24,17 +24,21 @@ enum AppDirectory {
   }
 
   /// Exact name (after alias), then the name plus " browser", then a single app whose name has the
-  /// spoken words as a whole-word prefix or suffix. Ambiguous → nil.
+  /// spoken words as a whole-word prefix or suffix. Two different apps behind the chosen name → nil,
+  /// so a second copy or a look-alike never wins by list order.
   static func choose(_ spoken: String, apps: [App]) -> App? {
     let said = normalize(spoken)
     guard !said.isEmpty else { return nil }
     let wanted = aliases[said] ?? said
-    var byName = [String: App]()
-    for app in apps where byName[normalize(app.name)] == nil { byName[normalize(app.name)] = app }
-    if let exact = byName[wanted] ?? byName[said] ?? byName[said + " browser"] { return exact }
-    let partial = byName.filter { key, _ in key.hasPrefix(said + " ") || key.hasSuffix(" " + said) }
-    let unique = Set(partial.values.map { $0.bundle.lowercased() })
-    return unique.count == 1 ? partial.values.first : nil
+    var byName = [String: [App]]()
+    for app in apps { byName[normalize(app.name), default: []].append(app) }
+    func one(_ list: [App]) -> App? {
+      Set(list.map { $0.bundle.lowercased() }).count == 1 ? list.first : nil
+    }
+    for key in [wanted, said, said + " browser"] {
+      if let list = byName[key] { return one(list) }
+    }
+    return one(byName.filter { key, _ in key.hasPrefix(said + " ") || key.hasSuffix(" " + said) }.values.flatMap { $0 })
   }
 
   static let folders: [URL] = {

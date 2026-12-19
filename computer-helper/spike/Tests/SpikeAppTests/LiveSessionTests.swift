@@ -15,6 +15,8 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
     navigated.append(request.bundle + " " + (request.url?.absoluteString ?? "launch"))
     return navigationOutcome
   }
+  var resolved: Result<AppDirectory.App, Refusal> = .failure(Refusal("app_not_found"))
+  func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal> { resolved }
   var result: Bool? = true
   var deliverError: Error?
   var revalidateError: Error?
@@ -193,6 +195,21 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(AppDirectory.choose("word", apps: apps)?.bundle, "com.microsoft.Word")
     XCTAssertNil(AppDirectory.choose("microsoft", apps: apps)) // two apps: ambiguous
     XCTAssertNil(AppDirectory.choose("the file menu", apps: apps))
+    // Same name, two different apps: refuse rather than pick by list order. Same app twice is fine.
+    let twins = apps + [AppDirectory.App(name: "TextEdit", bundle: "com.example.FakeTextEdit"),
+      AppDirectory.App(name: "Brave Browser", bundle: "com.brave.Browser")]
+    XCTAssertNil(AppDirectory.choose("textedit", apps: twins))
+    XCTAssertEqual(AppDirectory.choose("brave", apps: twins)?.bundle, "com.brave.Browser")
+  }
+
+  func testResolveAppIsAllowedOnTheWire() {
+    backend.resolved = .success(AppDirectory.App(name: "Brave Browser", bundle: "com.brave.Browser"))
+    let reply = result(call("driver/resolve_app", ["name": "brave"]))
+    XCTAssertEqual(reply["bundle_id"] as? String, "com.brave.Browser")
+    XCTAssertEqual(ended, 0)
+    backend.resolved = .failure(Refusal("app_not_found"))
+    XCTAssertEqual(error(call("driver/resolve_app", ["name": "nothing"])), "app_not_found")
+    XCTAssertEqual(ended, 0)
   }
 
   func testBrowserHandoffRequiresOneMatchingApprovalWithoutAWindow() {

@@ -220,7 +220,7 @@ final class LiveSession: @unchecked Sendable {
 
   // MARK: Wire
 
-  static let ids = Set(["driver/target", "driver/observe", "driver/fence", "driver/cue", "driver/act", "driver/dial", "driver/navigate", "driver/stop"])
+  static let ids = Set(["driver/target", "driver/observe", "driver/fence", "driver/cue", "driver/act", "driver/dial", "driver/navigate", "driver/resolve_app", "driver/stop"])
   private static func isHex(_ s: String, _ n: Int) -> Bool {
     s.utf8.count == n && s.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
   }
